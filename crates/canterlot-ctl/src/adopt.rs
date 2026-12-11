@@ -2002,60 +2002,90 @@ impl Job<'_> {
         if user == "root" {
             return Ok(key);
         }
-        // Явные Group=/SupplementaryGroups= установщик не воспроизводит: не гадаем о
-        // доступе, а отказываем до записи.
-        for setting in ["Group", "SupplementaryGroups"] {
-            let out = run_ok(
-                self.runner,
-                "systemctl show unit groups",
-                cmd(
-                    "systemctl",
-                    &["show", "-p", setting, "--value", NATIVE_HUB_UNIT],
-                ),
-            )
-            .await?;
-            if !stdout(&out).trim().is_empty() {
+        // Явный Group= допустим, только если это основная группа той же учётной
+        // записи: тогда runuser воспроизводит её. Имя резолвится в число до запуска.
+        let group = run_ok(
+            self.runner,
+            "systemctl show unit group",
+            cmd(
+                "systemctl",
+                &["show", "-p", "Group", "--value", NATIVE_HUB_UNIT],
+            ),
+        )
+        .await?;
+        let group = stdout(&group);
+        let group = group.trim();
+        if !group.is_empty() {
+            let explicit_gid = if let Ok(gid) = group.parse::<u32>() {
+                gid
+            } else {
+                let out = run_ok(
+                    self.runner,
+                    "getent group",
+                    cmd("getent", &["group", group]),
+                )
+                .await?;
+                let line = stdout(&out);
+                line.split(':')
+                    .nth(2)
+                    .and_then(|gid| gid.parse::<u32>().ok())
+                    .ok_or_else(|| {
+                        CtlError::NativeConfigUnsupported(format!(
+                            "the native hub unit Group={group} cannot be resolved to a numeric gid; adopt cannot prove [model_benchmarks].key_file access"
+                        ))
+                    })?
+            };
+            let primary =
+                run_ok(self.runner, "id primary group", cmd("id", &["-g", &user])).await?;
+            let primary: u32 = stdout(&primary)
+                .trim()
+                .parse()
+                .map_err(|_| CtlError::BadOutput("id -g native hub user".into()))?;
+            if explicit_gid != primary {
                 return Err(CtlError::NativeConfigUnsupported(format!(
-                    "the native hub unit sets {setting}=; adopt cannot reproduce its file access for [model_benchmarks].key_file"
+                    "the native hub unit Group={group} resolves to gid {explicit_gid}, but {user} has primary gid {primary}; adopt does not widen or replace the unit's group"
                 )));
             }
         }
-        let read = || {
-            cmd(
-                "runuser",
-                &[
-                    "-u",
-                    &user,
-                    "--",
-                    "sha256sum",
-                    "--",
-                    &path.display().to_string(),
-                ],
-            )
-        };
-        let out = run_ok(self.runner, "runuser read model benchmarks key", read())
-            .await
-            .map_err(|err| {
-                CtlError::Other(format!(
-                    "native_model_benchmarks_key_unreadable: [model_benchmarks].key_file {} is not readable by the native hub account: {err}",
-                    path.display()
-                ))
-            })?;
-        let digest = stdout(&out);
-        let digest = digest.split_whitespace().next().unwrap_or_default();
-        let stat = run_ok(
+        let supplementary = run_ok(
             self.runner,
-            "runuser stat model benchmarks key",
+            "systemctl show supplementary groups",
+            cmd(
+                "systemctl",
+                &[
+                    "show",
+                    "-p",
+                    "SupplementaryGroups",
+                    "--value",
+                    NATIVE_HUB_UNIT,
+                ],
+            ),
+        )
+        .await?;
+        if !stdout(&supplementary).trim().is_empty() {
+            return Err(CtlError::NativeConfigUnsupported(
+                "the native hub unit sets SupplementaryGroups=; adopt cannot reproduce its file access for [model_benchmarks].key_file"
+                    .into(),
+            ));
+        }
+        // Одно открытие под службой: идентичность и хеш берутся с одного fd, а не с
+        // двух независимых поисков имени. Секрет в вывод не попадает.
+        let script = "exec 3<\"$1\" || exit 1; stat -Lc '%d:%i:%s:%h:%u:%g:%a' /proc/self/fd/3 || exit 1; sha256sum <&3";
+        let out = run_ok(
+            self.runner,
+            "runuser read model benchmarks key",
             cmd(
                 "runuser",
                 &[
                     "-u",
                     &user,
                     "--",
-                    "stat",
+                    "timeout",
+                    "10",
+                    "sh",
                     "-c",
-                    "%d:%i:%s",
-                    "--",
+                    script,
+                    "sh",
                     &path.display().to_string(),
                 ],
             ),
@@ -2067,28 +2097,66 @@ impl Job<'_> {
                 path.display()
             ))
         })?;
-        let stat = stdout(&stat);
+        let text = stdout(&out);
+        let mut lines = text.lines();
+        let stat = lines
+            .next()
+            .ok_or_else(|| CtlError::BadOutput("runuser stat model benchmarks key".into()))?;
+        let digest = lines
+            .next()
+            .and_then(|line| line.split_whitespace().next())
+            .ok_or_else(|| CtlError::BadOutput("runuser sha256 model benchmarks key".into()))?;
+        if lines.next().is_some() {
+            return Err(CtlError::BadOutput(
+                "runuser model benchmarks key output".into(),
+            ));
+        }
         let mut parts = stat.trim().split(':');
-        let (Some(device), Some(inode), Some(size), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
+        let (
+            Some(device),
+            Some(inode),
+            Some(size),
+            Some(links),
+            Some(uid),
+            Some(gid),
+            Some(mode),
+            None,
+        ) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        )
         else {
             return Err(CtlError::BadOutput(
                 "runuser stat model benchmarks key".into(),
             ));
         };
-        let device: u64 = device
-            .parse()
-            .map_err(|_| CtlError::BadOutput("runuser stat device".into()))?;
-        let inode: u64 = inode
-            .parse()
-            .map_err(|_| CtlError::BadOutput("runuser stat inode".into()))?;
-        let size: u64 = size
-            .parse()
-            .map_err(|_| CtlError::BadOutput("runuser stat size".into()))?;
+        let parse = |value: &str, what: &str| {
+            value
+                .parse::<u64>()
+                .map_err(|_| CtlError::BadOutput(what.into()))
+        };
+        let device = parse(device, "runuser stat device")?;
+        let inode = parse(inode, "runuser stat inode")?;
+        let size = parse(size, "runuser stat size")?;
+        let links = parse(links, "runuser stat links")?;
+        let uid = parse(uid, "runuser stat uid")? as u32;
+        let gid = parse(gid, "runuser stat gid")? as u32;
+        let mode = u32::from_str_radix(mode, 8)
+            .map_err(|_| CtlError::BadOutput("runuser stat mode".into()))?;
         if digest != key.digest()
             || device != meta.dev()
             || inode != meta.ino()
             || size != meta.len()
+            || links != 1
+            || uid != meta.uid()
+            || gid != meta.gid()
+            || mode != meta.mode() & 0o777
         {
             return Err(CtlError::Other(format!(
                 "native_model_benchmarks_key_unreadable: [model_benchmarks].key_file {} changed or differs when read as the native hub account",
@@ -4192,6 +4260,41 @@ impl Job<'_> {
                     .into(),
             ));
         };
+        let expected_key = self.layout.model_benchmarks_key();
+        match (
+            native.model_benchmarks_key.is_some(),
+            native.model_benchmarks_key_snapshot.is_some(),
+            state.model_benchmarks_key_file.as_deref(),
+            state.model_benchmarks_key_receipt.is_some(),
+        ) {
+            (true, true, Some(path), true) if path == expected_key => {}
+            (false, false, None, false) => {
+                if expected_key.exists() {
+                    return Err(CtlError::Other(format!(
+                        "rendered_config_unverified: {} exists although the native setting is absent",
+                        expected_key.display()
+                    )));
+                }
+            }
+            _ => {
+                return Err(CtlError::Other(
+                    "rendered_config_unverified: the native model benchmarks setting, the staged path and the receipt do not agree"
+                        .into(),
+                ));
+            }
+        }
+        match (
+            native.notify_token_snapshot.is_some(),
+            state.notify_token_receipt.is_some(),
+        ) {
+            (true, true) | (false, false) => {}
+            _ => {
+                return Err(CtlError::Other(
+                    "rendered_config_unverified: the native Gotify token and the staged receipt do not agree"
+                        .into(),
+                ));
+            }
+        }
         let target = self.target(rec)?;
         let hub = self.layout.hub_etc().join("hub.toml");
         let expected_hub = native::render_hub_toml(native, &target);
@@ -4258,42 +4361,49 @@ impl Job<'_> {
     /// Может ли служба хаба обойти каталог или прочитать файл. Под root проверка идёт
     /// реальным `setpriv` с uid/gid контейнера; в непривилегированной тестовой среде
     /// остаётся фактический stat сгенерированного файла.
+    /// Проверяет доступ службы к пути внутри уже смонтированного корня: под root сначала
+    /// делается `cd` доверенным установщиком в корень bind-монтирования, затем
+    /// сбрасываются uid/gid. Хост-предки выше точки монтирования не проверяются — их
+    /// контейнер не обходит. Для одиночного файлового bind остаётся точная проверка
+    /// receipt/uid/gid/mode по stat.
     async fn staged_access_ok(
         &self,
-        path: &Path,
+        root: &Path,
+        relative: &Path,
         state: &InstallState,
         directory: bool,
+        single_file_bind: bool,
     ) -> Result<bool, CtlError> {
-        if rustix::process::geteuid().as_raw() == 0 {
-            let uid = state.hub_uid.to_string();
-            let gid = state.hub_gid.to_string();
+        if rustix::process::geteuid().as_raw() == 0 && !single_file_bind {
+            let uid = state.hub_uid;
+            let gid = state.hub_gid;
             let test = if directory { "-x" } else { "-r" };
+            let script = format!(
+                "cd \"$1\" || exit 1; exec setpriv --reuid {uid} --regid {gid} --clear-groups -- test {test} \"$2\""
+            );
             let out = self
                 .runner
                 .run(cmd(
-                    "setpriv",
+                    "sh",
                     &[
-                        "--reuid",
-                        &uid,
-                        "--regid",
-                        &gid,
-                        "--clear-groups",
-                        "--",
-                        "test",
-                        test,
-                        &path.display().to_string(),
+                        "-c",
+                        &script,
+                        "sh",
+                        &root.display().to_string(),
+                        &relative.display().to_string(),
                     ],
                 ))
                 .await
                 .map_err(|err| {
                     CtlError::Other(format!(
                         "prepared_config_unreadable: cannot check {} as the hub service: {err}",
-                        path.display()
+                        root.join(relative).display()
                     ))
                 })?;
             return Ok(out.status == 0);
         }
-        let (uid, gid, mode) = self.stat_uid_gid_mode(path).await?;
+        let path = root.join(relative);
+        let (uid, gid, mode) = self.stat_uid_gid_mode(&path).await?;
         let shift = if state.hub_uid == uid {
             6
         } else if state.hub_gid == gid {
@@ -4307,50 +4417,78 @@ impl Job<'_> {
 
     async fn verify_staged_hub_access(&self, state: &InstallState) -> Result<(), CtlError> {
         let hub = self.layout.hub_etc();
-        let mut dirs = vec![hub.clone(), hub.join("tls")];
-        if let Some(dir) = &state.manifest_dir {
-            dirs.push(dir.clone());
-        }
-        for dir in dirs {
-            if !dir.exists() {
-                continue;
-            }
-            if !self.staged_access_ok(&dir, state, true).await? {
+        let manifest = state
+            .manifest_dir
+            .clone()
+            .unwrap_or_else(|| self.layout.manifest_dir());
+        for (root, relative, label) in [
+            (hub.clone(), PathBuf::from("."), "hub config directory"),
+            (hub.clone(), PathBuf::from("tls"), "hub tls directory"),
+            (manifest.clone(), PathBuf::from("."), "manifest directory"),
+        ] {
+            let path = root.join(&relative);
+            if !path.exists() {
                 return Err(CtlError::Other(format!(
-                    "prepared_config_unreadable: directory {} is not traversable by the hub service {}:{}",
-                    dir.display(),
+                    "prepared_config_unreadable: required {label} {} is missing",
+                    path.display()
+                )));
+            }
+            if !self
+                .staged_access_ok(&root, &relative, state, true, false)
+                .await?
+            {
+                return Err(CtlError::Other(format!(
+                    "prepared_config_unreadable: {label} {} is not traversable by the hub service {}:{}",
+                    path.display(),
                     state.hub_uid,
                     state.hub_gid
                 )));
             }
         }
+        let native_ca = self
+            .native
+            .as_ref()
+            .is_some_and(|native| native.tls.ca_cert.is_some());
         let mut files = vec![
-            hub.join("hub.toml"),
-            hub.join("db.url"),
-            hub.join("proxy.secret"),
-            hub.join("tls/hub.crt"),
-            hub.join("tls/hub.key"),
+            (hub.clone(), PathBuf::from("hub.toml"), true, false),
+            (hub.clone(), PathBuf::from("db.url"), true, false),
+            (hub.clone(), PathBuf::from("proxy.secret"), true, false),
+            (hub.clone(), PathBuf::from("tls/hub.crt"), true, false),
+            (hub.clone(), PathBuf::from("tls/hub.key"), true, false),
+            (hub.clone(), PathBuf::from("tls/ca.crt"), native_ca, false),
+            (manifest, PathBuf::from("installation.toml"), true, false),
         ];
         if state.model_benchmarks_key_file.is_some() {
-            files.push(hub.join("hub-init.toml"));
+            files.push((hub.clone(), PathBuf::from("hub-init.toml"), true, false));
         }
-        if self.layout.notify_token().exists() {
-            files.push(self.layout.notify_token());
+        if state.notify_token_receipt.is_some() {
+            files.push((hub.clone(), PathBuf::from("gotify.token"), true, false));
         }
         if let Some(key) = &state.model_benchmarks_key_file {
-            files.push(key.clone());
+            let parent = key.parent().unwrap_or_else(|| Path::new("/"));
+            let name = key
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("key"));
+            files.push((parent.to_path_buf(), PathBuf::from(name), true, true));
         }
-        if let Some(manifest) = &state.manifest_dir {
-            files.push(manifest.join("installation.toml"));
-        }
-        for file in files {
-            if !file.exists() {
+        for (root, relative, required, single) in files {
+            let path = root.join(&relative);
+            if !path.exists() {
+                if required {
+                    return Err(CtlError::Other(format!(
+                        "prepared_config_unreadable: required file {} is missing",
+                        path.display()
+                    )));
+                }
                 continue;
             }
-            if !self.staged_access_ok(&file, state, false).await? {
+            if !self
+                .staged_access_ok(&root, &relative, state, false, single)
+                .await?
+            {
                 return Err(CtlError::Other(format!(
                     "prepared_config_unreadable: file {} is not readable by the hub service {}:{}",
-                    file.display(),
+                    path.display(),
                     state.hub_uid,
                     state.hub_gid
                 )));
@@ -4615,6 +4753,8 @@ impl Job<'_> {
             self.refuse_if_native_restarted(rec).await?;
         }
         if !rec.details.adopt.committed {
+            let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
+            self.verify_staged_hub_access(&state).await?;
             self.verify_rendered_config(rec).await?;
         }
         if rec.phase != "admit" {

@@ -221,6 +221,8 @@ struct World {
     rotate_model_benchmarks_on_chmod: Option<(PathBuf, Vec<u8>)>,
     /// Группа из `SupplementaryGroups=` нативного юнита, если тест её моделирует.
     unit_supplementary_groups: String,
+    /// Явная `Group=` нативного юнита, если тест её моделирует.
+    unit_group: String,
     /// Другая каноническая строка, подменяющая `hub/db.url` при `chown` — между ранней
     /// проверкой и подтверждением после смены группы.
     replace_db_url_on_chown: Option<String>,
@@ -268,6 +270,7 @@ impl World {
             rotate_notify_token_on_chmod: None,
             rotate_model_benchmarks_on_chmod: None,
             unit_supplementary_groups: String::new(),
+            unit_group: String::new(),
             replace_db_url_on_chown: None,
             physical_db_url_gid: None,
         }
@@ -459,6 +462,7 @@ impl World {
             }
             "systemctl" => self.systemctl(cmd),
             "id" => self.id(cmd),
+            "getent" => self.getent(cmd),
             "runuser" => self.runuser(cmd),
             "sh" => self.redirect(cmd),
             "docker" => self.docker(cmd),
@@ -716,7 +720,7 @@ impl World {
             return ok("canterlot\n");
         }
         if has(cmd, &["show", "-p", "Group"]) {
-            return ok("\n");
+            return ok(format!("{}\n", self.unit_group));
         }
         if has(cmd, &["show", "-p", "SupplementaryGroups"]) {
             return ok(format!("{}\n", self.unit_supplementary_groups));
@@ -829,6 +833,16 @@ impl World {
         }
     }
 
+    fn getent(&mut self, cmd: &Cmd) -> Option<Output> {
+        match (
+            cmd.args.first().map(String::as_str),
+            cmd.args.get(1).map(String::as_str),
+        ) {
+            (Some("group"), Some("canterlot")) => ok(format!("canterlot:x:{NATIVE_GID}:\n")),
+            _ => failed(),
+        }
+    }
+
     fn runuser(&mut self, cmd: &Cmd) -> Option<Output> {
         if has(cmd, &["test"]) {
             let path = cmd.args.last()?;
@@ -843,23 +857,26 @@ impl World {
                 failed()
             };
         }
-        if has(cmd, &["sha256sum"]) || has(cmd, &["stat", "-c", "%d:%i:%s"]) {
+        if has(cmd, &["timeout", "10", "sh", "-c"]) {
             let path = Path::new(cmd.args.last()?);
             if self.fail.contains("service_unreadable") || !self.service_can(path) {
                 self.events
                     .push(format!("native cannot read {}", path.display()));
                 return failed();
             }
-            if has(cmd, &["sha256sum"]) {
-                let bytes = fs::read(path).ok()?;
-                return ok(format!(
-                    "{}  {}\n",
-                    hex(&Sha256::digest(&bytes)),
-                    path.display()
-                ));
-            }
             let meta = fs::metadata(path).ok()?;
-            return ok(format!("{}:{}:{}\n", meta.dev(), meta.ino(), meta.len()));
+            let bytes = fs::read(path).ok()?;
+            return ok(format!(
+                "{}:{}:{}:{}:{}:{}:{:o}\n{}  -\n",
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.nlink(),
+                meta.uid(),
+                meta.gid(),
+                meta.permissions().mode() & 0o777,
+                hex(&Sha256::digest(&bytes))
+            ));
         }
         self.native_psql(cmd)
     }
@@ -1978,6 +1995,33 @@ async fn a_model_key_beside_the_dictation_socket_is_refused_before_writes() {
 }
 
 #[tokio::test]
+async fn a_model_key_beside_a_symlinked_speech_mount_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-alias-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    let alias = fx.layout.root.join("run/canterlot-speech-alias");
+    symlink(source.parent().unwrap(), &alias).unwrap();
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let original = fx
+        .layout
+        .root
+        .join("run/canterlot-speech/speech.sock")
+        .display()
+        .to_string();
+    let text = fs::read_to_string(&config).unwrap().replace(
+        &format!("\"{original}\""),
+        &format!("\"{}\"", alias.join("speech.sock").display()),
+    );
+    fs::write(&config, text).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("mounted"), "{text}");
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
 async fn a_model_key_that_is_also_the_proxy_secret_is_refused_before_writes() {
     let fx = Fixture::new();
     let source = fx.layout.root.join("etc/canterlot/proxy.secret");
@@ -1993,6 +2037,44 @@ async fn a_model_key_that_is_also_the_proxy_secret_is_refused_before_writes() {
         "the source secret was not changed"
     );
     assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn an_explicit_primary_group_is_accepted() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-primary-group-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().unit_group = "1000".into();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(fx.model_benchmarks_copy().is_file());
+}
+
+#[tokio::test]
+async fn a_named_explicit_primary_group_is_accepted() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-named-group-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().unit_group = "canterlot".into();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(fx.model_benchmarks_copy().is_file());
+}
+
+#[tokio::test]
+async fn a_different_explicit_group_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-other-group-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().unit_group = "2000".into();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("Group=2000"), "{text}");
+    assert!(!fx.model_benchmarks_copy().exists());
     assert!(fx.world().native_hub);
 }
 
@@ -2110,6 +2192,20 @@ async fn an_intermediate_model_key_residue_is_refused_before_fence() {
             .contains("intermediate_model_benchmarks_layout"),
         "{err}"
     );
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_missing_required_staged_file_is_refused_before_fence() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    fs::remove_file(fx.layout.hub_etc().join("proxy.secret")).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    let text = err.to_string();
+    assert!(text.contains("prepared_config_unreadable"), "{text}");
+    assert!(text.contains("proxy.secret"), "{text}");
     assert!(!fx.world().maint());
     assert!(fx.world().native_hub);
 }
@@ -2346,6 +2442,53 @@ async fn purge_preserves_unrecorded_files_in_the_hub_config_directory_after_remo
         manual
             .iter()
             .any(|item| item.path == foreign || item.path == fx.layout.hub_etc()),
+        "{manual:?}"
+    );
+}
+
+#[tokio::test]
+async fn purge_cleans_only_a_recorded_child_of_a_shared_directory() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let unrelated = fx.layout.ca_dir().join("owner.key");
+    write(&unrelated, b"owner CA key");
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.created_paths = vec![fx.layout.compose_dir()];
+    state.save(&fx.layout).unwrap();
+
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&unrelated), "{removed:?}");
+    assert_eq!(fs::read(&unrelated).unwrap(), b"owner CA key");
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == unrelated || item.path == fx.layout.compose_dir()),
+        "{manual:?}"
+    );
+}
+
+#[tokio::test]
+async fn purge_does_not_follow_a_symlinked_tls_directory() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let tls = fx.layout.hub_etc().join("tls");
+    let real = fx.layout.hub_etc().join("tls-real");
+    fs::rename(&tls, &real).unwrap();
+    let target = fx.layout.root.join("outside-tls");
+    write(&target.join("hub.key"), b"owner target key");
+    symlink(&target, &tls).unwrap();
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&target.join("hub.key")), "{removed:?}");
+    assert_eq!(
+        fs::read(target.join("hub.key")).unwrap(),
+        b"owner target key"
+    );
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == tls || item.path == target.join("hub.key")),
         "{manual:?}"
     );
 }
