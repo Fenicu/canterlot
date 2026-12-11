@@ -4255,6 +4255,56 @@ impl Job<'_> {
         Ok(())
     }
 
+    /// Может ли служба хаба обойти каталог или прочитать файл. Под root проверка идёт
+    /// реальным `setpriv` с uid/gid контейнера; в непривилегированной тестовой среде
+    /// остаётся фактический stat сгенерированного файла.
+    async fn staged_access_ok(
+        &self,
+        path: &Path,
+        state: &InstallState,
+        directory: bool,
+    ) -> Result<bool, CtlError> {
+        if rustix::process::geteuid().as_raw() == 0 {
+            let uid = state.hub_uid.to_string();
+            let gid = state.hub_gid.to_string();
+            let test = if directory { "-x" } else { "-r" };
+            let out = self
+                .runner
+                .run(cmd(
+                    "setpriv",
+                    &[
+                        "--reuid",
+                        &uid,
+                        "--regid",
+                        &gid,
+                        "--clear-groups",
+                        "--",
+                        "test",
+                        test,
+                        &path.display().to_string(),
+                    ],
+                ))
+                .await
+                .map_err(|err| {
+                    CtlError::Other(format!(
+                        "prepared_config_unreadable: cannot check {} as the hub service: {err}",
+                        path.display()
+                    ))
+                })?;
+            return Ok(out.status == 0);
+        }
+        let (uid, gid, mode) = self.stat_uid_gid_mode(path).await?;
+        let shift = if state.hub_uid == uid {
+            6
+        } else if state.hub_gid == gid {
+            3
+        } else {
+            0
+        };
+        let need = if directory { 1 } else { 0o4 };
+        Ok((mode >> shift) & need == need)
+    }
+
     async fn verify_staged_hub_access(&self, state: &InstallState) -> Result<(), CtlError> {
         let hub = self.layout.hub_etc();
         let mut dirs = vec![hub.clone(), hub.join("tls")];
@@ -4265,17 +4315,9 @@ impl Job<'_> {
             if !dir.exists() {
                 continue;
             }
-            let (uid, gid, mode) = self.stat_uid_gid_mode(&dir).await?;
-            let shift = if state.hub_uid == uid {
-                6
-            } else if state.hub_gid == gid {
-                3
-            } else {
-                0
-            };
-            if (mode >> shift) & 1 == 0 {
+            if !self.staged_access_ok(&dir, state, true).await? {
                 return Err(CtlError::Other(format!(
-                    "prepared_config_unreadable: directory {} is uid {uid} gid {gid} mode {mode:o}; the hub service {}:{} cannot traverse it",
+                    "prepared_config_unreadable: directory {} is not traversable by the hub service {}:{}",
                     dir.display(),
                     state.hub_uid,
                     state.hub_gid
@@ -4305,17 +4347,9 @@ impl Job<'_> {
             if !file.exists() {
                 continue;
             }
-            let (uid, gid, mode) = self.stat_uid_gid_mode(&file).await?;
-            let shift = if state.hub_uid == uid {
-                6
-            } else if state.hub_gid == gid {
-                3
-            } else {
-                0
-            };
-            if (mode >> shift) & 0o4 != 0o4 {
+            if !self.staged_access_ok(&file, state, false).await? {
                 return Err(CtlError::Other(format!(
-                    "prepared_config_unreadable: file {} is uid {uid} gid {gid} mode {mode:o}; the hub service {}:{} cannot read it",
+                    "prepared_config_unreadable: file {} is not readable by the hub service {}:{}",
                     file.display(),
                     state.hub_uid,
                     state.hub_gid
