@@ -4916,27 +4916,35 @@ impl Job<'_> {
             Ok(_) => true,
         };
         if exists {
+            let mut receipt_owned = false;
             if let Some(receipt) = &receipt {
-                if let Some((_, actual)) = crate::cloud_key::read_verified(dst, receipt, label)? {
-                    if actual.digest() == digest {
+                match crate::cloud_key::read_verified(dst, receipt, label) {
+                    Ok(Some((_, actual))) if actual.digest() == digest => {
                         rec.details.adopt.pending_hub_copies.remove(key);
                         return Ok(receipt.clone());
                     }
-                    // Записанная нами старая копия: заменяется только после проверки
-                    // подтверждения. Родитель доверенный, поэтому подменить имя между
-                    // проверкой и удалением некому.
-                    std::fs::remove_file(dst)?;
+                    Ok(Some(_)) => receipt_owned = true,
+                    Ok(None) => {}
+                    // Старое подтверждение могло описывать прежний inode, который
+                    // заменила публикация из записанного намерения.
+                    Err(_) => {}
                 }
-            } else if let Some(intent) = pending.as_ref()
+            }
+            if let Some(intent) = pending.as_ref()
                 && intent.path == dst
                 && self.owned_staged_file(dst, intent, label, code).await?
             {
-                // Сбой после публикации имени, до receipt: файл — тот самый.
                 let (meta, installed) =
                     crate::cloud_key::read_installed_named(dst, label, None, code)?;
                 let receipt = CloudKeyReceipt::of(&meta, installed.digest().to_owned());
                 rec.details.adopt.pending_hub_copies.remove(key);
                 return Ok(receipt);
+            }
+            if receipt_owned {
+                // Записанная нами старая копия: заменяется только после проверки
+                // подтверждения. Родитель доверенный, поэтому подменить имя между
+                // проверкой и удалением некому.
+                std::fs::remove_file(dst)?;
             } else {
                 return Err(CtlError::Other(format!(
                     "{}_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
@@ -4946,7 +4954,7 @@ impl Job<'_> {
             }
         }
         // Недописанный временный файл прошлой попытки убирается только при совпадении
-        // с намерением; чужое имя с тем же шаблоном остаётся.
+        // с записанным inode; чужое имя с тем же шаблоном остаётся.
         if let Some(intent) = pending.as_ref()
             && intent.path == dst
         {
@@ -4954,9 +4962,9 @@ impl Job<'_> {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err.into()),
                 Ok(_) => {
-                    let (meta, installed) =
+                    let (meta, _) =
                         crate::cloud_key::read_installed_named(&intent.temp, label, None, code)?;
-                    if intent.matches(&meta, installed.digest()) {
+                    if intent.matches_temp(&meta) {
                         std::fs::remove_file(&intent.temp)?;
                     } else {
                         return Err(CtlError::Other(format!(
@@ -4974,12 +4982,37 @@ impl Job<'_> {
             .and_then(|name| name.to_str())
             .unwrap_or("secret");
         let temp = parent.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
-        let write = || -> Result<(), CtlError> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        // Намерение записывается до первых байт секрета: пустой или недописанный
+        // временный файл уже можно опознать по inode после потери процесса.
+        let meta = file.metadata()?;
+        let intent = StagedSecretIntent {
+            path: dst.to_path_buf(),
+            temp: temp.clone(),
+            device: {
+                use std::os::unix::fs::MetadataExt as _;
+                meta.dev()
+            },
+            inode: {
+                use std::os::unix::fs::MetadataExt as _;
+                meta.ino()
+            },
+            size: bytes.len() as u64,
+            sha256: digest.to_owned(),
+            uid: owner_uid,
+            gid: owner_gid,
+            mode,
+        };
+        rec.details
+            .adopt
+            .pending_hub_copies
+            .insert(key.to_owned(), intent.clone());
+        self.checkpoint(rec)?;
+        let mut write = || -> Result<(), CtlError> {
             file.write_all(bytes)?;
             file.sync_all()?;
             Ok(())
@@ -4988,6 +5021,7 @@ impl Job<'_> {
             let _ = fs::remove_file(&temp);
             return Err(err);
         }
+        drop(file);
         // Владелец, права и содержимое проверяются до публикации имени.
         if let Err(err) = install::chown(
             self.runner,
@@ -5026,33 +5060,17 @@ impl Job<'_> {
                     return Err(err);
                 }
             };
-        if installed.digest() != digest {
+        if !intent.matches(&meta, installed.digest()) {
             let _ = fs::remove_file(&temp);
             return Err(CtlError::Other(format!(
-                "{}_unsafe: {} contains unexpected bytes before publication",
+                "{}_unsafe: {} changed while it was being prepared; adopt does not publish it",
                 code,
                 temp.display()
             )));
         }
-        rec.details.adopt.pending_hub_copies.insert(
-            key.to_owned(),
-            StagedSecretIntent {
-                uid: owner_uid,
-                gid: owner_gid,
-                mode,
-                ..StagedSecretIntent::of(
-                    dst.to_path_buf(),
-                    temp.clone(),
-                    &meta,
-                    installed.digest().to_owned(),
-                )
-            },
-        );
-        // Намерение должно пережить переименование и потерю процесса.
-        self.checkpoint(rec)?;
         match renameat_with(CWD, &temp, CWD, dst, RenameFlags::NOREPLACE) {
             Ok(()) => {
-                let _ = fs::File::open(parent)?.sync_all();
+                fs::File::open(parent)?.sync_all()?;
             }
             Err(rustix::io::Errno::EXIST) => {
                 let _ = fs::remove_file(&temp);
@@ -5075,10 +5093,10 @@ impl Job<'_> {
         }
         let (meta, installed) = crate::cloud_key::read_installed_named(dst, label, None, code)?;
         let (uid, gid, actual_mode) = self.stat_uid_gid_mode(dst).await?;
-        if uid != owner_uid
+        if !intent.matches(&meta, installed.digest())
+            || uid != owner_uid
             || gid != owner_gid
             || actual_mode & 0o777 != mode
-            || installed.digest() != digest
         {
             return Err(CtlError::Other(format!(
                 "{}_unsafe: {} has unexpected identity or bytes after publication; it is left for inspection",
@@ -5192,7 +5210,7 @@ impl Job<'_> {
             Ok(_) => {}
         }
         match crate::cloud_key::read_installed_named(&intent.temp, label, None, code) {
-            Ok((meta, actual)) if intent.matches(&meta, actual.digest()) => {
+            Ok((meta, _)) if intent.matches_temp(&meta) => {
                 match std::fs::remove_file(&intent.temp) {
                     Ok(()) => Ok(true),
                     Err(err) => {
@@ -5258,50 +5276,39 @@ impl Job<'_> {
             }
             Ok(meta) => meta,
         };
+        let mut owned = false;
+        let mut receipt_error = None;
         if let Some(receipt) = receipt {
             match crate::cloud_key::read_verified(dst, receipt, label) {
-                Ok(Some((_, actual))) if receipt.matches(&meta, actual.digest()) => {}
-                Ok(Some(_)) => {
-                    warnings.push(format!(
-                        "the {label} {} was left in place: it changed while being checked; inspect it by hand",
-                        dst.display()
-                    ));
-                    return Ok(false);
-                }
-                Ok(None) => return Ok(temp_clean),
-                Err(err) => {
-                    warnings.push(format!(
-                        "the {label} {} was left in place: {err}; inspect it by hand",
-                        dst.display()
-                    ));
-                    return Ok(false);
-                }
+                Ok(Some((_, actual))) if receipt.matches(&meta, actual.digest()) => owned = true,
+                Ok(Some(_)) => owned = true,
+                Ok(None) => {}
+                Err(err) => receipt_error = Some(err.to_string()),
             }
-        } else if let Some(intent) = pending
+        }
+        if !owned
+            && let Some(intent) = pending
             && intent.path == dst
         {
             match crate::cloud_key::read_installed_named(dst, label, None, code) {
-                Ok((actual_meta, actual)) if intent.matches(&actual_meta, actual.digest()) => {}
-                Ok(_) => {
-                    warnings.push(format!(
-                        "the {label} {} was left in place: it does not match the recorded intent; inspect it by hand",
-                        dst.display()
-                    ));
-                    return Ok(false);
+                Ok((actual_meta, actual)) if intent.matches(&actual_meta, actual.digest()) => {
+                    owned = true;
                 }
-                Err(err) => {
-                    warnings.push(format!(
-                        "the {label} {} was left in place: {err}; inspect it by hand",
-                        dst.display()
-                    ));
-                    return Ok(false);
-                }
+                Ok(_) => {}
+                Err(err) => receipt_error = Some(err.to_string()),
             }
-        } else {
-            warnings.push(format!(
-                "the {label} {} was left in place: there is no recorded creation for it; remove it by hand after checking it is not in use",
-                dst.display()
-            ));
+        }
+        if !owned {
+            warnings.push(match receipt_error {
+                Some(err) => format!(
+                    "the {label} {} was left in place: neither the receipt nor the recorded intent matches it ({err}); inspect it by hand",
+                    dst.display()
+                ),
+                None => format!(
+                    "the {label} {} was left in place: there is no matching recorded creation for it; remove it by hand after checking it is not in use",
+                    dst.display()
+                ),
+            });
             return Ok(false);
         }
         match std::fs::remove_file(dst) {

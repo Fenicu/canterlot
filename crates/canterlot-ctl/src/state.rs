@@ -199,6 +199,13 @@ impl StagedSecretIntent {
             && meta.len() == self.size
             && sha256 == self.sha256
     }
+
+    /// Временный файл мог быть недописан: для него достаточно совпадения inode,
+    /// которое записано до первых байт секрета.
+    pub fn matches_temp(&self, meta: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.is_file() && meta.dev() == self.device && meta.ino() == self.inode
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

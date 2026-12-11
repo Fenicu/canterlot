@@ -2252,6 +2252,158 @@ fn simulate_crash_before_receipt(fx: &Fixture) {
 }
 
 #[tokio::test]
+async fn a_new_pending_copy_wins_over_a_stale_receipt_on_retry() {
+    const KEY: &[u8] = b"synthetic-model-new-pending-over-old-receipt";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let final_path = fx.model_benchmarks_copy();
+    let replacement = final_path.with_extension("replacement");
+    write(&replacement, KEY);
+    fs::rename(&replacement, &final_path).unwrap();
+    fs::set_permissions(&final_path, fs::Permissions::from_mode(0o400)).unwrap();
+    fx.world().owners.insert(final_path.clone(), (980, 980));
+    let meta = fs::metadata(&final_path).unwrap();
+    let intent = StagedSecretIntent {
+        path: final_path.clone(),
+        temp: final_path.with_file_name(".key.replaced.tmp"),
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        sha256: hex(&Sha256::digest(KEY)),
+        uid: 980,
+        gid: 980,
+        mode: 0o400,
+    };
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(rec.details.adopt.model_benchmarks_key_receipt.is_some());
+    rec.details
+        .adopt
+        .pending_hub_copies
+        .insert("model_benchmarks_key_destination".into(), intent);
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let old_receipt_inode = rec
+        .details
+        .adopt
+        .model_benchmarks_key_receipt
+        .as_ref()
+        .unwrap()
+        .inode;
+
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    let receipt = report
+        .record
+        .details
+        .adopt
+        .model_benchmarks_key_receipt
+        .as_ref()
+        .unwrap();
+    assert_ne!(receipt.inode, old_receipt_inode);
+    assert_eq!(receipt.inode, meta.ino());
+    assert!(
+        !report
+            .record
+            .details
+            .adopt
+            .pending_hub_copies
+            .contains_key("model_benchmarks_key_destination")
+    );
+    assert_eq!(fs::read(&final_path).unwrap(), KEY);
+}
+
+#[tokio::test]
+async fn a_new_pending_notify_token_wins_over_a_stale_receipt_on_retry() {
+    const TOKEN: &[u8] = b"synthetic-notify-new-pending-over-old-receipt";
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(TOKEN);
+    fx.run(AdoptPhase::Prepare).await;
+    let final_path = fx.layout.notify_token();
+    let replacement = final_path.with_extension("replacement");
+    write(&replacement, TOKEN);
+    fs::rename(&replacement, &final_path).unwrap();
+    fs::set_permissions(&final_path, fs::Permissions::from_mode(0o640)).unwrap();
+    fx.world().owners.insert(final_path.clone(), (0, 980));
+    let meta = fs::metadata(&final_path).unwrap();
+    let intent = StagedSecretIntent {
+        path: final_path.clone(),
+        temp: final_path.with_file_name(".gotify.replaced.tmp"),
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        sha256: hex(&Sha256::digest(TOKEN)),
+        uid: 0,
+        gid: 980,
+        mode: 0o640,
+    };
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    let old_inode = rec
+        .details
+        .adopt
+        .notify_token_receipt
+        .as_ref()
+        .unwrap()
+        .inode;
+    rec.details
+        .adopt
+        .pending_hub_copies
+        .insert("notify_token_destination".into(), intent);
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    let receipt = report
+        .record
+        .details
+        .adopt
+        .notify_token_receipt
+        .as_ref()
+        .unwrap();
+    assert_ne!(receipt.inode, old_inode);
+    assert_eq!(receipt.inode, meta.ino());
+    assert_eq!(fs::read(&final_path).unwrap(), TOKEN);
+}
+
+#[tokio::test]
+async fn a_same_content_foreign_inode_survives_abort_with_a_stale_receipt() {
+    const KEY: &[u8] = b"synthetic-model-same-content-foreign";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let final_path = fx.model_benchmarks_copy();
+    let old_meta = fs::metadata(&final_path).unwrap();
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    rec.details.adopt.pending_hub_copies.insert(
+        "model_benchmarks_key_destination".into(),
+        StagedSecretIntent {
+            path: final_path.clone(),
+            temp: final_path.with_file_name(".key.old.tmp"),
+            device: old_meta.dev(),
+            inode: old_meta.ino(),
+            size: old_meta.len(),
+            sha256: hex(&Sha256::digest(KEY)),
+            uid: 980,
+            gid: 980,
+            mode: 0o400,
+        },
+    );
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let old_inode = old_meta.ino();
+    let replacement = final_path.with_extension("replacement");
+    write(&replacement, KEY);
+    fs::rename(&replacement, &final_path).unwrap();
+    let new_inode = fs::metadata(&final_path).unwrap().ino();
+    assert_ne!(old_inode, new_inode);
+
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(fs::read(&final_path).unwrap(), KEY);
+    assert_eq!(fs::metadata(&final_path).unwrap().ino(), new_inode);
+}
+
+#[tokio::test]
 async fn a_staged_key_survives_a_crash_before_its_receipt() {
     const KEY: &[u8] = b"synthetic-model-pending-retry";
     let fx = Fixture::new();
