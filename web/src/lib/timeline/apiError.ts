@@ -12,10 +12,14 @@ export type ApiErrorKind =
   | 'region'
   | 'account_disabled'
   | 'billing'
+  | 'openrouter_credits'
   | 'rate_limit'
   | 'overloaded'
   | 'server'
   | 'api_other';
+
+/** Числа из авторитетного сообщения OpenRouter: сколько просили и на сколько хватает кредитов. */
+export type CreditLimits = { requested: number | null; covered: number | null };
 
 /** Разобранная ошибка API провайдера: вид, статус, ссылка действия и исходный текст. */
 export type ProviderApiError = {
@@ -24,6 +28,7 @@ export type ProviderApiError = {
   status: number | null;
   href: string | null;
   text: string;
+  limits?: CreditLimits;
 };
 
 type HarnessRef = { id?: string; provider?: string } | null | undefined;
@@ -212,6 +217,172 @@ function opencodeError(text: string, provider: ProviderId | null): Found | null 
   return { provider, kind, status: statusOf(match[2] ?? '') };
 }
 
+/**
+ * Терминальная ошибка Pi приходит как `Ошибка Pi: 402 <JSON>` и обрезается воркером по
+ * 4096 байтам. Целый JSON разбирается штатно; узкое восстановление нужно только оборванному
+ * массиву `previous_errors`.
+ */
+const OPENROUTER_CREDIT_TEXT = /requires more credits|fewer max_tokens/iu;
+const REQUESTED_TOKENS = /\bYou requested up to ([0-9]+)(?![0-9])(?![.,][0-9])\s+tokens\b/iu;
+const COVERED_TOKENS =
+  /\bcan only afford ([0-9]+)(?![0-9])(?![.,][0-9])(?=\s*(?:tokens\b|[.,;)]))/iu;
+
+type JsonObject = Record<string, unknown>;
+
+function isRecord(value: unknown): value is JsonObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Индекс закрывающей кавычки строки; null — строка оборвана. */
+function stringEnd(text: string, at: number): number | null {
+  let index = at + 1;
+  let escaped = false;
+  while (index < text.length) {
+    const char = text[index]!;
+    if (escaped) {
+      escaped = false;
+      index += 1;
+      continue;
+    }
+    if (char === '\\') {
+      escaped = true;
+      index += 1;
+      continue;
+    }
+    if (char === '"') return index;
+    index += 1;
+  }
+  return null;
+}
+
+/**
+ * Начало массива `previous_errors` вне строк. Упоминание ключа внутри message или другого
+ * значения строкой не считается и права резать JSON не даёт.
+ */
+function previousErrorsArrayAt(json: string): number | null {
+  let index = 0;
+  while (index < json.length) {
+    if (json[index] !== '"') {
+      index += 1;
+      continue;
+    }
+    const end = stringEnd(json, index);
+    if (end === null) return null;
+    const key = json.slice(index + 1, end);
+    let cursor = end + 1;
+    while (/\s/u.test(json[cursor] ?? '')) cursor += 1;
+    if (key === 'previous_errors' && json[cursor] === ':') {
+      cursor += 1;
+      while (/\s/u.test(json[cursor] ?? '')) cursor += 1;
+      if (json[cursor] === '[') return cursor;
+    }
+    index = end + 1;
+  }
+  return null;
+}
+
+/** Массив `previous_errors` закрыт до конца текста: обрезка не в нём, восстановление запрещено. */
+function arrayCloses(json: string, at: number): boolean {
+  let index = at;
+  let depth = 0;
+  while (index < json.length) {
+    const char = json[index]!;
+    if (char === '"') {
+      const end = stringEnd(json, index);
+      if (end === null) return false;
+      index = end + 1;
+      continue;
+    }
+    if (char === '[') depth += 1;
+    else if (char === ']') {
+      depth -= 1;
+      if (depth === 0) return true;
+    }
+    index += 1;
+  }
+  return false;
+}
+
+/** Закрывающие скобки открытых объектов префикса; неожиданный массив — отказ. */
+function objectClosers(prefix: string): string | null {
+  const stack: string[] = [];
+  let index = 0;
+  while (index < prefix.length) {
+    const char = prefix[index]!;
+    if (char === '"') {
+      const end = stringEnd(prefix, index);
+      if (end === null) return null;
+      index = end + 1;
+      continue;
+    }
+    if (char === '{') stack.push('}');
+    else if (char === '[') return null;
+    else if (char === '}' || char === ']') {
+      if (stack.pop() !== char) return null;
+    }
+    index += 1;
+  }
+  return stack.reverse().join('');
+}
+
+function jsonEnvelope(text: string): JsonObject | null {
+  const prefix = /^Ошибка Pi:\s*402\s*/u.exec(text);
+  if (!prefix) return null;
+  const body = text.slice(prefix[0].length).trim();
+  try {
+    const value: unknown = JSON.parse(body);
+    return isRecord(value) ? value : null;
+  } catch {
+    const array = previousErrorsArrayAt(body);
+    if (array === null || arrayCloses(body, array)) return null;
+    const closers = objectClosers(body.slice(0, array));
+    if (closers === null) return null;
+    try {
+      const value: unknown = JSON.parse(`${body.slice(0, array)}[]${closers}`);
+      return isRecord(value) ? value : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+/** Источник лимита доказывается только прямыми метаданными, не историей прошлых ошибок. */
+function creditSource(envelope: JsonObject, error: JsonObject): boolean {
+  let found = false;
+  for (const metadata of [envelope.metadata, error.metadata]) {
+    if (!isRecord(metadata) || !('limit_source' in metadata)) continue;
+    if (metadata.limit_source !== 'openrouter_credits') return false;
+    found = true;
+  }
+  return found;
+}
+
+function countOf(message: string, pattern: RegExp): number | null {
+  const raw = pattern.exec(message)?.[1];
+  if (raw === undefined) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/**
+ * Отказ OpenRouter по кредитам. Числа берутся только из сообщения верхнего уровня;
+ * `metadata.previous_errors` — история, она не доказывает ни источник, ни лимиты.
+ */
+function piCreditRefusal(text: string): CreditLimits | null {
+  const envelope = jsonEnvelope(text);
+  if (!envelope) return null;
+  const error = envelope.error;
+  if (!isRecord(error)) return null;
+  if (error.type !== 'billing_error' || error.error_type !== 'payment_required') return null;
+  const message = error.message;
+  if (typeof message !== 'string' || !OPENROUTER_CREDIT_TEXT.test(message)) return null;
+  if (!creditSource(envelope, error)) return null;
+  return {
+    requested: countOf(message, REQUESTED_TOKENS),
+    covered: countOf(message, COVERED_TOKENS)
+  };
+}
+
 /** Без известного харнесса остаются только безошибочные признаки ошибки API. */
 function genericError(text: string): Found | null {
   const prefixed = /^([45]\d{2}):\s*API Error:/iu.exec(text);
@@ -230,6 +401,11 @@ function genericError(text: string): Found | null {
 export function providerApiError(text: string, provider: ProviderId | null = null): ProviderApiError | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
+  const limits = piCreditRefusal(trimmed);
+  if (limits) {
+    // Ссылку даёт только продукт: адрес из тела ошибки не становится действием.
+    return { provider: null, kind: 'openrouter_credits', status: 402, href: null, text, limits };
+  }
   const owner = provider ?? providerFromText(trimmed);
   let found: Found | null;
   // Регион важнее типа отказа: `provider.auth` у OpenCode и 403 у остальных значат не про вход.

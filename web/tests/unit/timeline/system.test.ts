@@ -517,6 +517,80 @@ describe('timeline/system api error', () => {
     });
   });
 
+  it('a Pi OpenRouter credit refusal names the provider and shows grouped limits', () => {
+    const text = `Ошибка Pi: 402 ${JSON.stringify({
+      error: {
+        message:
+          'This request requires more credits, or fewer max_tokens. You requested up to 64000 tokens, but can only afford 32000. To increase your limits, visit https://openrouter.ai/settings/credits.',
+        type: 'billing_error',
+        error_type: 'payment_required',
+        code: 402
+      },
+      metadata: { limit_source: 'openrouter_credits' }
+    })}`;
+    const view = apiErrorView({ kind: 'error', text }, { id: 'pi', provider: 'pi' });
+    expect(view).toMatchObject({
+      kind: 'api_error',
+      icon: 'warning',
+      title: 'OpenRouter: недостаточно кредитов для этого запроса',
+      tone: 'danger',
+      reason:
+        'Уменьшите maxTokens для этой модели или пополните баланс, затем отправьте сообщение снова. Если лимит уже изменён, проверьте, что сессия Pi использует новое значение.',
+      action: {
+        kind: 'link',
+        label: 'Баланс OpenRouter',
+        href: 'https://openrouter.ai/settings/credits',
+        external: true
+      },
+      foldLabel: 'Подробнее',
+      plain: true,
+      text
+    });
+    expect(view?.facts).toEqual([
+      { label: 'Запрошенный лимит ответа', value: '64 000 токенов' },
+      { label: 'По оценке OpenRouter хватит на', value: '32 000 токенов' }
+    ]);
+  });
+
+  it('shows an affordable count of zero instead of dropping it', () => {
+    const text = `Ошибка Pi: 402 ${JSON.stringify({
+      error: {
+        message:
+          'This request requires more credits, or fewer max_tokens. You requested up to 64000 tokens, but can only afford 0.',
+        type: 'billing_error',
+        error_type: 'payment_required',
+        code: 402
+      },
+      metadata: { limit_source: 'openrouter_credits' }
+    })}`;
+    const view = apiErrorView({ kind: 'error', text }, { id: 'pi', provider: 'pi' });
+    expect(view?.facts).toEqual([
+      { label: 'Запрошенный лимит ответа', value: '64 000 токенов' },
+      { label: 'По оценке OpenRouter хватит на', value: '0 токенов' }
+    ]);
+  });
+
+  it('unproven credit counts are left out and the payload link never wins', () => {
+    const text = `Ошибка Pi: 402 ${JSON.stringify({
+      error: {
+        message:
+          'This request requires more credits, or fewer max_tokens. Visit https://openrouter.ai.evil.example/settings/credits.',
+        type: 'billing_error',
+        error_type: 'payment_required',
+        code: 402
+      },
+      metadata: { limit_source: 'openrouter_credits' }
+    })}`;
+    const view = apiErrorView({ kind: 'error', text }, { id: 'pi', provider: 'pi' });
+    expect(view?.facts).toEqual([]);
+    expect(view?.action).toEqual({
+      kind: 'link',
+      label: 'Баланс OpenRouter',
+      href: 'https://openrouter.ai/settings/credits',
+      external: true
+    });
+  });
+
   it('a non provider error stays a notice inside the card', () => {
     for (const text of [
       'Ошибка Codex',

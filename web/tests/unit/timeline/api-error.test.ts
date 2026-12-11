@@ -225,6 +225,188 @@ describe('timeline/apiError links', () => {
   });
 });
 
+const CREDIT_MESSAGE =
+  'This request requires more credits, or fewer max_tokens. You requested up to 64000 tokens, but can only afford 32000. To increase your limits, visit https://openrouter.ai/settings/credits.';
+
+function creditEnvelope(
+  patch: {
+    message?: string;
+    type?: string;
+    errorType?: string;
+    metadata?: Record<string, unknown>;
+  } = {}
+): Record<string, unknown> {
+  return {
+    error: {
+      message: patch.message ?? CREDIT_MESSAGE,
+      type: patch.type ?? 'billing_error',
+      error_type: patch.errorType ?? 'payment_required',
+      code: 402
+    },
+    metadata: patch.metadata ?? { limit_source: 'openrouter_credits' }
+  };
+}
+
+function piError(payload: Record<string, unknown>): string {
+  return `Ошибка Pi: 402 ${JSON.stringify(payload)}`;
+}
+
+describe('timeline/apiError openrouter credits', () => {
+  it('a complete Pi refusal proves OpenRouter and keeps the authoritative limits', () => {
+    const text = piError(creditEnvelope());
+    expect(providerApiError(text, null)).toMatchObject({
+      provider: null,
+      kind: 'openrouter_credits',
+      status: 402,
+      href: null,
+      limits: { requested: 64000, covered: 32000 },
+      text
+    });
+  });
+
+  it('a historical refusal truncated inside previous_errors is recovered narrowly', () => {
+    const payload = creditEnvelope({
+      metadata: {
+        limit_source: 'openrouter_credits',
+        previous_errors: Array.from({ length: 80 }, (_, index) => ({
+          message: `This request requires more credits, or fewer max_tokens. You requested up to ${100000 + index} tokens, but can only afford ${1000 + index}.`
+        }))
+      }
+    });
+    const text = piError(payload).slice(0, 4096);
+    expect(text).toHaveLength(4096);
+    expect(() => JSON.parse(text.slice('Ошибка Pi: 402 '.length))).toThrow();
+    expect(providerApiError(text, null)).toMatchObject({
+      kind: 'openrouter_credits',
+      limits: { requested: 64000, covered: 32000 }
+    });
+  });
+
+  it('a complete previous_errors array does not make a broken envelope recoverable', () => {
+    const full = piError(
+      creditEnvelope({
+        metadata: {
+          limit_source: 'openrouter_credits',
+          previous_errors: [{ message: 'older refusal' }]
+        }
+      })
+    );
+    const broken = `${full.slice(0, -1)},"tail":`;
+    expect(providerApiError(broken, null)?.kind).not.toBe('openrouter_credits');
+  });
+
+  it('nested previous errors never supply the limits or the source', () => {
+    const nested = piError({
+      error: {
+        message: CREDIT_MESSAGE,
+        type: 'billing_error',
+        error_type: 'payment_required',
+        code: 402
+      },
+      metadata: {
+        limit_source: 'openrouter_credits',
+        previous_errors: [
+          creditEnvelope({
+            message:
+              'This request requires more credits, or fewer max_tokens. You requested up to 128000 tokens, but can only afford 8000.',
+            metadata: { limit_source: 'account_credits' }
+          })
+        ]
+      }
+    });
+    expect(providerApiError(nested, null)).toMatchObject({
+      kind: 'openrouter_credits',
+      limits: { requested: 64000, covered: 32000 }
+    });
+
+    const onlyNested = piError({
+      error: {
+        message: CREDIT_MESSAGE,
+        type: 'billing_error',
+        error_type: 'payment_required',
+        code: 402,
+        metadata: {
+          previous_errors: [{ metadata: { limit_source: 'openrouter_credits' } }]
+        }
+      }
+    });
+    expect(providerApiError(onlyNested, null)).toMatchObject({ kind: 'billing' });
+  });
+
+  it('reads an affordable count of zero as a fact, not as missing', () => {
+    const message =
+      'This request requires more credits, or fewer max_tokens. You requested up to 64000 tokens, but can only afford 0.';
+    expect(providerApiError(piError(creditEnvelope({ message })), null)).toMatchObject({
+      kind: 'openrouter_credits',
+      limits: { requested: 64000, covered: 0 }
+    });
+  });
+
+  it('does not promote an incomplete or malformed count', () => {
+    for (const message of [
+      'This request requires more credits, or fewer max_tokens. You requested up to 64000.5 tokens, but can only afford 32000.5.',
+      'This request requires more credits, or fewer max_tokens. You requested up to 64000abc tokens, but can only afford 32000abc.',
+      'This request requires more credits, or fewer max_tokens. You requested up to 6400'
+    ])
+      expect(providerApiError(piError(creditEnvelope({ message })), null), message).toMatchObject({
+        kind: 'openrouter_credits',
+        limits: { requested: null, covered: null }
+      });
+  });
+
+  it('does not promote an incomplete limit_source string', () => {
+    const full = piError(creditEnvelope());
+    const cut = full.indexOf('openrouter_credits') + 'openrouter_cred'.length;
+    const text = full.slice(0, cut);
+    expect(() => JSON.parse(text.slice('Ошибка Pi: 402 '.length))).toThrow();
+    expect(providerApiError(text, null)?.kind).not.toBe('openrouter_credits');
+  });
+
+  it('a quoted previous_errors key inside a message is not a structural array', () => {
+    const full = piError({
+      error: {
+        type: 'billing_error',
+        error_type: 'payment_required',
+        message: `${CREDIT_MESSAGE} fake "previous_errors": [`
+      }
+    });
+    const cut = full.indexOf('previous_errors') + 'previous_errors'.length;
+    const text = full.slice(0, cut);
+    expect(providerApiError(text, null)?.kind).not.toBe('openrouter_credits');
+  });
+
+  it('the action link is never the one from the error payload', () => {
+    const message = CREDIT_MESSAGE.replace(
+      'https://openrouter.ai/settings/credits',
+      'https://openrouter.ai.evil.example/settings/credits'
+    );
+    expect(providerApiError(piError(creditEnvelope({ message })), null)?.href).toBeNull();
+  });
+
+  it('a bare 402 or another provider is not an OpenRouter refusal', () => {
+    for (const text of [
+      'Ошибка Pi: 402 Payment required',
+      'Ошибка Pi: 402 {"error":{"message":"Payment required"}}'
+    ])
+      expect(providerApiError(text, null), text).toBeNull();
+    expect(providerApiError('402: API Error: Payment required', 'claude')?.kind).not.toBe(
+      'openrouter_credits'
+    );
+    expect(
+      providerApiError(
+        'Ошибка OpenCode (provider.budget-limit): 402 "limit_source":"openrouter_credits"',
+        'opencode'
+      )?.kind
+    ).not.toBe('openrouter_credits');
+    expect(
+      providerApiError(
+        piError(creditEnvelope({ metadata: { limit_source: 'account_credits' } })),
+        null
+      )
+    ).toMatchObject({ kind: 'billing' });
+  });
+});
+
 describe('timeline/apiError providerOf', () => {
   it('harness ids and providers of the worker map to the three providers', () => {
     expect(providerOf({ id: 'claude_code', provider: 'claude' })).toBe('claude');

@@ -391,6 +391,8 @@ function apiErrorTitle(error: ProviderApiError): string {
       return `${name}: организация отключена`;
     case 'billing':
       return `${name}: подписка не оплачена`;
+    case 'openrouter_credits':
+      return 'OpenRouter: недостаточно кредитов для этого запроса';
     case 'rate_limit':
       return `${name}: слишком много запросов`;
     case 'overloaded':
@@ -421,6 +423,8 @@ function apiErrorReason(error: ProviderApiError): string {
       return 'Провайдер отключил организацию или аккаунт. Вход заново не поможет: нужна апелляция у провайдера.';
     case 'billing':
       return 'Подписка или оплата приостановлены. Вход заново не поможет: продлите подписку у провайдера.';
+    case 'openrouter_credits':
+      return 'Уменьшите maxTokens для этой модели или пополните баланс, затем отправьте сообщение снова. Если лимит уже изменён, проверьте, что сессия Pi использует новое значение.';
     case 'rate_limit':
       return 'Провайдер ограничил частоту запросов. Повторите запрос позже.';
     case 'overloaded':
@@ -430,6 +434,12 @@ function apiErrorReason(error: ProviderApiError): string {
     default:
       return 'Провайдер отклонил запрос. Подробности — в тексте ошибки.';
   }
+}
+
+/** Группированное число токенов для фактов карточки. */
+function tokenCount(value: number | null | undefined): string | null {
+  if (value == null) return null;
+  return `${fmt.tokens(value)} ${fmt.plural(value, ['токен', 'токена', 'токенов'])}`;
 }
 
 /**
@@ -443,17 +453,37 @@ export function apiErrorView(
   if (block.kind !== 'error') return null;
   const error = providerApiError(block.text, providerOf(harness));
   if (!error) return null;
+  const facts: SystemFact[] = [];
+  if (error.kind === 'openrouter_credits' && error.limits) {
+    const requested = tokenCount(error.limits.requested);
+    if (requested) facts.push({ label: 'Запрошенный лимит ответа', value: requested });
+    const covered = tokenCount(error.limits.covered);
+    if (covered) facts.push({ label: 'По оценке OpenRouter хватит на', value: covered });
+  }
   return {
     kind: 'api_error',
     icon: 'warning',
     title: apiErrorTitle(error),
     tone: error.kind === 'rate_limit' || error.kind === 'overloaded' ? 'warning' : 'danger',
     reason: apiErrorReason(error),
-    facts: [],
+    facts,
     rows: [],
-    action: error.href
-      ? { kind: 'link', label: 'Открыть страницу провайдера', href: error.href, external: true }
-      : undefined,
+    action:
+      error.kind === 'openrouter_credits'
+        ? {
+            kind: 'link',
+            label: 'Баланс OpenRouter',
+            href: 'https://openrouter.ai/settings/credits',
+            external: true
+          }
+        : error.href
+          ? {
+              kind: 'link',
+              label: 'Открыть страницу провайдера',
+              href: error.href,
+              external: true
+            }
+          : undefined,
     foldLabel: 'Подробнее',
     plain: true,
     text: error.text

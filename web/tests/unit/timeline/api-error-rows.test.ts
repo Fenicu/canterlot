@@ -86,6 +86,34 @@ describe('timeline/rows api errors', () => {
     ]);
   });
 
+  it('a historical Pi credit refusal is one system row, also after a rebuild', () => {
+    const payload = {
+      error: {
+        message:
+          'This request requires more credits, or fewer max_tokens. You requested up to 64000 tokens, but can only afford 32000.',
+        type: 'billing_error',
+        error_type: 'payment_required',
+        code: 402
+      },
+      metadata: {
+        limit_source: 'openrouter_credits',
+        previous_errors: Array.from({ length: 80 }, () => ({
+          message: 'You requested up to 128000 tokens, but can only afford 8000.'
+        }))
+      }
+    };
+    const text = `Ошибка Pi: 402 ${JSON.stringify(payload)}`.slice(0, 4096);
+    const block = entry('e1', '1', 'error', text, 'run-1');
+    const harness = { id: 'pi', provider: 'pi' };
+    const cache = new RowsCache();
+    const first = cache.build([block], { now: NOW, harness }).rows;
+    expect(kinds(first)).toEqual(['system']);
+    expect(first.filter((row) => row.kind === 'system')).toHaveLength(1);
+    const rebuilt = cache.build([block], { now: NOW, harness }).rows;
+    expect(kinds(rebuilt)).toEqual(['system']);
+    expect(rebuilt.filter((row) => row.kind === 'system')).toHaveLength(1);
+  });
+
   it('the classifier follows the harness when the text does not name the provider', () => {
     const bare = entry('e1', '1', 'error', '401: Please run /login', 'run-1');
     expect(kinds(buildRows([bare], { now: NOW, harness: HARNESS }))).toEqual(['system']);
