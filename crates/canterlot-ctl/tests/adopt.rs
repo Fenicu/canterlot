@@ -219,6 +219,8 @@ struct World {
     rotate_notify_token_on_chmod: Option<Vec<u8>>,
     /// То же для ключа справочных данных: путь источника и новые байты.
     rotate_model_benchmarks_on_chmod: Option<(PathBuf, Vec<u8>)>,
+    /// Группа из `SupplementaryGroups=` нативного юнита, если тест её моделирует.
+    unit_supplementary_groups: String,
     /// Другая каноническая строка, подменяющая `hub/db.url` при `chown` — между ранней
     /// проверкой и подтверждением после смены группы.
     replace_db_url_on_chown: Option<String>,
@@ -265,6 +267,7 @@ impl World {
             rotate_cloud_key_on_chmod: None,
             rotate_notify_token_on_chmod: None,
             rotate_model_benchmarks_on_chmod: None,
+            unit_supplementary_groups: String::new(),
             replace_db_url_on_chown: None,
             physical_db_url_gid: None,
         }
@@ -641,6 +644,32 @@ impl World {
         (mode >> shift) & need == need
     }
 
+    /// Может ли служба с uid/gid нативной учётной записи обойти родителей и прочитать
+    /// файл. Владелец файла берётся из виртуальной карты фикстуры, родители — из
+    /// настоящих прав временного каталога.
+    fn service_can(&self, path: &Path) -> bool {
+        for parent in path.ancestors().skip(1) {
+            if parent == Path::new("/") {
+                break;
+            }
+            let Ok(meta) = fs::metadata(parent) else {
+                return false;
+            };
+            let mode = meta.permissions().mode();
+            let shift = if NATIVE_UID == meta.uid() {
+                6
+            } else if NATIVE_GID == meta.gid() {
+                3
+            } else {
+                0
+            };
+            if (mode >> shift) & 1 == 0 {
+                return false;
+            }
+        }
+        self.can(path, NATIVE_UID, NATIVE_GID, 0o4)
+    }
+
     fn stat(&mut self, cmd: &Cmd) -> Option<Output> {
         let format = cmd.args.get(1)?;
         let owner_of = |world: &World, path: &Path| {
@@ -685,6 +714,12 @@ impl World {
     fn systemctl(&mut self, cmd: &Cmd) -> Option<Output> {
         if has(cmd, &["show", "-p", "User"]) {
             return ok("canterlot\n");
+        }
+        if has(cmd, &["show", "-p", "Group"]) {
+            return ok("\n");
+        }
+        if has(cmd, &["show", "-p", "SupplementaryGroups"]) {
+            return ok(format!("{}\n", self.unit_supplementary_groups));
         }
         if has(cmd, &["show", "-p", "ActiveEnterTimestamp"]) {
             return ok(format!("{}\n", self.active_since));
@@ -807,6 +842,24 @@ impl World {
                 self.events.push(format!("native cannot read {path}"));
                 failed()
             };
+        }
+        if has(cmd, &["sha256sum"]) || has(cmd, &["stat", "-c", "%d:%i:%s"]) {
+            let path = Path::new(cmd.args.last()?);
+            if self.fail.contains("service_unreadable") || !self.service_can(path) {
+                self.events
+                    .push(format!("native cannot read {}", path.display()));
+                return failed();
+            }
+            if has(cmd, &["sha256sum"]) {
+                let bytes = fs::read(path).ok()?;
+                return ok(format!(
+                    "{}  {}\n",
+                    hex(&Sha256::digest(&bytes)),
+                    path.display()
+                ));
+            }
+            let meta = fs::metadata(path).ok()?;
+            return ok(format!("{}:{}:{}\n", meta.dev(), meta.ino(), meta.len()));
         }
         self.native_psql(cmd)
     }
@@ -1940,6 +1993,59 @@ async fn a_model_key_that_is_also_the_proxy_secret_is_refused_before_writes() {
         "the source secret was not changed"
     );
     assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_model_key_only_in_a_unit_group_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-unit-group-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().unit_supplementary_groups = "docker".into();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("SupplementaryGroups"), "{text}");
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn an_acl_denied_model_key_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-acl-denied-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    let status = std::process::Command::new("setfacl")
+        .args(["-m", "u::---", "--"])
+        .arg(&source)
+        .status();
+    if !status.is_ok_and(|status| status.success()) {
+        return; // Платформа без setfacl: проверка ACL не может быть честно выполнена.
+    }
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string().contains("native_model_benchmarks_key"),
+        "{err}"
+    );
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_model_key_unreadable_as_the_service_identity_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-service-denied-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().fail.insert("service_unreadable");
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string()
+            .contains("native_model_benchmarks_key_unreadable"),
+        "{err}"
+    );
+    assert!(!fx.model_benchmarks_copy().exists());
     assert!(fx.world().native_hub);
 }
 

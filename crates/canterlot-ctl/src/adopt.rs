@@ -1982,15 +1982,14 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// Снимок ключа справочных данных: та же проверка доступа, что и у ключа Gotify.
+    /// Снимок ключа справочных данных: байты и метаданные одного безопасного открытия,
+    /// затем та же точка читается под учётной записью службы. Совпадение inode, размера
+    /// и хеша доказывает, что служба прочитала именно проверенный файл.
     async fn read_native_model_benchmarks_key(
         &self,
         path: &Path,
     ) -> Result<native::CloudKey, CtlError> {
         use std::os::unix::fs::MetadataExt as _;
-        // Сначала один безопасный снимок: байты и метаданные относятся к одному
-        // открытому файлу. Затем доступ проверяется по этим метаданным, а не по
-        // повторному поиску имени.
         let (meta, key) = crate::cloud_key::read_native_snapshot(
             path,
             "[model_benchmarks].key_file",
@@ -1998,55 +1997,103 @@ impl Job<'_> {
         )?;
         native::validate_model_benchmarks_key(&key)?;
         let user = self.native_unit_user().await?;
-        if user != "root" {
-            let (uid, gid, groups) = self.native_user_ids(&user).await?;
-            if !file_mode_allows_read(
-                meta.mode() & 0o777,
-                meta.uid(),
-                meta.gid(),
-                uid,
-                gid,
-                &groups,
-            ) {
-                return Err(CtlError::Other(format!(
-                    "native_model_benchmarks_key_unreadable: [model_benchmarks].key_file {} is not readable by the native hub account {user}",
-                    path.display()
+        if user == "root" {
+            return Ok(key);
+        }
+        // Явные Group=/SupplementaryGroups= установщик не воспроизводит: не гадаем о
+        // доступе, а отказываем до записи.
+        for setting in ["Group", "SupplementaryGroups"] {
+            let out = run_ok(
+                self.runner,
+                "systemctl show unit groups",
+                cmd(
+                    "systemctl",
+                    &["show", "-p", setting, "--value", NATIVE_HUB_UNIT],
+                ),
+            )
+            .await?;
+            if !stdout(&out).trim().is_empty() {
+                return Err(CtlError::NativeConfigUnsupported(format!(
+                    "the native hub unit sets {setting}=; adopt cannot reproduce its file access for [model_benchmarks].key_file"
                 )));
             }
         }
-        Ok(key)
-    }
-
-    /// Числовые uid, gid и дополнительные группы учётной записи нативного юнита. Имена
-    /// не печатаются в ошибку, секрета в аргументах нет.
-    async fn native_user_ids(&self, user: &str) -> Result<(u32, u32, Vec<u32>), CtlError> {
-        let read = |flag: &str| {
-            let command = cmd("id", &[flag, user]);
-            async move {
-                let out = run_ok(self.runner, "id native user", command).await?;
-                Ok::<String, CtlError>(stdout(&out))
-            }
+        let read = || {
+            cmd(
+                "runuser",
+                &[
+                    "-u",
+                    &user,
+                    "--",
+                    "sha256sum",
+                    "--",
+                    &path.display().to_string(),
+                ],
+            )
         };
-        let uid: u32 = read("-u")
-            .await?
-            .trim()
+        let out = run_ok(self.runner, "runuser read model benchmarks key", read())
+            .await
+            .map_err(|err| {
+                CtlError::Other(format!(
+                    "native_model_benchmarks_key_unreadable: [model_benchmarks].key_file {} is not readable by the native hub account: {err}",
+                    path.display()
+                ))
+            })?;
+        let digest = stdout(&out);
+        let digest = digest.split_whitespace().next().unwrap_or_default();
+        let stat = run_ok(
+            self.runner,
+            "runuser stat model benchmarks key",
+            cmd(
+                "runuser",
+                &[
+                    "-u",
+                    &user,
+                    "--",
+                    "stat",
+                    "-c",
+                    "%d:%i:%s",
+                    "--",
+                    &path.display().to_string(),
+                ],
+            ),
+        )
+        .await
+        .map_err(|err| {
+            CtlError::Other(format!(
+                "native_model_benchmarks_key_unreadable: [model_benchmarks].key_file {} is not readable by the native hub account: {err}",
+                path.display()
+            ))
+        })?;
+        let stat = stdout(&stat);
+        let mut parts = stat.trim().split(':');
+        let (Some(device), Some(inode), Some(size), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(CtlError::BadOutput(
+                "runuser stat model benchmarks key".into(),
+            ));
+        };
+        let device: u64 = device
             .parse()
-            .map_err(|_| CtlError::BadOutput("id -u".into()))?;
-        let gid: u32 = read("-g")
-            .await?
-            .trim()
+            .map_err(|_| CtlError::BadOutput("runuser stat device".into()))?;
+        let inode: u64 = inode
             .parse()
-            .map_err(|_| CtlError::BadOutput("id -g".into()))?;
-        let groups = read("-G")
-            .await?
-            .split_whitespace()
-            .map(|group| {
-                group
-                    .parse::<u32>()
-                    .map_err(|_| CtlError::BadOutput("id -G".into()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((uid, gid, groups))
+            .map_err(|_| CtlError::BadOutput("runuser stat inode".into()))?;
+        let size: u64 = size
+            .parse()
+            .map_err(|_| CtlError::BadOutput("runuser stat size".into()))?;
+        if digest != key.digest()
+            || device != meta.dev()
+            || inode != meta.ino()
+            || size != meta.len()
+        {
+            return Err(CtlError::Other(format!(
+                "native_model_benchmarks_key_unreadable: [model_benchmarks].key_file {} changed or differs when read as the native hub account",
+                path.display()
+            )));
+        }
+        Ok(key)
     }
 
     async fn load_model_benchmarks_key(&mut self) -> Result<(), CtlError> {
@@ -4684,27 +4731,6 @@ fn extract_new_noclobber(archive: &Path, dest: &Path) -> Result<(), CtlError> {
     }
 }
 
-/// Может ли учётная запись с данными uid/gid и дополнительными группами прочитать
-/// обычный файл с такими правами. ACL и `Group=` юнита не моделируются: сомнительная
-/// раскладка отвергается, доступ не расширяется.
-fn file_mode_allows_read(
-    mode: u32,
-    owner_uid: u32,
-    owner_gid: u32,
-    uid: u32,
-    gid: u32,
-    groups: &[u32],
-) -> bool {
-    let bit = if uid == owner_uid {
-        0o400
-    } else if gid == owner_gid || groups.contains(&owner_gid) {
-        0o040
-    } else {
-        0o004
-    };
-    mode & bit != 0
-}
-
 impl Job<'_> {
     /// Существующий файл на месте копии секрета принимается только с записью о его
     /// создании или с записанным намерением. Проверка идёт до первой записи установщика.
@@ -5606,20 +5632,6 @@ fn staged_file<'a>(staged: &'a Staged, name: &str) -> Result<&'a Path, CtlError>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn file_mode_read_access_honours_owner_group_and_other() {
-        let readable = |mode, uid, gid, groups: &[u32]| {
-            file_mode_allows_read(mode, 1000, 2000, uid, gid, groups)
-        };
-        assert!(readable(0o400, 1000, 0, &[]));
-        assert!(!readable(0o040, 1000, 0, &[]));
-        assert!(readable(0o040, 3000, 2000, &[]));
-        assert!(readable(0o040, 3000, 4000, &[2000]));
-        assert!(!readable(0o040, 3000, 4000, &[]));
-        assert!(readable(0o004, 3000, 4000, &[]));
-        assert!(!readable(0o000, 1000, 2000, &[2000]));
-    }
 
     #[test]
     fn source_check_is_noninteractive_and_clears_libpq_environment() {
