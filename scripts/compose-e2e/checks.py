@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -164,6 +165,91 @@ def break_after_migrations(directory):
     write_sums(directory)
 
 
+def _require_plain_file(path, what):
+    """Только обычный файл без ссылок: `docker cp` мог принести симлинк образа."""
+    meta = Path(path).lstat()
+    check(stat.S_ISREG(meta.st_mode) and not stat.S_ISLNK(meta.st_mode),
+          f"{what} is not a regular file: {path}")
+    check(meta.st_nlink == 1, f"{what} is a hardlink: {path}")
+
+
+def extract_cli_locks(image, destination, *, name):
+    """Lock-файлы CLI из образа воркера выпуска, а не из mutable-тега.
+
+    Контейнер только создаётся и не запускается: из образа по неизменяемому id
+    копируются лишь манифест и перечисленные в нём lock-файлы. Каждый lock сверяется
+    с версией пакета из манифеста: в проекцию попадает только проверенный набор.
+    """
+    check(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None,
+          f"the worker image is not an immutable sha256 id: {image}")
+    destination = Path(destination)
+    container = f"aio-test-e2e-locks-{name}"
+    scratch = destination.parent / f".{destination.name}.cli-manifest.json"
+    d.run(["docker", "create", "--name", container, image])
+    try:
+        manifest = None
+        for path in ("/usr/share/canterlot/cli/cli-manifest.json",
+                     "/usr/share/canterlot/cli-manifest.json"):
+            if d.run(["docker", "cp", f"{container}:{path}", str(scratch)],
+                     check_status=False).returncode == 0:
+                _require_plain_file(scratch, f"image {image}: {path}")
+                try:
+                    manifest = json.loads(scratch.read_text())
+                except (OSError, ValueError) as error:
+                    raise Failure(f"image {image}: {path} is not a manifest: {error}") from error
+                break
+        check(manifest is not None, f"image {image} has no CLI manifest")
+        clis = manifest.get("clis") if isinstance(manifest, dict) else None
+        check(isinstance(clis, list) and clis, f"image {image} has no pinned CLIs")
+        entries = []
+        for cli in clis:
+            check(isinstance(cli, dict), f"image {image}: malformed CLI entry")
+            package, version, lock = cli.get("package"), cli.get("version"), cli.get("lock")
+            match = re.fullmatch(r"locks/([A-Za-z0-9._-]+)/package-lock\.json", lock or "")
+            check(match is not None and match.group(1) not in (".", ".."),
+                  f"image {image}: unexpected CLI lock path {lock!r}")
+            check(isinstance(package, str) and isinstance(version, str),
+                  f"image {image}: {lock} has no package and version in the manifest")
+            entries.append((match.group(1), lock, package, version))
+        if destination.exists():
+            check(destination.is_dir() and not destination.is_symlink()
+                  and not any(destination.iterdir()),
+                  f"the lock directory is not empty: {destination}")
+        else:
+            destination.mkdir(parents=True)
+        for directory, lock, package, version in entries:
+            target = destination / directory / "package-lock.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            d.run(["docker", "cp", f"{container}:/usr/share/canterlot/{lock}", str(target)])
+            _require_plain_file(target, f"image {image}: {lock}")
+            try:
+                pinned = json.loads(target.read_text())
+            except (OSError, ValueError) as error:
+                raise Failure(f"image {image}: {lock} is not a lock file: {error}") from error
+            entry = (pinned.get("packages") or {}).get(f"node_modules/{package}")
+            check(isinstance(entry, dict) and entry.get("version") == version,
+                  f"image {image}: {lock} does not pin {package} {version}")
+    finally:
+        d.run(["docker", "rm", "-f", container], check_status=False)
+        try:
+            scratch.unlink()
+        except FileNotFoundError:
+            pass
+    return destination
+
+
+def make_updater_inputs_readable(directory, inputs=None):
+    """Доступ updater'а к сгенерированным входам установки, без рекурсивного chmod.
+
+    Каталог получает traverse; файлы выпуска — 0644 (helper сохраняет режим при
+    замене), `.env` и оверлеи — чтение через ACL для uid 0, `.env` без группы и
+    «остальных». Ссылки и hardlink'и отвергаются, остальное не трогается.
+    """
+    if inputs is None:
+        return d.make_install_inputs_readable(directory)
+    return d.make_install_inputs_readable(directory, inputs)
+
+
 def image_version(images, name="hub"):
     data = json.loads(Path(images).read_text())
     image = (data.get(name) or {}).get("id")
@@ -244,6 +330,7 @@ class Context:
         self.registry_data = None
         self.published = {}
         self.created_tags = []
+        self._previous_locks = None
 
     def prepare(self):
         """Реестр npm, образы модели и заглушки — один раз перед первым стендом."""
@@ -257,14 +344,33 @@ class Context:
             done = d.run(["docker", "pull", POSTGRES_IMAGE], check_status=False, timeout=1800)
             check(done.returncode == 0,
                   f"cannot pull {POSTGRES_IMAGE}: {(done.stderr or done.stdout)[-500:]}")
-        subprocess.run([str(d.HERE / "npm-cache.sh"), "--cache", str(self.npm_cache),
-                        "--public", str(self.npm_registry)], check=True)
+        locks = [str(d.REPO / "cli/locks")]
+        if self.previous is not None:
+            locks.append(str(self.previous_cli_locks()))
+        args = [str(d.HERE / "npm-cache.sh"), "--cache", str(self.npm_cache)]
+        for lock in locks:
+            args += ["--locks", lock]
+        subprocess.run(args + ["--public", str(self.npm_registry)], check=True)
         ref = f"{SPEECH_REPO}:{d.DEFAULT_MODEL}"
         if d.image_present(ref) or d.run(["docker", "pull", ref], check_status=False, timeout=1800).returncode == 0:
             self.speech_ref = ref
         else:
             self.speech_reason = f"speech model image {ref} is not available"
         self._prepared = True
+
+    def previous_cli_locks(self):
+        """CLI прежнего выпуска: его воркер ставит именно свои закреплённые версии.
+
+        Набор берётся из образа прежнего воркера по неизменяемому id: tags меняются, а
+        lock-файлы кандидата не содержат архивов, которых у кандидата уже нет.
+        """
+        if self._previous_locks is None:
+            images = json.loads(Path(self.previous).read_text())
+            image = (images.get("worker") or {}).get("id")
+            check(image, f"no worker image id in {self.previous}")
+            self._previous_locks = extract_cli_locks(
+                image, self.work / "previous-cli", name=f"{self.run_id}-previous")
+        return self._previous_locks
 
     def scripts_dir(self):
         """Публичная копия серверных скриптов для mount в контейнеры от 65534."""

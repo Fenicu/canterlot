@@ -42,8 +42,10 @@
 # (release.sh добавляет их в --allow-skip: это первый выпуск с кнопкой).
 #
 # Нужны docker с compose, jq, python3, node (случаи обновления берут команды из
-# web/src/lib/updates/compose.ts) и espeak-ng для клипа диктовки. Случаи updater_* сами
-# поднимают реестр registry:2 на 127.0.0.1 и пушат в него образы кандидата.
+# web/src/lib/updates/compose.ts), espeak-ng для клипа диктовки и setfacl: без
+# DAC_OVERRIDE доступ updater'а к `.env` и оверлеям даётся ACL, а не режимом.
+# Случаи updater_* сами поднимают реестр registry:2 на 127.0.0.1 и пушат в него образы
+# кандидата.
 # Окружение:
 #   E2E_NPM_CACHE                     кэш локального реестра npm (/tmp/aio-test-npm-cache);
 #   CANTERLOT_E2E_SPEECH_MODEL_REPO   репозиторий образа модели диктовки, по умолчанию

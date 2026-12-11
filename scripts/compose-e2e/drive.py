@@ -15,6 +15,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -175,6 +176,73 @@ class Api:
         return status
 
 
+# Файлы выпуска, которые helper заменяет при обновлении и сохраняет им режим. 0644 —
+# как в настоящей установке: иначе новый updater не прочтёт их после замены.
+UPDATER_RELEASE_FILES = (
+    "compose.yaml",
+    "compose.grpc.yaml",
+    "compose.sandbox.yaml",
+    "compose.updater.yaml",
+)
+# Остальные сгенерированные входы: их helper не заменяет, доступ даётся ACL.
+UPDATER_INPUTS = (
+    *UPDATER_RELEASE_FILES,
+    "compose.override.yaml",
+    "e2e.test.yaml",
+    "e2e.updater.yaml",
+    "e2e.nospeech.yaml",
+)
+# `updater serve` работает от 0:980, а его проверка `docker compose config` — от 0:0:
+# обоим нужен fsuid 0. Права даются ACL на этот uid, а не режимом «остальных».
+UPDATER_UID = 0
+
+
+def _setfacl(path, *, permissions):
+    done = subprocess.run(
+        ["setfacl", "-m", f"u:{UPDATER_UID}:{permissions}", str(path)],
+        capture_output=True, text=True, env=clean_env())
+    if done.returncode != 0:
+        raise Failure(f"setfacl {path}: {(done.stderr or done.stdout).strip()}")
+
+
+def make_install_inputs_readable(directory, inputs=UPDATER_INPUTS):
+    """Даёт updater'у доступ к перечисленным входам установки, не трогая остальное.
+
+    Updater работает с `cap_drop: ALL`, то есть без DAC_OVERRIDE, и читает файлы как
+    «остальные»: под `umask 077` его собственный каталог установки недоступен. Каталог
+    получает traverse, файлы выпуска — 0644 (как в настоящей установке; helper при
+    замене сохраняет режим, поэтому новый updater прочтёт их и после обновления), а
+    остальные входы — чтение через ACL для uid 0. `.env` остаётся 0600: его читает
+    только тот же uid, не группа и не «остальные». Ссылки, hardlink'и и посторонние
+    записи отвергаются до любых изменений: ACL меняет inode, а не чужую цель.
+    """
+    root = Path(directory)
+    meta = root.lstat()
+    if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
+        raise Failure(f"install directory is not a plain directory: {root}")
+    for name in (".env", *inputs):
+        if name in ("", ".", "..") or Path(name).name != name:
+            raise Failure(f"unexpected install input name: {name!r}")
+        path = root / name
+        meta = path.lstat()
+        if stat.S_ISLNK(meta.st_mode) or not stat.S_ISREG(meta.st_mode):
+            raise Failure(f"install input is not a regular file: {path}")
+        if meta.st_nlink != 1:
+            raise Failure(f"install input is a hardlink: {path}")
+    _setfacl(root, permissions="rx")
+    for name in inputs:
+        path = root / name
+        if name in UPDATER_RELEASE_FILES:
+            os.chmod(path, 0o644)
+        else:
+            _setfacl(path, permissions="r")
+    env = root / ".env"
+    # Приватность не зависит от umask вызывающей оболочки. ACL ставится после chmod:
+    # chmod сбрасывает mask и обнулил бы выданное чтение.
+    os.chmod(env, 0o600)
+    _setfacl(env, permissions="r")
+
+
 class Stack:
     """Один compose-проект: файлы выпуска, `.env`, каталог проектов и сеанс владельца."""
 
@@ -235,6 +303,10 @@ class Stack:
             (self.dir / "owner-relative").mkdir(exist_ok=True)
             (self.dir / "owner-relative" / "owner.txt").write_text("install dir\n")
         self.write_env()
+        if self.updater:
+            # Обновлялка читает файлы установки без DAC_OVERRIDE: umask 077 оболочки
+            # оставил бы compose.yaml и .env недоступными, и версия была бы неизвестна.
+            make_install_inputs_readable(self.dir)
 
     def write_env(self):
         if self.updater:
