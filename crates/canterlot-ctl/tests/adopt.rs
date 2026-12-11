@@ -2044,9 +2044,12 @@ fn make_legacy_fence(fx: &Fixture, source: &Path) {
     fs::write(&hub_toml, text).unwrap();
     let compose_path = fx.layout.compose_dir().join("compose.yaml");
     let compose = fs::read_to_string(&compose_path).unwrap();
+    let anchor = "      - /etc/canterlot/hub:/etc/canterlot/hub:ro\n";
+    let mount = format!("      - \"{}:{}:ro\"\n", source.display(), source.display());
+    assert!(compose.contains(anchor), "{compose}");
     fs::write(
         &compose_path,
-        format!("{compose}# legacy mount {}\n", source.display()),
+        compose.replace(anchor, &format!("{anchor}{mount}")),
     )
     .unwrap();
 }
@@ -2185,6 +2188,159 @@ async fn repeats_at_awaiting_admit_do_not_compare_an_unpopulated_fingerprint() {
     assert_eq!(fx.world().dump_count, dumps);
     assert_eq!(fx.world().restore_count, restores);
     assert!(fx.world().compose_hub.is_some());
+}
+
+fn make_unmarked_no_notify(fx: &Fixture) {
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(rec.result.is_none(), "{rec:#?}");
+    rec.details.adopt.notify_token_layout_migrated = false;
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert_eq!(state.notify_token_file, None);
+    assert_eq!(state.notify_token_receipt, None);
+}
+
+async fn no_notify_at_awaiting() -> Fixture {
+    let fx = Fixture::new();
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "\n[notify.gotify]\nurl = \"https://gotify.example.com\"\ntoken_file = \"gotify.token\"\n",
+        "",
+    );
+    fs::write(&config, text).unwrap();
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    make_unmarked_no_notify(&fx);
+    fx
+}
+
+#[derive(Clone, Debug)]
+struct PrecommitState {
+    id: String,
+    phase: String,
+    traffic: Traffic,
+    maintenance: bool,
+    compose_hub: Option<String>,
+    caddy_up: bool,
+    events: Vec<String>,
+}
+
+fn precommit_state(fx: &Fixture) -> PrecommitState {
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.phase, "awaiting_admit", "{rec:#?}");
+    assert_eq!(rec.traffic, Traffic::Fenced);
+    assert!(!rec.details.adopt.committed, "{rec:#?}");
+    let world = fx.world();
+    assert!(world.maint(), "awaiting_admit is already under maintenance");
+    PrecommitState {
+        id: rec.id.to_string(),
+        phase: rec.phase,
+        traffic: rec.traffic,
+        maintenance: world.maint(),
+        compose_hub: world.compose_hub.clone(),
+        caddy_up: world.caddy_up,
+        events: world.events.clone(),
+    }
+}
+
+fn assert_refused_before_commit(fx: &Fixture, before: &PrecommitState, err: &CtlError) {
+    let text = err.to_string();
+    assert!(text.contains("notify_token_layout_indeterminate"), "{text}");
+    assert!(!text.contains("LEAKED_CONFIG_VALUE"), "{text}");
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(
+        rec.id.to_string(),
+        before.id,
+        "the same operation continues"
+    );
+    assert_eq!(rec.phase, before.phase);
+    assert_eq!(rec.traffic, before.traffic);
+    assert!(!rec.details.adopt.committed);
+    assert_eq!(fx.world().maint(), before.maintenance);
+    assert_eq!(fx.world().compose_hub, before.compose_hub);
+    assert_eq!(fx.world().caddy_up, before.caddy_up);
+    assert_eq!(fx.events(), before.events, "no mutations on refusal");
+    assert!(!fx.events().iter().any(|e| e.contains("public")));
+}
+
+async fn assert_abort_still_works(fx: &Fixture) {
+    let back = fx.run(AdoptPhase::Abort).await;
+    // Повреждённый fixture compose может оставить ручную уборку базы, но native
+    // установка обязана вернуться и обслуживание сняться: abort остаётся доступен.
+    assert!(
+        matches!(
+            back.record.result,
+            Some(OpResult::Aborted { .. } | OpResult::NeedsOwner { .. })
+        ),
+        "{back}"
+    );
+    assert!(fx.world().native_hub);
+    assert!(!fx.world().maint());
+}
+
+#[tokio::test]
+async fn a_no_notify_legacy_layout_without_hub_config_is_refused_before_commit() {
+    let fx = no_notify_at_awaiting().await;
+    fs::remove_file(fx.layout.hub_etc().join("hub.toml")).unwrap();
+    let before = precommit_state(&fx);
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert_refused_before_commit(&fx, &before, &err);
+    assert_abort_still_works(&fx).await;
+}
+
+#[tokio::test]
+async fn a_no_notify_legacy_layout_without_compose_is_refused_before_commit() {
+    let fx = no_notify_at_awaiting().await;
+    fs::remove_file(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    let before = precommit_state(&fx);
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert_refused_before_commit(&fx, &before, &err);
+    assert_abort_still_works(&fx).await;
+}
+
+#[tokio::test]
+async fn a_malformed_legacy_hub_config_does_not_leak_its_source() {
+    let fx = no_notify_at_awaiting().await;
+    fs::write(
+        fx.layout.hub_etc().join("hub.toml"),
+        "[notify.gotify]\nLEAKED_CONFIG_VALUE = \n",
+    )
+    .unwrap();
+    let before = precommit_state(&fx);
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert_refused_before_commit(&fx, &before, &err);
+    assert_abort_still_works(&fx).await;
+}
+
+#[tokio::test]
+async fn an_unexpected_legacy_compose_mount_is_refused_before_commit() {
+    let fx = no_notify_at_awaiting().await;
+    let compose_path = fx.layout.compose_dir().join("compose.yaml");
+    let compose = fs::read_to_string(&compose_path).unwrap();
+    let anchor = "      - /etc/canterlot/hub:/etc/canterlot/hub:ro\n";
+    assert!(compose.contains(anchor), "{compose}");
+    fs::write(
+        &compose_path,
+        compose.replace(
+            anchor,
+            &format!("{anchor}      - \"/srv/arbitrary-suffix:/run/arbitrary:ro\"\n"),
+        ),
+    )
+    .unwrap();
+    let before = precommit_state(&fx);
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert_refused_before_commit(&fx, &before, &err);
+    assert_abort_still_works(&fx).await;
+}
+
+#[tokio::test]
+async fn a_genuine_no_notify_legacy_layout_still_admits() {
+    let fx = no_notify_at_awaiting().await;
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(report.record.result, Some(OpResult::Done));
+    assert_eq!(fx.world().compose_hub.as_deref(), Some(VERSION));
+    assert!(!fx.layout.notify_token().exists());
 }
 
 #[tokio::test]

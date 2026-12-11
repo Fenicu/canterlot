@@ -836,64 +836,52 @@ impl Job<'_> {
             .ok_or_else(|| CtlError::Other("adopt record without a target version".into()))
     }
 
+    /// Отказ старой незавершённой раскладке до точки фиксации. Сообщение намеренно
+    /// не содержит ни путей, ни значений конфигурации, ни строк разбора TOML.
+    fn legacy_layout_refusal() -> CtlError {
+        CtlError::Other(
+            "notify_token_layout_indeterminate: the prepared layout of this old operation cannot be verified; run `sudo canterlot adopt abort` and start a new adopt".into(),
+        )
+    }
+
     /// Есть ли у незавершённой записи прежнее прямое монтирование ключа Gotify. Флаг
-    /// раскладки — основной признак; если нативный `hub.toml` уже недоступен или больше
-    /// не содержит Gotify, остаются записанное состояние установки и отрендеренные
-    /// файлы. Неопределённость до точки фиксации лучше отказа, чем публикация чужой
-    /// раскладки; после точки фиксации helper не вызывается.
+    /// раскладки — основной признак. Для записи без него известное поле состояния —
+    /// однозначное «да»; поддерживаемое отсутствие Gotify подтверждается только целым
+    /// набором файлов: корректный `hub.toml` без действующего `token_file` и base compose,
+    /// байт-в-байт совпадающий с текущим рендером для этого состояния и цели. Любое
+    /// расхождение до точки фиксации — отказ; после неё helper не вызывается.
     fn legacy_notify_token_layout(&self, rec: &OpRecord) -> Result<bool, CtlError> {
         if rec.details.adopt.notify_token_layout_migrated {
             return Ok(false);
         }
-        let mut state_seen = false;
-        if let Some(state) = InstallState::load(self.layout)? {
-            state_seen = true;
-            if state.notify_token_file.is_some() {
-                return Ok(true);
-            }
+        let state = InstallState::load(self.layout)
+            .map_err(|_| Self::legacy_layout_refusal())?
+            .ok_or_else(Self::legacy_layout_refusal)?;
+        if state.notify_token_file.is_some() {
+            return Ok(true);
+        }
+        if state.notify_token_receipt.is_some() {
+            return Err(Self::legacy_layout_refusal());
         }
         let hub = self.layout.hub_etc().join("hub.toml");
-        match std::fs::read_to_string(&hub) {
-            Ok(text) => {
-                let doc: toml::Table = toml::from_str(&text).map_err(|err| {
-                    CtlError::Other(format!(
-                        "notify_token_layout_indeterminate: {} is not valid TOML: {err}",
-                        hub.display()
-                    ))
-                })?;
-                let token = doc
-                    .get("notify")
-                    .and_then(|notify| notify.get("gotify"))
-                    .and_then(|gotify| gotify.get("token_file"))
-                    .and_then(toml::Value::as_str);
-                if token.is_some_and(|token| token != render::HUB_NOTIFY_TOKEN) {
-                    return Ok(true);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(CtlError::Other(format!(
-                    "notify_token_layout_indeterminate: {}: {err}",
-                    hub.display()
-                )));
-            }
+        let text = std::fs::read_to_string(&hub).map_err(|_| Self::legacy_layout_refusal())?;
+        let doc: toml::Table = toml::from_str(&text).map_err(|_| Self::legacy_layout_refusal())?;
+        match doc
+            .get("notify")
+            .and_then(|notify| notify.get("gotify"))
+            .and_then(|gotify| gotify.get("token_file"))
+            .and_then(toml::Value::as_str)
+        {
+            None => {}
+            Some(render::HUB_NOTIFY_TOKEN) => return Err(Self::legacy_layout_refusal()),
+            Some(_) => return Ok(true),
         }
         let compose_path = self.layout.compose_dir().join("compose.yaml");
-        match std::fs::read_to_string(&compose_path) {
-            Ok(text) if text.contains("gotify.token") => return Ok(true),
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(CtlError::Other(format!(
-                    "notify_token_layout_indeterminate: {}: {err}",
-                    compose_path.display()
-                )));
-            }
-        }
-        if !state_seen {
-            return Err(CtlError::Other(
-                "notify_token_layout_indeterminate: install.toml is missing, so the old notify token mount cannot be ruled out".into(),
-            ));
+        let actual =
+            std::fs::read_to_string(&compose_path).map_err(|_| Self::legacy_layout_refusal())?;
+        let expected = render::render_compose(&state, &self.target(rec)?);
+        if actual != expected {
+            return Err(Self::legacy_layout_refusal());
         }
         Ok(false)
     }
