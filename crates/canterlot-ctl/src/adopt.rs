@@ -2636,6 +2636,8 @@ impl Job<'_> {
         // Только старая запись с нативным монтированием ключа Gotify перерисовывает
         // файлы; новая подготовка уже написала их и здесь не трогает.
         self.migrate_notify_token_layout(rec).await?;
+        let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
+        self.verify_staged_hub_access(&state).await?;
         rec.traffic = Traffic::Fenced;
         self.checkpoint(rec)?;
         let result = async {
@@ -3698,6 +3700,7 @@ impl Job<'_> {
         }
         state.save(self.layout)?;
         self.chown_files(&state).await?;
+        self.verify_staged_hub_access(&state).await?;
         if native.db.source_password().is_none() {
             self.confirm_role_credential(&mut state, &credential_path)?;
             self.verify_staged_credential(rec)?;
@@ -4093,6 +4096,79 @@ impl Job<'_> {
         stdout(&out)
             .parse()
             .map_err(|_| CtlError::BadOutput("native database size".into()))
+    }
+
+    /// Проверяет, что смонтированный каталог конфигурации и файлы обойдёт и прочитает
+    /// служба хаба с её числовыми uid/gid. Владелец проверяется по фактическому stat,
+    /// а не по ожидаемому состоянию.
+    async fn verify_staged_hub_access(&self, state: &InstallState) -> Result<(), CtlError> {
+        let hub = self.layout.hub_etc();
+        let mut dirs = vec![hub.clone(), hub.join("tls")];
+        if let Some(dir) = &state.manifest_dir {
+            dirs.push(dir.clone());
+        }
+        for dir in dirs {
+            if !dir.exists() {
+                continue;
+            }
+            let (uid, gid, mode) = self.stat_uid_gid_mode(&dir).await?;
+            let shift = if state.hub_uid == uid {
+                6
+            } else if state.hub_gid == gid {
+                3
+            } else {
+                0
+            };
+            if (mode >> shift) & 1 == 0 {
+                return Err(CtlError::Other(format!(
+                    "prepared_config_unreadable: directory {} is uid {uid} gid {gid} mode {mode:o}; the hub service {}:{} cannot traverse it",
+                    dir.display(),
+                    state.hub_uid,
+                    state.hub_gid
+                )));
+            }
+        }
+        let mut files = vec![
+            hub.join("hub.toml"),
+            hub.join("db.url"),
+            hub.join("proxy.secret"),
+            hub.join("tls/hub.crt"),
+            hub.join("tls/hub.key"),
+        ];
+        if state.model_benchmarks_key_file.is_some() {
+            files.push(hub.join("hub-init.toml"));
+        }
+        if self.layout.notify_token().exists() {
+            files.push(self.layout.notify_token());
+        }
+        if let Some(key) = &state.model_benchmarks_key_file {
+            files.push(key.clone());
+        }
+        if let Some(manifest) = &state.manifest_dir {
+            files.push(manifest.join("installation.toml"));
+        }
+        for file in files {
+            if !file.exists() {
+                continue;
+            }
+            let (uid, gid, mode) = self.stat_uid_gid_mode(&file).await?;
+            let shift = if state.hub_uid == uid {
+                6
+            } else if state.hub_gid == gid {
+                3
+            } else {
+                0
+            };
+            if (mode >> shift) & 0o4 != 0o4 {
+                return Err(CtlError::Other(format!(
+                    "prepared_config_unreadable: file {} is uid {uid} gid {gid} mode {mode:o}; the hub service {}:{} cannot read it",
+                    file.display(),
+                    state.hub_uid,
+                    state.hub_gid
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn chown_files(&self, state: &InstallState) -> Result<(), CtlError> {

@@ -2050,6 +2050,41 @@ async fn a_model_key_unreadable_as_the_service_identity_is_refused() {
 }
 
 #[tokio::test]
+async fn a_restrictive_hub_config_directory_is_refused_before_the_window() {
+    let fx = Fixture::new();
+    let hub = fx.layout.hub_etc();
+    fs::create_dir_all(&hub).unwrap();
+    fs::set_permissions(&hub, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("prepared_config_unreadable"), "{text}");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+    assert!(
+        !fx.events()
+            .iter()
+            .any(|event| event.contains("systemctl stop"))
+    );
+}
+
+#[tokio::test]
+async fn a_restrictive_tls_directory_is_refused_before_the_window() {
+    let fx = Fixture::new();
+    let hub = fx.layout.hub_etc();
+    fs::create_dir_all(hub.join("tls")).unwrap();
+    fs::set_permissions(&hub, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(hub.join("tls"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("prepared_config_unreadable"), "{text}");
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
 async fn prepare_carries_a_root_owned_model_benchmarks_key_into_the_hub_only() {
     const KEY: &str = "synthetic-model-benchmarks-key";
     const URL: &str = "https://bench.example.com/api";
