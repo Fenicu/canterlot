@@ -2111,6 +2111,79 @@ async fn purge_preserves_unrecorded_files_in_the_hub_config_directory_after_remo
 }
 
 #[tokio::test]
+async fn purge_keeps_a_root_owned_directory_that_replaced_db_url() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let db = fx.layout.hub_etc().join("db.url");
+    fs::remove_file(&db).unwrap();
+    fs::create_dir(&db).unwrap();
+    write(&db.join("owner-backup"), b"owner data");
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&db), "{removed:?}");
+    assert!(db.join("owner-backup").is_file(), "owner data was deleted");
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == db || item.path == db.join("owner-backup")),
+        "{manual:?}"
+    );
+}
+
+#[tokio::test]
+async fn purge_keeps_an_uncreated_hub_init_toml() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let file = fx.layout.hub_etc().join("hub-init.toml");
+    write(&file, b"owner file");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&file), "{removed:?}");
+    assert_eq!(fs::read(&file).unwrap(), b"owner file");
+    assert!(manual.iter().any(|item| item.path == file), "{manual:?}");
+}
+
+#[tokio::test]
+async fn purge_keeps_a_nested_unrecorded_file_under_compose() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let nested = fx.layout.compose_dir().join("owner/data.txt");
+    write(&nested, b"owner nested data");
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&nested), "{removed:?}");
+    assert_eq!(fs::read(&nested).unwrap(), b"owner nested data");
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == nested || item.path == fx.layout.compose_dir()),
+        "{manual:?}"
+    );
+}
+
+#[tokio::test]
+async fn purge_keeps_a_receipted_model_key_marked_adopted() {
+    const KEY: &[u8] = b"synthetic-adopted-model-key";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.model_benchmarks_copy();
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.adopted_paths.push(staged.clone());
+    state.save(&fx.layout).unwrap();
+
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&staged), "{removed:?}");
+    assert_eq!(fs::read(&staged).unwrap(), KEY);
+    assert!(manual.iter().any(|item| item.path == staged), "{manual:?}");
+}
+
+#[tokio::test]
 async fn purge_preserves_unrecorded_files_next_to_the_model_key() {
     const KEY: &[u8] = b"synthetic-purge-model-dir-sibling";
     let fx = Fixture::new();
