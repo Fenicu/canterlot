@@ -31,9 +31,12 @@ pub const HUB_CLOUD_KEY: &str = "/etc/canterlot/cloud/key.json";
 /// Куда монтируется копия ключа Gotify: каталог конфигурации хаба уже доступен только
 /// службе `hub` и только на чтение. Исходный файл остаётся нативным и не публикуется.
 pub const HUB_NOTIFY_TOKEN: &str = "/etc/canterlot/hub/gotify.token";
-/// Куда монтируется копия ключа справочных данных Artificial Analysis: тот же каталог
-/// конфигурации хаба, который уже доступен только службе `hub` и только на чтение.
-pub const HUB_MODEL_BENCHMARKS_KEY: &str = "/etc/canterlot/hub/model-benchmarks.key";
+/// Куда монтируется копия ключа справочных данных Artificial Analysis: только файл,
+/// только в службу `hub`. Каталог установщика целиком никуда не монтируется.
+pub const HUB_MODEL_BENCHMARKS_KEY: &str = "/etc/canterlot/model-benchmarks/key";
+/// Конфигурация `hub-init`: та же, что у хаба, но без ключа справочных данных, чтобы
+/// одноразовый `init` не получал секрет и не искал несмонтированный файл.
+pub const HUB_INIT_CONFIG: &str = "/etc/canterlot/hub/hub-init.toml";
 pub const DEFAULT_GRPC_PORT: u16 = 7443;
 /// Порт, на котором внутренний Caddy в режиме `external` ждёт внешний прокси.
 pub const EXTERNAL_BACKEND_PORT: u16 = 8080;
@@ -151,20 +154,27 @@ fn hub_volumes(
     s: &InstallState,
     release: &str,
     manifest_rw: bool,
-    cloud_key: bool,
+    hub_secrets: bool,
 ) {
     let manifest = if manifest_rw { "" } else { ":ro" };
     let _ = write!(
         out,
         "    volumes:\n      - {release}:/opt/canterlot/hub/current:ro\n      - /etc/canterlot/hub:/etc/canterlot/hub:ro\n      - /etc/canterlot/manifest:/etc/canterlot/manifest{manifest}\n      - /var/lib/canterlot/hub:/var/lib/canterlot/hub\n"
     );
-    // Ключ облачных раннеров видит только служба `hub`: `hub-init` его не получает, а
-    // Caddy и postgres не монтируют ни каталог, ни файл.
-    if cloud_key && let Some(key) = &s.cloud_key_file {
+    // Ключи видит только служба `hub`: `hub-init` их не получает, а Caddy и postgres
+    // не монтируют ни каталоги, ни файлы.
+    if hub_secrets && let Some(key) = &s.cloud_key_file {
         let _ = writeln!(
             out,
             "      - {}",
             mount_scalar(key, Path::new(HUB_CLOUD_KEY), true)
+        );
+    }
+    if hub_secrets && let Some(key) = &s.model_benchmarks_key_file {
+        let _ = writeln!(
+            out,
+            "      - {}",
+            mount_scalar(key, Path::new(HUB_MODEL_BENCHMARKS_KEY), true)
         );
     }
     // Сокет диктовки живёт в каталоге службы, который пересоздаётся при её рестарте:
@@ -235,10 +245,15 @@ pub fn render_compose(s: &InstallState, v: &Version) -> String {
         publish(s.grpc_publish_ip, grpc_port(s), 7443)
     );
     // Отдельная служба для `init`: только ей манифест доступен на запись, `up` её не трогает.
+    let init_config = if s.model_benchmarks_key_file.is_some() {
+        HUB_INIT_CONFIG
+    } else {
+        HUB_CONFIG
+    };
     let _ = write!(
         out,
         "  hub-init:\n    image: {HUB_IMAGE}\n    profiles:\n      - init\n    user: {user}\n    command: {}\n    depends_on:\n      - postgres\n",
-        command(&[HUB_BIN, "init", "--config", HUB_CONFIG])
+        command(&[HUB_BIN, "init", "--config", init_config])
     );
     if let Some(gid) = s.speech_gid.filter(|gid| *gid != s.hub_gid) {
         let _ = write!(out, "    group_add:\n      - \"{gid}\"\n");

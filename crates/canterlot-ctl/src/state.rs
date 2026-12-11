@@ -156,6 +156,51 @@ impl CloudKeyReceipt {
     }
 }
 
+/// Намерение опубликовать копию секрета: временный файл уже получил владельца, права и
+/// проверенные байты, но имя ещё не видно. Запись операции хранит его до подтверждения,
+/// чтобы сбой между переименованием и receipt не оставил чужой файл без доказательства.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StagedSecretIntent {
+    pub path: PathBuf,
+    pub temp: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub sha256: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+impl StagedSecretIntent {
+    pub fn of(path: PathBuf, temp: PathBuf, meta: &std::fs::Metadata, sha256: String) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            path,
+            temp,
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            sha256,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode() & 0o777,
+        }
+    }
+
+    /// Имя может быть опубликовано, а ctime/mtime — измениться; владелец и группа
+    /// проверяются отдельно по ожидаемым uid/gid. Совпадение устройства, inode, размера
+    /// и хеша доказывает тот же файл.
+    pub fn matches(&self, meta: &std::fs::Metadata, sha256: &str) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.is_file()
+            && meta.dev() == self.device
+            && meta.ino() == self.inode
+            && meta.len() == self.size
+            && sha256 == self.sha256
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InstallState {
     pub format: u32,
@@ -211,6 +256,15 @@ pub struct InstallState {
     /// Analysis: без него существующий файл не перезаписывается и не удаляется.
     #[serde(default)]
     pub model_benchmarks_key_receipt: Option<CloudKeyReceipt>,
+    /// Копия ключа справочных данных Artificial Analysis, принятая из нативной
+    /// установки. Лежит в отдельном каталоге установщика и монтируется файлом только
+    /// службе `hub`, на чтение.
+    #[serde(default)]
+    pub model_benchmarks_key_file: Option<PathBuf>,
+    /// Каталог копии ключа справочных данных создан этой установкой: только его пустым
+    /// может убрать очистка; чужой или неустановленный каталог не удаляется.
+    #[serde(default)]
+    pub model_benchmarks_key_dir_created: bool,
     /// Копия ключа облачных раннеров, принятая из нативной установки. Лежит в личном
     /// каталоге установщика и монтируется только хабу, на чтение. Сам по себе путь не
     /// доказывает создание: доказательство — `cloud_key_receipt`.
@@ -377,6 +431,8 @@ mod tests {
         assert_eq!(state.notify_token_file, None);
         assert_eq!(state.notify_token_receipt, None);
         assert_eq!(state.model_benchmarks_key_receipt, None);
+        assert_eq!(state.model_benchmarks_key_file, None);
+        assert!(!state.model_benchmarks_key_dir_created);
         assert!(state.adopted_paths.is_empty());
     }
 

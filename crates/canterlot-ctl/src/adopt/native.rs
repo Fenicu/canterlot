@@ -817,6 +817,21 @@ pub fn read_at(
     let cloud_key = cloud_key_from_doc(layout, config_dir, &doc, &attachments, &geoip)?;
     let model_benchmarks_key =
         model_benchmarks_key_from_doc(layout, config_dir, &doc, &attachments, &geoip)?;
+    // Ранний снимок даёт отпечатку содержимое и заранее отвергает негодный файл. Доступ
+    // учётной записи службы проверяется позже по метаданным отдельного безопасного
+    // открытия в prepare; этот снимок для решения о доступе не используется.
+    let model_benchmarks_key_snapshot = match &model_benchmarks_key {
+        Some(path) => {
+            let (_, key) = crate::cloud_key::read_native_snapshot(
+                path,
+                "[model_benchmarks].key_file",
+                "native_model_benchmarks_key",
+            )?;
+            validate_model_benchmarks_key(&key)?;
+            Some(key)
+        }
+        None => None,
+    };
 
     let notify_token = match table(&doc, "notify")?.and_then(|n| n.get("gotify")) {
         Some(toml::Value::Table(t)) => opt_str(t, "token_file", "[notify.gotify].token_file")?
@@ -957,7 +972,7 @@ pub fn read_at(
         notify_token_snapshot: None,
         cloud_key,
         model_benchmarks_key,
-        model_benchmarks_key_snapshot: None,
+        model_benchmarks_key_snapshot,
         speech_socket,
         origin,
         rp_id,
@@ -1091,22 +1106,6 @@ pub(crate) fn validate_model_benchmarks_key(key: &CloudKey) -> Result<(), CtlErr
     Ok(())
 }
 
-/// Безопасный снимок ключа справочных данных после проверки доступа и метаданных.
-pub(crate) fn read_model_benchmarks_key_expected(
-    path: &Path,
-    expected: &crate::state::CloudKeyReceipt,
-) -> Result<CloudKey, CtlError> {
-    let key = crate::cloud_key::read_installed_named(
-        path,
-        "[model_benchmarks].key_file",
-        Some(expected),
-        "native_model_benchmarks_key",
-    )
-    .map(|(_, key)| key)?;
-    validate_model_benchmarks_key(&key)?;
-    Ok(key)
-}
-
 /// Нативная настройка не должна совпадать с областью, которую `prepare`, окно, возврат
 /// или очистка создают, меняют либо удаляют: копия или смена прав задела бы сам источник.
 /// Проверяются и лексический путь, и канонический, если область уже существует.
@@ -1196,7 +1195,24 @@ fn endpoint_from_listen(
 /// Итог записи нового `hub.toml` для контейнера: нативная конфигурация с путями раскладки.
 /// Всё, что перенос не меняет, сохраняется как есть.
 pub fn render_hub_toml(native: &NativeInstall, v: &Version) -> String {
+    render_hub_toml_with(native, v, true)
+}
+
+/// Конфигурация одноразового `hub-init`: без ключа справочных данных. Сам ключ
+/// смонтирован только службе `hub`, а `init` не должен искать отсутствующий файл.
+pub fn render_hub_init_toml(native: &NativeInstall, v: &Version) -> String {
+    render_hub_toml_with(native, v, false)
+}
+
+fn render_hub_toml_with(
+    native: &NativeInstall,
+    v: &Version,
+    include_model_benchmarks: bool,
+) -> String {
     let mut doc = native.doc.clone();
+    if !include_model_benchmarks {
+        doc.remove("model_benchmarks");
+    }
     fn set_str(doc: &mut toml::Table, key: &str, value: &str) {
         doc.insert(key.into(), toml::Value::String(value.into()));
     }
@@ -1273,10 +1289,10 @@ pub fn render_hub_toml(native: &NativeInstall, v: &Version) -> String {
             toml::Value::String(crate::render::HUB_CLOUD_KEY.into()),
         );
     }
-    // Копия ключа справочных данных лежит в каталоге конфигурации хаба, который уже
-    // смонтирован только службе `hub` и только на чтение. Остальные настройки таблицы
+    // Копия ключа справочных данных лежит в отдельном каталоге установщика и
+    // монтируется файлом только службе `hub`. Остальные настройки таблицы
     // (`refresh_hours`, `url`) сохраняются как есть.
-    if native.model_benchmarks_key.is_some() {
+    if include_model_benchmarks && native.model_benchmarks_key.is_some() {
         let benchmarks = doc
             .entry("model_benchmarks")
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
@@ -2401,7 +2417,7 @@ url = "https://bench.example.com/api"
         let doc: toml::Table = toml::from_str(&rendered).unwrap();
         assert_eq!(
             doc["model_benchmarks"]["key_file"].as_str(),
-            Some("/etc/canterlot/hub/model-benchmarks.key")
+            Some("/etc/canterlot/model-benchmarks/key")
         );
         assert_eq!(
             doc["model_benchmarks"]["refresh_hours"].as_integer(),
@@ -2419,6 +2435,30 @@ url = "https://bench.example.com/api"
             !rendered.contains(&root.join("etc/canterlot/bench.key").display().to_string()),
             "the native key path leaked into hub.toml"
         );
+        let init: toml::Table = toml::from_str(&render_hub_init_toml(
+            &got,
+            &Version::parse("2.0.0").unwrap(),
+        ))
+        .unwrap();
+        assert!(init.get("model_benchmarks").is_none());
+        assert_eq!(init["limits"]["weekly_reserve_pct"].as_integer(), Some(95));
+    }
+
+    #[test]
+    fn fingerprint_covers_the_model_benchmarks_key_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let key = root.join("etc/canterlot/bench.key");
+        write(&key, "synthetic-benchmark-one\n");
+        let text = fs::read_to_string(&config).unwrap()
+            + "\n[model_benchmarks]\nkey_file = \"bench.key\"\n";
+        fs::write(&config, text).unwrap();
+
+        let first = read(&layout(root)).unwrap().fingerprint();
+        write(&key, "synthetic-benchmark-two\n");
+        let second = read(&layout(root)).unwrap().fingerprint();
+        assert_ne!(first, second);
     }
 
     #[test]

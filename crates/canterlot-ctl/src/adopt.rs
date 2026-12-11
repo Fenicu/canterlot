@@ -44,7 +44,9 @@ use crate::{
     render::{self, EXTERNAL_BACKEND_PORT},
     runner::{Cmd, Runner},
     stack::{cmd, compose, psql, run_ok, stdout},
-    state::{self, CloudKeyReceipt, Components, DbRoleCredential, InstallState},
+    state::{
+        self, CloudKeyReceipt, Components, DbRoleCredential, InstallState, StagedSecretIntent,
+    },
     web,
 };
 
@@ -420,6 +422,11 @@ fn state_from_native(layout: &Layout, native: &NativeInstall) -> InstallState {
         notify_token_file: None,
         notify_token_receipt: None,
         model_benchmarks_key_receipt: None,
+        model_benchmarks_key_file: native
+            .model_benchmarks_key
+            .as_ref()
+            .map(|_| layout.model_benchmarks_key()),
+        model_benchmarks_key_dir_created: false,
         cloud_key_file: native.cloud_key.as_ref().map(|_| layout.cloud_key()),
         cloud_key_receipt: None,
         cloud_key_dir_created: false,
@@ -451,6 +458,7 @@ fn refreshed_state(
     // на повторе: иначе существующий файл считался бы чужим.
     state.notify_token_receipt = existing.notify_token_receipt.clone();
     state.model_benchmarks_key_receipt = existing.model_benchmarks_key_receipt.clone();
+    state.model_benchmarks_key_dir_created = existing.model_benchmarks_key_dir_created;
     state.db_role_credential = existing.db_role_credential.clone();
     state
 }
@@ -1679,94 +1687,6 @@ impl Job<'_> {
         Ok(false)
     }
 
-    fn legacy_model_benchmarks_layout_refusal() -> CtlError {
-        CtlError::Other(
-            "model_benchmarks_layout_indeterminate: the prepared layout of this old operation cannot be verified; run `sudo canterlot adopt abort` and start a new adopt".into(),
-        )
-    }
-
-    /// Есть ли у незавершённой записи нативный путь ключа справочных данных в
-    /// `hub.toml`. Отсутствие таблицы и уже переписанный путь — не старая раскладка.
-    /// Пропавший или нечитаемый файл сам по себе не признак ключа: запись могла жить
-    /// ещё до появления настройки. Если же установка помнит созданную копию, такая
-    /// неоднозначность не угадывается.
-    fn legacy_model_benchmarks_layout(&self, rec: &OpRecord) -> Result<bool, CtlError> {
-        if rec.details.adopt.model_benchmarks_layout_migrated {
-            return Ok(false);
-        }
-        let recorded = self.model_benchmarks_key_receipt(rec).is_some();
-        let hub = self.layout.hub_etc().join("hub.toml");
-        let text = match std::fs::read_to_string(&hub) {
-            Ok(text) => text,
-            Err(_) if recorded => return Err(Self::legacy_model_benchmarks_layout_refusal()),
-            Err(_) => return Ok(false),
-        };
-        let doc: toml::Table = match toml::from_str(&text) {
-            Ok(doc) => doc,
-            Err(_) if recorded => return Err(Self::legacy_model_benchmarks_layout_refusal()),
-            Err(_) => return Ok(false),
-        };
-        match doc
-            .get("model_benchmarks")
-            .and_then(|benchmarks| benchmarks.get("key_file"))
-            .and_then(toml::Value::as_str)
-        {
-            None if recorded => Err(Self::legacy_model_benchmarks_layout_refusal()),
-            None => Ok(false),
-            Some(render::HUB_MODEL_BENCHMARKS_KEY) => Ok(false),
-            Some(_) => Ok(true),
-        }
-    }
-
-    /// Один раз перерисовывает `hub.toml` для записи прежней версии, где ключ
-    /// справочных данных остался нативным путём. Вызывается только на фазе `fence`,
-    /// до обслуживания и остановки нативного хаба; после неё такая запись только
-    /// возвращается.
-    async fn migrate_model_benchmarks_layout(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
-        if rec.details.adopt.model_benchmarks_layout_migrated {
-            return Ok(());
-        }
-        if !self.legacy_model_benchmarks_layout(rec)? {
-            rec.details.adopt.model_benchmarks_layout_migrated = true;
-            return self.checkpoint(rec);
-        }
-        let native = self.require_native(rec)?;
-        let target = self.target(rec)?;
-        if let Some(key) = native.model_benchmarks_key_snapshot.as_ref() {
-            self.stage_model_benchmarks_key(rec, key).await?;
-            self.persist_model_benchmarks_key_receipt(rec)?;
-        } else if native.model_benchmarks_key.is_some() {
-            return Err(CtlError::Other(
-                "[model_benchmarks].key_file has no verified snapshot; run `sudo canterlot adopt abort` and start a new adopt"
-                    .into(),
-            ));
-        } else {
-            self.retire_model_benchmarks_key(rec)?;
-        }
-        let hub = self.layout.hub_etc().join("hub.toml");
-        fsx::write_atomic_mode(
-            &hub,
-            native::render_hub_toml(native, &target).as_bytes(),
-            0o640,
-        )?;
-        install::chown(
-            self.runner,
-            &format!("0:{}", self.state.hub_gid),
-            std::slice::from_ref(&hub),
-        )
-        .await?;
-        let (owner, gid, mode) = self.stat_owner_gid_mode(&hub).await?;
-        if owner != "root" || gid != self.state.hub_gid || mode & 0o777 != 0o640 {
-            return Err(CtlError::Other(format!(
-                "model_benchmarks_layout_unsafe: {} is {owner}:{gid} {mode:o}, not root:{} 0640; the hub container could not read its config",
-                hub.display(),
-                self.state.hub_gid
-            )));
-        }
-        rec.details.adopt.model_benchmarks_layout_migrated = true;
-        self.checkpoint(rec)
-    }
-
     async fn drive(&self, rec: &mut OpRecord, phase: AdoptPhase) -> Result<(), CtlError> {
         // Подготовка уже записана: команда только подтверждает это, окно — отдельным
         // шагом. У записи прежней версии доказательства выпуска нет, поэтому до окна
@@ -1783,17 +1703,6 @@ impl Job<'_> {
         {
             return Err(CtlError::Other(format!(
                 "notify_token_layout_legacy: operation {} began before the notify token copy layout and is already past `fence`; run `sudo canterlot adopt abort` and start a new adopt",
-                rec.id
-            )));
-        }
-        // Та же граница для ключа справочных данных: после простоя раскладку не
-        // перерисовываем, а только возвращаемся.
-        if !rec.details.adopt.committed
-            && !matches!(rec.phase.as_str(), "begin" | "prepare" | "fence")
-            && self.legacy_model_benchmarks_layout(rec)?
-        {
-            return Err(CtlError::Other(format!(
-                "model_benchmarks_layout_legacy: operation {} began before the model benchmarks key copy layout and is already past `fence`; run `sudo canterlot adopt abort` and start a new adopt",
                 rec.id
             )));
         }
@@ -2078,33 +1987,66 @@ impl Job<'_> {
         &self,
         path: &Path,
     ) -> Result<native::CloudKey, CtlError> {
-        let before = match std::fs::symlink_metadata(path) {
-            Err(err) => {
-                return Err(CtlError::Other(format!(
-                    "native_model_benchmarks_key_unreadable: {}: {err}",
-                    path.display()
-                )));
-            }
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-                return Err(CtlError::NativeConfigUnsupported(format!(
-                    "[model_benchmarks].key_file = {} is not a regular file; adopt copies only a regular file",
-                    path.display()
-                )));
-            }
-            Ok(meta) => meta,
-        };
-        let expected = CloudKeyReceipt::of(&before, String::new());
+        use std::os::unix::fs::MetadataExt as _;
+        // Сначала один безопасный снимок: байты и метаданные относятся к одному
+        // открытому файлу. Затем доступ проверяется по этим метаданным, а не по
+        // повторному поиску имени.
+        let (meta, key) = crate::cloud_key::read_native_snapshot(
+            path,
+            "[model_benchmarks].key_file",
+            "native_model_benchmarks_key",
+        )?;
+        native::validate_model_benchmarks_key(&key)?;
         let user = self.native_unit_user().await?;
-        run_ok(
-            self.runner,
-            "runuser test -r model benchmarks key",
-            cmd(
-                "runuser",
-                &["-u", &user, "--", "test", "-r", &path.display().to_string()],
-            ),
-        )
-        .await?;
-        native::read_model_benchmarks_key_expected(path, &expected)
+        if user != "root" {
+            let (uid, gid, groups) = self.native_user_ids(&user).await?;
+            if !file_mode_allows_read(
+                meta.mode() & 0o777,
+                meta.uid(),
+                meta.gid(),
+                uid,
+                gid,
+                &groups,
+            ) {
+                return Err(CtlError::Other(format!(
+                    "native_model_benchmarks_key_unreadable: [model_benchmarks].key_file {} is not readable by the native hub account {user}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(key)
+    }
+
+    /// Числовые uid, gid и дополнительные группы учётной записи нативного юнита. Имена
+    /// не печатаются в ошибку, секрета в аргументах нет.
+    async fn native_user_ids(&self, user: &str) -> Result<(u32, u32, Vec<u32>), CtlError> {
+        let read = |flag: &str| {
+            let command = cmd("id", &[flag, user]);
+            async move {
+                let out = run_ok(self.runner, "id native user", command).await?;
+                Ok::<String, CtlError>(stdout(&out))
+            }
+        };
+        let uid: u32 = read("-u")
+            .await?
+            .trim()
+            .parse()
+            .map_err(|_| CtlError::BadOutput("id -u".into()))?;
+        let gid: u32 = read("-g")
+            .await?
+            .trim()
+            .parse()
+            .map_err(|_| CtlError::BadOutput("id -g".into()))?;
+        let groups = read("-G")
+            .await?
+            .split_whitespace()
+            .map(|group| {
+                group
+                    .parse::<u32>()
+                    .map_err(|_| CtlError::BadOutput("id -G".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((uid, gid, groups))
     }
 
     async fn load_model_benchmarks_key(&mut self) -> Result<(), CtlError> {
@@ -2178,6 +2120,35 @@ impl Job<'_> {
         let mode =
             u32::from_str_radix(mode, 8).map_err(|_| CtlError::BadOutput("stat mode".into()))?;
         Ok((owner.to_owned(), gid, mode))
+    }
+
+    /// Числовые uid, gid и права: по ним проверяется, что контейнер прочитает файл.
+    async fn stat_uid_gid_mode(&self, path: &Path) -> Result<(u32, u32, u32), CtlError> {
+        let out = run_ok(
+            self.runner,
+            "stat uid gid mode",
+            cmd(
+                "stat",
+                &["-c", "%u:%g:%a", "--", &path.display().to_string()],
+            ),
+        )
+        .await?;
+        let text = stdout(&out);
+        let mut parts = text.split(':');
+        let (Some(uid), Some(gid), Some(mode), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(CtlError::BadOutput("stat uid gid mode".into()));
+        };
+        let uid = uid
+            .parse()
+            .map_err(|_| CtlError::BadOutput("stat uid".into()))?;
+        let gid = gid
+            .parse()
+            .map_err(|_| CtlError::BadOutput("stat gid".into()))?;
+        let mode =
+            u32::from_str_radix(mode, 8).map_err(|_| CtlError::BadOutput("stat mode".into()))?;
+        Ok((uid, gid, mode))
     }
 
     /// Проверка перед фазами, где остаток окна уже опирается на снятый дамп.
@@ -2615,9 +2586,6 @@ impl Job<'_> {
         } else {
             self.retire_model_benchmarks_key(rec)?;
         }
-        // Только старая запись с нативным путём ключа справочных данных перерисовывает
-        // `hub.toml`; новая подготовка уже написала его и здесь не трогает.
-        self.migrate_model_benchmarks_layout(rec).await?;
         // Только старая запись с нативным монтированием ключа Gotify перерисовывает
         // файлы; новая подготовка уже написала их и здесь не трогает.
         self.migrate_notify_token_layout(rec).await?;
@@ -3408,17 +3376,27 @@ impl Job<'_> {
         // Gotify не требует доверенного каталога и работает на service-owned pilot.
         let notify_residue = native.notify_token.is_some()
             || path_exists_no_follow(&self.layout.notify_token())
-            || self.notify_token_receipt(rec).is_some();
+            || self.notify_token_receipt(rec).is_some()
+            || rec
+                .details
+                .adopt
+                .pending_hub_copies
+                .contains_key("notify_token_destination");
         if notify_residue {
-            self.check_notify_token_destination(rec)?;
+            self.check_notify_token_destination(rec).await?;
         }
         // Тот же порядок для ключа справочных данных: чужой файл на месте копии и
         // недоверенные родители называются до первой записи установщика.
         let benchmarks_residue = native.model_benchmarks_key.is_some()
             || path_exists_no_follow(&self.layout.model_benchmarks_key())
-            || self.model_benchmarks_key_receipt(rec).is_some();
+            || self.model_benchmarks_key_receipt(rec).is_some()
+            || rec
+                .details
+                .adopt
+                .pending_hub_copies
+                .contains_key("model_benchmarks_key_destination");
         if benchmarks_residue {
-            self.check_model_benchmarks_key_destination(rec)?;
+            self.check_model_benchmarks_key_destination(rec).await?;
         }
         // Нативный хаб читает ключ под своей учётной записью. Root-доступа мало: после
         // abort юнит должен подняться с тем же доступом, поэтому проверка идёт до записи.
@@ -3444,6 +3422,15 @@ impl Job<'_> {
             // чужой /etc/canterlot или негодный каталог не должны привести к частичной
             // подготовке. Создание каталога делает stage уже после этой проверки.
             crate::cloud_key::verify_storage(self.layout)?;
+        }
+        // Каталог копии ключа справочных данных проверяется до первой записи; создаёт
+        // его stage. Чужой или негодный каталог не перелечивается.
+        if native.model_benchmarks_key.is_some() {
+            crate::cloud_key::verify_storage_at(
+                self.layout,
+                &self.layout.model_benchmarks_key_dir(),
+                "model_benchmarks_key_dir",
+            )?;
         }
 
         // 3. Каталоги установщика; созданное запоминается для --purge, принятое — нет.
@@ -3514,9 +3501,9 @@ impl Job<'_> {
             }
             state.notify_token_receipt = None;
         }
-        // Копия ключа справочных данных: байты проверенного снимка, только чтение
-        // группе хаба. Без таблицы или без `key_file` функция выключается, а прежняя
-        // копия удаляется только по подтверждению создания.
+        // Копия ключа справочных данных: байты проверенного снимка, только владельцу-
+        // хабу (`0400`) в отдельном каталоге. Без таблицы или без `key_file` функция
+        // выключается, а прежняя копия удаляется только по подтверждению создания.
         match (
             &native.model_benchmarks_key,
             &native.model_benchmarks_key_snapshot,
@@ -3525,6 +3512,8 @@ impl Job<'_> {
                 self.stage_model_benchmarks_key(rec, key).await?;
                 state.model_benchmarks_key_receipt =
                     rec.details.adopt.model_benchmarks_key_receipt.clone();
+                state.model_benchmarks_key_dir_created =
+                    rec.details.adopt.model_benchmarks_key_dir_created;
             }
             (Some(path), None) => {
                 return Err(CtlError::Other(format!(
@@ -3535,6 +3524,11 @@ impl Job<'_> {
             (None, _) => {
                 if path_exists_no_follow(&self.layout.model_benchmarks_key())
                     || self.model_benchmarks_key_receipt(rec).is_some()
+                    || rec
+                        .details
+                        .adopt
+                        .pending_hub_copies
+                        .contains_key("model_benchmarks_key_destination")
                 {
                     self.retire_model_benchmarks_key(rec)?;
                 }
@@ -3592,6 +3586,13 @@ impl Job<'_> {
             native::render_hub_toml(native, &target).as_bytes(),
             0o640,
         )?;
+        if native.model_benchmarks_key.is_some() {
+            fsx::write_atomic_mode(
+                &hub.join("hub-init.toml"),
+                native::render_hub_init_toml(native, &target).as_bytes(),
+                0o640,
+            )?;
+        }
         state.save(self.layout)?;
 
         // 5. Выпуск: бинари хаба, дерево PWA и CSP.
@@ -3631,8 +3632,6 @@ impl Job<'_> {
         // `hub.toml` и compose уже написаны на копию ключа Gotify. Флаг ставится только
         // после успешной записи: `fence` у старой записи один раз перерисует файлы.
         rec.details.adopt.notify_token_layout_migrated = true;
-        // Ключ справочных данных тоже уже переписан на копию (или выключен).
-        rec.details.adopt.model_benchmarks_layout_migrated = true;
         self.checkpoint(rec)?;
 
         // 6. Собственная утилита на стабильном пути: по ней пойдёт `canterlot update`.
@@ -4090,6 +4089,9 @@ impl Job<'_> {
         if native.tls.ca_cert.is_some() {
             hub_group.push(hub.join("tls/ca.crt"));
         }
+        if native.model_benchmarks_key.is_some() {
+            hub_group.push(hub.join("hub-init.toml"));
+        }
         // Копия ключа Gotify уже получила владельца и группу в stage: повторный `chown`
         // менял бы ctime и делал записанное подтверждение недействительным.
         install::chown(self.runner, &format!("0:{}", state.hub_gid), &hub_group).await?;
@@ -4283,12 +4285,6 @@ impl Job<'_> {
         if !rec.details.adopt.committed && self.legacy_notify_token_layout(rec)? {
             return Err(CtlError::Other(format!(
                 "notify_token_layout_legacy: operation {} uses the old direct notify token mount; run `sudo canterlot adopt abort` and start a new adopt before admitting traffic",
-                rec.id
-            )));
-        }
-        if !rec.details.adopt.committed && self.legacy_model_benchmarks_layout(rec)? {
-            return Err(CtlError::Other(format!(
-                "model_benchmarks_layout_legacy: operation {} uses the old native model benchmarks key path; run `sudo canterlot adopt abort` and start a new adopt before admitting traffic",
                 rec.id
             )));
         }
@@ -4684,16 +4680,38 @@ fn extract_new_noclobber(archive: &Path, dest: &Path) -> Result<(), CtlError> {
     }
 }
 
+/// Может ли учётная запись с данными uid/gid и дополнительными группами прочитать
+/// обычный файл с такими правами. ACL и `Group=` юнита не моделируются: сомнительная
+/// раскладка отвергается, доступ не расширяется.
+fn file_mode_allows_read(
+    mode: u32,
+    owner_uid: u32,
+    owner_gid: u32,
+    uid: u32,
+    gid: u32,
+    groups: &[u32],
+) -> bool {
+    let bit = if uid == owner_uid {
+        0o400
+    } else if gid == owner_gid || groups.contains(&owner_gid) {
+        0o040
+    } else {
+        0o004
+    };
+    mode & bit != 0
+}
+
 impl Job<'_> {
     /// Существующий файл на месте копии секрета принимается только с записью о его
-    /// создании. Проверка идёт до первой записи установщика.
-    fn check_hub_copy_destination(
+    /// создании или с записанным намерением. Проверка идёт до первой записи установщика.
+    async fn check_hub_copy_destination(
         &self,
         dst: &Path,
         parent: &Path,
         code: &str,
         label: &str,
         receipt: Option<&CloudKeyReceipt>,
+        pending: Option<&StagedSecretIntent>,
     ) -> Result<(), CtlError> {
         if !crate::cloud_key::verify_component_chain(self.layout, parent, code)? {
             return Ok(());
@@ -4710,35 +4728,51 @@ impl Job<'_> {
             }
             Ok(_) => {}
         }
-        let Some(receipt) = receipt else {
-            return Err(CtlError::Other(format!(
-                "{}_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
-                code,
-                dst.display()
-            )));
-        };
-        crate::cloud_key::read_verified(dst, receipt, label)?;
-        Ok(())
+        if let Some(receipt) = receipt {
+            crate::cloud_key::read_verified(dst, receipt, label)?;
+            return Ok(());
+        }
+        if let Some(intent) = pending
+            && intent.path == dst
+            && self.owned_staged_file(dst, intent, label, code).await?
+        {
+            return Ok(());
+        }
+        Err(CtlError::Other(format!(
+            "{}_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
+            code,
+            dst.display()
+        )))
     }
 
-    fn check_notify_token_destination(&self, rec: &OpRecord) -> Result<(), CtlError> {
+    async fn check_notify_token_destination(&self, rec: &OpRecord) -> Result<(), CtlError> {
         self.check_hub_copy_destination(
             &self.layout.notify_token(),
             &self.layout.hub_etc(),
             "notify_token_destination",
             "notify token copy",
             self.notify_token_receipt(rec),
+            rec.details
+                .adopt
+                .pending_hub_copies
+                .get("notify_token_destination"),
         )
+        .await
     }
 
-    fn check_model_benchmarks_key_destination(&self, rec: &OpRecord) -> Result<(), CtlError> {
+    async fn check_model_benchmarks_key_destination(&self, rec: &OpRecord) -> Result<(), CtlError> {
         self.check_hub_copy_destination(
             &self.layout.model_benchmarks_key(),
-            &self.layout.hub_etc(),
+            &self.layout.model_benchmarks_key_dir(),
             "model_benchmarks_key_destination",
             "model benchmarks key copy",
             self.model_benchmarks_key_receipt(rec),
+            rec.details
+                .adopt
+                .pending_hub_copies
+                .get("model_benchmarks_key_destination"),
         )
+        .await
     }
 
     /// Родитель копии ключа Gotify — обычный каталог установщика без записи группе и
@@ -4787,6 +4821,10 @@ impl Job<'_> {
 
     fn clear_notify_token_receipts(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         rec.details.adopt.notify_token_receipt = None;
+        rec.details
+            .adopt
+            .pending_hub_copies
+            .remove("notify_token_destination");
         self.checkpoint(rec)?;
         let Some(mut state) = InstallState::load(self.layout)? else {
             return Ok(());
@@ -4806,40 +4844,56 @@ impl Job<'_> {
             return Ok(());
         };
         let receipt = rec.details.adopt.model_benchmarks_key_receipt.clone();
-        if state.model_benchmarks_key_receipt == receipt {
+        let dir_created = rec.details.adopt.model_benchmarks_key_dir_created;
+        if state.model_benchmarks_key_receipt == receipt
+            && state.model_benchmarks_key_dir_created == dir_created
+        {
             return Ok(());
         }
         state.model_benchmarks_key_receipt = receipt;
+        state.model_benchmarks_key_dir_created = dir_created;
         state.save(self.layout)
     }
 
     fn clear_model_benchmarks_key_receipts(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         rec.details.adopt.model_benchmarks_key_receipt = None;
+        rec.details
+            .adopt
+            .pending_hub_copies
+            .remove("model_benchmarks_key_destination");
         self.checkpoint(rec)?;
         let Some(mut state) = InstallState::load(self.layout)? else {
             return Ok(());
         };
-        if state.model_benchmarks_key_receipt.is_some() {
+        if state.model_benchmarks_key_receipt.is_some() || state.model_benchmarks_key_file.is_some()
+        {
             state.model_benchmarks_key_receipt = None;
+            state.model_benchmarks_key_file = None;
             state.save(self.layout)?;
         }
         Ok(())
     }
 
-    /// Копия секрета: точные байты проверенного снимка, только чтение группе хаба
-    /// (`0640`, владелец root) в каталоге, который смонтирован только службе `hub` и
-    /// только на чтение. Существующий файл заменяется только при совпадении с записью
-    /// о его создании; иначе он остаётся и перенос отказывает.
+    /// Копия секрета: точные байты проверенного снимка. Временный файл получает права,
+    /// владельца и проверенные байты до публикации имени; намерение пишется в запись
+    /// операции, поэтому сбой между переименованием и receipt не оставляет секрет без
+    /// доказательства. Существующий файл заменяется только при совпадении подтверждения
+    /// или записанного намерения; иначе он остаётся и перенос отказывает.
     #[allow(clippy::too_many_arguments)]
     async fn stage_hub_copy(
         &self,
+        rec: &mut OpRecord,
+        key: &str,
         dst: &Path,
         parent: &Path,
         bytes: &[u8],
         digest: &str,
-        receipt: Option<&CloudKeyReceipt>,
+        receipt: Option<CloudKeyReceipt>,
         label: &str,
         code: &str,
+        owner_uid: u32,
+        owner_gid: u32,
+        mode: u32,
     ) -> Result<CloudKeyReceipt, CtlError> {
         if !crate::cloud_key::verify_component_chain(self.layout, parent, code)? {
             return Err(CtlError::Other(format!(
@@ -4848,6 +4902,7 @@ impl Job<'_> {
                 dst.display()
             )));
         }
+        let pending = rec.details.adopt.pending_hub_copies.get(key).cloned();
         let exists = match std::fs::symlink_metadata(dst) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => return Err(err.into()),
@@ -4861,50 +4916,179 @@ impl Job<'_> {
             Ok(_) => true,
         };
         if exists {
-            let Some(receipt) = receipt else {
+            if let Some(receipt) = &receipt {
+                if let Some((_, actual)) = crate::cloud_key::read_verified(dst, receipt, label)? {
+                    if actual.digest() == digest {
+                        rec.details.adopt.pending_hub_copies.remove(key);
+                        return Ok(receipt.clone());
+                    }
+                    // Записанная нами старая копия: заменяется только после проверки
+                    // подтверждения. Родитель доверенный, поэтому подменить имя между
+                    // проверкой и удалением некому.
+                    std::fs::remove_file(dst)?;
+                }
+            } else if let Some(intent) = pending.as_ref()
+                && intent.path == dst
+                && self.owned_staged_file(dst, intent, label, code).await?
+            {
+                // Сбой после публикации имени, до receipt: файл — тот самый.
+                let (meta, installed) =
+                    crate::cloud_key::read_installed_named(dst, label, None, code)?;
+                let receipt = CloudKeyReceipt::of(&meta, installed.digest().to_owned());
+                rec.details.adopt.pending_hub_copies.remove(key);
+                return Ok(receipt);
+            } else {
                 return Err(CtlError::Other(format!(
                     "{}_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
                     code,
                     dst.display()
                 )));
-            };
-            if let Some((_, actual)) = crate::cloud_key::read_verified(dst, receipt, label)? {
-                if actual.digest() == digest {
-                    return Ok(receipt.clone());
-                }
-                // Записанная нами старая копия: заменяется только после проверки
-                // подтверждения. Родитель доверенный, поэтому подменить имя между
-                // проверкой и удалением некому.
-                std::fs::remove_file(dst)?;
             }
         }
-        self.create_hub_copy(dst, bytes, code)?;
-        // Числовые uid/gid из состояния установки: имена не используются. В тестах
-        // смена владельца виртуальная, в работе — настоящая; владелец проверяется ниже.
-        install::chown(
+        // Недописанный временный файл прошлой попытки убирается только при совпадении
+        // с намерением; чужое имя с тем же шаблоном остаётся.
+        if let Some(intent) = pending.as_ref()
+            && intent.path == dst
+        {
+            match std::fs::symlink_metadata(&intent.temp) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+                Ok(_) => {
+                    let (meta, installed) =
+                        crate::cloud_key::read_installed_named(&intent.temp, label, None, code)?;
+                    if intent.matches(&meta, installed.digest()) {
+                        std::fs::remove_file(&intent.temp)?;
+                    } else {
+                        return Err(CtlError::Other(format!(
+                            "{}_unsafe: {} is occupied by a different file; adopt does not replace it",
+                            code,
+                            intent.temp.display()
+                        )));
+                    }
+                }
+            }
+        }
+
+        let name = dst
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("secret");
+        let temp = parent.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
+        let write = || -> Result<(), CtlError> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        };
+        if let Err(err) = write() {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        // Владелец, права и содержимое проверяются до публикации имени.
+        if let Err(err) = install::chown(
             self.runner,
-            &format!("0:{}", self.state.hub_gid),
-            &[dst.to_path_buf()],
+            &format!("{owner_uid}:{owner_gid}"),
+            std::slice::from_ref(&temp),
         )
-        .await?;
-        let (owner, gid, mode) = self.stat_owner_gid_mode(dst).await?;
-        if owner != "root" || gid != self.state.hub_gid || mode & 0o777 != 0o640 {
+        .await
+        {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        if let Err(err) = fs::set_permissions(&temp, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&temp);
+            return Err(err.into());
+        }
+        let (uid, gid, actual_mode) = match self.stat_uid_gid_mode(&temp).await {
+            Ok(stat) => stat,
+            Err(err) => {
+                let _ = fs::remove_file(&temp);
+                return Err(err);
+            }
+        };
+        if uid != owner_uid || gid != owner_gid || actual_mode & 0o777 != mode {
+            let _ = fs::remove_file(&temp);
             return Err(CtlError::Other(format!(
-                "{}_unsafe: {} is {owner}:{gid} {mode:o}, not root:{} 0640; the hub could not read it",
+                "{}_unsafe: {} is uid {uid} gid {gid} mode {actual_mode:o}, not uid {owner_uid} gid {owner_gid} mode {mode:o}; the hub could not read it",
                 code,
-                dst.display(),
-                self.state.hub_gid
+                temp.display()
             )));
         }
-        let (meta, installed) = crate::cloud_key::read_installed(dst, label, None)?;
+        let (meta, installed) =
+            match crate::cloud_key::read_installed_named(&temp, label, None, code) {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    let _ = fs::remove_file(&temp);
+                    return Err(err);
+                }
+            };
         if installed.digest() != digest {
+            let _ = fs::remove_file(&temp);
             return Err(CtlError::Other(format!(
-                "{}_unsafe: {} contains unexpected bytes after the write",
+                "{}_unsafe: {} contains unexpected bytes before publication",
+                code,
+                temp.display()
+            )));
+        }
+        rec.details.adopt.pending_hub_copies.insert(
+            key.to_owned(),
+            StagedSecretIntent {
+                uid: owner_uid,
+                gid: owner_gid,
+                mode,
+                ..StagedSecretIntent::of(
+                    dst.to_path_buf(),
+                    temp.clone(),
+                    &meta,
+                    installed.digest().to_owned(),
+                )
+            },
+        );
+        // Намерение должно пережить переименование и потерю процесса.
+        self.checkpoint(rec)?;
+        match renameat_with(CWD, &temp, CWD, dst, RenameFlags::NOREPLACE) {
+            Ok(()) => {
+                let _ = fs::File::open(parent)?.sync_all();
+            }
+            Err(rustix::io::Errno::EXIST) => {
+                let _ = fs::remove_file(&temp);
+                rec.details.adopt.pending_hub_copies.remove(key);
+                self.checkpoint(rec)?;
+                return Err(CtlError::Other(format!(
+                    "{}_unsafe: {} appeared while adopt was writing it; adopt does not replace it",
+                    code,
+                    dst.display()
+                )));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&temp);
+                return Err(CtlError::Other(format!(
+                    "{}_unsafe: {}: {err}",
+                    code,
+                    dst.display()
+                )));
+            }
+        }
+        let (meta, installed) = crate::cloud_key::read_installed_named(dst, label, None, code)?;
+        let (uid, gid, actual_mode) = self.stat_uid_gid_mode(dst).await?;
+        if uid != owner_uid
+            || gid != owner_gid
+            || actual_mode & 0o777 != mode
+            || installed.digest() != digest
+        {
+            return Err(CtlError::Other(format!(
+                "{}_unsafe: {} has unexpected identity or bytes after publication; it is left for inspection",
                 code,
                 dst.display()
             )));
         }
-        Ok(CloudKeyReceipt::of(&meta, installed.digest().to_owned()))
+        let receipt = CloudKeyReceipt::of(&meta, installed.digest().to_owned());
+        rec.details.adopt.pending_hub_copies.remove(key);
+        Ok(receipt)
     }
 
     async fn stage_notify_token(
@@ -4912,15 +5096,21 @@ impl Job<'_> {
         rec: &mut OpRecord,
         token: &native::CloudKey,
     ) -> Result<(), CtlError> {
+        let receipt = self.notify_token_receipt(rec).cloned();
         let receipt = self
             .stage_hub_copy(
+                rec,
+                "notify_token_destination",
                 &self.layout.notify_token(),
                 &self.layout.hub_etc(),
                 token.bytes(),
                 token.digest(),
-                self.notify_token_receipt(rec),
+                receipt,
                 "notify token copy",
                 "notify_token_destination",
+                0,
+                self.state.hub_gid,
+                0o640,
             )
             .await?;
         rec.details.adopt.notify_token_receipt = Some(receipt);
@@ -4932,89 +5122,105 @@ impl Job<'_> {
         rec: &mut OpRecord,
         key: &native::CloudKey,
     ) -> Result<(), CtlError> {
+        let created = crate::cloud_key::ensure_storage_at(
+            self.layout,
+            &self.layout.model_benchmarks_key_dir(),
+            "model_benchmarks_key_dir",
+        )?;
+        if created || self.state.model_benchmarks_key_dir_created {
+            rec.details.adopt.model_benchmarks_key_dir_created = true;
+        }
+        let receipt = self.model_benchmarks_key_receipt(rec).cloned();
         let receipt = self
             .stage_hub_copy(
+                rec,
+                "model_benchmarks_key_destination",
                 &self.layout.model_benchmarks_key(),
-                &self.layout.hub_etc(),
+                &self.layout.model_benchmarks_key_dir(),
                 key.bytes(),
                 key.digest(),
-                self.model_benchmarks_key_receipt(rec),
+                receipt,
                 "model benchmarks key copy",
                 "model_benchmarks_key_destination",
+                self.state.hub_uid,
+                self.state.hub_gid,
+                0o400,
             )
             .await?;
         rec.details.adopt.model_benchmarks_key_receipt = Some(receipt);
         self.checkpoint(rec)
     }
 
-    /// Создаёт копию впервые без замены существующего имени: временный файл получает
-    /// права и, под root, владельца до переименования, а `RENAME_NOREPLACE` не даёт
-    /// подменить появившийся между проверкой и записью файл.
-    fn create_hub_copy(&self, dst: &Path, bytes: &[u8], code: &str) -> Result<(), CtlError> {
-        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-        let name = dst
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("secret");
-        let temp = parent.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
-        let write = || -> Result<(), CtlError> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o640)
-                .open(&temp)?;
-            file.set_permissions(fs::Permissions::from_mode(0o640))?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            // Под root владелец и группа ставятся на уже открытый дескриптор: имя ещё
-            // не видно, а после переименования файл сразу читается группой хаба.
-            if rustix::process::geteuid().as_raw() == 0 {
-                rustix::fs::fchown(
-                    &file,
-                    Some(rustix::process::Uid::from_raw(0)),
-                    Some(rustix::process::Gid::from_raw(self.state.hub_gid)),
-                )
-                .map_err(|err| {
-                    CtlError::Other(format!(
-                        "{}_unsafe: cannot set owner of {}: {err}",
-                        code,
-                        temp.display()
-                    ))
-                })?;
-            }
-            Ok(())
-        };
-        if let Err(err) = write() {
-            let _ = fs::remove_file(&temp);
-            return Err(err);
+    /// Проверяет, что на месте уже опубликованного имени лежит именно файл из
+    /// записанного намерения и что служба хаба прочитает его под своим uid/gid.
+    async fn owned_staged_file(
+        &self,
+        dst: &Path,
+        intent: &StagedSecretIntent,
+        label: &str,
+        code: &str,
+    ) -> Result<bool, CtlError> {
+        let (meta, key) = crate::cloud_key::read_installed_named(dst, label, None, code)?;
+        if !intent.matches(&meta, key.digest()) {
+            return Ok(false);
         }
-        match renameat_with(CWD, &temp, CWD, dst, RenameFlags::NOREPLACE) {
-            Ok(()) => {
-                let _ = fs::File::open(parent)?.sync_all();
-                Ok(())
-            }
-            Err(rustix::io::Errno::EXIST) => {
-                let _ = fs::remove_file(&temp);
-                Err(CtlError::Other(format!(
-                    "{}_unsafe: {} appeared while adopt was writing it; adopt does not replace it",
-                    code,
-                    dst.display()
-                )))
-            }
-            Err(err) => {
-                let _ = fs::remove_file(&temp);
-                Err(CtlError::Other(format!(
-                    "{}_unsafe: {}: {err}",
-                    code,
-                    dst.display()
-                )))
-            }
-        }
+        let (uid, gid, mode) = self.stat_uid_gid_mode(dst).await?;
+        Ok((uid, gid, mode & 0o777) == (intent.uid, intent.gid, intent.mode))
     }
 
     /// Убирает покинутую копию только при совпадении с подтверждением создания.
     /// Каталог не удаляется рекурсивно; при любом сомнении файл остаётся с ручным
     /// шагом. `true` — подтверждения можно очистить.
+    #[allow(clippy::too_many_arguments)]
+    /// Убирает недописанный временный файл только при совпадении с намерением.
+    fn retire_staged_temp(
+        &self,
+        intent: &StagedSecretIntent,
+        label: &str,
+        code: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<bool, CtlError> {
+        match std::fs::symlink_metadata(&intent.temp) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(err) => {
+                warnings.push(format!(
+                    "the {label} temporary file {} was left in place: {err}; inspect it by hand",
+                    intent.temp.display()
+                ));
+                return Ok(false);
+            }
+            Ok(_) => {}
+        }
+        match crate::cloud_key::read_installed_named(&intent.temp, label, None, code) {
+            Ok((meta, actual)) if intent.matches(&meta, actual.digest()) => {
+                match std::fs::remove_file(&intent.temp) {
+                    Ok(()) => Ok(true),
+                    Err(err) => {
+                        warnings.push(format!(
+                            "the {label} temporary file {} was left in place: {err}; inspect it by hand",
+                            intent.temp.display()
+                        ));
+                        Ok(false)
+                    }
+                }
+            }
+            Ok(_) => {
+                warnings.push(format!(
+                    "the {label} temporary file {} was left in place: it does not match the recorded intent; inspect it by hand",
+                    intent.temp.display()
+                ));
+                Ok(false)
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "the {label} temporary file {} was left in place: {err}; inspect it by hand",
+                    intent.temp.display()
+                ));
+                Ok(false)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn retire_hub_copy(
         &self,
@@ -5023,6 +5229,7 @@ impl Job<'_> {
         code: &str,
         label: &str,
         receipt: Option<&CloudKeyReceipt>,
+        pending: Option<&StagedSecretIntent>,
         warnings: &mut Vec<String>,
     ) -> Result<bool, CtlError> {
         match crate::cloud_key::verify_component_chain(self.layout, parent, code) {
@@ -5035,8 +5242,12 @@ impl Job<'_> {
                 return Ok(false);
             }
         }
+        let mut temp_clean = true;
+        if let Some(intent) = pending {
+            temp_clean = self.retire_staged_temp(intent, label, code, warnings)?;
+        }
         let meta = match std::fs::symlink_metadata(dst) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(temp_clean),
             Err(err) => return Err(err.into()),
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
                 warnings.push(format!(
@@ -5047,33 +5258,54 @@ impl Job<'_> {
             }
             Ok(meta) => meta,
         };
-        let Some(receipt) = receipt else {
+        if let Some(receipt) = receipt {
+            match crate::cloud_key::read_verified(dst, receipt, label) {
+                Ok(Some((_, actual))) if receipt.matches(&meta, actual.digest()) => {}
+                Ok(Some(_)) => {
+                    warnings.push(format!(
+                        "the {label} {} was left in place: it changed while being checked; inspect it by hand",
+                        dst.display()
+                    ));
+                    return Ok(false);
+                }
+                Ok(None) => return Ok(temp_clean),
+                Err(err) => {
+                    warnings.push(format!(
+                        "the {label} {} was left in place: {err}; inspect it by hand",
+                        dst.display()
+                    ));
+                    return Ok(false);
+                }
+            }
+        } else if let Some(intent) = pending
+            && intent.path == dst
+        {
+            match crate::cloud_key::read_installed_named(dst, label, None, code) {
+                Ok((actual_meta, actual)) if intent.matches(&actual_meta, actual.digest()) => {}
+                Ok(_) => {
+                    warnings.push(format!(
+                        "the {label} {} was left in place: it does not match the recorded intent; inspect it by hand",
+                        dst.display()
+                    ));
+                    return Ok(false);
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "the {label} {} was left in place: {err}; inspect it by hand",
+                        dst.display()
+                    ));
+                    return Ok(false);
+                }
+            }
+        } else {
             warnings.push(format!(
                 "the {label} {} was left in place: there is no recorded creation for it; remove it by hand after checking it is not in use",
                 dst.display()
             ));
             return Ok(false);
-        };
-        match crate::cloud_key::read_verified(dst, receipt, label) {
-            Ok(Some((_, actual))) if receipt.matches(&meta, actual.digest()) => {}
-            Ok(Some(_)) => {
-                warnings.push(format!(
-                    "the {label} {} was left in place: it changed while being checked; inspect it by hand",
-                    dst.display()
-                ));
-                return Ok(false);
-            }
-            Ok(None) => return Ok(true),
-            Err(err) => {
-                warnings.push(format!(
-                    "the {label} {} was left in place: {err}; inspect it by hand",
-                    dst.display()
-                ));
-                return Ok(false);
-            }
         }
         match std::fs::remove_file(dst) {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(temp_clean),
             Err(err) => {
                 warnings.push(format!(
                     "the {label} {} was left in place: it could not be removed ({err}); remove it by hand",
@@ -5089,12 +5321,19 @@ impl Job<'_> {
     /// ручным шагом.
     fn retire_notify_token(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let receipt = self.notify_token_receipt(rec).cloned();
+        let pending = rec
+            .details
+            .adopt
+            .pending_hub_copies
+            .get("notify_token_destination")
+            .cloned();
         let clear = self.retire_hub_copy(
             &self.layout.notify_token(),
             &self.layout.hub_etc(),
             "notify_token_destination",
             "notify token copy",
             receipt.as_ref(),
+            pending.as_ref(),
             &mut rec.details.warnings,
         )?;
         if clear {
@@ -5105,12 +5344,19 @@ impl Job<'_> {
 
     fn retire_model_benchmarks_key(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let receipt = self.model_benchmarks_key_receipt(rec).cloned();
+        let pending = rec
+            .details
+            .adopt
+            .pending_hub_copies
+            .get("model_benchmarks_key_destination")
+            .cloned();
         let clear = self.retire_hub_copy(
             &self.layout.model_benchmarks_key(),
-            &self.layout.hub_etc(),
+            &self.layout.model_benchmarks_key_dir(),
             "model_benchmarks_key_destination",
             "model benchmarks key copy",
             receipt.as_ref(),
+            pending.as_ref(),
             &mut rec.details.warnings,
         )?;
         if clear {
@@ -5349,6 +5595,20 @@ fn staged_file<'a>(staged: &'a Staged, name: &str) -> Result<&'a Path, CtlError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_mode_read_access_honours_owner_group_and_other() {
+        let readable = |mode, uid, gid, groups: &[u32]| {
+            file_mode_allows_read(mode, 1000, 2000, uid, gid, groups)
+        };
+        assert!(readable(0o400, 1000, 0, &[]));
+        assert!(!readable(0o040, 1000, 0, &[]));
+        assert!(readable(0o040, 3000, 2000, &[]));
+        assert!(readable(0o040, 3000, 4000, &[2000]));
+        assert!(!readable(0o040, 3000, 4000, &[]));
+        assert!(readable(0o004, 3000, 4000, &[]));
+        assert!(!readable(0o000, 1000, 2000, &[2000]));
+    }
 
     #[test]
     fn source_check_is_noninteractive_and_clears_libpq_environment() {

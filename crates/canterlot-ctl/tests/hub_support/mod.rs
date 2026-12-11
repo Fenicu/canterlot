@@ -455,6 +455,8 @@ pub fn install_state(root: &Path) -> InstallState {
         notify_token_file: None,
         notify_token_receipt: None,
         model_benchmarks_key_receipt: None,
+        model_benchmarks_key_file: None,
+        model_benchmarks_key_dir_created: false,
         cloud_key_file: None,
         cloud_key_receipt: None,
         cloud_key_dir_created: false,
