@@ -857,12 +857,20 @@ fn is_adopted(state: &InstallState, path: &Path) -> bool {
 /// Удаляет только обычный файл с доказанным владельцем. Ссылки, каталоги и чужие
 /// владельцы не трогаются: знакомое имя само по себе доказательством не считается.
 fn remove_proven_file(
+    layout: &Layout,
     state: &InstallState,
     owners: &[u32],
     path: &Path,
     removed: &mut Vec<PathBuf>,
     manual: &mut Vec<NotRemoved>,
 ) -> bool {
+    if !parents_are_dirs(&layout.root, path) {
+        manual.push(NotRemoved {
+            path: path.to_path_buf(),
+            reason: "a parent is a link or missing".into(),
+        });
+        return false;
+    }
     if is_adopted(state, path) {
         manual.push(NotRemoved {
             path: path.to_path_buf(),
@@ -927,12 +935,20 @@ fn report_preserved(path: &Path, manual: &mut Vec<NotRemoved>) {
 /// Удаляет каталог только пустым и только с доказанным владельцем. Незнакомые записи
 /// перечисляются в отчёте и остаются на месте.
 fn remove_known_dir(
+    layout: &Layout,
     state: &InstallState,
     owners: &[u32],
     path: &Path,
     removed: &mut Vec<PathBuf>,
     manual: &mut Vec<NotRemoved>,
 ) -> bool {
+    if !parents_are_dirs(&layout.root, path) {
+        manual.push(NotRemoved {
+            path: path.to_path_buf(),
+            reason: "a parent is a link or missing".into(),
+        });
+        return false;
+    }
     if is_adopted(state, path) {
         manual.push(NotRemoved {
             path: path.to_path_buf(),
@@ -1005,7 +1021,9 @@ fn remove_known_dir(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn purge_known_files(
+    layout: &Layout,
     state: &InstallState,
     owners: &[u32],
     dir: &Path,
@@ -1018,7 +1036,7 @@ fn purge_known_files(
         if blocked(name) {
             continue;
         }
-        remove_proven_file(state, owners, &dir.join(name), removed, manual);
+        remove_proven_file(layout, state, owners, &dir.join(name), removed, manual);
     }
 }
 
@@ -1033,6 +1051,7 @@ fn purge_hub_config_dir(
     let hub = layout.hub_etc();
     let tls = hub.join("tls");
     purge_known_files(
+        layout,
         state,
         owners,
         &tls,
@@ -1041,14 +1060,16 @@ fn purge_hub_config_dir(
         removed,
         manual,
     );
-    remove_known_dir(state, owners, &tls, removed, manual);
+    remove_known_dir(layout, state, owners, &tls, removed, manual);
     let mut hub_files = vec!["hub.toml", "db.url", "proxy.secret", "gotify.token"];
     // `hub-init.toml` появляется только вместе с ключом AA; иначе это чужой файл.
     if state.model_benchmarks_key_file.is_some() {
         hub_files.push("hub-init.toml");
     }
-    purge_known_files(state, owners, &hub, &hub_files, blocked, removed, manual);
-    remove_known_dir(state, owners, &hub, removed, manual);
+    purge_known_files(
+        layout, state, owners, &hub, &hub_files, blocked, removed, manual,
+    );
+    remove_known_dir(layout, state, owners, &hub, removed, manual);
 }
 
 fn purge_etc_canterlot(
@@ -1060,11 +1081,19 @@ fn purge_etc_canterlot(
     layout: &Layout,
 ) {
     let etc = layout.root.join("etc/canterlot");
-    remove_proven_file(state, owners, &layout.install_toml(), removed, manual);
+    remove_proven_file(
+        layout,
+        state,
+        owners,
+        &layout.install_toml(),
+        removed,
+        manual,
+    );
     purge_hub_config_dir(state, owners, blocked, removed, manual, layout);
 
     let ca = layout.ca_dir();
     purge_known_files(
+        layout,
         state,
         owners,
         &ca,
@@ -1073,10 +1102,11 @@ fn purge_etc_canterlot(
         removed,
         manual,
     );
-    remove_known_dir(state, owners, &ca, removed, manual);
+    remove_known_dir(layout, state, owners, &ca, removed, manual);
 
     let manifest = layout.manifest_dir();
     purge_known_files(
+        layout,
         state,
         owners,
         &manifest,
@@ -1085,11 +1115,12 @@ fn purge_etc_canterlot(
         removed,
         manual,
     );
-    remove_known_dir(state, owners, &manifest, removed, manual);
+    remove_known_dir(layout, state, owners, &manifest, removed, manual);
 
     let compose = layout.compose_dir();
     let caddy = layout.caddy_dir();
     purge_known_files(
+        layout,
         state,
         owners,
         &caddy,
@@ -1098,8 +1129,9 @@ fn purge_etc_canterlot(
         removed,
         manual,
     );
-    remove_known_dir(state, owners, &caddy, removed, manual);
+    remove_known_dir(layout, state, owners, &caddy, removed, manual);
     purge_known_files(
+        layout,
         state,
         owners,
         &compose,
@@ -1108,8 +1140,8 @@ fn purge_etc_canterlot(
         removed,
         manual,
     );
-    remove_known_dir(state, owners, &compose, removed, manual);
-    remove_known_dir(state, owners, &etc, removed, manual);
+    remove_known_dir(layout, state, owners, &compose, removed, manual);
+    remove_known_dir(layout, state, owners, &etc, removed, manual);
 }
 
 /// Удаляет записанные как созданные пути. Сначала проверяются все, затем удаляются
@@ -1137,14 +1169,10 @@ pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRem
     // которых установщик не создавал. Пустой каталог убирается ниже, непустой остаётся
     // с ручным шагом.
     let protected = [layout.hub_etc(), layout.root.join("etc/canterlot")];
+    let recorded_root = |shared: &Path| state.created_paths.iter().any(|path| path == shared);
     let mut deferred: Vec<PathBuf> = protected
         .iter()
-        .filter(|shared| {
-            shared.exists()
-                && state.created_paths.iter().any(|path| {
-                    path == *shared || path.starts_with(*shared) || shared.starts_with(path)
-                })
-        })
+        .filter(|shared| shared.exists() && recorded_root(shared))
         .cloned()
         .collect();
     let mut accepted = Vec::new();
@@ -1164,6 +1192,13 @@ pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRem
             continue;
         }
         if protected.iter().any(|shared| path.starts_with(shared)) {
+            // Запись только о ребёнке общего каталога не доказывает владение его
+            // братьями и сёстрами: дерево не чистится, остаток называется вручную.
+            manual.push(NotRemoved {
+                path: path.clone(),
+                reason: "a recorded child of a shared directory is not cleaned without its recorded root"
+                    .into(),
+            });
             continue;
         }
         // Родителя с оставленным или неопределённым хранилищем не удаляем рекурсивно.
@@ -1263,7 +1298,7 @@ pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRem
                         layout,
                     );
                 }
-                remove_known_dir(state, &owners, &path, &mut removed, &mut manual);
+                remove_known_dir(layout, state, &owners, &path, &mut removed, &mut manual);
             }
             Ok(_) => manual.push(NotRemoved {
                 path,
