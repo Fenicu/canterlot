@@ -226,7 +226,9 @@ pub async fn adopt(
     match unfinished {
         Some(mut rec) => {
             // Для продолжения отпечаток сверяется уже по проверенным снимкам ключей.
-            if needs_native {
+            // Перед фиксацией они нужны и для проверки самих копий, даже если окно уже
+            // начато: откат после точки фиксации недоступен.
+            if needs_native || (args.phase == AdoptPhase::Admit && !rec.details.adopt.committed) {
                 job.load_secrets().await?;
             }
             match args.phase {
@@ -2638,6 +2640,7 @@ impl Job<'_> {
         self.migrate_notify_token_layout(rec).await?;
         let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
         self.verify_staged_hub_access(&state).await?;
+        self.verify_rendered_config(rec).await?;
         rec.traffic = Traffic::Fenced;
         self.checkpoint(rec)?;
         let result = async {
@@ -4101,6 +4104,157 @@ impl Job<'_> {
     /// Проверяет, что смонтированный каталог конфигурации и файлы обойдёт и прочитает
     /// служба хаба с её числовыми uid/gid. Владелец проверяется по фактическому stat,
     /// а не по ожидаемому состоянию.
+    fn read_render(path: &Path, label: &str) -> Result<String, CtlError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                Err(CtlError::Other(format!(
+                    "rendered_config_unverified: {label} {} is not a plain file",
+                    path.display()
+                )))
+            }
+            Ok(_) => std::fs::read_to_string(path).map_err(|err| {
+                CtlError::Other(format!(
+                    "rendered_config_unverified: {label} {} could not be read: {err}",
+                    path.display()
+                ))
+            }),
+            Err(err) => Err(CtlError::Other(format!(
+                "rendered_config_unverified: {label} {} could not be read: {err}",
+                path.display()
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_hub_copy_ready(
+        &self,
+        rec: &OpRecord,
+        path: &Path,
+        expected_digest: &str,
+        owner_uid: u32,
+        owner_gid: u32,
+        mode: u32,
+        label: &str,
+    ) -> Result<(), CtlError> {
+        let receipt = if label == "notify token copy" {
+            self.notify_token_receipt(rec)
+        } else {
+            self.model_benchmarks_key_receipt(rec)
+        };
+        let Some(receipt) = receipt else {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: there is no receipt for the {label} at {}",
+                path.display()
+            )));
+        };
+        let Some((_, actual)) = crate::cloud_key::read_verified(path, receipt, label)? else {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: the {label} {} is missing",
+                path.display()
+            )));
+        };
+        let (uid, gid, mode_now) = self.stat_uid_gid_mode(path).await?;
+        if actual.digest() != expected_digest
+            || uid != owner_uid
+            || gid != owner_gid
+            || mode_now & 0o777 != mode
+        {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: the {label} {} differs from the prepared state",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// До окна и непосредственно перед фиксацией: обе конфигурации, оба compose-файла и
+    /// копии секретов должны быть ровно теми, что подготовлены. Запись без AA и старая
+    /// раскладка проверяются только на доказанном состоянии; промежуточный каталог
+    /// `hub/model-benchmarks.key` не мигрируется, а требует `abort`.
+    async fn verify_rendered_config(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        if rec.details.adopt.committed {
+            return Ok(());
+        }
+        let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
+        let intermediate = self.layout.hub_etc().join("model-benchmarks.key");
+        if intermediate.exists()
+            || (state.model_benchmarks_key_receipt.is_some()
+                && state.model_benchmarks_key_file.is_none())
+        {
+            return Err(CtlError::Other(format!(
+                "intermediate_model_benchmarks_layout: {} or its receipt belongs to an unreleased layout; run `sudo canterlot adopt abort` and start a new adopt",
+                intermediate.display()
+            )));
+        }
+        let Some(native) = self.native.as_ref() else {
+            return Err(CtlError::Other(
+                "rendered_config_unverified: the native configuration is unavailable; run `sudo canterlot adopt abort` and start a new adopt"
+                    .into(),
+            ));
+        };
+        let target = self.target(rec)?;
+        let hub = self.layout.hub_etc().join("hub.toml");
+        let expected_hub = native::render_hub_toml(native, &target);
+        if Self::read_render(&hub, "hub.toml")? != expected_hub {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: {} does not match the prepared configuration",
+                hub.display()
+            )));
+        }
+        if state.model_benchmarks_key_file.is_some() {
+            let init = self.layout.hub_etc().join("hub-init.toml");
+            if Self::read_render(&init, "hub-init.toml")?
+                != native::render_hub_init_toml(native, &target)
+            {
+                return Err(CtlError::Other(format!(
+                    "rendered_config_unverified: {} does not match the prepared configuration",
+                    init.display()
+                )));
+            }
+        }
+        let compose = self.layout.compose_dir().join("compose.yaml");
+        if Self::read_render(&compose, "compose.yaml")? != render::render_compose(&state, &target) {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: {} does not match the prepared configuration",
+                compose.display()
+            )));
+        }
+        let fenced = self.layout.compose_dir().join("compose.fenced.yaml");
+        if Self::read_render(&fenced, "compose.fenced.yaml")? != render::render_compose_fenced() {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: {} does not match the prepared configuration",
+                fenced.display()
+            )));
+        }
+        if let Some(token) = native.notify_token_snapshot.as_ref() {
+            self.verify_hub_copy_ready(
+                rec,
+                &self.layout.notify_token(),
+                token.digest(),
+                0,
+                state.hub_gid,
+                0o640,
+                "notify token copy",
+            )
+            .await?;
+        }
+        if let Some(key) = native.model_benchmarks_key_snapshot.as_ref()
+            && state.model_benchmarks_key_file.is_some()
+        {
+            self.verify_hub_copy_ready(
+                rec,
+                &self.layout.model_benchmarks_key(),
+                key.digest(),
+                state.hub_uid,
+                state.hub_gid,
+                0o400,
+                "model benchmarks key copy",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn verify_staged_hub_access(&self, state: &InstallState) -> Result<(), CtlError> {
         let hub = self.layout.hub_etc();
         let mut dirs = vec![hub.clone(), hub.join("tls")];
@@ -4425,6 +4579,9 @@ impl Job<'_> {
             // Нативный хаб, поднявшийся после дампа, мог записать в базу:
             // публиковать устаревшую копию нельзя.
             self.refuse_if_native_restarted(rec).await?;
+        }
+        if !rec.details.adopt.committed {
+            self.verify_rendered_config(rec).await?;
         }
         if rec.phase != "admit" {
             self.advance(rec, "admit")?;

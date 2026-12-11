@@ -2050,6 +2050,71 @@ async fn a_model_key_unreadable_as_the_service_identity_is_refused() {
 }
 
 #[tokio::test]
+async fn a_truncated_rendered_hub_config_is_refused_before_commit() {
+    let fx = Fixture::new();
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    fs::write(fx.layout.hub_etc().join("hub.toml"), "").unwrap();
+    let before = fx.world().compose_hub.clone();
+
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert!(
+        err.to_string().contains("rendered_config_unverified"),
+        "{err}"
+    );
+    assert_eq!(fx.world().compose_hub, before);
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(!rec.details.adopt.committed);
+    assert!(!fx.events().iter().any(|event| event.contains("public")));
+    assert_abort_still_works(&fx).await;
+}
+
+#[tokio::test]
+async fn an_altered_rendered_compose_mount_is_refused_before_fence() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let compose_path = fx.layout.compose_dir().join("compose.yaml");
+    let compose = fs::read_to_string(&compose_path).unwrap();
+    let anchor = "      - /etc/canterlot/hub:/etc/canterlot/hub:ro\n";
+    assert!(compose.contains(anchor), "{compose}");
+    fs::write(
+        &compose_path,
+        compose.replace(
+            anchor,
+            &format!("{anchor}      - \"/srv/arbitrary-suffix:/run/arbitrary:ro\"\n"),
+        ),
+    )
+    .unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    assert!(
+        err.to_string().contains("rendered_config_unverified"),
+        "{err}"
+    );
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn an_intermediate_model_key_residue_is_refused_before_fence() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    write(
+        &fx.layout.hub_etc().join("model-benchmarks.key"),
+        b"old intermediate secret",
+    );
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    assert!(
+        err.to_string()
+            .contains("intermediate_model_benchmarks_layout"),
+        "{err}"
+    );
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
 async fn a_restrictive_hub_config_directory_is_refused_before_the_window() {
     let fx = Fixture::new();
     let hub = fx.layout.hub_etc();
