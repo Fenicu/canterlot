@@ -836,6 +836,19 @@ impl Job<'_> {
             .ok_or_else(|| CtlError::Other("adopt record without a target version".into()))
     }
 
+    /// Запись без отметки сверки выпуска не переходит окно: у прежней версии утилиты
+    /// каталоги выпуска могли остаться от другой подготовки того же номера, а архивов
+    /// для повторной сверки у продолжения нет. Отказ ничего не меняет; `abort` доступен.
+    fn require_release_verified(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        if rec.details.adopt.release_verified {
+            return Ok(());
+        }
+        Err(CtlError::ReleasePayloadUnverified(format!(
+            "operation {} has no proof that the release directories match the selected archives; nothing was stopped. Run `sudo canterlot adopt abort`, then start a new adopt with a genuinely distinct target version and a verified bundle; the existing release directories are left as they are",
+            rec.id
+        )))
+    }
+
     /// Отказ старой незавершённой раскладке до точки фиксации. Сообщение намеренно
     /// не содержит ни путей, ни значений конфигурации, ни строк разбора TOML.
     fn legacy_layout_refusal() -> CtlError {
@@ -887,8 +900,13 @@ impl Job<'_> {
     }
 
     async fn drive(&self, rec: &mut OpRecord, phase: AdoptPhase) -> Result<(), CtlError> {
-        // Подготовка уже записана: команда только подтверждает это, окно — отдельным шагом.
+        // Подготовка уже записана: команда только подтверждает это, окно — отдельным
+        // шагом. У записи прежней версии отметки сверки выпуска нет, поэтому до окна
+        // такая команда отказывает, а после него повтор не ломается.
         if phase == AdoptPhase::Prepare && !matches!(rec.phase.as_str(), "begin" | "prepare") {
+            if rec.phase == "fence" {
+                self.require_release_verified(rec)?;
+            }
             return Ok(());
         }
         // Окно уже началось по записи прежней версии с нативным монтированием ключа:
@@ -1569,6 +1587,7 @@ impl Job<'_> {
     }
 
     async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        self.require_release_verified(rec)?;
         let source = self.source_identity(rec)?;
         // Источник ключа перечитывается прямо перед окном. Изменение или пропажа —
         // прямой отказ до обслуживания и остановки нативного хаба, без возврата через
@@ -2564,6 +2583,10 @@ impl Job<'_> {
             let _ = fs::remove_dir_all(&staged.dir);
         }
         staged_result?;
+        // Отметка записывается сразу после сверки выпуска: продолжение без архивов
+        // (повторный `prepare` или `run` без `--from-dir`) не начнёт окно по записи,
+        // которая не доказывает, что каталоги выпуска принадлежат этим архивам.
+        rec.details.adopt.release_verified = true;
         // `hub.toml` и compose уже написаны на копию ключа Gotify. Флаг ставится только
         // после успешной записи: `fence` у старой записи один раз перерисует файлы.
         rec.details.adopt.notify_token_layout_migrated = true;
@@ -2636,7 +2659,12 @@ impl Job<'_> {
         }
         let assets = release::asset_names(target);
         let hub = self.layout.hub_release(target);
-        web::extract_once(staged_file(staged, &assets.hub)?, &hub.join("bin"))?;
+        let hub_archive = staged_file(staged, &assets.hub)?;
+        web::extract_once(hub_archive, &hub.join("bin"))?;
+        // Повтор после сбоя и подготовка поверх каталога прежней попытки не должны
+        // принимать чужие файлы: сверяются все файлы выбранного архива, а лишние
+        // (например, старые чанки PWA) остаются на месте.
+        release::verify_tree(hub_archive, &hub.join("bin"))?;
         let csp = fs::read_to_string(staged_file(staged, &assets.csp)?)?;
         let csp = render::csp_for_origin(
             &csp,
@@ -2647,7 +2675,9 @@ impl Job<'_> {
         )?;
         fsx::write_atomic_mode(&hub.join("csp.txt"), csp.as_bytes(), 0o644)?;
         let web_dir = self.layout.web_release(target);
-        web::extract_once(staged_file(staged, &assets.web)?, &web_dir)?;
+        let web_archive = staged_file(staged, &assets.web)?;
+        web::extract_once(web_archive, &web_dir)?;
+        release::verify_tree(web_archive, &web_dir)?;
 
         // Прежние сборки PWA: их неизменяемые чанки открытые вкладки ещё грузят.
         let sources = self.previous_web()?;

@@ -2,11 +2,13 @@ use std::{
     collections::BTreeMap,
     fmt::Write as FmtWrite,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
 };
 
 use flate2::read::GzDecoder;
+use rustix::fs::OFlags;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -384,6 +386,227 @@ pub fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), CtlError> {
     Ok(())
 }
 
+/// Сверяет уже распакованное дерево с выбранным архивом, не переходя по символическим
+/// ссылкам. Каждый обычный файл архива обязан лежать в `dest` обычным файлом с теми же
+/// байтами; лишние файлы (неизменяемые чанки прежних сборок PWA, чужие данные рядом)
+/// остаются нетронутыми. Возвращает число проверенных файлов.
+pub fn verify_tree(archive: &Path, dest: &Path) -> Result<u64, CtlError> {
+    let dest_meta = match fs::symlink_metadata(dest) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(payload_conflict(
+                archive,
+                dest,
+                Path::new("."),
+                "the release directory is missing",
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
+        return Err(payload_conflict(
+            archive,
+            dest,
+            Path::new("."),
+            "the release directory is not a plain directory",
+        ));
+    }
+    refuse_symlink_components(dest, archive, dest, Path::new("."))?;
+
+    let file = fs::File::open(archive)?;
+    let mut tar = tar::Archive::new(GzDecoder::new(file));
+    let mut checked = 0;
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        if unsafe_path(&path) {
+            return Err(CtlError::UnsafeArchive(path.display().to_string()));
+        }
+        let target = dest.join(&path);
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            refuse_symlink_components(&target, archive, dest, &path)?;
+            match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(payload_conflict(
+                        archive,
+                        dest,
+                        &path,
+                        "the directory is not a plain directory",
+                    ));
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return Err(payload_conflict(
+                        archive,
+                        dest,
+                        &path,
+                        "the directory is missing",
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else if kind.is_file() {
+            let want = hash_reader(&mut entry)?;
+            let got = hash_regular(&target, archive, dest, &path)?;
+            if want != got {
+                return Err(payload_conflict(archive, dest, &path, "its bytes differ"));
+            }
+            checked += 1;
+        } else if kind.is_symlink() {
+            let link = entry.link_name()?.ok_or_else(|| {
+                CtlError::UnsafeArchive(format!("link without target: {}", path.display()))
+            })?;
+            if unsafe_path(&link) {
+                return Err(CtlError::UnsafeArchive(format!(
+                    "link {} -> {}",
+                    path.display(),
+                    link.display()
+                )));
+            }
+            let parent = target.parent().unwrap_or(dest);
+            refuse_symlink_components(parent, archive, dest, &path)?;
+            match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(payload_conflict(
+                        archive,
+                        dest,
+                        &path,
+                        "it is not a symbolic link",
+                    ));
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return Err(payload_conflict(
+                        archive,
+                        dest,
+                        &path,
+                        "the symbolic link is missing",
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
+            let actual = fs::read_link(&target)?;
+            if actual != link {
+                return Err(payload_conflict(
+                    archive,
+                    dest,
+                    &path,
+                    "the symbolic link points elsewhere",
+                ));
+            }
+            checked += 1;
+        } else if kind.is_hard_link() {
+            let link = entry.link_name()?.ok_or_else(|| {
+                CtlError::UnsafeArchive(format!("link without target: {}", path.display()))
+            })?;
+            let source = dest.join(&link);
+            let want = hash_regular(&source, archive, dest, &link)?;
+            let got = hash_regular(&target, archive, dest, &path)?;
+            if want != got {
+                return Err(payload_conflict(
+                    archive,
+                    dest,
+                    &path,
+                    "its bytes differ from the linked archive entry",
+                ));
+            }
+            checked += 1;
+        } else {
+            return Err(CtlError::UnsafeArchive(format!(
+                "unsupported archive entry {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(checked)
+}
+
+fn payload_conflict(archive: &Path, dest: &Path, rel: &Path, detail: &str) -> CtlError {
+    let name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("release archive");
+    CtlError::ReleasePayloadConflict(format!(
+        "{} in {} is not the file from {name}: {detail}. Nothing was changed; run `sudo canterlot adopt abort` if an operation is in progress, then retry with a genuinely distinct target version and a verified bundle",
+        rel.display(),
+        dest.display()
+    ))
+}
+
+/// Родители проверяемого пути не могут быть символическими ссылками: иначе чтение
+/// ушло бы за пределы каталога выпуска, даже если сам файл открыт с `O_NOFOLLOW`.
+fn refuse_symlink_components(
+    path: &Path,
+    archive: &Path,
+    dest: &Path,
+    rel: &Path,
+) -> Result<(), CtlError> {
+    let mut current = PathBuf::new();
+    for part in path.components() {
+        current.push(part.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(payload_conflict(
+                    archive,
+                    dest,
+                    rel,
+                    &format!("{} is a symbolic link", current.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn hash_reader(reader: &mut impl Read) -> Result<(u64, String), CtlError> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        total += read as u64;
+    }
+    Ok((total, hex(&hasher.finalize())))
+}
+
+fn hash_regular(
+    path: &Path,
+    archive: &Path,
+    dest: &Path,
+    rel: &Path,
+) -> Result<(u64, String), CtlError> {
+    refuse_symlink_components(path, archive, dest, rel)?;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                payload_conflict(archive, dest, rel, "the file is missing")
+            } else {
+                err.into()
+            }
+        })?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(payload_conflict(
+            archive,
+            dest,
+            rel,
+            "it is not a regular file",
+        ));
+    }
+    hash_reader(&mut file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,5 +655,59 @@ mod tests {
     #[test]
     fn hex_of_known_bytes() {
         assert_eq!(hex(b"\x00\xff"), "00ff");
+    }
+
+    fn tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {
+        use flate2::{Compression, write::GzEncoder};
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        for (name, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, *data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn verify_tree_refuses_a_symlinked_entry_instead_of_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("canterlot-web-1.2.3.tar.gz");
+        fs::write(&archive_path, tar_gz(&[("200.html", b"same")])).unwrap();
+        let dest = dir.path().join("web");
+        fs::create_dir(&dest).unwrap();
+        let outside = dir.path().join("outside.html");
+        fs::write(&outside, b"same").unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("200.html")).unwrap();
+
+        let err = verify_tree(&archive_path, &dest).unwrap_err();
+        assert!(
+            err.to_string().contains("release_payload_conflict"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn verify_tree_refuses_a_symlinked_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("canterlot-web-1.2.3.tar.gz");
+        fs::write(
+            &archive_path,
+            tar_gz(&[("_app/version.json", b"{\"version\":\"same\"}\n")]),
+        )
+        .unwrap();
+        let dest = dir.path().join("web");
+        fs::create_dir(&dest).unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("version.json"), b"{\"version\":\"same\"}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("_app")).unwrap();
+
+        let err = verify_tree(&archive_path, &dest).unwrap_err();
+        assert!(
+            err.to_string().contains("release_payload_conflict"),
+            "{err}"
+        );
     }
 }

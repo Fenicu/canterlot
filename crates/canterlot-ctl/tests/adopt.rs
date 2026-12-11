@@ -22,11 +22,11 @@ use std::{
 use async_trait::async_trait;
 use canterlot_ctl::{
     adopt::{AdoptReport, adopt},
-    cli::{AdoptArgs, AdoptPhase},
+    cli::{AdoptArgs, AdoptPhase, Version},
     error::CtlError,
     install::Host,
     layout::Layout,
-    ops::{self, OpKind, OpResult, Traffic},
+    ops::{self, OpKind, OpRecord, OpResult, Traffic},
     release::ReleaseSource,
     render::{HUB_CLOUD_KEY, HUB_NOTIFY_TOKEN},
     runner::{Cmd, FakeRunner, Output, Runner},
@@ -1315,20 +1315,27 @@ fn staged_role_password(fx: &Fixture) -> String {
     .unwrap()
 }
 
-fn release_dir(root: &Path) -> PathBuf {
-    let dir = root.join("dist");
+fn bundle_dir(root: &Path, name: &str, hub: &[u8], web: &[(&str, &[u8])]) -> PathBuf {
+    bundle_dir_version(root, name, VERSION, hub, web)
+}
+
+fn bundle_dir_version(
+    root: &Path,
+    name: &str,
+    version: &str,
+    hub: &[u8],
+    web: &[(&str, &[u8])],
+) -> PathBuf {
+    let dir = root.join(name);
     fs::create_dir_all(&dir).unwrap();
     let files: Vec<(String, Vec<u8>)> = vec![
         (
-            format!("canterlot-hub-{VERSION}-x86_64-linux-gnu.tar.gz"),
-            tar_gz(&[("canterlot-hub", b"hub")]),
+            format!("canterlot-hub-{version}-x86_64-linux-gnu.tar.gz"),
+            tar_gz(&[("canterlot-hub", hub)]),
         ),
+        (format!("canterlot-web-{version}.tar.gz"), tar_gz(web)),
         (
-            format!("canterlot-web-{VERSION}.tar.gz"),
-            tar_gz(&[("200.html", b"new"), ("_app/immutable/new.js", b"new js")]),
-        ),
-        (
-            format!("canterlot-csp-{VERSION}.txt"),
+            format!("canterlot-csp-{version}.txt"),
             b"default-src 'self'; connect-src 'self' wss://chat.example.com\n".to_vec(),
         ),
     ];
@@ -1338,8 +1345,21 @@ fn release_dir(root: &Path) -> PathBuf {
         fs::write(dir.join(name), body).unwrap();
     }
     fs::write(dir.join("SHA256SUMS"), sums).unwrap();
-    fs::write(dir.join("RELEASE"), format!("version={VERSION}\n")).unwrap();
+    fs::write(dir.join("RELEASE"), format!("version={version}\n")).unwrap();
     dir
+}
+
+fn web_files() -> Vec<(&'static str, &'static [u8])> {
+    vec![
+        ("200.html", b"new" as &[u8]),
+        ("_app/version.json", b"{\"version\":\"a\"}\n"),
+        ("_app/immutable/new.js", b"new js"),
+        ("_app/immutable/new.js.br", b"new js br"),
+    ]
+}
+
+fn release_dir(root: &Path) -> PathBuf {
+    bundle_dir(root, "dist", b"hub", &web_files())
 }
 
 /// Нативная установка: конфигурация, секреты, TLS, манифест и данные.
@@ -1522,37 +1542,41 @@ impl Fixture {
     }
 
     fn args(&self, phase: AdoptPhase) -> AdoptArgs {
+        self.args_from(phase, release_dir(self.dir.path()))
+    }
+
+    fn args_from(&self, phase: AdoptPhase, from_dir: PathBuf) -> AdoptArgs {
         AdoptArgs {
             phase,
             version: Some(VERSION.parse().unwrap()),
-            from_dir: Some(release_dir(self.dir.path())),
+            from_dir: Some(from_dir),
             previous_web: Some(previous_web(self.dir.path())),
             grpc_endpoint: None,
         }
     }
 
+    async fn run_args(&self, args: AdoptArgs) -> Result<AdoptReport, CtlError> {
+        adopt(&args, &self.layout, &self.runner, &src(), &host()).await
+    }
+
     async fn run_err(&self, phase: AdoptPhase) -> CtlError {
-        adopt(
-            &self.args(phase),
-            &self.layout,
-            &self.runner,
-            &src(),
-            &host(),
-        )
-        .await
-        .unwrap_err()
+        self.run_args(self.args(phase)).await.unwrap_err()
+    }
+
+    async fn run_from(&self, phase: AdoptPhase, from_dir: PathBuf) -> AdoptReport {
+        self.run_args(self.args_from(phase, from_dir))
+            .await
+            .unwrap()
+    }
+
+    async fn run_from_err(&self, phase: AdoptPhase, from_dir: PathBuf) -> CtlError {
+        self.run_args(self.args_from(phase, from_dir))
+            .await
+            .unwrap_err()
     }
 
     async fn run(&self, phase: AdoptPhase) -> AdoptReport {
-        adopt(
-            &self.args(phase),
-            &self.layout,
-            &self.runner,
-            &src(),
-            &host(),
-        )
-        .await
-        .unwrap()
+        self.run_args(self.args(phase)).await.unwrap()
     }
 }
 
@@ -3599,6 +3623,320 @@ async fn prepare_seeds_previous_web_chunks() {
     assert_eq!(
         fs::read_to_string(web.join("_app/immutable/old.js")).unwrap(),
         "old js"
+    );
+}
+
+/// Подготовка, которая успела распаковать выпуск и затем отказала на проверке
+/// compose: каталоги каталога выпуска остаются на месте, запись закрывается.
+async fn partial_prepare(fx: &Fixture) {
+    fx.world().fail.insert("config");
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("compose_config_invalid"), "{err}");
+    fx.world().fail.remove("config");
+}
+
+fn version() -> Version {
+    VERSION.parse().unwrap()
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_web_entrypoint_left_by_another_bundle_of_the_same_version() {
+    let fx = Fixture::new();
+    partial_prepare(&fx).await;
+    let web = fx.layout.web_release(&version());
+    assert_eq!(fs::read_to_string(web.join("200.html")).unwrap(), "new");
+
+    let other = bundle_dir(
+        fx.dir.path(),
+        "dist-other",
+        b"hub",
+        &[
+            ("200.html", b"other"),
+            ("_app/version.json", b"{\"version\":\"a\"}\n"),
+            ("_app/immutable/new.js", b"new js"),
+            ("_app/immutable/new.js.br", b"new js br"),
+        ],
+    );
+    let err = fx.run_from_err(AdoptPhase::Prepare, other).await;
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("200.html"), "{text}");
+    assert_eq!(
+        fs::read_to_string(web.join("200.html")).unwrap(),
+        "new",
+        "the existing release directory is not rewritten"
+    );
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(matches!(
+        rec.result,
+        Some(OpResult::FailedBeforeChange { .. })
+    ));
+}
+
+#[tokio::test]
+async fn prepare_refuses_another_pwa_version_file_of_the_same_version() {
+    let fx = Fixture::new();
+    partial_prepare(&fx).await;
+    let web = fx.layout.web_release(&version());
+    assert_eq!(
+        fs::read_to_string(web.join("_app/version.json")).unwrap(),
+        "{\"version\":\"a\"}\n"
+    );
+
+    let other = bundle_dir(
+        fx.dir.path(),
+        "dist-other",
+        b"hub",
+        &[
+            ("200.html", b"new"),
+            ("_app/version.json", b"{\"version\":\"b\"}\n"),
+            ("_app/immutable/new.js", b"new js"),
+            ("_app/immutable/new.js.br", b"new js br"),
+        ],
+    );
+    let err = fx.run_from_err(AdoptPhase::Prepare, other).await;
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("_app/version.json"), "{text}");
+    assert_eq!(
+        fs::read_to_string(web.join("_app/version.json")).unwrap(),
+        "{\"version\":\"a\"}\n"
+    );
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_compressed_variant_left_by_another_bundle_of_the_same_version() {
+    let fx = Fixture::new();
+    partial_prepare(&fx).await;
+    let web = fx.layout.web_release(&version());
+    assert_eq!(
+        fs::read_to_string(web.join("_app/immutable/new.js.br")).unwrap(),
+        "new js br"
+    );
+
+    let other = bundle_dir(
+        fx.dir.path(),
+        "dist-other",
+        b"hub",
+        &[
+            ("200.html", b"new"),
+            ("_app/version.json", b"{\"version\":\"a\"}\n"),
+            ("_app/immutable/new.js", b"new js"),
+            ("_app/immutable/new.js.br", b"other br"),
+        ],
+    );
+    let err = fx.run_from_err(AdoptPhase::Prepare, other).await;
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("new.js.br"), "{text}");
+    assert_eq!(
+        fs::read_to_string(web.join("_app/immutable/new.js.br")).unwrap(),
+        "new js br"
+    );
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_hub_binary_left_by_another_bundle_of_the_same_version() {
+    let fx = Fixture::new();
+    partial_prepare(&fx).await;
+    let bin = fx.layout.hub_release(&version()).join("bin");
+    assert_eq!(
+        fs::read_to_string(bin.join("canterlot-hub")).unwrap(),
+        "hub"
+    );
+
+    let other = bundle_dir(fx.dir.path(), "dist-other", b"other hub", &web_files());
+    let err = fx.run_from_err(AdoptPhase::Prepare, other).await;
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("canterlot-hub"), "{text}");
+    assert_eq!(
+        fs::read_to_string(bin.join("canterlot-hub")).unwrap(),
+        "hub",
+        "the existing hub binary is not replaced"
+    );
+}
+
+#[tokio::test]
+async fn run_does_not_enter_the_window_when_the_release_conflicts() {
+    let fx = Fixture::new();
+    partial_prepare(&fx).await;
+
+    let other = bundle_dir(
+        fx.dir.path(),
+        "dist-other",
+        b"hub",
+        &[
+            ("200.html", b"other"),
+            ("_app/version.json", b"{\"version\":\"a\"}\n"),
+            ("_app/immutable/new.js", b"new js"),
+            ("_app/immutable/new.js.br", b"new js br"),
+        ],
+    );
+    let err = fx.run_from_err(AdoptPhase::Run, other).await;
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(
+        !web::maintenance_flag(&fx.layout).exists(),
+        "the window must not start"
+    );
+    assert!(fx.world().native_hub, "the native hub is still running");
+    assert!(
+        !fx.events()
+            .iter()
+            .any(|event| event == "disable canterlot-hub"),
+        "{:?}",
+        fx.events()
+    );
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(matches!(
+        rec.result,
+        Some(OpResult::FailedBeforeChange { .. })
+    ));
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_release_directory_missing_a_file_instead_of_repairing_it() {
+    let fx = Fixture::new();
+    partial_prepare(&fx).await;
+    let web = fx.layout.web_release(&version());
+    fs::remove_file(web.join("_app/immutable/new.js")).unwrap();
+
+    let same = bundle_dir(fx.dir.path(), "dist-same", b"hub", &web_files());
+    let err = fx.run_from_err(AdoptPhase::Prepare, same).await;
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("new.js"), "{text}");
+    assert!(
+        !web.join("_app/immutable/new.js").exists(),
+        "the missing file is not repaired in place"
+    );
+}
+
+#[tokio::test]
+async fn a_matching_prepare_repeat_keeps_old_immutable_chunks() {
+    let fx = Fixture::new();
+    partial_prepare(&fx).await;
+    let web = fx.layout.web_release(&version());
+    assert_eq!(
+        fs::read_to_string(web.join("_app/immutable/old.js")).unwrap(),
+        "old js"
+    );
+
+    let same = bundle_dir(fx.dir.path(), "dist-same", b"hub", &web_files());
+    let report = fx.run_from(AdoptPhase::Prepare, same).await;
+    assert_eq!(report.record.phase, "fence");
+    let recorded = serde_json::to_value(&report.record).unwrap();
+    assert_eq!(
+        recorded["details"]["adopt"]["release_verified"], true,
+        "prepare records durable evidence that the release was verified"
+    );
+    assert_eq!(
+        fs::read_to_string(web.join("_app/immutable/old.js")).unwrap(),
+        "old js",
+        "an extra chunk from the previous web tree is normal"
+    );
+    assert_eq!(fs::read_to_string(web.join("200.html")).unwrap(), "new");
+}
+
+#[tokio::test]
+async fn an_unmarked_prepared_record_is_refused_before_maintenance_and_can_abort() {
+    let fx = Fixture::new();
+    let hub = fx.layout.hub_release(&version()).join("bin");
+    write(&hub.join("canterlot-hub"), b"old hub");
+    let web = fx.layout.web_release(&version());
+    write(&web.join("200.html"), b"old web");
+    let mut rec = ops::begin(
+        &fx.layout.ops_dir(),
+        OpRecord::new(OpKind::Adopt, Some(version())),
+    )
+    .unwrap();
+    ops::advance(&fx.layout.ops_dir(), &mut rec, "fence").unwrap();
+
+    let mut args = fx.args(AdoptPhase::Run);
+    args.from_dir = None;
+    args.previous_web = None;
+    let err = fx.run_args(args).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("release_payload_unverified"), "{text}");
+    assert!(
+        !web::maintenance_flag(&fx.layout).exists(),
+        "the window must not start"
+    );
+    assert!(fx.world().native_hub, "the native hub is still running");
+    assert!(
+        !fx.events()
+            .iter()
+            .any(|event| event == "disable canterlot-hub"),
+        "{:?}",
+        fx.events()
+    );
+    assert_eq!(
+        fs::read(web.join("200.html")).unwrap(),
+        b"old web",
+        "the release directory is left as it is"
+    );
+
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(
+        matches!(report.record.result, Some(OpResult::Aborted { .. })),
+        "{:?}",
+        report.record.result
+    );
+    assert!(fx.world().native_hub, "abort returns to the native hub");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(fs::read(web.join("200.html")).unwrap(), b"old web");
+}
+
+#[tokio::test]
+async fn abort_then_a_distinct_version_recovers_without_removing_the_old_release() {
+    let fx = Fixture::new();
+    let old = fx.layout.web_release(&version());
+    write(&old.join("200.html"), b"old web");
+    let mut rec = ops::begin(
+        &fx.layout.ops_dir(),
+        OpRecord::new(OpKind::Adopt, Some(version())),
+    )
+    .unwrap();
+    ops::advance(&fx.layout.ops_dir(), &mut rec, "fence").unwrap();
+    let mut args = fx.args(AdoptPhase::Run);
+    args.from_dir = None;
+    args.previous_web = None;
+    let err = fx.run_args(args).await.unwrap_err();
+    assert!(
+        err.to_string().contains("release_payload_unverified"),
+        "{err}"
+    );
+
+    let aborted = fx.run(AdoptPhase::Abort).await;
+    assert!(aborted.succeeded(), "{aborted}");
+
+    let next = "1.80.1";
+    let bundle = bundle_dir_version(
+        fx.dir.path(),
+        "dist-next",
+        next,
+        b"next hub",
+        &[
+            ("200.html", b"next"),
+            ("_app/version.json", b"{\"version\":\"next\"}\n"),
+            ("_app/immutable/new.js", b"next js"),
+            ("_app/immutable/new.js.br", b"next br"),
+        ],
+    );
+    let report = fx.run_from(AdoptPhase::Prepare, bundle).await;
+    assert_eq!(report.record.phase, "fence");
+    let next: Version = next.parse().unwrap();
+    assert_eq!(
+        fs::read_to_string(fx.layout.web_release(&next).join("200.html")).unwrap(),
+        "next"
+    );
+    assert_eq!(
+        fs::read(old.join("200.html")).unwrap(),
+        b"old web",
+        "the old release directory is left for manual cleanup"
     );
 }
 
