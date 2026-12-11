@@ -2211,6 +2211,128 @@ async fn a_missing_required_staged_file_is_refused_before_fence() {
 }
 
 #[tokio::test]
+async fn an_interrupted_probe_revalidates_fenced_compose_before_resume() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["up"])
+                    && cmd.args.iter().any(|a| a == "hub")
+                    && cmd.args.iter().any(|a| a.ends_with("compose.fenced.yaml"))
+            }),
+        )
+        .await;
+    assert!(crashed, "the run must stop before the fenced hub starts");
+    let fenced = fx.layout.compose_dir().join("compose.fenced.yaml");
+    let text = fs::read_to_string(&fenced).unwrap();
+    assert!(text.contains("ports: !reset []"), "{text}");
+    fs::write(&fenced, text.replace("    ports: !reset []\n", "")).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    assert!(
+        err.to_string().contains("rendered_config_unverified"),
+        "{err}"
+    );
+    assert!(fx.world().compose_hub.is_none(), "compose must not start");
+    assert_abort_still_works(&fx).await;
+}
+
+#[tokio::test]
+async fn a_speech_directory_retargeted_after_prepare_is_refused_before_downtime() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-retargeted-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let speech = fx.layout.root.join("run/canterlot-speech");
+    fs::remove_dir(&speech).unwrap();
+    symlink(source.parent().unwrap(), &speech).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    let text = err.to_string();
+    assert!(text.contains("mounted"), "{text}");
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_fresh_prepare_after_abort_reuses_its_hub_init_toml() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-abort-retry-init-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let dest = fx.layout.hub_etc().join("hub-init.toml");
+    let expected = fs::read(&dest).unwrap();
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(fs::read(&dest).unwrap(), expected);
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(fs::read(&dest).unwrap(), expected);
+}
+
+#[tokio::test]
+async fn an_existing_unrelated_hub_init_toml_is_not_replaced() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-existing-init-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    let dest = fx.layout.hub_etc().join("hub-init.toml");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::set_permissions(dest.parent().unwrap(), fs::Permissions::from_mode(0o750)).unwrap();
+    write(&dest, b"owner data");
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("hub_init"), "{err}");
+    assert_eq!(fs::read(&dest).unwrap(), b"owner data");
+}
+
+#[tokio::test]
+async fn a_native_manifest_at_the_hub_init_destination_is_not_overwritten() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-manifest-alias-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    let dest = fx.layout.hub_etc().join("hub-init.toml");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::set_permissions(dest.parent().unwrap(), fs::Permissions::from_mode(0o750)).unwrap();
+    let manifest = format!(
+        "installation_id = \"{INSTALLATION}\"\nrestore_generation = \"{GENERATION}\"\nrestore_in_progress = false\n"
+    );
+    write(&dest, manifest.as_bytes());
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "manifest = \"manifest/installation.toml\"",
+        &format!("manifest = \"{}\"", dest.display()),
+    );
+    fs::write(&config, text).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(
+        text.contains("manifest") || text.contains("hub_init"),
+        "{text}"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), manifest.as_bytes());
+}
+
+#[tokio::test]
+async fn a_manifest_aliased_to_the_model_key_does_not_leak_the_key() {
+    const KEY: &str = "synthetic-aa-secret-value";
+    let fx = Fixture::new();
+    let manifest = fx.layout.manifest_dir().join("installation.toml");
+    fs::write(&manifest, format!("{KEY} = \n")).unwrap();
+    fx.configure_model_benchmarks(&manifest, 3, "https://bench.example.com/api");
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let display = err.to_string();
+    let debug = format!("{err:?}");
+    assert!(!display.contains(KEY), "{display}");
+    assert!(!debug.contains(KEY), "{debug}");
+}
+
+#[tokio::test]
 async fn a_restrictive_hub_config_directory_is_refused_before_the_window() {
     let fx = Fixture::new();
     let hub = fx.layout.hub_etc();

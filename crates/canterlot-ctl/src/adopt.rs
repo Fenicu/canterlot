@@ -1709,6 +1709,7 @@ impl Job<'_> {
             )));
         }
         let mut release_checked = false;
+        let mut precommit_checked = false;
         loop {
             // Доказательство выпуска проверяется один раз за команду, перед первым
             // движением вперёд. Без него продолжение не начинается; у записи прежней
@@ -1754,6 +1755,24 @@ impl Job<'_> {
             ) {
                 self.verify_staged_credential(rec)?;
             }
+            // Продолжение уже начатого окна не проходит через `fence`: проверяем
+            // смонтированные файлы один раз за команду до первого `compose`.
+            if !precommit_checked
+                && !rec.details.adopt.committed
+                && matches!(
+                    rec.phase.as_str(),
+                    "dump"
+                        | "postgres"
+                        | "restore"
+                        | "identity"
+                        | "recreate"
+                        | "probe"
+                        | "switchback"
+                )
+            {
+                self.verify_precommit_state(rec).await?;
+                precommit_checked = true;
+            }
             match rec.phase.as_str() {
                 "begin" | "prepare" => {
                     self.prepare(rec).await?;
@@ -1761,7 +1780,10 @@ impl Job<'_> {
                         return Ok(());
                     }
                 }
-                "fence" => self.fence(rec).await?,
+                "fence" => {
+                    self.fence(rec).await?;
+                    precommit_checked = true;
+                }
                 "dump" => self.dump(rec).await?,
                 "postgres" => self.compose_postgres(rec).await?,
                 "restore" => self.restore(rec).await?,
@@ -2706,9 +2728,7 @@ impl Job<'_> {
         // Только старая запись с нативным монтированием ключа Gotify перерисовывает
         // файлы; новая подготовка уже написала их и здесь не трогает.
         self.migrate_notify_token_layout(rec).await?;
-        let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
-        self.verify_staged_hub_access(&state).await?;
-        self.verify_rendered_config(rec).await?;
+        self.verify_precommit_state(rec).await?;
         rec.traffic = Traffic::Fenced;
         self.checkpoint(rec)?;
         let result = async {
@@ -3482,6 +3502,7 @@ impl Job<'_> {
         // Ключ справочных данных не должен попадать в уже смонтированный каталог или
         // совпадать с другим секретом: проверка идёт до первой записи установщика.
         native::refuse_model_benchmarks_overlap(self.layout, native)?;
+        native::refuse_hub_init_alias(self.layout, native)?;
 
         // Ключ уведомлений не лежит в областях, которые перенос меняет рекурсивно или
         // перезаписывает: иначе смена группы вложений или каталога данных задела бы его.
@@ -3711,11 +3732,7 @@ impl Job<'_> {
             0o640,
         )?;
         if native.model_benchmarks_key.is_some() {
-            fsx::write_atomic_mode(
-                &hub.join("hub-init.toml"),
-                native::render_hub_init_toml(native, &target).as_bytes(),
-                0o640,
-            )?;
+            self.stage_hub_init_toml(native, &target, &hub)?;
         }
         state.save(self.layout)?;
 
@@ -4239,6 +4256,76 @@ impl Job<'_> {
     /// копии секретов должны быть ровно теми, что подготовлены. Запись без AA и старая
     /// раскладка проверяются только на доказанном состоянии; промежуточный каталог
     /// `hub/model-benchmarks.key` не мигрируется, а требует `abort`.
+    /// Публикует `hub-init.toml` без замены: существующий файл принимается только при
+    /// точном совпадении ожидаемого содержимого. Чужое или изменённое имя остаётся и
+    /// перенос отказывает; чужой файл не перезаписывается даже при повторе.
+    fn stage_hub_init_toml(
+        &self,
+        native: &NativeInstall,
+        target: &Version,
+        hub: &Path,
+    ) -> Result<(), CtlError> {
+        let dest = hub.join("hub-init.toml");
+        let expected = native::render_hub_init_toml(native, target);
+        match std::fs::symlink_metadata(&dest) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !fsx::write_new_atomic_mode(&dest, expected.as_bytes(), 0o640)? {
+                    return Err(CtlError::Other(format!(
+                        "hub_init_destination_unsafe: {} appeared while adopt was preparing it; it is not replaced",
+                        dest.display()
+                    )));
+                }
+            }
+            Err(err) => {
+                return Err(CtlError::Other(format!(
+                    "hub_init_destination_unsafe: {}: {err}",
+                    dest.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(CtlError::Other(format!(
+                    "hub_init_destination_unsafe: {} is not a plain file; adopt does not replace it",
+                    dest.display()
+                )));
+            }
+            Ok(_) => {
+                let actual = std::fs::read(&dest).map_err(|err| {
+                    CtlError::Other(format!(
+                        "hub_init_destination_unsafe: {}: {err}",
+                        dest.display()
+                    ))
+                })?;
+                if actual != expected.as_bytes() {
+                    return Err(CtlError::Other(format!(
+                        "hub_init_destination_unsafe: {} already exists and differs from the prepared configuration; move it aside by hand after checking it",
+                        dest.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Единая проверка перед окном и на входе в незавершённое окно: эффективные
+    /// пересечения монтирований, доступ службы к bind-корням, обе конфигурации, оба
+    /// compose-файла и копии секретов. Не вызывается для abort и после commit.
+    async fn verify_precommit_state(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        if rec.details.adopt.committed {
+            return Ok(());
+        }
+        let Some(native) = self.native.as_ref() else {
+            return Err(CtlError::Other(
+                "rendered_config_unverified: the native configuration is unavailable; run `sudo canterlot adopt abort` and start a new adopt"
+                    .into(),
+            ));
+        };
+        native::refuse_model_benchmarks_overlap(self.layout, native)?;
+        native::refuse_hub_init_alias(self.layout, native)?;
+        let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
+        self.verify_staged_hub_access(&state).await?;
+        self.verify_rendered_config(rec).await
+    }
+
     async fn verify_rendered_config(&self, rec: &OpRecord) -> Result<(), CtlError> {
         if rec.details.adopt.committed {
             return Ok(());
@@ -4753,9 +4840,7 @@ impl Job<'_> {
             self.refuse_if_native_restarted(rec).await?;
         }
         if !rec.details.adopt.committed {
-            let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
-            self.verify_staged_hub_access(&state).await?;
-            self.verify_rendered_config(rec).await?;
+            self.verify_precommit_state(rec).await?;
         }
         if rec.phase != "admit" {
             self.advance(rec, "admit")?;
@@ -5165,8 +5250,9 @@ impl Job<'_> {
             }
             Ok(_) => {}
         }
-        if let Some(receipt) = receipt {
-            crate::cloud_key::read_verified(dst, receipt, label)?;
+        if let Some(receipt) = receipt
+            && crate::cloud_key::read_verified(dst, receipt, label).is_ok()
+        {
             return Ok(());
         }
         if let Some(intent) = pending
