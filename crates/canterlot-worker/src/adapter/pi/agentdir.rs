@@ -365,6 +365,25 @@ mod tests {
     }
 
     #[test]
+    fn a_models_file_created_after_the_first_assemble_is_linked() {
+        let root = TempDir::new().unwrap();
+        let owner = owner_dir(root.path());
+        fs::remove_file(owner.join("models.json")).unwrap();
+        let exec = layout(root.path(), "exec");
+        assemble(&owner, &exec, &plan(true)).unwrap();
+        assert!(
+            fs::symlink_metadata(exec.agent_dir.join("models.json")).is_err(),
+            "a missing owner file must not be linked"
+        );
+
+        fs::write(owner.join("models.json"), "{\"providers\":{}}").unwrap();
+        assemble(&owner, &exec, &plan(true)).unwrap();
+        let path = exec.agent_dir.join("models.json");
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_link(&path).unwrap(), owner.join("models.json"));
+    }
+
+    #[test]
     fn auth_is_linked_only_when_owner_file_exists() {
         let root = TempDir::new().unwrap();
         let owner = owner_dir(root.path());

@@ -344,6 +344,19 @@ impl PiAdapter {
         model.split_once('/')
     }
 
+    /// Отказ Pi именно из-за отсутствия модели в живом реестре. Ошибка входа,
+    /// тарифа или провайдера сюда не подходит: перезапуск её не исправит.
+    fn model_missing(refusal: &str, model: &str) -> bool {
+        refusal
+            .strip_prefix("Model not found: ")
+            .is_some_and(|missing| missing == model)
+    }
+
+    /// Модель из ответа `set_model` или поля `model` состояния.
+    fn returned_model(reply: &Value) -> &Value {
+        reply.get("model").unwrap_or(reply)
+    }
+
     async fn request(&mut self, kind: &str, body: Value) -> Result<Value, rpc::RpcError> {
         let proc = self.proc.as_mut().ok_or(rpc::RpcError::Closed)?;
         proc.channel().request(kind, body, self.deadline).await
@@ -1005,6 +1018,72 @@ impl PiAdapter {
         }
     }
 
+    /// Перезапуск между ходами ради модели, которой не было в живом реестре при
+    /// старте: новый процесс перечитывает `models.json`, продолжает тот же файл
+    /// сессии и применяет запрошенные модель, уровень и режим. Отказ — один
+    /// запасной запуск с прежней моделью; выбора другой модели нет.
+    async fn restart_for_model(
+        &mut self,
+        model: &str,
+        effort: &str,
+        group: &dyn Containment,
+    ) -> Result<(), &'static str> {
+        let previous = self.spec.clone().ok_or("settings_not_applied")?;
+        let session = self
+            .translator
+            .as_ref()
+            .map(|translator| translator.session().to_owned())
+            .ok_or("settings_not_applied")?;
+        let state = self.get_state().await.map_err(|_| "settings_not_applied")?;
+        let idle = state.get("isStreaming").and_then(Value::as_bool) == Some(false)
+            && state.get("isCompacting").and_then(Value::as_bool) == Some(false)
+            && state
+                .get("pendingMessageCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0;
+        if !idle || self.running || self.compacting || self.gate.has_open() {
+            return Err("settings_not_applied");
+        }
+
+        let mut next = previous.clone();
+        next.native_conversation_id = Some(session.clone());
+        next.model = model.to_owned();
+        next.effort = effort.to_owned();
+        next.permission_mode = self.mode.as_str().to_owned();
+
+        self.stop_for_restart().await;
+        match self.spawn_process(&next, group).await {
+            Ok(started) => {
+                self.events.push_back(AdapterEvent::CliRestarted {
+                    cli_pid: started.cli_pid,
+                    cli_start_ticks: started.cli_start_ticks,
+                });
+                Ok(())
+            }
+            Err(_) => {
+                self.stop_for_restart().await;
+                let mut fallback = previous;
+                fallback.native_conversation_id = Some(session);
+                match self.spawn_process(&fallback, group).await {
+                    Ok(started) => {
+                        self.events.push_back(AdapterEvent::CliRestarted {
+                            cli_pid: started.cli_pid,
+                            cli_start_ticks: started.cli_start_ticks,
+                        });
+                        Err("settings_not_applied")
+                    }
+                    Err(_) => {
+                        self.stop_for_restart().await;
+                        self.exited = true;
+                        self.diagnostic("restart_failed", true);
+                        Err("settings_not_applied")
+                    }
+                }
+            }
+        }
+    }
+
     async fn apply_settings(
         &mut self,
         change: Option<&SettingsChange>,
@@ -1058,23 +1137,36 @@ impl PiAdapter {
             let (provider, model_id) = Self::split_model(&model).ok_or("settings_not_applied")?;
             let provider = provider.to_owned();
             let model_id = model_id.to_owned();
-            let reply = self
+            let applied = self
                 .request(
                     "set_model",
                     json!({"provider": provider, "modelId": model_id}),
                 )
-                .await
-                .map_err(|_| "settings_not_applied")?;
+                .await;
+            let reply = match applied {
+                Ok(reply) => reply,
+                // Живой реестр снят при старте процесса. Явно запрошенная модель,
+                // появившаяся в models.json позже, требует нового процесса.
+                Err(rpc::RpcError::Refused(refusal)) if Self::model_missing(&refusal, &model) => {
+                    self.restart_for_model(&model, &effort, group).await?;
+                    self.get_state().await.map_err(|_| "settings_not_applied")?
+                }
+                Err(_) => return Err("settings_not_applied"),
+            };
+            let returned = Self::returned_model(&reply);
             let got = format!(
                 "{}/{}",
-                reply.get("provider").and_then(Value::as_str).unwrap_or(""),
-                reply.get("id").and_then(Value::as_str).unwrap_or(""),
+                returned
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                returned.get("id").and_then(Value::as_str).unwrap_or(""),
             );
             if got != model {
                 return Err("settings_not_applied");
             }
             self.model = model.clone();
-            self.model_images = Self::images_of_model(&reply);
+            self.model_images = Self::images_of_model(returned);
             if let Some(translator) = self.translator.as_mut() {
                 translator.set_model(&model);
             }
@@ -2412,5 +2504,22 @@ mod tests {
     fn relay_wait_fits_inside_the_default_start_budget() {
         let ready = crate::config::SupervisorTimers::default().ready_deadline;
         assert!(MCP_READY_WAIT + START_MARGIN < ready, "{ready:?}");
+    }
+    #[test]
+    fn only_the_exact_missing_model_refusal_permits_a_restart() {
+        assert!(PiAdapter::model_missing(
+            "Model not found: mock/y",
+            "mock/y"
+        ));
+        assert!(!PiAdapter::model_missing(
+            "Model not found: mock/other",
+            "mock/y"
+        ));
+        assert!(!PiAdapter::model_missing(
+            "No API key found for \"mock\"",
+            "mock/y"
+        ));
+        assert!(!PiAdapter::model_missing("401 invalid api key", "mock/y"));
+        assert!(!PiAdapter::model_missing("", "mock/y"));
     }
 }

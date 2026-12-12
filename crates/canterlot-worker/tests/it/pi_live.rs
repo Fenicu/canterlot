@@ -14,8 +14,8 @@ use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, CloseMode, CompactOutcome,
         DecisionOutcome, ForkSpec, InstructionMode, InstructionSpec, InterruptOutcome, LimitFact,
-        LocalFile, RunEnd, SettingsChange, StartSpec, SteerOutcome, TodoStatus, Transmission,
-        TransmitOutcome, pi::PiAdapter,
+        LocalFile, Phase, RunEnd, SettingsChange, StartSpec, SteerOutcome, TodoStatus,
+        Transmission, TransmitOutcome, pi::PiAdapter,
     },
     config::PiConfig,
     containment::TreeContainment,
@@ -306,6 +306,20 @@ impl Bench {
             events.push(event);
             if done {
                 return events;
+            }
+        }
+    }
+
+    /// Дождаться готовности к следующему вводу, как сопровождение: конец хода
+    /// приходит раньше, чем процесс перестаёт считать себя занятым.
+    async fn await_input(&mut self) {
+        loop {
+            if let AdapterEvent::Phase {
+                phase: Phase::AwaitingInput,
+                ..
+            } = self.event().await
+            {
+                return;
             }
         }
     }
@@ -2262,6 +2276,188 @@ async fn startup_fork_before_mcp_readiness_keeps_the_next_turn_gated() {
         status.success(),
         "pi exited after startup --fork: {status:?}"
     );
+}
+
+fn model_entry(id: &str, name: &str) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "reasoning": true,
+        "input": ["text"],
+        "contextWindow": 32000,
+        "maxTokens": 100,
+    })
+}
+
+fn add_mock_model(lab: &Lab, id: &str, name: &str) {
+    let mut models: Value =
+        serde_json::from_slice(&fs::read(lab.agent.join("models.json")).unwrap()).unwrap();
+    models["providers"]["mock"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(model_entry(id, name));
+    fs::write(lab.agent.join("models.json"), models.to_string()).unwrap();
+}
+
+// Явная смена на модель, добавленную в связанный models.json после старта:
+// живой реестр её не знает, поэтому между ходами поднимается новый процесс на
+// том же файле сессии, и только get_state подтверждает применение.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn model_added_to_linked_models_is_applied_after_a_restart() {
+    let lab = Lab::start(vec![Reply::text("first"), Reply::text("second")]).await;
+    // Кэш динамического каталога не должен скрывать модель из models.json.
+    fs::write(
+        lab.agent.join("models-store.json"),
+        json!({"mock": {"fetchedAt": 0, "models": []}}).to_string(),
+    )
+    .unwrap();
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    let started = bench.start().await;
+    let session = started.native_conversation_id.clone();
+    bench.transmit("first").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    bench.await_input().await;
+
+    add_mock_model(&bench.lab, "y", "New model");
+    bench
+        .transmit_with(
+            "second",
+            Some(SettingsChange {
+                model: Some("mock/y".into()),
+                effort: Some("high".into()),
+                ..SettingsChange::default()
+            }),
+        )
+        .await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::CliRestarted { .. })),
+        "{events:?}"
+    );
+    assert!(PathBuf::from(&session).is_file(), "{session}");
+
+    let requests = bench.lab.stub.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[1]["model"], "y");
+    assert!(
+        serde_json::to_string(&requests[1])
+            .unwrap()
+            .contains("\"high\""),
+        "the requested effort must reach the provider: {}",
+        requests[1]
+    );
+    bench.close().await;
+
+    // Повторное открытие того же файла: модель, история и гейт на месте.
+    let marker = std::env::temp_dir().join(format!("pi-reopen-{}", Uuid::now_v7()));
+    let lab = bench.lab;
+    lab.stub.push(Reply::tool(
+        "bash",
+        json!({"command": format!("printf REOPEN > {}", marker.display())}),
+    ));
+    lab.stub.push(Reply::text("blocked"));
+    let mut reopen = Bench::new(lab, Uuid::now_v7());
+    reopen.spec.native_conversation_id = Some(session.clone());
+    reopen.spec.model = "mock/y".into();
+    reopen.spec.effort = "high".into();
+    reopen.spec.permission_mode = "read_only".into();
+    let resumed = reopen.start().await;
+    assert_eq!(resumed.native_conversation_id, session);
+    reopen.transmit("reopen tool").await;
+    let events = reopen.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        !marker.exists(),
+        "read_only did not close the tool after reopen"
+    );
+    assert_eq!(
+        reopen.lab.stub.requests().last().unwrap()["model"],
+        "y",
+        "the resumed process kept the requested model"
+    );
+    reopen.close().await;
+}
+
+// Отказ для несуществующей модели не выбирает другую молча: проход отвергнут,
+// процесс возвращён на прежнюю модель, следующий ход работает.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_rejected_model_change_keeps_the_previous_model() {
+    let lab = Lab::start(vec![Reply::text("first"), Reply::text("second")]).await;
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("first").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    bench.await_input().await;
+
+    let mut input = bench.input("rejected");
+    input.settings = Some(SettingsChange {
+        model: Some("mock/missing".into()),
+        ..SettingsChange::default()
+    });
+    let outcome = tokio::time::timeout(WAIT, bench.adapter.transmit(&input, &bench.group))
+        .await
+        .expect("transmit");
+    assert!(
+        matches!(outcome, TransmitOutcome::Rejected(ref reason) if reason == "settings_not_applied"),
+        "{outcome:?}"
+    );
+
+    bench.transmit("second").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    let requests = bench.lab.stub.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[1]["model"], "m");
+    bench.close().await;
+}
+
+// Смена модели не перезапускает занятый ход и не теряет очередь.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_model_change_does_not_restart_a_busy_turn() {
+    let lab = Lab::start(vec![
+        Reply::Paced {
+            chunks: vec!["A".into(), "B".into()],
+            pause_ms: 800,
+        },
+        Reply::text("done"),
+    ])
+    .await;
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("busy").await;
+    tokio::time::timeout(WAIT, async {
+        while bench.lab.stub.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the busy turn reached the provider");
+    let before = bench.lab.stub.requests().len();
+    add_mock_model(&bench.lab, "y", "New model");
+
+    let mut input = bench.input("change");
+    input.settings = Some(SettingsChange {
+        model: Some("mock/y".into()),
+        ..SettingsChange::default()
+    });
+    let outcome = tokio::time::timeout(WAIT, bench.adapter.transmit(&input, &bench.group))
+        .await
+        .expect("transmit");
+    assert!(
+        matches!(outcome, TransmitOutcome::Rejected(ref reason) if reason == "settings_not_applied"),
+        "{outcome:?}"
+    );
+    assert_eq!(bench.lab.stub.requests().len(), before);
+    assert_eq!(bench.lab.stub.requests()[0]["model"], "m");
+    bench.close().await;
 }
 
 // S4: контекстные файлы читаются только при старте, поэтому смена пресета
