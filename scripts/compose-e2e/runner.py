@@ -501,7 +501,12 @@ def prepare_speech(temp: Path) -> tuple[dict, dict]:
     bin_dir = temp / "bin"
     bin_dir.mkdir(mode=0o700)
     wrapper = bin_dir / "espeak-ng"
-    text = "#!/bin/sh\nexec python3 -I {} \"$@\"\n".format(shlex.quote(str(helper)))
+    # drive.run зовёт espeak-ng с clean_env() и выбрасывает CANTERLOT_*: проверенный id
+    # образа должен быть зашит в саму обёртку, а не приходить из внешней среды.
+    text = ("#!/bin/sh\n"
+            f"CANTERLOT_E2E_ESPEAK_IMAGE={shlex.quote(image)}\n"
+            "export CANTERLOT_E2E_ESPEAK_IMAGE\n"
+            f"exec python3 -I {shlex.quote(str(helper))} \"$@\"\n")
     wrapper.write_text(text)
     wrapper.chmod(0o755)
     path = os.environ.get("PATH", "")

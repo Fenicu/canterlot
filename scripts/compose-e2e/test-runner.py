@@ -55,7 +55,7 @@ OTHER_DAEMON = hashlib.sha256(b"other-daemon").hexdigest()
 
 
 FAKE_TOOLS = r'''#!/usr/bin/env python3
-import io, json, os, shlex, sys, tarfile
+import io, json, os, shlex, sys, tarfile, wave
 from pathlib import Path
 
 role, argv = sys.argv[1], sys.argv[2:]
@@ -137,7 +137,17 @@ if role == "docker":
         log = os.environ.get("FAKE_DOCKER_RUN_LOG")
         if log:
             Path(log).write_text(json.dumps(argv))
-        sys.stdout.buffer.write(os.environ.get("FAKE_SPEECH_BYTES", "RIFFfake").encode())
+        given = os.environ.get("FAKE_SPEECH_BYTES")
+        if given is not None:
+            sys.stdout.buffer.write(given.encode())
+        else:
+            buffer = io.BytesIO()
+            with wave.open(buffer, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes(b"\x00\x00" * 1600)
+            sys.stdout.buffer.write(buffer.getvalue())
         sys.exit(0)
     print("fake docker: unsupported " + repr(argv), file=sys.stderr)
     sys.exit(3)
@@ -275,6 +285,18 @@ if jobs > 1 and ownership is not None \
         ownership["status"] = "kept"
     (path.parent / (path.name + ".ownership.json")).write_text(
         json.dumps(ownership, indent=1) + "\n")
+if os.environ.get("FAKE_E2E_DRIVE_SPEECH"):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "drive", os.environ["FAKE_E2E_DRIVE_SPEECH"])
+    drive = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(drive)
+    speech = drive.synthesize_speech("проверка речи")
+    if not speech:
+        raise SystemExit("drive.synthesize_speech returned no samples")
+    out = os.environ.get("FAKE_E2E_DRIVE_OUT")
+    if out:
+        Path(out).write_text(str(len(speech)))
 raise SystemExit(0 if report["ok"] else 1)
 '''
 
@@ -641,19 +663,9 @@ class RunnerTests(unittest.TestCase):
     def test_run_uses_container_speech_without_system_engine(self) -> None:
         path, result = self.fixture.input()
         self.ok(result, "input")
-        only = self.base / "only"
-        only.mkdir()
-        for tool in ("bash", "sh", "git", "python3", "dirname", "cat", "env", "uname",
-                     "sed"):
-            found = shutil.which(tool)
-            if not found:
-                self.skipTest(f"{tool} is not installed")
-            os.symlink(found, only / tool)
-        for tool in ("docker", "ssh"):
-            os.symlink(self.fixture.tools / tool, only / tool)
         log = self.state_log()
         job, directory, run = self.fixture.run_part(
-            path, "core", path=str(only),
+            path, "core", path=self.restricted_path(),
             extra={"CANTERLOT_E2E_ESPEAK_IMAGE": SPEECH_IMAGE,
                    "FAKE_DOCKER_RUN_LOG": str(log), "FAKE_E2E_SPEAK": "1"})
         self.ok(run, "container speech run")
@@ -698,6 +710,19 @@ class RunnerTests(unittest.TestCase):
 
     def state_log(self) -> Path:
         return self.fixture.state / "docker-run.json"
+
+    def restricted_path(self) -> str:
+        only = self.base / ("only-" + uuid.uuid4().hex)
+        only.mkdir()
+        for tool in ("bash", "sh", "git", "python3", "dirname", "cat", "env", "uname",
+                     "sed"):
+            found = shutil.which(tool)
+            if not found:
+                self.skipTest(f"{tool} is not installed")
+            os.symlink(found, only / tool)
+        for tool in ("docker", "ssh"):
+            os.symlink(self.fixture.tools / tool, only / tool)
+        return str(only)
 
     def setUp_state(self) -> None:
         # Возвращает исходные метки после подмены в предыдущем случае.
@@ -1153,6 +1178,27 @@ class RunnerTests(unittest.TestCase):
         self.refuses(result, "outputs inside the working copy", "inside the working copy")
 
     # --- речь ---
+
+    def test_drive_speech_wrapper_binds_image_under_clean_env(self) -> None:
+        path, result = self.fixture.input()
+        self.ok(result, "input")
+        out = self.fixture.state / "drive-speech.txt"
+        log = self.fixture.state / "drive-docker.json"
+        job, directory, run = self.fixture.run_part(
+            path, "core", path=self.restricted_path(),
+            extra={"CANTERLOT_E2E_ESPEAK_IMAGE": SPEECH_IMAGE,
+                   "FAKE_E2E_DRIVE_SPEECH": str(HERE / "drive.py"),
+                   "FAKE_E2E_DRIVE_OUT": str(out),
+                   "FAKE_DOCKER_RUN_LOG": str(log)})
+        self.ok(run, "drive.synthesize_speech through the wrapper")
+        self.assertTrue(out.is_file(), run.stderr)
+        self.assertGreater(int(out.read_text()), 0)
+        argv = json.loads(log.read_text())
+        self.assertIn("--network", argv)
+        self.assertEqual(argv[argv.index("--network") + 1], "none")
+        self.assertIn(SPEECH_IMAGE, argv)
+        part = json.loads((directory / ".compose-out/part.json").read_text())
+        self.assertEqual(part["speech"], {"mode": "container", "image": SPEECH_IMAGE})
 
     def test_speech_helper_uses_stdout_and_refuses_bad_input(self) -> None:
         helper = self.fixture.root / "scripts/compose-e2e/runner-speech/espeak-ng.py"
