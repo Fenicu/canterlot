@@ -96,6 +96,7 @@ VER=""
 SHA12=""
 ORIGIN="${SITE_ORIGIN:-}"
 MAX_AGE="${INSTALLER_SNAPSHOT_MAX_AGE_H:-24}"
+GRPC_PORT="${INSTALLER_GRPC_PORT:-7443}"
 UPDATE_TIMEOUT="${INSTALLER_UPDATE_TIMEOUT:-1800}"
 HUB_WAIT="${INSTALLER_HUB_WAIT:-180}"
 MIN_FREE_MB="${INSTALLER_MIN_FREE_MB:-2048}"
@@ -173,9 +174,20 @@ fetch_ops() {
     fi
 }
 
+check_hub_root() {
+    local uid
+    uid="$(remote "id -u")" || die "cannot read the uid on ${HUB_SSH}"
+    [[ ${uid} == "0" ]] || die "the installer host commands must run as root on ${HUB_SSH} (got uid ${uid})"
+}
+
 hub_baseline() {
+    check_hub_root
     fetch_install_toml
     install_facts >"${TMP}/install.facts" || exit 2
+    local grpc
+    grpc="$(fact_get grpc_endpoint)"
+    [[ ${grpc##*:} == "${GRPC_PORT}" ]] \
+        || die "grpc_endpoint ${grpc} does not use the expected port ${GRPC_PORT}"
     fetch_manifest
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" manifest --file "${TMP}/installation.toml" \
         >"${TMP}/manifest.facts"
@@ -414,6 +426,7 @@ cmd_stage() {
 # --- хаб -------------------------------------------------------------------------------
 
 recheck_hub() {
+    check_hub_root
     session_load
     fetch_install_toml
     install_facts >"${TMP}/install.facts" || exit 2
@@ -608,7 +621,8 @@ cmd_hub() {
     printf 'dispatched=yes\n'
     local rc=0 verify_rc=0
     set +e
-    remote "timeout ${UPDATE_TIMEOUT} $(shq "${CTL_TARGET}") update --version $(shq "${VER}") --from-dir $(shq "$(stage_path)")"
+    remote "env -u CANTERLOT_CTL_WORKER_ONLY -u CANTERLOT_CTL_IN_UNIT -u CANTERLOT_REEXEC \
+        timeout ${UPDATE_TIMEOUT} $(shq "${CTL_TARGET}") update --version $(shq "${VER}") --from-dir $(shq "$(stage_path)")"
     rc=$?
     set -e
     log "hub update exited ${rc}"
@@ -726,7 +740,8 @@ cmd_worker() {
     ctl="$(install_target_cli)"
     printf 'dispatched=yes\n'
     set +e
-    env HOME="${WORKER_HOME}" "${ctl}" update --version "${VER}" --from-dir "${DIST}/publish"
+    env -u CANTERLOT_CTL_WORKER_ONLY -u CANTERLOT_CTL_IN_UNIT -u CANTERLOT_REEXEC \
+        HOME="${WORKER_HOME}" "${ctl}" update --version "${VER}" --from-dir "${DIST}/publish"
     rc=$?
     set -e
     log "worker update exited ${rc}"
