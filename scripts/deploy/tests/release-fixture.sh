@@ -116,21 +116,51 @@ if [ -e "${FAKE_ROOT}/state/build-fail" ]; then echo "build failed (fixture)"; e
 sha="$(git rev-parse "$1^{commit}")"
 d="${CANTERLOT_DIST_ROOT}/${sha:0:12}"
 ver="${1#v}"
-mkdir -p "${d}/hub/bin" "${d}/worker/bin" "${d}/ctl/bin" "${d}/web" "${d}/publish"
+mkdir -p "${d}/hub/bin" "${d}/worker/bin" "${d}/ctl/bin" "${d}/web/_app/immutable" "${d}/publish"
 for bin in hub/bin/canterlot-hub hub/bin/canterlot-speech worker/bin/canterlot-worker ctl/bin/canterlot; do
     printf '#!/bin/sh\necho "%s %s"\n' "${bin##*/}" "${ver}" >"${d}/${bin}"
     chmod 0755 "${d}/${bin}"
 done
-echo '<!doctype html>' >"${d}/web/200.html"
-for name in "canterlot-hub-${ver}-x86_64-linux-gnu.tar.gz" "canterlot-worker-${ver}-x86_64-linux-gnu.tar.gz" \
-    "canterlot-web-${ver}.tar.gz" "canterlot-${ver}-x86_64-linux.tar.gz" "canterlot-csp-${ver}.txt" install.sh; do
-    echo "${name} of ${sha}" >"${d}/publish/${name}"
-done
+printf '<!doctype html>\n' >"${d}/web/200.html"
+printf '{"version":"%s"}\n' "${sha:0:12}" >"${d}/web/_app/version.json"
+printf '// %s\n' "${sha:0:12}" >"${d}/web/_app/immutable/app.js"
+# Настоящие маленькие архивы выпуска: проверки установщика читают их содержимое, а
+# утилита воркера распаковывает из архива утилиты целевой CLI.
+work="$(mktemp -d "${FAKE_ROOT}/tmp/archives.XXXXXX")"
+mkdir -p "${work}/hub/bin" "${work}/worker/bin" "${work}/ctl" "${work}/web/_app/immutable"
+printf '#!/bin/sh\necho "canterlot-hub %s"\n' "${ver}" >"${work}/hub/bin/canterlot-hub"
+printf '#!/bin/sh\necho "canterlot-speech %s"\n' "${ver}" >"${work}/hub/bin/canterlot-speech"
+printf '#!/bin/sh\necho "canterlot-worker %s"\n' "${ver}" >"${work}/worker/bin/canterlot-worker"
+cat >"${work}/worker/bin/canterlot-worker" <<'SH'
+#!/usr/bin/env bash
+# Фейковый воркер: состояние и способности читаются из стенда, как у настоящего JSON.
+case "${1:-}" in
+    status) cat "${FAKE_ROOT}/state/worker-status.json" ;;
+    capabilities)
+        printf 'capability exec_v1\ncapability jobs_inplace_v1\nharness claude_code\nharness codex\nharness opencode\n' ;;
+    *) echo "fake worker: unsupported $*" >&2; exit 99 ;;
+esac
+SH
+cat >"${work}/ctl/canterlot" <<SH
+#!/bin/sh
+CANTERLOT_FAKE_ROLE=worker exec "${FAKE_ROOT}/fake-bin/canterlot" "\$@"
+SH
+printf '<!doctype html>\n' >"${work}/web/200.html"
+printf '{"version":"%s"}\n' "${sha:0:12}" >"${work}/web/_app/version.json"
+printf '// %s\n' "${sha:0:12}" >"${work}/web/_app/immutable/app.js"
+chmod 0755 "${work}/hub/bin/"* "${work}/worker/bin/"* "${work}/ctl/canterlot"
+tar -czf "${d}/publish/canterlot-hub-${ver}-x86_64-linux-gnu.tar.gz" -C "${work}/hub" bin
+tar -czf "${d}/publish/canterlot-worker-${ver}-x86_64-linux-gnu.tar.gz" -C "${work}/worker" bin
+tar -czf "${d}/publish/canterlot-${ver}-x86_64-linux.tar.gz" -C "${work}/ctl" canterlot
+tar -czf "${d}/publish/canterlot-web-${ver}.tar.gz" -C "${work}/web" 200.html _app
+rm -rf "${work}"
+printf "default-src 'self'; connect-src wss://chat.example.com\n" >"${d}/publish/canterlot-csp-${ver}.txt"
+printf '#!/bin/sh\necho install %s\n' "${ver}" >"${d}/publish/install.sh"
 (cd "${d}/publish" && sha256sum -- *.tar.gz *.txt install.sh >SHA256SUMS)
 printf 'sha=%s\nmigrations_last=0041_x.sql\nsource=%s\n' "${sha:0:12}" "${sha}" >"${d}/RELEASE"
 printf 'format=1\ncapabilities=exec_v1 pilot\n' >"${d}/EXPECT"
 # Без find: на его вызове test-release-signals шлёт сигнал фазе dist.
-(cd "${d}" && sha256sum ./EXPECT ./RELEASE ./ctl/bin/* ./hub/bin/* ./publish/* ./web/* ./worker/bin/* >SHA256SUMS)
+(cd "${d}" && sha256sum ./EXPECT ./RELEASE ./ctl/bin/* ./hub/bin/* ./publish/* ./web/200.html ./web/_app/version.json ./web/_app/immutable/* ./worker/bin/* >SHA256SUMS)
 echo "built ${d}"
 EOF
     cat >"${r}/scripts/deploy/stage.sh" <<'EOF'
@@ -283,6 +313,11 @@ make_release_repo() {
     printf '.superpowers/\n' >"${RREPO}/.gitignore"
     cp "${REPO_ROOT}/scripts/release.sh" "${REPO_ROOT}/scripts/check-version.sh" "${RREPO}/scripts/"
     cp "${REPO_ROOT}/scripts/deploy/deploy.conf" "${REPO_ROOT}/scripts/deploy/traps.sh" "${RREPO}/scripts/deploy/"
+    # Драйвер установщика — настоящий: подменены только транспорт и утилита на хосте.
+    cp "${REPO_ROOT}/scripts/deploy/installer.sh" "${REPO_ROOT}/scripts/deploy/installer-evidence.py" \
+        "${REPO_ROOT}/scripts/deploy/installer-payload.py" "${RREPO}/scripts/deploy/"
+    chmod +x "${RREPO}/scripts/deploy/installer.sh" "${RREPO}/scripts/deploy/installer-evidence.py" \
+        "${RREPO}/scripts/deploy/installer-payload.py"
     # Настоящие скрипты и шаблоны compose-установки: фазы images…promote гоняют их.
     mkdir -p "${RREPO}/scripts/compose" "${RREPO}/docker"
     cp "${REPO_ROOT}"/scripts/compose/*.sh "${REPO_ROOT}/scripts/compose/scan-layers.py" "${RREPO}/scripts/compose/"

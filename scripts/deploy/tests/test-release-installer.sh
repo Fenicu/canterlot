@@ -1,0 +1,422 @@
+#!/usr/bin/env bash
+# scripts/release.sh ship на принятом хосте установщика: отдельный backend, точный
+# закреплённый payload, две независимые операции (хаб, затем воркер), доказательства
+# операций из записей, --continue и отказы. Транспорт — fake ssh, утилита хоста —
+# fake-bin/canterlot; настоящие архивы выпуска собирает подмена build-release.sh.
+# shellcheck disable=SC2015 # assert pattern: both branches always exit 0
+HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${HARNESS_DIR}/../../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib-harness.sh
+source "${HARNESS_DIR}/lib-harness.sh"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=cutover-fixture.sh
+source "${HARNESS_DIR}/cutover-fixture.sh"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=release-fixture.sh
+source "${HARNESS_DIR}/release-fixture.sh"
+unset -f cargo
+
+INSTALLATION_ID="00000000-0000-7000-8000-000000000001"
+RESTORE_ID="00000000-0000-7000-8000-000000000002"
+OWNER_ID="00000000-0000-7000-8000-000000000003"
+SYSTEM_ID="7000000000000000001"
+DATABASE_OID=16384
+LIVE_WORKER_SHA=111111111111
+
+# Запись операции установщика: тот же JSON, что пишет canterlot-ctl (ops.rs).
+write_record() {
+    local dir="$1" kind="$2" target="$3" previous="$4" result="$5" phase="$6"
+    shift 6
+    mkdir -p "${dir}"
+    python3 - "$dir" "$kind" "$target" "$previous" "$result" "$phase" "$INSTALLATION_ID" "$RESTORE_ID" "$OWNER_ID" "$SYSTEM_ID" "$DATABASE_OID" "$@" <<'PY'
+import datetime, json, os, sys, uuid
+out, kind, target, previous, result, phase = sys.argv[1:7]
+installation, restore, owner, system, oid = sys.argv[7:12]
+flags = sys.argv[12:]
+now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+def value(prefix):
+    for flag in flags:
+        if flag.startswith(prefix + "="):
+            return flag.split("=", 1)[1]
+    return None
+record_id = value("id") or str(uuid.uuid4())
+history_phases = (value("history") or "begin,done").split(",")
+phase = value("phase") or phase
+record = {
+    "id": record_id,
+    "kind": kind,
+    "target": target if target else None,
+    "previous": None if previous in ("", "none") else previous,
+    "db_identity": {
+        "system_identifier": system,
+        "database_oid": int(oid),
+        "installation_id": installation,
+        "restore_generation": restore,
+        "owner_id": owner,
+    },
+    "dump": value("dump"),
+    "phase": phase,
+    "traffic": value("traffic") or "Admitted",
+    "history": [[now, item] for item in history_phases],
+    "result": result if result == "Done" else {result: {"reason": "fixture"}},
+    "workers": [],
+    "details": {
+        "migrations": [],
+        "tables": 12,
+        "reason": None,
+        "warnings": json.loads(value("warnings") or "[]"),
+        "manual": json.loads(value("manual") or "[]"),
+        "created_paths": [],
+        "adopt": {},
+    },
+}
+with open(os.path.join(out, record_id + ".json"), "w", encoding="utf-8") as file:
+    json.dump(record, file, indent=2)
+    file.write("\n")
+print(record_id)
+PY
+}
+
+# Принятый хост: установщик на hub, PWA, v1.0.0; отдельный воркер этой машины на
+# прежней раскладке releases/<sha12>, без общих с хабом компонентов.
+make_installer_site() {
+    local hub="${INSTALLER_HUB_ROOT}" worker="${INSTALLER_WORKER_HOME}"
+    local ops="${hub}/var/lib/canterlot/ops" rel="${hub}/opt/canterlot/hub/releases/1.0.0"
+    mkdir -p "${hub}/etc/canterlot" "${hub}/etc/canterlot/manifest" "${hub}/usr/local/bin" \
+        "${hub}/opt/canterlot/ctl/1.0.0" "${rel}/bin" "${hub}/opt/canterlot/web/releases/1.0.0/_app/immutable" \
+        "${hub}/var/lib/canterlot/backups" "${hub}/var/lib/canterlot/postgres" \
+        "${hub}/var/lib/canterlot/staging" "${ops}"
+    # Скаляры идут до таблиц: после [components] ключи относились бы к ней.
+    cat >"${hub}/etc/canterlot/install.toml" <<EOF
+format = 1
+tls = "external"
+origin = "https://hub.canterlot.test"
+grpc_endpoint = "hub.canterlot.test:7443"
+grpc_publish_ip = "192.0.2.5"
+http_publish_ip = "192.0.2.5"
+manifest_dir = "${hub}/etc/canterlot/manifest"
+hub_uid = 980
+hub_gid = 980
+created_paths = []
+adopted_paths = []
+
+[components]
+postgres = true
+hub = true
+web = true
+caddy = true
+worker = false
+host_agent = false
+EOF
+    printf 'installation_id = "%s"\nrestore_generation = "%s"\nrestore_in_progress = false\n' \
+        "${INSTALLATION_ID}" "${RESTORE_ID}" >"${hub}/etc/canterlot/manifest/installation.toml"
+    printf '#!/bin/sh\necho "canterlot-hub 1.0.0"\n' >"${rel}/bin/canterlot-hub"
+    chmod 0755 "${rel}/bin/canterlot-hub"
+    ln -sfn releases/1.0.0 "${hub}/opt/canterlot/hub/current"
+    mkdir -p "${hub}/opt/canterlot/web/releases/1.0.0/_app/immutable"
+    printf '<!doctype html>\n' >"${hub}/opt/canterlot/web/releases/1.0.0/200.html"
+    printf '{"version":"000000000000"}\n' >"${hub}/opt/canterlot/web/releases/1.0.0/_app/version.json"
+    printf '// old chunk\n' >"${hub}/opt/canterlot/web/releases/1.0.0/_app/immutable/old.js"
+    ln -sfn releases/1.0.0 "${hub}/opt/canterlot/web/build"
+    printf 'canterlot-pre-1.1.0.dump\n' >"${hub}/var/lib/canterlot/backups/previous.dump"
+    # Установленная утилита хаба: роль hub только у стенда; настоящая — один бинарь.
+    cat >"${hub}/opt/canterlot/ctl/1.0.0/canterlot" <<SH
+#!/bin/sh
+CANTERLOT_FAKE_ROLE=hub exec "${FAKE_ROOT}/fake-bin/canterlot" "\$@"
+SH
+    chmod 0755 "${hub}/opt/canterlot/ctl/1.0.0/canterlot"
+    ln -sfn "${hub}/opt/canterlot/ctl/1.0.0/canterlot" "${hub}/usr/local/bin/canterlot"
+    write_record "${ops}" Adopt 1.0.0 none Done "done" id="01900000-0000-7000-8000-000000000001" >/dev/null
+    # Отдельный воркер: прежняя раскладка releases/<sha12>, свой конфиг и состояние.
+    mkdir -p "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin" \
+        "${worker}/.config/canterlot" "${worker}/.local/state/canterlot-ctl/ops"
+    cat >"${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+    status) cat "${FAKE_ROOT}/state/worker-status.json" ;;
+    capabilities)
+        printf 'capability exec_v1\nharness claude_code\nharness codex\nharness opencode\n' ;;
+    *) exit 99 ;;
+esac
+SH
+    chmod 0755 "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker"
+    ln -sfn "releases/${LIVE_WORKER_SHA}" "${worker}/.local/opt/canterlot/current"
+    printf '[machine]\nname = "workstation"\n' >"${worker}/.config/canterlot/worker.toml"
+    printf '{"version":"1.0.0","connected":true,"hub_version":"1.0.0","executions":[]}\n' \
+        >"${FAKE_ROOT}/state/worker-status.json"
+    # Доверенный отпечаток установленной утилиты хаба (в работе — site.env).
+    export INSTALLER_CTL_SHA256
+    INSTALLER_CTL_SHA256="$(sha256sum "${hub}/opt/canterlot/ctl/1.0.0/canterlot" | cut -d' ' -f1)"
+    # Свежий проверенный снимок PBS.
+    printf '[{"vmid":%s,"ctime":%s,"content":"backup","volid":"backup_storage:backup/ct/%s/fixture","verification":{"state":"ok"}}]\n' \
+        "${HUB_CTID}" "$(date +%s)" "${HUB_CTID}" >"${FAKE_ROOT}/state/pbs-content.json"
+    export INSTALLER_SNAPSHOT_MAX_AGE_H=24
+    # Что увидит docker inspect после обновления: стенд обновляет эти файлы fake CLI.
+    printf '4242\n' >"${FAKE_ROOT}/state/hub-pid"
+    printf '{"version":"000000000000"}\n' >"${FAKE_ROOT}/state/container-web-version.json"
+    printf '[]\n' >"${FAKE_ROOT}/state/hub-mounts.json"
+    printf 'sha256:%064d\n' 0 >"${FAKE_ROOT}/state/container-hub-sha256"
+    printf '1.0.0\n' >"${FAKE_ROOT}/state/container-hub-version"
+}
+
+setup_installer() {
+    setup_case "release-installer-$1"
+    make_release_repo
+    make_installer_site
+}
+
+# Вызовы утилиты установщика: строка на вызов.
+installer_calls() { grep '^canterlot ' "${FAKE_ROOT}/state/calls.log" || true; }
+hub_calls() { installer_calls | grep '^canterlot hub ' || true; }
+worker_calls() { installer_calls | grep '^canterlot worker ' || true; }
+state_val() { sed -n "s/^$1=//p" "${RDIR}/release-${RVER}.state" 2>/dev/null | head -1; }
+journal_installer() { printf '%s' "${RDIR}/pilot-deploy-log.md"; }
+
+# Ни одного нативного шага: stage/fastpath/cutover/SQL/веб-активация.
+assert_no_native_steps() {
+    local label="$1" pattern
+    for pattern in '^stage ' '^fastpath' '^cutover' '^psql' 'webstage' 'canterlot-hub geoip'; do
+        if grep -qE -- "${pattern}" "${FAKE_ROOT}/state/calls.log"; then
+            case_fail "${label}: a native step ran (${pattern})"
+        else
+            case_ok "${label}: no native step ${pattern}"
+        fi
+    done
+}
+
+case_begin "adopted hub: installer backend stages the pinned payload and updates hub then worker"
+setup_installer happy
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "exit 0"
+assert_eq "$(rres status)/$(rres backend)" "done/installer" "result: done with backend=installer"
+assert_eq "$(rres published)" "yes" "the release is published"
+assert_eq "$(rstate backend)" "installer" "state records the backend"
+assert_eq "$(rstate phase_hub-update)/$(rstate phase_worker-update)" "done/done" "both operations are done"
+assert_eq "$(hub_calls | wc -l)" "1" "the hub was updated exactly once"
+assert_eq "$(worker_calls | wc -l)" "1" "the worker was updated exactly once"
+assert_contains "${FAKE_ROOT}/state/calls.log" "canterlot hub update --version ${RVER} --from-dir " "the hub takes --version and --from-dir"
+assert_contains "${FAKE_ROOT}/state/calls.log" "canterlot worker update --version ${RVER} --from-dir " "the worker takes the same arguments"
+assert_not_contains "${FAKE_ROOT}/state/calls.log" "--force" "no --force"
+assert_not_contains "${FAKE_ROOT}/state/calls.log" "--worker-only" "no --worker-only"
+assert_not_contains "${FAKE_ROOT}/state/calls.log" "--hub-chain" "no colocated chain"
+assert_contains "${FAKE_ROOT}/state/calls.log" "check-proxy https://hub.canterlot.test --installer" "the negative check uses the installer interface"
+assert_not_contains "${FAKE_ROOT}/state/calls.log" "check-proxy https://hub.canterlot.test --positive" "ship never sends the positive sign-in check"
+assert_eq "$(readlink "${INSTALLER_HUB_ROOT}/opt/canterlot/hub/current")" "releases/${RVER}" "hub current points at the target"
+assert_eq "$(readlink "${INSTALLER_WORKER_HOME}/.local/opt/canterlot/current")" "releases/${RVER}" "worker current points at the target"
+assert_eq "$(readlink "${INSTALLER_HUB_ROOT}/opt/canterlot/web/build")" "releases/${RVER}" "web build points at the target"
+assert_eq "$(readlink "${INSTALLER_HUB_ROOT}/usr/local/bin/canterlot" | sed 's#.*/ctl/##; s#/canterlot##')" "${RVER}" "the installed CLI is the target one"
+stage="$(state_val stage_dir)"
+assert_eq "$(find "${stage}" -maxdepth 1 -type f | wc -l)" "12" "the staged payload has exactly 12 files"
+(cd "${stage}" && sha256sum --quiet -c SHA256SUMS) && case_ok "the staged SHA256SUMS verifies" || case_fail "the staged SHA256SUMS does not verify"
+assert_eq "$(state_val hub_exit)/$(state_val worker_exit)" "0/0" "both recorded exits are zero"
+assert_eq "$(state_val ops_digest)" "$(rres installer_ops_digest)" "the hub baseline digest is recorded in the result"
+assert_eq "$(rstate installed_payload_files)" "12" "the state pins 12 payload files"
+assert_contains "$(journal_installer)" "### Installer" "journal: installer section"
+assert_contains "$(journal_installer)" "record \`" "journal: the operation records"
+assert_contains "$(journal_installer)" "--positive --installer" "journal: the owner-only positive command"
+assert_no_native_steps happy
+# Второй запуск без --continue только печатает состояние, ничего не повторяя.
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "3" "a saved state needs --continue"
+assert_eq "$(hub_calls | wc -l)" "1" "no second hub update"
+teardown_case
+case_end
+
+case_begin "--continue after a failed proxy check republishes without repeating the updates"
+setup_installer resume
+: >"${FAKE_ROOT}/state/proxy-fail"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "the first run stops before publishing"
+assert_eq "$(rres published)" "no" "nothing was published"
+assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/1" "both updates ran once"
+rm -f "${FAKE_ROOT}/state/proxy-fail"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "the resumed run publishes"
+assert_eq "$(rres status)/$(rres published)" "done/yes" "result: done and published"
+assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/1" "the updates are not repeated"
+assert_eq "$(grep -c '^check-proxy ' "${FAKE_ROOT}/state/calls.log")" "4" "the negative check runs before and right before publication, on both attempts"
+assert_not_contains "${FAKE_ROOT}/state/calls.log" "--positive" "the resumed publication is still negative-only"
+assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "1" "published once"
+teardown_case
+case_end
+
+case_begin "legacy saved state or another backend is refused on an adopted host"
+setup_installer legacy
+head_sha="$(git -C "${RREPO}" rev-parse HEAD)"
+mkdir -p "${RDIR}"
+printf 'format=1\nversion=%s\ntag=v%s\nsha=%s\n' "${RVER}" "${RVER}" "${head_sha}" >"${RDIR}/release-${RVER}.state"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "2" "a state without backend is refused"
+case "$(rres reason)" in *legacy*|*backend*) case_ok "the refusal names the backend" ;; *) case_fail "reason [$(rres reason)]" ;; esac
+assert_eq "$(installer_calls | wc -l)" "0" "nothing was dispatched"
+assert_eq "$(origin_tag)" "" "no tag was created"
+teardown_case
+case_end
+
+case_begin "a failed backend discovery is not absence: no native fallback"
+setup_installer detect-fail
+export FAKE_FAIL_CMD="etc/canterlot/install.toml"
+run_release ship "${RVER}"
+unset FAKE_FAIL_CMD
+assert_eq "${RREL_RC}" "2" "the run refuses"
+case "$(rres reason)" in *backend*|*detect*) case_ok "the refusal names backend detection" ;; *) case_fail "reason [$(rres reason)]" ;; esac
+assert_eq "$(installer_calls | wc -l)" "0" "no installer command ran"
+assert_eq "$(origin_tag)" "" "no tag was created"
+assert_no_native_steps detect-fail
+teardown_case
+case_end
+
+case_begin "the first installed CLI is pinned by an operator-supplied sha256"
+setup_installer trust
+export INSTALLER_CTL_SHA256=""
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "a missing digest is refused"
+case "$(rres reason)" in *sha256*|*trusted*|*CLI*) case_ok "the refusal names the trusted CLI digest" ;; *) case_fail "reason [$(rres reason)]" ;; esac
+assert_eq "$(installer_calls | wc -l)" "0" "nothing ran"
+INSTALLER_CTL_SHA256="$(printf '%064d' 7)"
+export INSTALLER_CTL_SHA256
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "a mismatching digest is refused"
+assert_eq "$(installer_calls | wc -l)" "0" "nothing ran with the wrong CLI"
+teardown_case
+case_end
+
+case_begin "a colocated worker is refused: the hub must be hub-only"
+setup_installer colocated
+sed -i 's/^worker = false$/worker = true/' "${INSTALLER_HUB_ROOT}/etc/canterlot/install.toml"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "the run refuses"
+case "$(rres reason)" in *hub-only*|*worker*) case_ok "the refusal names the hub-only rule" ;; *) case_fail "reason [$(rres reason)]" ;; esac
+assert_eq "$(installer_calls | wc -l)" "0" "no update ran"
+assert_eq "$(origin_tag)" "" "no tag was created"
+teardown_case
+case_end
+
+case_begin "a dangling target link is an existing destination, not an absent one"
+setup_installer dangling
+ln -s releases/missing "${INSTALLER_HUB_ROOT}/opt/canterlot/hub/releases/${RVER}"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "the run refuses"
+case "$(rres reason)" in *existing*|*already*) case_ok "the refusal names the existing destination" ;; *) case_fail "reason [$(rres reason)]" ;; esac
+assert_eq "$(installer_calls | wc -l)" "0" "no update ran"
+assert_eq "$(origin_tag)" "" "no tag was created"
+teardown_case
+case_end
+
+case_begin "a stale PBS snapshot refuses before dispatch"
+setup_installer stale-pbs
+printf '[{"vmid":%s,"ctime":%s,"content":"backup","volid":"backup_storage:backup/ct/%s/old","verification":{"state":"failed"}}]\n' \
+    "${HUB_CTID}" "$(( $(date +%s) - 172800 ))" "${HUB_CTID}" >"${FAKE_ROOT}/state/pbs-content.json"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "the run stops before any update"
+assert_eq "$(hub_calls | wc -l)" "0" "no hub update was dispatched"
+assert_eq "$(rres published)" "no" "nothing was published"
+case "$(rres reason)" in *snapshot*|*PBS*|*backup*) case_ok "the refusal names the snapshot" ;; *) case_fail "reason [$(rres reason)]" ;; esac
+teardown_case
+case_end
+
+case_begin "a modified staged payload is refused, not overwritten"
+setup_installer tamper
+sha12="$(git -C "${RREPO}" rev-parse --short=12 HEAD)"
+stage="${INSTALLER_HUB_ROOT}/var/lib/canterlot/staging/installer-${sha12}"
+mkdir -p "${stage}"
+printf 'tampered\n' >"${stage}/install.sh"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "the run stops at staging"
+assert_eq "$(hub_calls | wc -l)" "0" "no update ran against a tampered payload"
+assert_eq "$(cat "${stage}/install.sh")" "tampered" "the foreign file is left as it was"
+assert_eq "$(rres published)" "no" "nothing was published"
+teardown_case
+case_end
+
+case_begin "a worker update without a switch record blocks publication"
+setup_installer no-switch
+: >"${FAKE_ROOT}/state/installer-worker-no-switch"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "the run stops"
+assert_eq "$(rres published)" "no" "nothing was published"
+assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "0" "publication did not run"
+case "$(rres reason)" in *switch*|*worker*) case_ok "the refusal names the worker evidence" ;; *) case_fail "reason [$(rres reason)]" ;; esac
+teardown_case
+case_end
+
+case_begin "hub warnings or a needs-owner record hold publication"
+for flag in installer-hub-warn installer-hub-needs-owner; do
+    setup_installer "${flag}"
+    : >"${FAKE_ROOT}/state/${flag}"
+    run_release ship "${RVER}"
+    assert_eq "${RREL_RC}" "1" "${flag}: the run stops"
+    assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "0" "${flag}: nothing is published"
+    assert_eq "$(worker_calls | wc -l)" "0" "${flag}: the worker is not updated after a failed hub"
+    teardown_case
+done
+case_end
+
+case_begin "a lost hub reply stays ambiguous and --continue never repeats it"
+setup_installer lost
+: >"${FAKE_ROOT}/state/installer-hub-exit-lost"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "the run stops as ambiguous"
+assert_eq "$(rres status)" "installer_unknown" "result: installer_unknown"
+assert_eq "$(rres published)" "no" "nothing was published"
+assert_eq "$(hub_calls | wc -l)" "1" "the hub update was dispatched once"
+before="$(hub_calls | wc -l)"
+rm -f "${FAKE_ROOT}/state/installer-hub-exit-lost"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "1" "a resume refuses the ambiguous operation"
+assert_eq "$(hub_calls | wc -l)" "${before}" "the hub update was not repeated even though a Done record exists"
+assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "0" "nothing is published"
+teardown_case
+case_end
+
+case_begin "read-only preflight and dry-run touch neither the hub nor the worker"
+setup_installer dryrun
+sha="$(git -C "${RREPO}" rev-parse HEAD)"
+sha12="${sha:0:12}"
+dist="${FAKE_ROOT}/dry-dist"
+git -C "${RREPO}" tag -a "v${RVER}" -m "fixture" >/dev/null
+(cd "${RREPO}" && CANTERLOT_DIST_ROOT="${dist}" bash scripts/build-release.sh "v${RVER}" --local >/dev/null)
+printf '{"hub":{"id":"sha256:%064d","digest":"sha256:%064d"},"web":{"id":"sha256:%064d","digest":"sha256:%064d"},"worker":{"id":"sha256:%064d","digest":"sha256:%064d"},"speech":{"id":"sha256:%064d","digest":"sha256:%064d"},"updater":{"id":"sha256:%064d","digest":"sha256:%064d"}}\n' \
+    1 1 2 2 3 3 4 4 5 5 >"${FAKE_ROOT}/state/dry-images.json"
+(cd "${RREPO}" && bash scripts/compose/release-assets.sh --dist "${dist}/${sha12}" \
+    --images "${FAKE_ROOT}/state/dry-images.json" --version "${RVER}" >/dev/null)
+: >"${FAKE_ROOT}/state/calls.log"
+snapshot() { find "${INSTALLER_HUB_ROOT}" "${INSTALLER_WORKER_HOME}" -printf '%p %s %T@\n' 2>/dev/null | sort; }
+before="$(snapshot)"
+(cd "${RREPO}" && bash scripts/deploy/installer.sh pin --dist "${dist}/${sha12}" --session "${FAKE_ROOT}/state/dry-manifest" \
+    --version "${RVER}" --sha12 "${sha12}" >/dev/null)
+(cd "${RREPO}" && bash scripts/deploy/installer.sh preflight --dist "${dist}/${sha12}" \
+    --session "${FAKE_ROOT}/state/dry-manifest" --version "${RVER}" --sha12 "${sha12}" \
+    --origin https://hub.canterlot.test >"${FAKE_ROOT}/state/dry-preflight.out")
+assert_eq "$?" "0" "the read-only preflight passes"
+after="$(snapshot)"
+if [ "${before}" = "${after}" ]; then case_ok "preflight changed no file on the hub or the worker"; else case_fail "preflight changed files"; fi
+assert_eq "$(grep -c '^canterlot ' "${FAKE_ROOT}/state/calls.log" || true)" "0" "preflight dispatched no update"
+assert_contains "${FAKE_ROOT}/state/dry-preflight.out" "backend=installer" "preflight reports the backend"
+assert_contains "${FAKE_ROOT}/state/dry-preflight.out" "payload_files=12" "preflight pins the payload"
+assert_contains "${FAKE_ROOT}/state/dry-preflight.out" "hub_previous=1.0.0" "preflight names the live hub"
+assert_contains "${FAKE_ROOT}/state/dry-preflight.out" "worker_previous_link=releases/${LIVE_WORKER_SHA}" "preflight pins the legacy worker link"
+teardown_case
+case_end
+
+case_begin "the staging transfer keeps the exact inventory"
+setup_installer inventory
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "exit 0"
+stage="$(state_val stage_dir)"
+(cd "${stage}" && find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort) >"${FAKE_ROOT}/state/stage.list"
+expected="$(printf '%s\n' env.example install.sh compose.yaml compose.grpc.yaml compose.sandbox.yaml compose.updater.yaml \
+    "canterlot-csp-${RVER}.txt" "canterlot-hub-${RVER}-x86_64-linux-gnu.tar.gz" \
+    "canterlot-worker-${RVER}-x86_64-linux-gnu.tar.gz" "canterlot-web-${RVER}.tar.gz" \
+    "canterlot-${RVER}-x86_64-linux.tar.gz" SHA256SUMS | LC_ALL=C sort)"
+assert_eq "$(cat "${FAKE_ROOT}/state/stage.list")" "${expected}" "the stage holds exactly the published inventory"
+teardown_case
+case_end
+
+if [ "${FAIL_COUNT}" = "0" ]; then
+    printf 'PASS: all installer release cases\n'
+else
+    printf 'FAIL: %s installer release check(s) failed\n' "${FAIL_COUNT}" >&2
+fi
+[ "${FAIL_COUNT}" = "0" ]

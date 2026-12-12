@@ -169,7 +169,11 @@ PY
 
 # --- ship: файлы и состояние -----------------------------------------------------
 
-PHASES=(tag push build dist images scan compose-check push-images stage-assets stage rehearsal execute proxy publish promote journal)
+# Фазы нативного выката; для принятого хоста установщика набор другой (см. set_phases).
+NATIVE_PHASES=(tag push build dist images scan compose-check push-images stage-assets stage rehearsal execute proxy publish promote journal)
+INSTALLER_PHASES=(tag push build dist images scan compose-check push-images stage-assets payload stage-installer hub-update worker-update proxy publish promote journal)
+PHASES=("${NATIVE_PHASES[@]}")
+BACKEND=""
 VER=""
 TAG=""
 SHA=""
@@ -212,6 +216,37 @@ REGISTRY_DIR=""
 DOCKER_ENDPOINT=""
 # Конфиг docker без учётных данных фазы compose-check.
 PULL_CONFIG=""
+# Принятый хост установщика: каталог сеанса в состоянии выпуска и записи операций.
+INSTALLER_SESSION=""
+HUB_RECORD=""
+WORKER_RECORD=""
+
+set_phases() {
+    if [[ ${BACKEND} == installer ]]; then
+        PHASES=("${INSTALLER_PHASES[@]}")
+    else
+        PHASES=("${NATIVE_PHASES[@]}")
+    fi
+}
+# Факты драйвера установщика: только объявленные ключи, без чужих строк.
+installer_facts() {
+    local file=$1 key value
+    [[ -f $file ]] || return 0
+    while IFS='=' read -r key value; do
+        case "${key}" in
+            backend | install_toml | ctl_path | ctl_target | ctl_sha256 | hub_previous | hub_previous_sha256 | \
+                web_previous | worker_previous_link | worker_previous_sha256 | worker_previous | \
+                payload_files | payload_manifest_sha256 | payload_outer_sha256 | payload_inventory_sha256 | \
+                hub_bin_sha256 | worker_bin_sha256 | ctl_bin_sha256 | web_version | ops_count | ops_digest | \
+                ops_installation_id | ops_last_id | ops_last_kind | ops_last_phase | ops_last_result | \
+                ops_database_oid | ops_system_identifier | worker_ops_count | worker_ops_digest | \
+                worker_connected | worker_version | worker_hub_version | worker_executions | snapshot | \
+                stage_dir | staged | hub_record | hub_exit | worker_record | worker_exit | worker_current | \
+                worker_exe_sha256 | hub_link | hub_exe_sha256 | hub_probe | merged_chunks | speech_socket)
+                state_set "${key}" "${value}" ;;
+        esac
+    done <"$file"
+}
 
 state_get() { kv "$STATE" "$1"; }
 # Запись ключа на месте (или в конец), атомарно через временный файл рядом.
@@ -285,7 +320,14 @@ cutover_result_complete() {
 # release-X.Y.Z.result атомарно переводится на него.
 write_result() {
     local status=$1 code=$2 reason=$3 cr=${CUTOVER_RESULT} pending tmp link
-    pending="check-proxy --positive (sign-in, orchestrator); owner checklist (authenticated checks)"
+    if [[ ${BACKEND:-native} == installer ]]; then
+        pending="EXPECTED_LOGIN=<owner login> scripts/check-proxy.sh ${SITE_ORIGIN_EFF:-<origin>} --positive --installer (sign-in, orchestrator); owner checklist (authenticated checks)"
+    else
+        pending="check-proxy --positive (sign-in, orchestrator); owner checklist (authenticated checks)"
+    fi
+    if [[ ${BACKEND:-native} == installer && ${status} == installer_unknown ]]; then
+        pending="INSTALLER UNKNOWN: the dispatched update has no reliable exit; reconcile against the operation records and the live stack by hand, then continue; $pending"
+    fi
     if [[ -n $cr && -f $cr && $(kv "$cr" speech_soft_failures) =~ ^[1-9] ]]; then
         pending+="; speech soft failures $(kv "$cr" speech_soft_failures) (dictation, see SPEECH-SOFT in the cutover log)"
     fi
@@ -301,6 +343,14 @@ write_result() {
             version "$VER" \
             tag "$TAG" \
             sha "$SHA" \
+            backend "${BACKEND:-native}" \
+            installer_hub_record "${HUB_RECORD:-$(state_get hub_record)}" \
+            installer_worker_record "${WORKER_RECORD:-$(state_get worker_record)}" \
+            installer_hub_exit "$(state_get hub_exit)" \
+            installer_worker_exit "$(state_get worker_exit)" \
+            installer_stage_dir "$(state_get stage_dir)" \
+            installer_ops_digest "$(state_get ops_digest)" \
+            installer_payload_manifest "$(state_get payload_manifest_sha256)" \
             status "$status" \
             exit_code "$code" \
             reason "$(one_line "$reason")" \
@@ -392,6 +442,19 @@ append_journal() {
             st=$(state_get "phase_$p")
             printf -- '- %s: %s\n' "$p" "${st:-not started}"
         done
+        if [[ ${BACKEND:-native} == installer ]]; then
+            printf '\n### Installer\n'
+            printf -- '- backend: installer; hub `%s` -> `%s`, record `%s` (exit %s); worker `%s` -> `%s`, record `%s` (exit %s)\n' \
+                "$(state_get hub_previous)" "$VER" "$(state_get hub_record)" "$(state_get hub_exit)" \
+                "$(state_get worker_previous)" "$VER" "$(state_get worker_record)" "$(state_get worker_exit)"
+            printf -- '- payload: %s files, manifest `%s`, outer `%s`, inventory `%s`\n' \
+                "$(state_get installed_payload_files)" "$(state_get payload_manifest_sha256)" \
+                "$(state_get payload_outer_sha256)" "$(state_get payload_inventory_sha256)"
+            printf -- '- staging `%s`; hub executable `%s`; worker executable `%s`; install CLI `%s`\n' \
+                "$(state_get stage_dir)" "$(state_get hub_bin_sha256)" "$(state_get worker_bin_sha256)" "$(state_get ctl_bin_sha256)"
+            printf -- '- PBS snapshot `%s`; hub probe `%s`; old chunks merged %s\n' \
+                "$(state_get snapshot)" "$(state_get hub_probe)" "$(state_get merged_chunks)"
+        fi
         if [[ -n $cr && -f $cr ]]; then
             printf '\n### Cutover\n'
             printf -- '- result `%s`: status %s, soft failures %s (%s), speech soft failures %s, worker down %s s, hub interruption %s s\n' \
@@ -423,7 +486,7 @@ append_journal() {
         fi
         printf '\n### Logs\n'
         printf -- '- release: `%s`; state `%s`; result `%s`\n' "$LOG" "$STATE" "$RESULT"
-        for p in build images scan compose-check push-images stage-assets stage proxy publish promote; do
+        for p in build images scan compose-check push-images stage-assets payload stage-installer hub-update worker-update stage proxy publish promote; do
             st=$(state_get "log_$p")
             [[ -z $st ]] || printf -- '- %s: `%s`\n' "$p" "$st"
         done
@@ -435,6 +498,9 @@ append_journal() {
             printf -- '- cutover #%s: `%s`, result `%s`\n' "$n" "$STATE_DIR/cutover-$VER-$n.log" "$STATE_DIR/cutover-$VER-$n.result"
         done
         printf '\n### Deviations\n'
+        if [[ ${BACKEND:-native} == installer ]]; then
+            printf -- '- the native stage, rehearsal, cutover, SQL checks and web activation are not used on an adopted host\n'
+        fi
         if [[ $ROUTE_REHEARSAL == skip ]]; then
             printf -- '- the rehearsal was skipped (fast path): %s\n' "$(one_line "$ROUTE_REASONS")"
         elif [[ $ROUTE_VZDUMP == skip ]]; then
@@ -452,8 +518,14 @@ append_journal() {
         if [[ -n $cr && -f $cr && $(kv "$cr" status) == stop_and_report ]]; then
             printf -- '- STOP-AND-REPORT: do nothing beyond the printed block; call the owner (block `%s`)\n' "$(kv "$cr" stop_block)"
         fi
-        printf -- '- pending: `EXPECTED_LOGIN=<owner login> scripts/check-proxy.sh %s --positive` (orchestrator; sends one sign-in push)\n' \
-            "${SITE_ORIGIN_EFF:-<origin>}"
+        if [[ ${BACKEND:-native} == installer ]]; then
+            printf -- '- pending: `EXPECTED_LOGIN=<owner login> scripts/check-proxy.sh %s --positive --installer` (orchestrator; sends one sign-in push)\n' \
+                "${SITE_ORIGIN_EFF:-<origin>}"
+            printf -- '- uncertain installer outcome: %s\n' "$(state_get installer_hub_outcome)"
+        else
+            printf -- '- pending: `EXPECTED_LOGIN=<owner login> scripts/check-proxy.sh %s --positive` (orchestrator; sends one sign-in push)\n' \
+                "${SITE_ORIGIN_EFF:-<origin>}"
+        fi
         if [[ -n $cr && -f $cr && $(kv "$cr" status) == "done" ]]; then
             printf -- '- authenticated checks: the owner checklist at the end of `%s`\n' "$CUTOVER_LOG"
         fi
@@ -467,6 +539,9 @@ append_journal() {
 print_owner_checklist() {
     if [[ -n $CUTOVER_LOG && -f $CUTOVER_LOG ]] && grep -q '=== owner checklist' "$CUTOVER_LOG"; then
         sed -n '/=== owner checklist/,/paste the result of each line/p' "$CUTOVER_LOG"
+    elif [[ ${BACKEND:-native} == installer ]]; then
+        printf '=== owner checklist ===\n  [ ] EXPECTED_LOGIN=<owner login> scripts/check-proxy.sh %s --positive --installer (orchestrator)\n' \
+            "${SITE_ORIGIN_EFF:-<origin>}"
     else
         printf '=== owner checklist ===\n  [ ] EXPECTED_LOGIN=<owner login> scripts/check-proxy.sh %s --positive (orchestrator)\n' \
             "${SITE_ORIGIN_EFF:-<origin>}"
@@ -605,6 +680,12 @@ defer_signals() {
 stop_status() {
     if [[ $(phase_status publish) == "done" ]]; then
         echo promote_failed
+    elif [[ ${BACKEND:-native} == installer ]]; then
+        if [[ $(phase_status hub-update) == "done" && $(phase_status worker-update) == "done" ]]; then
+            echo stopped_before_publish
+        else
+            echo failed_before_cutover
+        fi
     elif [[ $(phase_status execute) == "done" ]]; then
         echo stopped_before_publish
     else
@@ -638,6 +719,28 @@ site_values() {
         printf "%s=%s\n" SITE_ORIGIN "${SITE_ORIGIN}" WSS_ORIGIN "${WSS_ORIGIN}" SITE_CODES "${SITE_CODES}" HUB_IP "${HUB_IP}" \
             CANTERLOT_SITE_ORIGIN "${CANTERLOT_SITE_ORIGIN:-https://hub.example.com}" \
             CANTERLOT_WSS_ORIGIN "${CANTERLOT_WSS_ORIGIN:-wss://hub.example.com}"' _ "$repo"
+}
+
+# Владелец выката решается по факту на хосте: есть install.toml — установщик.
+# Отказ транспорта не считается отсутствием установщика: тогда нативный путь
+# включился бы там, где его быть не должно.
+detect_backend() {
+    local out rc=0
+    [[ -x $repo/scripts/deploy/installer.sh ]] || refuse "scripts/deploy/installer.sh is missing"
+    out=$(cd "$repo" && bash scripts/deploy/installer.sh detect) || rc=$?
+    if ((rc != 0)); then
+        refuse "cannot determine the deployment backend on the hub (installer.sh detect exited $rc); an ssh failure is not evidence that the installer is absent"
+    fi
+    case "$out" in
+        backend=installer*) BACKEND=installer ;;
+        backend=native*) BACKEND=native ;;
+        *) refuse "the deployment backend answer was not understood: $(one_line "$out")" ;;
+    esac
+    log "deployment backend: $BACKEND"
+}
+
+installer_ctl_sha256() {
+    bash -c 'source "$1/scripts/deploy/deploy.conf"; printf "%s" "${INSTALLER_CTL_SHA256:-}"' _ "$repo"
 }
 
 preconditions() {
@@ -679,6 +782,45 @@ preconditions() {
     # Только имена: значения стенда в лог не печатаются.
     ((${#bad[@]} == 0)) || refuse "effective site values are the neutral example (${bad[*]}): fill .superpowers/site.env"
     [[ $SITE_ORIGIN_EFF =~ ^https://[^/[:space:]]+$ ]] || refuse "effective SITE_ORIGIN is not an https origin"
+    detect_backend
+    # Сохранённое состояние принадлежит тому backend, который выбрал прошлый запуск.
+    # Старая запись без backend на принятом хосте — не нативный выкат, а чужая схема.
+    if [[ -f $STATE ]]; then
+        local saved_backend
+        saved_backend=$(state_get backend)
+        if [[ -n $saved_backend && $saved_backend != "$BACKEND" ]]; then
+            refuse "the saved state ($STATE) records backend=$saved_backend, but the hub is $BACKEND; refusing to mix deployment paths"
+        fi
+        if [[ -z $saved_backend && $BACKEND == installer ]]; then
+            refuse "a legacy release state without backend exists for an adopted installer host ($STATE); it is never resumed as a native release: finish or move it aside and start a fresh ship"
+        fi
+    fi
+    if [[ $BACKEND == installer ]]; then
+        local ctl_sha
+        ctl_sha=$(installer_ctl_sha256)
+        [[ $ctl_sha =~ ^[0-9a-f]{64}$ ]] \
+            || refuse "no trusted SHA256 of the installed CLI (INSTALLER_CTL_SHA256 in site.env); the first installed CLI must be pinned by an operator-supplied digest"
+        [[ -n $GITHUB_REPO ]] \
+            || refuse "CANTERLOT_GITHUB_REPO is empty: publication would silently skip the GitHub mirror"
+        INSTALLER_SESSION="$STATE_DIR/installer-$VER"
+        local target_sha target_sha12 identity_log skip_identity=0
+        target_sha=${SHA:-$head}
+        target_sha12=${target_sha:0:12}
+        identity_log="$STATE_DIR/installer-identity.log"
+        # Продолжение после начатого обновления не требует, чтобы цель была новее
+        # живого хаба: живые ссылки и записи проверяет отдельная read-only проверка
+        # перед публикацией. До первого обновления тождество читается заново.
+        case "$(phase_status hub-update)" in
+            "" | refused) ;;
+            *) skip_identity=1 ;;
+        esac
+        if ((skip_identity == 0)); then
+            if ! (cd "$repo" && bash scripts/deploy/installer.sh identity --version "$VER" --sha12 "$target_sha12" \
+                --session "$INSTALLER_SESSION" --origin "$SITE_ORIGIN_EFF") >"$identity_log" 2>&1; then
+                refuse "the installer identity preflight failed: $(tail -1 "$identity_log" 2>/dev/null); see $identity_log"
+            fi
+        fi
+    fi
     for dir in "$repo" "$HOME"; do
         free=$(df -Pk "$dir" | awk 'NR == 2 {print int($4 / 1024)}')
         ((free >= MIN_FREE_MB)) || refuse "only $free MB free on the file system of $dir (need $MIN_FREE_MB MB)"
@@ -712,7 +854,9 @@ report_state() {
     log "a release state exists: $STATE"
     sed 's/^/  /' "$STATE"
     [[ ! -f $RESULT ]] || log "last result: status $(kv "$RESULT" status): $(kv "$RESULT" reason)"
-    if [[ -n $(phase_status execute) ]]; then
+    if [[ $(state_get backend) == installer ]]; then
+        log "the installer path already started; --continue only proceeds after the recorded operations (a dispatched update with no reliable exit is never repeated)"
+    elif [[ -n $(phase_status execute) ]]; then
         log "the real cutover already started; --continue only resumes check-proxy/publish/promote/journal after a done cutover"
     else
         log "resume with: scripts/release.sh ship $VER --continue"
@@ -1312,6 +1456,228 @@ phase_stage() {
     phase_set stage "done"
 }
 
+# --- ship на принятом хосте установщика ------------------------------------------------
+
+installer_session() { printf '%s' "${INSTALLER_SESSION:-$STATE_DIR/installer-$VER}"; }
+
+# Точный payload, тождество хоста и worker-а; read-only по отношению к стеку.
+phase_payload() {
+    local plog="$STATE_DIR/payload-$VER.log" session
+    session=$(installer_session)
+    state_set log_payload "$plog"
+    if ! scripts/deploy/installer.sh preflight --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
+        --session "$session" --origin "$SITE_ORIGIN_EFF" >"$plog" 2>&1; then
+        finish failed_before_cutover 1 "the installer preflight failed, see $plog"
+    fi
+    installer_facts "$plog"
+    [[ $(state_get payload_files) == "12" ]] \
+        || finish failed_before_cutover 1 "the installer preflight did not pin exactly 12 publication files, see $plog"
+    state_set installed_payload_files "$(state_get payload_files)"
+    [[ $(state_get payload_manifest_sha256) =~ ^[0-9a-f]{64}$ ]] \
+        || finish failed_before_cutover 1 "the payload manifest is not pinned, see $plog"
+    [[ $(state_get ops_digest) =~ ^[0-9a-f]{64}$ ]] \
+        || finish failed_before_cutover 1 "the hub operation baseline is not pinned, see $plog"
+    phase_set payload "done"
+}
+
+phase_stage_installer() {
+    local slog="$STATE_DIR/stage-installer-$VER.log" session
+    session=$(installer_session)
+    state_set log_stage-installer "$slog"
+    if ! scripts/deploy/installer.sh stage --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
+        --session "$session" >"$slog" 2>&1; then
+        finish failed_before_cutover 1 "the installer payload staging failed, see $slog"
+    fi
+    installer_facts "$slog"
+    [[ -n $(state_get stage_dir) ]] || finish failed_before_cutover 1 "the installer staging left no directory, see $slog"
+    [[ $(state_get staged) == "yes" ]] || finish failed_before_cutover 1 "the installer staging is not confirmed, see $slog"
+    phase_set stage-installer "done"
+}
+
+# Общая оболочка двух независимых операций: сигнал откладывается только на вызов
+# утилиты и запись его кода, чтобы --continue разбирал исход по записанному.
+# Тело операции исполняется в подоболочке: отложенный сигнал безопасен только вокруг
+# внешнего вызова и записи его кода без разбора $(...).
+installer_operation_body() {
+    local name=$1 slog=$2 rc=0 dispatched=no
+    local prefix=${name%%-*}
+    shift 2
+    set +e
+    ( "$@" ) >"$slog" 2>&1
+    rc=$?
+    set -e
+    if grep -qx 'dispatched=yes' "$slog"; then dispatched=yes; fi
+    state_set "${prefix}_exit" "$rc"
+    state_set "${prefix}_dispatched" "$dispatched"
+}
+
+installer_operation() {
+    local name=$1 slog=$2
+    local prefix=${name%%-*}
+    state_set "log_$name" "$slog"
+    phase_set "$name" started
+    defer_signals
+    ( installer_operation_body "$name" "$slog" "${@:3}" )
+    exit_on_signals
+    INSTALLER_RC=$(state_get "${prefix}_exit")
+    INSTALLER_DISPATCHED=$(state_get "${prefix}_dispatched")
+}
+
+phase_hub_update() {
+    local st slog session rc dispatched status
+    st=$(phase_status hub-update)
+    session=$(installer_session)
+    case "$st" in
+        done)
+            HUB_RECORD=$(state_get hub_record)
+            return 0 ;;
+        "" | refused)
+            if [[ $st == refused ]]; then log "retrying the hub update after a refusal before dispatch"; fi ;;
+        *)
+            if [[ -z $(state_get hub_exit) ]]; then
+                phase_set hub-update ambiguous
+                finish installer_unknown 1 "the hub update was dispatched or may have been, but no exit was recorded; nothing is repeated, reconcile against the operation records and the stack by hand"
+            fi
+            if [[ $(state_get hub_exit) == 0 ]]; then
+                local vlog="$STATE_DIR/hub-verify-$VER.log"
+                if ( scripts/deploy/installer.sh hub-verify --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
+                    --session "$session" >"$vlog" 2>&1 ); then
+                    installer_facts "$vlog"
+                    phase_set hub-update "done"
+                    HUB_RECORD=$(state_get hub_record)
+                    stop_if_signaled
+                    return 0
+                fi
+                phase_set hub-update ambiguous
+                finish installer_unknown 1 "the hub update returned 0 before the interruption, but its evidence does not verify; see $vlog and the operation records; nothing is repeated"
+            fi
+            phase_set hub-update "$(state_get hub_status)"
+            finish installer_update_failed 1 "the hub update failed with exit $(state_get hub_exit) and status $(state_get hub_status); production is not rolled back by shell; reconcile by hand, then resume only after the records agree"
+            ;;
+    esac
+    slog="$STATE_DIR/hub-update-$VER.log"
+    installer_operation hub-update "$slog" scripts/deploy/installer.sh hub --dist "$DIST_ROOT/$SHA12" \
+        --version "$VER" --sha12 "$SHA12" --session "$session" --origin "$SITE_ORIGIN_EFF"
+    rc=$INSTALLER_RC
+    dispatched=$INSTALLER_DISPATCHED
+    installer_facts "$slog"
+    HUB_RECORD=$(state_get hub_record)
+    case "$rc" in
+        0)
+            [[ -n $HUB_RECORD ]] || finish installer_unknown 1 "the hub update reported success without a record id; see $slog"
+            phase_set hub-update "done"
+            stop_if_signaled ;;
+        2)
+            if [[ $dispatched == no ]]; then
+                phase_set hub-update refused
+                state_set hub_status refused
+                finish failed_before_cutover 1 "the hub update refused before dispatch, see $slog; nothing changed and --continue may retry after the cause is fixed"
+            fi
+            phase_set hub-update ambiguous
+            state_set hub_status ambiguous
+            finish installer_unknown 1 "the hub update refused after dispatch, see $slog; reconcile by hand"
+            ;;
+        1)
+            phase_set hub-update failed
+            state_set hub_status failed
+            finish installer_update_failed 1 "the hub update failed after dispatch (exit 1), see $slog; never retried automatically, reconcile against the operation records"
+            ;;
+        *)
+            phase_set hub-update ambiguous
+            state_set hub_status ambiguous
+            finish installer_unknown 1 "the hub update has no reliable outcome (exit $rc, dispatched $dispatched), see $slog; even a matching Done record does not make it safe to repeat"
+            ;;
+    esac
+}
+
+phase_worker_update() {
+    local st slog session rc dispatched
+    st=$(phase_status worker-update)
+    session=$(installer_session)
+    case "$st" in
+        done)
+            WORKER_RECORD=$(state_get worker_record)
+            return 0 ;;
+        "" | refused)
+            if [[ $st == refused ]]; then log "retrying the worker update after a refusal before dispatch"; fi ;;
+        *)
+            if [[ -z $(state_get worker_exit) ]]; then
+                phase_set worker-update ambiguous
+                finish installer_unknown 1 "the worker update was dispatched or may have been, but no exit was recorded; nothing is repeated, reconcile by hand"
+            fi
+            if [[ $(state_get worker_exit) == 0 ]]; then
+                local vlog="$STATE_DIR/worker-verify-$VER.log"
+                if ( scripts/deploy/installer.sh worker-verify --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
+                    --session "$session" >"$vlog" 2>&1 ); then
+                    installer_facts "$vlog"
+                    phase_set worker-update "done"
+                    WORKER_RECORD=$(state_get worker_record)
+                    stop_if_signaled
+                    return 0
+                fi
+                phase_set worker-update ambiguous
+                finish installer_unknown 1 "the worker update returned 0 before the interruption, but its evidence does not verify; see $vlog; nothing is repeated"
+            fi
+            phase_set worker-update "$(state_get worker_status)"
+            finish installer_update_failed 1 "the worker update failed with exit $(state_get worker_exit) and status $(state_get worker_status); reconcile by hand"
+            ;;
+    esac
+    slog="$STATE_DIR/worker-update-$VER.log"
+    installer_operation worker-update "$slog" scripts/deploy/installer.sh worker --dist "$DIST_ROOT/$SHA12" \
+        --version "$VER" --sha12 "$SHA12" --session "$session" --origin "$SITE_ORIGIN_EFF"
+    rc=$INSTALLER_RC
+    dispatched=$INSTALLER_DISPATCHED
+    installer_facts "$slog"
+    WORKER_RECORD=$(state_get worker_record)
+    case "$rc" in
+        0)
+            [[ -n $WORKER_RECORD ]] || finish installer_unknown 1 "the worker update reported success without a record id; see $slog"
+            phase_set worker-update "done"
+            stop_if_signaled ;;
+        2)
+            if [[ $dispatched == no ]]; then
+                phase_set worker-update refused
+                state_set worker_status refused
+                finish failed_before_cutover 1 "the worker update refused before dispatch, see $slog; nothing changed and --continue may retry after the cause is fixed"
+            fi
+            phase_set worker-update ambiguous
+            state_set worker_status ambiguous
+            finish installer_unknown 1 "the worker update refused after dispatch, see $slog; reconcile by hand"
+            ;;
+        1)
+            phase_set worker-update failed
+            state_set worker_status failed
+            finish installer_update_failed 1 "the worker update failed after dispatch (exit 1), see $slog; never retried automatically, reconcile against the operation records"
+            ;;
+        *)
+            phase_set worker-update ambiguous
+            state_set worker_status ambiguous
+            finish installer_unknown 1 "the worker update has no reliable outcome (exit $rc, dispatched $dispatched), see $slog; even a matching Done record does not make it safe to repeat"
+            ;;
+    esac
+}
+
+# Негативная проверка без входа: --positive остаётся за оркестратором.
+run_negative_proxy() {
+    local plog=$1
+    if [[ ${BACKEND:-native} == installer ]]; then
+        scripts/check-proxy.sh "$SITE_ORIGIN_EFF" --installer >"$plog" 2>&1
+    else
+        scripts/check-proxy.sh "$SITE_ORIGIN_EFF" >"$plog" 2>&1
+    fi
+}
+
+installer_verify_live() {
+    local session vlog
+    session=$(installer_session)
+    vlog="$STATE_DIR/installer-live-$VER.log"
+    scripts/deploy/installer.sh verify --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
+        --session "$session" >"$vlog" 2>&1 || return 1
+    scripts/deploy/installer.sh live --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" --session "$session" \
+        --origin "$SITE_ORIGIN_EFF" --hub-record "$(state_get hub_record)" \
+        --worker-record "$(state_get worker_record)" >>"$vlog" 2>&1
+}
+
 # Отказ репетиции только из переходных кодов (и без сигнала) — повторяемый.
 rehearsal_transient() {
     local r=$1 code
@@ -1615,7 +1981,7 @@ phase_proxy() {
     local plog="$STATE_DIR/check-proxy-$VER.log"
     state_set log_proxy "$plog"
     # Только проверки без сеанса: --positive шлёт владельцу push о входе.
-    if scripts/check-proxy.sh "$SITE_ORIGIN_EFF" >"$plog" 2>&1; then
+    if run_negative_proxy "$plog"; then
         PROXY_CHECK=pass
         phase_set proxy "done"
     else
@@ -1625,14 +1991,30 @@ phase_proxy() {
 }
 
 phase_publish() {
-    local r=$CUTOVER_RESULT plog="$STATE_DIR/publish-$VER.log" rc=0
-    if [[ $(kv "$r" soft_failures) != 0 ]]; then
-        phase_set publish withheld
-        finish stopped_before_publish 1 "cutover done with soft failures $(kv "$r" soft_failures) ($(kv "$r" soft_by_kind)); publication withheld until reviewed (then scripts/publish-release.sh $TAG by hand)"
-    fi
-    if [[ $PROXY_CHECK != pass ]]; then
-        phase_set publish withheld
-        finish stopped_before_publish 1 "check-proxy.sh failed after the cutover, see $(state_get log_proxy); publication withheld"
+    local r=$CUTOVER_RESULT plog="$STATE_DIR/publish-$VER.log" rc=0 fresh="$STATE_DIR/check-proxy-publish-$VER.log"
+    if [[ ${BACKEND:-native} == installer ]]; then
+        dist_ok || finish stopped_before_publish 1 "the pinned dist of $SHA12 no longer verifies (source, SHA256SUMS); publication withheld"
+        [[ -n $(state_get hub_record) && -n $(state_get worker_record) ]] \
+            || finish stopped_before_publish 1 "the installer operation records are missing; publication withheld"
+        if ! installer_verify_live; then
+            phase_set publish withheld
+            finish stopped_before_publish 1 "the installer evidence or the payload changed after the update, see $STATE_DIR/installer-live-$VER.log; publication withheld"
+        fi
+        if ! run_negative_proxy "$fresh"; then
+            PROXY_CHECK=fail
+            phase_set publish withheld
+            finish stopped_before_publish 1 "the negative proxy check failed again right before publication, see $fresh; publication withheld"
+        fi
+        PROXY_CHECK=pass
+    else
+        if [[ $(kv "$r" soft_failures) != 0 ]]; then
+            phase_set publish withheld
+            finish stopped_before_publish 1 "cutover done with soft failures $(kv "$r" soft_failures) ($(kv "$r" soft_by_kind)); publication withheld until reviewed (then scripts/publish-release.sh $TAG by hand)"
+        fi
+        if [[ $PROXY_CHECK != pass ]]; then
+            phase_set publish withheld
+            finish stopped_before_publish 1 "check-proxy.sh failed after the cutover, see $(state_get log_proxy); publication withheld"
+        fi
     fi
     state_set log_publish "$plog"
     phase_set publish started
@@ -1690,6 +2072,7 @@ ship() {
     RESULT="$STATE_DIR/release-$VER.result"
     LOG="$STATE_DIR/release-$VER.log"
     JOURNAL="$STATE_DIR/pilot-deploy-log.md"
+    INSTALLER_SESSION="$STATE_DIR/installer-$VER"
     # Ход — и в терминал, и в лог; отвалившийся терминал не останавливает запись в лог.
     # tee не должен умирать от сигнала всей группе (Ctrl-C, kill -TERM -<pgid>): иначе
     # первая же запись обработчика EXIT уходит в трубу без читателя. Игнор переживает exec,
@@ -1731,33 +2114,42 @@ ship() {
     fi
     [[ ! -f $STATE ]] || [[ $(state_get route_forced) != yes ]] || FORCE_FULL=1
     preconditions
+    # Backend закреплён до тега: состояние прошлой попытки с другим backend уже
+    # отвергнуто в preconditions, новый ship пишет его вместе с sha.
+    set_phases
     RUN_STARTED=1
     STARTED_AT=$(ts)
     if [[ -z $SHA ]]; then
         SHA=$(git rev-parse HEAD)
         # Одной записью: сигнал между ключами оставил бы состояние без sha, с которым
         # --continue отказывает.
-        state_set_many format 1 version "$VER" tag "$TAG" sha "$SHA" started_at "$STARTED_AT"
-        log "pinned $SHA in $STATE"
+        state_set_many format 1 version "$VER" tag "$TAG" sha "$SHA" backend "$BACKEND" started_at "$STARTED_AT"
+        log "pinned $SHA in $STATE (backend $BACKEND)"
     fi
     SHA12=${SHA:0:12}
-    if [[ $FORCE_FULL == 1 ]]; then state_set route_forced yes; fi
-    load_route
-    # Остаток краха старой схемы (execute=started при сохранённом проверенном отказе): восстановить.
-    recover_proven_refusal
-    # Отказ до записи (refused_fast, refused_token, refused_readgate) боевым прогоном не
-    # считается: дальше идёт свежая репетиция. Всё остальное, начавшее боевой прогон, не
-    # повторяется никогда.
-    case "$(phase_status execute)" in
-        '' | refused_fast | refused_token | refused_readgate) ;;
-        refused)
-            if readgate_rejected_before_writes "$(state_get cutover_result)"; then
-                retry_readgate_refusal
-            else
-                resume_after_execute
-            fi ;;
-        *) resume_after_execute ;;
-    esac
+    if [[ ${BACKEND} == installer ]]; then
+        # Нативный выбор пути и восстановление к принятому хосту не относятся: ветка
+        # стоит до них, а не после.
+        :
+    else
+        if [[ $FORCE_FULL == 1 ]]; then state_set route_forced yes; fi
+        load_route
+        # Остаток краха старой схемы (execute=started при сохранённом проверенном отказе): восстановить.
+        recover_proven_refusal
+        # Отказ до записи (refused_fast, refused_token, refused_readgate) боевым прогоном не
+        # считается: дальше идёт свежая репетиция. Всё остальное, начавшее боевой прогон, не
+        # повторяется никогда.
+        case "$(phase_status execute)" in
+            '' | refused_fast | refused_token | refused_readgate) ;;
+            refused)
+                if readgate_rejected_before_writes "$(state_get cutover_result)"; then
+                    retry_readgate_refusal
+                else
+                    resume_after_execute
+                fi ;;
+            *) resume_after_execute ;;
+        esac
+    fi
     if [[ $(phase_status proxy) == "done" ]]; then PROXY_CHECK=pass; fi
     if [[ $(phase_status publish) == "done" ]]; then PUBLISHED=yes; fi
     for p in "${PHASES[@]}"; do
@@ -1784,7 +2176,11 @@ ship() {
         "phase_${p//-/_}"
     done
     CURRENT_PHASE=journal
-    finish "done" 0 "hub, worker and PWA on $SHA12, check-proxy passed, $TAG published, compose images $VER are latest"
+    if [[ ${BACKEND} == installer ]]; then
+        finish "done" 0 "hub ${SHA12} and worker on $VER updated by the installer, check-proxy passed, $TAG published, compose images $VER are latest"
+    else
+        finish "done" 0 "hub, worker and PWA on $SHA12, check-proxy passed, $TAG published, compose images $VER are latest"
+    fi
 }
 
 case "${1:-}" in

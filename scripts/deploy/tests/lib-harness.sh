@@ -186,6 +186,10 @@ setup_case() {
     export WORKER_DATA="${FAKE_ROOT}/worker/data"
     export WORKER_UNIT=canterlot-worker
     export WORKER_SOCKET_DIR="${FAKE_ROOT}/worker/run/canterlot"
+    # Раскладка установщика в стенде: абсолютные /etc и /opt прод-хоста не читаются и
+    # не пишутся даже случайно. Настоящий драйвер установщика видит только стенд.
+    export INSTALLER_HUB_ROOT="${FAKE_ROOT}/hub"
+    export INSTALLER_WORKER_HOME="${FAKE_ROOT}/worker"
     # Юнит воркера установлен локально, как в документированной установке
     # (~/.config/systemd/user/canterlot-worker.service): настоящий systemd отказывает
     # `mask` поверх существующего файла юнита, и фейк обязан это воспроизводить.

@@ -211,7 +211,7 @@ case_end
 case_begin "deferred-signal sections parse no command substitution"
 regions="$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ba}' "${REPO_ROOT}/scripts/release.sh" \
     | awk '/^[[:space:]]*defer_signals$/ {on = 1; next} /^[[:space:]]*exit_on_signals$/ {on = 0} on')"
-assert_eq "$(grep -cE '^[[:space:]]*defer_signals$' "${REPO_ROOT}/scripts/release.sh" || true)" "2" "two deferred sections: cutover and publication"
+assert_eq "$(grep -cE '^[[:space:]]*defer_signals$' "${REPO_ROOT}/scripts/release.sh" || true)" "3" "three deferred sections: cutover, installer operation and publication"
 [ -n "${regions}" ] && case_ok "sections found" || case_fail "sections empty"
 # shellcheck disable=SC2016 # ищется буквальный текст
 assert_eq "$(grep -cF '$(' <<<"${regions}" || true)" "0" "no \$( in them"

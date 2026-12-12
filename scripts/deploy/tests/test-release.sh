@@ -937,7 +937,7 @@ cutover_plan "${HAPPY_PLAN[@]}"
 run_release ship "${RVER}"
 assert_eq "${RREL_RC}" "0" "exit 0"
 [ "${RREL_RC}" = "0" ] || tail -20 "${FAKE_ROOT}/release.out"
-assert_eq "$(sed -n 's/^PHASES=//p' "${RREPO}/scripts/release.sh")" \
+assert_eq "$(sed -n 's/^NATIVE_PHASES=//p' "${RREPO}/scripts/release.sh")" \
     "(tag push build dist images scan compose-check push-images stage-assets stage rehearsal execute proxy publish promote journal)" "the phase list"
 for p in tag push build dist images scan compose-check push-images stage-assets stage rehearsal execute proxy publish promote journal; do
     assert_eq "$(rstate "phase_${p}")" "done" "state: phase ${p} done"
