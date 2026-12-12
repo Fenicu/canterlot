@@ -163,15 +163,13 @@ for line in sys.stdin:
 
 /// Дождаться подключения сервера к гейту и отпустить `initialize`.
 async fn release_mcp_gate(listener: UnixListener) {
-    let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
+        let (mut stream, _) = tokio::time::timeout(WAIT, listener.accept())
             .await
             .expect("mcp gate: the server did not connect")
             .expect("mcp gate accept");
         let mut ready = [0u8; 5];
-        let read = tokio::time::timeout(remaining, stream.read_exact(&mut ready)).await;
+        let read = tokio::time::timeout(WAIT, stream.read_exact(&mut ready)).await;
         let Ok(Ok(_)) = read else {
             continue;
         };
@@ -2227,7 +2225,6 @@ async fn rpc_fork_with_delayed_mcp_blocks_codemode_in_read_only() {
         .await;
     assert_eq!(forked["success"], true, "{forked:?}");
     release_mcp_gate(listener).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
 
     set_permission_mode(&lab, "read_only");
     prompt_and_settle(&mut session, "codemode after fork").await;
@@ -2433,13 +2430,15 @@ async fn a_model_change_does_not_restart_a_busy_turn() {
     let mut bench = Bench::new(lab, Uuid::now_v7());
     bench.start().await;
     bench.transmit("busy").await;
-    tokio::time::timeout(WAIT, async {
-        while bench.lab.stub.requests().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    // Первая дельта доказывает, что запрос уже ушёл провайдеру и ход идёт.
+    loop {
+        if matches!(
+            bench.event().await,
+            AdapterEvent::BlockDelta { .. } | AdapterEvent::BlockFinal { .. }
+        ) {
+            break;
         }
-    })
-    .await
-    .expect("the busy turn reached the provider");
+    }
     let before = bench.lab.stub.requests().len();
     add_mock_model(&bench.lab, "y", "New model");
 
