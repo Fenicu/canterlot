@@ -226,6 +226,31 @@ for raw in sys.stdin:
             result = {'goal': {'objective': 7, 'status': 'active',
                                'tokenBudget': current.get('tokenBudget') if current else None}}
         elif objective == 'missing-goal': result = {}
+        elif objective == 'bad-budget':
+            result = {'goal': {'threadId': 'thread-goal', 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': 'invalid'}}
+        elif objective == 'zero-budget':
+            result = {'goal': {'threadId': 'thread-goal', 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': 0}}
+        elif objective == 'wrong-thread':
+            result = {'goal': {'threadId': 'other-thread', 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': None}}
+        elif objective == 'legacy-shape':
+            result = {'goal': {'objective': 'neutral objective', 'status': 'active',
+                               'tokenBudget': None}}
+        elif objective == 'null-thread':
+            result = {'goal': {'threadId': None, 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': None}}
+        elif objective == 'null-budget':
+            result = {'goal': {'threadId': 'thread-goal', 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': None}}
+        elif objective == 'omitted-budget':
+            result = {'goal': {'threadId': 'thread-goal', 'objective': 'neutral objective',
+                               'status': 'active'}}
+        elif objective == 'unknown-fields':
+            result = {'goal': {'threadId': 'thread-goal', 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': 9_000, 'unexpected': {'x': 1}},
+                      'extra': 'ignored'}
         elif objective == 'reject-goal':
             fail(rid, 'goal rejected'); continue
         else:
@@ -5352,6 +5377,96 @@ async fn a_rejected_goal_command_keeps_the_previous_snapshot_without_retrying() 
         canterlot_worker::adapter::GoalCommandOutcome::Applied
     );
     assert_eq!(goal.expect("resumed snapshot").token_budget, Some(11_000));
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn goal_snapshot_shapes_are_validated_at_the_command_boundary() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("goal snapshot").token_budget, Some(11_000));
+
+    let cases: [(&str, Option<Option<i64>>); 8] = [
+        ("bad-budget", None),
+        ("zero-budget", None),
+        ("wrong-thread", None),
+        ("legacy-shape", Some(None)),
+        ("null-thread", Some(None)),
+        ("null-budget", Some(None)),
+        ("omitted-budget", Some(None)),
+        ("unknown-fields", Some(Some(9_000))),
+    ];
+    for (objective, expected) in cases {
+        let outcome = tokio::time::timeout(
+            WAIT,
+            fake.adapter
+                .goal_command(GoalAction::Set, Some(objective), None),
+        )
+        .await
+        .expect("goal command deadline");
+        let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
+            .await
+            .expect("goal event deadline");
+        match expected {
+            None => {
+                assert_eq!(
+                    outcome,
+                    canterlot_worker::adapter::GoalCommandOutcome::Failed,
+                    "{objective} must be rejected"
+                );
+                match event {
+                    AdapterEvent::Diagnostic { kind, .. } => assert_eq!(kind, "codex_goal_invalid"),
+                    other => panic!("{objective} must not become a goal snapshot: {other:?}"),
+                }
+                let (outcome, goal) =
+                    goal_snapshot(&mut fake, GoalAction::Resume, None, None).await;
+                assert_eq!(
+                    outcome,
+                    canterlot_worker::adapter::GoalCommandOutcome::Applied
+                );
+                let goal = goal.expect("previous snapshot");
+                assert_eq!(
+                    goal.token_budget,
+                    Some(11_000),
+                    "{objective} must not reset the cap"
+                );
+                assert_eq!(goal.objective, "neutral objective");
+                assert_eq!(goal.status, canterlot_proto::goals::GoalStatus::Active);
+            }
+            Some(budget) => {
+                assert_eq!(
+                    outcome,
+                    canterlot_worker::adapter::GoalCommandOutcome::Applied,
+                    "{objective} must be accepted"
+                );
+                match event {
+                    AdapterEvent::Goal { goal: Some(goal) } => {
+                        assert_eq!(goal.token_budget, budget, "{objective}")
+                    }
+                    other => panic!("{objective} must publish a goal snapshot: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            goal_requests(&fake)
+                .iter()
+                .filter(|entry| entry["params"]["objective"] == objective)
+                .count(),
+            1,
+            "{objective} must be sent once: no retry"
+        );
+    }
     fake.close().await;
 }
 

@@ -2158,6 +2158,35 @@ impl CodexAdapter {
         }
     }
 
+    /// Ответ `thread/goal/set` для этой цели: явный бюджет должен быть положительным
+    /// числом, явный `threadId` — нашим тредом. Старые ответы без `threadId` и без
+    /// бюджета остаются годными.
+    fn goal_snapshot_matches(thread_id: &str, goal: &Value) -> bool {
+        if let Some(budget) = goal.get("tokenBudget")
+            && !budget.is_null()
+            && !budget.as_i64().is_some_and(|budget| budget > 0)
+        {
+            return false;
+        }
+        if let Some(goal_thread) = goal.get("threadId")
+            && !goal_thread.is_null()
+            && goal_thread.as_str() != Some(thread_id)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn reject_invalid_goal(&mut self) -> GoalCommandOutcome {
+        self.events.push_back(AdapterEvent::Diagnostic {
+            kind: "codex_goal_invalid",
+            event_type: "codex_goal_invalid".into(),
+            required: false,
+            field_names: Vec::new(),
+        });
+        GoalCommandOutcome::Failed
+    }
+
     fn thread_id(&self) -> String {
         self.effective
             .as_ref()
@@ -2336,7 +2365,7 @@ impl Adapter for CodexAdapter {
                     GoalAction::Clear => unreachable!(),
                 };
                 let mut params = json!({
-                    "threadId": thread_id,
+                    "threadId": thread_id.clone(),
                     "objective": objective,
                     "status": status,
                     // Схема app-server: без provenance пользователь не авторизован.
@@ -2357,15 +2386,15 @@ impl Adapter for CodexAdapter {
                     return GoalCommandOutcome::Applied;
                 }
                 // Успешный ответ без цели нельзя принять за снятие: хаб затёр бы
-                // прежнюю верную запись. Такой ответ — отказ без повтора.
-                let Some(goal) = value.get("goal").and_then(Translator::goal_from_value) else {
-                    self.events.push_back(AdapterEvent::Diagnostic {
-                        kind: "codex_goal_invalid",
-                        event_type: "codex_goal_invalid".into(),
-                        required: false,
-                        field_names: Vec::new(),
-                    });
-                    return GoalCommandOutcome::Failed;
+                // прежнюю верную запись. Битая цель — отказ без повтора.
+                let Some(raw_goal) = value.get("goal") else {
+                    return self.reject_invalid_goal();
+                };
+                if !Self::goal_snapshot_matches(&thread_id, raw_goal) {
+                    return self.reject_invalid_goal();
+                }
+                let Some(goal) = Translator::goal_from_value(raw_goal) else {
+                    return self.reject_invalid_goal();
                 };
                 self.events
                     .push_back(AdapterEvent::Goal { goal: Some(goal) });
