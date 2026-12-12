@@ -60,6 +60,70 @@ except checks.Failure as error:
 else:
     raise AssertionError("a downgrade of the schema was accepted")
 
+# Схема после подстроенного отказа: ожидаемая миграция выбирается до прогона, а не по
+# фактическому результату. Равные схемы — не ошибка, а отсутствие миграции.
+assert checks.check_target_schema(False, 180, 180, 180, "test") is None
+assert checks.check_target_schema(True, 180, 181, 181, "test") is None
+for args, why in (
+    ((True, 180, 180, 180), "the expected migration did not run"),
+    ((False, 180, 181, 181), "the schema changed without a migration"),
+    ((True, 180, 181, 180), "the candidate is"),
+):
+    try:
+        checks.check_target_schema(*args, "test")
+    except checks.Failure as error:
+        assert why in str(error), str(error)
+    else:
+        raise AssertionError(f"an invalid target schema was accepted: {args}")
+
+assert checks.check_no_backup_change([], None, [], None, "test") is None
+assert checks.check_no_backup_change(["pre-1.dump"], "{}\n", ["pre-1.dump"], "{}\n", "test") is None
+for args in (([], None, ["pre-1.dump"], None), ([], None, [], "{}\n")):
+    try:
+        checks.check_no_backup_change(*args, "test")
+    except checks.Failure:
+        pass
+    else:
+        raise AssertionError(f"a backup change without a migration was accepted: {args}")
+
+assert checks.check_bootstrap_proof("bootstrap output\n" + checks.BOOTSTRAP_OK_MARKER + "\n", "test") is None
+try:
+    checks.check_bootstrap_proof("bootstrap failed at worker: io_error", "test")
+except checks.Failure as error:
+    assert checks.BOOTSTRAP_OK_MARKER in str(error), str(error)
+else:
+    raise AssertionError("a missing bootstrap proof was accepted")
+
+# Доказательство читается у нового контейнера init: старый с той же меткой не годится.
+class Done:
+    def __init__(self, stdout=""):
+        self.stdout, self.stderr, self.returncode = stdout, "", 0
+
+def fake_run(args, **kwargs):
+    if args[1:3] == ["ps", "-aq"]:
+        return Done("old\nnew\n")
+    if args[1] == "inspect":
+        return Done("2026-01-01T00:00:00Z\n" if args[-1] == "old" else "2026-01-01T00:00:01Z\n")
+    if args[1] == "logs":
+        return Done("old log\n" if args[2] == "old" else "new log\n")
+    raise AssertionError(args)
+
+class Stack:
+    project = "test-project"
+
+original_run = checks.d.run
+checks.d.run = fake_run
+try:
+    assert checks.fresh_init_logs(Stack(), "old") == "new log\n"
+    try:
+        checks.fresh_init_logs(Stack(), "new")
+    except checks.Failure:
+        pass
+    else:
+        raise AssertionError("the reused init container was accepted as the failed target")
+finally:
+    checks.d.run = original_run
+
 def ok(status, allowed=()):
     return checks.report_ok([{"name": "a", "status": "passed"}, {"name": "b", "status": status}], allowed)
 
@@ -77,7 +141,9 @@ except checks.Failure:
 else:
     raise AssertionError("a short version was accepted")
 
-import pathlib, tempfile
+import os, pathlib, subprocess, tempfile
+assert checks.AFTER_MIGRATIONS_COMMAND == checks.AFTER_MIGRATIONS_SHELL.replace("$", "$$")
+assert "$$?" in checks.AFTER_MIGRATIONS_COMMAND
 with tempfile.TemporaryDirectory() as tmp:
     root = pathlib.Path(tmp)
     for name in checks.RELEASE_FILES:
@@ -94,7 +160,25 @@ with tempfile.TemporaryDirectory() as tmp:
         "services:\n  init:\n    command: [\"canterlot-hub\", \"bootstrap\", \"run\"]\n")
     checks.break_after_migrations(root)
     text = (root / "compose.yaml").read_text()
-    assert "canterlot-hub bootstrap run; rc=$$?" in text, text
+    assert checks.BOOTSTRAP_OK_MARKER in text, text
+    assert checks.AFTER_MIGRATIONS_COMMAND in text, text
+    # Оболочка печатает метку только после успешного bootstrap и сразу падает кодом 1;
+    # при отказе самого bootstrap метки нет, а его код выхода сохраняется.
+    bindir = root / "bin"
+    bindir.mkdir()
+    hub = bindir / "canterlot-hub"
+    hub.write_text("#!/bin/sh\nexit 0\n")
+    hub.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bindir}:/usr/bin:/bin"}
+    done = subprocess.run(["sh", "-c", checks.AFTER_MIGRATIONS_SHELL], env=env,
+                          capture_output=True, text=True)
+    assert done.returncode == 1, done
+    assert done.stdout.count(checks.BOOTSTRAP_OK_MARKER) == 1, done
+    hub.write_text("#!/bin/sh\nexit 7\n")
+    done = subprocess.run(["sh", "-c", checks.AFTER_MIGRATIONS_SHELL], env=env,
+                          capture_output=True, text=True)
+    assert done.returncode == 7, done
+    assert checks.BOOTSTRAP_OK_MARKER not in done.stdout + done.stderr, done
     sums = (root / "SHA256SUMS").read_text()
     assert checks.header_version(root / "compose.yaml") == "1.70.2"
     assert "  compose.yaml\n" in sums and "compose.updater.yaml" in sums, sums

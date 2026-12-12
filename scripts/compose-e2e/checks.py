@@ -154,15 +154,56 @@ def break_before_migrations(directory):
 
 
 def break_after_migrations(directory):
-    """init отработает миграции и упадёт кодом 1: исход липкий, отката быть не должно."""
+    """init отработает миграции и упадёт кодом 1: исход липкий, отката быть не должно.
+
+    Перед подстроенным отказом оболочка печатает метку только после успешного bootstrap:
+    один код 1 не отличает подстроенный отказ от настоящего отказа цели.
+    """
     path = Path(directory) / "compose.yaml"
     text = path.read_text()
     old = '    command: ["canterlot-hub", "bootstrap", "run"]'
-    new = ('    command: ["sh", "-c", "canterlot-hub bootstrap run; rc=$$?; '
-           '[ $$rc -eq 0 ] && exit 1; exit $$rc"]')
+    new = f'    command: ["sh", "-c", {json.dumps(AFTER_MIGRATIONS_COMMAND)}]'
     check(old in text, "the release compose.yaml no longer starts init with bootstrap run")
     write_public(path, text.replace(old, new, 1))
     write_sums(directory)
+
+
+# Метка в журнале init цели доказывает, что bootstrap завершился успешно, и только
+# затем оболочка вышла кодом 1. Настоящий отказ bootstrap метки не печатает.
+BOOTSTRAP_OK_MARKER = "E2E-BOOTSTRAP-OK-BEFORE-INJECTED-FAILURE"
+AFTER_MIGRATIONS_SHELL = (
+    "canterlot-hub bootstrap run; rc=$?; "
+    f"if [ $rc -eq 0 ]; then echo {BOOTSTRAP_OK_MARKER}; exit 1; fi; exit $rc"
+)
+# `$$` оставляет compose один `$`: оболочка контейнера получает `$?` и `$rc`.
+AFTER_MIGRATIONS_COMMAND = AFTER_MIGRATIONS_SHELL.replace("$", "$$")
+
+
+def check_bootstrap_proof(text, where):
+    """Отказ цели доказан успешным bootstrap, а не одним лишь кодом выхода."""
+    check(BOOTSTRAP_OK_MARKER in text,
+          f"{where}: the target init has no proof of a successful bootstrap "
+          f"({BOOTSTRAP_OK_MARKER}); its failure may be real:\n{text[-2000:]}")
+
+
+def fresh_init_logs(stack, before_id):
+    """Журнал init именно этого прогона, а не оставшегося от прошлой попытки.
+
+    `compose ps` не различает два контейнера службы, поэтому берутся все контейнеры
+    проекта по меткам и выбирается запущенный позже всех; прежний id отвергается.
+    """
+    ids = d.run(["docker", "ps", "-aq", "--no-trunc",
+                 "--filter", f"label=com.docker.compose.project={stack.project}",
+                 "--filter", "label=com.docker.compose.service=init"]).stdout.split()
+    started = [
+        (d.run(["docker", "inspect", "--format", "{{.State.StartedAt}}", container]).stdout.strip(), container)
+        for container in ids
+    ]
+    check(started, f"there is no init container in {stack.project}")
+    _, chosen = max(started)
+    check(chosen != before_id, "the failed update reused the previous init container")
+    done = d.run(["docker", "logs", chosen], check_status=False)
+    return done.stdout + done.stderr
 
 
 def _require_plain_file(path, what):
@@ -1035,6 +1076,53 @@ def update_migrates(previous, candidate):
     return candidate > previous
 
 
+def check_target_schema(migrates, before_schema, after_schema, candidate, where):
+    """Схема после подстроенного отказа и повтора — ровно схема кандидата.
+
+    Направление проверки выбирает ожидаемая миграция, а не фактический результат:
+    пара выпусков на одной схеме — законная, мигрировать в ней нечего.
+    """
+    check(after_schema == candidate,
+          f"{where}: schema {before_schema} -> {after_schema}, the candidate is {candidate}")
+    if migrates:
+        check(after_schema > before_schema,
+              f"{where}: the expected migration did not run: schema {before_schema} -> {after_schema}")
+    else:
+        check(after_schema == before_schema,
+              f"{where}: the schema changed without a migration: {before_schema} -> {after_schema}")
+
+
+def backup_dumps(stack):
+    return stack.read_volume("backups", "cd /v && ls -1 | grep '^pre-' || true").split()
+
+
+def backup_attempt_file(stack):
+    """attempt.json как есть; None — файла нет."""
+    text = stack.read_volume("backups", "if [ -e /v/attempt.json ]; then echo =; cat /v/attempt.json; fi")
+    return text or None
+
+
+def check_no_backup_change(dumps_before, attempt_before, dumps_after, attempt_after, where):
+    """Без миграции bootstrap не снимает дамп и не заводит или не меняет attempt.json."""
+    check(dumps_after == dumps_before,
+          f"{where}: an update without a migration changed the dumps: {dumps_before} -> {dumps_after}")
+    check(attempt_after == attempt_before,
+          f"{where}: attempt.json changed without a migration: {attempt_before} -> {attempt_after}")
+
+
+def verify_dump(ctx, stack, name, schema):
+    """Дамп читается целиком и снят со схемы прежнего выпуска."""
+    image = json.loads(Path(ctx.images).read_text())["hub"]["id"]
+    done = d.run(["docker", "run", "--rm", "--network", "none", "--user", "0:0",
+                  "--name", f"{stack.project}-restore", "-v", f"{stack.volume('backups')}:/b:ro",
+                  image, "sh", "-c",
+                  f"pg_restore --list /b/{name} >/dev/null && pg_restore -f /dev/null /b/{name} && "
+                  f"pg_restore --data-only -t _sqlx_migrations -f - /b/{name}"]).stdout
+    versions = [int(line.split("\t")[0]) for line in done.splitlines() if re.match(r"^\d+\t", line)]
+    check(versions and max(versions) == schema,
+          f"dump {name} holds schema {max(versions, default=None)}, expected {schema}")
+
+
 class Update:
     """Стенд на файлах прежнего выпуска и переход на кандидата командами из PWA."""
 
@@ -1103,15 +1191,14 @@ class Update:
         return done
 
     def dumps(self):
-        return self.stack.read_volume("backups", "cd /v && ls -1 | grep '^pre-' || true").split()
+        return backup_dumps(self.stack)
 
     def attempt(self):
         return json.loads(self.stack.read_volume("backups", "cat /v/attempt.json"))
 
     def attempt_file(self):
         """attempt.json как есть; None — файла нет."""
-        text = self.stack.read_volume("backups", "if [ -e /v/attempt.json ]; then echo =; cat /v/attempt.json; fi")
-        return text or None
+        return backup_attempt_file(self.stack)
 
     def check_candidate_images(self):
         """Без миграции схема не отличает кандидата от прежнего выпуска: отличают образы."""
@@ -1123,15 +1210,7 @@ class Update:
 
     def verify_dump(self, name):
         """Дамп читается целиком и снят со схемы прежнего выпуска."""
-        image = json.loads(Path(self.ctx.images).read_text())["hub"]["id"]
-        done = d.run(["docker", "run", "--rm", "--network", "none", "--user", "0:0",
-                      "--name", f"{self.stack.project}-restore", "-v", f"{self.stack.volume('backups')}:/b:ro",
-                      image, "sh", "-c",
-                      f"pg_restore --list /b/{name} >/dev/null && pg_restore -f /dev/null /b/{name} && "
-                      f"pg_restore --data-only -t _sqlx_migrations -f - /b/{name}"]).stdout
-        versions = [int(line.split("\t")[0]) for line in done.splitlines() if re.match(r"^\d+\t", line)]
-        check(versions and max(versions) == self.schema,
-              f"dump {name} holds schema {max(versions, default=None)}, expected {self.schema}")
+        verify_dump(self.ctx, self.stack, name, self.schema)
 
     def finished(self):
         """Хаб на схеме кандидата, прежние данные на месте, воркер работает."""
@@ -1453,7 +1532,10 @@ def updater_no_restore_after_migrations(ctx):
     releases = stack.releases_fixture
     seed_data(stack)
     before_schema = schema_version(stack)
+    migrates = update_migrates(before_schema, SCHEMA)
+    dumps_before, attempt_before = backup_dumps(stack), backup_attempt_file(stack)
     v3 = next_version(releases.v2)
+    init_before = stack.inspect("init", "{{.Id}}")
     releases.break_after_migrations()
     wait_discovery(stack, releases.v2)
     apply_hub(stack, releases.v2)
@@ -1464,8 +1546,20 @@ def updater_no_restore_after_migrations(ctx):
     check(run["sticky_no_restore"], "a failure after migrations must be sticky")
     check(header_version(stack.dir / "compose.yaml") == releases.v2,
           "the failed release files were restored after the point of no return")
+
+    # Код 1 сам по себе не отличает подстроенный отказ от настоящего: читаем журнал
+    # именно нового контейнера init целиком и требуем метку успешного bootstrap.
+    init_logs = fresh_init_logs(stack, init_before)
+    check_bootstrap_proof(init_logs, "after the forced failure")
+
     after_schema = schema_version(stack)
-    check(after_schema > before_schema, f"the migration did not run: schema {before_schema} -> {after_schema}")
+    check_target_schema(migrates, before_schema, after_schema, SCHEMA, "after the forced failure")
+    if migrates:
+        dump = check_backup(stack, before_schema, after_schema)
+        verify_dump(ctx, stack, dump, before_schema)
+    else:
+        check_no_backup_change(dumps_before, attempt_before, backup_dumps(stack), backup_attempt_file(stack),
+                               "after the forced failure")
 
     # Владелец пробует вернуть прежние файлы вручную: установка уже не пара схеме, и
     # обновлялка обязана отказать следующей цели, пока не заработает упавшая.
@@ -1491,11 +1585,19 @@ def updater_no_restore_after_migrations(ctx):
           f"the retry outcome {retry['state']}/{retry['outcome']}: {dump_lines(stack, retry)}")
     check(not retry["sticky_no_restore"], "a successful retry did not clear the no-restore flag")
     check(header_version(stack.dir / "compose.yaml") == releases.v2, "the retry did not install the target")
+    schema = schema_version(stack)
+    check_target_schema(migrates, before_schema, schema, SCHEMA, "after the retry")
+    if migrates:
+        retry_dump = check_backup(stack, before_schema, schema)
+        check(retry_dump == dump, f"the retry replaced the original dump: {dump} -> {retry_dump}")
+    else:
+        check_no_backup_change(dumps_before, attempt_before, backup_dumps(stack), backup_attempt_file(stack),
+                               "after the retry")
     ensure_session(stack)
     check_data(stack)
     check_versions_after(stack, releases.v2, releases.asset_digests)
     return {"refused": refusal,
-            "run_id": retry["id"], "schema_before": before_schema, "schema_after": schema_version(stack)}
+            "run_id": retry["id"], "schema_before": before_schema, "schema_after": schema}
 
 
 @case("updater_cross_version", "updater-cross")

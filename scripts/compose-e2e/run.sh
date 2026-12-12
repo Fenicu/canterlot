@@ -34,9 +34,10 @@
 #                                        *.prev и override владельца с ~ и относительным bind;
 #   updater_restores_on_init_failure     init цели выходит 3 до миграций — файлы вернулись,
 #                                        прежний выпуск работает;
-#   updater_no_restore_after_migrations  init падает после миграции — исход липкий, отката
-#                                        нет, следующая цель получает no_restore, а повтор
-#                                        починенной цели проходит;
+#   updater_no_restore_after_migrations  init падает после успешного bootstrap (метка в
+#                                        журнале init) — исход липкий, отката нет, следующая
+#                                        цель получает no_restore, а повтор починенной цели
+#                                        проходит; без миграции схема и backups не меняются;
 #   updater_cross_version                старый serve запускает helper нового выпуска.
 # Без --previous-images эти случаи пропускаются, как и при прежнем выпуске без updater
 # (release.sh добавляет их в --allow-skip: это первый выпуск с кнопкой).
