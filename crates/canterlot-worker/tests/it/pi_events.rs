@@ -773,6 +773,7 @@ fn a_call_id_repeated_after_an_unexecuted_call_releases_the_new_card() {
         input: json!({}),
         decision: GateDecision::Free,
         generation: 1,
+        runtime: String::new(),
         mode: RunMode::Ask,
         dialog_id: None,
     }));
@@ -919,6 +920,7 @@ fn empty_todo_notice(tool_call_id: &str) -> TodoNotice {
     TodoNotice {
         tool_call_id: tool_call_id.into(),
         items: Vec::new(),
+        runtime: String::new(),
     }
 }
 
@@ -926,6 +928,7 @@ fn todo_notice(tool_call_id: &str, items: Vec<TodoItem>) -> TodoNotice {
     TodoNotice {
         tool_call_id: tool_call_id.into(),
         items,
+        runtime: String::new(),
     }
 }
 

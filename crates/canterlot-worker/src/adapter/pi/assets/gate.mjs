@@ -20,6 +20,10 @@ const TODO_TOOL = "todo_write";
 const PERMISSION_TITLE = "canterlot.permission:";
 const QUESTION_TITLE = "canterlot.question:";
 const FIRST_INPUTS = "__canterlotGateFirstInputs";
+const RUNTIME_GLOBAL = "__canterlotGateRuntime";
+/// Статус экземпляра расширения: замена сессии создаёт новый рантайм с тем же
+/// nonce и поколением политики, поэтому воркер различает их только так.
+const RUNTIME_STATUS = "canterlot-runtime";
 /// Потолок полной карточки разрешения: запрос владельцу должен влезть в пакет хаба.
 const PERMISSION_PAYLOAD_LIMIT = 240_000;
 const MAX_QUESTIONS = 4;
@@ -307,31 +311,17 @@ function mcpNamespaces(pi) {
   return [...out].sort();
 }
 
-/// Готовность canterlot: он зарегистрировал хотя бы один инструмент. Отчёт
-/// отправляется через двести миллисекунд после этого, чтобы собрать и серверы,
-/// которые подключаются рядом; до него старт не знает, что сервер жив.
-function reportMcp(pi, ctx, control) {
-  let stable = 0;
-  const timer = setInterval(() => {
-    const namespaces = mcpNamespaces(pi);
-    if (!namespaces.includes("mcp__canterlot")) return;
-    stable += 1;
-    if (stable < 2) return;
-    clearInterval(timer);
-    ctx.ui.setStatus(
-      "canterlot-mcp",
-      "mcp-ready:" + control.nonce + ":" + JSON.stringify(namespaces),
-    );
-  }, 100);
-  // Таймер готовности не должен держать процесс Pi после EOF.
-  timer.unref?.();
+function currentRuntime() {
+  const shared = globalThis[RUNTIME_GLOBAL];
+  return typeof shared === "string" && shared ? shared : null;
 }
 
-function noticeBase(control, event) {
+function noticeBase(control, event, runtime) {
   return {
     marker: GATE_MARKER,
     nonce: control.nonce,
     generation: control.generation,
+    runtime,
     mode: control.mode,
     toolCallId: event.toolCallId,
     parentToolCallId: event.parentToolCallId ?? null,
@@ -339,8 +329,8 @@ function noticeBase(control, event) {
   };
 }
 
-function notice(control, event, decision, input) {
-  return JSON.stringify({ ...noticeBase(control, event), input, decision });
+function notice(control, event, runtime, decision, input) {
+  return JSON.stringify({ ...noticeBase(control, event, runtime), input, decision });
 }
 
 /// Тот же вид, что собирает воркер для карточки: по нему считается потолок.
@@ -456,7 +446,8 @@ function normalizeTodos(params) {
 
 /// Замена списка задач: вход уже проверен, дальше — одно уведомление с nonce.
 /// Воркер применит его только к успешно завершённому вызову с тем же toolCallId.
-function todoUpdate(ctx, toolCallId, params) {
+function todoUpdate(ctx, toolCallId, params, runtime, stale) {
+  if (stale()) return todoError("canterlot gate: session replaced");
   const control = readControl();
   if (!control) return todoError("canterlot gate: control file unavailable");
   const items = normalizeTodos(params);
@@ -464,6 +455,7 @@ function todoUpdate(ctx, toolCallId, params) {
   const message = JSON.stringify({
     marker: TODO_MARKER,
     nonce: control.nonce,
+    runtime,
     toolName: TODO_TOOL,
     toolCallId,
     items,
@@ -483,7 +475,8 @@ function todoUpdate(ctx, toolCallId, params) {
 /// приходят ответами на `ctx.ui.select`/`ctx.ui.input`. Многовариантный ответ
 /// передаётся JSON-массивом: select Pi возвращает любую строку, варианты он не
 /// проверяет, а карточку собирает воркер из уведомления.
-async function askUser(ctx, toolCallId, params, signal) {
+async function askUser(ctx, toolCallId, params, signal, runtime, stale) {
+  if (stale()) return errorResult("canterlot gate: session replaced");
   const control = readControl();
   if (!control) return errorResult("canterlot gate: control file unavailable");
   const questions = normalizeQuestions(params);
@@ -493,6 +486,7 @@ async function askUser(ctx, toolCallId, params, signal) {
   const notice = JSON.stringify({
     marker: QUESTION_MARKER,
     nonce: control.nonce,
+    runtime,
     toolCallId,
     questions,
     agent: "orchestrator",
@@ -519,6 +513,7 @@ async function askUser(ctx, toolCallId, params, signal) {
     } catch {
       return cancelledResult();
     }
+    if (stale()) return cancelledResult();
     if (value === undefined || value === null) return cancelledResult();
     if (question.multi_select) {
       let parsed;
@@ -534,10 +529,12 @@ async function askUser(ctx, toolCallId, params, signal) {
     }
   }
 
+  if (stale()) return cancelledResult();
   ctx.ui.notify(
     JSON.stringify({
       marker: ANSWER_MARKER,
       nonce: control.nonce,
+      runtime,
       toolCallId,
     }),
     "info",
@@ -546,6 +543,49 @@ async function askUser(ctx, toolCallId, params, signal) {
 }
 
 export default function gate(pi) {
+  let runtime = currentRuntime() ?? crypto.randomUUID();
+  let live = true;
+  let mcp = null;
+
+  const stale = () => {
+    if (!live) return true;
+    const shared = currentRuntime();
+    return shared !== null && shared !== runtime;
+  };
+  const inputsOf = () => globalThis[FIRST_INPUTS]?.get(runtime);
+
+  const stopMcp = (state = mcp) => {
+    if (!state) return;
+    state.live = false;
+    if (state.timer) clearInterval(state.timer);
+    if (mcp === state) mcp = null;
+  };
+
+  /// Готовность canterlot: он зарегистрировал хотя бы один инструмент. Отчёт
+  /// отправляется после двух проверок подряд, чтобы собрать и серверы, которые
+  /// подключаются рядом. Таймер живёт только до `session_shutdown`: после
+  /// замены сессии захваченный `ctx` уже недействителен.
+  const startMcp = (ctx, control) => {
+    const state = { live: true, timer: null };
+    let stable = 0;
+    const timer = setInterval(() => {
+      if (!state.live || mcp !== state || stale()) return;
+      const namespaces = mcpNamespaces(pi);
+      if (!namespaces.includes("mcp__canterlot")) return;
+      stable += 1;
+      if (stable < 2) return;
+      stopMcp(state);
+      ctx.ui.setStatus(
+        "canterlot-mcp",
+        "mcp-ready:" + control.nonce + ":" + JSON.stringify(namespaces),
+      );
+    }, 100);
+    state.timer = timer;
+    mcp = state;
+    // Таймер готовности не должен держать процесс Pi после EOF.
+    timer.unref?.();
+  };
+
   pi.registerTool({
     name: "ask_user",
     label: "Ask user",
@@ -555,7 +595,7 @@ export default function gate(pi) {
     parameters: ASK_USER_PARAMETERS,
     executionMode: "sequential",
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
-      return askUser(ctx, toolCallId, params, signal);
+      return askUser(ctx, toolCallId, params, signal, runtime, stale);
     },
   });
   // Ближний список задач над вводом. Не доска плана: полный набор пунктов
@@ -579,17 +619,31 @@ export default function gate(pi) {
       return raw;
     },
     async execute(toolCallId, params, _signal, _onUpdate, ctx) {
-      return todoUpdate(ctx, toolCallId, params);
+      return todoUpdate(ctx, toolCallId, params, runtime, stale);
     },
   });
   pi.on("session_start", async (_event, ctx) => {
+    live = true;
+    runtime = currentRuntime() ?? runtime;
+    stopMcp();
     const control = readControl();
     if (!control) return;
+    // Новый экземпляр рантайма: воркер закрывает карточки прежнего и не
+    // принимает его подтверждения, хотя nonce и поколение те же.
+    ctx.ui.setStatus(RUNTIME_STATUS, runtime);
     ctx.ui.setStatus("canterlot", "gate-ready:" + control.nonce);
-    reportMcp(pi, ctx, control);
+    startMcp(ctx, control);
+  });
+
+  pi.on("session_shutdown", async () => {
+    live = false;
+    stopMcp();
   });
 
   pi.on("tool_call", async (event, ctx) => {
+    if (stale()) {
+      return blocked("canterlot gate: session replaced");
+    }
     const control = readControl();
     // Без валидной политики режим неизвестен: закрываем всё.
     if (!control) {
@@ -600,27 +654,27 @@ export default function gate(pi) {
       return blocked(`MCP server ${foreign} is not allowed in this execution`);
     }
     if (control.mode === "owner" || control.mode === "bypass") {
-      globalThis[FIRST_INPUTS]?.delete(event.toolCallId);
+      inputsOf()?.delete(event.toolCallId);
       return undefined;
     }
 
     // Свой вопрос никогда не просит разрешения и работает в read_only: он сам
     // показывает карточку владельцу. Карточку вызова отпускаем как свободную.
     if (event.toolName === "ask_user" && ownTool(pi, "ask_user", ASK_USER_PARAMETERS)) {
-      globalThis[FIRST_INPUTS]?.delete(event.toolCallId);
-      ctx.ui.notify(notice(control, event, "free", event.input), "info");
+      inputsOf()?.delete(event.toolCallId);
+      ctx.ui.notify(notice(control, event, runtime, "free", event.input), "info");
       return undefined;
     }
 
     // Список задач — внутренние метаданные сессии: ни файлов, ни оболочки, ни
     // сети он не трогает, поэтому свободен и в `read_only`, как `ask_user`.
     if (event.toolName === TODO_TOOL && ownTool(pi, TODO_TOOL, TODO_PARAMETERS)) {
-      globalThis[FIRST_INPUTS]?.delete(event.toolCallId);
-      ctx.ui.notify(notice(control, event, "free", event.input), "info");
+      inputsOf()?.delete(event.toolCallId);
+      ctx.ui.notify(notice(control, event, runtime, "free", event.input), "info");
       return undefined;
     }
 
-    const inputs = globalThis[FIRST_INPUTS];
+    const inputs = inputsOf();
     const original = inputs && inputs.get(event.toolCallId);
     try {
       if (!original) {
@@ -641,15 +695,15 @@ export default function gate(pi) {
       const free = isFree(pi, control, event.toolName, original, cwd);
 
       if (free) {
-        ctx.ui.notify(notice(control, event, "free", input), "info");
+        ctx.ui.notify(notice(control, event, runtime, "free", input), "info");
         return undefined;
       }
       if (control.mode === "read_only") {
-        ctx.ui.notify(notice(control, event, "deny", input), "info");
+        ctx.ui.notify(notice(control, event, runtime, "deny", input), "info");
         return blocked(`read-only mode: ${event.toolName} is not allowed`);
       }
       if (control.mode !== "ask") {
-        ctx.ui.notify(notice(control, event, "deny", input), "info");
+        ctx.ui.notify(notice(control, event, runtime, "deny", input), "info");
         return blocked("canterlot gate: unknown mode");
       }
 
@@ -662,6 +716,7 @@ export default function gate(pi) {
             marker: GATE_MARKER,
             nonce: control.nonce,
             generation: control.generation,
+            runtime,
             mode: control.mode,
             toolCallId: event.toolCallId,
             toolName: event.toolName,
@@ -675,7 +730,7 @@ export default function gate(pi) {
 
       const dialogId = crypto.randomUUID();
       const message = JSON.stringify({
-        ...noticeBase(control, event),
+        ...noticeBase(control, event, runtime),
         input,
         decision: "ask",
         dialogId,
@@ -692,19 +747,24 @@ export default function gate(pi) {
         allowed = false;
       }
 
+      // Ответ на карточку прежнего рантайма не разрешает вызов нового.
+      if (stale()) {
+        return blocked("canterlot gate: session replaced");
+      }
+
       // Между показом карточки и ответом политика могла сузиться, а вход —
       // измениться. Сверяем и то, и другое до исполнения.
       if (JSON.stringify(original) !== snapshot) {
-        ack(control, event, ctx, dialogId, false);
+        ack(control, event, ctx, runtime, dialogId, false);
         return blocked("arguments changed while waiting for approval");
       }
       if (event.input !== original) {
-        ack(control, event, ctx, dialogId, false);
+        ack(control, event, ctx, runtime, dialogId, false);
         return blocked("arguments were replaced by an extension; cannot approve");
       }
       const after = readControl();
       if (!after) {
-        ack(control, event, ctx, dialogId, false);
+        ack(control, event, ctx, runtime, dialogId, false);
         return blocked("canterlot gate: control file unavailable");
       }
       if (after.generation !== control.generation) {
@@ -712,15 +772,15 @@ export default function gate(pi) {
         const allows =
           after.mode === "owner" || after.mode === "bypass" || stillFree;
         if (after.mode === "read_only" && !stillFree) {
-          ack(after, event, ctx, dialogId, false);
+          ack(after, event, ctx, runtime, dialogId, false);
           return blocked(`read-only mode: ${event.toolName} is not allowed`);
         }
         if (!allows && after.mode !== "ask") {
-          ack(after, event, ctx, dialogId, false);
+          ack(after, event, ctx, runtime, dialogId, false);
           return blocked("permission policy changed while waiting for approval");
         }
       }
-      ack(after, event, ctx, dialogId, allowed === true);
+      ack(after, event, ctx, runtime, dialogId, allowed === true);
       if (allowed === true) return undefined;
       return blocked("denied by the owner");
     } finally {
@@ -729,12 +789,13 @@ export default function gate(pi) {
   });
 }
 
-function ack(control, event, ctx, dialogId, allowed) {
+function ack(control, event, ctx, runtime, dialogId, allowed) {
   ctx.ui.notify(
     JSON.stringify({
       marker: DECISION_MARKER,
       nonce: control.nonce,
       generation: control.generation,
+      runtime,
       dialogId,
       toolCallId: event.toolCallId,
       allowed: allowed === true,

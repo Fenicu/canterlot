@@ -29,7 +29,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::opencode_stub::Reply;
-use crate::pi_lab::Lab;
+use crate::pi_lab::{Lab, Session, only_session};
 
 const WAIT: Duration = Duration::from_secs(90);
 
@@ -163,17 +163,26 @@ for line in sys.stdin:
 
 /// Дождаться подключения сервера к гейту и отпустить `initialize`.
 async fn release_mcp_gate(listener: UnixListener) {
-    let (mut stream, _) = tokio::time::timeout(WAIT, listener.accept())
-        .await
-        .expect("mcp gate: the server did not connect")
-        .expect("mcp gate accept");
-    let mut ready = [0u8; 5];
-    tokio::time::timeout(WAIT, stream.read_exact(&mut ready))
-        .await
-        .expect("mcp gate: the server did not report ready")
-        .expect("mcp gate read");
-    assert_eq!(&ready, b"ready", "mcp gate handshake");
-    stream.write_all(b"go").await.expect("mcp gate release");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
+            .await
+            .expect("mcp gate: the server did not connect")
+            .expect("mcp gate accept");
+        let mut ready = [0u8; 5];
+        let read = tokio::time::timeout(remaining, stream.read_exact(&mut ready)).await;
+        let Ok(Ok(_)) = read else {
+            continue;
+        };
+        if &ready != b"ready" {
+            continue;
+        }
+        // Замена сессии могла снять прежнее соединение; ждём следующего.
+        if stream.write_all(b"go").await.is_ok() {
+            return;
+        }
+    }
 }
 
 /// Дочитать события до вызова `codemode`. Если это уже карточка разрешения,
@@ -427,6 +436,39 @@ impl Bench {
             .expect("close")
             .expect("close");
     }
+}
+
+fn set_permission_mode(lab: &Lab, mode: &str) {
+    let control = json!({
+        "version": 1,
+        "generation": 2,
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "mode": mode,
+        "isolated": true,
+        "mcp_allowed": [],
+        "free_tools": [],
+        "protected_paths": [],
+    });
+    fs::write(&lab.assets.control, control.to_string()).unwrap();
+}
+
+async fn fork_message(session: &mut Session) -> String {
+    let reply = session.request(json!({"type": "get_fork_messages"})).await;
+    assert_eq!(reply["success"], true, "{reply:?}");
+    reply["data"]["messages"]
+        .as_array()
+        .and_then(|messages| messages.first())
+        .and_then(|message| message["entryId"].as_str())
+        .expect("a user entry to fork at")
+        .to_owned()
+}
+
+async fn prompt_and_settle(session: &mut Session, text: &str) {
+    let reply = session
+        .request(json!({"type": "prompt", "message": text}))
+        .await;
+    assert_eq!(reply["success"], true, "{reply:?}");
+    session.wait_settled().await.expect("agent settled");
 }
 
 #[tokio::test]
@@ -2086,6 +2128,139 @@ stream.close()
             Err(AdapterError::StartFailed("pi_relay_unavailable"))
         ),
         "{result:?}"
+    );
+}
+
+// Пустой MCP и RPC fork до готовности: таймер готовности прежнего экземпляра
+// расширения не должен падать на захваченном `ctx`. Следующий ход остаётся под
+// гейтом: read_only закрывает bash.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn rpc_fork_before_mcp_readiness_keeps_the_next_turn_gated() {
+    let marker = std::env::temp_dir().join(format!("pi-fork-bash-{}", Uuid::now_v7()));
+    let bash = format!("printf FORKED > {}", marker.display());
+    let lab = Lab::start(vec![
+        Reply::text("FIRST"),
+        Reply::tool("bash", json!({"command": bash})),
+        Reply::text("BLOCKED"),
+    ])
+    .await;
+    let mut session = lab.spawn(&[]);
+    let state = session.request(json!({"type": "get_state"})).await;
+    assert_eq!(state["success"], true, "{state:?}");
+    prompt_and_settle(&mut session, "first").await;
+
+    let entry = fork_message(&mut session).await;
+    let forked = session
+        .request(json!({"type": "fork", "entryId": entry}))
+        .await;
+    assert_eq!(forked["success"], true, "{forked:?}");
+
+    set_permission_mode(&lab, "read_only");
+    prompt_and_settle(&mut session, "bash after fork").await;
+    assert!(!marker.exists(), "bash ran after RPC fork in read_only");
+    let seen = session.events.join("\n");
+    assert!(
+        seen.contains("read-only mode: bash is not allowed"),
+        "{seen}"
+    );
+    let status = session.finish().await;
+    assert!(status.success(), "pi exited after RPC fork: {status:?}");
+}
+
+// MCP подключается с задержкой, RPC fork приходит до готовности; после замены
+// codemode всё равно закрыт read_only до запуска вложенного скрипта.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn rpc_fork_with_delayed_mcp_blocks_codemode_in_read_only() {
+    let marker = std::env::temp_dir().join(format!("pi-fork-code-{}", Uuid::now_v7()));
+    let code = format!(
+        "await tools.bash({{command: 'printf CODE > {}'}}); text('ran');",
+        marker.display()
+    );
+    let lab = Lab::start(vec![
+        Reply::text("FIRST"),
+        Reply::tool("codemode", json!({"code": code})),
+        Reply::text("BLOCKED"),
+    ])
+    .await;
+    let gate = lab.root.path().join("mcp-gate.sock");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let server = mcp_server_full(lab.root.path(), "scripted", None, None, Some(&gate));
+    lab.write_agent_file(
+        "mcp.json",
+        &json!({"mcpServers": {
+            "scripted": {"command": "python3", "args": [server], "exposure": "codemode"}
+        }})
+        .to_string(),
+    );
+    let mut session = lab.spawn_with_args(vec![
+        OsString::from("--agent-dir"),
+        lab.agent.clone().into_os_string(),
+        OsString::from("--session-dir"),
+        lab.sessions.clone().into_os_string(),
+        OsString::from("--no-approve"),
+        OsString::from("-e"),
+        lab.assets.first_gate.clone().into_os_string(),
+    ]);
+    let state = session.request(json!({"type": "get_state"})).await;
+    assert_eq!(state["success"], true, "{state:?}");
+    prompt_and_settle(&mut session, "first").await;
+
+    let entry = fork_message(&mut session).await;
+    let forked = session
+        .request(json!({"type": "fork", "entryId": entry}))
+        .await;
+    assert_eq!(forked["success"], true, "{forked:?}");
+    release_mcp_gate(listener).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    set_permission_mode(&lab, "read_only");
+    prompt_and_settle(&mut session, "codemode after fork").await;
+    assert!(!marker.exists(), "codemode ran after RPC fork in read_only");
+    let seen = session.events.join("\n");
+    assert!(
+        seen.contains("read-only mode: codemode is not allowed"),
+        "{seen}"
+    );
+    let status = session.finish().await;
+    assert!(status.success(), "pi exited after RPC fork: {status:?}");
+}
+
+// Стартовый `--fork` — отдельный процесс: таймера прежнего экземпляра нет, но
+// гейт нового процесса обязан закрыть следующий ход так же.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn startup_fork_before_mcp_readiness_keeps_the_next_turn_gated() {
+    let marker = std::env::temp_dir().join(format!("pi-start-fork-{}", Uuid::now_v7()));
+    let lab = Lab::start(vec![
+        Reply::text("PARENT"),
+        Reply::tool(
+            "bash",
+            json!({"command": format!("printf START > {}", marker.display())}),
+        ),
+        Reply::text("BLOCKED"),
+    ])
+    .await;
+    let mut parent = lab.spawn(&[]);
+    prompt_and_settle(&mut parent, "parent").await;
+    let status = parent.finish().await;
+    assert!(status.success(), "{status:?}");
+    let session_file = only_session(&lab.sessions);
+
+    let mut forked = lab.spawn(&[OsString::from("--fork"), session_file.into_os_string()]);
+    let state = forked.request(json!({"type": "get_state"})).await;
+    assert_eq!(state["success"], true, "{state:?}");
+    set_permission_mode(&lab, "read_only");
+    prompt_and_settle(&mut forked, "bash after startup fork").await;
+    assert!(
+        !marker.exists(),
+        "bash ran after startup --fork in read_only"
+    );
+    let status = forked.finish().await;
+    assert!(
+        status.success(),
+        "pi exited after startup --fork: {status:?}"
     );
 }
 

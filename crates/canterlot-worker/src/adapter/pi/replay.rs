@@ -18,6 +18,8 @@ use tokio::net::UnixStream;
 use uuid::Uuid;
 
 const START_WAIT: Duration = Duration::from_millis(50);
+/// Экземпляр рантайма двойника: замена сессии в сценарии называет следующий.
+const TEST_RUNTIME: &str = "runtime-test";
 
 #[derive(Debug)]
 pub struct Step {
@@ -628,6 +630,14 @@ pub async fn main(args: Vec<String>) -> ExitCode {
     if !fake.options.no_relay && !replaced {
         fake._relay = connect_relay(&args).await;
     }
+    fake.send(json!({
+        "type": "extension_ui_request",
+        "id": Uuid::now_v7().to_string(),
+        "method": "setStatus",
+        "statusKey": "canterlot-runtime",
+        "statusText": TEST_RUNTIME,
+    }))
+    .await;
     fake.send(json!({
         "type": "extension_ui_request",
         "id": Uuid::now_v7().to_string(),

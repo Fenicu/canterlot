@@ -46,6 +46,8 @@ pub struct GateNotice {
     pub input: Value,
     pub decision: GateDecision,
     pub generation: u64,
+    /// Экземпляр рантайма расширения: замена сессии сохраняет nonce и поколение.
+    pub runtime: String,
     pub mode: RunMode,
     pub dialog_id: Option<String>,
 }
@@ -55,12 +57,14 @@ pub struct GateNotice {
 pub struct QuestionNotice {
     pub tool_call_id: String,
     pub questions: Vec<Value>,
+    pub runtime: String,
 }
 
 /// Подтверждение гейта: ответы `ask_user` приняты.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionAck {
     pub tool_call_id: String,
+    pub runtime: String,
 }
 
 /// Проверенный полный список задач от нашего `todo_write`. Приходит до конца
@@ -69,6 +73,7 @@ pub struct QuestionAck {
 pub struct TodoNotice {
     pub tool_call_id: String,
     pub items: Vec<TodoItem>,
+    pub runtime: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +82,7 @@ pub struct DecisionAck {
     pub allowed: bool,
     pub generation: u64,
     pub dialog_id: String,
+    pub runtime: String,
 }
 
 /// Метод диалога расширения владельца: от него зависит форма ответа Pi.
@@ -132,6 +138,10 @@ fn as_nonempty_str(value: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn runtime_of(value: &Value) -> String {
+    as_nonempty_str(value.get("runtime")).unwrap_or_default()
+}
+
 fn parse_notice(message: &str, nonce: &str) -> Option<GateNotice> {
     let value: Value = serde_json::from_str(message).ok()?;
     if value.get("marker").and_then(Value::as_str) != Some(GATE_MARKER) {
@@ -153,6 +163,7 @@ fn parse_notice(message: &str, nonce: &str) -> Option<GateNotice> {
         input: value.get("input").cloned().unwrap_or(Value::Null),
         decision,
         generation: value.get("generation").and_then(Value::as_u64)?,
+        runtime: runtime_of(&value),
         mode: RunMode::parse(value.get("mode").and_then(Value::as_str)?)?,
         dialog_id: as_nonempty_str(value.get("dialogId")),
     })
@@ -202,6 +213,7 @@ fn parse_todo(message: &str, nonce: &str) -> Option<TodoNotice> {
     Some(TodoNotice {
         tool_call_id: as_nonempty_str(value.get("toolCallId"))?,
         items,
+        runtime: runtime_of(&value),
     })
 }
 
@@ -218,6 +230,7 @@ fn parse_decision(message: &str, nonce: &str) -> Option<DecisionAck> {
         allowed: value.get("allowed").and_then(Value::as_bool)?,
         generation: value.get("generation").and_then(Value::as_u64)?,
         dialog_id: as_nonempty_str(value.get("dialogId"))?,
+        runtime: runtime_of(&value),
     })
 }
 
@@ -256,6 +269,7 @@ fn parse_question(message: &str, nonce: &str) -> Option<QuestionNotice> {
     Some(QuestionNotice {
         tool_call_id: as_nonempty_str(value.get("toolCallId"))?,
         questions,
+        runtime: runtime_of(&value),
     })
 }
 
@@ -269,6 +283,7 @@ fn parse_answer(message: &str, nonce: &str) -> Option<QuestionAck> {
     }
     Some(QuestionAck {
         tool_call_id: as_nonempty_str(value.get("toolCallId"))?,
+        runtime: runtime_of(&value),
     })
 }
 
@@ -555,6 +570,8 @@ pub struct Gate {
     nonce: String,
     mode: RunMode,
     generation: u64,
+    /// Экземпляр рантайма расширения, от которого приняты кадры.
+    runtime: String,
     pending: BTreeMap<String, PendingAsk>,
     calls: HashMap<String, String>,
     acks: HashMap<String, StoredAck>,
@@ -586,6 +603,7 @@ impl Gate {
             nonce: nonce.into(),
             mode,
             generation,
+            runtime: String::new(),
             pending: BTreeMap::new(),
             calls: HashMap::new(),
             acks: HashMap::new(),
@@ -624,6 +642,43 @@ impl Gate {
         self.aborting
     }
 
+    pub fn runtime(&self) -> &str {
+        &self.runtime
+    }
+
+    /// Смена экземпляра расширения: старые карточки и подтверждения больше не
+    /// действуют, хотя nonce и поколение политики те же. Возвращает закрытые id.
+    pub fn observe_runtime(&mut self, runtime: &str) -> Vec<String> {
+        if runtime.is_empty() {
+            return Vec::new();
+        }
+        if self.runtime.is_empty() {
+            self.runtime = runtime.to_owned();
+            return Vec::new();
+        }
+        if self.runtime == runtime {
+            return Vec::new();
+        }
+        let mut closed: Vec<String> = self.pending.keys().cloned().collect();
+        closed.extend(self.questions.keys().cloned());
+        self.forget_pending();
+        self.forget_questions();
+        self.runtime = runtime.to_owned();
+        closed
+    }
+
+    /// Кадр принадлежит текущему экземпляру. Пустой runtime — кадр старой
+    /// версии гейта; такой не доказывает чужого происхождения.
+    fn accepts(&mut self, runtime: &str) -> bool {
+        if runtime.is_empty() {
+            return true;
+        }
+        if self.runtime.is_empty() {
+            self.runtime = runtime.to_owned();
+        }
+        self.runtime == runtime
+    }
+
     /// Есть открытое подтверждение или вопрос: вливать в ход сейчас нельзя.
     pub fn has_open(&self) -> bool {
         !self.pending.is_empty() || self.questions.values().any(|question| !question.answered)
@@ -635,6 +690,9 @@ impl Gate {
     }
 
     pub fn on_notice(&mut self, notice: &GateNotice) -> NoticeAction {
+        if !self.accepts(&notice.runtime) {
+            return NoticeAction::Ignore;
+        }
         match notice.decision {
             GateDecision::Free => NoticeAction::ReleaseFree,
             GateDecision::Deny => NoticeAction::ReleaseDenied,
@@ -674,6 +732,9 @@ impl Gate {
         ui_id: &str,
         notice: &GateNotice,
     ) -> ConfirmAction {
+        if !self.accepts(&notice.runtime) {
+            return ConfirmAction::Unmatched;
+        }
         if self.aborting {
             return ConfirmAction::RefuseCancelled;
         }
@@ -702,6 +763,9 @@ impl Gate {
     /// Уведомление `ask_user`: открыть карточку вопроса. Повтор того же вызова
     /// вторую карточку не открывает.
     pub fn on_question_notice(&mut self, notice: &QuestionNotice) -> NoticeAction {
+        if !self.accepts(&notice.runtime) {
+            return NoticeAction::Ignore;
+        }
         if self.aborting {
             return NoticeAction::Ignore;
         }
@@ -802,6 +866,9 @@ impl Gate {
     }
 
     pub fn on_question_answer(&mut self, ack: QuestionAck) {
+        if !self.accepts(&ack.runtime) {
+            return;
+        }
         if self
             .question_calls
             .get(&ack.tool_call_id)
@@ -834,6 +901,9 @@ impl Gate {
     /// Подтверждение принимается только для ожидающего ответа и только с тем же
     /// диалогом и решением. Всё прочее — не наше доказательство.
     pub fn on_decision(&mut self, ack: DecisionAck) -> AckOutcome {
+        if !self.accepts(&ack.runtime) {
+            return AckOutcome::Ignored;
+        }
         let Some(request_id) = self.calls.get(&ack.tool_call_id) else {
             return AckOutcome::Ignored;
         };
@@ -1024,6 +1094,7 @@ mod tests {
             input: json!({"command": "printf hi"}),
             decision: GateDecision::Ask,
             generation: 3,
+            runtime: "runtime-1".into(),
             mode: RunMode::Ask,
             dialog_id: Some("dialog-1".into()),
         }
@@ -1182,6 +1253,7 @@ mod tests {
             allowed: false,
             generation: 3,
             dialog_id: "dialog-1".into(),
+            runtime: "runtime-1".into(),
         };
         assert_eq!(gate.on_decision(wrong_decision), AckOutcome::Mismatch);
         assert!(!gate.take_ack("call_1", "dialog-1", true));
@@ -1191,6 +1263,7 @@ mod tests {
             allowed: true,
             generation: 3,
             dialog_id: "dialog-2".into(),
+            runtime: "runtime-1".into(),
         };
         assert_eq!(gate.on_decision(wrong_dialog), AckOutcome::Mismatch);
     }
@@ -1203,6 +1276,7 @@ mod tests {
             allowed: true,
             generation: 3,
             dialog_id: "dialog-1".into(),
+            runtime: "runtime-1".into(),
         };
         assert_eq!(gate.on_decision(ack), AckOutcome::Ignored);
         assert!(!gate.take_ack("call_1", "dialog-1", true));
@@ -1267,6 +1341,7 @@ mod tests {
         QuestionNotice {
             tool_call_id: "call_q".into(),
             questions: question_value()["questions"].as_array().unwrap().clone(),
+            runtime: "runtime-1".into(),
         }
     }
 
@@ -1294,6 +1369,7 @@ mod tests {
         );
         gate.on_question_answer(QuestionAck {
             tool_call_id: "call_q".into(),
+            runtime: "runtime-1".into(),
         });
         assert!(gate.take_answer_ack(&request_id));
         assert!(!gate.take_answer_ack(&request_id));
@@ -1567,5 +1643,122 @@ mod tests {
         let out = gate.tighten();
         assert!(out.frames.is_empty());
         assert!(gate.question_target(&request_id).is_ok());
+    }
+    fn ask_notice_with(tool_call_id: &str, runtime: &str, dialog_id: &str) -> GateNotice {
+        let mut notice = ask_notice(tool_call_id);
+        notice.runtime = runtime.into();
+        notice.dialog_id = Some(dialog_id.into());
+        notice
+    }
+
+    #[test]
+    fn a_runtime_replacement_closes_pending_and_ignores_the_old_ack() {
+        let mut gate = Gate::new(NONCE, RunMode::Ask, 3);
+        let NoticeAction::Open(first) = gate.on_notice(&ask_notice("call_1")) else {
+            panic!("request must open");
+        };
+        let _ = gate.on_confirm("call_1", "ui-1", &ask_notice("call_1"));
+        gate.mark_answered(&first, true);
+        assert_eq!(
+            gate.observe_runtime("runtime-2"),
+            vec![first.clone()],
+            "a new runtime closes the old card"
+        );
+        assert!(gate.target(&first).is_err());
+        let old_ack = DecisionAck {
+            tool_call_id: "call_1".into(),
+            allowed: true,
+            generation: 3,
+            dialog_id: "dialog-1".into(),
+            runtime: "runtime-1".into(),
+        };
+        assert_eq!(gate.on_decision(old_ack), AckOutcome::Ignored);
+        assert!(!gate.take_ack("call_1", "dialog-1", true));
+    }
+
+    #[test]
+    fn a_reused_call_id_after_replacement_opens_a_new_card_and_the_old_ack_is_inert() {
+        let mut gate = Gate::new(NONCE, RunMode::Ask, 3);
+        let NoticeAction::Open(first) =
+            gate.on_notice(&ask_notice_with("call_1", "runtime-1", "dialog-1"))
+        else {
+            panic!("request must open");
+        };
+        let _ = gate.on_confirm(
+            "call_1",
+            "ui-1",
+            &ask_notice_with("call_1", "runtime-1", "dialog-1"),
+        );
+        gate.mark_answered(&first, true);
+        gate.observe_runtime("runtime-2");
+
+        let next = ask_notice_with("call_1", "runtime-2", "dialog-2");
+        let NoticeAction::Open(second) = gate.on_notice(&next) else {
+            panic!("a reused call id after replacement must open a new request");
+        };
+        assert_ne!(first, second);
+        assert_eq!(
+            gate.on_confirm("call_1", "ui-2", &next),
+            ConfirmAction::Attach(second.clone())
+        );
+        gate.mark_answered(&second, true);
+
+        let old_ack = DecisionAck {
+            tool_call_id: "call_1".into(),
+            allowed: true,
+            generation: 3,
+            dialog_id: "dialog-1".into(),
+            runtime: "runtime-1".into(),
+        };
+        assert_eq!(gate.on_decision(old_ack), AckOutcome::Ignored);
+        assert!(!gate.take_ack("call_1", "dialog-2", true));
+
+        let wrong_dialog = DecisionAck {
+            tool_call_id: "call_1".into(),
+            allowed: true,
+            generation: 3,
+            dialog_id: "dialog-1".into(),
+            runtime: "runtime-2".into(),
+        };
+        assert_eq!(gate.on_decision(wrong_dialog), AckOutcome::Mismatch);
+        assert!(!gate.take_ack("call_1", "dialog-2", true));
+
+        let own_ack = DecisionAck {
+            tool_call_id: "call_1".into(),
+            allowed: true,
+            generation: 3,
+            dialog_id: "dialog-2".into(),
+            runtime: "runtime-2".into(),
+        };
+        assert_eq!(gate.on_decision(own_ack), AckOutcome::Matched);
+        assert!(gate.take_ack("call_1", "dialog-2", true));
+    }
+
+    #[test]
+    fn a_notice_or_question_from_the_old_runtime_is_ignored_after_replacement() {
+        let mut gate = Gate::new(NONCE, RunMode::Ask, 3);
+        gate.observe_runtime("runtime-2");
+        assert_eq!(
+            gate.on_notice(&ask_notice_with("call_1", "runtime-1", "dialog-1")),
+            NoticeAction::Ignore
+        );
+        let mut question = question_notice();
+        question.runtime = "runtime-1".into();
+        assert_eq!(gate.on_question_notice(&question), NoticeAction::Ignore);
+        let mut ack = question_notice();
+        ack.runtime = "runtime-2".into();
+        assert!(matches!(
+            gate.on_question_notice(&ack),
+            NoticeAction::Open(_)
+        ));
+        let mut old_answer = QuestionAck {
+            tool_call_id: "call_q".into(),
+            runtime: "runtime-1".into(),
+        };
+        gate.on_question_answer(old_answer.clone());
+        assert!(!gate.answer_acks.contains_key("call_q"));
+        old_answer.runtime = "runtime-2".into();
+        gate.on_question_answer(old_answer);
+        assert!(gate.answer_acks.contains_key("call_q"));
     }
 }

@@ -65,6 +65,9 @@ const MCP_READY_WAIT: Duration = Duration::from_secs(30);
 /// Запас бюджета старта: отказ должен прийти раньше, чем сопровождение отменит запуск.
 const START_MARGIN: Duration = Duration::from_secs(5);
 const CONTROL_FILE: &str = "pi-control.json";
+/// Статус экземпляра рантайма расширения: замена сессии сохраняет nonce и
+/// поколение политики, поэтому старые карточки закрываются только по нему.
+const RUNTIME_STATUS_KEY: &str = "canterlot-runtime";
 /// Сколько ждать подтверждение владельца после ответа на диалог Pi.
 const DECISION_WAIT: Duration = Duration::from_secs(10);
 /// Сколько ждать, пока Pi пришлёт кадр подтверждения для уже открытой карточки.
@@ -394,6 +397,10 @@ impl PiAdapter {
                     .get("statusText")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if key == RUNTIME_STATUS_KEY && !text.is_empty() {
+                    self.observe_runtime(text);
+                    continue;
+                }
                 if let Some(namespaces) = Self::parse_mcp_status(&frame, nonce) {
                     self.mcp_namespaces = Some(namespaces);
                     continue;
@@ -484,6 +491,31 @@ impl PiAdapter {
         Ok(state)
     }
 
+    /// Статус экземпляра рантайма расширения из кадра `setStatus`.
+    fn runtime_status(frame: &Value) -> Option<&str> {
+        if frame.get("type").and_then(Value::as_str) != Some("extension_ui_request")
+            || frame.get("method").and_then(Value::as_str) != Some("setStatus")
+            || frame.get("statusKey").and_then(Value::as_str) != Some(RUNTIME_STATUS_KEY)
+        {
+            return None;
+        }
+        frame
+            .get("statusText")
+            .and_then(Value::as_str)
+            .filter(|runtime| !runtime.is_empty())
+    }
+
+    /// Новый экземпляр расширения: закрыть карточки прежнего. Его подтверждения
+    /// гейт больше не принимает, хотя nonce и поколение те же.
+    fn observe_runtime(&mut self, runtime: &str) {
+        for request_id in self.gate.observe_runtime(runtime) {
+            self.events.push_back(AdapterEvent::RequestClosed {
+                request_id,
+                reason: "session_replaced".into(),
+            });
+        }
+    }
+
     fn session_of(state: &Value) -> Option<String> {
         state
             .get("sessionFile")
@@ -554,6 +586,10 @@ impl PiAdapter {
             let Some(frame) = frame else {
                 break;
             };
+            if let Some(runtime) = Self::runtime_status(&frame) {
+                self.observe_runtime(runtime);
+                continue;
+            }
             if let Some(namespaces) = Self::parse_mcp_status(&frame, nonce) {
                 self.mcp_namespaces = Some(namespaces);
                 continue;
@@ -1272,6 +1308,10 @@ impl PiAdapter {
             return;
         }
         if kind == Some("extension_ui_request") {
+            if let Some(runtime) = Self::runtime_status(&frame) {
+                self.observe_runtime(runtime);
+                return;
+            }
             let nonce = self.gate.nonce().to_owned();
             match gate::classify(&frame, &nonce) {
                 UiFrame::Notice(notice) => {
@@ -1630,6 +1670,10 @@ impl PiAdapter {
         if frame.get("type").and_then(Value::as_str) != Some("extension_ui_request") {
             return false;
         }
+        if let Some(runtime) = Self::runtime_status(frame) {
+            self.observe_runtime(runtime);
+            return true;
+        }
         let nonce = self.gate.nonce().to_owned();
         let ui_id = match gate::classify(frame, &nonce) {
             UiFrame::ForeignDialog { ui_id, .. } => {
@@ -1653,6 +1697,9 @@ impl PiAdapter {
     async fn wait_confirm(&mut self, request_id: &str) -> Option<String> {
         let deadline = Instant::now() + CONFIRM_WAIT;
         loop {
+            if self.gate.target(request_id).is_err() {
+                return None;
+            }
             if let Some(ui_id) = self.gate.ui_of(request_id) {
                 return Some(ui_id);
             }
@@ -1775,6 +1822,9 @@ impl PiAdapter {
     ) -> DecisionOutcome {
         let deadline = Instant::now() + DECISION_WAIT;
         loop {
+            if self.gate.request_for_call(tool_call_id).is_none() {
+                return DecisionOutcome::Undetermined;
+            }
             if self.gate.take_mismatch(tool_call_id).is_some() {
                 self.diagnostic("gate_ack_mismatch", false);
                 return DecisionOutcome::Undetermined;
@@ -1815,6 +1865,9 @@ impl PiAdapter {
                 return DecisionOutcome::Undetermined;
             };
             self.handle_frame(frame);
+            if self.gate.request_for_call(tool_call_id).is_none() {
+                return DecisionOutcome::Undetermined;
+            }
         }
     }
 
