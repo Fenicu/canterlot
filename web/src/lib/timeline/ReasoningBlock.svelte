@@ -72,6 +72,23 @@
 
   const liveWindow = $derived(preference === 'live' && choice === null && !settled);
   const shown = $derived<ReasoningPresentation>(liveWindow && base === 'collapsed' ? 'live' : base);
+  // Окно растёт по содержимому до шести строк: тень сверху нужна, только когда более ранние строки уже срезаны.
+  let windowHeight = $state(0);
+  let tailHeight = $state(0);
+  const tailClipped = $derived(tailHeight > windowHeight + 1);
+  // Высоты меряет ResizeObserver, а не расчёт на каждую дельту; без него остаётся мерка при появлении окна.
+  function watchHeight(set: (height: number) => void) {
+    return (node: HTMLElement) => {
+      const measure = (): void => set(node.clientHeight);
+      measure();
+      if (typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(measure);
+      observer.observe(node);
+      return { destroy: () => observer.disconnect() };
+    };
+  }
+  const watchWindow = watchHeight((value) => { windowHeight = value; });
+  const watchTail = watchHeight((value) => { tailHeight = value; });
   const tail = $derived(reasoningTail(block.text));
   // Разбирается только хвост живого окна, а не весь поток: дешёвая разметка на каждую дельту.
   const live = $derived(reasoningLiveLines(tail));
@@ -107,7 +124,7 @@
     <div class="fold" transition:blockFold>
       {#if shown === 'live'}
         <!-- Поток идёт дешёвой разметкой: заголовки и жирный текст без сырых знаков, но без полного Markdown. -->
-        <div class="window" data-role="reasoning-window" aria-live="off"><div class="tail">{#each live as line, lineIndex (lineIndex)}<span class="live-line" data-heading={line.heading ? '' : undefined}>{#each line.spans as span, spanIndex (spanIndex)}<span class:bold={span.style === 'bold'} class:code={span.style === 'code'}>{span.text}</span>{/each}</span>{#if lineIndex < live.length - 1}<br />{/if}{/each}</div></div>
+        <div class="window" data-role="reasoning-window" aria-live="off" data-clipped={tailClipped ? '' : undefined} use:watchWindow><div class="tail" use:watchTail>{#each live as line, lineIndex (lineIndex)}<span class="live-line" data-heading={line.heading ? '' : undefined}>{#each line.spans as span, spanIndex (spanIndex)}<span class:bold={span.style === 'bold'} class:code={span.style === 'code'}>{span.text}</span>{/each}</span>{#if lineIndex < live.length - 1}<br />{/if}{/each}</div></div>
       {:else}
         <div class="body"><TextBlock {block} /></div>
       {/if}
@@ -138,19 +155,27 @@
   .fold { display: grid; grid-template-rows: 1fr; grid-template-columns: minmax(0, 1fr); }
   /* clip, а не hidden: иначе тело прокручиваемо, и ссылка внутри уезжает из-под пальца посреди раскрытия. */
   .body { min-height: 0; overflow: clip; font-size: var(--fs-meta); }
-  /* Окно держит шесть строк на любой длине потока: высота не меняется от дельты к дельте. */
+  /* Окно растёт по содержимому до шести строк: короткая мысль начинается сразу под шапкой,
+     без пустоты, а длинная прижимается к низу и срезает только ранние строки. */
   .window {
-    position: relative;
-    height: calc(var(--fs-meta) * var(--lh-body) * 6);
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    min-height: 0;
+    max-height: calc(var(--fs-meta) * var(--lh-body) * 6);
     overflow: clip;
+    padding-inline: var(--s4);
     color: var(--secondary);
     font-size: var(--fs-meta);
     line-height: var(--lh-body);
+  }
+  /* Тень сверху только у срезанного хвоста: пока все строки влезли, она не нужна. */
+  .window[data-clipped] {
     -webkit-mask-image: linear-gradient(to bottom, transparent, currentColor var(--s10));
     mask-image: linear-gradient(to bottom, transparent, currentColor var(--s10));
   }
   /* Хвост прижат к низу: новые строки появляются внизу, старые уезжают вверх под градиент. */
-  .tail { position: absolute; inset: auto var(--s4) 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .tail { flex: none; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   /* Лёгкая разметка потока: знаки Markdown не видны, но текст не превращается в HTML. */
   .live-line[data-heading] { color: var(--text); font-weight: var(--weight-semibold); }
   .bold { color: var(--text); font-weight: var(--weight-semibold); }
