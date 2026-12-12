@@ -12,7 +12,7 @@
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
 use canterlot_worker::{
     adapter::{
-        Adapter, AdapterError, AdapterEvent, AgentCallResult, CloseMode, CompactOutcome,
+        Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, CloseMode, CompactOutcome,
         DecisionOutcome, ForkSpec, InstructionMode, InstructionSpec, InterruptOutcome, LimitFact,
         LocalFile, RunEnd, SettingsChange, StartSpec, SteerOutcome, Transmission, TransmitOutcome,
         pi::PiAdapter,
@@ -22,6 +22,10 @@ use canterlot_worker::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixListener,
+};
 use uuid::Uuid;
 
 use crate::opencode_stub::Reply;
@@ -82,40 +86,50 @@ fn overrides(lab: &Lab) -> Vec<(OsString, OsString)> {
     ]
 }
 
-/// Минимальный MCP-сервер на stdio: `initialize`, `tools/list` с одним `ping`,
-/// `tools/call`. При старте касается файла-метки, если он задан.
-fn mcp_server(root: &std::path::Path, name: &str, marker: Option<&std::path::Path>) -> PathBuf {
-    mcp_server_with_delay(root, name, marker, 0)
+fn py_path(path: Option<&std::path::Path>) -> String {
+    path.map(|path| format!("{:?}", path.to_string_lossy()))
+        .unwrap_or_else(|| "None".into())
 }
 
-/// Тот же сервер, но с задержкой перед `initialize`: в 1.10 такой сервер с
-/// выдачей `codemode` остаётся pending, пока не зарегистрирует инструменты.
-fn mcp_server_with_delay(
+/// Минимальный MCP-сервер на stdio: `initialize`, `tools/list` с одним `ping`,
+/// `tools/call`. Метка старта и метка вызова пишутся только если заданы.
+fn mcp_server(
     root: &std::path::Path,
     name: &str,
-    marker: Option<&std::path::Path>,
-    delay_ms: u64,
+    start_marker: Option<&std::path::Path>,
+) -> PathBuf {
+    mcp_server_full(root, name, start_marker, None, None)
+}
+
+/// Тот же сервер с необязательным гейтом. Гейт — локальный сокет: сервер
+/// сообщает `ready` и держит `initialize`, пока тест не ответит `go`. Так
+/// ожидание pending namespace не зависит от времени и загрузки машины.
+fn mcp_server_full(
+    root: &std::path::Path,
+    name: &str,
+    start_marker: Option<&std::path::Path>,
+    call_marker: Option<&std::path::Path>,
+    gate: Option<&std::path::Path>,
 ) -> PathBuf {
     let path = root.join(format!("mcp-{name}.py"));
-    let marker = marker
-        .map(|path| {
-            format!(
-                "pathlib.Path({:?}).write_text('started')",
-                path.to_string_lossy()
-            )
-        })
-        .unwrap_or_else(|| "None".into());
-    let pause = if delay_ms == 0 {
-        String::new()
-    } else {
-        format!("time.sleep({:.3})\n", delay_ms as f64 / 1000.0)
-    };
+    let start_marker = py_path(start_marker);
+    let call_marker = py_path(call_marker);
+    let gate = py_path(gate);
     let script = format!(
-        r#"import json, pathlib, sys, time
-{pause}marker = {marker}
-if marker is not None:
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text("started")
+        r#"import json, pathlib, socket, sys
+gate = {gate}
+if gate is not None:
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(60)
+    client.connect(gate)
+    client.sendall(b"ready")
+    if client.recv(2) != b"go":
+        sys.exit("mcp gate closed")
+    client.close()
+start_marker = {start_marker}
+if start_marker is not None:
+    pathlib.Path(start_marker).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(start_marker).write_text("started")
 name = {name:?}
 def send(value):
     print(json.dumps(value), flush=True)
@@ -134,6 +148,9 @@ for line in sys.stdin:
         result = {{"tools": [{{"name": "ping", "description": name + " ping",
                     "inputSchema": {{"type": "object", "properties": {{}}}}}}]}}
     elif method == "tools/call":
+        call_marker = {call_marker}
+        if call_marker is not None:
+            pathlib.Path(call_marker).write_text("called")
         result = {{"content": [{{"type": "text", "text": name + " pong"}}]}}
     else:
         result = {{}}
@@ -142,6 +159,53 @@ for line in sys.stdin:
     );
     fs::write(&path, script).unwrap();
     path
+}
+
+/// Дождаться подключения сервера к гейту и отпустить `initialize`.
+async fn release_mcp_gate(listener: UnixListener) {
+    let (mut stream, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .expect("mcp gate: the server did not connect")
+        .expect("mcp gate accept");
+    let mut ready = [0u8; 5];
+    tokio::time::timeout(WAIT, stream.read_exact(&mut ready))
+        .await
+        .expect("mcp gate: the server did not report ready")
+        .expect("mcp gate read");
+    assert_eq!(&ready, b"ready", "mcp gate handshake");
+    stream.write_all(b"go").await.expect("mcp gate release");
+}
+
+/// Дочитать события до вызова `codemode`. Если это уже карточка разрешения,
+/// вернуть её, чтобы не ждать второй раз.
+async fn until_codemode_started(
+    bench: &mut Bench,
+    events: &mut Vec<AdapterEvent>,
+) -> Option<(String, Value)> {
+    loop {
+        let event = bench.event().await;
+        let mut request = None;
+        let reached = match &event {
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::ToolCall,
+                tool_name: Some(name),
+                ..
+            } => name == "codemode",
+            AdapterEvent::RequestOpened {
+                request_id,
+                kind,
+                payload,
+            } if kind == "permission" && payload["tool_name"] == "codemode" => {
+                request = Some((request_id.clone(), payload.clone()));
+                true
+            }
+            _ => false,
+        };
+        events.push(event);
+        if reached {
+            return request;
+        }
+    }
 }
 
 fn offered(request: &Value) -> Vec<String> {
@@ -625,7 +689,8 @@ async fn read_only_never_writes_a_scripted_file() {
 #[ignore = "L2: настоящий pi, см. заголовок файла"]
 async fn read_only_blocks_codemode_before_a_nested_mcp_call() {
     let lab = Lab::start(vec![]).await;
-    let server = mcp_server(lab.root.path(), "scripted", None);
+    let called = lab.root.path().join("scripted-called");
+    let server = mcp_server_full(lab.root.path(), "scripted", None, Some(&called), None);
     lab.write_agent_file(
         "mcp.json",
         &json!({"mcpServers": {
@@ -658,6 +723,7 @@ text("CALLED:" + JSON.stringify(result));"#}),
         "{:?}",
         Bench::texts(&events)
     );
+    assert!(!called.exists(), "the scripted tool ran in read_only");
     assert!(
         !bench
             .lab
@@ -1344,8 +1410,19 @@ async fn codemode_api_lookup_reaches_a_synthetic_tool() {
     if lab.install.version < (1, 9, 0) {
         return;
     }
-    // Сервер отвечает с задержкой: в 1.10 он остаётся pending, и `api()` ждёт его.
-    let server = mcp_server_with_delay(lab.root.path(), "scripted", None, 4000);
+    // На 1.10 сервер держится на гейте, пока не начнётся `codemode`; на 1.9
+    // сервер immediate, иначе старт ждал бы его.
+    let gated = lab.install.version >= (1, 10, 0);
+    let called = lab.root.path().join("scripted-called");
+    let gate = lab.root.path().join("mcp-gate.sock");
+    let listener = gated.then(|| UnixListener::bind(&gate).unwrap());
+    let server = mcp_server_full(
+        lab.root.path(),
+        "scripted",
+        None,
+        Some(&called),
+        gated.then_some(gate.as_path()),
+    );
     lab.write_agent_file(
         "mcp.json",
         &json!({"mcpServers": {
@@ -1369,10 +1446,16 @@ text("CALLED:" + JSON.stringify(result));"#}),
     let mut bench = Bench::new(lab, Uuid::now_v7());
     bench.start().await;
     bench.transmit("look up and call ping").await;
-    let events = bench.until_finished().await;
+    let mut events = Vec::new();
+    if let Some(listener) = listener {
+        until_codemode_started(&mut bench, &mut events).await;
+        release_mcp_gate(listener).await;
+    }
+    events.extend(bench.until_finished().await);
     assert_eq!(Bench::run_end(&events), RunEnd::Completed);
     let requests = bench.lab.stub.requests();
     let seen = codemode_output(requests.last().unwrap());
+    assert!(called.is_file(), "the scripted tool did not run: {seen}");
     assert!(!seen.is_empty(), "no codemode output");
     assert!(seen.contains("FOUND:true"), "{seen}");
     assert!(seen.contains("NAMESPACE:true"), "{seen}");
@@ -1392,9 +1475,19 @@ async fn codemode_api_lookup_is_gated_in_ask_mode() {
     if lab.install.version < (1, 9, 0) {
         return;
     }
-    // Pending namespace на 1.10: `api()` ждёт сервер, а вложенный вызов всё равно
-    // проходит через карточку разрешения.
-    let server = mcp_server_with_delay(lab.root.path(), "scripted", None, 4000);
+    // Pending namespace на 1.10: сервер отпускается только после вызова
+    // `codemode`; вложенный вызов всё равно проходит через карточку.
+    let gated = lab.install.version >= (1, 10, 0);
+    let called = lab.root.path().join("scripted-called");
+    let gate = lab.root.path().join("mcp-gate.sock");
+    let listener = gated.then(|| UnixListener::bind(&gate).unwrap());
+    let server = mcp_server_full(
+        lab.root.path(),
+        "scripted",
+        None,
+        Some(&called),
+        gated.then_some(gate.as_path()),
+    );
     lab.write_agent_file(
         "mcp.json",
         &json!({"mcpServers": {
@@ -1421,14 +1514,26 @@ text(outcome);"#}),
     bench.spec.permission_mode = "ask".into();
     bench.start().await;
     bench.transmit("look up and call ping").await;
-    let (request_id, payload) = bench.until_request().await;
+    let mut events = Vec::new();
+    let early = if let Some(listener) = listener {
+        let early = until_codemode_started(&mut bench, &mut events).await;
+        release_mcp_gate(listener).await;
+        early
+    } else {
+        None
+    };
+    let (request_id, payload) = match early {
+        Some(request) => request,
+        None => bench.until_request().await,
+    };
     assert_eq!(payload["tool_name"], "codemode");
     bench.decide(&request_id, true).await;
     let (request_id, payload) = bench.until_request().await;
     assert_eq!(payload["tool_name"], "mcp__scripted__ping");
     bench.decide(&request_id, false).await;
-    let events = bench.until_finished().await;
+    events.extend(bench.until_finished().await);
     assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(!called.exists(), "the denied scripted tool ran");
     let seen = codemode_output(bench.lab.stub.requests().last().unwrap());
     assert!(seen.contains("FOUND:true"), "{seen}");
     assert!(seen.contains("BLOCKED:"), "{seen}");
