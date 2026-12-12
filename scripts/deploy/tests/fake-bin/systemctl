@@ -107,7 +107,8 @@ case "${op}" in
                         [ -s "${STATE_DIR}/mainpid-faults" ] || rm -f "${STATE_DIR}/mainpid-faults"
                         case "${fault}" in empty) value="" ;; zero) value=0 ;; esac
                     fi ;;
-                KillMode) value=process ;;
+                KillMode) value="${FAKE_WORKER_KILLMODE:-process}" ;;
+                ControlGroup) value="$(cat "${stfile}.cgroup" 2>/dev/null || true)" ;;
                 # FAKE_NO_NRESTARTS=1 — свойства нет (пустое значение).
                 NRestarts)
                     case "${unit}" in

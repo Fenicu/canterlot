@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Подмена установленной утилиты `canterlot` и утилиты целевого выпуска в стенде
+# test-release-installer: роль hub/worker задаёт обёртка, запись операции — настоящий
+# JSON того же формата, что пишет canterlot-ctl.
+set -euo pipefail
+[ -n "${FAKE_ROOT:-}" ] || { echo "fake-canterlot: FAKE_ROOT unset" >&2; exit 99; }
+role="${CANTERLOT_FAKE_ROLE:-}"
+[ -n "${role}" ] || { echo "fake-canterlot: CANTERLOT_FAKE_ROLE unset" >&2; exit 99; }
+printf 'canterlot %s %s\n' "${role}" "$*" >>"${FAKE_ROOT}/state/calls.log"
+
+[ "${1:-}" = "update" ] || { echo "fake-canterlot: only update is supported: $*" >&2; exit 99; }
+shift
+version=""
+from=""
+while (($#)); do
+    case "$1" in
+        --from-dir) from="${2:-}"; shift 2 ;;
+        --version) version="${2:-}"; shift 2 ;;
+        --force | --worker-only | --hub-chain)
+            echo "fake-canterlot: refused flag $1" >&2
+            exit 70
+            ;;
+        *) echo "fake-canterlot: unknown argument $1" >&2; exit 99 ;;
+    esac
+done
+[[ ${version} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "fake-canterlot: no --version" >&2; exit 99; }
+if [ -z "${from}" ] || [ ! -d "${from}" ]; then
+    echo "fake-canterlot: no --from-dir" >&2
+    exit 99
+fi
+[ "${from}" = "${from#/}" ] && { echo "fake-canterlot: --from-dir is not absolute" >&2; exit 99; }
+(cd "${from}" && sha256sum --quiet -c SHA256SUMS >/dev/null) || { echo "fake-canterlot: from-dir sums failed" >&2; exit 1; }
+hub_archive="${from}/canterlot-hub-${version}-x86_64-linux-gnu.tar.gz"
+worker_archive="${from}/canterlot-worker-${version}-x86_64-linux-gnu.tar.gz"
+web_archive="${from}/canterlot-web-${version}.tar.gz"
+ctl_archive="${from}/canterlot-${version}-x86_64-linux.tar.gz"
+for file in "${hub_archive}" "${worker_archive}" "${web_archive}" "${ctl_archive}"; do
+    [ -f "${file}" ] || { echo "fake-canterlot: missing ${file}" >&2; exit 1; }
+done
+sha12=""
+if [ -f "${from}/../RELEASE" ]; then
+    sha12="$(sed -n 's/^sha=//p' "${from}/../RELEASE" | cut -c1-12)"
+fi
+if [ -z "${sha12}" ]; then
+    case "${from##*/}" in
+        installer-*) sha12="${from##*/installer-}" ;;
+    esac
+fi
+
+# Запись операции: тот же JSON, что ops.rs. Идентичность базы берётся из прежней
+# успешной записи стенда, поэтому проверка неизменности installation_id настоящая.
+write_record() {
+    python3 - "$@" <<'PY'
+import datetime, glob, json, os, sys, uuid
+directory, role, target, previous, result, phases, dump, warnings, manual = sys.argv[1:10]
+now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+identity = None
+for path in glob.glob(os.path.join(directory, "*.json")):
+    try:
+        record = json.load(open(path, encoding="utf-8"))
+    except Exception:
+        continue
+    if record.get("db_identity"):
+        identity = record["db_identity"]
+record = {
+    "id": "019" + uuid.uuid4().hex[:29],
+    "kind": "Update",
+    "target": target,
+    "previous": None if previous in ("", "none") else previous,
+    "db_identity": identity if role == "hub" else None,
+    "dump": dump if dump else None,
+    "phase": "done",
+    "traffic": "Admitted",
+    "history": [[now, item] for item in phases.split(",") if item],
+    "result": result if result == "Done" else {result: {"reason": "fixture"}},
+    "workers": [],
+    "details": {
+        "migrations": [],
+        "tables": 12,
+        "reason": None,
+        "warnings": json.loads(warnings or "[]"),
+        "manual": json.loads(manual or "[]"),
+        "created_paths": [],
+        "adopt": {},
+    },
+}
+os.makedirs(directory, exist_ok=True)
+path = os.path.join(directory, record["id"] + ".json")
+with open(path, "w", encoding="utf-8") as file:
+    json.dump(record, file, indent=2)
+    file.write("\n")
+print(record["id"])
+PY
+}
+
+finish_hub_tree() {
+    local hub="${INSTALLER_HUB_ROOT%/}" previous
+    mkdir -p "${hub}/opt/canterlot/hub/releases/${version}/bin" "${hub}/opt/canterlot/web/releases/${version}"
+    tar -xzf "${hub_archive}" -C "${hub}/opt/canterlot/hub/releases/${version}/bin"
+    previous="$(readlink "${hub}/opt/canterlot/web/build" 2>/dev/null || true)"
+    tar -xzf "${web_archive}" -C "${hub}/opt/canterlot/web/releases/${version}"
+    # Слияние старых неизменяемых чанков, как делает canterlot update перед admit.
+    if [ -n "${previous}" ] && [ -d "${hub}/opt/canterlot/web/${previous}/_app/immutable" ]; then
+        cp -an "${hub}/opt/canterlot/web/${previous}/_app/immutable/." \
+            "${hub}/opt/canterlot/web/releases/${version}/_app/immutable/" 2>/dev/null || true
+    fi
+    mkdir -p "${hub}/opt/canterlot/ctl/${version}"
+    tar -xzf "${ctl_archive}" -C "${hub}/opt/canterlot/ctl/${version}" canterlot
+    chmod 0755 "${hub}/opt/canterlot/ctl/${version}/canterlot"
+    ln -sfn "${hub}/opt/canterlot/ctl/${version}/canterlot" "${hub}/usr/local/bin/canterlot.new"
+    mv -Tf "${hub}/usr/local/bin/canterlot.new" "${hub}/usr/local/bin/canterlot"
+    ln -sfn "releases/${version}" "${hub}/opt/canterlot/hub/current.new"
+    mv -Tf "${hub}/opt/canterlot/hub/current.new" "${hub}/opt/canterlot/hub/current"
+    ln -sfn "releases/${version}" "${hub}/opt/canterlot/web/build.new"
+    mv -Tf "${hub}/opt/canterlot/web/build.new" "${hub}/opt/canterlot/web/build"
+    if [ -f "${FAKE_ROOT}/state/hub-pid" ]; then
+        kill "$(cat "${FAKE_ROOT}/state/hub-pid")" 2>/dev/null || true
+    fi
+    "${hub}/opt/canterlot/hub/releases/${version}/bin/canterlot-hub" serve --config /dev/null \
+        >/dev/null 2>&1 9>&- &
+    printf '%s\n' "$!" >"${FAKE_ROOT}/state/hub-pid"
+    mkdir -p "${hub}/var/lib/canterlot/backups"
+    dump="${hub}/var/lib/canterlot/backups/canterlot-pre-${version}-fixture.dump"
+    printf 'fixture dump %s\n' "${version}" >"${dump}"
+    sha="$(sha256sum "${hub}/opt/canterlot/hub/releases/${version}/bin/canterlot-hub" | cut -d' ' -f1)"
+    printf '%s\n' "${sha}" >"${FAKE_ROOT}/state/container-hub-sha256"
+    printf '%s\n' "${version}" >"${FAKE_ROOT}/state/container-hub-version"
+    printf '{"version":"%s"}\n' "${sha12}" >"${FAKE_ROOT}/state/container-web-version.json"
+    cp "${FAKE_ROOT}/state/container-web-version.json" "${FAKE_ROOT}/state/public-web-version.json"
+    printf '[{"Type":"bind","Source":"%s","Destination":"/opt/canterlot/hub/current","RW":false},{"Type":"bind","Source":"%s","Destination":"/etc/canterlot/manifest","RW":false}]\n' \
+        "${hub}/opt/canterlot/hub/releases/${version}" "${hub}/etc/canterlot/manifest" >"${FAKE_ROOT}/state/hub-mounts.json"
+    printf '{"Ports":{"7443/tcp":[{"HostIp":"192.0.2.5","HostPort":"7443"}]}}\n' \
+        >"${FAKE_ROOT}/state/hub-network.json"
+    printf '{"Ports":{"80/tcp":[{"HostIp":"192.0.2.5","HostPort":"8080"}]}}\n' \
+        >"${FAKE_ROOT}/state/caddy-network.json"
+    printf 'hub-container-1\n' >"${FAKE_ROOT}/state/hub-container-id"
+    printf 'caddy-container-1\n' >"${FAKE_ROOT}/state/caddy-container-id"
+    # Воркер этой машины увидит новый хаб: соединение перечитывается после рестарта.
+    python3 - "${FAKE_ROOT}/state/worker-status.json" "${version}" <<'PY'
+import json, sys
+path, hub = sys.argv[1:3]
+try:
+    status = json.load(open(path, encoding="utf-8"))
+except Exception:
+    status = {"version": "1.0.0"}
+status["hub_version"] = hub
+with open(path, "w", encoding="utf-8") as file:
+    json.dump(status, file)
+PY
+}
+
+restart_worker_control() {
+    local home="${INSTALLER_WORKER_HOME%/}" pid old pid_file active_file
+    pid_file="${FAKE_ROOT}/state/unit-local-canterlot-worker.pid"
+    active_file="${FAKE_ROOT}/state/unit-local-canterlot-worker.active"
+    if [ -f "${pid_file}" ]; then
+        old="$(cat "${pid_file}")"
+        [ -z "${old}" ] || kill "${old}" 2>/dev/null || true
+    fi
+    # Дочерний демон не должен унаследовать flock выпуска (fd 9), иначе --continue
+    # упрётся в собственный «живой» процесс.
+    "${home}/.local/opt/canterlot/current/bin/canterlot-worker" run \
+        --config "${home}/.config/canterlot/worker.toml" >/dev/null 2>&1 9>&- &
+    pid=$!
+    printf '%s\n' "${pid}" >"${pid_file}"
+    printf '1\n' >"${active_file}"
+    date -u +%Y-%m-%dT%H:%M:%SZ >"${FAKE_ROOT}/state/unit-local-canterlot-worker.since"
+}
+
+finish_worker_tree() {
+    local home="${INSTALLER_WORKER_HOME%/}"
+    mkdir -p "${home}/.local/opt/canterlot/releases/${version}/bin"
+    tar -xzf "${worker_archive}" -C "${home}/.local/opt/canterlot/releases/${version}/bin"
+    ln -sfn "releases/${version}" "${home}/.local/opt/canterlot/current.new"
+    mv -Tf "${home}/.local/opt/canterlot/current.new" "${home}/.local/opt/canterlot/current"
+    python3 - "${FAKE_ROOT}/state/worker-status.json" "${version}" \
+        "${FAKE_ROOT}/state/installer-worker-missing-execution" <<'PY'
+import json, os, sys
+path, version, missing_flag = sys.argv[1:4]
+try:
+    status = json.load(open(path, encoding="utf-8"))
+except Exception:
+    status = {}
+status["version"] = version
+status["connected"] = True
+executions = status.get("executions") or []
+if os.path.exists(missing_flag) and executions:
+    executions = executions[1:]
+status["executions"] = executions
+with open(path, "w", encoding="utf-8") as file:
+    json.dump(status, file)
+PY
+    restart_worker_control
+}
+
+case "${role}" in
+    hub)
+        hub="${INSTALLER_HUB_ROOT%/}"
+        grep -q '^worker = false$' "${hub}/etc/canterlot/install.toml" \
+            || { echo "fake-canterlot: colocated worker is configured" >&2; exit 71; }
+        ops="${hub}/var/lib/canterlot/ops"
+        mkdir -p "${ops}"
+        if [ -e "${FAKE_ROOT}/state/installer-hub-needs-owner" ]; then
+            write_record "${ops}" hub "${version}" 1.0.0 NeedsOwner "" "" '["owner step"]' "" >/dev/null
+            echo "the hub update needs the owner" >&2
+            exit 1
+        fi
+        if [ -e "${FAKE_ROOT}/state/installer-hub-fail" ]; then
+            write_record "${ops}" hub "${version}" 1.0.0 FailedBeforeChange "" "" "" "" >/dev/null
+            echo "the hub update failed before any change" >&2
+            exit 1
+        fi
+        finish_hub_tree
+        warn='[]'
+        [ ! -e "${FAKE_ROOT}/state/installer-hub-warn" ] || warn='["admit: the Caddyfile reload was retried"]'
+        record="$(write_record "${ops}" hub "${version}" 1.0.0 Done \
+            "begin,prepare,fence,dump,candidate,admit,post,done" "${dump}" "${warn}" "")"
+        python3 -I -c 'import json,sys
+r=json.load(open(sys.argv[2],encoding="utf-8")); i=r.get("db_identity") or {}
+row=[i.get("system_identifier",""),str(i.get("database_oid","")),i.get("installation_id",""),i.get("restore_generation",""),i.get("owner_id","")]
+open(sys.argv[1],"w",encoding="utf-8").write("|".join(row)+"\n")' \
+            "${FAKE_ROOT}/state/db-identity.txt" "${ops}/${record}.json"
+        if [ -e "${FAKE_ROOT}/state/installer-hub-bad-identity" ]; then
+            python3 -I -c 'import sys
+p=sys.argv[1]; row=open(p,encoding="utf-8").read().strip().split("|"); row[3]="00000000-0000-7000-8000-0000000000ff"; open(p,"w",encoding="utf-8").write("|".join(row)+"\n")' \
+                "${FAKE_ROOT}/state/db-identity.txt"
+        fi
+        if [ -e "${FAKE_ROOT}/state/installer-hub-no-record" ]; then
+            rm -f "${ops}/${record}.json"
+        fi
+        if [ -e "${FAKE_ROOT}/state/installer-hub-extra-ops" ]; then
+            write_record "${ops}" Adopt "${version}" none Done "done" "" "" "" "" >/dev/null
+        fi
+        if [ -e "${FAKE_ROOT}/state/installer-hub-exit-lost" ]; then
+            echo "fake-canterlot: connection lost after the update" >&2
+            exit 255
+        fi
+        ;;
+    worker)
+        home="${INSTALLER_WORKER_HOME%/}"
+        ops="${home}/.local/state/canterlot-ctl/ops"
+        mkdir -p "${ops}"
+        current="$(readlink "${home}/.local/opt/canterlot/current" 2>/dev/null || true)"
+        if [ -e "${FAKE_ROOT}/state/installer-worker-rolled-back" ]; then
+            write_record "${ops}" worker "${version}" "" RolledBack "" "" "" "" >/dev/null
+            echo "the new worker did not reconnect; returned to ${current}" >&2
+            exit 1
+        fi
+        if [ -e "${FAKE_ROOT}/state/installer-worker-no-switch" ]; then
+            write_record "${ops}" worker "${version}" "" Done "begin,done" "" "" "" >/dev/null
+            exit 0
+        fi
+        finish_worker_tree
+        record="$(write_record "${ops}" worker "${version}" "" Done \
+            "begin,preflight,stage,switch,verify,done" "" "" "")"
+        if [ -e "${FAKE_ROOT}/state/installer-worker-exit-lost" ]; then
+            echo "fake-canterlot: connection lost after the update" >&2
+            exit 255
+        fi
+        ;;
+    *) echo "fake-canterlot: unknown role ${role}" >&2; exit 99 ;;
+esac

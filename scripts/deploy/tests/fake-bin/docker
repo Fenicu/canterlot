@@ -77,13 +77,33 @@ fi
 
 # Идентификатор контейнера: меняется при каждом recreate (compose up).
 if [ "${1:-}" = "inspect" ]; then
-    cat "${FAKE_ROOT}/state/caddy-id" 2>/dev/null || echo "caddy-id-0"
+    format=""
+    id=""
+    while (($#)); do
+        case "$1" in
+            --format) format="${2:-}"; shift 2 ;;
+            -*) shift ;;
+            *) id="$1"; shift ;;
+        esac
+    done
+    case "${format}" in
+        '{{.State.Pid}}') cat "${FAKE_ROOT}/state/hub-pid" 2>/dev/null || echo 4242 ;;
+        '{{json .Mounts}}') cat "${FAKE_ROOT}/state/hub-mounts.json" 2>/dev/null || echo '{"Mounts":[]}' ;;
+        '{{json .NetworkSettings}}')
+            case "${id}" in
+                *caddy*) cat "${FAKE_ROOT}/state/caddy-network.json" 2>/dev/null || echo '{}' ;;
+                *) cat "${FAKE_ROOT}/state/hub-network.json" 2>/dev/null || echo '{}' ;;
+            esac ;;
+        *) cat "${FAKE_ROOT}/state/caddy-id" 2>/dev/null || echo "caddy-id-0" ;;
+    esac
     exit 0
 fi
 
 if [ "${1:-}" = "compose" ]; then
     shift
-    case "$1" in
+    while [ "${1:-}" = "-f" ]; do shift 2; done
+    sub="${1:-}"; shift || true
+    case "${sub}" in
         config) exit "${FAKE_COMPOSE_OK:-0}" ;;
         up)
             if [ "${FAKE_FAIL_CADDY_UP:-0}" = "1" ]; then
@@ -100,8 +120,78 @@ if [ "${1:-}" = "compose" ]; then
             n="$(sed 's/caddy-id-//' "${FAKE_ROOT}/state/caddy-id" 2>/dev/null || echo 0)"
             printf 'caddy-id-%s\n' "$((n + 1))" >"${FAKE_ROOT}/state/caddy-id"
             ;;
+        ps)
+            service=""
+            while (($#)); do
+                case "$1" in
+                    -q | --all) ;;
+                    --format) shift ;;
+                    -*) ;;
+                    *) service="$1" ;;
+                esac
+                shift
+            done
+            case "${service}" in
+                hub) cat "${FAKE_ROOT}/state/hub-container-id" 2>/dev/null || echo "hub-container-1" ;;
+                caddy) cat "${FAKE_ROOT}/state/caddy-container-id" 2>/dev/null || echo "caddy-container-1" ;;
+                *) echo "fake-docker: compose ps unknown service ${service}" >&2; exit 99 ;;
+            esac
+            ;;
+        exec)
+            while (($#)); do
+                case "$1" in
+                    -T | -i) shift ;;
+                    -e) shift 2 ;;
+                    -*) shift ;;
+                    *) break ;;
+                esac
+            done
+            service="${1:-}"; shift || true
+            case "${service}:${1:-}" in
+                hub:sha256sum)
+                    sha="$(cat "${FAKE_ROOT}/state/container-hub-sha256" 2>/dev/null || echo '')"
+                    printf '%s  %s\n' "${sha}" "${2:-}"
+                    ;;
+                hub:test)
+                    [ "${2:-}" = "-S" ] && test -S "${3:-}" ;;
+                "hub:/opt/canterlot/hub/current/bin/canterlot-hub")
+                    [ "${2:-}" = "probe" ] || { echo "fake-docker: unsupported hub exec $*" >&2; exit 99; }
+                    version="$(cat "${FAKE_ROOT}/state/container-hub-version" 2>/dev/null || echo 1.0.0)"
+                    printf '{"ready":true,"version":"%s","status":{}}\n' "${version}"
+                    ;;
+                "hub:/opt/canterlot/hub/current/bin/canterlot-speech")
+                    [ "${2:-}" = "health" ] || { echo "fake-docker: unsupported speech exec $*" >&2; exit 99; }
+                    if [ -e "${FAKE_ROOT}/state/speech-health-fail" ]; then
+                        printf '{"ok":false,"engine":null,"mode":null,"model":null}\n'
+                        exit 1
+                    fi
+                    printf '{"ok":true,"engine":"fake","mode":"cpu","model":"fake"}\n'
+                    ;;
+                postgres:psql)
+                    case "$*" in
+                        *"from machine_harnesses"*) cat "${FAKE_ROOT}/state/installer-machine-harnesses.txt" 2>/dev/null || echo "" ;;
+                        *"array_to_string(capabilities"*) cat "${FAKE_ROOT}/state/installer-machine-caps.txt" 2>/dev/null || echo "" ;;
+                        *"from machines where id"*) cat "${FAKE_ROOT}/state/installer-machine.txt" 2>/dev/null || exit 1 ;;
+                        *"from installation"*) cat "${FAKE_ROOT}/state/db-identity.txt" 2>/dev/null || exit 1 ;;
+                        *) echo "fake-docker: unsupported psql query" >&2; exit 99 ;;
+                    esac
+                    ;;
+                caddy:cat)
+                    case "${2:-}" in
+                        /srv/canterlot-web/build/_app/version.json)
+                            if [ -f "${FAKE_ROOT}/state/container-web-version.json" ]; then
+                                cat "${FAKE_ROOT}/state/container-web-version.json"
+                            else
+                                cat "${FAKE_ROOT}/container/version.json"
+                            fi ;;
+                        *) echo "fake-docker: compose exec cat unknown path ${2:-}" >&2; exit 99 ;;
+                    esac
+                    ;;
+                *) echo "fake-docker: compose exec unknown: ${service} $*" >&2; exit 99 ;;
+            esac
+            ;;
         run) echo "fake-docker: 'compose run' must not be used (use exec)" >&2; exit 99 ;;
-        *) echo "fake-docker: compose unknown: $*" >&2; exit 99 ;;
+        *) echo "fake-docker: compose unknown: ${sub} $*" >&2; exit 99 ;;
     esac
     exit 0
 fi

@@ -6,5 +6,34 @@ echo "vzdump $*" >>"${FAKE_ROOT}/state/calls.log"
 if [ -n "${FAKE_VZDUMP_DELAY:-}" ]; then command sleep "${FAKE_VZDUMP_DELAY}"; fi
 if [ "${FAKE_FAIL_VZDUMP:-0}" = "1" ]; then echo "fake-vzdump: injected failure" >&2; exit 1; fi
 echo "INFO: starting new backup job: vzdump $*"
-echo "INFO: creating Proxmox Backup Server archive 'ct/130/2026-11-07T12:00:00Z'"
+ct="${HUB_CTID:-101}"
+stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+notes=""
+for arg in "$@"; do
+    case "${arg}" in pre-*) notes="${arg}" ;; esac
+done
+volid="ct/${ct}/${stamp}"
+echo "INFO: creating Proxmox Backup Server archive '${volid}'"
 [ "${FAKE_VZDUMP_NO_SUCCESS:-0}" = "1" ] || echo "INFO: Backup job finished successfully"
+if [ "${FAKE_VZDUMP_NO_SUCCESS:-0}" != "1" ]; then
+    python3 - "${FAKE_ROOT}/state/pbs-content.json" "${ct}" "${volid}" "${notes}" "${FAKE_PBS_VERIFY:-ok}" <<'PY'
+import json, os, sys, time
+path, ct, volid, notes, verify = sys.argv[1:6]
+try:
+    rows = json.load(open(path, encoding="utf-8"))
+    if not isinstance(rows, list):
+        rows = []
+except Exception:
+    rows = []
+rows.append({"vmid": int(ct), "ctime": int(time.time()), "content": "backup",
+             "volid": "backup_storage:" + volid, "notes": notes,
+             "verification": {"state": verify}})
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as file:
+    json.dump(rows, file)
+    file.write("\n")
+    file.flush()
+    os.fsync(file.fileno())
+os.replace(tmp, path)
+PY
+fi

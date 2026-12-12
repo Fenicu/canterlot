@@ -10,6 +10,12 @@ done
 want_code=0
 for arg in "$@"; do [ "${arg}" = "%{http_code}" ] && want_code=1; done
 
+if [[ "${url}" == *"/_app/version.json" ]]; then
+    cat "${FAKE_ROOT}/state/public-web-version.json" 2>/dev/null \
+        || cat "${FAKE_ROOT}/state/container-web-version.json"
+    exit 0
+fi
+
 if [[ "${url}" == *readyz* ]]; then
     ok="1"
     if [ "${FAKE_READYZ_MODE:-ok}" = "byhub" ]; then

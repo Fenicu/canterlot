@@ -310,106 +310,35 @@ EXPECT_SOURCE=""
 REQUIRED_CAPABILITIES=""
 REQUIRED_HARNESSES=""
 load_expectations() {
-    local line key value fmt="" caps="" harnesses="" enabled filtered
-    if [ ! -f "${EXPECT_FILE}" ]; then
-        caps="${REQUIRED_CAPABILITIES_FALLBACK}"
-        harnesses="${REQUIRED_HARNESSES_FALLBACK}"
-        REQUIRED_HARNESSES="${harnesses}"
-        EXPECT_SOURCE="fallback"
-        log "WARNING: no ${EXPECT_FILE} (release built before EXPECT existed): falling back to the built-in list (capabilities: ${caps}; harnesses: ${harnesses})"
+    local out source caps enabled declared dropped why
+    if ! out="$(CONDITIONAL_CAPABILITIES="${CONDITIONAL_CAPABILITIES}" \
+        python3 -I "${SCRIPT_DIR}/expectations.py" --expect "${EXPECT_FILE}" \
+        --config "${WORKER_CONFIG}" --fallback-caps "${REQUIRED_CAPABILITIES_FALLBACK}" \
+        --fallback-harnesses "${REQUIRED_HARNESSES_FALLBACK}")"; then
+        die "${out}"
+    fi
+    source="$(printf '%s\n' "${out}" | sed -n 's/^source=//p')"
+    caps="$(printf '%s\n' "${out}" | sed -n 's/^capabilities=//p')"
+    enabled="$(printf '%s\n' "${out}" | sed -n 's/^harnesses=//p')"
+    declared="$(printf '%s\n' "${out}" | sed -n 's/^declared_harnesses=//p')"
+    REQUIRED_CAPABILITIES="${caps}"
+    REQUIRED_HARNESSES="${enabled}"
+    EXPECT_SOURCE="${source}"
+    if [ "${source}" = "fallback" ]; then
+        local raw_caps
+        raw_caps="$(printf '%s\n' "${out}" | sed -n 's/^declared_capabilities=//p')"
+        log "WARNING: no ${EXPECT_FILE} (release built before EXPECT existed): falling back to the built-in list (capabilities: ${raw_caps}; harnesses: ${declared})"
     else
-        while IFS= read -r line || [ -n "${line}" ]; do
-            key="${line%%=*}"
-            value="${line#*=}"
-            case "${key}" in
-                format) fmt="${value}" ;;
-                capabilities) caps="${value}" ;;
-                harnesses) harnesses="${value}" ;;
-                '') ;;
-                *) die "unknown key in ${EXPECT_FILE}: ${key}" ;;
-            esac
-        done <"${EXPECT_FILE}"
-        [ "${fmt}" = "1" ] || die "unsupported ${EXPECT_FILE} format '${fmt}' (this toolkit knows format=1)"
-        [ -n "${caps}" ] || die "${EXPECT_FILE} declares no capabilities"
-        [[ "${caps} ${harnesses}" =~ ^[a-z0-9_\ ]+$ ]] || die "${EXPECT_FILE} has odd names"
-        # shellcheck disable=SC2086 # harnesses — имена через пробел, проверены выше
-        if ! enabled="$(python3 -I - "${WORKER_CONFIG}" ${harnesses} <<'PY'
-import sys, tomllib
-try:
-    cfg = tomllib.load(open(sys.argv[1], "rb"))
-except (OSError, tomllib.TOMLDecodeError) as exc:
-    print(f"cannot parse worker config: {type(exc).__name__}", file=sys.stderr)
-    sys.exit(1)
-on = []
-for name in sys.argv[2:]:
-    table = cfg.get(name)
-    if isinstance(table, dict) and table.get("enabled", True) is not False:
-        on.append(name)
-print(" ".join(on))
-PY
-        )"; then
-            die "cannot read harness tables from ${WORKER_CONFIG}"
-        fi
-        REQUIRED_HARNESSES="${enabled}"
-        EXPECT_SOURCE="${EXPECT_FILE}"
-        log "expectations from the release ${EXPECT_FILE}: capabilities ${caps}; harnesses declared ${harnesses}, enabled in ${WORKER_CONFIG##*/}: ${enabled:-none}"
+        log "expectations from the release ${EXPECT_FILE}: capabilities ${caps}; harnesses declared ${declared}, enabled in worker.toml: ${enabled:-none}"
     fi
-
-    # Воркер объявляет часть возможностей только при выполнении условия в worker.toml
-    # (advertised_capabilities). Требуем от машины лишь те из EXPECT, что он объявит:
-    # runners_v1 — с непустым [[runners.ssh]], claude_histories_v1 — с таблицей [claude_code].
-    # opencode_login_v1 зависит от установленной версии OpenCode, которой в worker.toml нет,
-    # поэтому от машины она не требуется никогда.
-    # Все прочие возможности остаются строго обязательными. В журнал идут только
-    # имена и причина, без значений конфигурации.
-    [[ "${caps}" =~ ^[a-z0-9_\ ]+$ ]] || die "bad capability names in ${EXPECT_SOURCE}"
-    # shellcheck disable=SC2086 # caps — имена через пробел, проверены выше
-    if ! filtered="$(CONDITIONAL_CAPABILITIES="${CONDITIONAL_CAPABILITIES}" python3 -I - "${WORKER_CONFIG}" ${caps} <<'PY'
-import os, sys, tomllib
-
-config_path = sys.argv[1]
-required = sys.argv[2:]
-conditional = set(os.environ.get("CONDITIONAL_CAPABILITIES", "").split())
-try:
-    cfg = tomllib.load(open(config_path, "rb"))
-except (OSError, tomllib.TOMLDecodeError) as exc:
-    print(f"cannot parse worker config: {type(exc).__name__}", file=sys.stderr)
-    sys.exit(1)
-
-def declared(name):
-    if name == "claude_histories_v1":
-        return isinstance(cfg.get("claude_code"), dict)
-    if name == "runners_v1":
-        runners = cfg.get("runners")
-        return isinstance(runners, dict) and bool(runners.get("ssh"))
-    if name == "opencode_login_v1":
-        return False
-    raise SystemExit(f"unknown conditional capability: {name}")
-
-reasons = {
-    "claude_histories_v1": "worker.toml has no [claude_code] table, so the worker does not declare it",
-    "runners_v1": "worker.toml has no [[runners.ssh]] entry, so the worker is not a carrier",
-    "opencode_login_v1": "the worker declares it only for a supported OpenCode version, which worker.toml does not name",
+    while IFS= read -r dropped; do
+        [ -n "${dropped}" ] || continue
+        why="${dropped#*|}"
+        dropped="${dropped%%|*}"
+        log "capability ${dropped} is not required: ${why}"
+    done < <(printf '%s\n' "${out}" | sed -n 's/^dropped=//p')
 }
-kept, dropped = [], []
-for cap in required:
-    if cap in conditional and not declared(cap):
-        dropped.append(cap)
-    else:
-        kept.append(cap)
-print(" ".join(kept))
-for cap in dropped:
-    print(f"{cap}|{reasons[cap]}")
-PY
-    )"; then
-        die "cannot derive conditional capabilities from ${WORKER_CONFIG}"
-    fi
-    REQUIRED_CAPABILITIES="$(printf '%s\n' "${filtered}" | sed -n 1p)"
-    while IFS='|' read -r cap why; do
-        [ -n "${cap}" ] || continue
-        log "capability ${cap} is not required: ${why}"
-    done < <(printf '%s\n' "${filtered}" | tail -n +2)
-}
+
 load_expectations
 # Каталог машины наполняется через секунды после соединения: ждём до CATALOG_WAIT.
 CATALOG_WAIT="${CATALOG_WAIT:-60}"

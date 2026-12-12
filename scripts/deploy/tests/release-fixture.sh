@@ -116,21 +116,44 @@ if [ -e "${FAKE_ROOT}/state/build-fail" ]; then echo "build failed (fixture)"; e
 sha="$(git rev-parse "$1^{commit}")"
 d="${CANTERLOT_DIST_ROOT}/${sha:0:12}"
 ver="${1#v}"
-mkdir -p "${d}/hub/bin" "${d}/worker/bin" "${d}/ctl/bin" "${d}/web" "${d}/publish"
+mkdir -p "${d}/hub/bin" "${d}/worker/bin" "${d}/ctl/bin" "${d}/web/_app/immutable" "${d}/publish"
 for bin in hub/bin/canterlot-hub hub/bin/canterlot-speech worker/bin/canterlot-worker ctl/bin/canterlot; do
     printf '#!/bin/sh\necho "%s %s"\n' "${bin##*/}" "${ver}" >"${d}/${bin}"
     chmod 0755 "${d}/${bin}"
 done
-echo '<!doctype html>' >"${d}/web/200.html"
-for name in "canterlot-hub-${ver}-x86_64-linux-gnu.tar.gz" "canterlot-worker-${ver}-x86_64-linux-gnu.tar.gz" \
-    "canterlot-web-${ver}.tar.gz" "canterlot-${ver}-x86_64-linux.tar.gz" "canterlot-csp-${ver}.txt" install.sh; do
-    echo "${name} of ${sha}" >"${d}/publish/${name}"
-done
+printf '<!doctype html>\n' >"${d}/web/200.html"
+printf '{"version":"%s"}\n' "${sha:0:12}" >"${d}/web/_app/version.json"
+printf '// %s\n' "${sha:0:12}" >"${d}/web/_app/immutable/app.js"
+# Настоящие маленькие архивы выпуска: проверки установщика читают их содержимое, а
+# утилита воркера распаковывает из архива утилиты целевой CLI.
+work="$(mktemp -d "${FAKE_ROOT}/tmp/archives.XXXXXX")"
+mkdir -p "${work}/hub" "${work}/worker" "${work}/ctl" "${work}/web/_app/immutable"
+# Имена как у настоящего in-container.sh: архивы пакуют содержимое bin без каталога bin.
+cp "${FAKE_WORKER_BIN:?fake worker binary}" "${work}/hub/canterlot-hub"
+printf '#!/bin/sh\necho "canterlot-speech %s"\n' "${ver}" >"${work}/hub/canterlot-speech"
+printf '#!/bin/sh\necho "canterlot-worker %s"\n' "${ver}" >"${work}/worker/canterlot-worker"
+# Настоящий маленький бинарь стенда: status/capabilities читает из состояния.
+cp "${FAKE_WORKER_BIN:?fake worker binary}" "${work}/worker/canterlot-worker"
+cat >"${work}/ctl/canterlot" <<SH
+#!/bin/sh
+CANTERLOT_FAKE_ROLE=worker exec "${FAKE_ROOT}/fake-bin/canterlot" "\$@"
+SH
+printf '<!doctype html>\n' >"${work}/web/200.html"
+printf '{"version":"%s"}\n' "${sha:0:12}" >"${work}/web/_app/version.json"
+printf '// %s\n' "${sha:0:12}" >"${work}/web/_app/immutable/app.js"
+chmod 0755 "${work}/hub/"* "${work}/worker/"* "${work}/ctl/canterlot"
+tar -czf "${d}/publish/canterlot-hub-${ver}-x86_64-linux-gnu.tar.gz" -C "${work}/hub" canterlot-hub canterlot-speech
+tar -czf "${d}/publish/canterlot-worker-${ver}-x86_64-linux-gnu.tar.gz" -C "${work}/worker" canterlot-worker
+tar -czf "${d}/publish/canterlot-${ver}-x86_64-linux.tar.gz" -C "${work}/ctl" canterlot
+tar -czf "${d}/publish/canterlot-web-${ver}.tar.gz" -C "${work}/web" 200.html _app
+rm -rf "${work}"
+printf "default-src 'self'; connect-src wss://chat.example.com\n" >"${d}/publish/canterlot-csp-${ver}.txt"
+printf '#!/bin/sh\necho install %s\n' "${ver}" >"${d}/publish/install.sh"
 (cd "${d}/publish" && sha256sum -- *.tar.gz *.txt install.sh >SHA256SUMS)
 printf 'sha=%s\nmigrations_last=0041_x.sql\nsource=%s\n' "${sha:0:12}" "${sha}" >"${d}/RELEASE"
-printf 'format=1\ncapabilities=exec_v1 pilot\n' >"${d}/EXPECT"
+printf 'format=1\ncapabilities=exec_v1 claude_histories_v1\nharnesses=claude_code codex opencode\n' >"${d}/EXPECT"
 # Без find: на его вызове test-release-signals шлёт сигнал фазе dist.
-(cd "${d}" && sha256sum ./EXPECT ./RELEASE ./ctl/bin/* ./hub/bin/* ./publish/* ./web/* ./worker/bin/* >SHA256SUMS)
+(cd "${d}" && sha256sum ./EXPECT ./RELEASE ./ctl/bin/* ./hub/bin/* ./publish/* ./web/200.html ./web/_app/version.json ./web/_app/immutable/* ./worker/bin/* >SHA256SUMS)
 echo "built ${d}"
 EOF
     cat >"${r}/scripts/deploy/stage.sh" <<'EOF'
@@ -138,9 +161,24 @@ EOF
 echo "stage $*" >>"${FAKE_ROOT}/state/calls.log"
 echo "[00:00:00] staged $1 everywhere; current/build untouched"
 EOF
+    # Контракт #41: без --positive принимается только origin; --installer сам по себе — usage 2.
     cat >"${r}/scripts/check-proxy.sh" <<'EOF'
 #!/usr/bin/env bash
-echo "check-proxy $*" >>"${FAKE_ROOT}/state/calls.log"
+set -euo pipefail
+origin=""; positive=0; installer=0
+while (($#)); do
+    case "$1" in
+        --positive) positive=1; shift ;;
+        --installer) installer=1; shift ;;
+        *) [ -z "${origin}" ] || exit 2; origin="$1"; shift ;;
+    esac
+done
+[ -n "${origin}" ] || exit 2
+if [ "${installer}" = "1" ] && [ "${positive}" != "1" ]; then
+    echo "check-proxy: --installer is only valid with --positive" >&2
+    exit 2
+fi
+echo "check-proxy ${origin}$([ "${positive}" = 1 ] && echo ' --positive')$([ "${installer}" = 1 ] && echo ' --installer')" >>"${FAKE_ROOT}/state/calls.log"
 if [ -e "${FAKE_ROOT}/state/proxy-fail" ]; then echo "check-proxy: FAIL: fixture"; exit 1; fi
 echo "check-proxy: PASS"
 EOF
@@ -282,7 +320,13 @@ make_release_repo() {
     { printf 'История изменений\n=================\n\n'; changes_entry 1.0.0; } >"${RREPO}/CHANGES.rst"
     printf '.superpowers/\n' >"${RREPO}/.gitignore"
     cp "${REPO_ROOT}/scripts/release.sh" "${REPO_ROOT}/scripts/check-version.sh" "${RREPO}/scripts/"
-    cp "${REPO_ROOT}/scripts/deploy/deploy.conf" "${REPO_ROOT}/scripts/deploy/traps.sh" "${RREPO}/scripts/deploy/"
+    cp "${REPO_ROOT}/scripts/deploy/deploy.conf" "${REPO_ROOT}/scripts/deploy/traps.sh" \
+        "${REPO_ROOT}/scripts/deploy/lib.sh" "${RREPO}/scripts/deploy/"
+    # Драйвер установщика — настоящий: подменены только транспорт и утилита на хосте.
+    cp "${REPO_ROOT}/scripts/deploy/installer.sh" "${REPO_ROOT}/scripts/deploy/installer-evidence.py" \
+        "${REPO_ROOT}/scripts/deploy/installer-payload.py" "${REPO_ROOT}/scripts/deploy/expectations.py" \
+        "${RREPO}/scripts/deploy/"
+    chmod +x "${RREPO}/scripts/deploy/installer-evidence.py" "${RREPO}/scripts/deploy/installer-payload.py"
     # Настоящие скрипты и шаблоны compose-установки: фазы images…promote гоняют их.
     mkdir -p "${RREPO}/scripts/compose" "${RREPO}/docker"
     cp "${REPO_ROOT}"/scripts/compose/*.sh "${REPO_ROOT}/scripts/compose/scan-layers.py" "${RREPO}/scripts/compose/"

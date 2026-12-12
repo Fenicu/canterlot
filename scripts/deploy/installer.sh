@@ -1,0 +1,1289 @@
+#!/usr/bin/env bash
+# Драйвер принятого хоста установщика для scripts/release.sh ship.
+#
+#   installer.sh detect
+#   installer.sh pin    --dist DIR --version X.Y.Z --sha12 SHA --session DIR
+#   installer.sh verify --dist DIR --version X.Y.Z --sha12 SHA --session DIR
+#   installer.sh preflight --dist DIR --version X.Y.Z --sha12 SHA --session DIR --origin URL
+#   installer.sh stage  --dist DIR --version X.Y.Z --sha12 SHA --session DIR
+#   installer.sh hub    --dist DIR --version X.Y.Z --sha12 SHA --session DIR --origin URL
+#   installer.sh worker --dist DIR --version X.Y.Z --sha12 SHA --session DIR --origin URL
+#   installer.sh live   --version X.Y.Z --sha12 SHA --session DIR --origin URL \
+#                       --hub-record ID --worker-record ID
+#
+# Проверки только читают хост; пишет этот драйвер лишь точный staging на хосте хаба,
+# распакованную утилиту целевой версии у воркера и файлы сеанса под --session.
+# Никакой нативной обвязки (stage.sh, fastpath, cutover, SQL по нативной базе) здесь
+# нет: хаб обновляет установленная утилита `canterlot update --from-dir`, воркер —
+# доверенная утилита целевого выпуска, распакованная из publish.
+#
+# Коды выхода: 0 — успех; 1 — операция отправлена и достоверно не удалась; 2 — отказ
+# до отправки (ничего не менялось); 3 — исход отправленной операции неоднозначен.
+set -euo pipefail
+export LC_ALL=C
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck disable=SC1091 # путь к deploy.conf задаётся рабочей копией
+source "${SCRIPT_DIR}/deploy.conf"
+
+HUB_ROOT="${INSTALLER_HUB_ROOT%/}"
+[[ -n ${HUB_ROOT} ]] || HUB_ROOT="/"
+WORKER_HOME="${INSTALLER_WORKER_HOME%/}"
+HUB_OPS="/var/lib/canterlot/ops"
+HUB_COMPOSE="/etc/canterlot/compose/compose.yaml"
+HUB_CONFIG="/etc/canterlot/hub/hub.toml"
+
+ts() { date -u +%H:%M:%S; }
+log() { printf '[installer %s] %s\n' "$(ts)" "$*"; }
+die() {
+    printf '[installer %s] REFUSED: %s\n' "$(ts)" "$*" >&2
+    exit 2
+}
+# Строка одной строкой: в состояние и итог она попадает как значение.
+one_line() { printf '%s' "$1" | tr '\n\r' '  '; }
+shq() {
+    local s="$1"
+    s="${s//\'/\'\\\'\'}"
+    printf "'%s'" "${s}"
+}
+# Путь хоста от корня раскладки. В работе корень `/`; стенд подменяет его целиком.
+host_path() {
+    local path="$1"
+    if [[ $HUB_ROOT == "/" ]]; then
+        printf '%s' "$path"
+    elif [[ $path == "$HUB_ROOT"/* ]]; then
+        printf '%s' "$path"
+    else
+        printf '%s%s' "$HUB_ROOT" "$path"
+    fi
+}
+worker_path() { printf '%s%s' "$WORKER_HOME" "$1"; }
+
+remote() { ssh -n -o BatchMode=yes -o ConnectTimeout=10 "${HUB_SSH}" "$@" </dev/null; }
+remote_pipe() { ssh -o BatchMode=yes -o ConnectTimeout=30 "${HUB_SSH}" "$@"; }
+# Одна удалённая команда без stdin; сбой транспорта отличается от ответа хоста.
+remote_out() {
+    local out
+    out="$(remote "$1")" || return 3
+    printf '%s' "${out}"
+}
+remote_test() {
+    local path="$1" out
+    out="$(remote "if [ -e $(shq "${path}") ] || [ -L $(shq "${path}") ]; then echo yes; else echo no; fi")" || return 3
+    case "${out}" in
+        yes) return 0 ;;
+        no) return 1 ;;
+        *) return 3 ;;
+    esac
+}
+remote_readlink() {
+    local out
+    out="$(remote "readlink -f $(shq "$1")")" || return 3
+    [[ -n ${out} ]] || return 3
+    printf '%s' "${out}"
+}
+remote_sha() {
+    local out
+    out="$(remote "sha256sum $(shq "$1")")" || return 3
+    printf '%s' "${out%% *}"
+}
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/canterlot-installer.XXXXXX")" || exit 2
+trap 'rm -rf -- "${TMP}"' EXIT
+SESSION=""
+DIST=""
+VER=""
+SHA12=""
+ORIGIN="${SITE_ORIGIN:-}"
+MAX_AGE="${INSTALLER_SNAPSHOT_MAX_AGE_H:-24}"
+GRPC_PORT="${INSTALLER_GRPC_PORT:-7443}"
+SNAPSHOT_WAIT="${INSTALLER_SNAPSHOT_WAIT_S:-900}"
+SNAPSHOT_POLL="${INSTALLER_SNAPSHOT_POLL_S:-10}"
+UPDATE_TIMEOUT="${INSTALLER_UPDATE_TIMEOUT:-1800}"
+HUB_WAIT="${INSTALLER_HUB_WAIT:-180}"
+MIN_FREE_MB="${INSTALLER_MIN_FREE_MB:-2048}"
+
+need_value() { [[ -n ${!1:-} ]] || die "$2"; }
+require_version() {
+    [[ ${VER} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--version must be X.Y.Z"
+    [[ ${SHA12} =~ ^[0-9a-f]{12}$ ]] || die "--sha12 must be 12 hex characters"
+}
+version_key() {
+    local major minor patch
+    IFS=. read -r major minor patch <<<"$1"
+    # Число без ведущих нулей: call sites сравнивают его арифметически, а ведущий
+    # ноль там был бы восьмеричной записью.
+    printf '%d' "$((10#${major} * 1000000000000 + 10#${minor} * 1000000 + 10#${patch}))"
+}
+
+cmd_detect() {
+    local target out rc=0
+    target="$(host_path /etc/canterlot/install.toml)"
+    out="$(remote "if [ -e $(shq "${target}") ] || [ -L $(shq "${target}") ]; then echo installer; \
+        elif [ -e $(shq "$(host_path /opt/canterlot/ctl)") ] || [ -L $(shq "$(host_path /opt/canterlot/ctl)") ] \
+            || [ -e $(shq "$(host_path /etc/canterlot/compose/compose.yaml)") ] \
+            || [ -e $(shq "$(host_path /var/lib/canterlot/ops)") ]; then echo markers; \
+        else echo none; fi")" || rc=$?
+    if ((rc != 0)); then
+        printf 'error: cannot determine the deployment backend on %s (ssh exited %s); an unclear host is not a native host\n' "${HUB_SSH}" "${rc}" >&2
+        exit 3
+    fi
+    case "${out}:${CANTERLOT_DEPLOY_BACKEND:-auto}" in
+        installer:*) printf 'backend=installer\ninstall_toml=%s\n' "${target}" ; return 0 ;;
+        none:native) printf 'backend=native\ninstall_toml=%s\n' "${target}" ; return 0 ;;
+        markers:native)
+            printf 'error: installer markers exist without install.toml; native mode is refused\n' >&2
+            exit 3 ;;
+        none:auto | markers:auto)
+            printf 'error: no install.toml alone is not native proof; set CANTERLOT_DEPLOY_BACKEND=native explicitly to use the legacy path\n' >&2
+            exit 3 ;;
+        *:installer)
+            printf 'error: CANTERLOT_DEPLOY_BACKEND=installer but install.toml is missing\n' >&2
+            exit 3 ;;
+        *) printf 'error: cannot determine the deployment backend: %s\n' "${out}" >&2; exit 3 ;;
+    esac
+}
+
+payload_pin() {
+    python3 -I "${SCRIPT_DIR}/installer-payload.py" pin --dist "${DIST}" --version "${VER}" \
+        --sha12 "${SHA12}" --session "${SESSION}"
+}
+payload_verify() {
+    python3 -I "${SCRIPT_DIR}/installer-payload.py" verify --dist "${DIST}" --version "${VER}" \
+        --sha12 "${SHA12}" --session "${SESSION}"
+}
+
+# --- состояние хоста хаба -------------------------------------------------------------
+
+fetch_install_toml() {
+    local target rc=0
+    target="$(host_path /etc/canterlot/install.toml)"
+    remote_test "${target}" || rc=$?
+    case "${rc}" in
+        0) ;;
+        1) die "no install.toml at ${target}: this is not an adopted installer host" ;;
+        *) die "cannot determine whether ${target} exists on ${HUB_SSH}" ;;
+    esac
+    remote "cat $(shq "${target}")" >"${TMP}/install.toml" || die "cannot read ${target}"
+}
+
+install_facts() {
+    # install.toml проверяется целиком: hub-only, external TLS, свой origin и точка gRPC.
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" install --file "${TMP}/install.toml" \
+        --origin "${ORIGIN}"
+}
+fact_get() { sed -n "s/^$1=//p" "${TMP}/install.facts" | sed -n 1p; }
+
+fetch_manifest() {
+    local dir file
+    dir="$(fact_get manifest_dir)"
+    [[ -n ${dir} ]] || die "install.toml names no manifest_dir"
+    file="$(host_path "${dir}/installation.toml")"
+    remote "cat $(shq "${file}")" >"${TMP}/installation.toml" \
+        || die "cannot read the installation manifest ${file}"
+}
+
+fetch_ops() {
+    local dir="$1" into="$2"
+    mkdir -p "${into}"
+    remote_pipe "tar -C $(shq "${dir}") -cf - ." | tar -x -C "${into}" -f - \
+        || die "cannot read the operation records in ${dir}"
+    # tar мог оставить только каталоги; записи должны быть настоящими JSON.
+    if ! compgen -G "${into}/*.json" >/dev/null; then
+        die "no operation records in ${dir}"
+    fi
+}
+
+check_hub_root() {
+    local uid
+    uid="$(remote "id -u")" || die "cannot read the uid on ${HUB_SSH}"
+    [[ ${uid} == "0" ]] || die "the installer host commands must run as root on ${HUB_SSH} (got uid ${uid})"
+}
+
+hub_baseline() {
+    check_hub_root
+    fetch_install_toml
+    install_facts >"${TMP}/install.facts" || exit 2
+    local grpc manifest
+    grpc="$(fact_get grpc_endpoint)"
+    [[ ${grpc##*:} == "${GRPC_PORT}" ]] \
+        || die "grpc_endpoint ${grpc} does not use the expected port ${GRPC_PORT}"
+    manifest="$(fact_get manifest_dir)"
+    [[ ${manifest} == "$(host_path /etc/canterlot/manifest)" ]] \
+        || die "manifest_dir ${manifest} is not the mount documented for this stack"
+    check_manifest_mount
+    fetch_manifest
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" manifest --file "${TMP}/installation.toml" \
+        >"${TMP}/manifest.facts"
+    fetch_ops "$(host_path "${HUB_OPS}")" "${TMP}/hub-ops"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/hub-ops" \
+        --role hub --out "${TMP}/hub-baseline-new.json" >"${TMP}/hub-baseline.facts"
+    if [[ -f ${SESSION}/hub-baseline.json ]]; then
+        python3 -I -c 'import json,sys
+a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2]))
+if a.get("digest") != b.get("digest") or a.get("hashes") != b.get("hashes"):
+    sys.exit("the hub operation baseline changed since the preflight")' \
+            "${SESSION}/hub-baseline.json" "${TMP}/hub-baseline-new.json" \
+            || die "the hub operation history changed since the pinned baseline"
+    else
+        mv "${TMP}/hub-baseline-new.json" "${SESSION}/hub-baseline.json"
+    fi
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" identity --dir "${TMP}/hub-ops" \
+        --manifest "${TMP}/installation.toml" >"${TMP}/identity.facts"
+}
+
+worker_baseline() {
+    local status="${TMP}/worker-status.json" current config exe spec_log="${TMP}/spec-compat.log"
+    [[ -n ${WORKER_HOME} ]] || die "INSTALLER_WORKER_HOME is empty"
+    [[ ${EUID} -ne 0 ]] || die "the worker update runs as the ordinary worker user, not root"
+    current="$(worker_path /.local/opt/canterlot/current)"
+    config="$(worker_path /.config/canterlot/worker.toml)"
+    [[ -e ${current} || -L ${current} ]] || die "no worker current at ${current}"
+    [[ -f ${config} ]] || die "no worker config at ${config}"
+    "${current}/bin/canterlot-worker" status --json --config "${config}" >"${status}" \
+        || die "cannot read the worker status"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" worker-snapshot --file "${status}" \
+        --out "${TMP}/worker-executions-new.json" --version "$1" --hub-version "$2" \
+        >"${TMP}/worker-status.facts" || exit 2
+    if [[ -f ${SESSION}/worker-executions.json ]]; then
+        python3 -I -c 'import json,sys
+a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2]))
+if a.get("executions") != b.get("executions"):
+    sys.exit("the pinned worker execution snapshot changed")' \
+            "${SESSION}/worker-executions.json" "${TMP}/worker-executions-new.json" \
+            || die "the worker execution snapshot changed since it was pinned"
+    else
+        mv "${TMP}/worker-executions-new.json" "${SESSION}/worker-executions.json"
+    fi
+    "${current}/bin/canterlot-worker" capabilities >"${TMP}/worker-capabilities" 2>&1 \
+        || die "the worker does not report its capabilities"
+    check_worker_pid current
+    check_caller_context
+    check_worker_live 0 ""
+    mkdir -p "${TMP}/worker-ops"
+    if [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]]; then
+        cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops/" \
+            || die "cannot read the worker operation records"
+    fi
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/worker-ops" \
+        --role worker --prefix worker_ops_ --out "${TMP}/worker-baseline-new.json" >"${TMP}/worker-baseline.facts"
+    if [[ -f ${SESSION}/worker-baseline.json ]]; then
+        python3 -I -c 'import json,sys
+a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2]))
+if a.get("digest") != b.get("digest") or a.get("hashes") != b.get("hashes"):
+    sys.exit("the worker operation baseline changed since the preflight")' \
+            "${SESSION}/worker-baseline.json" "${TMP}/worker-baseline-new.json" \
+            || die "the worker operation history changed since the pinned baseline"
+    else
+        mv "${TMP}/worker-baseline-new.json" "${SESSION}/worker-baseline.json"
+    fi
+    # Совместимость живых сопровождений с целевым кодом: тот же spec_compat, что
+    # у нативной предпроверки, по каждому различному бинарю. В репозитории, не в проде.
+    while IFS= read -r exe; do
+        [[ -n ${exe} ]] || continue
+        log "spec_compat against the live supervisor ${exe}"
+        # shellcheck disable=SC1090 # cargo env появляется установщиком rust на машине
+        if ! (cd "${REPO_ROOT}" && { source ~/.cargo/env 2>/dev/null || true; }
+            CANTERLOT_OLD_RELEASE_BIN="${exe}" TMPDIR=/tmp \
+                cargo test --locked -p canterlot-worker --all-features --test it spec_compat:: >"${spec_log}" 2>&1); then
+            die "the live supervisor ${exe} is not compatible with the target: $(tail -1 "${spec_log}")"
+        fi
+    done < <(tr ',' '\n' < <(sed -n 's/^worker_supervisor_exes=//p' "${TMP}/worker-status.facts"))
+}
+
+snapshot_ids() {
+    python3 -I -c 'import json,sys; print("\n".join(item["id"] for item in json.load(open(sys.argv[1]))["executions"]))' \
+        "${SESSION}/worker-executions.json" 2>/dev/null || true
+}
+
+# Управляющая служба воркера: точный юнит, KillMode=process, живой PID, его
+# executable из выбранного релиза и совпадение хеша. Один status --json этого не доказывает.
+check_worker_pid() {
+    local expected_rel="$1" expected_sha="${2:-}" pid exe want killmode
+    case "${WORKER_UNIT}" in
+        canterlot-worker | canterlot-worker.service) ;;
+        *) die "WORKER_UNIT must be canterlot-worker[.service], not ${WORKER_UNIT}: the CLI restarts exactly that unit" ;;
+    esac
+    killmode="$(systemctl --user show "${WORKER_UNIT}" -p KillMode --value 2>/dev/null || true)"
+    [[ ${killmode} == "process" ]] \
+        || die "the worker unit ${WORKER_UNIT} has KillMode ${killmode:-unknown}, not process"
+    pid="$(systemctl --user show "${WORKER_UNIT}" -p MainPID --value 2>/dev/null || true)"
+    if ! [[ ${pid} =~ ^[0-9]+$ ]] || ((pid <= 0)); then
+        die "the worker service ${WORKER_UNIT} has no live MainPID"
+    fi
+    exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+    want="$(readlink -f "$(worker_path "/.local/opt/canterlot/${expected_rel}/bin/canterlot-worker")" 2>/dev/null || true)"
+    [[ -n ${want} ]] || die "the selected worker release ${expected_rel} has no executable"
+    [[ ${exe} == "${want}" ]] \
+        || die "worker PID ${pid} runs ${exe:-unknown}, not the selected ${want}"
+    WORKER_PID_SHA="$(sha256sum "${exe}" 2>/dev/null | cut -d' ' -f1 || true)"
+    [[ ${WORKER_PID_SHA} =~ ^[0-9a-f]{64}$ ]] || die "cannot hash the worker executable ${exe}"
+    if [[ -n ${expected_sha} ]]; then
+        [[ ${WORKER_PID_SHA} == "${expected_sha}" ]] \
+            || die "the worker executable ${exe} does not match the selected release"
+    fi
+}
+
+# Вызывающий не должен быть убит перезапуском юнита и не должен висеть под job-shim.
+# Разрешён привязанный supervisor этой машины или standalone вне cgroup юнита.
+check_caller_context() {
+    local ctx rc=0 cgroup self
+    case "${WORKER_UNIT}" in
+        canterlot-worker | canterlot-worker.service) ;;
+        *) die "WORKER_UNIT must be canterlot-worker[.service], not ${WORKER_UNIT}" ;;
+    esac
+    [[ -f "${SCRIPT_DIR}/lib.sh" ]] || die "the caller scanner lib.sh is missing"
+    ctx="$(bash -c 'source "$1/lib.sh"; worker_caller_context "$2" "$3"' _ "${SCRIPT_DIR}" \
+        "${WORKER_HOME}" "$(snapshot_ids)")" || rc=$?
+    ((rc == 0)) || die "cannot establish the caller context"
+    case "${ctx}" in
+        supervisor\ * | standalone) ;;
+        job-shim\ *) die "the release runs under a job-shim (${ctx}); it must not be interrupted by the worker restart" ;;
+        foreign\ *) die "the release runs under a supervisor that is not attached to this machine (${ctx})" ;;
+        *) die "unexpected caller context: ${ctx}" ;;
+    esac
+    cgroup="$(systemctl --user show "${WORKER_UNIT}" -p ControlGroup --value 2>/dev/null || true)"
+    [[ -n ${cgroup} ]] || die "cannot read the cgroup of ${WORKER_UNIT}; the caller context is not proven"
+    self="$(sed 's/^0:://' /proc/self/cgroup 2>/dev/null || true)"
+    case "${ctx}" in
+        supervisor\ *)
+            # Привязанное сопровождение в cgroup юнита переживает рестарт благодаря
+            # KillMode=process; именно так работает оркестратор.
+            ;;
+        standalone)
+            case "${self}" in
+                "${cgroup}" | "${cgroup}"/*)
+                    die "a standalone caller runs inside the worker unit cgroup ${cgroup}; a restart would kill it" ;;
+            esac ;;
+    esac
+}
+
+worker_machine_id() {
+    sed -n 's/^machine_id[ ]*=[ ]*"\([0-9a-fA-F-]*\)".*/\1/p' "$(worker_path /.config/canterlot/worker.toml)" 2>/dev/null | sed -n 1p
+}
+
+# Реальная доступность машины: журнал текущего запуска юнита заканчивается live,
+# строка machines в базе установщика available и reported_at не старше запуска,
+# каталог возможностей/харнессов совпадает с EXPECT цели.
+check_worker_live() {
+    local wait_s="${1:-0}" expect_file="${2:-}" waited=0 since since_epoch uptime wlog last_state mid row avail age
+    local caps harnesses exp_caps exp_harness cap h problem expect_out
+    since="$(systemctl --user show "${WORKER_UNIT}" -p ActiveEnterTimestamp --value 2>/dev/null || true)"
+    [[ -n ${since} ]] || die "cannot read the start time of ${WORKER_UNIT}"
+    since_epoch="$(date -d "${since}" +%s 2>/dev/null)" || die "cannot parse the start time '${since}'"
+    mid="$(worker_machine_id)"
+    [[ ${mid} =~ ^[0-9a-fA-F-]{36}$ ]] || die "cannot read machine_id from the worker config"
+    exp_caps=""
+    exp_harness=""
+    if [[ -n ${expect_file} ]]; then
+        [[ -f ${expect_file} ]] || die "the target EXPECT ${expect_file} is missing"
+        expect_out="$(python3 -I "${SCRIPT_DIR}/expectations.py" --expect "${expect_file}" \
+            --config "$(worker_path /.config/canterlot/worker.toml)")" \
+            || die "cannot derive the target capabilities and harnesses from ${expect_file}"
+        exp_caps="$(printf '%s\n' "${expect_out}" | sed -n 's/^capabilities=//p')"
+        exp_harness="$(printf '%s\n' "${expect_out}" | sed -n 's/^harnesses=//p')"
+    fi
+    while :; do
+        problem=""
+        uptime=$(( $(date +%s) - since_epoch ))
+        if ! wlog="$(journalctl --user -u "${WORKER_UNIT}" --since "${since}" --no-pager)"; then
+            problem="cannot read the worker journal since ${since}"
+        else
+            last_state="$(printf '%s\n' "${wlog}" | grep -E 'session state state="' | tail -1 | sed -n 's/.*state="\([a-z_]*\)".*/\1/p')" || last_state=""
+            [[ ${last_state} == "live" ]] || problem="the worker journal shows no live session (last: ${last_state:-none})"
+        fi
+        if [[ -z ${problem} ]]; then
+            row="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "select availability || ':' || coalesce(floor(extract(epoch from (now() - reported_at)))::bigint::text, 'never') from machines where id = '${mid}'")")" \
+                || die "cannot read the machine row from the installer database"
+            row="${row//[[:space:]]/}"
+            avail="${row%%:*}"
+            age="${row##*:}"
+            if [[ ${avail} != "available" ]]; then
+                problem="the hub does not see the worker: availability '${avail:-missing}'"
+            elif ! [[ ${age} =~ ^[0-9]+$ ]] || ((age > uptime + 5)); then
+                problem="the hub does not see the worker: reported_at ${age} s old, worker started ${uptime} s ago"
+            fi
+        fi
+        if [[ -z ${problem} ]]; then
+            caps="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "select array_to_string(capabilities, ',') from machines where id = '${mid}'")")" \
+                || die "cannot read machines.capabilities"
+            harnesses="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "select string_agg(harness, ',' order by harness) from machine_harnesses where machine_id = '${mid}'")")" \
+                || die "cannot read machine_harnesses"
+            for cap in ${exp_caps}; do
+                case ",${caps}," in *",${cap},"*) ;; *) problem="machine lacks capability ${cap}"; break ;; esac
+            done
+            for h in ${exp_harness}; do
+                case ",${harnesses}," in *",${h},"*) ;; *) problem="machine lacks harness ${h}"; break ;; esac
+            done
+        fi
+        [[ -z ${problem} ]] && return 0
+        ((waited < wait_s)) || die "the worker is not live: ${problem}"
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
+# Живые исполнения и оболочки задач: скан /proc по exe и argv, без pgrep -f
+# (он ловит сам себя). Наследники job-shim тоже считаются занятостью.
+# Скан /proc живёт в lib.sh (правило guardrails): здесь только вызов в подоболочке,
+# чтобы set -e и ловушки библиотеки не попали в драйвер.
+worker_activity() {
+    [[ -f "${SCRIPT_DIR}/lib.sh" ]] || { printf 'the activity scanner lib.sh is missing' >&2; return 2; }
+    bash -c 'source "$1/lib.sh"; worker_activity_under "$2" "$3"' _ "${SCRIPT_DIR}" "${WORKER_HOME}" "$(snapshot_ids)"
+}
+
+reject_activity() {
+    local found rc=0
+    found="$(worker_activity)" || rc=$?
+    case "${rc}" in
+        0) die "active work on the worker: ${found}; finish or stop it first" ;;
+        1) return 0 ;;
+        *) die "cannot scan the worker for active work: the activity scanner failed" ;;
+    esac
+}
+
+# Перед любой мутацией: тот же юнит, живой PID из выбранного релиза, вызывающий,
+# журнал/machine и неизменный снимок исполнений. $1 — ожидаемая версия хаба.
+pre_mutation_worker_check() {
+    local hub_version="$1" current config
+    current="$(worker_path /.local/opt/canterlot/current)"
+    config="$(worker_path /.config/canterlot/worker.toml)"
+    check_worker_pid current "$(session_fact worker_previous_sha256)"
+    check_caller_context
+    check_worker_live 0 ""
+    "${current}/bin/canterlot-worker" status --json --config "${config}" >"${TMP}/worker-status-before-mutation.json" \
+        || die "cannot read the worker status before the mutation"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" worker-after \
+        --file "${TMP}/worker-status-before-mutation.json" \
+        --snapshot "${SESSION}/worker-executions.json" \
+        --version "$(session_fact worker_previous)" --hub-version "${hub_version}" >/dev/null \
+        || die "the worker status no longer matches the pinned execution snapshot before the mutation"
+}
+
+# Занятое место под vzdump: блокировка CT backup или уже идущий vzdump.
+check_snapshot_slot() {
+    local out lock
+    out="$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "${PROXMOX_SSH}" \
+        "pvesh get /nodes/${PROXMOX_NODE}/lxc/${HUB_CTID}/status/current --output-format json" </dev/null)" \
+        || die "cannot read the CT ${HUB_CTID} lock state"
+    lock="$(printf '%s' "${out}" | python3 -I -c '
+import json, sys
+try:
+    value = json.load(sys.stdin).get("lock") or ""
+except Exception as err:
+    sys.exit(f"CT status is not JSON: {err}")
+print(value)
+')" || die "cannot parse the CT ${HUB_CTID} status"
+    [[ -z ${lock} ]] || die "the snapshot slot is occupied (CT ${HUB_CTID} lock: ${lock})"
+}
+
+# Свежий снимок именно этого прогона: vzdump, затем ожидание проверки PBS по
+# записанному имени/времени. Повтор после таймаута ждёт тот же снимок, а не снимает второй.
+snapshot_ensure() {
+    local file="${SESSION}/snapshot.json" volid notes started now
+    if [[ -f ${file} ]]; then
+        volid="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("volid") or "")' "${file}")" || die "the saved snapshot record is unreadable"
+        notes="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("notes") or "")' "${file}")"
+        started="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("started") or 0)' "${file}")"
+        now="$(date -u +%s)"
+        if [[ ${started} =~ ^[0-9]+$ ]] && ((now - started <= MAX_AGE * 3600)); then
+            log "waiting for the recorded PBS snapshot ${volid:-${notes}}"
+            snapshot_wait "${volid}" "${notes}" "${started}"
+            return 0
+        fi
+        log "the saved snapshot is stale; taking a fresh one"
+        rm -f "${file}"
+    fi
+    check_snapshot_slot
+    started="$(date -u +%s)"
+    notes="pre-${SHA12}-$(date -u +%Y%m%dT%H%M%SZ)"
+    local out rc=0
+    log "fresh vzdump of CT ${HUB_CTID} (notes ${notes})"
+    out="$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "${PROXMOX_SSH}" \
+        "vzdump ${HUB_CTID} --mode snapshot --storage ${PBS_STORAGE} --notes-template '${notes}' 2>&1" </dev/null)" || rc=$?
+    if ((rc != 0)); then
+        printf '%s\n' "${out}" | tail -3 >&2
+        die "vzdump failed (exit ${rc})"
+    fi
+    case "${out}" in
+        *"Backup job finished successfully"*) ;;
+        *) printf '%s\n' "${out}" | tail -3 >&2; die "vzdump did not report success" ;;
+    esac
+    volid="$(printf '%s\n' "${out}" | grep -oE "creating (vzdump archive|Proxmox Backup Server archive) '[^']+'" | sed "s/.*'\(.*\)'/\1/" | tail -1 || true)"
+    [[ -n ${volid} ]] || volid="$(printf '%s\n' "${out}" | grep -oE "ct/${HUB_CTID}/[0-9T:.-]+Z" | tail -1 || true)"
+    [[ -n ${volid} ]] || die "vzdump succeeded but named no archive"
+    python3 -I - "${file}" "${volid}" "${notes}" "${started}" <<'PY' || die "cannot record the snapshot identity"
+import json, os, sys
+path, volid, notes, started = sys.argv[1:5]
+data = {"volid": volid, "notes": notes, "started": int(started)}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as file:
+    json.dump(data, file)
+    file.write("\n")
+    file.flush()
+    os.fsync(file.fileno())
+os.replace(tmp, path)
+PY
+    snapshot_wait "${volid}" "${notes}" "${started}"
+}
+
+# Проверка PBS асинхронна: ждём ограниченное время именно этот снимок; failed и
+# нечитаемый ответ — отказ, а не «ещё не проверен».
+snapshot_wait() {
+    local volid="$1" notes="$2" started="$3" deadline out state
+    deadline=$(( $(date -u +%s) + SNAPSHOT_WAIT ))
+    while :; do
+        out="$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "${PROXMOX_SSH}" \
+            "pvesh get /nodes/${PROXMOX_NODE}/storage/${PBS_STORAGE}/content --output-format json" </dev/null)" \
+            || die "cannot read the PBS content list"
+        state="$(printf '%s' "${out}" | python3 -I -c '
+import json, sys
+volid, notes, started, vmid = sys.argv[1:5]
+try:
+    rows = json.load(sys.stdin)
+except Exception as err:
+    sys.exit(f"PBS content is not JSON: {err}")
+for row in rows if isinstance(rows, list) else []:
+    rid = str(row.get("volid") or "")
+    rnotes = str(row.get("notes") or "")
+    match = (volid and (rid == volid or rid.endswith(volid))) or (notes and rnotes == notes) or (
+        not volid and not notes and row.get("vmid") == int(vmid) and float(row.get("ctime") or 0) >= int(started)
+    )
+    if not match:
+        continue
+    if str(row.get("vmid")) != str(vmid):
+        print("failed")
+        sys.exit(0)
+    try:
+        if float(row.get("ctime") or 0) + 60 < int(started):
+            print("missing")
+            sys.exit(0)
+    except (TypeError, ValueError):
+        print("failed")
+        sys.exit(0)
+    verify = ((row.get("verification") or {}).get("state") or "").lower()
+    if verify == "ok":
+        print("ok")
+    elif verify in ("failed", "error"):
+        print("failed")
+    else:
+        print("pending")
+    sys.exit(0)
+print("missing")
+' "${volid}" "${notes}" "${started}" "${HUB_CTID}")" || die "cannot parse the PBS content list"
+        case "${state}" in
+            ok)
+                log "the PBS snapshot ${volid:-${notes}} is verified"
+                printf 'snapshot=%s\n' "${volid:-${notes}}"
+                return 0 ;;
+            failed) die "PBS verification failed for ${volid:-${notes}}" ;;
+            pending | missing) ;;
+            *) die "unexpected PBS verification state: ${state}" ;;
+        esac
+        (( $(date -u +%s) < deadline )) || die "no verified PBS snapshot for ${volid:-${notes}} after ${SNAPSHOT_WAIT} s"
+        sleep "${SNAPSHOT_POLL}"
+    done
+}
+
+check_disk() {
+    local out
+    local -a values=()
+    out="$(remote "df -Pk $(shq "$(host_path /var/lib/canterlot/backups)") $(shq "$(host_path /var/lib/canterlot/postgres)") | awk 'NR > 1 {print \$4}'")" \
+        || die "cannot read free space on the hub"
+    mapfile -t values <<<"${out}"
+    [[ ${#values[@]} == 2 ]] || die "the free-space answer for the hub is malformed: expected two values"
+    local kb
+    for kb in "${values[@]}"; do
+        [[ ${kb} =~ ^[0-9]+$ ]] || die "the free-space answer for the hub is malformed: ${out}"
+        ((kb / 1024 >= MIN_FREE_MB)) || die "only $((kb / 1024)) MB free on the hub (need ${MIN_FREE_MB})"
+    done
+}
+
+check_cli() {
+    local link target sha
+    [[ ${INSTALLER_CTL_SHA256} =~ ^[0-9a-f]{64}$ ]] \
+        || die "INSTALLER_CTL_SHA256 must be the operator-supplied 64-hex sha256 of the installed CLI"
+    link="$(host_path "${INSTALLER_CTL_PATH}")"
+    target="$(remote_readlink "${link}")" || die "cannot resolve the installed CLI ${link}"
+    sha="$(remote_sha "${target}")" || die "cannot read the installed CLI ${target}"
+    [[ ${sha} == "${INSTALLER_CTL_SHA256}" ]] \
+        || die "the installed CLI ${target} has sha256 ${sha}, not the trusted ${INSTALLER_CTL_SHA256}; update site.env only after reviewing that build"
+    CTL_TARGET="${target}"
+    CTL_SHA="${sha}"
+}
+
+# Манифест должен быть отдельной точкой монтирования на хабе, а не просто строкой
+# в install.toml и bind-записью compose.
+check_manifest_mount() {
+    local manifest out source target
+    manifest="$(fact_get manifest_dir)"
+    [[ -n ${manifest} ]] || die "install.toml names no manifest_dir"
+    out="$(remote "findmnt -n -o SOURCE,TARGET -T $(shq "${manifest}")")" \
+        || die "cannot inspect the mount of ${manifest} with findmnt"
+    read -r source target <<<"${out}"
+    [[ ${target} == "${manifest}" ]] \
+        || die "${manifest} is not its own mount (findmnt target ${target:-none}, source ${source:-none})"
+}
+
+check_hub_versions() {
+    local current link
+    link="$(host_path /opt/canterlot/hub/current)"
+    current="$(remote "readlink $(shq "${link}")")" || die "cannot read ${link}"
+    HUB_PREVIOUS="${current##*/}"
+    [[ ${HUB_PREVIOUS} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "hub current ${current:-missing} names no version"
+    remote_test "$(host_path "/opt/canterlot/hub/releases/${HUB_PREVIOUS}/bin/canterlot-hub")" \
+        || die "the live hub release ${HUB_PREVIOUS} has no executable"
+    HUB_PREVIOUS_SHA="$(remote_sha "$(host_path "/opt/canterlot/hub/releases/${HUB_PREVIOUS}/bin/canterlot-hub")")" \
+        || die "cannot read the live hub executable"
+    local web
+    web="$(remote "readlink $(shq "$(host_path /opt/canterlot/web/build)")")" || die "cannot read the web build link"
+    WEB_PREVIOUS="${web##*/}"
+    [[ ${WEB_PREVIOUS} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "web build ${web:-missing} names no version"
+    (( $(version_key "${VER}") > $(version_key "${HUB_PREVIOUS}") )) \
+        || die "target ${VER} is not newer than the live hub ${HUB_PREVIOUS}"
+}
+
+check_worker_versions() {
+    local current link sha version
+    link="$(worker_path /.local/opt/canterlot/current)"
+    current="$(readlink "${link}")" || die "cannot read the worker current link"
+    WORKER_PREVIOUS_LINK="${current}"
+    sha="$(sha256sum "${link}/bin/canterlot-worker" | cut -d' ' -f1)" \
+        || die "cannot read the live worker executable"
+    WORKER_PREVIOUS_SHA="${sha}"
+    version="$(sed -n 's/^worker_version=//p' "${TMP}/worker-status.facts" | head -1)"
+    WORKER_PREVIOUS_VERSION="${version}"
+    [[ ${version} == "${HUB_PREVIOUS}" ]] \
+        || die "the worker runs ${version:-unknown}, not the live hub ${HUB_PREVIOUS}"
+    (( $(version_key "${VER}") > $(version_key "${version}") )) \
+        || die "target ${VER} is not newer than the live worker ${version}"
+}
+
+destinations() {
+    local -a paths=(
+        "$(host_path "/opt/canterlot/hub/releases/${VER}")"
+        "$(host_path "/opt/canterlot/web/releases/${VER}")"
+        "$(host_path "/opt/canterlot/ctl/${VER}")"
+    )
+    local path rc
+    for path in "${paths[@]}"; do
+        rc=0
+        remote_test "${path}" || rc=$?
+        case "${rc}" in
+            0) die "the hub already has ${path}; an existing tree is never trusted as the new payload" ;;
+            1) ;;
+            *) die "cannot determine whether ${path} already exists" ;;
+        esac
+    done
+}
+
+worker_destinations() {
+    local path
+    for path in "$(worker_path "/.local/opt/canterlot/releases/${VER}")" \
+        "$(worker_path "/.local/opt/canterlot/ctl/${VER}")"; do
+        if [[ -e ${path} || -L ${path} ]]; then
+            die "the worker already has ${path}; an existing tree is never trusted as the new payload"
+        fi
+    done
+}
+
+session_fact() { sed -n "s/^$1=//p" "${SESSION}/preflight.facts" | sed -n 1p; }
+
+session_load() {
+    [[ -f ${SESSION}/preflight.facts ]] || die "no preflight facts in ${SESSION}"
+    HUB_PREVIOUS="$(session_fact hub_previous)"
+    WEB_PREVIOUS="$(session_fact web_previous)"
+    WORKER_PREVIOUS_LINK="$(session_fact worker_previous_link)"
+    WORKER_PREVIOUS_SHA="$(session_fact worker_previous_sha256)"
+    [[ -n ${HUB_PREVIOUS} && -n ${WORKER_PREVIOUS_LINK} ]] \
+        || die "the preflight facts in ${SESSION} are incomplete"
+}
+
+# --- staging ---------------------------------------------------------------------------
+
+stage_files() {
+    (cd "${DIST}/publish" && find . -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+}
+
+verify_remote_tree() {
+    local stage="$1" remote_list
+    remote_list="$(remote "cd $(shq "${stage}") && find . -mindepth 1 -maxdepth 1 -printf '%f %y\n' | LC_ALL=C sort")" \
+        || die "cannot list the staged payload"
+    local expected
+    expected="$(stage_files | while read -r name; do printf '%s f\n' "${name}"; done)"
+    [[ ${remote_list} == "${expected}" ]] \
+        || die "the staged payload differs from the published inventory"
+    (cd "${DIST}/publish" && sha256sum -- "${@:2}") | remote_pipe "cd $(shq "${stage}") && sha256sum --quiet -c -" \
+        || die "a staged file differs from the pinned payload"
+}
+
+stage_path() { host_path "/var/lib/canterlot/staging/installer-${SHA12}"; }
+
+# Повторная проверка payload сверяет не только файлы с манифестом, но и
+# закреплённые в сеансе отпечатки внешнего/внутреннего манифеста и inventory.
+payload_verify_pinned() {
+    local key want got
+    payload_verify >"${TMP}/payload-now.facts" || return 1
+    for key in payload_manifest_sha256 payload_outer_sha256 payload_inventory_sha256; do
+        want="$(session_fact "${key}")"
+        got="$(sed -n "s/^${key}=//p" "${TMP}/payload-now.facts" | head -1)"
+        [[ ${want} =~ ^[0-9a-f]{64}$ && ${want} == "${got}" ]] || return 1
+    done
+    cp "${TMP}/payload-now.facts" "${TMP}/payload.facts"
+}
+
+cmd_stage() {
+    local stage target tmp
+    local -a names=()
+    payload_verify_pinned >/dev/null || exit 2
+    stage="$(stage_path)"
+    mapfile -t names < <(stage_files)
+    if remote_test "${stage}"; then
+        verify_remote_tree "${stage}" "${names[@]}"
+        log "the exact payload is already staged at ${stage}"
+        printf 'stage_dir=%s\nstaged=yes\n' "${stage}"
+        return 0
+    fi
+    target="$(host_path "/var/lib/canterlot/staging")"
+    remote "if [ -e $(shq "${target}") ] || [ -L $(shq "${target}") ]; then test -d $(shq "${target}") || exit 1; else mkdir -m 700 $(shq "${target}"); fi" \
+        || die "cannot create the staging directory ${target}"
+    tmp="${stage}.tmp.$$"
+    remote "mkdir -m 700 $(shq "${tmp}")" || die "cannot create ${tmp}"
+    tar -C "${DIST}/publish" -cf - -- "${names[@]}" | remote_pipe "tar -C $(shq "${tmp}") -xf -" \
+        || die "the payload transfer to ${tmp} failed"
+    verify_remote_tree "${tmp}" "${names[@]}"
+    if remote_test "${stage}"; then
+        log "the staging path ${stage} appeared while transferring; it is left untouched, the temp copy stays at ${tmp}"
+        die "the staging path ${stage} appeared while transferring; nothing is overwritten"
+    fi
+    # Без перезаписи: -n отказывает, если имя появилось между проверкой и mv.
+    remote "mv -nT $(shq "${tmp}") $(shq "${stage}")" || die "cannot publish the staged payload without clobbering"
+    remote_test "${stage}" || die "the staged payload did not appear at ${stage}"
+    verify_remote_tree "${stage}" "${names[@]}"
+    log "staged $((${#names[@]})) files at ${stage}"
+    printf 'stage_dir=%s\nstaged=yes\n' "${stage}"
+}
+
+# --- хаб -------------------------------------------------------------------------------
+
+recheck_hub() {
+    check_hub_root
+    check_caller_context
+    session_load
+    fetch_install_toml
+    install_facts >"${TMP}/install.facts" || exit 2
+    check_cli
+    check_hub_versions
+    [[ ${HUB_PREVIOUS} == "$(session_fact hub_previous)" ]] \
+        || die "the live hub moved from $(session_fact hub_previous) to ${HUB_PREVIOUS} since the preflight"
+    destinations
+    worker_destinations
+    check_disk
+    fetch_manifest
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" manifest --file "${TMP}/installation.toml" \
+        >"${TMP}/manifest.facts"
+    fetch_ops "$(host_path "${HUB_OPS}")" "${TMP}/hub-ops-now"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/hub-ops-now" \
+        --role hub --out "${TMP}/hub-baseline-now.json" >/dev/null
+    local want have
+    want="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' "${SESSION}/hub-baseline.json")"
+    have="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' "${TMP}/hub-baseline-now.json")"
+    [[ ${want} == "${have}" ]] \
+        || die "the hub operation records changed since the preflight: another operation is in progress"
+    reject_activity
+    local stage
+    stage="$(stage_path)"
+    if ! remote_test "${stage}"; then
+        die "the staged payload ${stage} is gone"
+    fi
+    local -a names=()
+    mapfile -t names < <(stage_files)
+    verify_remote_tree "${stage}" "${names[@]}"
+}
+
+# Список sha256 всех файлов каталога на хосте; пустой/пропавший каталог — отказ.
+remote_hash_list() {
+    local dir="$1" out="$2"
+    remote "test -d $(shq "${dir}") && test \"\$(find $(shq "${dir}") -type f | wc -l)\" -gt 0 && \
+        cd $(shq "${dir}") && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum" >"${out}" 2>"${out}.err" \
+        || { cat "${out}.err" >&2 2>/dev/null || true; return 1; }
+    [[ -s ${out} ]] || return 1
+}
+
+# Тождество живой базы установщика (не нативной): сверяем все поля с базовой
+# записью. Запрос только читает.
+check_db_identity() {
+    local sql out
+    sql="select (select system_identifier::text from pg_control_system()) || '|' || (select oid::text from pg_database where datname = current_database()) || '|' || installation_id || '|' || restore_generation || '|' || owner_id from installation"
+    out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "${sql}")")" \
+        || die "cannot read the database identity from the installer stack"
+    out="${out//[[:space:]]/}"
+    python3 -I - "${out}" "${SESSION}/preflight.facts" <<'PY' || return 1
+import sys
+row = sys.argv[1].split("|")
+if len(row) != 5:
+    sys.exit("the database identity query returned an unexpected shape")
+system, oid, installation, restore, owner = row
+facts = {}
+for line in open(sys.argv[2], encoding="utf-8"):
+    key, sep, value = line.rstrip("\n").partition("=")
+    if sep:
+        facts[key] = value
+want = {
+    "system": facts.get("ops_system_identifier"),
+    "oid": facts.get("ops_database_oid"),
+    "installation": facts.get("ops_installation_id"),
+    "restore": facts.get("ops_restore_generation"),
+    "owner": facts.get("ops_owner_id"),
+}
+got = {"system": system, "oid": oid, "installation": installation, "restore": restore, "owner": owner}
+for key, value in want.items():
+    if value and value != got[key]:
+        sys.exit(f"the live database identity differs ({key})")
+print("db_identity=ok")
+PY
+}
+
+docker_ps_id() {
+    local service="$1" out
+    out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") ps -q $(shq "${service}")")" \
+        || die "docker compose ps failed for ${service}"
+    [[ -n ${out} ]] || die "the ${service} container is not running"
+    printf '%s' "${out%%$'\n'*}"
+}
+
+docker_inspect() {
+    local id="$1" format="$2"
+    remote "docker inspect --format $(shq "${format}") $(shq "${id}")"
+}
+
+verify_hub_live() {
+    local expected_record="$1" stage record_id current web version_out
+    local -a names=()
+    # Свежий снимок раскладки: verify_hub_live зовётся и из отдельного процесса --continue.
+    fetch_install_toml
+    install_facts >"${TMP}/install.facts" || return 1
+    check_manifest_mount
+    fetch_manifest
+    local grpc
+    grpc="$(fact_get grpc_endpoint)"
+    [[ ${grpc##*:} == "${GRPC_PORT}" ]] || die "grpc_endpoint ${grpc} does not use the expected port ${GRPC_PORT}"
+    mapfile -t names < <(stage_files)
+    stage="$(stage_path)"
+    verify_remote_tree "${stage}" "${names[@]}"
+    fetch_ops "$(host_path "${HUB_OPS}")" "${TMP}/hub-ops-after"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-after --dir "${TMP}/hub-ops-after" \
+        --baseline "${SESSION}/hub-baseline.json" --target "${VER}" --role hub \
+        --previous "${HUB_PREVIOUS}" ${expected_record:+--expect-id "${expected_record}"} \
+        >"${TMP}/hub-record.facts" || return 1
+    record_id="$(sed -n 's/^record_id=//p' "${TMP}/hub-record.facts" | head -1)"
+    check_db_identity || return 1
+    local dump
+    dump="$(sed -n 's/^record_dump=//p' "${TMP}/hub-record.facts" | head -1)"
+    [[ -n ${dump} && ${dump} == /* ]] || die "the hub operation records no pre-update dump"
+    remote_test "${dump}" || die "the recorded pre-update dump ${dump} is missing"
+    # Ссылка, утилита и контейнер проверяются независимо от пробы: проба печатает
+    # версию своего бинаря, а не установленного дерева.
+    current="$(remote "readlink $(shq "$(host_path /opt/canterlot/hub/current)")")" || die "cannot read the hub current link"
+    [[ ${current} == "releases/${VER}" ]] || die "hub current is ${current}, not releases/${VER}"
+    current="$(remote_sha "$(host_path "/opt/canterlot/hub/current/bin/canterlot-hub")")" \
+        || die "cannot read the installed hub executable"
+    [[ ${current} == "$(sed -n 's/^hub_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
+        || die "the installed hub executable differs from the pinned archive"
+    local ctl_target ctl_version
+    ctl_target="$(remote_readlink "$(host_path "${INSTALLER_CTL_PATH}")")" || die "cannot resolve the installed CLI"
+    ctl_version="${ctl_target##*/ctl/}"
+    ctl_version="${ctl_version%%/*}"
+    [[ ${ctl_version} == "${VER}" ]] || die "the installed CLI is ${ctl_target}, not the target ${VER}"
+    current="$(remote_sha "${ctl_target}")" || die "cannot read the installed CLI"
+    [[ ${current} == "$(sed -n 's/^ctl_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
+        || die "the installed CLI differs from the pinned archive"
+    local id pid mounts
+    id="$(docker_ps_id hub)"
+    pid="$(docker_inspect "${id}" '{{.State.Pid}}')" || die "cannot inspect the hub container"
+    if ! [[ ${pid} =~ ^[0-9]+$ ]] || ((pid <= 0)); then
+        die "the hub container has no live pid"
+    fi
+    mounts="${TMP}/hub-mounts.json"
+    docker_inspect "${id}" '{{json .Mounts}}' >"${mounts}" || die "cannot read the hub mounts"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" mounts --file "${mounts}" \
+        --source "$(host_path "/opt/canterlot/hub/releases/${VER}")" \
+        --dest /opt/canterlot/hub/current >/dev/null || return 1
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" mounts --file "${mounts}" \
+        --source "$(fact_get manifest_dir)" --dest /etc/canterlot/manifest >/dev/null || return 1
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" mount-guard --file "${mounts}" >/dev/null || return 1
+    version_out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T hub sha256sum /opt/canterlot/hub/current/bin/canterlot-hub")" \
+        || die "cannot hash the hub executable inside the container"
+    [[ ${version_out%% *} == "$(sed -n 's/^hub_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
+        || die "the executable inside the hub container differs from the installed one"
+    version_out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T hub sha256sum /proc/1/exe")" \
+        || die "cannot hash the running hub process in the container"
+    [[ ${version_out%% *} == "$(sed -n 's/^hub_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
+        || die "the running hub process differs from the pinned archive"
+    version_out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T hub /opt/canterlot/hub/current/bin/canterlot-hub probe --config ${HUB_CONFIG}")" \
+        || die "the hub probe failed"
+    printf '%s' "${version_out}" | python3 -I -c '
+import json, sys
+try:
+    probe = json.load(sys.stdin)
+except Exception as err:
+    sys.exit(f"probe printed no JSON: {err}")
+if probe.get("ready") is not True:
+    sys.exit("probe says the hub is not ready")
+print("hub_probe=ready")
+' >"${TMP}/probe.facts" 2>&1 || die "$(cat "${TMP}/probe.facts" 2>/dev/null)"
+    web="$(remote "readlink $(shq "$(host_path /opt/canterlot/web/build)")")" || die "cannot read the web build link"
+    [[ ${web} == "releases/${VER}" ]] || die "web build is ${web}, not releases/${VER}"
+    local web_id
+    web_id="$(docker_ps_id caddy)"
+    docker_inspect "${web_id}" '{{json .NetworkSettings}}' >"${TMP}/caddy-network.json" || die "cannot inspect caddy"
+    docker_inspect "${id}" '{{json .NetworkSettings}}' >"${TMP}/hub-network.json" || die "cannot inspect hub"
+    remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T caddy cat /srv/canterlot-web/build/_app/version.json" \
+        >"${TMP}/container-web-version.json" || die "cannot read the PWA version in caddy"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" web-version --file "${TMP}/container-web-version.json" \
+        --sha12 "${SHA12}" >/dev/null || return 1
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ports --hub "${TMP}/hub-network.json" \
+        --caddy "${TMP}/caddy-network.json" --install-toml "${TMP}/install.toml" >/dev/null || return 1
+    remote_hash_list "$(host_path "/opt/canterlot/web/releases/${WEB_PREVIOUS}/_app/immutable")" \
+        "${TMP}/chunks-previous.txt" || die "the previous PWA immutable chunks are missing, unreadable or empty"
+    remote_hash_list "$(host_path "/opt/canterlot/web/releases/${VER}/_app/immutable")" \
+        "${TMP}/chunks-current.txt" || die "the new PWA immutable chunks are missing, unreadable or empty"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" old-chunks \
+        --previous "${TMP}/chunks-previous.txt" --current "${TMP}/chunks-current.txt" >"${TMP}/chunks.facts" \
+        || return 1
+    curl -fsS --max-time 15 "${ORIGIN}/_app/version.json" >"${TMP}/public-web-version.json" \
+        || die "the public PWA version at ${ORIGIN}/_app/version.json is unavailable"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" web-version --file "${TMP}/public-web-version.json" \
+        --sha12 "${SHA12}" >/dev/null || return 1
+    local socket
+    socket="$(fact_get speech_socket)"
+    if [[ -n ${socket} ]]; then
+        remote "test -S $(shq "$(host_path "${socket}")")" \
+            || die "the configured speech socket ${socket} is not a socket"
+        # Доступ проверяется из контейнера хаба, а не только наличием файла на хосте.
+        remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T hub test -S $(shq "${socket}")" \
+            || die "the hub container cannot access the speech socket ${socket}"
+        remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T hub /opt/canterlot/hub/current/bin/canterlot-speech health --socket $(shq "${socket}")" \
+            >"${TMP}/speech-health.json" 2>&1 \
+            || die "the speech health check failed inside the hub container"
+        printf '%s' "$(cat "${TMP}/speech-health.json")" | python3 -I -c '
+import json, sys
+try:
+    value = json.load(sys.stdin)
+except Exception as err:
+    sys.exit(f"speech health printed no JSON: {err}")
+if value.get("ok") is not True:
+    sys.exit("speech health is not ok")
+' >/dev/null || die "the speech health check did not report ok=true"
+        printf 'speech_socket=ok\n'
+    fi
+    cat "${TMP}/hub-record.facts"
+    cat "${TMP}/probe.facts"
+    cat "${TMP}/chunks.facts"
+    printf 'hub_record=%s\nhub_link=%s\nhub_exe_sha256=%s\n' "${record_id}" "${current}" \
+        "$(sed -n 's/^hub_bin_sha256=//p' "${TMP}/payload.facts")"
+    return 0
+}
+
+# Тождество принятого хоста без payload: читается перед тегом и повторяется в
+# preflight. Ничего не пишет на хаб и воркер.
+cmd_identity() {
+    require_version
+    need_value SESSION "--session"
+    need_value ORIGIN "SITE_ORIGIN"
+    mkdir -p "${SESSION}"
+    chmod 700 "${SESSION}"
+    check_cli
+    hub_baseline
+    check_manifest_mount
+    check_hub_versions
+    destinations
+    worker_destinations
+    check_disk
+    worker_baseline "${HUB_PREVIOUS}" "${HUB_PREVIOUS}"
+    check_worker_versions
+    reject_activity
+    {
+        printf 'backend=installer\n'
+        printf 'install_toml=%s\n' "$(host_path /etc/canterlot/install.toml)"
+        printf 'ctl_path=%s\nctl_target=%s\nctl_sha256=%s\n' \
+            "$(host_path "${INSTALLER_CTL_PATH}")" "${CTL_TARGET}" "${CTL_SHA}"
+        printf 'hub_previous=%s\nhub_previous_sha256=%s\nweb_previous=%s\n' \
+            "${HUB_PREVIOUS}" "${HUB_PREVIOUS_SHA}" "${WEB_PREVIOUS}"
+        printf 'worker_previous_link=%s\nworker_previous_sha256=%s\nworker_previous=%s\n' \
+            "${WORKER_PREVIOUS_LINK}" "${WORKER_PREVIOUS_SHA}" "${WORKER_PREVIOUS_VERSION}"
+        cat "${TMP}/hub-baseline.facts"
+        cat "${TMP}/identity.facts"
+        cat "${TMP}/worker-status.facts"
+        cat "${TMP}/worker-baseline.facts"
+    } | tee "${SESSION}/identity.facts"
+}
+
+cmd_preflight() {
+    require_version
+    need_value DIST "--dist"
+    need_value SESSION "--session"
+    need_value ORIGIN "SITE_ORIGIN"
+    mkdir -p "${SESSION}"
+    chmod 700 "${SESSION}"
+    cmd_identity >/dev/null
+    payload_pin >"${TMP}/payload.facts"
+    payload_verify >/dev/null
+    {
+        cat "${SESSION}/identity.facts"
+        cat "${TMP}/payload.facts"
+        printf 'stage_dir=%s\n' "$(stage_path)"
+    } | tee "${SESSION}/preflight.facts"
+}
+
+cmd_hub() {
+    require_version
+    need_value DIST "--dist"
+    need_value SESSION "--session"
+    payload_verify_pinned || exit 2
+    recheck_hub
+    snapshot_ensure
+    recheck_hub
+    pre_mutation_worker_check "${HUB_PREVIOUS}"
+    printf 'dispatched=yes\n'
+    local rc=0 verify_rc=0
+    set +e
+    remote "env -u CANTERLOT_CTL_WORKER_ONLY -u CANTERLOT_CTL_IN_UNIT -u CANTERLOT_REEXEC \
+        timeout ${UPDATE_TIMEOUT} $(shq "${CTL_TARGET}") update --version $(shq "${VER}") --from-dir $(shq "$(stage_path)")" \
+        >"${SESSION}/hub-update-tool.log" 2>&1
+    rc=$?
+    set -e
+    log "hub update exited ${rc}"
+    printf 'hub_update_exit=%s\n' "${rc}"
+    if ((rc == 0)); then
+        ( verify_hub_live "" ) || verify_rc=$?
+        if ((verify_rc == 0)); then
+            return 0
+        fi
+        log "the hub command exited 0 but the operation evidence is not clean"
+        return 3
+    fi
+    fetch_ops "$(host_path "${HUB_OPS}")" "${TMP}/hub-ops-failed" 2>/dev/null || return 3
+    if python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-after --dir "${TMP}/hub-ops-failed" \
+        --baseline "${SESSION}/hub-baseline.json" --target "${VER}" --role hub \
+        --previous "${HUB_PREVIOUS}" --outcome-only >"${TMP}/hub-failed.facts" 2>/dev/null; then
+        local result
+        result="$(sed -n 's/^record_result=//p' "${TMP}/hub-failed.facts" | head -1)"
+        case "${result}" in
+            NeedsOwner | RolledBack | FailedBeforeChange | Aborted) return 1 ;;
+            Done) log "the hub recorded Done but the command exited ${rc}: the outcome is ambiguous"; return 3 ;;
+            *) return 3 ;;
+        esac
+    fi
+    return 3
+}
+
+# --- воркер ----------------------------------------------------------------------------
+
+wait_for_hub() {
+    local waited=0 status="${TMP}/worker-status.json" current config
+    current="$(worker_path /.local/opt/canterlot/current)"
+    config="$(worker_path /.config/canterlot/worker.toml)"
+    while :; do
+        "${current}/bin/canterlot-worker" status --json --config "${config}" >"${status}" 2>/dev/null || true
+        if grep -q "\"hub_version\"[[:space:]]*:[[:space:]]*\"${VER}\"" "${status}" 2>/dev/null; then
+            return 0
+        fi
+        ((waited < HUB_WAIT)) || die "the worker still does not see hub ${VER} after ${HUB_WAIT} s"
+        sleep 2
+        waited=$((waited + 2))
+    done
+}
+
+install_target_cli() {
+    local archive work target sha dir
+    archive="${DIST}/publish/canterlot-${VER}-x86_64-linux.tar.gz"
+    work="${TMP}/ctl-${SHA12}"
+    mkdir -p "${work}"
+    tar -xzf "${archive}" -C "${work}" canterlot || die "cannot unpack the target CLI"
+    sha="$(sha256sum "${work}/canterlot" | cut -d' ' -f1)"
+    [[ ${sha} == "$(sed -n 's/^ctl_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
+        || die "the unpacked target CLI differs from the pinned archive"
+    target="$(worker_path "/.local/state/canterlot-ctl/installer-${SHA12}")"
+    dir="${target%/*}"
+    mkdir -p "${dir}"
+    chmod 700 "${dir}"
+    install -m 0755 "${work}/canterlot" "${target}" || die "cannot install the target CLI"
+    printf '%s' "${target}"
+}
+
+verify_worker_live() {
+    local expected="$1" current version status config
+    status="${TMP}/worker-status-after.json"
+    current="$(worker_path /.local/opt/canterlot/current)"
+    [[ "$(readlink "${current}")" == "releases/${VER}" ]] \
+        || die "worker current is $(readlink "${current}"), not releases/${VER}"
+    version="$(sha256sum "${current}/bin/canterlot-worker" | cut -d' ' -f1)"
+    [[ ${version} == "$(sed -n 's/^worker_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
+        || die "the installed worker executable differs from the pinned archive"
+    config="$(worker_path /.config/canterlot/worker.toml)"
+    "${current}/bin/canterlot-worker" status --json --config "${config}" >"${status}" || die "cannot read the worker status"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" worker-after --file "${status}" \
+        --snapshot "${SESSION}/worker-executions.json" --version "${VER}" --hub-version "${VER}" \
+        >"${TMP}/worker-after.facts" || return 1
+    check_worker_pid "releases/${VER}" "$(sed -n 's/^worker_bin_sha256=//p' "${TMP}/payload.facts")"
+    check_caller_context
+    check_worker_live "${INSTALLER_CONNECT_WAIT:-60}" "${DIST}/EXPECT"
+    mkdir -p "${TMP}/worker-ops-after"
+    [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]] \
+        || return 1
+    cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops-after/" \
+        || return 1
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-after --dir "${TMP}/worker-ops-after" \
+        --baseline "${SESSION}/worker-baseline.json" --target "${VER}" --role worker \
+        ${expected:+--expect-id "${expected}"} >"${TMP}/worker-record.facts" || return 1
+    local record_id
+    record_id="$(sed -n 's/^record_id=//p' "${TMP}/worker-record.facts" | head -1)"
+    [[ -n ${record_id} ]] || die "the worker operation record has no id"
+    cat "${TMP}/worker-record.facts"
+    printf 'worker_record=%s\nworker_current=%s\nworker_exe_sha256=%s\n' \
+        "${record_id}" "$(readlink "${current}")" "${version}"
+}
+
+cmd_worker() {
+    require_version
+    need_value DIST "--dist"
+    need_value SESSION "--session"
+    session_load
+    payload_verify_pinned || exit 2
+    ( verify_hub_live "${HUB_RECORD:-}" ) || die "the hub result does not verify before the worker dispatch"
+    reject_activity
+    local current config rc=0 verify_rc=0
+    current="$(worker_path /.local/opt/canterlot/current)"
+    config="$(worker_path /.config/canterlot/worker.toml)"
+    [[ "$(readlink "${current}")" == "${WORKER_PREVIOUS_LINK}" ]] \
+        || die "the worker current moved from ${WORKER_PREVIOUS_LINK} since the preflight"
+    [[ "$(sha256sum "${current}/bin/canterlot-worker" | cut -d' ' -f1)" == "${WORKER_PREVIOUS_SHA}" ]] \
+        || die "the worker executable changed since the preflight"
+    mkdir -p "${TMP}/worker-ops-now"
+    if [[ -e "$(worker_path /.local/state/canterlot-ctl/ops)" ]]; then
+        [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]] || die "the worker operation records path is not a directory"
+        cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops-now/" \
+            || die "cannot read the worker operation records"
+    fi
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/worker-ops-now" \
+        --role worker --prefix worker_ops_ --out "${TMP}/worker-baseline-now.json" >/dev/null
+    local want_worker have_worker
+    want_worker="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' "${SESSION}/worker-baseline.json")"
+    have_worker="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' "${TMP}/worker-baseline-now.json")"
+    [[ ${want_worker} == "${have_worker}" ]] \
+        || die "the worker operation records changed since the preflight: another operation is in progress"
+    worker_destinations
+    wait_for_hub
+    pre_mutation_worker_check "${VER}"
+    local ctl
+    ctl="$(install_target_cli)"
+    printf 'dispatched=yes\n'
+    set +e
+    env -u CANTERLOT_CTL_WORKER_ONLY -u CANTERLOT_CTL_IN_UNIT -u CANTERLOT_REEXEC \
+        HOME="${WORKER_HOME}" "${ctl}" update --version "${VER}" --from-dir "${DIST}/publish" \
+        >"${SESSION}/worker-update-tool.log" 2>&1
+    rc=$?
+    set -e
+    log "worker update exited ${rc}"
+    printf 'worker_update_exit=%s\n' "${rc}"
+    if ((rc == 0)); then
+        ( verify_worker_live "" ) || verify_rc=$?
+        if ((verify_rc == 0)); then
+            return 0
+        fi
+        log "the worker command exited 0 but the operation evidence is not clean"
+        return 3
+    fi
+    mkdir -p "${TMP}/worker-ops-failed"
+    [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]] || return 3
+    cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops-failed/" || return 3
+    if python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-after --dir "${TMP}/worker-ops-failed" \
+        --baseline "${SESSION}/worker-baseline.json" --target "${VER}" --role worker \
+        --outcome-only >"${TMP}/worker-failed.facts" 2>/dev/null; then
+        local result
+        result="$(sed -n 's/^record_result=//p' "${TMP}/worker-failed.facts" | head -1)"
+        case "${result}" in
+            NeedsOwner | RolledBack | FailedBeforeChange | Aborted) return 1 ;;
+            Done) log "the worker recorded Done but the command exited ${rc}: the outcome is ambiguous"; return 3 ;;
+            *) return 3 ;;
+        esac
+    fi
+    return 3
+}
+
+cmd_hub_verify() {
+    require_version
+    need_value DIST "--dist"
+    need_value SESSION "--session"
+    session_load
+    payload_verify_pinned || exit 2
+    verify_hub_live ""
+}
+
+cmd_worker_verify() {
+    require_version
+    need_value DIST "--dist"
+    need_value SESSION "--session"
+    session_load
+    payload_verify_pinned || exit 2
+    verify_worker_live ""
+}
+
+# --- повторная проверка перед публикацией ----------------------------------------------
+
+cmd_live() {
+    require_version
+    need_value DIST "--dist"
+    need_value SESSION "--session"
+    session_load
+    payload_verify_pinned || exit 2
+    # Полная read-only проверка: payload, записи, живая база, монтирование, probe,
+    # порты, публичная и контейнерная PWA, старые чанки, сокет, worker и его PID.
+    ( verify_hub_live "${HUB_RECORD}" ) || exit 2
+    ( verify_worker_live "${WORKER_RECORD}" ) || exit 2
+    printf 'live=ok\n'
+}
+
+usage() {
+    sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+}
+
+command_name="${1:-}"
+shift || true
+while (($#)); do
+    case "$1" in
+        --dist) DIST="${2:?}"; shift 2 ;;
+        --version) VER="${2:?}"; shift 2 ;;
+        --sha12) SHA12="${2:?}"; shift 2 ;;
+        --session) SESSION="${2:?}"; shift 2 ;;
+        --origin) ORIGIN="${2:?}"; shift 2 ;;
+        --hub-record) HUB_RECORD="${2:-}"; shift 2 ;;
+        --worker-record) WORKER_RECORD="${2:-}"; shift 2 ;;
+        *) usage ;;
+    esac
+done
+ORIGIN="${ORIGIN%/}"
+DIST="${DIST%/}"
+if [[ -n ${DIST} && ${DIST} != /* ]]; then
+    DIST="$(cd "${DIST}" && pwd)" || die "--dist is not an accessible directory"
+fi
+HUB_RECORD="${HUB_RECORD:-}"
+WORKER_RECORD="${WORKER_RECORD:-}"
+
+case "${command_name}" in
+    detect) cmd_detect ;;
+    pin) require_version; need_value DIST "--dist"; need_value SESSION "--session"; mkdir -p "${SESSION}"; chmod 700 "${SESSION}"; payload_pin ;;
+    verify) require_version; need_value DIST "--dist"; need_value SESSION "--session"; payload_verify ;;
+    identity) cmd_identity ;;
+    preflight) cmd_preflight ;;
+    stage) require_version; need_value DIST "--dist"; need_value SESSION "--session"; cmd_stage ;;
+    hub) cmd_hub ;;
+    hub-verify) cmd_hub_verify ;;
+    worker) cmd_worker ;;
+    worker-verify) cmd_worker_verify ;;
+    live) cmd_live ;;
+    *) usage ;;
+esac

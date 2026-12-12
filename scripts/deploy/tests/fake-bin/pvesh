@@ -22,5 +22,8 @@ case "${path}" in
         fi
         if [ "${FAKE_PVES_FAIL_STATUS:-0}" = "1" ]; then echo "fake-pvesh: injected status failure" >&2; exit 1; fi
         if [ "${FAKE_CT_LOCK:-0}" = "1" ]; then printf '{"lock":"backup"}\n'; else printf '{}\n'; fi ;;
+    /nodes/*/storage/*/content)
+        if [ "${FAKE_PVES_FAIL_CONTENT:-0}" = "1" ]; then echo "fake-pvesh: injected content failure" >&2; exit 1; fi
+        cat "${FAKE_ROOT}/state/pbs-content.json" 2>/dev/null || echo '[]' ;;
     *) echo "fake-pvesh: unsupported path ${path}" >&2; exit 99 ;;
 esac
