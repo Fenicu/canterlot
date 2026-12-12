@@ -312,6 +312,28 @@ rm -f "${FAKE_ROOT}/state/proxy-fail"
 teardown_case
 case_end
 
+case_begin "a changed baseline operation record blocks publication"
+setup_installer changed-ops
+: >"${FAKE_ROOT}/state/proxy-fail"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "the first run stops before publication"
+python3 - "${INSTALLER_HUB_ROOT}/var/lib/canterlot/ops" <<'PY'
+import glob, json, sys
+paths = glob.glob(sys.argv[1] + "/*.json")
+path = next(p for p in paths if json.load(open(p, encoding="utf-8")).get("kind") == "Adopt")
+record = json.load(open(path, encoding="utf-8"))
+record["details"]["tables"] = 999
+json.dump(record, open(path, "w", encoding="utf-8"))
+PY
+before="$(hub_calls | wc -l)"
+run_release ship "${RVER}" --continue
+assert_eq "$(rres published)" "no" "nothing is published from a changed baseline"
+assert_eq "$(hub_calls | wc -l)" "${before}" "no update is dispatched again"
+assert_contains "${RDIR}/installer-live-${RVER}.log" "changed since the preflight" "the log names the changed record"
+rm -f "${FAKE_ROOT}/state/proxy-fail"
+teardown_case
+case_end
+
 case_begin "a changed payload after the pin blocks publication"
 setup_installer changed-payload
 : >"${FAKE_ROOT}/state/proxy-fail"
