@@ -66,7 +66,12 @@ def labels(image):
 
 if role == "docker":
     if argv[:1] == ["info"]:
-        print(os.environ.get("FAKE_DAEMON_ID", state["daemon"]))
+        if os.environ.get("FAKE_DAEMON_EMPTY") == "1":
+            sys.exit(0)
+        if os.environ.get("FAKE_DAEMON_UUID") == "1":
+            print("12345678-1234-4234-8234-123456789abc")
+        else:
+            print(os.environ.get("FAKE_DAEMON_ID", state["daemon"]))
         sys.exit(0)
     if argv[:1] == ["version"]:
         print(json.dumps({"Server": {"Version": "29.10.1", "ApiVersion": "1.57"}}))
@@ -83,9 +88,19 @@ if role == "docker":
             print(json.dumps({"Id": item, "Config": {"Labels": labels(item)}}))
         sys.exit(0)
     if argv[:1] == ["save"]:
+        if os.environ.get("FAKE_SAVE_BROKEN") == "1":
+            sys.stdout.buffer.write(b"not a tar archive")
+            sys.exit(0)
         ids = [item for item in argv[1:] if item.startswith("sha256:")]
         manifest = []
+        index = {"schemaVersion": 2,
+                 "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": []}
         with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tar:
+            if os.environ.get("FAKE_SAVE_LARGE") == "1":
+                blob = b"x" * (4 * 1024 * 1024)
+                big = tarfile.TarInfo("blobs/sha256/big")
+                big.size = len(blob)
+                tar.addfile(big, io.BytesIO(blob))
             for item in ids:
                 digest = item.split(":", 1)[1]
                 body = b"config-" + digest.encode()
@@ -99,10 +114,24 @@ if role == "docker":
                 manifest.append({"Config": "blobs/sha256/" + digest,
                                  "RepoTags": ["canterlot-aio:" + digest[:6]],
                                  "Layers": ["blobs/sha256/layer-" + digest[:8]]})
+                index["manifests"].append({
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": "sha256:" + digest, "size": len(body),
+                    "annotations": {
+                        "org.opencontainers.image.ref.name": "canterlot-aio:" + digest[:6],
+                        "io.containerd.image.name": "docker.io/canterlot-aio:" + digest[:6],
+                        "org.opencontainers.image.title": "canterlot"}})
             text = json.dumps(manifest).encode()
             info = tarfile.TarInfo("manifest.json")
             info.size = len(text)
             tar.addfile(info, io.BytesIO(text))
+            legacy = {item.split(":", 1)[1][:12] + ":canterlot-aio": "latest" for item in ids}
+            for name, value in (("index.json", index), ("repositories", legacy),
+                                ("oci-layout", {"imageLayoutVersion": "1.0.0"})):
+                body = json.dumps(value).encode()
+                entry = tarfile.TarInfo(name)
+                entry.size = len(body)
+                tar.addfile(entry, io.BytesIO(body))
         sys.exit(0)
     if argv[:1] == ["run"]:
         log = os.environ.get("FAKE_DOCKER_RUN_LOG")
@@ -129,10 +158,14 @@ if role == "ssh":
         rest = argv[index + 1:]
         break
     command = " ".join(rest)
+    log = os.environ.get("FAKE_SSH_LOG")
+    if log:
+        with open(log, "a") as handle:
+            handle.write(command + "\n")
     if command.startswith("docker info"):
         print(os.environ.get("FAKE_REMOTE_DAEMON", state["daemon"]))
         sys.exit(0)
-    if "docker load" in command:
+    if command.startswith("docker image load"):
         if os.environ.get("FAKE_SSH_FAIL_LOAD") == "1":
             print("load refused", file=sys.stderr)
             sys.exit(1)
@@ -189,15 +222,24 @@ for index, item in enumerate(args):
     if item == "--case":
         selected.append(args[index + 1])
 mode = os.environ.get("FAKE_E2E_MODE", "ok")
+jobs = int(option("--jobs")) if "--jobs" in sys.argv[1:] else 1
 details = {"migration": True, "from_schema": 180, "to_schema": 181}
 if mode == "na_good":
     details = {"migration": False, "from_schema": 180, "to_schema": 180}
+if mode == "na_missing":
+    details = {"migration": False}
+if mode == "na_bool":
+    details = {"migration": False, "from_schema": True, "to_schema": True}
+if mode == "na_string":
+    details = {"migration": False, "from_schema": "180", "to_schema": "180"}
+if mode == "na_zero":
+    details = {"migration": False, "from_schema": 0, "to_schema": 0}
 cases = []
 for name in selected:
     entry = {"name": name, "status": "passed", "duration_seconds": 0.0}
     if name in ("update_between_releases", "update_retry_after_failure"):
         entry["details"] = dict(details)
-    if name == "update_retry_after_failure" and mode in ("na_good", "na_bad"):
+    if name == "update_retry_after_failure" and mode.startswith("na_"):
         entry = {"name": name, "status": "not_applicable",
                  "reason": "no migration to fail", "duration_seconds": 0.0,
                  "details": dict(details)}
@@ -223,6 +265,9 @@ path.write_text(json.dumps(report, indent=1) + "\n")
 if mode == "ownership":
     (path.parent / (path.name + ".ownership.json")).write_text(
         json.dumps({"ok": False, "leftovers": ["compose-project"]}) + "\n")
+elif jobs > 1 and os.environ.get("FAKE_E2E_NO_OWNERSHIP") != "1":
+    (path.parent / (path.name + ".ownership.json")).write_text(
+        json.dumps({"ok": True, "resources": []}) + "\n")
 raise SystemExit(0 if report["ok"] else 1)
 '''
 
@@ -363,13 +408,14 @@ class Fixture:
 
     def run_part(self, input_path: Path, part: str, *, job: str | None = None,
                  daemon: str = HELPER_DAEMON, extra: dict | None = None,
-                 path: str | None = None) -> tuple[str, Path, subprocess.CompletedProcess]:
+                 path: str | None = None,
+                 jobs: int = 2) -> tuple[str, Path, subprocess.CompletedProcess]:
         job, directory = self.job(job)
         raw = input_path.read_bytes()
         encoded = base64.b64encode(raw).decode()
         result = self.run_runner(
             ["run", "--input-b64", encoded, "--input-sha256",
-             hashlib.sha256(raw).hexdigest(), "--part", part, "--jobs", "2"],
+             hashlib.sha256(raw).hexdigest(), "--part", part, "--jobs", str(jobs)],
             cwd=directory, daemon=daemon, extra=extra, path=path, script_root=directory)
         return job, directory, result
 
@@ -595,8 +641,23 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse((directory / ".compose-out").exists())
         self.setUp_state()
         changed = json.loads(self.fixture.docker_state.read_text())
-        changed["images"][PREVIOUS["hub"]["id"]]["labels"][
-            "org.opencontainers.image.version"] = "2.0.0"
+        changed["images"][CANDIDATE["worker"]["id"]]["labels"][
+            "org.opencontainers.image.revision"] = "b" * 40
+        self.fixture.docker_state.write_text(json.dumps(changed))
+        _job, _directory, run = self.fixture.run_part(path, "core")
+        self.refuses(run, "a wrongly revisioned image", "revision")
+        self.setUp_state()
+        changed = json.loads(self.fixture.docker_state.read_text())
+        changed["images"][PREVIOUS["worker"]["id"]]["labels"][
+            "org.opencontainers.image.version"] = "1.72.0"
+        self.fixture.docker_state.write_text(json.dumps(changed))
+        _job, _directory, run = self.fixture.run_part(path, "core")
+        self.refuses(run, "contradictory previous labels", "version labels differ")
+        self.setUp_state()
+        changed = json.loads(self.fixture.docker_state.read_text())
+        for name in NAMES:
+            changed["images"][PREVIOUS[name]["id"]]["labels"][
+                "org.opencontainers.image.version"] = "2.0.0"
         self.fixture.docker_state.write_text(json.dumps(changed))
         _job, _directory, run = self.fixture.run_part(path, "core")
         self.refuses(run, "a newer previous release", "not older")
@@ -622,23 +683,63 @@ class RunnerTests(unittest.TestCase):
     def test_transfer_strips_tags_and_verifies_exact_ids(self) -> None:
         path, result = self.fixture.input()
         self.ok(result, "input")
+        log = self.fixture.state / "ssh.log"
         done = self.fixture.run_runner(["transfer", "--input", str(path),
-                                        "--host", "runner-a"])
+                                        "--host", "runner-a"],
+                                       extra={"FAKE_SSH_LOG": str(log)})
         self.ok(done, "transfer")
         raw = self.fixture.ssh_tar.read_bytes()
         with tarfile.open(fileobj=__import__("io").BytesIO(raw), mode="r:") as tar:
             manifest = json.load(tar.extractfile("manifest.json"))
+            index = json.load(tar.extractfile("index.json"))
+            layout = json.load(tar.extractfile("oci-layout"))
+            self.assertNotIn("repositories", tar.getnames())
+        self.assertEqual(layout, {"imageLayoutVersion": "1.0.0"})
         self.assertTrue(manifest)
         for entry in manifest:
             self.assertIsNone(entry["RepoTags"])
         ids = {entry["Config"].rsplit("/", 1)[1] for entry in manifest}
         self.assertEqual(ids, {entry["id"].split(":", 1)[1]
                                for entry in list(CANDIDATE.values()) + list(PREVIOUS.values())})
-        # Теги исходных образов не должны попасть в поток: иначе загрузка их переназначит.
+        # Дескрипторы OCI не должны возвращать теги или имена ссылок при загрузке.
+        self.assertEqual({entry["digest"].split(":", 1)[1] for entry in index["manifests"]}, ids)
+        for entry in index["manifests"]:
+            annotations = entry.get("annotations") or {}
+            self.assertNotIn("org.opencontainers.image.ref.name", annotations)
+            self.assertNotIn("io.containerd.image.name", annotations)
+            self.assertEqual(annotations.get("org.opencontainers.image.title"), "canterlot")
         for digest in ids:
             self.assertNotIn(b"canterlot-aio:" + digest[:6].encode(), raw)
         loaded = json.loads(self.fixture.ssh_state.read_text())
         self.assertEqual(len(loaded), 10)
+        commands = log.read_text().splitlines()
+        loads = [line for line in commands if "image load" in line]
+        self.assertEqual(loads, ["docker image load"])
+        self.assertNotIn("-i", loads[0].split())
+
+    def test_transfer_reaps_a_broken_stream_without_hanging(self) -> None:
+        path, result = self.fixture.input()
+        self.ok(result, "input")
+        failed = self.fixture.run_runner(
+            ["transfer", "--input", str(path), "--host", "runner-a"],
+            extra={"FAKE_SSH_FAIL_LOAD": "1", "FAKE_SAVE_LARGE": "1"})
+        self.refuses(failed, "a broken load", "docker image load")
+        broken = self.fixture.run_runner(
+            ["transfer", "--input", str(path), "--host", "runner-a"],
+            extra={"FAKE_SAVE_BROKEN": "1"})
+        self.refuses(broken, "a malformed archive", "docker image load")
+
+    def test_probe_docker_accepts_uuid_and_refuses_empty(self) -> None:
+        path, result = self.fixture.input()
+        self.ok(result, "input")
+        _job, directory, run = self.fixture.run_part(
+            path, "core", extra={"FAKE_DAEMON_UUID": "1"})
+        self.ok(run, "a UUID daemon id")
+        part = json.loads((directory / ".compose-out/part.json").read_text())
+        self.assertEqual(part["docker"]["id"], "12345678-1234-4234-8234-123456789abc")
+        _job, _directory, run = self.fixture.run_part(
+            path, "core", extra={"FAKE_DAEMON_EMPTY": "1"})
+        self.refuses(run, "an empty daemon id", "no daemon id")
 
     def test_transfer_refusals(self) -> None:
         path, result = self.fixture.input()
@@ -655,7 +756,7 @@ class RunnerTests(unittest.TestCase):
         self.refuses(alias, "an option as host", "plain SSH alias")
         failed = self.fixture.run_runner(["transfer", "--input", str(path), "--host", "runner-a"],
                                          extra={"FAKE_SSH_FAIL_LOAD": "1"})
-        self.refuses(failed, "a failed load", "docker load")
+        self.refuses(failed, "a failed load", "docker image load")
         dropped = self.fixture.run_runner(["transfer", "--input", str(path), "--host", "runner-a"],
                                           extra={"FAKE_SSH_DROP_ONE": "1"})
         self.refuses(dropped, "a missing destination image", "first missing")
@@ -693,6 +794,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual([entry["name"] for entry in summary["cases"]], MATRIX)
         self.assertEqual(summary["jobs"]["core"]["daemon"], RUNNER_DAEMON)
         self.assertEqual(summary["jobs"]["updater"]["daemon"], HELPER_DAEMON)
+        self.assertRegex(summary["jobs"]["core"]["ownership_sha256"], r"^[0-9a-f]{64}$")
         self.assertNotIn(str(self.base), first.read_text())
 
     def test_verify_all_mode(self) -> None:
@@ -791,20 +893,32 @@ class RunnerTests(unittest.TestCase):
 
     def test_verify_rejects_ownership_failure_symlink_and_mismatches(self) -> None:
         path, core, updater = self.split()
-        collected = self.fixture.worker_state / "job-outputs" / core / ".compose-out"
         target = self.fixture.work / "verified.json"
-        (collected / "report.json.ownership.json").write_text('{"ok": false}\n')
+        collected = self.fixture.worker_state / "job-outputs" / core / ".compose-out"
+        ownership = collected / "report.json.ownership.json"
+        ownership.write_text('{"ok": true, "resources": ["changed"]}\n')
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "a changed ownership report", "changed after the run")
+        self.restore(core)
+        collected = self.fixture.worker_state / "job-outputs" / core / ".compose-out"
+        ownership = collected / "report.json.ownership.json"
+        data = b'{"cleaned": false}\n'
+        ownership.write_bytes(data)
+        part_path = collected / "part.json"
+        part = json.loads(part_path.read_text())
+        part["ownership"]["sha256"] = hashlib.sha256(data).hexdigest()
+        part_path.write_text(json.dumps(part, indent=1) + "\n")
         self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
                      "a failed cleanup", "cleanup")
-        (collected / "report.json.ownership.json").unlink()
+        self.restore(core)
+        collected = self.fixture.worker_state / "job-outputs" / core / ".compose-out"
         report = collected / "report.json"
         holder = collected / "report.real"
         report.rename(holder)
         report.symlink_to(holder)
         self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
                      "a symlinked report", "symlink")
-        report.unlink()
-        holder.rename(report)
+        self.restore(core)
         self.refuses(self.fixture.verify(path, target, core=core, updater=core),
                      "a part in the wrong job", "expected 'updater'")
         self.refuses(self.fixture.verify(path, target, core=core),
@@ -820,6 +934,80 @@ class RunnerTests(unittest.TestCase):
                      "a release input with the rehearsal flag", "--rehearsal")
         self.refuses(self.fixture.verify(path, path, core=core, updater=updater),
                      "a summary over the input", "overwrite the input")
+
+    def test_verify_rejects_malformed_not_applicable(self) -> None:
+        for mode in ("na_missing", "na_bool", "na_string", "na_zero"):
+            path, core, updater = self.split(mode=mode)
+            result = self.fixture.verify(path, self.fixture.work / f"{mode}.json",
+                                         core=core, updater=updater)
+            self.refuses(result, f"a malformed {mode}", "equal positive")
+
+    def test_verify_requires_and_rechecks_ownership(self) -> None:
+        path, result = self.fixture.input()
+        self.ok(result, "input")
+        job, directory, run = self.fixture.run_part(path, "all")
+        self.ok(run, "parallel run")
+        part = json.loads((directory / ".compose-out/part.json").read_text())
+        self.assertEqual(part["ownership"]["path"], "report.json.ownership.json")
+        self.fixture.collect(job, directory)
+        out = self.fixture.work / "verified.json"
+        self.ok(self.fixture.verify(path, out, core=job), "parallel verify")
+        # Отчёт уборки без привязки в part.json не принимается, даже если файл есть.
+        collected = self.fixture.worker_state / "job-outputs" / job / ".compose-out"
+        part_path = collected / "part.json"
+        part = json.loads(part_path.read_text())
+        part["ownership"] = None
+        part_path.write_text(json.dumps(part, indent=1) + "\n")
+        self.refuses(self.fixture.verify(path, out, core=job),
+                     "an unbound ownership file", "ownership")
+        self.restore(job)
+        no_owner, _directory, run = self.fixture.run_part(
+            path, "all", extra={"FAKE_E2E_NO_OWNERSHIP": "1"})
+        self.assertNotEqual(run.returncode, 0)
+        missing_part = json.loads((self.base / "jobs/personal" / no_owner /
+                                   ".compose-out/part.json").read_text())
+        self.assertIsNone(missing_part["ownership"])
+        single, single_dir, run = self.fixture.run_part(path, "all", jobs=1)
+        self.ok(run, "single job run")
+        single_part = json.loads((single_dir / ".compose-out/part.json").read_text())
+        self.assertIsNone(single_part["ownership"])
+        self.fixture.collect(single, single_dir)
+        self.ok(self.fixture.verify(path, self.fixture.work / "single.json", core=single),
+                "single job verify")
+
+    def test_verify_compares_the_previous_release_of_both_parts(self) -> None:
+        path, core, updater = self.split()
+        part_path = (self.fixture.worker_state / "job-outputs" / updater /
+                     ".compose-out/part.json")
+        part = json.loads(part_path.read_text())
+        part["previous_version"] = "1.70.0"
+        part_path.write_text(json.dumps(part, indent=1) + "\n")
+        result = self.fixture.verify(path, self.fixture.work / "verified.json",
+                                     core=core, updater=updater)
+        self.refuses(result, "different previous releases", "different previous releases")
+
+    def test_verify_rejects_a_changed_case_list(self) -> None:
+        path, core, updater = self.split()
+        payload = json.loads(path.read_text())
+        payload["matrix"][0], payload["matrix"][1] = payload["matrix"][1], payload["matrix"][0]
+        path.write_text(json.dumps(payload, separators=(",", ":")) + "\n")
+        result = self.fixture.verify(path, self.fixture.work / "verified.json",
+                                     core=core, updater=updater)
+        self.refuses(result, "a changed case list", "lists other cases")
+
+    def test_run_refuses_keep_and_unknown_e2e_overrides(self) -> None:
+        path, result = self.fixture.input()
+        self.ok(result, "input")
+        for extra in ({"E2E_KEEP": "1"}, {"E2E_TEST_OVERRIDE": "1"},
+                      {"CANTERLOT_E2E_UNKNOWN": "1"}):
+            _job, _directory, run = self.fixture.run_part(path, "core", extra=extra)
+            self.refuses(run, f"a test override {sorted(extra)}", "test seam")
+        _job, directory, run = self.fixture.run_part(path, "core",
+                                                     extra={"E2E_TRACE": "1"})
+        self.ok(run, "tracing")
+        part = json.loads((directory / ".compose-out/part.json").read_text())
+        self.assertEqual(part["environment"],
+                         {"docker_api_version_set": False, "seams": []})
 
     def test_verify_rejects_same_daemon_split(self) -> None:
         path, core, updater = self.split(daemon_core=HELPER_DAEMON,

@@ -64,8 +64,8 @@ INPUT_KEYS = {"format", "kind", "sha", "version", "prepare_id", "rehearsal", "ma
               "images", "previous_images"}
 PART_KEYS = {"format", "kind", "job", "input_sha256", "sha", "version", "part", "jobs",
              "rehearsal", "matrix", "checkout", "images", "docker", "speech", "environment",
-             "previous_version", "report", "started_at", "finished_at", "duration_seconds",
-             "exit_code", "temp_clean"}
+             "previous_version", "report", "ownership", "started_at", "finished_at",
+             "duration_seconds", "exit_code", "temp_clean"}
 
 
 class Problem(Exception):
@@ -399,22 +399,18 @@ def job_identity(cwd: Path) -> tuple[str, int, str]:
 def probe_docker() -> dict:
     if os.environ.get("DOCKER_API_VERSION"):
         refuse("DOCKER_API_VERSION is set; the runner never overrides the Docker API version")
-    daemon = command(["docker", "info", "--format", "{{.ID}}"]).stdout.strip()
-    if not DAEMON_RE.fullmatch(daemon):
-        refuse("docker info returned no daemon id")
+    daemon = docker_daemon_id()
     try:
         server = json.loads(command(["docker", "version", "--format",
                                      "{{json .}}"]).stdout).get("Server") or {}
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, AttributeError):
         refuse("docker version returned unreadable JSON")
     server_version = server.get("Version")
     api_version = server.get("ApiVersion")
     if not isinstance(server_version, str) or not server_version \
             or not isinstance(api_version, str) or not api_version:
         refuse("docker version returned no server version or API version")
-    compose = command(["docker", "compose", "version", "--short"]).stdout.strip()
-    if not compose:
-        refuse("docker compose version printed nothing")
+    compose = compose_version()
     return {"id": daemon, "server_version": server_version, "api_version": api_version,
             "compose_version": compose}
 
@@ -459,6 +455,17 @@ def verify_images(payload: dict, *, labels: bool) -> tuple[dict, dict, str]:
     previous_version = image_labels(objects[previous["hub"]["id"]]).get(
         "org.opencontainers.image.version")
     require_version(previous_version, "the previous release image version")
+    seen_versions = {previous_version}
+    for name in IMAGES:
+        found = image_labels(objects[previous[name]["id"]]).get(
+            "org.opencontainers.image.version")
+        if found is None:
+            continue
+        require_version(found, f"the previous {name} image version")
+        seen_versions.add(found)
+    if len(seen_versions) != 1:
+        refuse("the previous release image version labels differ: "
+               + ", ".join(sorted(seen_versions)))
     if version_key(previous_version) >= version_key(payload["version"]):
         refuse(f"the previous release {previous_version} is not older than "
                f"{payload['version']}")
@@ -470,9 +477,9 @@ def verify_images(payload: dict, *, labels: bool) -> tuple[dict, dict, str]:
                 refuse(f"the candidate {name} image version label is {found!r}, "
                        f"the checkout is {payload['version']}")
             revision = image_labels(entry).get("org.opencontainers.image.revision")
-            if revision and revision != payload["sha"]:
-                refuse(f"the candidate {name} image revision {revision} is not "
-                       f"{payload['sha']}")
+            if revision != payload["sha"]:
+                refuse(f"the candidate {name} image revision is {revision!r}, "
+                       f"the checkout is {payload['sha']}")
     return candidate, previous, previous_version
 
 
@@ -502,12 +509,44 @@ def prepare_speech(temp: Path) -> tuple[dict, dict]:
 
 def seam_environment() -> list[str]:
     """Известные швы тестов: их наличие в среде задачи делает результат непригодным."""
+    allowed_e2e = {"E2E_TRACE", "E2E_NPM_CACHE"}
+    allowed_runner = {"CANTERLOT_E2E_ESPEAK_IMAGE", "CANTERLOT_E2E_SPEECH_MODEL_REPO"}
     found = []
     for name in sorted(os.environ):
-        if name in ("E2E_SEAM", "CANTERLOT_E2E_SEAM", "CANTERLOT_E2E_TEST_SEAM") \
-                or name.startswith("CANTERLOT_GATE_"):
+        if name.startswith("CANTERLOT_GATE_"):
+            found.append(name)
+        elif name.startswith("CANTERLOT_E2E_") and name not in allowed_runner:
+            found.append(name)
+        elif name.startswith("E2E_") and name not in allowed_e2e:
             found.append(name)
     return found
+
+
+def docker_daemon_id() -> str:
+    answer = command(["docker", "info", "--format", "{{.ID}}"]).stdout.strip()
+    if DAEMON_RE.fullmatch(answer):
+        return answer
+    try:
+        document = json.loads(command(["docker", "info", "--format", "{{json .}}"]).stdout)
+    except (json.JSONDecodeError, Problem):
+        document = {}
+    answer = document.get("ID") if isinstance(document, dict) else None
+    if isinstance(answer, str) and DAEMON_RE.fullmatch(answer):
+        return answer
+    refuse("docker info returned no daemon id")
+
+
+def compose_version() -> str:
+    done = command(["docker", "compose", "version", "--short"], check=False)
+    answer = done.stdout.strip()
+    if done.returncode == 0 and answer:
+        return answer
+    done = command(["docker", "compose", "version"], check=False)
+    text = (done.stdout + done.stderr).strip()
+    match = re.search(r"\b([0-9]+\.[0-9]+\.[0-9]+)\b", text)
+    if done.returncode != 0 or not match:
+        refuse("docker compose version is not available")
+    return match.group(1)
 
 
 # --- проверка отчёта ---
@@ -554,16 +593,22 @@ def check_not_applicable(cases: list[dict]) -> dict | None:
     if retry.get("status") != "not_applicable":
         return None
     update = by_name["update_between_releases"]
-    details = update.get("details") if isinstance(update.get("details"), dict) else {}
-    if update.get("status") != "passed" or details.get("migration") is not False \
-            or details.get("from_schema") != details.get("to_schema"):
-        refuse("update_retry_after_failure is not_applicable without a confirmed "
+    details = update.get("details")
+    if update.get("status") != "passed" or not isinstance(details, dict) \
+            or details.get("migration") is not False:
+        refuse("update_retry_after_failure is not_applicable without a passed "
                "no-migration update_between_releases", 1)
+    from_schema = details.get("from_schema")
+    to_schema = details.get("to_schema")
+    if type(from_schema) is not int or type(to_schema) is not int \
+            or from_schema <= 0 or to_schema <= 0 or from_schema != to_schema:
+        refuse("update_retry_after_failure is not_applicable without equal positive "
+               "schema numbers in update_between_releases", 1)
     return {"name": "update_retry_after_failure", "reason": retry["reason"],
             "justified_by": {"case": "update_between_releases",
                              "migration": False,
-                             "from_schema": details.get("from_schema"),
-                             "to_schema": details.get("to_schema")}}
+                             "from_schema": from_schema,
+                             "to_schema": to_schema}}
 
 
 def check_ownership(data: bytes | None) -> str | None:
@@ -604,7 +649,7 @@ def part_evidence(payload: dict, selected: list[str], job: str, attempt: int,
                        "after": {}},
             "docker": docker, "speech": speech, "environment": environment,
             "previous_version": previous_version,
-            "report": None, "started_at": utcnow(), "finished_at": utcnow(),
+            "report": None, "ownership": None, "started_at": utcnow(), "finished_at": utcnow(),
             "duration_seconds": 0.0, "exit_code": 1, "temp_clean": True}
 
 
@@ -737,14 +782,26 @@ def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
     if sha256_bytes(report_bytes) != report_info["sha256"]:
         refuse(f"the report of job {job} changed after the run")
     cases = check_report(report_bytes, payload, selected)
-    ownership_path = collected / (report_info["path"] + ".ownership.json")
+    ownership_info = part["ownership"]
+    ownership_path = collected / "report.json.ownership.json"
     ownership = None
-    if ownership_path.exists() or ownership_path.is_symlink():
+    if ownership_info is None:
+        if part["jobs"] > 1:
+            refuse(f"job {job} ran with --jobs > 1 without an ownership report")
+        if ownership_path.exists() or ownership_path.is_symlink():
+            refuse(f"job {job} has an ownership report that part.json does not bind")
+    else:
+        if not isinstance(ownership_info, dict) \
+                or set(ownership_info) != {"path", "sha256"} \
+                or ownership_info["path"] != "report.json.ownership.json":
+            refuse(f"job {job} did not name its ownership report")
         if ownership_path.is_symlink():
             refuse(f"the ownership report of job {job} is a symlink")
         ownership = check_ownership(read_bytes(ownership_path, MAX_OWNERSHIP,
                                                f"the ownership report of job {job}",
                                                nofollow=True))
+        if ownership != ownership_info["sha256"]:
+            refuse(f"the ownership report of job {job} changed after the run")
     evidence = {"uuid": job, "attempt": attempt, "dir": job_info["dir"],
                 "part": expected_part, "daemon": docker["id"],
                 "docker": {key: docker[key] for key in ("server_version", "api_version",
@@ -799,6 +856,77 @@ def cmd_encode(args) -> int:
     return 0
 
 
+class StreamFailure(Exception):
+    """Поток образов не разобрался; после этого оба процесса всё равно надо погасить."""
+
+
+def scrub_ref_annotations(value) -> None:
+    """Убрать из OCI index имена ссылок: загрузка не должна вернуть теги по ним."""
+    if isinstance(value, dict):
+        for key, item in list(value.items()):
+            if key == "annotations" and isinstance(item, dict):
+                for name in list(item):
+                    if name in ("org.opencontainers.image.ref.name",
+                                "io.containerd.image.name",
+                                "io.containerd.image.ref.name") \
+                            or name.endswith(".ref.name"):
+                        del item[name]
+                if not item:
+                    del value[key]
+            else:
+                scrub_ref_annotations(item)
+    elif isinstance(value, list):
+        for item in value:
+            scrub_ref_annotations(item)
+
+
+def close_quietly(stream) -> None:
+    if stream is not None:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def reap(process: subprocess.Popen) -> int:
+    """Дождаться процесса, но не ждать вечно процесс, застрявший на закрытом канале."""
+    try:
+        return process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            return process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            return -9
+
+
+def add_json_member(archive: tarfile.TarFile, name: str, value) -> None:
+    data = json.dumps(value, separators=(",", ":")).encode()
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    info.mtime = int(datetime.datetime.now(datetime.UTC).timestamp())
+    archive.addfile(info, io.BytesIO(data))
+
+
+def remote_daemon_id(host: str) -> str:
+    answer = command(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host,
+                      "docker info --format {{.ID}}"], timeout=60,
+                     check=False).stdout.strip()
+    if DAEMON_RE.fullmatch(answer):
+        return answer
+    answer = command(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host,
+                      "docker info --format {{json .}}"], timeout=60,
+                     check=False).stdout.strip()
+    try:
+        document = json.loads(answer)
+    except json.JSONDecodeError:
+        document = {}
+    answer = document.get("ID") if isinstance(document, dict) else None
+    if isinstance(answer, str) and DAEMON_RE.fullmatch(answer):
+        return answer
+    refuse("the destination daemon returned no id; is Docker reachable there?")
+
+
 def cmd_transfer(args) -> int:
     if os.environ.get("DOCKER_API_VERSION"):
         refuse("DOCKER_API_VERSION is set; the runner never overrides the Docker API version")
@@ -806,16 +934,11 @@ def cmd_transfer(args) -> int:
     host = args.host
     if not HOST_RE.fullmatch(host):
         refuse("--host must be a plain SSH alias from the operator configuration")
-    local = command(["docker", "info", "--format", "{{.ID}}"]).stdout.strip()
-    if not DAEMON_RE.fullmatch(local):
-        refuse("cannot read the local Docker daemon id")
+    local = docker_daemon_id()
     probe = command(["ssh", "-G", host], timeout=15, check=False)
     if probe.returncode != 0 or not re.search(r"(?m)^hostname ", probe.stdout):
         refuse(f"ssh alias {host} is not configured")
-    remote = command(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host,
-                      "docker info --format {{.ID}}"], timeout=60).stdout.strip()
-    if not DAEMON_RE.fullmatch(remote):
-        refuse("the destination daemon returned no id; is Docker reachable there?")
+    remote = remote_daemon_id(host)
     if remote == local:
         refuse("the destination daemon is the local one; split parts must use different "
                "Docker daemons")
@@ -829,51 +952,55 @@ def cmd_transfer(args) -> int:
     save_errors = tempfile.TemporaryFile()
     save = subprocess.Popen(["docker", "save", *ids], stdout=subprocess.PIPE,
                             stderr=save_errors)
-    load_command = shlex.join(["docker", "load", "-i", "-"])
+    # Docker 29.9.3 не понимает `-i -`: образы приходят на stdin самой команды.
+    load_command = shlex.join(["docker", "image", "load"])
     load = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host,
                              load_command], stdin=subprocess.PIPE)
     failure = None
-    held = None
+    held = {}
     try:
         with tarfile.open(fileobj=load.stdin, mode="w|") as out:
             with tarfile.open(fileobj=save.stdout, mode="r|") as source:
                 for member in source:
-                    if member.name in ("manifest.json", "repositories"):
-                        if member.name == "manifest.json":
-                            held = source.extractfile(member).read()
+                    if member.name in ("manifest.json", "index.json", "repositories"):
+                        if member.name != "repositories":
+                            held[member.name] = source.extractfile(member).read()
                         continue
                     body = source.extractfile(member)
                     out.addfile(member, body)
-            if held is None:
-                refuse("docker save produced no manifest", 1)
-            manifest = json.loads(held)
+            if "manifest.json" not in held:
+                raise StreamFailure("docker save produced no manifest")
+            manifest = json.loads(held["manifest.json"])
             if not isinstance(manifest, list):
-                refuse("docker save produced an unexpected manifest", 1)
+                raise StreamFailure("docker save produced an unexpected manifest")
             for entry in manifest:
                 if not isinstance(entry, dict):
-                    refuse("docker save produced an unexpected manifest", 1)
+                    raise StreamFailure("docker save produced an unexpected manifest")
                 # Загрузка по id не должна вернуть теги: чужой тег на той стороне
                 # переназначился бы на этот образ.
                 entry["RepoTags"] = None
-            data = json.dumps(manifest, separators=(",", ":")).encode()
-            info = tarfile.TarInfo("manifest.json")
-            info.size = len(data)
-            info.mtime = int(datetime.datetime.now(datetime.UTC).timestamp())
-            out.addfile(info, io.BytesIO(data))
-    except (BrokenPipeError, OSError, tarfile.TarError) as error:
+            add_json_member(out, "manifest.json", manifest)
+            if "index.json" in held:
+                index = json.loads(held["index.json"])
+                if not isinstance(index, dict):
+                    raise StreamFailure("docker save produced an unexpected OCI index")
+                scrub_ref_annotations(index)
+                add_json_member(out, "index.json", index)
+    except (BrokenPipeError, OSError, tarfile.TarError, StreamFailure,
+            json.JSONDecodeError) as error:
         failure = f"the image stream broke: {error}"
     finally:
-        try:
-            load.stdin.close()
-        except OSError:
-            pass
-        save_code = save.wait()
-        load_code = load.wait()
+        # Закрыть оба конца до ожидания: иначе docker save может остаться на полном
+        # канале, а docker load — на недочитанном stdin, и wait() повиснет.
+        close_quietly(load.stdin)
+        close_quietly(save.stdout)
+        save_code = reap(save)
+        load_code = reap(load)
     save_errors.seek(0)
     save_err = save_errors.read().decode(errors="replace").strip()
     save_errors.close()
     if load_code != 0:
-        refuse(f"docker load on {host} failed with {load_code}", 1)
+        refuse(f"docker image load on {host} failed with {load_code}", 1)
     if save_code != 0:
         refuse(f"docker save failed: {save_err.splitlines()[0] if save_err else save_code}", 1)
     if failure:
@@ -1011,6 +1138,26 @@ def cmd_run(args) -> int:
         except Problem as error:
             print(f"compose-e2e runner: {error}", file=sys.stderr)
             code = code or 1
+    ownership_path = out / "report.json.ownership.json"
+    ownership_info = None
+    if ownership_path.exists() or ownership_path.is_symlink():
+        if ownership_path.is_symlink():
+            print("compose-e2e runner: the ownership report is a symlink", file=sys.stderr)
+            code = code or 1
+        else:
+            try:
+                ownership_bytes = read_bytes(ownership_path, MAX_OWNERSHIP,
+                                             "the ownership report", nofollow=True)
+                ownership_info = {"path": ownership_path.name,
+                                  "sha256": check_ownership(ownership_bytes)}
+            except Problem as error:
+                print(f"compose-e2e runner: {error}", file=sys.stderr)
+                code = code or 1
+    elif evidence["jobs"] > 1:
+        print("compose-e2e runner: --jobs > 1 produced no ownership report",
+              file=sys.stderr)
+        code = code or 1
+    evidence["ownership"] = ownership_info
     evidence["exit_code"] = 0 if code == 0 else (code or 1)
     write_atomic(out / "part.json",
                  json.dumps(evidence, indent=1, ensure_ascii=False).encode() + b"\n",
@@ -1042,6 +1189,9 @@ def cmd_verify(args) -> int:
     if payload["rehearsal"] is not flag:
         refuse("--rehearsal must match the input; a rehearsal never verifies a release run")
     check_clean_source(repo_root(), payload["sha"], None if flag else payload["version"])
+    matrix = case_list(repo_root())
+    if matrix != payload["matrix"]:
+        refuse("the checkout lists other cases than the input")
     outputs = outputs_root()
     cwd = Path.cwd()
     if args.updater_job:
@@ -1061,6 +1211,8 @@ def cmd_verify(args) -> int:
         if evidence[CORE]["daemon"] == evidence[UPDATER]["daemon"]:
             refuse("both parts ran on the same Docker daemon; the updater part belongs "
                    "to a compatible local daemon")
+        if evidence[CORE]["previous_version"] != evidence[UPDATER]["previous_version"]:
+            refuse("the parts ran different previous releases")
     order = {name: index for index, name in enumerate(payload["matrix"])}
     cases.sort(key=lambda entry: order[entry["name"]])
     names = [entry["name"] for entry in cases]
