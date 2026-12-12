@@ -52,6 +52,10 @@ log "static checks in the background: shellcheck, python syntax, pipe-lint (SIGP
 static_check shellcheck shellcheck scripts/check-proxy.sh scripts/release.sh scripts/publish-release.sh scripts/compose/release-assets.sh scripts/deploy/*.sh scripts/deploy/tests/*.sh scripts/deploy/tests/fake-bin/*
 static_check python-syntax python_syntax
 static_check pipe-lint python3 -I scripts/deploy/tests/pipe-lint.py
+# #78/#79: матрица compose и раздельный runner проверяются и в гейте, а не только в
+# check.sh при правках compose: их интерфейс — часть выпуска.
+static_check compose-list bash scripts/compose-e2e/test-list.sh
+static_check compose-runner python3 -B scripts/compose-e2e/test-runner.py
 
 log "lib unit checks (in a child bash: lib.sh sets -e and must not leak into this runner)"
 bash -c '
@@ -104,7 +108,7 @@ fi
 rm -rf "${pgroot}"
 log "fake pg_restore contract OK"
 
-ALL_SUITES="changed lint token fastpath fastcutover fastguards guardrails invariants site-env preflight stage retain verify dryrun rehearse rollback-db cutover cutover-signals cutover-guarantees geoip speech check-proxy release release-fast release-signals release-installer"
+ALL_SUITES="changed lint token fastpath fastcutover fastguards guardrails invariants site-env preflight stage retain verify dryrun rehearse rollback-db cutover cutover-signals cutover-guarantees geoip speech check-proxy release release-fast release-signals release-installer release-installer-window release-split"
 SUITES="${RUN_SUITES:-${ALL_SUITES}}"
 JOBS="${RUN_JOBS:-0}"
 log "suites: ${SUITES} (logs in ${RUN_LOG_DIR}, jobs ${JOBS:-all})"
