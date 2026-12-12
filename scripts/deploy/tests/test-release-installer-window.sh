@@ -58,6 +58,70 @@ with open(os.path.join(out, record["id"] + ".json"), "w", encoding="utf-8") as f
 PY
 }
 
+# Запись прежней операции воркера: стабильный снимок обязан её закрепить, а свежее
+# чтение — увидеть её исчезновение, а не старый наложенный файл.
+write_worker_record() {
+    local dir="$1"
+    mkdir -p "${dir}"
+    python3 - "${dir}" <<'PY'
+import datetime, json, os, sys
+out = sys.argv[1]
+now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+record = {
+    "id": "01900000-0000-7000-8000-000000000010",
+    "kind": "Update",
+    "target": "1.0.0",
+    "previous": None,
+    "db_identity": None,
+    "dump": None,
+    "phase": "done",
+    "traffic": "Admitted",
+    "history": [[now, "begin"], [now, "done"]],
+    "result": "Done",
+    "workers": [],
+    "details": {"migrations": [], "tables": 12, "reason": None, "warnings": [], "manual": [], "created_paths": [], "adopt": {}},
+}
+with open(os.path.join(out, record["id"] + ".json"), "w", encoding="utf-8") as file:
+    json.dump(record, file, indent=2)
+    file.write("\n")
+PY
+}
+
+# Прежняя успешная операция хаба: нужна, чтобы удаление одной записи во время PBS
+# оставляло читаемый набор, но меняло его отпечаток.
+write_hub_record() {
+    local dir="$1"
+    mkdir -p "${dir}"
+    python3 - "${dir}" "${INSTALLATION_ID}" "${RESTORE_ID}" "${OWNER_ID}" "${SYSTEM_ID}" "${DATABASE_OID}" <<'PY'
+import datetime, json, os, sys
+out, installation, restore, owner, system, oid = sys.argv[1:7]
+now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+record = {
+    "id": "01900000-0000-7000-8000-000000000011",
+    "kind": "Update",
+    "target": "1.0.0",
+    "previous": None,
+    "db_identity": {
+        "system_identifier": system,
+        "database_oid": int(oid),
+        "installation_id": installation,
+        "restore_generation": restore,
+        "owner_id": owner,
+    },
+    "dump": None,
+    "phase": "done",
+    "traffic": "Admitted",
+    "history": [[now, "begin"], [now, "done"]],
+    "result": "Done",
+    "workers": [],
+    "details": {"migrations": [], "tables": 12, "reason": None, "warnings": [], "manual": [], "created_paths": [], "adopt": {}},
+}
+with open(os.path.join(out, record["id"] + ".json"), "w", encoding="utf-8") as file:
+    json.dump(record, file, indent=2)
+    file.write("\n")
+PY
+}
+
 make_repo() {
     WORKDIR="${FAKE_ROOT}/repo"
     mkdir -p "${WORKDIR}/scripts/deploy" "${WORKDIR}/crates/canterlot-worker/tests/it"
@@ -131,7 +195,7 @@ make_site() {
     local hub="${INSTALLER_HUB_ROOT}" worker="${INSTALLER_WORKER_HOME}"
     local ops="${hub}/var/lib/canterlot/ops" rel="${hub}/opt/canterlot/hub/releases/1.0.0"
     mkdir -p "${hub}/etc/canterlot" "${hub}/etc/canterlot/manifest" "${hub}/usr/local/bin" \
-        "${hub}/opt/canterlot/ctl/1.0.0" "${rel}/bin" "${hub}/opt/canterlot/web/releases/1.0.0/_app" \
+        "${hub}/opt/canterlot/ctl/1.0.0" "${rel}/bin" "${hub}/opt/canterlot/web/releases/1.0.0/_app/immutable" \
         "${hub}/var/lib/canterlot/backups" "${hub}/var/lib/canterlot/postgres" \
         "${hub}/var/lib/canterlot/staging" "${ops}"
     cat >"${hub}/etc/canterlot/install.toml" <<EOF
@@ -163,14 +227,18 @@ EOF
     printf '<!doctype html>\n' >"${hub}/opt/canterlot/web/releases/1.0.0/200.html"
     printf '{"version":"111111111111"}\n' >"${hub}/opt/canterlot/web/releases/1.0.0/_app/version.json"
     printf '// old\n' >"${hub}/opt/canterlot/web/releases/1.0.0/_app/old.js"
+    printf '// old chunk\n' >"${hub}/opt/canterlot/web/releases/1.0.0/_app/immutable/old.js"
     ln -sfn releases/1.0.0 "${hub}/opt/canterlot/web/build"
+    # Установленная утилита — подмена canterlot: успешное обновление хаба пишет
+    # настоящую запись операции и раскладку, которую затем проверяет драйвер.
     cat >"${hub}/opt/canterlot/ctl/1.0.0/canterlot" <<SH
 #!/bin/sh
-echo fixture
+CANTERLOT_FAKE_ROLE=hub exec /bin/bash "${REPO_ROOT}/scripts/deploy/tests/fake-bin/canterlot" "\$@"
 SH
     chmod 0755 "${hub}/opt/canterlot/ctl/1.0.0/canterlot"
     ln -sfn "${hub}/opt/canterlot/ctl/1.0.0/canterlot" "${hub}/usr/local/bin/canterlot"
     write_adopt "${ops}"
+    write_hub_record "${ops}"
     printf '%s|%s|%s|%s|%s\n' "${SYSTEM_ID}" "${DATABASE_OID}" "${INSTALLATION_ID}" "${RESTORE_ID}" "${OWNER_ID}" \
         >"${FAKE_ROOT}/state/db-identity.txt"
     export INSTALLER_CTL_SHA256
@@ -179,6 +247,7 @@ SH
     mkdir -p "${worker}/.local/opt/canterlot/releases/111111111111/bin" \
         "${worker}/.local/opt/canterlot/releases/222222222222/bin" \
         "${worker}/.config/canterlot" "${worker}/.local/state/canterlot-ctl/ops"
+    write_worker_record "${worker}/.local/state/canterlot-ctl/ops"
     cp "${FAKE_WORKER_BIN}" "${worker}/.local/opt/canterlot/releases/111111111111/bin/canterlot-worker"
     cp "${FAKE_WORKER_BIN}" "${worker}/.local/opt/canterlot/releases/222222222222/bin/canterlot-worker"
     chmod 0755 "${worker}/.local/opt/canterlot/releases/111111111111/bin/canterlot-worker" \
@@ -528,6 +597,11 @@ prepare_window() {
     run_installer stage --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}"
 }
 
+run_hub_case() {
+    run_installer hub --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+        --origin "${ORIGIN}"
+}
+
 case_begin "window pins the current executions and the baseline set, then a repeat does not replace them"
 prepare_window window
 run_window_case
@@ -689,6 +763,145 @@ run_installer hub --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --
 assert_eq "${IRC}" "2" "hub refuses without window evidence"
 assert_contains "${FAKE_ROOT}/state/installer.out" "window" "the refusal names the missing window evidence"
 assert_eq "$(installer_calls | wc -l)" "0" "no update was dispatched"
+teardown_case
+case_end
+
+case_begin "a successful hub update is accepted only as exactly one expected operation"
+prepare_window hub-success
+run_window_case
+assert_eq "${IRC}" "0" "the window is pinned first"
+run_hub_case
+assert_eq "${IRC}" "0" "the hub update exits 0"
+assert_eq "$(installer_fact hub_update_exit)" "0" "the operation is recorded as successful"
+record="$(installer_fact hub_record)"
+[[ -n ${record} ]] && case_ok "the successful operation has a record id" || case_fail "no record id"
+assert_eq "$(readlink "${INSTALLER_HUB_ROOT}/opt/canterlot/hub/current")" "releases/${RVER}" "the hub current points at the target"
+assert_eq "$(installer_calls | wc -l)" "1" "the hub was updated once"
+# Вторая, незапрошенная операция после успеха — не «ещё одно доказательство».
+python3 - "${INSTALLER_HUB_ROOT}/var/lib/canterlot/ops" <<'PY'
+import glob, json, os, sys, uuid
+directory = sys.argv[1]
+path = sorted(glob.glob(os.path.join(directory, "*.json")))[-1]
+record = json.load(open(path, encoding="utf-8"))
+record["id"] = "019" + uuid.uuid4().hex[:29]
+with open(os.path.join(directory, record["id"] + ".json"), "w", encoding="utf-8") as file:
+    json.dump(record, file, indent=2)
+    file.write("\n")
+PY
+run_installer hub-verify --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+    --origin "${ORIGIN}"
+assert_eq "${IRC}" "1" "an unexpected extra operation is refused"
+assert_contains "${FAKE_ROOT}/state/installer.out" "expected exactly one new operation" "the refusal names the operation count"
+run_installer worker --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+    --origin "${ORIGIN}"
+assert_eq "${IRC}" "2" "the worker dispatch is refused before any update"
+assert_eq "$(installer_calls | grep -c '^canterlot worker ' || true)" "0" "no worker update was dispatched"
+teardown_case
+case_end
+
+case_begin "a manifest identity changed after the hub update is refused before the worker"
+prepare_window hub-manifest
+run_window_case
+assert_eq "${IRC}" "0" "the window is pinned first"
+run_hub_case
+assert_eq "${IRC}" "0" "the hub update exits 0"
+python3 - "${INSTALLER_HUB_ROOT}/etc/canterlot/manifest/installation.toml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+text = text.replace(
+    'installation_id = "00000000-0000-7000-8000-000000000001"',
+    'installation_id = "00000000-0000-7000-8000-0000000000fe"',
+)
+open(path, "w", encoding="utf-8").write(text)
+PY
+run_installer worker --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+    --origin "${ORIGIN}"
+assert_eq "${IRC}" "2" "a changed installation identity is refused"
+assert_eq "$(installer_calls | grep -c '^canterlot worker ' || true)" "0" "no worker update was dispatched"
+assert_contains "${FAKE_ROOT}/state/installer.out" "manifest" "the refusal names the manifest"
+teardown_case
+case_end
+
+case_begin "lost window proofs after the hub update are refused before the worker"
+prepare_window hub-window
+run_window_case
+assert_eq "${IRC}" "0" "the window is pinned first"
+run_hub_case
+assert_eq "${IRC}" "0" "the hub update exits 0"
+rm -f "${SESSION}/window.manifest" "${SESSION}/window.facts"
+run_installer worker --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+    --origin "${ORIGIN}"
+assert_eq "${IRC}" "2" "a missing window baseline is refused"
+assert_eq "$(installer_calls | grep -c '^canterlot worker ' || true)" "0" "no worker update was dispatched"
+assert_contains "${FAKE_ROOT}/state/installer.out" "window" "the refusal names the window evidence"
+run_installer worker-verify --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+    --origin "${ORIGIN}"
+assert_eq "${IRC}" "2" "the standalone worker verification refuses too"
+assert_contains "${FAKE_ROOT}/state/installer.out" "window" "the verification refusal names the window evidence"
+teardown_case
+case_end
+
+case_begin "an operation removed during PBS is not masked by the earlier fetch"
+for role in hub worker; do
+    prepare_window "pbs-drop-${role}"
+    run_window_case
+    assert_eq "${IRC}" "0" "the window is pinned first"
+    hook="${FAKE_ROOT}/state/drop-${role}-op.sh"
+    if [[ ${role} == hub ]]; then
+        cat >"${hook}" <<'SH'
+#!/usr/bin/env bash
+rm -f -- "${INSTALLER_HUB_ROOT}/var/lib/canterlot/ops/01900000-0000-7000-8000-000000000011.json"
+SH
+    else
+        cat >"${hook}" <<'SH'
+#!/usr/bin/env bash
+rm -f -- "${INSTALLER_WORKER_HOME}/.local/state/canterlot-ctl/ops/01900000-0000-7000-8000-000000000010.json"
+SH
+    fi
+    chmod 0755 "${hook}"
+    FAKE_SSH_AFTER_CMD=vzdump FAKE_SSH_AFTER_HOOK="${hook}" run_hub_case
+    assert_eq "${IRC}" "2" "${role}: the removed operation is refused"
+    assert_eq "$(installer_calls | wc -l)" "0" "${role}: no update was dispatched"
+    assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "${role}: the PBS step ran once"
+    assert_contains "${FAKE_ROOT}/state/installer.out" "${role} operation records changed" \
+        "${role}: the refusal names the drift"
+    teardown_case
+done
+case_end
+
+case_begin "a repeated post-hub disk check includes the worker destination"
+prepare_window hub-disk
+run_window_case
+assert_eq "${IRC}" "0" "the window is pinned first"
+run_hub_case
+assert_eq "${IRC}" "0" "the hub update exits 0"
+cat >"${FAKE_ROOT}/fake-bin/df" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+low=0
+for arg in "$@"; do
+    case "${arg}" in
+        -*) ;;
+        *) args+=("${arg}")
+           case "${arg}" in */.local/*) low=1 ;; esac ;;
+    esac
+done
+if [ "${low}" = "1" ] && [ -f "${FAKE_ROOT}/state/worker-disk-low" ]; then
+    printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+    for _ in "${args[@]}"; do printf '/dev/fake 100000 99000 1024 99%% /worker\n'; done
+    exit 0
+fi
+exec /bin/df "$@"
+SH
+chmod 0755 "${FAKE_ROOT}/fake-bin/df"
+: >"${FAKE_ROOT}/state/worker-disk-low"
+run_installer worker --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+    --origin "${ORIGIN}"
+assert_eq "${IRC}" "2" "a full worker destination is refused"
+assert_eq "$(installer_calls | grep -c '^canterlot worker ' || true)" "0" "no worker update was dispatched"
+assert_contains "${FAKE_ROOT}/state/installer.out" "free on the worker" "the refusal names the worker destination"
 teardown_case
 case_end
 

@@ -405,11 +405,7 @@ stable_snapshot_facts() {
         --out "${TMP}/worker-executions-stable.json" --version "${HUB_PREVIOUS}" \
         --hub-version "${HUB_PREVIOUS}" >"${TMP}/worker-status.facts" || exit 2
     check_worker_versions
-    mkdir -p "${TMP}/worker-ops"
-    if [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]]; then
-        cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops/" \
-            || die "cannot read the worker operation records"
-    fi
+    copy_worker_ops "${TMP}/worker-ops"
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/worker-ops" \
         --role worker --prefix worker_ops_ --out "${TMP}/worker-baseline-new.json" \
         >"${TMP}/worker-baseline.facts"
@@ -539,6 +535,14 @@ verify_window_manifest_if_present() {
     cmp -s "${TMP}/window.manifest.expected" "${manifest}" \
         || die "the window baseline manifest does not list the expected baseline set"
     rm -f -- "${TMP}/window.manifest.expected"
+}
+
+# Новая ветка проверяет живую установку только с полным набором окна: потерянные
+# доказательства — отказ, а не молчаливый возврат к традиционному набору.
+require_split_window_evidence() {
+    [[ "$(session_fact stable_sha256)" =~ ^[0-9a-f]{64}$ ]] || return 0
+    [[ -f ${SESSION}/window.manifest && -f ${SESSION}/window.facts ]] \
+        || die "the new branch has no window baseline evidence; refusing to verify the host"
 }
 
 # Окно: перечитать стабильный снимок, проверить staging и только теперь снять
@@ -751,9 +755,30 @@ fetch_manifest() {
         || die "cannot read the installation manifest ${file}"
 }
 
+fresh_dir() {
+    local label="$1" into
+    into="$(mktemp -d "${TMP}/${label}.XXXXXX")" \
+        || die "cannot create a private directory for ${label}"
+    printf '%s' "${into}"
+}
+
+# Каталог для чтения записей операций обязан быть свежим: повторное чтение в тот же
+# каталог наложило бы старые файлы поверх новых и скрыло удалённую запись.
+require_fresh_dir() {
+    local into="$1" label="$2"
+    if [[ -e ${into} || -L ${into} ]]; then
+        [[ -d ${into} && ! -L ${into} ]] \
+            || die "the ${label} path ${into} is not a directory"
+        [[ -z "$(find "${into}" -mindepth 1 -print -quit)" ]] \
+            || die "the ${label} directory ${into} is not fresh; records are never overlaid"
+    else
+        mkdir -m 700 "${into}" || die "cannot create the ${label} directory ${into}"
+    fi
+}
+
 fetch_ops() {
     local dir="$1" into="$2"
-    mkdir -p "${into}"
+    require_fresh_dir "${into}" "operation record"
     remote_pipe "tar -C $(shq "${dir}") -cf - ." | tar -x -C "${into}" -f - \
         || die "cannot read the operation records in ${dir}"
     # tar мог оставить только каталоги; записи должны быть настоящими JSON.
@@ -763,11 +788,14 @@ fetch_ops() {
 }
 
 copy_worker_ops() {
-    local into="$1"
-    mkdir -p "${into}"
-    if [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]]; then
-        cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${into}/" \
-            || die "cannot read the worker operation records"
+    local into="$1" source
+    source="$(worker_path /.local/state/canterlot-ctl/ops)"
+    if [[ -e ${source} || -L ${source} ]]; then
+        [[ -d ${source} ]] || die "the worker operation records path is not a directory"
+    fi
+    require_fresh_dir "${into}" "worker operation record"
+    if [[ -d ${source} ]]; then
+        cp -a "${source}/." "${into}/" || die "cannot read the worker operation records"
     fi
 }
 
@@ -837,11 +865,7 @@ if a.get("executions") != b.get("executions"):
     check_worker_pid current
     check_caller_context
     check_worker_live 0 ""
-    mkdir -p "${TMP}/worker-ops"
-    if [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]]; then
-        cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops/" \
-            || die "cannot read the worker operation records"
-    fi
+    copy_worker_ops "${TMP}/worker-ops"
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/worker-ops" \
         --role worker --prefix worker_ops_ --out "${TMP}/worker-baseline-new.json" >"${TMP}/worker-baseline.facts"
     if [[ -f ${SESSION}/worker-baseline.json ]]; then
@@ -1135,6 +1159,17 @@ snapshot_wait() {
     done
 }
 
+# Свободное место на всех местах записи релиза: дамп и база хаба, а также
+# раскладка и состояние воркера этой машины. Повтор после успеха хаба обязан
+# снова увидеть место под воркер, а не только под базу.
+existing_ancestor() {
+    local path="$1"
+    while [[ ! -e ${path} && ${path} != "/" && ${path} != "." ]]; do
+        path="$(dirname "${path}")"
+    done
+    printf '%s' "${path}"
+}
+
 check_disk() {
     local out
     local -a values=()
@@ -1146,6 +1181,19 @@ check_disk() {
     for kb in "${values[@]}"; do
         [[ ${kb} =~ ^[0-9]+$ ]] || die "the free-space answer for the hub is malformed: ${out}"
         ((kb / 1024 >= MIN_FREE_MB)) || die "only $((kb / 1024)) MB free on the hub (need ${MIN_FREE_MB})"
+    done
+    local -a worker_paths=(
+        "$(existing_ancestor "$(worker_path "/.local/opt/canterlot/releases/${VER}")")"
+        "$(existing_ancestor "$(worker_path /.local/state/canterlot-ctl/ops)")"
+    )
+    out="$(df -Pk "${worker_paths[@]}" | awk 'NR > 1 {print $4}')" \
+        || die "cannot read free space on the worker"
+    values=()
+    mapfile -t values <<<"${out}"
+    [[ ${#values[@]} == 2 ]] || die "the free-space answer for the worker is malformed: expected two values"
+    for kb in "${values[@]}"; do
+        [[ ${kb} =~ ^[0-9]+$ ]] || die "the free-space answer for the worker is malformed: ${out}"
+        ((kb / 1024 >= MIN_FREE_MB)) || die "only $((kb / 1024)) MB free on the worker (need ${MIN_FREE_MB})"
     done
 }
 
@@ -1355,8 +1403,10 @@ check_new_branch_pins() {
         || die "cannot read the live worker executable"
     [[ ${sha} == "$(file_fact "${stable}" worker_previous_sha256)" ]] \
         || die "the worker executable changed since the stable snapshot"
-    copy_worker_ops "${TMP}/worker-ops-now"
-    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/worker-ops-now" \
+    local worker_ops
+    worker_ops="$(fresh_dir worker-ops-now)" || exit 2
+    copy_worker_ops "${worker_ops}"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${worker_ops}" \
         --role worker --prefix worker_ops_ --out "${TMP}/worker-baseline-now.json" \
         >"${TMP}/worker-baseline-now.facts"
     now_digest="$(file_fact "${TMP}/worker-baseline-now.facts" worker_ops_digest)"
@@ -1400,8 +1450,10 @@ recheck_hub() {
     fetch_manifest
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" manifest --file "${TMP}/installation.toml" \
         >"${TMP}/manifest.facts"
-    fetch_ops "$(host_path "${HUB_OPS}")" "${TMP}/hub-ops-now"
-    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/hub-ops-now" \
+    local hub_ops
+    hub_ops="$(fresh_dir hub-ops-now)" || exit 2
+    fetch_ops "$(host_path "${HUB_OPS}")" "${hub_ops}"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${hub_ops}" \
         --role hub --out "${TMP}/hub-baseline-now.json" >/dev/null
     local want have
     want="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' "${SESSION}/hub-baseline.json")"
@@ -1480,14 +1532,27 @@ docker_inspect() {
 }
 
 verify_hub_live() {
-    local expected_record="$1" stage record_id current web version_out
+    local expected_record="$1" stage record_id current web version_out split=no
     local -a names=()
     verify_window_manifest_if_present
+    # Новая ветка проверяет живую установку только с полным набором окна: потерянные
+    # доказательства — отказ, а не молчаливый возврат к традиционному набору.
+    [[ "$(session_fact stable_sha256)" =~ ^[0-9a-f]{64}$ ]] && split=yes
+    require_split_window_evidence
     # Свежий снимок раскладки: verify_hub_live зовётся и из отдельного процесса --continue.
     fetch_install_toml
     install_facts >"${TMP}/install.facts" || return 1
     check_manifest_mount
+    check_disk
+    if [[ ${split} == yes && "$(file_sha "${TMP}/install.toml")" != "$(session_fact install_toml_sha256)" ]]; then
+        die "install.toml changed since the stable snapshot"
+    fi
     fetch_manifest
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" manifest --file "${TMP}/installation.toml" \
+        >"${TMP}/manifest.facts" || return 1
+    if [[ ${split} == yes && "$(file_sha "${TMP}/installation.toml")" != "$(session_fact manifest_sha256)" ]]; then
+        die "the installation manifest changed since the stable snapshot"
+    fi
     local grpc
     grpc="$(fact_get grpc_endpoint)"
     [[ ${grpc##*:} == "${GRPC_PORT}" ]] || die "grpc_endpoint ${grpc} does not use the expected port ${GRPC_PORT}"
@@ -1500,6 +1565,10 @@ verify_hub_live() {
         --previous "${HUB_PREVIOUS}" ${expected_record:+--expect-id "${expected_record}"} \
         >"${TMP}/hub-record.facts" || return 1
     record_id="$(sed -n 's/^record_id=//p' "${TMP}/hub-record.facts" | head -1)"
+    # Манифест после успеха хаба обязан называть ту же установку и поколение
+    # восстановления, что закреплены до отправки.
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" identity --dir "${TMP}/hub-ops-after" \
+        --manifest "${TMP}/installation.toml" >/dev/null || return 1
     check_db_identity || return 1
     local dump
     dump="$(sed -n 's/^record_dump=//p' "${TMP}/hub-record.facts" | head -1)"
@@ -1738,6 +1807,7 @@ install_target_cli() {
 verify_worker_live() {
     local expected="$1" current version status config
     verify_window_manifest_if_present
+    require_split_window_evidence
     status="${TMP}/worker-status-after.json"
     current="$(worker_path /.local/opt/canterlot/current)"
     [[ "$(readlink "${current}")" == "releases/${VER}" ]] \
@@ -1753,11 +1823,8 @@ verify_worker_live() {
     check_worker_pid "releases/${VER}" "$(sed -n 's/^worker_bin_sha256=//p' "${TMP}/payload.facts")"
     check_caller_context
     check_worker_live "${INSTALLER_CONNECT_WAIT:-60}" "${DIST}/EXPECT"
-    mkdir -p "${TMP}/worker-ops-after"
-    [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]] \
-        || return 1
-    cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops-after/" \
-        || return 1
+    [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]] || return 1
+    copy_worker_ops "${TMP}/worker-ops-after" || return 1
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-after --dir "${TMP}/worker-ops-after" \
         --baseline "${SESSION}/worker-baseline.json" --target "${VER}" --role worker \
         ${expected:+--expect-id "${expected}"} >"${TMP}/worker-record.facts" || return 1
@@ -1784,12 +1851,7 @@ cmd_worker() {
         || die "the worker current moved from ${WORKER_PREVIOUS_LINK} since the preflight"
     [[ "$(sha256sum "${current}/bin/canterlot-worker" | cut -d' ' -f1)" == "${WORKER_PREVIOUS_SHA}" ]] \
         || die "the worker executable changed since the preflight"
-    mkdir -p "${TMP}/worker-ops-now"
-    if [[ -e "$(worker_path /.local/state/canterlot-ctl/ops)" ]]; then
-        [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]] || die "the worker operation records path is not a directory"
-        cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops-now/" \
-            || die "cannot read the worker operation records"
-    fi
+    copy_worker_ops "${TMP}/worker-ops-now"
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/worker-ops-now" \
         --role worker --prefix worker_ops_ --out "${TMP}/worker-baseline-now.json" >/dev/null
     local want_worker have_worker
@@ -1821,7 +1883,7 @@ cmd_worker() {
     fi
     mkdir -p "${TMP}/worker-ops-failed"
     [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]] || return 3
-    cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops-failed/" || return 3
+    copy_worker_ops "${TMP}/worker-ops-failed" || return 3
     if python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-after --dir "${TMP}/worker-ops-failed" \
         --baseline "${SESSION}/worker-baseline.json" --target "${VER}" --role worker \
         --outcome-only >"${TMP}/worker-failed.facts" 2>/dev/null; then
