@@ -535,6 +535,17 @@ fn version_label(version: &CliVersion) -> &str {
     }
 }
 
+/// Нативный id сессии: только он попадает в путь HTTP без экранирования.
+fn valid_session_id(id: &str) -> bool {
+    id.strip_prefix("ses_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.len() <= 200
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    })
+}
+
 /// `provider/model` каталога в `Model.Ref`; усилие OpenCode называет вариантом.
 fn model_ref(model: &str, effort: &str) -> Option<Value> {
     let (provider, id) = model.split_once('/')?;
@@ -1117,18 +1128,31 @@ impl OpenCodeAdapter {
     }
 
     // Повторное создание не меняет сессию, поэтому правила и модель ставятся отдельно.
+    // `None` — сессии нет (только 404): лишь тогда управляемая копия перефоркается.
     async fn resume_session(
         &mut self,
         spec: &StartSpec,
         native: &str,
-    ) -> Result<String, AdapterError> {
-        let failed = |_| AdapterError::StartFailed("resume_failed");
+    ) -> Result<Option<String>, AdapterError> {
+        let failed = || AdapterError::StartFailed("resume_failed");
+        // Чужой или родительский id нельзя ни читать, ни править: это не возобновление.
+        if !valid_session_id(native)
+            || spec
+                .fork
+                .as_ref()
+                .is_some_and(|fork| fork.parent_native_id == native)
+        {
+            return Err(failed());
+        }
         let path = format!("/api/session/{native}");
-        let stored = self
-            .http()?
-            .get(&path, REQUEST_WAIT)
-            .await
-            .map_err(failed)?;
+        let stored = match self.http()?.get(&path, REQUEST_WAIT).await {
+            Ok(stored) => stored,
+            Err(HttpError::Status { status: 404, .. }) => return Ok(None),
+            Err(_) => return Err(failed()),
+        };
+        if stored.pointer("/data/id").and_then(Value::as_str) != Some(native) {
+            return Err(failed());
+        }
         // Режим мог смениться, пока исполнение стояло: модель увидит тот же `<system-update>`.
         if self.mode != PermissionMode::ReadOnly
             && stored.pointer("/data/permissions")
@@ -1136,19 +1160,25 @@ impl OpenCodeAdapter {
         {
             self.exit_note = true;
         }
-        let body = json!({"permissions": self.session_rules()});
+        let rules = self.session_rules();
+        let body = json!({"permissions": rules});
         self.http()?
             .patch(&path, &body, REQUEST_WAIT)
             .await
-            .map_err(failed)?;
+            .map_err(|_| failed())?;
         if let Some(model) = model_ref(&spec.model, &spec.effort) {
             let body = json!({"model": model});
             self.http()?
                 .post(&format!("{path}/model"), &body, REQUEST_WAIT)
                 .await
-                .map_err(failed)?;
+                .map_err(|_| failed())?;
         }
-        Ok(native.to_owned())
+        // Управляемая копия форка наследует права родителя: до первого ввода проверяем,
+        // что сервер действительно применил правила, а не только ответил 204.
+        if spec.fork.is_some() && !self.session_has_policy(native, &rules).await {
+            return Err(failed());
+        }
+        Ok(Some(native.to_owned()))
     }
 
     // Форк родительской сессии своим сервером: проверено вживую на 2.2.6, запись
@@ -1159,7 +1189,7 @@ impl OpenCodeAdapter {
         spec: &StartSpec,
         parent: &str,
     ) -> Result<String, AdapterError> {
-        let failed = |_| AdapterError::ForkFailed;
+        let failed = || AdapterError::ForkFailed;
         let created = self
             .http()?
             .post(
@@ -1168,25 +1198,44 @@ impl OpenCodeAdapter {
                 REQUEST_WAIT,
             )
             .await
-            .map_err(failed)?;
+            .map_err(|_| failed())?;
         let id = created
             .pointer("/data/id")
             .and_then(Value::as_str)
-            .ok_or(AdapterError::ForkFailed)?;
+            .filter(|id| valid_session_id(id) && *id != parent)
+            .ok_or(AdapterError::ForkFailed)?
+            .to_owned();
         let path = format!("/api/session/{id}");
-        let body = json!({"permissions": self.session_rules()});
+        let rules = self.session_rules();
+        let body = json!({"permissions": rules});
         self.http()?
             .patch(&path, &body, REQUEST_WAIT)
             .await
-            .map_err(failed)?;
+            .map_err(|_| failed())?;
         if let Some(model) = model_ref(&spec.model, &spec.effort) {
             let body = json!({"model": model});
             self.http()?
                 .post(&format!("{path}/model"), &body, REQUEST_WAIT)
                 .await
-                .map_err(failed)?;
+                .map_err(|_| failed())?;
         }
-        Ok(id.to_owned())
+        if !self.session_has_policy(&id, &rules).await {
+            return Err(AdapterError::ForkFailed);
+        }
+        Ok(id)
+    }
+
+    // Правила считаются применёнными, только когда их видно в самой сессии: 204 на PATCH
+    // ничего не доказывает, а первый ввод не должен уйти при старом режиме.
+    async fn session_has_policy(&mut self, id: &str, rules: &Value) -> bool {
+        let Ok(http) = self.http() else {
+            return false;
+        };
+        let Ok(stored) = http.get(&format!("/api/session/{id}"), REQUEST_WAIT).await else {
+            return false;
+        };
+        stored.pointer("/data/id").and_then(Value::as_str) == Some(id)
+            && stored.pointer("/data/permissions") == Some(rules)
     }
 
     /// Ждём список MCP: он должен доказать изоляцию и показать наш сервер.
@@ -1361,12 +1410,16 @@ impl OpenCodeAdapter {
             self.check_schema().await?;
         }
         let (session, fresh_fork) = match (&spec.native_conversation_id, spec.fork.as_ref()) {
-            // Своя запись пропала, а родитель известен: перефорк вместо отказа.
-            (Some(native), Some(fork)) => match self.resume_session(spec, native).await {
-                Ok(id) => (id, false),
-                Err(_) => (self.fork_session(spec, &fork.parent_native_id).await?, true),
+            // Своя запись пропала, а родитель известен: перефорк вместо отказа. Любой
+            // другой отказ (связь, вход, тело, правила) перефорк не разрешает.
+            (Some(native), Some(fork)) => match self.resume_session(spec, native).await? {
+                Some(id) => (id, false),
+                None => (self.fork_session(spec, &fork.parent_native_id).await?, true),
             },
-            (Some(native), None) => (self.resume_session(spec, native).await?, false),
+            (Some(native), None) => match self.resume_session(spec, native).await? {
+                Some(id) => (id, false),
+                None => return Err(AdapterError::StartFailed("resume_failed")),
+            },
             (None, Some(fork)) => (self.fork_session(spec, &fork.parent_native_id).await?, true),
             (None, None) => (self.create_session(spec).await?, false),
         };
