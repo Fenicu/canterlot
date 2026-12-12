@@ -343,7 +343,7 @@ write_result() {
             version "$VER" \
             tag "$TAG" \
             sha "$SHA" \
-            backend "${BACKEND:-native}" \
+            backend "${BACKEND:-unknown}" \
             installer_hub_record "${HUB_RECORD:-$(state_get hub_record)}" \
             installer_worker_record "${WORKER_RECORD:-$(state_get worker_record)}" \
             installer_hub_exit "$(state_get hub_exit)" \
