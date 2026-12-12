@@ -9,6 +9,9 @@
 #                                              тот же контейнер и те же проверки состава, но ничего
 #                                              не публикуется и dist не остаётся; её зовёт гейт,
 #                                              когда менялись входы сборки выпуска
+#   scripts/build-release.sh --candidate       закрытая подготовка раздельного выпуска: HEAD без
+#                                              тега, тот же контейнер и проверки, настоящий dist
+#                                              остаётся, но origin, тег и публикация не трогаются
 #
 # Почему контейнер: сборочная машина — Arch с glibc 2.44, а прод — Debian 13 с
 # glibc 2.41. Сборка в debian:trixie даёт бинарники, которые запускаются на проде.
@@ -21,7 +24,7 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-    echo "Использование: scripts/build-release.sh vX.Y.Z [--local] | scripts/build-release.sh --gate" >&2
+    echo "Использование: scripts/build-release.sh vX.Y.Z [--local] | scripts/build-release.sh --gate | scripts/build-release.sh --candidate" >&2
 }
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo"
@@ -38,18 +41,25 @@ in_container="$repo/scripts/release-build/in-container.sh"
 tag=""
 mode=remote
 gate_build=0
+candidate_build=0
 gate_note=""
 src_prefix=""
 while (($#)); do
     case "$1" in
         --local) mode=local ;;
         --gate) gate_build=1; mode=local; gate_note=" (проверочная сборка гейта)"; src_prefix="gate-" ;;
+        --candidate) candidate_build=1; mode=local; gate_note=" (закрытая подготовка кандидата)"; src_prefix="candidate-" ;;
         -h | --help) usage; exit 0 ;;
         v[0-9]*.[0-9]*.[0-9]*) tag=$1 ;;
         *) usage; exit 2 ;;
     esac
     shift
 done
+if ((gate_build && candidate_build)); then
+    echo "--gate и --candidate не сочетаются" >&2
+    usage
+    exit 2
+fi
 
 started=$SECONDS
 phase() { printf '\n==> %s\n' "$1"; phase_started=$SECONDS; }
@@ -66,12 +76,16 @@ q() { printf '%q' "$1"; }
 default_native_settings="-DGGML_NATIVE=OFF -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF"
 
 phase "проверка предусловий"
-if ((gate_build)); then
+if ((gate_build || candidate_build)); then
     # Проверочная сборка берёт HEAD и версию из Cargo.toml; тег, origin и dist ей не нужны.
-    [[ -z "$tag" ]] || { echo "--gate не сочетается с тегом" >&2; usage; exit 2; }
+    [[ -z "$tag" ]] || { echo "--gate и --candidate не сочетаются с тегом" >&2; usage; exit 2; }
     version=$(sed -n 's/^version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)
     [[ -n "$version" ]] || die "в Cargo.toml нет версии [workspace.package]"
-    tag="gate-v$version"
+    if ((candidate_build)); then
+        tag="candidate-v$version"
+    else
+        tag="gate-v$version"
+    fi
 else
     [[ -n "$tag" ]] || { usage; exit 2; }
     [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "неверный тег: $tag (ожидался vX.Y.Z)" >&2; exit 2; }
@@ -79,9 +93,9 @@ else
 fi
 [[ -f "$dockerfile" && -f "$in_container" ]] || die "в $repo нет docker/release-build/Dockerfile или scripts/release-build/in-container.sh"
 [[ -f "$repo/rust-toolchain.toml" ]] || die "в $repo нет rust-toolchain.toml"
-if ((gate_build)); then
+if ((gate_build || candidate_build)); then
     rev=HEAD
-    [[ -z "$(git -C "$repo" status --porcelain)" ]] || die "рабочая копия грязная: проверочная сборка берёт только закоммиченный HEAD"
+    [[ -z "$(git -C "$repo" status --porcelain)" ]] || die "рабочая копия грязная: сборка берёт только закоммиченный HEAD"
 else
     git -C "$repo" rev-parse --verify --quiet "refs/tags/$tag" >/dev/null \
         || die "локального тега $tag нет: сначала поставьте и запушьте его"
@@ -104,8 +118,8 @@ log "выпуск $tag ($sha12), режим $mode$gate_note"
 phase_done "предусловия"
 
 # Тег на origin должен указывать на тот же коммит, иначе соберём не то, что опубликуем.
-if ((gate_build)); then
-    log "проверка тега на origin пропущена: проверочная сборка ничего не публикует"
+if ((gate_build || candidate_build)); then
+    log "проверка тега на origin пропущена: сборка ничего не публикует и не ставит тег"
 else
     phase "проверка тега на origin"
     if ! refs=$(git -C "$repo" ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" 2>&1); then
@@ -354,7 +368,11 @@ if ((gate_build)); then
     log "проверочная сборка $sha12 прошла: состав и суммы сходятся, результат не сохранён"
 else
     mv "$staging" "$dist" || die "не удалось переименовать $staging в $dist"
-    log "выпуск готов: $dist"
+    if ((candidate_build)); then
+        log "кандидат готов: $dist (тег не поставлен, ничего не отправлено)"
+    else
+        log "выпуск готов: $dist"
+    fi
 fi
 
 # --- уборка ---
@@ -379,6 +397,8 @@ phase_done "уборка"
 
 if ((gate_build)); then
     printf '\nготово за %ds: проверочная сборка %s\n' $((SECONDS - started)) "$sha12"
+elif ((candidate_build)); then
+    printf '\nготово за %ds: кандидат %s\n' $((SECONDS - started)) "$dist"
 else
     printf '\nготово за %ds: %s\n' $((SECONDS - started)) "$dist"
 fi
