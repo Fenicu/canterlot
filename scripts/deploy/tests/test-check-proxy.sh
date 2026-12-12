@@ -19,6 +19,8 @@ setup_cp() {
     write_configs
     deploy_release hub "${SHA}"
     printf '%s' "${TOKEN}" >"${FAKE_ROOT}/state/issued-token"
+    # Команды, ушедшие по ssh, видны тесту: без сеанса их быть не должно.
+    export FAKE_SSH_LOG_CMDS=1
     # CLI хаба: печатает ссылку восстановления (FAKE_CLI_OUT подменяет вывод).
     cat >"${HUB_RELEASES}/${SHA}/bin/canterlot-hub" <<'EOF'
 #!/usr/bin/env bash
@@ -124,10 +126,25 @@ respond 404 application/json '{"error":{"code":"not_found"}}'
 EOF
     chmod +x "${FAKE_ROOT}/cp-bin/curl"
 }
+# Docker установщика на хосте хаба: пишет argv и печатает ссылку восстановления.
+# Стоит в fake-bin, потому что подменённый ssh запускает удалённую команду с этим PATH.
+install_fake_docker() {
+    cat >"${FAKE_ROOT}/fake-bin/docker" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"${FAKE_ROOT}/state/docker.args"
+if [ -n "${FAKE_DOCKER_FAIL:-}" ]; then echo "docker: cannot connect" >&2; exit 1; fi
+if [ -n "${FAKE_DOCKER_OUT+x}" ]; then printf '%s\n' "${FAKE_DOCKER_OUT}"; else printf 'https://hub.example/recover#%s\n' "$(cat "${FAKE_ROOT}/state/issued-token")"; fi
+EOF
+    chmod +x "${FAKE_ROOT}/fake-bin/docker"
+}
 # run_cp [аргументы check-proxy.sh]: stdout и stderr вместе в cp.log, код в CP_RC.
+# CP_TRACE=1 запускает скрипт с bash -x: токен и ссылка не должны попасть и в трассировку.
 run_cp() {
+    local -a opts=()
+    [ -z "${CP_TRACE:-}" ] || opts=(-x)
     CP_RC=0
-    PATH="${FAKE_ROOT}/cp-bin:${PATH}" bash "${REPO_ROOT}/scripts/check-proxy.sh" "${ORIGIN}" "$@" >"${FAKE_ROOT}/cp.log" 2>&1 || CP_RC=$?
+    PATH="${FAKE_ROOT}/cp-bin:${PATH}" bash "${opts[@]}" "${REPO_ROOT}/scripts/check-proxy.sh" "${ORIGIN}" "$@" >"${FAKE_ROOT}/cp.log" 2>&1 || CP_RC=$?
 }
 tmp_left() { find "${FAKE_ROOT}/tmp" -mindepth 1 | wc -l; }
 logouts() { if [ -f "${FAKE_ROOT}/state/logouts" ]; then wc -l <"${FAKE_ROOT}/state/logouts"; else echo 0; fi; }
@@ -146,6 +163,7 @@ assert_contains "${FAKE_ROOT}/state/requests" "X-Canterlot-Client-Ip: 203.0.113.
 assert_contains "${FAKE_ROOT}/state/requests" "X-Canterlot-Proxy: forged" "proxy secret forged"
 assert_contains "${FAKE_ROOT}/state/requests" "GET / ua=" "the PWA shell probed"
 [ ! -e "${FAKE_ROOT}/state/hub-cli.log" ] && case_ok "no CLI call without --positive" || case_fail "CLI called"
+[ ! -e "${FAKE_ROOT}/state/ssh-cmds.log" ] && case_ok "no ssh without --positive" || case_fail "ssh called"
 assert_eq "$(tmp_left)" "0" "temporary directory removed"
 teardown_case
 case_end
@@ -236,6 +254,99 @@ assert_eq "${CP_RC}" "1" "exit 1"
 assert_contains "${FAKE_ROOT}/cp.log" "login differs from EXPECTED_LOGIN" "reason named"
 assert_eq "$(logouts)" "1" "logout on the failure path"
 assert_eq "$(tmp_left)" "0" "jar and its directory removed"
+no_secret_printed
+teardown_case
+case_end
+
+case_begin "installer positive: compose issues the link, sign-in and logout, no native path"
+setup_cp installer-positive
+install_fake_docker
+EXPECTED_LOGIN=owner run_cp --positive --installer
+assert_eq "${CP_RC}" "0" "exit 0"
+assert_contains "${FAKE_ROOT}/cp.log" "check-proxy: OK sign-in through the installer stack, logged out" "installer OK printed"
+assert_eq "$(cat "${FAKE_ROOT}/state/docker.args")" "compose -f /etc/canterlot/compose/compose.yaml exec -T hub /opt/canterlot/hub/current/bin/canterlot-hub auth recovery-link --config /etc/canterlot/hub/hub.toml --minutes 5" "link issued by compose exec on the hub service"
+assert_eq "$(cut -f1 "${FAKE_ROOT}/state/ssh-cmds.log" | sort -u)" "fakehub" "compose is reached on the hub host over ssh"
+assert_contains "${FAKE_ROOT}/state/ssh-cmds.log" "docker compose -f" "the remote command is the compose call"
+[ ! -e "${FAKE_ROOT}/state/hub-cli.log" ] && case_ok "no native hub CLI call" || case_fail "native hub CLI called"
+assert_eq "$(logouts)" "1" "logged out exactly once"
+assert_eq "$(tmp_left)" "0" "jar and its directory removed"
+no_secret_printed
+assert_not_contains "${FAKE_ROOT}/cp.log" "login owner" "installer success hides the login"
+assert_not_contains "${FAKE_ROOT}/cp.log" "01a1cf1a-0000-7000-8000-00000000000a" "installer success hides the session id"
+assert_not_contains "${FAKE_ROOT}/cp.log" "198.51.100.23" "installer success hides the client IP"
+assert_not_contains "${FAKE_ROOT}/cp.log" "hub.example" "installer success hides the origin"
+teardown_case
+case_end
+
+case_begin "installer positive: flags may come in either order"
+setup_cp installer-order
+install_fake_docker
+EXPECTED_LOGIN=owner run_cp --installer --positive
+assert_eq "${CP_RC}" "0" "exit 0"
+assert_eq "$(cat "${FAKE_ROOT}/state/docker.args")" "compose -f /etc/canterlot/compose/compose.yaml exec -T hub /opt/canterlot/hub/current/bin/canterlot-hub auth recovery-link --config /etc/canterlot/hub/hub.toml --minutes 5" "link issued by compose exec on the hub service"
+assert_eq "$(logouts)" "1" "logged out exactly once"
+assert_eq "$(tmp_left)" "0" "jar and its directory removed"
+no_secret_printed
+teardown_case
+case_end
+
+case_begin "installer without --positive is refused before any call"
+setup_cp installer-refused
+install_fake_docker
+run_cp --installer
+assert_eq "${CP_RC}" "2" "exit 2"
+assert_contains "${FAKE_ROOT}/cp.log" "check-proxy: --installer requires --positive" "the missing flag is named"
+[ ! -e "${FAKE_ROOT}/state/ssh-cmds.log" ] && case_ok "no ssh" || case_fail "ssh called"
+[ ! -e "${FAKE_ROOT}/state/docker.args" ] && case_ok "no compose call" || case_fail "compose called"
+[ ! -e "${FAKE_ROOT}/state/hub-cli.log" ] && case_ok "no native hub CLI call" || case_fail "native hub CLI called"
+assert_eq "$(tmp_left)" "0" "temporary directory removed"
+teardown_case
+case_end
+
+case_begin "installer cannot be repeated"
+setup_cp installer-duplicate
+install_fake_docker
+run_cp --positive --installer --installer
+assert_eq "${CP_RC}" "2" "exit 2"
+assert_contains "${FAKE_ROOT}/cp.log" "Использование:" "usage printed"
+[ ! -e "${FAKE_ROOT}/state/ssh-cmds.log" ] && case_ok "no ssh" || case_fail "ssh called"
+assert_eq "$(tmp_left)" "0" "temporary directory removed"
+teardown_case
+case_end
+
+case_begin "installer: a failed compose call fails without a native fallback or the link"
+setup_cp installer-fail
+install_fake_docker
+FAKE_DOCKER_FAIL=1 run_cp --positive --installer
+assert_eq "${CP_RC}" "1" "exit 1"
+assert_contains "${FAKE_ROOT}/cp.log" "the installer recovery link failed" "reason named"
+assert_not_contains "${FAKE_ROOT}/cp.log" "fakehub" "installer failure hides the host"
+[ ! -e "${FAKE_ROOT}/state/hub-cli.log" ] && case_ok "no native fallback" || case_fail "native fallback used"
+assert_eq "$(logouts)" "0" "no sign-in, no logout"
+assert_eq "$(tmp_left)" "0" "temporary directory removed"
+no_secret_printed
+teardown_case
+case_end
+
+case_begin "installer: unexpected link output fails without echoing it"
+setup_cp installer-garbage
+install_fake_docker
+FAKE_DOCKER_OUT="https://hub.example/recover#${TOKEN}extra" run_cp --positive --installer
+assert_eq "${CP_RC}" "1" "exit 1"
+assert_contains "${FAKE_ROOT}/cp.log" "unexpected output of the installer recovery-link command (not printed)" "reason named"
+assert_eq "$(logouts)" "0" "no sign-in, no logout"
+assert_eq "$(tmp_left)" "0" "temporary directory removed"
+no_secret_printed
+teardown_case
+case_end
+
+case_begin "installer positive: bash -x does not leak the link or token"
+setup_cp installer-trace
+install_fake_docker
+CP_TRACE=1 EXPECTED_LOGIN=owner run_cp --positive --installer
+assert_eq "${CP_RC}" "0" "exit 0"
+assert_contains "${FAKE_ROOT}/cp.log" "check-proxy: OK sign-in through the installer stack, logged out" "installer OK printed"
+assert_eq "$(logouts)" "1" "logged out exactly once"
 no_secret_printed
 teardown_case
 case_end
