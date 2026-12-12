@@ -2432,6 +2432,9 @@ def parse_args(argv):
     parser.add_argument("--list", action="store_true", help="print the case names and exit")
     parser.add_argument("--jobs", type=int, default=1, metavar="N",
                         help="run stack groups in up to N processes (1..4, default 1)")
+    parser.add_argument("--require-cleanup", action="store_true",
+                        help="even with --jobs 1 keep the grouped ownership ledger and "
+                             "require positive cleanup proof")
     parser.add_argument("--recover", action="store_true",
                         help="clean only the resources named by <report>.ownership.json")
     parser.add_argument("--check-ownership", action="store_true",
@@ -2494,7 +2497,9 @@ def main(argv):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupted)
-    if args.jobs > 1:
+    if args.jobs > 1 or args.require_cleanup:
+        # Явный --require-cleanup оставляет групповой путь и при одной задаче: отчёт
+        # владения и положительная уборка обязательны, legacy-вызов без флага не меняется.
         return run_parallel(args, images, previous, selected, report_path, report, logs,
                             started, write_report)
     ctx = Context(images, previous)

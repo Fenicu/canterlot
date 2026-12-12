@@ -194,6 +194,24 @@ class CommandLine(unittest.TestCase):
                         checks.parse_args(base + ["--jobs", bad])
                     self.assertEqual(raised.exception.code, 2)
 
+    def test_cleanup_proof_is_opt_in_for_a_single_job(self):
+        base = ["--images", "images.json", "--report", "report.json"]
+        with mock.patch("pathlib.Path.is_file", return_value=True):
+            self.assertFalse(checks.parse_args(base).require_cleanup)
+            self.assertTrue(checks.parse_args(base + ["--require-cleanup"]).require_cleanup)
+
+    def test_require_cleanup_routes_a_single_job_through_the_grouped_ledger(self):
+        with tempfile.TemporaryDirectory(prefix="aio-test-parallel.") as tmp:
+            images = Path(tmp) / "images.json"
+            images.write_text("{}")
+            args = ["--images", str(images), "--report", str(Path(tmp) / "report.json"),
+                    "--jobs", "1", "--require-cleanup"]
+            with mock.patch.object(checks.shutil, "which", return_value="/bin/true"), \
+                    mock.patch.object(checks, "run_parallel", return_value=0) as parallel:
+                self.assertEqual(checks.main(args), 0)
+            parallel.assert_called_once()
+            self.assertEqual(parallel.call_args.args[0].jobs, 1)
+
     def test_list_still_prints_the_case_names(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(checks.main(["--list"]), 0)
@@ -603,6 +621,20 @@ class ParallelRun(unittest.TestCase):
         self.assertEqual(by_name["signin_link"]["status"], "failed")
         self.assertIn("worker exited", by_name["signin_link"]["reason"])
         self.assertFalse(report["ok"])
+
+    def test_a_single_job_cleanup_failure_is_not_green(self):
+        selected = ["fresh_bootstrap"]
+
+        def group(spec):
+            self.result(spec)
+
+        failed = {"ok": False, "errors": ["project teardown failed"],
+                  "removed": {}, "remaining": {"containers": ["stuck"]}}
+        code, report, _ = self.invoke(selected, group, jobs=1, cleanup=failed)
+        self.assertEqual(code, 1, report)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["cleanup"]["ok"])
+        self.assertIn("teardown failed", " ".join(report["cleanup"]["errors"]))
 
     def test_a_foreign_worker_result_is_not_accepted(self):
         path = self.root / "foreign.json"
