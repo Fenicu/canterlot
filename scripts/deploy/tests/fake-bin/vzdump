@@ -6,12 +6,20 @@ echo "vzdump $*" >>"${FAKE_ROOT}/state/calls.log"
 if [ -n "${FAKE_VZDUMP_DELAY:-}" ]; then command sleep "${FAKE_VZDUMP_DELAY}"; fi
 if [ "${FAKE_FAIL_VZDUMP:-0}" = "1" ]; then echo "fake-vzdump: injected failure" >&2; exit 1; fi
 echo "INFO: starting new backup job: vzdump $*"
-ct="${HUB_CTID:-101}"
 stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# Номер CT — позиционный аргумент запроса (vzdump <ct> ...), как у настоящего vzdump.
+# HUB_CTID — только запасной вариант: при расхождении побеждает запрошенный номер,
+# иначе подмена замаскировала бы неверный id в вызове.
+ct=""
 notes=""
 for arg in "$@"; do
-    case "${arg}" in pre-*) notes="${arg}" ;; esac
+    case "${arg}" in
+        pre-*) notes="${arg}" ;;
+        '' | *[!0-9]*) ;;
+        *) [ -n "${ct}" ] || ct="${arg}" ;;
+    esac
 done
+ct="${ct:-${HUB_CTID:-101}}"
 volid="ct/${ct}/${stamp}"
 echo "INFO: creating Proxmox Backup Server archive '${volid}'"
 [ "${FAKE_VZDUMP_NO_SUCCESS:-0}" = "1" ] || echo "INFO: Backup job finished successfully"

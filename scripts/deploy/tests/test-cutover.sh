@@ -623,6 +623,23 @@ check_done_run() {
     assert_eq "$(grep -c 'start canterlot-worker' "${C}")" "1" "worker started once"
 }
 
+# --- K. синтетическая канарейка подмены vzdump: номер CT берётся из позиционного
+# аргумента, а не из HUB_CTID. Иначе прогон с чужим env всё равно напечатал бы
+# «правильный» id, и расхождение между вызовом и архивом осталось бы незамеченным. ---
+case_begin "synthetic canary: the fake vzdump names the CT from its argument, not the environment"
+setup_case "vzdump-ct-canary"
+export HUB_CTID=909
+"${FAKE_ROOT}/fake-bin/vzdump" 707 --mode snapshot --storage backup_storage --notes-template pre-canary \
+    >"${FAKE_ROOT}/vzdump.out" 2>&1
+assert_contains "${FAKE_ROOT}/vzdump.out" "ct/707/" "the archive id follows the requested CT 707"
+assert_not_contains "${FAKE_ROOT}/vzdump.out" "ct/909/" "the archive id ignores a different HUB_CTID"
+assert_contains "${FAKE_ROOT}/state/calls.log" "vzdump 707 --mode snapshot" "the requested CT is recorded in the call log"
+assert_contains "${FAKE_ROOT}/state/pbs-content.json" '"vmid": 707' "PBS metadata names the requested CT 707"
+assert_contains "${FAKE_ROOT}/state/pbs-content.json" "backup_storage:ct/707/" "PBS metadata carries the requested archive id"
+assert_not_contains "${FAKE_ROOT}/state/pbs-content.json" "ct/909/" "PBS metadata ignores a different HUB_CTID"
+teardown_case
+case_end
+
 # --- L. счастливый путь: порядок, токен, ожидание старта, слияние чанков, обслуживание,
 # проба, чек-лист; всё новое, verify PASS, один recreate ---
 # Тот же прогон проверяет порог размера дампа по умолчанию (бывший L7): zstd-дамп 65 МБ проходит.
@@ -648,7 +665,7 @@ assert_contains "${L}" "dump fully readable" "65 MB dump accepted by the default
 [ -f "$(result_of "${R}" dump).identity" ] && case_ok "the full path without an identity source records one next to its dump" || case_fail "no identity recorded"
 # Новые шаги боевого прогона видны в журнале.
 assert_contains "${L}" "confirm token accepted: release ${SHA_NEW}" "token checked before anything"
-assert_contains "${L}" "vzdump done: archive ct/130/" "vzdump success and archive id parsed"
+assert_contains "${L}" "vzdump done: archive ct/${HUB_CTID}/" "vzdump success and archive id parsed"
 assert_contains "${L}" "NRestarts=0" "hub NRestarts checked"
 assert_contains "${L}" "worker process " "worker process found despite empty/zero MainPID polls"
 [ ! -f "${FAKE_ROOT}/state/mainpid-faults" ] && case_ok "all injected MainPID faults were consumed by the wait" || case_fail "faults left: $(cat "${FAKE_ROOT}/state/mainpid-faults")"
