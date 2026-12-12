@@ -8,6 +8,7 @@
   import { liveElapsed } from '#lib/timeline/present.js';
   import {
     reasoningDuration,
+    reasoningLiveLines,
     reasoningPresentation,
     reasoningPreview,
     reasoningTail,
@@ -72,6 +73,8 @@
   const liveWindow = $derived(preference === 'live' && choice === null && !settled);
   const shown = $derived<ReasoningPresentation>(liveWindow && base === 'collapsed' ? 'live' : base);
   const tail = $derived(reasoningTail(block.text));
+  // Разбирается только хвост живого окна, а не весь поток: дешёвая разметка на каждую дельту.
+  const live = $derived(reasoningLiveLines(tail));
   const preview = $derived(
     shown === 'collapsed' ? reasoningPreview(block.text, streaming ? 'live' : 'first') : ''
   );
@@ -102,8 +105,8 @@
   {#if shown !== 'collapsed'}
     <div class="fold" transition:blockFold>
       {#if shown === 'live'}
-        <!-- Поток идёт дешёвым текстом: Markdown здесь переразбирался бы на каждую дельту. -->
-        <div class="window" data-role="reasoning-window" aria-live="off"><div class="tail">{tail}</div></div>
+        <!-- Поток идёт дешёвой разметкой: заголовки и жирный текст без сырых знаков, но без полного Markdown. -->
+        <div class="window" data-role="reasoning-window" aria-live="off"><div class="tail">{#each live as line, lineIndex (lineIndex)}<span class="live-line" data-heading={line.heading ? '' : undefined}>{#each line.spans as span, spanIndex (spanIndex)}<span class:bold={span.style === 'bold'} class:code={span.style === 'code'}>{span.text}</span>{/each}</span>{#if lineIndex < live.length - 1}<br />{/if}{/each}</div></div>
       {:else}
         <div class="body"><TextBlock {block} /></div>
       {/if}
@@ -147,4 +150,8 @@
   }
   /* Хвост прижат к низу: новые строки появляются внизу, старые уезжают вверх под градиент. */
   .tail { position: absolute; inset: auto var(--s4) 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* Лёгкая разметка потока: знаки Markdown не видны, но текст не превращается в HTML. */
+  .live-line[data-heading] { color: var(--text); font-weight: var(--weight-semibold); }
+  .bold { color: var(--text); font-weight: var(--weight-semibold); }
+  .code { font-family: var(--font-mono); color: var(--text); }
 </style>

@@ -77,6 +77,115 @@ export function reasoningTail(text: string): string {
   return line < 0 ? tail : tail.slice(line + 1);
 }
 
+/** Куски живой строки: обычный текст, жирный, код и строка-заголовок. */
+export type ReasoningLiveStyle = "plain" | "bold" | "code" | "heading";
+
+export interface ReasoningLiveSpan {
+  text: string;
+  style: ReasoningLiveStyle;
+}
+
+export interface ReasoningLiveLine {
+  heading: boolean;
+  spans: ReasoningLiveSpan[];
+}
+
+function pushSpan(spans: ReasoningLiveSpan[], text: string, style: ReasoningLiveStyle): void {
+  if (!text) return;
+  const last = spans[spans.length - 1];
+  // Соседние куски одного вида сливаются: на каждую дельту не плодятся лишние узлы.
+  if (last && last.style === style) last.text += text;
+  else spans.push({ text, style });
+}
+
+function closingUnderscore(text: string, from: number): number {
+  let at = from;
+  while ((at = text.indexOf("__", at)) >= 0) {
+    if (at + 2 >= text.length || !/[\p{L}\p{N}_]/u.test(text[at + 2]!)) return at;
+    at += 2;
+  }
+  return -1;
+}
+
+/** Разметка одной строки: **жирный**, __жирный__ и `код`; звёздочки вне пар остаются текстом. */
+function inlineSpans(text: string, base: "plain" | "heading" | "bold"): ReasoningLiveSpan[] {
+  const spans: ReasoningLiveSpan[] = [];
+  let plain = "";
+  let i = 0;
+  const flush = (): void => {
+    if (plain) {
+      pushSpan(spans, plain, base);
+      plain = "";
+    }
+  };
+  while (i < text.length) {
+    const ch = text[i]!;
+    const next = text[i + 1] ?? "";
+    if (ch === "`") {
+      const end = text.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flush();
+        pushSpan(spans, text.slice(i + 1, end), "code");
+        i = end + 1;
+        continue;
+      }
+      plain += ch;
+      i += 1;
+      continue;
+    }
+    const strong = (ch === "*" && next === "*") || (ch === "_" && next === "_");
+    if (strong) {
+      const marker = `${ch}${ch}`;
+      const wordBoundary = ch === "_" && i > 0 && /[\p{L}\p{N}_]/u.test(text[i - 1]!);
+      const end = ch === "*" ? text.indexOf(marker, i + 2) : closingUnderscore(text, i + 2);
+      const content = end >= 0 ? text.slice(i + 2, end) : text.slice(i + 2);
+      // Открывающая пара перед пробелом или без слов — это обычные звёздочки, а не разметка.
+      const opens = !wordBoundary && content.length > 0 && !/^\s/.test(content) && !/^[ *_]+$/.test(content);
+      if (opens) {
+        flush();
+        for (const inner of inlineSpans(content, "bold")) pushSpan(spans, inner.text, inner.style);
+        i = end >= 0 ? end + 2 : text.length;
+        continue;
+      }
+      plain += marker;
+      i += 2;
+      continue;
+    }
+    plain += ch;
+    i += 1;
+  }
+  flush();
+  return spans;
+}
+
+/**
+ * Живой хвост без сырых знаков Markdown: заголовки и жирный текст видны своей мыслью,
+ * код остаётся кодом, а одиночные звёздочки — текстом. Разбирается только хвост (не весь
+ * поток) и только строками: открытая разметка не ждёт закрывающей пары, чтобы не мигать.
+ */
+export function reasoningLiveLines(text: string): ReasoningLiveLine[] {
+  const lines: ReasoningLiveLine[] = [];
+  let fence = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s{0,3}(?:`{3,}|~{3,})/.test(line)) {
+      fence = !fence;
+      continue;
+    }
+    if (fence) {
+      lines.push({ heading: false, spans: [{ text: line, style: "code" }] });
+      continue;
+    }
+    const heading = /^\s{0,3}#{1,6}\s+(.*)$/.exec(line);
+    if (heading) {
+      const title = heading[1]!.replace(/\s+#+\s*$/, "").trimEnd();
+      lines.push({ heading: true, spans: inlineSpans(title, "heading") });
+      continue;
+    }
+    lines.push({ heading: false, spans: inlineSpans(line, "plain") });
+  }
+  return lines;
+}
+
 /** Длительность законченного блока; без отметки конца её не показывают. */
 export function reasoningDuration(block: {
   startedAt: number | null;
