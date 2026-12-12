@@ -136,7 +136,7 @@ SH
     cp "${FAKE_WORKER_BIN}" "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker"
     chmod 0755 "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker"
     ln -sfn "releases/${LIVE_WORKER_SHA}" "${worker}/.local/opt/canterlot/current"
-    printf '[machine]\nname = "workstation"\nmachine_id = "00000000-0000-7000-8000-0000000000ab"\n' >"${worker}/.config/canterlot/worker.toml"
+    printf '[machine]\nname = "workstation"\nmachine_id = "00000000-0000-7000-8000-0000000000ab"\n[codex]\n[opencode]\n' >"${worker}/.config/canterlot/worker.toml"
     # Одно живое привязанное исполнение и настоящая управляющая служба: драйвер
     # обязан поддержать их, а не запрещать всякую сессию.
     execution_id="01900000-0000-7000-8000-0000000000aa"
@@ -155,7 +155,7 @@ SH
     printf '/user.slice/fake/session.scope\n' >"${FAKE_ROOT}/state/unit-local-canterlot-worker.cgroup"
     printf 'available:0\n' >"${FAKE_ROOT}/state/installer-machine.txt"
     printf 'exec_v1\n' >"${FAKE_ROOT}/state/installer-machine-caps.txt"
-    printf 'claude_code,codex,opencode\n' >"${FAKE_ROOT}/state/installer-machine-harnesses.txt"
+    printf 'codex,opencode\n' >"${FAKE_ROOT}/state/installer-machine-harnesses.txt"
     # Доверенный отпечаток установленной утилиты хаба (в работе — site.env).
     export INSTALLER_CTL_SHA256
     INSTALLER_CTL_SHA256="$(sha256sum "${hub}/opt/canterlot/ctl/1.0.0/canterlot" | cut -d' ' -f1)"
@@ -273,12 +273,42 @@ case_begin "version comparison is decimal, not octal"
 setup_installer version
 # shellcheck disable=SC1090 # функция из проверяемого драйвера
 eval "$(sed -n '/^version_key()/,/^}/p' "${REPO_ROOT}/scripts/deploy/installer.sh")"
-[[ "$(version_key 1.78.0)" > "$(version_key 1.72.8)" ]] && case_ok "1.78.0 is newer than 1.72.8" || case_fail "octal comparison"
-[[ "$(version_key 1.78.0)" > "$(version_key 1.77.9)" ]] && case_ok "1.78.0 is newer than 1.77.9" || case_fail "component comparison"
+(( $(version_key 1.78.0) > $(version_key 1.72.8) )) && case_ok "1.78.0 is newer than 1.72.8" || case_fail "octal comparison"
+(( $(version_key 1.78.0) > $(version_key 1.77.9) )) && case_ok "1.78.0 is newer than 1.77.9" || case_fail "component comparison"
+(( $(version_key 1.10.0) > $(version_key 1.9.0) )) && case_ok "1.10.0 is newer than 1.9.0" || case_fail "decimal component comparison"
 teardown_case
 case_end
 
-case_begin "a foreign supervisor caller blocks the window"
+case_begin "an attached supervisor inside the unit cgroup is allowed"
+setup_installer attached-caller
+self_cgroup="$(sed 's/^0:://' /proc/self/cgroup)"
+printf '%s\n' "${self_cgroup}" >"${FAKE_ROOT}/state/unit-local-canterlot-worker.cgroup"
+cat >"${INSTALLER_WORKER_HOME}/attached-supervise" <<'SH'
+#!/bin/bash
+cd "$4" && bash scripts/release.sh ship "$5"
+SH
+chmod 0755 "${INSTALLER_WORKER_HOME}/attached-supervise"
+RREL_RC=0
+"${INSTALLER_WORKER_HOME}/attached-supervise" supervise --exec-dir \
+    "${INSTALLER_WORKER_HOME}/data/executions/01900000-0000-7000-8000-0000000000aa" \
+    "${RREPO}" "${RVER}" >"${FAKE_ROOT}/release.out" 2>&1 || RREL_RC=$?
+assert_eq "${RREL_RC}" "0" "the attached supervisor may ship"
+assert_eq "$(rres status)" "done" "the release completed"
+teardown_case
+case_end
+
+case_begin "a standalone caller inside the unit cgroup is refused"
+setup_installer standalone-inside
+printf '%s\n' "$(sed 's/^0:://' /proc/self/cgroup)" >"${FAKE_ROOT}/state/unit-local-canterlot-worker.cgroup"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "the run refuses"
+assert_contains "${RDIR}/installer-identity.log" "standalone caller" "the log names the unsafe standalone caller"
+assert_eq "$(installer_calls | wc -l)" "0" "nothing was dispatched"
+teardown_case
+case_end
+
+case_begin "an attached supervisor from another worker root is foreign"
+setup_installer foreign-caller
 setup_installer foreign-caller
 foreign_id="01900000-0000-7000-8000-0000000000cd"
 mkdir -p "${INSTALLER_WORKER_HOME}/data/executions/${foreign_id}"
@@ -388,6 +418,7 @@ assert_eq "${RREL_RC}" "0" "exit 0"
 assert_eq "$(worker_calls | wc -l)" "1" "the worker updated once with a live execution"
 assert_eq "$(rres status)/$(rres published)" "done/yes" "the release completed"
 assert_contains "${FAKE_ROOT}/state/calls.log" "spec_compat::" "the live supervisor binary went through spec_compat"
+assert_not_contains "${RDIR}/worker-update-${RVER}.log" "machine lacks claude_histories_v1" "a capability disabled by config is not required"
 teardown_case
 case_end
 
@@ -472,6 +503,51 @@ assert_eq "${RREL_RC}" "2" "the run refuses"
 assert_contains "${RDIR}/installer-identity.log" "hub-only" "the log names the hub-only rule"
 assert_eq "$(installer_calls | wc -l)" "0" "no update ran"
 assert_eq "$(origin_tag)" "" "no tag was created"
+teardown_case
+case_end
+
+case_begin "speech health is checked from inside the hub with a configured socket"
+setup_installer speech-health
+socket="${INSTALLER_HUB_ROOT}/run/canterlot-speech/speech.sock"
+mkdir -p "$(dirname "${socket}")"
+python3 -I - "${socket}" <<'PY'
+import socket, sys
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.bind(sys.argv[1])
+sock.close()
+PY
+sed -i '/^manifest_dir/a speech_socket = "'"${socket}"'"' "${INSTALLER_HUB_ROOT}/etc/canterlot/install.toml"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "the release passes with healthy speech"
+teardown_case
+case_end
+
+case_begin "failing speech health blocks publication"
+setup_installer speech-fail
+socket="${INSTALLER_HUB_ROOT}/run/canterlot-speech/speech.sock"
+mkdir -p "$(dirname "${socket}")"
+python3 -I - "${socket}" <<'PY'
+import socket, sys
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.bind(sys.argv[1])
+sock.close()
+PY
+sed -i '/^manifest_dir/a speech_socket = "'"${socket}"'"' "${INSTALLER_HUB_ROOT}/etc/canterlot/install.toml"
+: >"${FAKE_ROOT}/state/speech-health-fail"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "the run stops"
+assert_eq "$(rres published)" "no" "nothing is published"
+assert_contains "${RDIR}/hub-update-${RVER}.log" "speech health" "the log names speech health"
+teardown_case
+case_end
+
+case_begin "a manifest that is not its own mount is refused"
+setup_installer manifest-mount
+: >"${FAKE_ROOT}/state/manifest-not-mounted"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "the run refuses before the tag"
+assert_contains "${RDIR}/installer-identity.log" "not its own mount" "the log names the mount check"
+assert_eq "$(installer_calls | wc -l)" "0" "nothing was dispatched"
 teardown_case
 case_end
 

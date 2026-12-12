@@ -151,7 +151,7 @@ printf "default-src 'self'; connect-src wss://chat.example.com\n" >"${d}/publish
 printf '#!/bin/sh\necho install %s\n' "${ver}" >"${d}/publish/install.sh"
 (cd "${d}/publish" && sha256sum -- *.tar.gz *.txt install.sh >SHA256SUMS)
 printf 'sha=%s\nmigrations_last=0041_x.sql\nsource=%s\n' "${sha:0:12}" "${sha}" >"${d}/RELEASE"
-printf 'format=1\ncapabilities=exec_v1\nharnesses=claude_code codex opencode\n' >"${d}/EXPECT"
+printf 'format=1\ncapabilities=exec_v1 claude_histories_v1\nharnesses=claude_code codex opencode\n' >"${d}/EXPECT"
 # Без find: на его вызове test-release-signals шлёт сигнал фазе dist.
 (cd "${d}" && sha256sum ./EXPECT ./RELEASE ./ctl/bin/* ./hub/bin/* ./publish/* ./web/200.html ./web/_app/version.json ./web/_app/immutable/* ./worker/bin/* >SHA256SUMS)
 echo "built ${d}"
@@ -324,7 +324,8 @@ make_release_repo() {
         "${REPO_ROOT}/scripts/deploy/lib.sh" "${RREPO}/scripts/deploy/"
     # Драйвер установщика — настоящий: подменены только транспорт и утилита на хосте.
     cp "${REPO_ROOT}/scripts/deploy/installer.sh" "${REPO_ROOT}/scripts/deploy/installer-evidence.py" \
-        "${REPO_ROOT}/scripts/deploy/installer-payload.py" "${RREPO}/scripts/deploy/"
+        "${REPO_ROOT}/scripts/deploy/installer-payload.py" "${REPO_ROOT}/scripts/deploy/expectations.py" \
+        "${RREPO}/scripts/deploy/"
     chmod +x "${RREPO}/scripts/deploy/installer-evidence.py" "${RREPO}/scripts/deploy/installer-payload.py"
     # Настоящие скрипты и шаблоны compose-установки: фазы images…promote гоняют их.
     mkdir -p "${RREPO}/scripts/compose" "${RREPO}/docker"

@@ -152,10 +152,20 @@ if [ "${1:-}" = "compose" ]; then
                     sha="$(cat "${FAKE_ROOT}/state/container-hub-sha256" 2>/dev/null || echo '')"
                     printf '%s  %s\n' "${sha}" "${2:-}"
                     ;;
+                hub:test)
+                    [ "${2:-}" = "-S" ] && test -S "${3:-}" ;;
                 "hub:/opt/canterlot/hub/current/bin/canterlot-hub")
                     [ "${2:-}" = "probe" ] || { echo "fake-docker: unsupported hub exec $*" >&2; exit 99; }
                     version="$(cat "${FAKE_ROOT}/state/container-hub-version" 2>/dev/null || echo 1.0.0)"
                     printf '{"ready":true,"version":"%s","status":{}}\n' "${version}"
+                    ;;
+                "hub:/opt/canterlot/hub/current/bin/canterlot-speech")
+                    [ "${2:-}" = "health" ] || { echo "fake-docker: unsupported speech exec $*" >&2; exit 99; }
+                    if [ -e "${FAKE_ROOT}/state/speech-health-fail" ]; then
+                        printf '{"ok":false,"engine":null,"mode":null,"model":null}\n'
+                        exit 1
+                    fi
+                    printf '{"ok":true,"engine":"fake","mode":"cpu","model":"fake"}\n'
                     ;;
                 postgres:psql)
                     case "$*" in

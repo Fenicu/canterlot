@@ -112,7 +112,9 @@ require_version() {
 version_key() {
     local major minor patch
     IFS=. read -r major minor patch <<<"$1"
-    printf '%06d%06d%06d' "$((10#${major}))" "$((10#${minor}))" "$((10#${patch}))"
+    # Число без ведущих нулей: call sites сравнивают его арифметически, а ведущий
+    # ноль там был бы восьмеричной записью.
+    printf '%d' "$((10#${major} * 1000000000000 + 10#${minor} * 1000000 + 10#${patch}))"
 }
 
 cmd_detect() {
@@ -210,6 +212,7 @@ hub_baseline() {
     manifest="$(fact_get manifest_dir)"
     [[ ${manifest} == "$(host_path /etc/canterlot/manifest)" ]] \
         || die "manifest_dir ${manifest} is not the mount documented for this stack"
+    check_manifest_mount
     fetch_manifest
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" manifest --file "${TMP}/installation.toml" \
         >"${TMP}/manifest.facts"
@@ -241,13 +244,23 @@ worker_baseline() {
     "${current}/bin/canterlot-worker" status --json --config "${config}" >"${status}" \
         || die "cannot read the worker status"
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" worker-snapshot --file "${status}" \
-        --out "${SESSION}/worker-executions.json" --version "$1" --hub-version "$2" \
+        --out "${TMP}/worker-executions-new.json" --version "$1" --hub-version "$2" \
         >"${TMP}/worker-status.facts" || exit 2
+    if [[ -f ${SESSION}/worker-executions.json ]]; then
+        python3 -I -c 'import json,sys
+a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2]))
+if a.get("executions") != b.get("executions"):
+    sys.exit("the pinned worker execution snapshot changed")' \
+            "${SESSION}/worker-executions.json" "${TMP}/worker-executions-new.json" \
+            || die "the worker execution snapshot changed since it was pinned"
+    else
+        mv "${TMP}/worker-executions-new.json" "${SESSION}/worker-executions.json"
+    fi
     "${current}/bin/canterlot-worker" capabilities >"${TMP}/worker-capabilities" 2>&1 \
         || die "the worker does not report its capabilities"
     check_worker_pid current
     check_caller_context
-    check_worker_live 0
+    check_worker_live 0 ""
     mkdir -p "${TMP}/worker-ops"
     if [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]]; then
         cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops/" \
@@ -288,6 +301,10 @@ snapshot_ids() {
 # executable из выбранного релиза и совпадение хеша. Один status --json этого не доказывает.
 check_worker_pid() {
     local expected_rel="$1" expected_sha="${2:-}" pid exe want killmode
+    case "${WORKER_UNIT}" in
+        canterlot-worker | canterlot-worker.service) ;;
+        *) die "WORKER_UNIT must be canterlot-worker[.service], not ${WORKER_UNIT}: the CLI restarts exactly that unit" ;;
+    esac
     killmode="$(systemctl --user show "${WORKER_UNIT}" -p KillMode --value 2>/dev/null || true)"
     [[ ${killmode} == "process" ]] \
         || die "the worker unit ${WORKER_UNIT} has KillMode ${killmode:-unknown}, not process"
@@ -312,6 +329,10 @@ check_worker_pid() {
 # Разрешён привязанный supervisor этой машины или standalone вне cgroup юнита.
 check_caller_context() {
     local ctx rc=0 cgroup self
+    case "${WORKER_UNIT}" in
+        canterlot-worker | canterlot-worker.service) ;;
+        *) die "WORKER_UNIT must be canterlot-worker[.service], not ${WORKER_UNIT}" ;;
+    esac
     [[ -f "${SCRIPT_DIR}/lib.sh" ]] || die "the caller scanner lib.sh is missing"
     ctx="$(bash -c 'source "$1/lib.sh"; worker_caller_context "$2" "$3"' _ "${SCRIPT_DIR}" \
         "${WORKER_HOME}" "$(snapshot_ids)")" || rc=$?
@@ -325,9 +346,16 @@ check_caller_context() {
     cgroup="$(systemctl --user show "${WORKER_UNIT}" -p ControlGroup --value 2>/dev/null || true)"
     [[ -n ${cgroup} ]] || die "cannot read the cgroup of ${WORKER_UNIT}; the caller context is not proven"
     self="$(sed 's/^0:://' /proc/self/cgroup 2>/dev/null || true)"
-    case "${self}" in
-        "${cgroup}" | "${cgroup}"/*)
-            die "the release runs inside the worker unit cgroup ${cgroup}; a restart would kill it" ;;
+    case "${ctx}" in
+        supervisor\ *)
+            # Привязанное сопровождение в cgroup юнита переживает рестарт благодаря
+            # KillMode=process; именно так работает оркестратор.
+            ;;
+        standalone)
+            case "${self}" in
+                "${cgroup}" | "${cgroup}"/*)
+                    die "a standalone caller runs inside the worker unit cgroup ${cgroup}; a restart would kill it" ;;
+            esac ;;
     esac
 }
 
@@ -339,8 +367,8 @@ worker_machine_id() {
 # строка machines в базе установщика available и reported_at не старше запуска,
 # каталог возможностей/харнессов совпадает с EXPECT цели.
 check_worker_live() {
-    local wait_s="${1:-0}" waited=0 since since_epoch uptime wlog last_state mid row avail age
-    local caps harnesses exp_caps exp_harness cap h problem
+    local wait_s="${1:-0}" expect_file="${2:-}" waited=0 since since_epoch uptime wlog last_state mid row avail age
+    local caps harnesses exp_caps exp_harness cap h problem expect_out
     since="$(systemctl --user show "${WORKER_UNIT}" -p ActiveEnterTimestamp --value 2>/dev/null || true)"
     [[ -n ${since} ]] || die "cannot read the start time of ${WORKER_UNIT}"
     since_epoch="$(date -d "${since}" +%s 2>/dev/null)" || die "cannot parse the start time '${since}'"
@@ -348,9 +376,13 @@ check_worker_live() {
     [[ ${mid} =~ ^[0-9a-fA-F-]{36}$ ]] || die "cannot read machine_id from the worker config"
     exp_caps=""
     exp_harness=""
-    if [[ -f ${DIST}/EXPECT ]]; then
-        exp_caps="$(sed -n 's/^capabilities=//p' "${DIST}/EXPECT" 2>/dev/null | sed -n 1p || true)"
-        exp_harness="$(sed -n 's/^harnesses=//p' "${DIST}/EXPECT" 2>/dev/null | sed -n 1p || true)"
+    if [[ -n ${expect_file} ]]; then
+        [[ -f ${expect_file} ]] || die "the target EXPECT ${expect_file} is missing"
+        expect_out="$(python3 -I "${SCRIPT_DIR}/expectations.py" --expect "${expect_file}" \
+            --config "$(worker_path /.config/canterlot/worker.toml)")" \
+            || die "cannot derive the target capabilities and harnesses from ${expect_file}"
+        exp_caps="$(printf '%s\n' "${expect_out}" | sed -n 's/^capabilities=//p')"
+        exp_harness="$(printf '%s\n' "${expect_out}" | sed -n 's/^harnesses=//p')"
     fi
     while :; do
         problem=""
@@ -409,6 +441,24 @@ reject_activity() {
         1) return 0 ;;
         *) die "cannot scan the worker for active work: the activity scanner failed" ;;
     esac
+}
+
+# Перед любой мутацией: тот же юнит, живой PID из выбранного релиза, вызывающий,
+# журнал/machine и неизменный снимок исполнений. $1 — ожидаемая версия хаба.
+pre_mutation_worker_check() {
+    local hub_version="$1" current config
+    current="$(worker_path /.local/opt/canterlot/current)"
+    config="$(worker_path /.config/canterlot/worker.toml)"
+    check_worker_pid current "$(session_fact worker_previous_sha256)"
+    check_caller_context
+    check_worker_live 0 ""
+    "${current}/bin/canterlot-worker" status --json --config "${config}" >"${TMP}/worker-status-before-mutation.json" \
+        || die "cannot read the worker status before the mutation"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" worker-after \
+        --file "${TMP}/worker-status-before-mutation.json" \
+        --snapshot "${SESSION}/worker-executions.json" \
+        --version "$(session_fact worker_previous)" --hub-version "${hub_version}" >/dev/null \
+        || die "the worker status no longer matches the pinned execution snapshot before the mutation"
 }
 
 # Занятое место под vzdump: блокировка CT backup или уже идущий vzdump.
@@ -561,6 +611,19 @@ check_cli() {
         || die "the installed CLI ${target} has sha256 ${sha}, not the trusted ${INSTALLER_CTL_SHA256}; update site.env only after reviewing that build"
     CTL_TARGET="${target}"
     CTL_SHA="${sha}"
+}
+
+# Манифест должен быть отдельной точкой монтирования на хабе, а не просто строкой
+# в install.toml и bind-записью compose.
+check_manifest_mount() {
+    local manifest out source target
+    manifest="$(fact_get manifest_dir)"
+    [[ -n ${manifest} ]] || die "install.toml names no manifest_dir"
+    out="$(remote "findmnt -n -o SOURCE,TARGET -T $(shq "${manifest}")")" \
+        || die "cannot inspect the mount of ${manifest} with findmnt"
+    read -r source target <<<"${out}"
+    [[ ${target} == "${manifest}" ]] \
+        || die "${manifest} is not its own mount (findmnt target ${target:-none}, source ${source:-none})"
 }
 
 check_hub_versions() {
@@ -801,6 +864,7 @@ verify_hub_live() {
     # Свежий снимок раскладки: verify_hub_live зовётся и из отдельного процесса --continue.
     fetch_install_toml
     install_facts >"${TMP}/install.facts" || return 1
+    check_manifest_mount
     fetch_manifest
     local grpc
     grpc="$(fact_get grpc_endpoint)"
@@ -853,6 +917,10 @@ verify_hub_live() {
         || die "cannot hash the hub executable inside the container"
     [[ ${version_out%% *} == "$(sed -n 's/^hub_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
         || die "the executable inside the hub container differs from the installed one"
+    version_out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T hub sha256sum /proc/1/exe")" \
+        || die "cannot hash the running hub process in the container"
+    [[ ${version_out%% *} == "$(sed -n 's/^hub_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
+        || die "the running hub process differs from the pinned archive"
     version_out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T hub /opt/canterlot/hub/current/bin/canterlot-hub probe --config ${HUB_CONFIG}")" \
         || die "the hub probe failed"
     printf '%s' "${version_out}" | python3 -I -c '
@@ -896,6 +964,18 @@ print("hub_probe=ready")
         # Доступ проверяется из контейнера хаба, а не только наличием файла на хосте.
         remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T hub test -S $(shq "${socket}")" \
             || die "the hub container cannot access the speech socket ${socket}"
+        remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T hub /opt/canterlot/hub/current/bin/canterlot-speech health --socket $(shq "${socket}")" \
+            >"${TMP}/speech-health.json" 2>&1 \
+            || die "the speech health check failed inside the hub container"
+        printf '%s' "$(cat "${TMP}/speech-health.json")" | python3 -I -c '
+import json, sys
+try:
+    value = json.load(sys.stdin)
+except Exception as err:
+    sys.exit(f"speech health printed no JSON: {err}")
+if value.get("ok") is not True:
+    sys.exit("speech health is not ok")
+' >/dev/null || die "the speech health check did not report ok=true"
         printf 'speech_socket=ok\n'
     fi
     cat "${TMP}/hub-record.facts"
@@ -916,6 +996,7 @@ cmd_identity() {
     chmod 700 "${SESSION}"
     check_cli
     hub_baseline
+    check_manifest_mount
     check_hub_versions
     destinations
     worker_destinations
@@ -964,6 +1045,7 @@ cmd_hub() {
     recheck_hub
     snapshot_ensure
     recheck_hub
+    pre_mutation_worker_check "${HUB_PREVIOUS}"
     printf 'dispatched=yes\n'
     local rc=0 verify_rc=0
     set +e
@@ -1047,7 +1129,7 @@ verify_worker_live() {
         >"${TMP}/worker-after.facts" || return 1
     check_worker_pid "releases/${VER}" "$(sed -n 's/^worker_bin_sha256=//p' "${TMP}/payload.facts")"
     check_caller_context
-    check_worker_live "${INSTALLER_CONNECT_WAIT:-60}"
+    check_worker_live "${INSTALLER_CONNECT_WAIT:-60}" "${DIST}/EXPECT"
     mkdir -p "${TMP}/worker-ops-after"
     [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]] \
         || return 1
@@ -1094,6 +1176,7 @@ cmd_worker() {
         || die "the worker operation records changed since the preflight: another operation is in progress"
     worker_destinations
     wait_for_hub
+    pre_mutation_worker_check "${VER}"
     local ctl
     ctl="$(install_target_cli)"
     printf 'dispatched=yes\n'
@@ -1135,7 +1218,7 @@ cmd_hub_verify() {
     need_value DIST "--dist"
     need_value SESSION "--session"
     session_load
-    payload_verify >"${TMP}/payload.facts" || exit 2
+    payload_verify_pinned || exit 2
     verify_hub_live ""
 }
 
@@ -1144,7 +1227,7 @@ cmd_worker_verify() {
     need_value DIST "--dist"
     need_value SESSION "--session"
     session_load
-    payload_verify >"${TMP}/payload.facts" || exit 2
+    payload_verify_pinned || exit 2
     verify_worker_live ""
 }
 

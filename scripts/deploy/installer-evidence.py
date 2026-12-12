@@ -119,11 +119,12 @@ def cmd_install(args):
 def cmd_manifest(args):
     text = load_toml(args.file)
     installation = text.get("installation_id")
-    if not installation:
-        raise ValueError(f"{args.file}: no installation_id")
+    restore = text.get("restore_generation")
+    if not installation or not restore:
+        raise ValueError(f"{args.file}: missing installation_id or restore_generation")
     if text.get("restore_in_progress") not in (None, False):
         raise ValueError(f"{args.file}: restore_in_progress is set")
-    return {"manifest_installation_id": installation}
+    return {"manifest_installation_id": installation, "manifest_restore_generation": restore}
 
 
 def baseline(directory):
@@ -268,6 +269,8 @@ def cmd_ops_after(args):
     identity = rec.get("db_identity") or {}
     if args.role == "hub":
         for key in ("installation_id", "restore_generation", "owner_id", "system_identifier", "database_oid"):
+            if not identity.get(key) or not base.get(key):
+                raise ValueError(f"the hub database identity is missing ({key})")
             if identity.get(key) != base.get(key):
                 raise ValueError(f"the hub database identity changed ({key})")
         if rec.get("traffic") != "Admitted":
@@ -448,8 +451,11 @@ def cmd_identity(args):
     manifest = load_toml(args.manifest)
     if manifest.get("installation_id") != facts["installation_id"]:
         raise ValueError("the installation manifest and the last operation name different installations")
+    if not manifest.get("restore_generation") or manifest.get("restore_generation") != facts.get("restore_generation"):
+        raise ValueError("the installation manifest and the last operation name different restore generations")
     return {
         "installation_id": facts["installation_id"],
+        "restore_generation": facts["restore_generation"],
         "database_oid": facts["database_oid"],
         "system_identifier": facts["system_identifier"],
     }

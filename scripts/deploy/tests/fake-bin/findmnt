@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Стенд: манифест установщика — отдельная точка монтирования, пока сценарий не
+# положил state/manifest-not-mounted.
+set -euo pipefail
+[ -n "${FAKE_ROOT:-}" ] || { echo "fake-findmnt: FAKE_ROOT unset" >&2; exit 99; }
+target=""
+prev=""
+for arg in "$@"; do
+    [ "${prev}" = "-T" ] && target="${arg}"
+    prev="${arg}"
+done
+case "${target}" in
+    */etc/canterlot/manifest)
+        if [ -e "${FAKE_ROOT}/state/manifest-not-mounted" ]; then
+            printf '/dev/fakeroot %s\n' "$(dirname "${target}")"
+        else
+            printf '/dev/fake-manifest %s\n' "${target}"
+        fi ;;
+    "") exit 1 ;;
+    *) printf '/dev/fakeroot %s\n' "$(dirname "${target}")" ;;
+esac

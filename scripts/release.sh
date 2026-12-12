@@ -809,6 +809,14 @@ preconditions() {
         target_sha=${SHA:-$head}
         target_sha12=${target_sha:0:12}
         identity_log="$STATE_DIR/installer-identity.log"
+        # Пропавшие пины проверяются ДО любого чтения/пересчёта тождества: identity
+        # не должен успеть создать отсутствующий baseline заново.
+        if [[ $(phase_status payload) == "done" ]]; then
+            for pinned in payload.manifest hub-baseline.json worker-baseline.json worker-executions.json; do
+                [[ -f "$INSTALLER_SESSION/$pinned" ]] \
+                    || refuse "the pinned $pinned is missing from $INSTALLER_SESSION; refusing to reconstruct it"
+            done
+        fi
         # Продолжение после начатого обновления не требует, чтобы цель была новее
         # живого хаба: живые ссылки и записи проверяет отдельная read-only проверка
         # перед публикацией. До первого обновления тождество читается заново.
@@ -821,15 +829,6 @@ preconditions() {
                 --session "$INSTALLER_SESSION" --origin "$SITE_ORIGIN_EFF") >"$identity_log" 2>&1; then
                 refuse "the installer identity preflight failed; see $identity_log"
             fi
-        fi
-        if [[ $(phase_status payload) == "done" ]]; then
-            if [[ ! -f "$INSTALLER_SESSION/payload.manifest" ]]; then
-                refuse "the pinned payload manifest is gone from $INSTALLER_SESSION; it is never re-pinned over a possibly changed dist"
-            fi
-            for pinned in payload.manifest hub-baseline.json worker-baseline.json; do
-                [[ -f "$INSTALLER_SESSION/$pinned" ]] \
-                    || refuse "the pinned $pinned is missing from $INSTALLER_SESSION; refusing to reconstruct it"
-            done
         fi
     fi
     for dir in "$repo" "$HOME"; do
@@ -1683,7 +1682,8 @@ phase_worker_update() {
     esac
     slog="$STATE_DIR/worker-update-$VER.log"
     installer_operation worker-update "$slog" scripts/deploy/installer.sh worker --dist "$DIST_ROOT/$SHA12" \
-        --version "$VER" --sha12 "$SHA12" --session "$session" --origin "$SITE_ORIGIN_EFF"
+        --version "$VER" --sha12 "$SHA12" --session "$session" --origin "$SITE_ORIGIN_EFF" \
+        --hub-record "$(state_get hub_record)"
     rc=$INSTALLER_RC
     dispatched=$INSTALLER_DISPATCHED
     installer_facts "$slog"

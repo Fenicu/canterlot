@@ -43,7 +43,8 @@ static_check() {
 python_syntax() {
     local py
     for py in scripts/deploy/config-check.py scripts/deploy/ownership-check.py scripts/deploy/spec-shape.py \
-        scripts/deploy/installer-evidence.py scripts/deploy/installer-payload.py scripts/deploy/tests/pipe-lint.py; do
+        scripts/deploy/installer-evidence.py scripts/deploy/installer-payload.py \
+        scripts/deploy/expectations.py scripts/deploy/tests/pipe-lint.py; do
         python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "${py}" || return 1
     done
 }
