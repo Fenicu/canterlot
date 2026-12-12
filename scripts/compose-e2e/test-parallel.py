@@ -30,10 +30,6 @@ def completed(args, code=0, out="", err=""):
     return subprocess.CompletedProcess(args, code, out, err)
 
 
-def labels_of(entry):
-    return ",".join(f"{key}={value}" for key, value in entry.items())
-
-
 def fake_docker(state):
     """Подставной docker: state — ресурсы, которые «есть» в демоне."""
 
@@ -42,13 +38,20 @@ def fake_docker(state):
         assert args[0] == "docker", args
         command = args[1:]
         if command[:2] == ["ps", "-a"] and "--format" in command:
-            rows = []
-            for row in state["containers"]:
-                rows.append(json.dumps({
-                    "ID": row["id"], "Names": row["name"], "State": "exited",
-                    "Labels": labels_of(row.get("labels", {})),
-                }))
-            return completed(args, out="\n".join(rows) + ("\n" if rows else ""))
+            return completed(args, out="".join(
+                f"{row['id']}|{row['name']}\n" for row in state["containers"]))
+        if command[:2] == ["ps", "-aq"]:
+            filters = [command[index + 1] for index, value in enumerate(command)
+                       if value == "--filter"]
+            wanted = set()
+            for item in filters:
+                key, wanted_value = item.split("=", 1)
+                if key != "label" or "=" not in wanted_value:
+                    raise AssertionError(item)
+                label, value = wanted_value.split("=", 1)
+                wanted.update(row["id"] for row in state["containers"]
+                              if row.get("labels", {}).get(label) == value)
+            return completed(args, out="".join(item + "\n" for item in sorted(wanted)))
         if command[:2] == ["volume", "ls"]:
             name = None
             for index, value in enumerate(command):
@@ -72,8 +75,10 @@ def fake_docker(state):
             return completed(args, 0 if name in state["volumes"] else 1,
                              name + "\n" if name in state["volumes"] else "no such volume\n")
         if command[:2] == ["image", "inspect"]:
-            return completed(args, 0 if command[2] in state["tags"] else 1,
-                             "" if command[2] in state["tags"] else "no such image\n")
+            ref = command[-1]
+            if ref not in state["tags"]:
+                return completed(args, 1, err="no such image\n")
+            return completed(args, out=state["tags"][ref] + "\n")
         if command[:2] == ["rm", "-f"]:
             wanted = set(command[2:])
             before = len(state["containers"])
@@ -93,8 +98,9 @@ def fake_docker(state):
             return completed(args, 1 if missing else 0, err="no such network\n" if missing else "")
         if command[:1] == ["rmi"]:
             wanted = set(command[1:])
-            missing = wanted - state["tags"]
-            state["tags"] -= wanted
+            missing = wanted - set(state["tags"])
+            for name in wanted:
+                state["tags"].pop(name, None)
             return completed(args, 1 if missing else 0, err="no such image\n" if missing else "")
         raise AssertionError(f"unexpected docker command: {args}")
 
@@ -223,62 +229,125 @@ class OwnershipModel(unittest.TestCase):
         ownership.add_worker(data, worker)
         return worker
 
-    def test_registration_requires_an_exact_worker_scope(self):
+    def tag(self, worker, version="1.2.3"):
+        return (f"127.0.0.1:{worker['registry_port']}/canterlot-hub:"
+                f"{version}-{worker['nonce']}")
+
+    def image(self, letter="a"):
+        return "sha256:" + letter * 64
+
+    def test_registration_requires_an_exact_worker_scope_and_image_id(self):
         data = self.header()
         worker = self.add_worker(data)
         ownership.register_resource(data, 0, "registry", worker["registry"])
         ownership.register_resource(data, 0, "registry-volume", worker["registry_volume"])
-        tag = f"127.0.0.1:{worker['registry_port']}/canterlot-hub:1.2.3"
-        ownership.register_resource(data, 0, "tag", tag)
+        tag = self.tag(worker)
+        ownership.register_resource(data, 0, "tag", tag, image_id=self.image())
         with self.assertRaises(ownership.OwnershipError):
             ownership.register_resource(data, 0, "registry", "somebody-else-registry")
         with self.assertRaises(ownership.OwnershipError):
-            ownership.register_resource(data, 1, "tag", tag)
+            ownership.register_resource(data, 1, "tag", tag, image_id=self.image())
         with self.assertRaises(ownership.OwnershipError):
-            ownership.register_resource(data, 0, "tag", "127.0.0.1:9/canterlot-hub:latest")
+            ownership.register_resource(data, 0, "tag", "127.0.0.1:9/canterlot-hub:latest",
+                                        image_id=self.image())
+        with self.assertRaises(ownership.OwnershipError):
+            ownership.register_resource(data, 0, "tag", tag, image_id="sha256:short")
+        with self.assertRaises(ownership.OwnershipError):
+            ownership.register_resource(data, 0, "tag", tag, image_id=self.image("b"))
+        with self.assertRaises(ownership.OwnershipError):
+            ownership.register_resource(
+                data, 0, "tag",
+                f"127.0.0.1:{worker['registry_port']}/canterlot-hub:1.2.3",
+                image_id=self.image())
 
-    def test_scan_finds_only_this_run_and_cleanup_removes_only_it(self):
+    def test_zero_workers_find_the_parent_helper_and_nothing_else(self):
         data = self.header()
-        worker = self.add_worker(data)
-        ownership.register_resource(data, 0, "registry", worker["registry"])
-        ownership.register_resource(data, 0, "registry-volume", worker["registry_volume"])
-        tag = f"127.0.0.1:{worker['registry_port']}/canterlot-hub:1.2.3"
-        ownership.register_resource(data, 0, "tag", tag)
-        project = worker["project"]
+        parent = data["parent"]["lock_container"]
         state = {
             "containers": [
-                {"id": "own1", "name": f"{project}-hub-1",
-                 "labels": {"com.docker.compose.project": project}},
-                {"id": "own2", "name": worker["registry"], "labels": {}},
-                {"id": "own3", "name": f"{project}-peek", "labels": {}},
-                {"id": "foreign", "name": "aio-test-e2e-ffffffffffff-main-hub-1",
-                 "labels": {"com.docker.compose.project": "aio-test-e2e-ffffffffffff-main"}},
+                {"id": "parent", "name": parent, "labels": {}},
+                {"id": "lookalike", "name": parent + "-extra", "labels": {}},
+                {"id": "foreign", "name": "unrelated", "labels": {}},
+            ],
+            "volumes": {}, "networks": {}, "tags": {},
+        }
+        found = ownership.scan(data, run=fake_docker(state))
+        self.assertEqual([item["id"] for item in found["containers"]], ["parent"])
+        self.assertEqual(found["tags"], [])
+
+    def test_scan_finds_two_workers_their_one_offs_and_labels_but_not_lookalikes(self):
+        data = self.header()
+        first = self.add_worker(data, index=0, group="main")
+        second = self.add_worker(data, index=1, group="offline")
+        for worker in (first, second):
+            ownership.register_resource(data, worker["index"], "registry", worker["registry"])
+            ownership.register_resource(data, worker["index"], "registry-volume",
+                                        worker["registry_volume"])
+        tag = self.tag(first)
+        ownership.register_resource(data, 0, "tag", tag, image_id=self.image())
+        first_project, second_project = first["project"], second["project"]
+        state = {
+            "containers": [
+                {"id": "first-compose", "name": f"{first_project}-hub-1",
+                 "labels": {"com.docker.compose.project": first_project}},
+                {"id": "second-compose", "name": f"{second_project}-hub-1",
+                 "labels": {"com.docker.compose.project": second_project}},
+                {"id": "first-registry", "name": first["registry"], "labels": {}},
+                {"id": "second-registry", "name": second["registry"], "labels": {}},
+                {"id": "first-peek", "name": f"{first_project}-peek", "labels": {}},
+                {"id": "second-restore", "name": f"{second_project}-restore", "labels": {}},
+                {"id": "first-helper", "name": "helper-1",
+                 "labels": {"io.github.fenicu.canterlot.update-project": first_project}},
+                {"id": "first-lookalike", "name": f"{first_project}-peek-extra", "labels": {}},
+                {"id": "foreign-label", "name": "foreign",
+                 "labels": {"io.github.fenicu.canterlot.update-project": first_project + ",x"}},
+                {"id": "unrelated", "name": "keep-me", "labels": {}},
             ],
             "volumes": {
-                f"{project}_hub-etc": {"com.docker.compose.project": project},
-                worker["registry_volume"]: {},
+                f"{first_project}_hub-etc": {"com.docker.compose.project": first_project},
+                f"{second_project}_hub-etc": {"com.docker.compose.project": second_project},
+                first["registry_volume"]: {}, second["registry_volume"]: {},
                 "someone-elses-volume": {},
             },
             "networks": {
-                f"{project}_core": {"com.docker.compose.project": project},
-                "bridge": {},
+                f"{first_project}_core": {"com.docker.compose.project": first_project},
+                f"{second_project}_core": {"com.docker.compose.project": second_project},
                 "someone-elses-network": {},
             },
-            "tags": {tag, "127.0.0.1:9/canterlot-hub:foreign"},
+            "tags": {tag: self.image(), "127.0.0.1:9/canterlot-hub:foreign": self.image("b")},
         }
         found = ownership.scan(data, run=fake_docker(state))
-        self.assertEqual({item["id"] for item in found["containers"]}, {"own1", "own2", "own3"})
-        self.assertEqual(found["volumes"], [f"{project}_hub-etc", worker["registry_volume"]])
-        self.assertEqual(found["networks"], [f"{project}_core"])
+        self.assertEqual({item["id"] for item in found["containers"]},
+                         {"first-compose", "second-compose", "first-registry", "second-registry",
+                          "first-peek", "second-restore", "first-helper"})
+        self.assertIn(first["registry"], {item["name"] for item in found["containers"]})
+        self.assertEqual(found["volumes"], [f"{first_project}_hub-etc",
+                                            f"{second_project}_hub-etc",
+                                            first["registry_volume"], second["registry_volume"]])
+        self.assertEqual(set(found["networks"]), {f"{first_project}_core",
+                                                  f"{second_project}_core"})
         self.assertEqual(found["tags"], [tag])
         self.assertEqual(found["work"], [])
 
         result = ownership.cleanup(data, run=fake_docker(state))
         self.assertTrue(result["ok"], result)
-        self.assertEqual([row["id"] for row in state["containers"]], ["foreign"])
+        self.assertEqual({row["id"] for row in state["containers"]},
+                         {"first-lookalike", "foreign-label", "unrelated"})
         self.assertEqual(set(state["volumes"]), {"someone-elses-volume"})
-        self.assertEqual(set(state["networks"]), {"bridge", "someone-elses-network"})
-        self.assertEqual(state["tags"], {"127.0.0.1:9/canterlot-hub:foreign"})
+        self.assertEqual(set(state["networks"]), {"someone-elses-network"})
+        self.assertEqual(set(state["tags"]), {"127.0.0.1:9/canterlot-hub:foreign"})
+
+    def test_a_repointed_tag_is_never_removed(self):
+        data = self.header()
+        worker = self.add_worker(data)
+        tag = self.tag(worker)
+        ownership.register_resource(data, 0, "tag", tag, image_id=self.image())
+        state = {"containers": [], "volumes": {}, "networks": {},
+                 "tags": {tag: self.image("b")}}
+        result = ownership.cleanup(data, run=fake_docker(state))
+        self.assertFalse(result["ok"])
+        self.assertIn("refusing to remove", " ".join(result["errors"]))
+        self.assertEqual(state["tags"], {tag: self.image("b")})
 
     def test_cleanup_reports_a_leftover_instead_of_claiming_success(self):
         data = self.header()
@@ -287,7 +356,7 @@ class OwnershipModel(unittest.TestCase):
         state = {
             "containers": [{"id": "stuck", "name": f"{project}-hub-1",
                             "labels": {"com.docker.compose.project": project}}],
-            "volumes": {}, "networks": {}, "tags": set(),
+            "volumes": {}, "networks": {}, "tags": {},
         }
 
         def stuck(args):
@@ -304,7 +373,7 @@ class OwnershipModel(unittest.TestCase):
         data = self.header()
         self.add_worker(data)
         data["workers"][0]["project"] = "some-other-project"
-        state = {"containers": [], "volumes": {}, "networks": {}, "tags": set()}
+        state = {"containers": [], "volumes": {}, "networks": {}, "tags": {}}
         with self.assertRaises(ownership.OwnershipError):
             ownership.scan(data, run=fake_docker(state))
         self.assertEqual(state["containers"], [])
@@ -322,9 +391,48 @@ class OwnershipModel(unittest.TestCase):
         data["workers"][0]["work"] = str(inside)
         ownership.validate(data, tmpdir=self.root)
         result = ownership.cleanup(data, run=fake_docker(
-            {"containers": [], "volumes": {}, "networks": {}, "tags": set()}))
+            {"containers": [], "volumes": {}, "networks": {}, "tags": {}}))
         self.assertTrue(result["ok"], result)
         self.assertFalse(inside.exists())
+
+    def test_reused_subnets_and_ports_are_rejected(self):
+        data = self.header()
+        self.add_worker(data, index=0)
+        second = self.add_worker(data, index=1)
+        second["subnets"] = list(data["workers"][0]["subnets"])
+        with self.assertRaises(ownership.OwnershipError):
+            ownership.validate(data, tmpdir=self.root)
+        second["subnets"] = ["172.30.205.0/24"]
+        second["registry_port"] = data["workers"][0]["registry_port"]
+        with self.assertRaises(ownership.OwnershipError):
+            ownership.validate(data, tmpdir=self.root)
+
+
+class Lifetime(unittest.TestCase):
+    def test_the_directory_lock_rejects_a_second_holder(self):
+        with tempfile.TemporaryDirectory(prefix="aio-test-parallel.") as tmp:
+            first = ownership.LifetimeLock(Path(tmp))
+            second = ownership.LifetimeLock(Path(tmp))
+            self.assertTrue(first.acquire())
+            self.assertFalse(second.acquire())
+            first.close()
+            self.assertTrue(second.acquire())
+            second.close()
+
+    def test_recover_and_a_second_start_are_refused_while_the_lock_is_held(self):
+        with tempfile.TemporaryDirectory(prefix="aio-test-parallel.") as tmp:
+            report = Path(tmp) / "report.json"
+            lock = ownership.LifetimeLock(Path(tmp))
+            self.assertTrue(lock.acquire())
+            try:
+                args = argparse.Namespace(report=report, check_ownership=True, recover=False)
+                self.assertEqual(checks.recover(args), 2)
+                args = argparse.Namespace(jobs=2, allow_skip=[])
+                self.assertEqual(checks.run_parallel(
+                    args, report, None, ["fresh_bootstrap"], report, {}, Path(tmp) / "logs",
+                    0.0, lambda: None), 2)
+            finally:
+                lock.close()
 
 
 class OwnershipFile(unittest.TestCase):
@@ -372,8 +480,15 @@ class ParallelRun(unittest.TestCase):
         shared = {"npm_public": str(self.root / "npm"), "previous_locks": None,
                   "speech_ref": None, "speech_reason": "no speech"}
         pool = subnets or [f"172.30.{200 + index}" for index in range(24)]
+        self.requests = []
+
+        def free_subnets(count):
+            self.requests.append(count)
+            return list(pool[:count])
+
         with mock.patch.object(checks, "shared_prepare", return_value=shared), \
-                mock.patch.object(checks.d, "free_subnets", return_value=pool), \
+                mock.patch.object(checks.d, "free_subnets", side_effect=free_subnets), \
+                mock.patch.object(checks, "image_version", return_value="9.9.9"), \
                 mock.patch.object(checks, "run_group", side_effect=run_group), \
                 mock.patch.object(checks.own, "cleanup",
                                   return_value=cleanup or {"ok": True, "errors": [], "removed": {},
@@ -382,26 +497,35 @@ class ParallelRun(unittest.TestCase):
                                        self.root / "logs", 0.0, write_report)
         return code, report, report_path
 
+    def result(self, spec, complete=True, names=None, error=None):
+        checks.own.atomic_write_json(Path(spec["result"]), {
+            "index": spec["index"], "nonce": spec["nonce"], "group": spec["group"],
+            "token": spec["token"], "complete": complete, "error": error,
+            "cases": [{"name": name, "status": "passed", "duration_seconds": 0.1}
+                      for name in (names if names is not None else spec["cases"])],
+        })
+
     def test_cases_are_merged_in_list_order_and_the_ownership_file_is_finished(self):
         selected = [name for name in checks.CASES
                     if name in ("fresh_bootstrap", "signin_link", "offline_first_start",
                                 "updater_cross_version")]
 
         def group(spec):
-            checks.own.atomic_write_json(Path(spec["result"]), {
-                "complete": True,
-                "cases": [{"name": name, "status": "passed", "duration_seconds": 0.1}
-                          for name in spec["cases"]],
-            })
+            self.result(spec)
 
         code, report, report_path = self.invoke(selected, group)
         self.assertEqual(code, 0, report)
         self.assertEqual([entry["name"] for entry in report["cases"]], selected)
         self.assertEqual(report["selected"], selected)
+        self.assertEqual(self.requests, [2 * 3], "subnets are requested exactly once")
         ownership_path = Path(str(report_path) + ".ownership.json")
         self.assertTrue(ownership_path.is_file())
         data = json.loads(ownership_path.read_text())
         self.assertEqual(data["status"], "cleaned")
+        self.assertEqual(data["ok"], True)
+        self.assertEqual(data["cleanup"]["ok"], True)
+        self.assertFalse(data["cleanup"]["errors"])
+        self.assertFalse(data["cleanup"]["remaining"])
         self.assertEqual(len(data["workers"]), 3)
         self.assertEqual(report["jobs"], 2)
         self.assertTrue(report["cleanup"]["ok"])
@@ -420,20 +544,30 @@ class ParallelRun(unittest.TestCase):
             ctx.close()
         self.assertFalse(work.exists())
 
-    def test_subnets_are_recycled_between_finished_groups(self):
+    def test_subnets_are_allocated_once_and_never_recycled(self):
         selected = list(checks.CASES)
-        pool = [f"172.30.{200 + index}" for index in range(6)]
+        pool = [f"172.30.{200 + index}" for index in range(30)]
 
         def group(spec):
-            checks.own.atomic_write_json(Path(spec["result"]), {
-                "complete": True,
-                "cases": [{"name": name, "status": "passed", "duration_seconds": 0.0}
-                          for name in spec["cases"]],
-            })
+            self.result(spec)
 
         code, report, _ = self.invoke(selected, group, jobs=2, subnets=pool)
         self.assertEqual(code, 0, report.get("errors", report))
         self.assertEqual([entry["name"] for entry in report["cases"]], selected)
+        self.assertEqual(self.requests, [2 * 11])
+
+    def test_too_few_free_subnets_fail_before_any_child(self):
+        selected = ["fresh_bootstrap", "offline_first_start", "updater_cross_version"]
+        called = []
+
+        def group(spec):
+            called.append(spec)
+
+        code, report, _ = self.invoke(selected, group, jobs=2,
+                                      subnets=[f"172.30.{200 + index}" for index in range(4)])
+        self.assertEqual(code, 2)
+        self.assertEqual(called, [])
+        self.assertEqual(report["cases"], [])
 
     def test_a_shared_context_only_reads_the_parent_projection(self):
         nonce = "0123456789abcdef00"
@@ -458,11 +592,7 @@ class ParallelRun(unittest.TestCase):
         selected = ["fresh_bootstrap", "signin_link"]
 
         def group(spec):
-            checks.own.atomic_write_json(Path(spec["result"]), {
-                "complete": False,
-                "error": "killed",
-                "cases": [{"name": "fresh_bootstrap", "status": "passed", "duration_seconds": 0.1}],
-            })
+            self.result(spec, complete=False, names=["fresh_bootstrap"], error="killed")
             os._exit(7)
 
         code, report, _ = self.invoke(selected, group, jobs=1)
@@ -473,6 +603,35 @@ class ParallelRun(unittest.TestCase):
         self.assertEqual(by_name["signin_link"]["status"], "failed")
         self.assertIn("worker exited", by_name["signin_link"]["reason"])
         self.assertFalse(report["ok"])
+
+    def test_a_foreign_worker_result_is_not_accepted(self):
+        path = self.root / "foreign.json"
+        path.write_text(json.dumps({"index": 0, "nonce": "a" * 18, "group": "main",
+                                    "token": "b" * 16, "complete": True,
+                                    "cases": [{"name": "fresh_bootstrap", "status": "passed"}]}))
+        spec = {"index": 0, "nonce": "a" * 18, "group": "main", "token": "c" * 16,
+                "result": str(path)}
+        result = checks._worker_result(path, spec)
+        self.assertFalse(result["complete"])
+        self.assertIn("does not belong", result["error"])
+
+    def test_an_active_worker_or_parent_blocks_recovery(self):
+        with tempfile.TemporaryDirectory(prefix="aio-test-parallel.") as tmp:
+            data = ownership.new_header(report=Path(tmp) / "report.json",
+                                        base_nonce="0123456789abcdef", jobs=1,
+                                        images_sha256="a" * 64, previous_images_sha256=None,
+                                        tmpdir=Path(tmp).resolve())
+            self.assertIn("parent", ownership.active_processes(data))
+            data["parent"]["pid"] = 99999999
+            worker = ownership.new_worker(data, index=0, nonce="0123456789abcdef00",
+                                          group="main", work=Path(tmp) / "aio-test-e2e.0123456789abcdef00.work",
+                                          ports=[41000, 41001, 41002], registry_port=41009,
+                                          subnets=["172.30.200.0/24"])
+            worker["cases"] = ["fresh_bootstrap"]
+            worker["pid"] = os.getpid()
+            worker["pid_start"] = ownership.process_start(os.getpid())
+            ownership.add_worker(data, worker)
+            self.assertEqual(ownership.active_processes(data), [0])
 
 
 if __name__ == "__main__":

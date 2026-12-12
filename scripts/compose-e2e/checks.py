@@ -401,6 +401,17 @@ class Releases:
 
 
 
+def image_id_of(ref):
+    """Текущий id тега или None; тег без точного id считается чужим и не трогается."""
+    done = d.run(["docker", "image", "inspect", "--format", "{{.Id}}", ref], check_status=False)
+    if done.returncode != 0:
+        return None
+    value = done.stdout.strip()
+    check(re.fullmatch(r"sha256:[0-9a-f]{64}", value) is not None,
+          f"docker reported a strange image id for {ref}: {value!r}")
+    return value
+
+
 class Context:
     def __init__(self, images, previous, *, shared=None, nonce=None, work=None, ports=None,
                  registry_port=None, subnets=None, declared_stacks=None, ownership=None,
@@ -453,6 +464,8 @@ class Context:
     def allocate_port(self):
         """Порт из выданного родителем набора; без набора — свободный сейчас."""
         if not self.ports:
+            if self.ownership is not None:
+                raise Failure("the preallocated port budget of this worker is exhausted")
             return d.free_port()
         port = self.ports.pop(0)
         with socket.socket() as sock:
@@ -464,19 +477,25 @@ class Context:
 
     def allocate_subnets(self, count):
         if not self.subnets:
+            if self.ownership is not None:
+                raise Failure("the preallocated subnet budget of this worker is exhausted")
             return d.free_subnets(count)
         check(len(self.subnets) >= count, "not enough preallocated test subnets")
         # Во владении подсеть записана как 172.30.N.0/24, а render.sh ждёт третий октет.
         return [self.subnets.pop(0).removesuffix(".0/24") for _ in range(count)]
 
-    def register(self, kind, name):
-        """Записать ресурс во владение до его создания."""
-        if self.ownership is None:
+    def _owned(self, kind, name, image_id=None):
+        """Проверить, что родитель записал ресурс до запуска этого процесса."""
+        if self.ownership is None or self.worker_index is None:
             return
-        try:
-            self.ownership.register(self.worker_index, kind, name)
-        except own.OwnershipError as error:
-            raise Failure(f"cannot register {kind} for this run: {error}") from error
+        data = self.ownership.read()
+        item = next((entry for entry in data.get("resources", [])
+                     if entry.get("worker") == self.worker_index
+                     and entry.get("kind") == kind and entry.get("name") == name), None)
+        check(item is not None, f"{kind} {name} was not registered before the worker started")
+        if image_id is not None:
+            check(item.get("id") == image_id,
+                  f"{kind} {name} was registered for {item.get('id')}, not {image_id}")
 
     def prepare(self):
         """Реестр npm, образы модели и заглушки — один раз перед первым стендом."""
@@ -553,8 +572,8 @@ class Context:
                               else self.allocate_port())
         name = f"e2e536-{self.run_id}-registry"
         data = f"{name}-data"
-        self.register("registry", name)
-        self.register("registry-volume", data)
+        self._owned("registry", name)
+        self._owned("registry-volume", data)
         d.run(["docker", "run", "-d", "--name", name,
                "-p", f"127.0.0.1:{self.registry_port}:5000",
                "-v", f"{data}:/var/lib/registry", "registry:2"], timeout=900)
@@ -577,11 +596,18 @@ class Context:
         for name, entry in sorted(images.items()):
             if not isinstance(entry, dict) or not entry.get("id"):
                 continue
-            ref = f"127.0.0.1:{self.registry_port}/canterlot-{name}:{version}"
-            self.register("tag", ref)
+            # Тег привязан к nonce прогона: чужой/старый тег не перезаписывается, а
+            # render получает digest и от тега не зависит.
+            ref = f"127.0.0.1:{self.registry_port}/canterlot-{name}:{version}-{self.run_id}"
+            self._owned("tag", ref, entry["id"])
+            existing = image_id_of(ref)
+            check(existing is None, f"refusing to replace an existing tag {ref} ({existing})")
             d.run(["docker", "tag", entry["id"], ref])
+            current = image_id_of(ref)
+            check(current == entry["id"],
+                  f"{ref} points to {current}, expected {entry['id']} before the push")
+            self.created_tags.append({"ref": ref, "id": entry["id"]})
             d.run(["docker", "push", ref], timeout=3600)
-            self.created_tags.append(ref)
             raw = d.run(["docker", "image", "inspect", "--format",
                          "{{json .RepoDigests}}", ref]).stdout.strip()
             try:
@@ -647,7 +673,16 @@ class Context:
         if self.registry:
             d.run(["docker", "rm", "-f", self.registry], check_status=False)
             d.run(["docker", "volume", "rm", self.registry_data], check_status=False)
-        for ref in self.created_tags:
+        for item in self.created_tags:
+            ref, expected = item["ref"], item["id"]
+            current = image_id_of(ref)
+            if current is None:
+                continue
+            if current != expected:
+                self.cleanup_errors.append(
+                    f"tag {ref} points to {current}, expected {expected}")
+                print(f"compose-e2e: refusing to remove repointed tag {ref}", file=sys.stderr)
+                continue
             d.run(["docker", "rmi", ref], check_status=False)
         if self.ownership is not None:
             # Под параллельным прогоном каталог удаляется только со своим маркером:
@@ -1950,13 +1985,26 @@ def shared_prepare(owner_file, data, images, previous):
             "speech_ref": speech_ref, "speech_reason": speech_reason}
 
 
-def _worker_result(path):
+def _worker_result(path, spec):
+    """Прочитать результат только если это наш обычный файл с тем же nonce и token."""
+    path = Path(path)
     try:
-        data = json.loads(Path(path).read_text())
+        meta = path.lstat()
+    except OSError as error:
+        return {"complete": False, "cases": [], "error": f"worker wrote no result: {error}"}
+    if stat.S_ISLNK(meta.st_mode) or not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+        return {"complete": False, "cases": [], "error": "worker result is not a plain file"}
+    try:
+        data = json.loads(path.read_text())
     except (OSError, ValueError) as error:
         return {"complete": False, "cases": [], "error": f"worker wrote no result: {error}"}
     if not isinstance(data, dict):
         return {"complete": False, "cases": [], "error": "worker result is not an object"}
+    expected = {"index": spec["index"], "nonce": spec["nonce"], "group": spec["group"],
+                "token": spec["token"]}
+    if any(data.get(key) != value for key, value in expected.items()):
+        return {"complete": False, "cases": [],
+                "error": "worker result does not belong to this run and worker"}
     data.setdefault("cases", [])
     data.setdefault("complete", False)
     return data
@@ -1984,6 +2032,12 @@ def run_group(spec):
     """Процесс одной группы: свой nonce, свои ресурсы, свой файл результата."""
     signal.signal(signal.SIGTERM, _interrupt)
     _die_with_parent()
+    try:
+        if not spec["start"].wait(60):
+            print("compose-e2e: the parent did not release the worker", file=sys.stderr)
+            return
+    except KeyboardInterrupt:
+        return
     result_path = Path(spec["result"])
     entries, error, complete = [], None, False
     ctx = None
@@ -1991,7 +2045,8 @@ def run_group(spec):
     def write():
         own.atomic_write_json(result_path, {
             "index": spec["index"], "nonce": spec["nonce"], "group": spec["group"],
-            "pid": os.getpid(), "cases": entries, "complete": complete, "error": error,
+            "token": spec["token"], "pid": os.getpid(), "cases": entries,
+            "complete": complete, "error": error,
         })
 
     try:
@@ -2055,6 +2110,24 @@ def _stop_children(running):
 
 def run_parallel(args, images, previous, selected, report_path, report, logs, started, write_report):
     """Ограниченный параллельный прогон по группам стендов."""
+    lock = own.LifetimeLock(report_path.parent)
+    try:
+        if not lock.acquire():
+            print(f"compose-e2e: {report_path.parent} is busy with another run or recovery",
+                  file=sys.stderr)
+            return 2
+    except own.OwnershipError as error:
+        print(f"compose-e2e: cannot lock the report directory: {error}", file=sys.stderr)
+        return 2
+    try:
+        return _run_parallel_locked(args, images, previous, selected, report_path, report,
+                                    logs, started, write_report)
+    finally:
+        lock.close()
+
+
+def _run_parallel_locked(args, images, previous, selected, report_path, report, logs, started,
+                         write_report):
     jobs = args.jobs
     owner_path = own.path_for(report_path)
     owner_file = own.Ownership(owner_path)
@@ -2069,6 +2142,38 @@ def run_parallel(args, images, previous, selected, report_path, report, logs, st
                   f"verify with --report {report_path} --check-ownership or clean it with "
                   f"--report {report_path} --recover", file=sys.stderr)
             return 2
+        active_workers = [item for item in own.active_processes(existing) if item != "parent"]
+        if active_workers:
+            print(f"compose-e2e: the previous ownership in {owner_path} still names active "
+                  f"workers {active_workers}; refusing to start over it", file=sys.stderr)
+            return 2
+    groups = group_cases(selected)
+    needed = WORKER_SUBNETS * len(groups)
+    if needed > 30:
+        print(f"compose-e2e: {len(groups)} groups need {needed} subnets, but the private pool "
+              "has only 30; refuse before starting any worker", file=sys.stderr)
+        return 2
+    try:
+        available = d.free_subnets(needed)
+    except Exception as error:  # noqa: BLE001 — стенд ещё не создан, отказ безопасен
+        print(f"compose-e2e: cannot allocate test subnets: {type(error).__name__}: {error}",
+              file=sys.stderr)
+        return 2
+    if len(available) != needed:
+        print(f"compose-e2e: {len(groups)} groups need {needed} free 172.30.2xx subnets, "
+              f"only {len(available)} are free; refuse before starting any worker", file=sys.stderr)
+        return 2
+    updater_groups = [group for group in groups
+                      if any(name in UPDATER_CASES for name in group["cases"])]
+    version = None
+    images_data = {}
+    if updater_groups:
+        try:
+            version = image_version(images)
+            images_data = json.loads(Path(images).read_text())
+        except (Failure, OSError, ValueError) as error:
+            print(f"compose-e2e: cannot prepare the image registry tags: {error}", file=sys.stderr)
+            return 2
     tmpdir = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
     base_nonce = secrets.token_hex(8)
     try:
@@ -2081,19 +2186,16 @@ def run_parallel(args, images, previous, selected, report_path, report, logs, st
         print(f"compose-e2e: cannot create the ownership file: {error}", file=sys.stderr)
         return 2
     report.update({"jobs": jobs, "ownership": str(owner_path), "workers": [], "cleanup": None})
-    groups = group_cases(selected)
-    results, errors, workers = {}, {}, []
+    results, errors, workers, result_paths = {}, {}, [], []
     running = {}
     context = multiprocessing.get_context("fork")
     shared = None
     pending = deque(groups)
     next_index = 0
     used_ports = set()
-    available = []
     interrupted = False
     try:
         shared = shared_prepare(owner_file, data, images, previous)
-        available = d.free_subnets(30)
         while pending or running:
             while pending and len(running) < jobs:
                 group = pending.popleft()
@@ -2104,27 +2206,45 @@ def run_parallel(args, images, previous, selected, report_path, report, logs, st
                 used_ports.update(ports)
                 registry_port = own.allocate_ports(1, exclude=used_ports)[0]
                 used_ports.add(registry_port)
-                check(len(available) >= WORKER_SUBNETS,
-                      "not enough free 172.30.2xx subnets for the parallel run")
                 subnets = [f"{available.pop(0)}.0/24" for _ in range(WORKER_SUBNETS)]
                 work = tmpdir / f"aio-test-e2e.{nonce}.work"
+                token = secrets.token_hex(8)
+                result_path = (report_path.parent
+                               / f".{report_path.name}.{nonce}.worker-{index}.{token}.json")
                 worker = own.new_worker(data, index=index, nonce=nonce, group=group["group"],
                                         work=work, ports=ports, registry_port=registry_port,
-                                        subnets=subnets)
+                                        subnets=subnets, result=result_path)
                 worker["cases"] = list(group["cases"])
-                owner_file.add_worker(worker)
+                resources = []
+                if group in updater_groups:
+                    resources.append(("registry", worker["registry"], None))
+                    resources.append(("registry-volume", worker["registry_volume"], None))
+                    for name, entry in sorted(images_data.items()):
+                        if not isinstance(entry, dict) or not entry.get("id"):
+                            continue
+                        ref = (f"127.0.0.1:{registry_port}/canterlot-{name}:"
+                               f"{version}-{nonce}")
+                        resources.append(("tag", ref, entry["id"]))
+                owner_file.add_worker(worker, resources)
+                result_paths.append(result_path)
+                start_event = context.Event()
                 spec = {
-                    "index": index, "nonce": nonce, "group": group["group"],
+                    "index": index, "nonce": nonce, "group": group["group"], "token": token,
                     "cases": list(group["cases"]), "images": str(images),
                     "previous": str(previous) if previous else None, "work": str(work),
                     "ports": ports, "registry_port": registry_port, "subnets": subnets,
                     "shared": shared, "ownership": str(owner_path), "logs": str(logs),
-                    "result": str(report_path.parent / f".{report_path.name}.worker-{index}.json"),
+                    "result": str(result_path), "start": start_event,
                 }
                 process = context.Process(target=run_group, args=(spec,),
                                           name=f"compose-e2e-{group['group']}")
                 process.start()
                 running[process] = spec
+                # PID записывается до того, как ребёнок получит разрешение создавать
+                # ресурсы: --recover увидит живого ребёнка и откажет.
+                owner_file.update(lambda current: own.set_worker_runtime(
+                    current, index, process.pid, own.process_start(process.pid)))
+                start_event.set()
                 workers.append({"index": index, "group": group["group"], "nonce": nonce,
                                 "pid": process.pid, "cases": list(group["cases"])})
             if not running:
@@ -2135,16 +2255,13 @@ def run_parallel(args, images, previous, selected, report_path, report, logs, st
                 process = next(item for item in running if item.sentinel == sentinel)
                 spec = running.pop(process)
                 process.join()
-                result = _worker_result(spec["result"])
+                result = _worker_result(spec["result"], spec)
                 results[spec["group"]] = result
                 if process.exitcode not in (0, None) or not result.get("complete"):
                     detail = result.get("error")
                     errors[spec["group"]] = (
                         f"worker exited with {process.exitcode}"
                         + (f": {detail}" if detail else ""))
-                else:
-                    # Стенд погашен и сети удалены: подсети можно отдать следующей группе.
-                    available.extend(item.removesuffix(".0/24") for item in spec["subnets"])
                 for worker in workers:
                     if worker["index"] == spec["index"]:
                         worker["complete"] = bool(result.get("complete"))
@@ -2162,16 +2279,18 @@ def run_parallel(args, images, previous, selected, report_path, report, logs, st
         _stop_children(running)
         for process, spec in list(running.items()):
             process.join()
-            result = _worker_result(spec["result"])
+            result = _worker_result(spec["result"], spec)
             results[spec["group"]] = result
             if not result.get("complete"):
                 errors.setdefault(spec["group"], result.get("error") or "worker did not finish")
             running.pop(process)
-        for path in _result_files(report_path, {"workers": workers}):
+        for result_path in result_paths:
             try:
-                path.unlink()
+                result_path.unlink()
             except FileNotFoundError:
                 pass
+            except OSError as error:
+                errors["result-file"] = f"cannot remove {result_path}: {error}"
         entries = aggregate_cases(selected, groups, results, errors)
         report["cases"] = entries
         report["workers"] = workers
@@ -2209,11 +2328,6 @@ def run_parallel(args, images, previous, selected, report_path, report, logs, st
         except (own.OwnershipError, OSError) as error:
             report["ok"] = False
             report.setdefault("errors", {})["ownership"] = f"cannot finish the ownership file: {error}"
-        finally:
-            try:
-                owner_file.release()
-            except OSError:
-                pass
         report.setdefault("duration_seconds", round(time.monotonic() - started, 1))
         write_report()
         print("\ncompose-e2e summary:", flush=True)
@@ -2227,15 +2341,30 @@ def run_parallel(args, images, previous, selected, report_path, report, logs, st
     return 0 if report["ok"] else 1
 
 
-def _result_files(report_path, data):
-    """Временные файлы результатов воркеров рядом с отчётом (только свои индексы)."""
-    return [report_path.parent / f".{report_path.name}.worker-{worker['index']}.json"
-            for worker in data["workers"]]
+def _result_files(data):
+    """Временные файлы результатов воркеров, записанные во владении."""
+    return [Path(worker["result"]) for worker in data["workers"] if worker.get("result")]
 
 
 def recover(args):
     """Явная проверка (`--check-ownership`) или уборка (`--recover`) только своих ресурсов."""
     report_path = args.report.resolve()
+    lock = own.LifetimeLock(report_path.parent)
+    try:
+        if not lock.acquire():
+            print(f"compose-e2e: {report_path.parent} is busy with a run or recovery",
+                  file=sys.stderr)
+            return 2
+    except own.OwnershipError as error:
+        print(f"compose-e2e: cannot lock the report directory: {error}", file=sys.stderr)
+        return 2
+    try:
+        return _recover_locked(args, report_path)
+    finally:
+        lock.close()
+
+
+def _recover_locked(args, report_path):
     path = own.path_for(report_path)
     if not path.is_file():
         print(f"compose-e2e: no ownership file {path}", file=sys.stderr)
@@ -2247,9 +2376,16 @@ def recover(args):
         own.validate(data, tmpdir=tmpdir)
         if Path(data.get("report", "")).resolve() != report_path:
             raise own.OwnershipError(f"ownership file names another report: {data.get('report')!r}")
+        active = own.active_processes(data)
+        if data.get("status") == "cleaned":
+            active = [item for item in active if item != "parent"]
+        if active:
+            print(f"compose-e2e: this run is still active ({active}); refusing to touch it",
+                  file=sys.stderr)
+            return 2
         if args.check_ownership:
             found = own.scan(data)
-            stale = [path for path in _result_files(report_path, data) if path.exists()]
+            stale = [item for item in _result_files(data) if item.exists()]
             if any(found.values()) or stale:
                 print(f"compose-e2e: this run still owns resources in {path}:", file=sys.stderr)
                 for kind, items in found.items():
@@ -2261,7 +2397,7 @@ def recover(args):
             print(f"compose-e2e: no resources of this run remain ({path})")
             return 0
         result = own.cleanup(data)
-        for item in _result_files(report_path, data):
+        for item in _result_files(data):
             try:
                 item.unlink()
             except FileNotFoundError:
@@ -2275,7 +2411,6 @@ def recover(args):
             for error in result["errors"]:
                 print(f"  {error}", file=sys.stderr)
             return 1
-        owner_file.release()
         print(f"compose-e2e: own resources are cleaned; verified empty ({path})")
         return 0
     except (own.OwnershipError, OSError, ValueError, KeyError) as error:

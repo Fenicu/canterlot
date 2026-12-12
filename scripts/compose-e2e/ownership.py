@@ -7,6 +7,11 @@
 свои ресурсы: заголовок строго проверяется, чужие имена и пути отвергаются до
 любого удаления.
 
+Docker-объекты ищутся только точными фильтрами меток (их разбирает сам демон) и
+точными именами helper'ов; строки `Labels` из `docker ps` не разбираются, потому что
+значение метки может содержать запятую. Теги локального реестра привязаны к nonce и
+удаляются только пока указывают на записанный id образа.
+
 Только stdlib. Docker здесь — внешняя команда; тесты подменяют её функцией.
 """
 
@@ -19,7 +24,6 @@ import shutil
 import socket
 import subprocess
 import tempfile
-from contextlib import contextmanager
 from pathlib import Path
 
 KIND = "canterlot-compose-e2e-ownership"
@@ -32,6 +36,9 @@ GROUP = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 CASE = re.compile(r"^[a-z][a-z0-9_]*$")
 TAG = re.compile(r"^127\.0\.0\.1:[0-9]{1,5}/canterlot-[a-z0-9-]+:[A-Za-z0-9_.-]+$")
 SUBNET = re.compile(r"^172\.30\.(2[0-2][0-9])\.0/24$")
+IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
+ONE_OFF_SUFFIXES = ("peek", "chown", "updater-call", "restore")
+RESULT_TOKEN = re.compile(r"^[0-9a-f]{16}$")
 
 
 class OwnershipError(Exception):
@@ -64,6 +71,37 @@ def allocate_ports(count, exclude=()):
     raise OwnershipError(f"cannot allocate {count} free local ports")
 
 
+def process_start(pid):
+    """Поле starttime из /proc/<pid>/stat или None: PID без него может быть чужим."""
+    try:
+        text = Path(f"/proc/{int(pid)}/stat").read_text()
+        return text.rsplit(")", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def process_alive(pid, started=None):
+    """Живой процесс с тем же starttime; без starttime проверка только по PID."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    current = process_start(pid)
+    if current is None:
+        return False
+    return started is None or str(started) == current
+
+
+def active_processes(data):
+    """Перечислить parent/worker, которые ещё работают; уборка при них запрещена."""
+    active = []
+    parent = data.get("parent") or {}
+    if process_alive(parent.get("pid"), parent.get("pid_start")):
+        active.append("parent")
+    for worker in data.get("workers") or []:
+        if process_alive(worker.get("pid"), worker.get("pid_start")):
+            active.append(worker.get("index"))
+    return active
+
+
 def atomic_write_json(path, data):
     """Атомарная запись JSON с правами 0644; временный файл — рядом."""
     path = Path(path)
@@ -84,6 +122,39 @@ def atomic_write_json(path, data):
         raise
 
 
+class LifetimeLock:
+    """Неблокирующая блокировка каталога отчёта на всё время прогона.
+
+    Отдельного файла нет: flock висит на inode каталога, поэтому `.compose-out`
+    не пополняется неубранными lock-файлами. Пока родитель или уборщик держит
+    блокировку, второй запуск и `--recover` отказывают.
+    """
+
+    def __init__(self, directory):
+        self.path = Path(directory)
+        self.descriptor = None
+
+    def acquire(self):
+        if self.descriptor is not None:
+            return True
+        try:
+            descriptor = os.open(self.path, os.O_RDONLY)
+        except OSError as error:
+            raise OwnershipError(f"cannot open {self.path}: {error}") from error
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(descriptor)
+            return False
+        self.descriptor = descriptor
+        return True
+
+    def close(self):
+        if self.descriptor is not None:
+            os.close(self.descriptor)
+            self.descriptor = None
+
+
 def new_header(*, report, base_nonce, jobs, images_sha256, previous_images_sha256, tmpdir):
     """Заголовок до создания ресурсов: nonce, общий каталог и будущий helper."""
     base_nonce = str(base_nonce)
@@ -92,6 +163,7 @@ def new_header(*, report, base_nonce, jobs, images_sha256, previous_images_sha25
     if not 1 <= int(jobs) <= 4:
         raise OwnershipError(f"jobs out of range: {jobs!r}")
     tmpdir = Path(tmpdir).resolve()
+    pid = os.getpid()
     return {
         "version": VERSION,
         "kind": KIND,
@@ -104,7 +176,8 @@ def new_header(*, report, base_nonce, jobs, images_sha256, previous_images_sha25
         "started_at": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tmpdir": str(tmpdir),
         "parent": {
-            "pid": os.getpid(),
+            "pid": pid,
+            "pid_start": process_start(pid),
             "work": str(tmpdir / f"aio-test-e2e.{base_nonce}.shared"),
             "lock_container": f"{LOCK_PREFIX}{base_nonce}-previous",
         },
@@ -114,7 +187,7 @@ def new_header(*, report, base_nonce, jobs, images_sha256, previous_images_sha25
     }
 
 
-def new_worker(data, *, index, nonce, group, work, ports, registry_port, subnets):
+def new_worker(data, *, index, nonce, group, work, ports, registry_port, subnets, result=None):
     """Описание одного процесса: всё выводится из его nonce, а не из имени группы."""
     base = data["base_nonce"]
     if NONCE.fullmatch(str(nonce)) is None or not str(nonce).startswith(base):
@@ -142,10 +215,13 @@ def new_worker(data, *, index, nonce, group, work, ports, registry_port, subnets
         "registry_volume": f"{REGISTRY_PREFIX}{nonce}-registry-data",
         "lock_prefix": f"{LOCK_PREFIX}{nonce}",
         "work": str(work),
+        "result": None if result is None else str(result),
         "ports": ports,
         "registry_port": registry_port,
         "subnets": subnets,
         "cases": [],
+        "pid": None,
+        "pid_start": None,
     }
 
 
@@ -156,7 +232,24 @@ def add_worker(data, worker):
     return worker
 
 
-def register_resource(data, worker_index, kind, name):
+def set_worker_runtime(data, index, pid, pid_start):
+    worker = next((item for item in data["workers"] if item["index"] == index), None)
+    if worker is None:
+        raise OwnershipError(f"unknown worker {index}")
+    worker["pid"] = int(pid)
+    worker["pid_start"] = None if pid_start is None else str(pid_start)
+
+
+def _tag_belongs(worker, name):
+    if TAG.fullmatch(name) is None:
+        return False
+    if not name.startswith(f"127.0.0.1:{worker['registry_port']}/canterlot-"):
+        return False
+    tag = name.rsplit(":", 1)[1]
+    return tag.endswith("-" + worker["nonce"])
+
+
+def register_resource(data, worker_index, kind, name, image_id=None):
     """Записать ресурс до его создания; повторная регистрация того же допустима."""
     worker = next((item for item in data["workers"] if item["index"] == worker_index), None)
     if worker is None:
@@ -169,16 +262,26 @@ def register_resource(data, worker_index, kind, name):
     if kind in expected:
         if name != expected[kind]:
             raise OwnershipError(f"{kind} {name!r} does not belong to worker {worker_index}")
+        image_id = None
     elif kind == "tag":
-        if (TAG.fullmatch(name) is None
-                or not name.startswith(f"127.0.0.1:{worker['registry_port']}/canterlot-")):
+        if not _tag_belongs(worker, name):
             raise OwnershipError(f"tag {name!r} does not belong to worker {worker_index}")
+        if not isinstance(image_id, str) or IMAGE_ID.fullmatch(image_id) is None:
+            raise OwnershipError(f"tag {name!r} has no exact image id")
     else:
         raise OwnershipError(f"unknown resource kind {kind!r}")
     if any(item["worker"] == worker_index and item["kind"] == kind and item["name"] == name
            for item in data["resources"]):
+        existing = next(item for item in data["resources"]
+                        if item["worker"] == worker_index and item["kind"] == kind
+                        and item["name"] == name)
+        if kind == "tag" and existing.get("id") != image_id:
+            raise OwnershipError(f"tag {name!r} was registered with another image id")
         return
-    data["resources"].append({"worker": worker_index, "kind": kind, "name": name})
+    entry = {"worker": worker_index, "kind": kind, "name": name}
+    if kind == "tag":
+        entry["id"] = image_id
+    data["resources"].append(entry)
 
 
 def _work_entries(data):
@@ -209,6 +312,21 @@ def _check_work(path, nonce, tmpdir, expected_name):
         raise OwnershipError(f"work directory belongs to another run: {path}")
 
 
+def _check_result(path, report, nonce, index):
+    if path is None:
+        return
+    path = Path(path)
+    if not path.is_absolute() or path.parent.resolve() != Path(report).parent.resolve():
+        raise OwnershipError(f"worker result is outside the report directory: {path}")
+    prefix = f".{Path(report).name}.{nonce}.worker-{index}."
+    middle = path.name[len(prefix):-len(".json")] if (
+        path.name.startswith(prefix) and path.name.endswith(".json")) else ""
+    if RESULT_TOKEN.fullmatch(middle) is None:
+        raise OwnershipError(f"worker result does not name this run and worker: {path}")
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise OwnershipError(f"worker result is not a plain file: {path}")
+
+
 def validate(data, tmpdir=None):
     """Проверить весь заголовок; любое расхождение — отказ до удаления."""
     if not isinstance(data, dict) or data.get("version") != VERSION or data.get("kind") != KIND:
@@ -216,6 +334,9 @@ def validate(data, tmpdir=None):
     base = data.get("base_nonce")
     if not isinstance(base, str) or NONCE.fullmatch(base) is None:
         raise OwnershipError("unsafe base nonce")
+    report = data.get("report")
+    if not isinstance(report, str) or not Path(report).is_absolute():
+        raise OwnershipError("report path is not absolute")
     stored = Path(str(data.get("tmpdir", ""))).resolve()
     if tmpdir is not None and stored != Path(tmpdir).resolve():
         raise OwnershipError(f"ownership belongs to another temporary directory: {stored}")
@@ -253,7 +374,7 @@ def validate(data, tmpdir=None):
                 or any(not isinstance(port, int) or not 1 <= port <= 65535 for port in worker_ports)
                 or len(set(worker_ports)) != len(worker_ports)
                 or ports.intersection(worker_ports)):
-            raise OwnershipError(f"worker {index} has bad ports: {worker_ports!r}")
+            raise OwnershipError(f"worker {index} has bad or reused ports: {worker_ports!r}")
         ports.update(worker_ports)
         registry_port = worker.get("registry_port")
         if (not isinstance(registry_port, int) or not 1 <= registry_port <= 65535
@@ -266,16 +387,22 @@ def validate(data, tmpdir=None):
                        for item in worker_subnets)
                 or len(set(worker_subnets)) != len(worker_subnets)
                 or subnets.intersection(worker_subnets)):
-            raise OwnershipError(f"worker {index} has bad subnets: {worker_subnets!r}")
+            raise OwnershipError(f"worker {index} has bad or reused subnets: {worker_subnets!r}")
         subnets.update(worker_subnets)
         cases = worker.get("cases")
         if not isinstance(cases, list) or not cases or any(
                 not isinstance(name, str) or CASE.fullmatch(name) is None for name in cases):
             raise OwnershipError(f"worker {index} has bad cases: {cases!r}")
         _check_work(worker.get("work"), nonce, stored, f"aio-test-e2e.{nonce}.work")
+        _check_result(worker.get("result"), report, nonce, index)
+        pid = worker.get("pid")
+        if pid is not None and (not isinstance(pid, int) or pid <= 0):
+            raise OwnershipError(f"worker {index} has a bad pid: {pid!r}")
     parent = data.get("parent")
     if not isinstance(parent, dict):
         raise OwnershipError("no parent in the ownership file")
+    if not isinstance(parent.get("pid"), int) or parent.get("pid") <= 0:
+        raise OwnershipError("parent has no pid")
     if parent.get("lock_container") != f"{LOCK_PREFIX}{base}-previous":
         raise OwnershipError("parent helper does not derive from the base nonce")
     _check_work(parent.get("work"), base, stored, f"aio-test-e2e.{base}.shared")
@@ -290,18 +417,18 @@ def validate(data, tmpdir=None):
             raise OwnershipError(f"resource names an unknown worker: {item!r}")
         name = item.get("name")
         if item["kind"] == "tag":
-            if (not isinstance(name, str) or TAG.fullmatch(name) is None
-                    or not name.startswith(f"127.0.0.1:{worker['registry_port']}/canterlot-")):
+            if not isinstance(name, str) or not _tag_belongs(worker, name):
                 raise OwnershipError(f"foreign tag in the ownership file: {name!r}")
+            if not isinstance(item.get("id"), str) or IMAGE_ID.fullmatch(item["id"]) is None:
+                raise OwnershipError(f"tag {name!r} has no exact image id")
         elif name != worker["registry" if item["kind"] == "registry" else "registry_volume"]:
             raise OwnershipError(f"foreign {item['kind']} in the ownership file: {name!r}")
     return data
 
 
 def docker_run(args):
-    done = subprocess.run([str(arg) for arg in args], capture_output=True, text=True,
+    return subprocess.run([str(arg) for arg in args], capture_output=True, text=True,
                           errors="replace", env={**os.environ, "LC_ALL": "C"})
-    return done
 
 
 def _docker(run, args, *, check=False):
@@ -312,44 +439,59 @@ def _docker(run, args, *, check=False):
     return done
 
 
-def _labels(text):
+def _container_names(run):
+    """{id: имя} из `docker ps`; метки не читаются и на запятые не делятся."""
+    done = _docker(run, ["docker", "ps", "-a", "--format", "{{.ID}}|{{.Names}}"], check=True)
     out = {}
-    for part in (text or "").split(","):
-        if "=" in part:
-            key, value = part.split("=", 1)
-            out[key] = value
-    return out
-
-
-def scan(data, run=docker_run):
-    """Найти только свои ресурсы; заголовок уже проверен."""
-    validate(data)
-    workers = data["workers"]
-    projects = {worker["project"] for worker in workers}
-    names = set()
-    for worker in workers:
-        names.add(worker["registry"])
-        names.add(worker["lock_prefix"])
-        names.add(data["parent"]["lock_container"])
-    found = {"containers": [], "volumes": [], "networks": [], "tags": [], "work": []}
-    seen = set()
-
-    done = _docker(run, ["docker", "ps", "-a", "--format", "{{json .}}"], check=True)
     for line in done.stdout.splitlines():
         if not line.strip():
             continue
-        row = json.loads(line)
-        labels = _labels(row.get("Labels"))
-        container_names = [name for name in (row.get("Names") or "").split(",") if name]
-        owned = (labels.get("com.docker.compose.project") in projects
-                 or labels.get("io.github.fenicu.canterlot.update-project") in projects)
-        for name in container_names:
-            if (name in names or name.startswith(worker["project"] + "-")
-                    or any(name.startswith(item["lock_prefix"]) for item in workers)):
-                owned = True
-        if owned and row.get("ID") not in seen:
-            seen.add(row.get("ID"))
-            found["containers"].append({"id": row.get("ID"), "name": container_names[0] if container_names else ""})
+        identifier, _, names = line.partition("|")
+        name = names.split(",", 1)[0].strip()
+        if identifier and name:
+            out[identifier.strip()] = name
+    return out
+
+
+def _image_id(run, ref):
+    done = _docker(run, ["docker", "image", "inspect", "--format", "{{.Id}}", ref], check=False)
+    if done.returncode != 0:
+        return None
+    value = done.stdout.strip()
+    if IMAGE_ID.fullmatch(value) is None:
+        raise OwnershipError(f"docker reported a strange image id for {ref}: {value!r}")
+    return value
+
+
+def _exact_container_names(data):
+    names = [data["parent"]["lock_container"]]
+    for worker in data["workers"]:
+        names.append(worker["registry"])
+        names.append(f"{worker['lock_prefix']}-previous")
+        for suffix in ONE_OFF_SUFFIXES:
+            names.append(f"{worker['project']}-{suffix}")
+    return names
+
+
+def scan(data, run=docker_run):
+    """Найти только свои ресурсы: точные фильтры меток и точные имена helper'ов."""
+    validate(data)
+    workers = data["workers"]
+    projects = {worker["project"] for worker in workers}
+    found = {"containers": [], "volumes": [], "networks": [], "tags": [], "work": []}
+    names = _container_names(run)
+    by_name = {name: identifier for identifier, name in names.items()}
+    identifiers = set()
+    for project in sorted(projects):
+        for label in ("com.docker.compose.project", "io.github.fenicu.canterlot.update-project"):
+            done = _docker(run, ["docker", "ps", "-aq", "--filter", f"label={label}={project}"],
+                           check=True)
+            identifiers.update(done.stdout.split())
+    for name in _exact_container_names(data):
+        if name in by_name:
+            identifiers.add(by_name[name])
+    found["containers"] = [{"id": identifier, "name": names.get(identifier, "")}
+                           for identifier in sorted(identifiers)]
 
     for project in sorted(projects):
         done = _docker(run, ["docker", "volume", "ls", "-q", "--filter",
@@ -367,8 +509,7 @@ def scan(data, run=docker_run):
                    check=False).returncode == 0 and worker["registry_volume"] not in found["volumes"]:
             found["volumes"].append(worker["registry_volume"])
     for item in data["resources"]:
-        if item["kind"] == "tag" and _docker(run, ["docker", "image", "inspect", item["name"]],
-                                             check=False).returncode == 0:
+        if item["kind"] == "tag" and _image_id(run, item["name"]) is not None:
             if item["name"] not in found["tags"]:
                 found["tags"].append(item["name"])
     for path, _nonce in _work_entries(data):
@@ -410,10 +551,19 @@ def cleanup(data, run=docker_run):
         done = _docker(run, ["docker", "network", "rm", network], check=False)
         if done.returncode != 0 and (done.stderr or "").strip():
             errors.append(f"network {network}: {(done.stderr or done.stdout).strip()[:300]}")
-    for tag in found["tags"]:
-        done = _docker(run, ["docker", "rmi", tag], check=False)
+    for item in data["resources"]:
+        if item["kind"] != "tag":
+            continue
+        current = _image_id(run, item["name"])
+        if current is None:
+            continue
+        if current != item["id"]:
+            errors.append(f"tag {item['name']} points to {current}, expected {item['id']}; "
+                          "refusing to remove a foreign or repointed tag")
+            continue
+        done = _docker(run, ["docker", "rmi", item["name"]], check=False)
         if done.returncode != 0 and (done.stderr or "").strip():
-            errors.append(f"tag {tag}: {(done.stderr or done.stdout).strip()[:300]}")
+            errors.append(f"tag {item['name']}: {(done.stderr or done.stdout).strip()[:300]}")
     for path, nonce in _work_entries(data):
         try:
             remove_work(path, nonce)
@@ -439,56 +589,31 @@ def cleanup(data, run=docker_run):
 
 
 class Ownership:
-    """Файл владения с блокировкой: обновления из нескольких процессов не теряются."""
+    """Файл владения. Пишет только родитель под LifetimeLock; запись атомарна."""
 
     def __init__(self, path):
         self.path = Path(path)
-        self.lock = self.path.with_name(self.path.name + ".lock")
 
     def exists(self):
         return self.path.is_file()
 
-    @contextmanager
-    def _locked(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(self.lock, os.O_CREAT | os.O_RDWR, 0o644)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
-        finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
-
     def create(self, data, *, replace=False):
-        with self._locked():
-            if self.path.exists() and not replace:
-                raise OwnershipError(f"ownership file already exists: {self.path}")
-            atomic_write_json(self.path, data)
+        if self.path.exists() and not replace:
+            raise OwnershipError(f"ownership file already exists: {self.path}")
+        atomic_write_json(self.path, data)
         return data
 
-    def release(self):
-        """Убрать файл блокировки после завершённой уборки (сам файл владения остаётся)."""
-        try:
-            self.lock.unlink()
-        except FileNotFoundError:
-            pass
-
     def read(self):
-        with self._locked():
-            try:
-                return json.loads(self.path.read_text())
-            except (OSError, ValueError) as error:
-                raise OwnershipError(f"cannot read {self.path}: {error}") from error
+        try:
+            return json.loads(self.path.read_text())
+        except (OSError, ValueError) as error:
+            raise OwnershipError(f"cannot read {self.path}: {error}") from error
 
     def update(self, mutate):
-        with self._locked():
-            try:
-                data = json.loads(self.path.read_text())
-            except (OSError, ValueError) as error:
-                raise OwnershipError(f"cannot read {self.path}: {error}") from error
-            mutate(data)
-            atomic_write_json(self.path, data)
-            return data
+        data = self.read()
+        mutate(data)
+        atomic_write_json(self.path, data)
+        return data
 
     def set_status(self, status, **extra):
         def apply(data):
@@ -497,8 +622,14 @@ class Ownership:
 
         return self.update(apply)
 
-    def add_worker(self, worker):
-        return self.update(lambda data: add_worker(data, worker))
+    def add_worker(self, worker, resources=()):
+        def apply(data):
+            add_worker(data, worker)
+            for kind, name, image_id in resources:
+                register_resource(data, worker["index"], kind, name, image_id=image_id)
 
-    def register(self, worker_index, kind, name):
-        return self.update(lambda data: register_resource(data, worker_index, kind, name))
+        return self.update(apply)
+
+    def register(self, worker_index, kind, name, image_id=None):
+        return self.update(lambda data: register_resource(
+            data, worker_index, kind, name, image_id=image_id))
