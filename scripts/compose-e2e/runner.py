@@ -573,9 +573,10 @@ def check_ownership(data: bytes | None) -> str | None:
     def walk(value):
         if isinstance(value, dict):
             for key, item in value.items():
-                if key in ("ok", "complete", "success") and item is False:
+                if key in ("ok", "complete", "success", "cleaned") and item is False:
                     refuse("the ownership report says the cleanup did not complete", 1)
-                if key in ("leftovers", "failed", "errors", "remaining") and item:
+                if key in ("leftover", "leftovers", "failed", "errors", "remaining") \
+                        and item:
                     refuse(f"the ownership report lists {key}", 1)
                 walk(item)
         elif isinstance(value, list):
