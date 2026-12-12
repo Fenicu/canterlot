@@ -517,6 +517,7 @@ class RunnerTests(unittest.TestCase):
         part = json.loads((directory / ".compose-out/part.json").read_text())
         self.assertEqual(part["matrix"]["selected"], [n for n in MATRIX
                                                       if n.startswith("updater_")])
+        self.assertEqual(part["speech"], {"mode": "unused", "image": None})
         _job, directory, run = self.fixture.run_part(path, "all")
         self.ok(run, "all run")
         part = json.loads((directory / ".compose-out/part.json").read_text())

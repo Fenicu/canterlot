@@ -75,6 +75,9 @@ scripts/compose-e2e/run.sh --images … --previous-images … --report .compose-
 фактические id до и после, Docker-демон и его версии, режим речи, хеш отчёта, код выхода и
 успех уборки временного каталога.
 
+`speech` в `part.json`: `system`, `container` или `unused` — последний только у части без
+случая диктовки, чтобы локальной части не требовался движок речи.
+
 Вызов из `job_run` (обе части — с `lease: "gate"`, точным `source` и `outputs`):
 
 ```json

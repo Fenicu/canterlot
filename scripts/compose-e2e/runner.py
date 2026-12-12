@@ -704,7 +704,12 @@ def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
         refuse(f"job {job} has no speech evidence")
     if speech["mode"] == "container":
         require_image_id(speech["image"], f"job {job} speech image")
-    elif speech["mode"] != "system" or speech["image"] is not None:
+    elif speech["mode"] == "system" and speech["image"] is None:
+        pass
+    elif speech["mode"] == "unused" and speech["image"] is None \
+            and "dictation_live_and_final" not in selected:
+        pass
+    else:
         refuse(f"job {job} has an unknown speech mode")
     environment = part["environment"]
     if environment != {"docker_api_version_set": False, "seams": []}:
@@ -941,7 +946,10 @@ def cmd_run(args) -> int:
         previous_file = temp / "previous-images.json"
         images_file.write_text(json.dumps(payload["images"], sort_keys=True) + "\n")
         previous_file.write_text(json.dumps(payload["previous_images"], sort_keys=True) + "\n")
-        speech, extra_env = prepare_speech(temp)
+        if "dictation_live_and_final" in selected:
+            speech, extra_env = prepare_speech(temp)
+        else:
+            speech, extra_env = {"mode": "unused", "image": None}, {}
         environment = {"docker_api_version_set": False, "seams": []}
         report_path = out / "report.json"
         out.mkdir(mode=0o700)
