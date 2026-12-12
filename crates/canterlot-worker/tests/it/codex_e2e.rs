@@ -2325,7 +2325,7 @@ async fn codex_mcp_status_before_thread_start_becomes_the_first_snapshot() {
         ),
         note(
             "mcpServer/startupStatus/updated",
-            json!({"name": "docs", "status": "starting"}),
+            json!({"name": "docs", "status": "starting", "threadId": "thread-main"}),
         ),
         w_in(3, "thread/start", json!({})),
         w_out(json!({"id": 3, "result": thread_result("thread-main", "gpt-6-luna")})),
@@ -2393,6 +2393,15 @@ async fn codex_mcp_status_updates_keep_names_and_drop_foreign_or_raw_fields() {
         "mcpServer/startupStatus/updated",
         json!({"name": "", "status": "ready", "threadId": "thread-main"}),
     ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot ", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "https://canary.example/mcp", "status": "ready",
+            "threadId": "thread-main"}),
+    ));
     let mut fake = Fake::new(lines);
     fake.start().await;
     assert!(next_mcp_snapshot(&mut fake).await.is_empty());
@@ -2407,18 +2416,12 @@ async fn codex_mcp_status_updates_keep_names_and_drop_foreign_or_raw_fields() {
             ("docs".to_owned(), "starting".to_owned())
         ]
     );
-    let changed = next_mcp_snapshot(&mut fake).await;
     assert_eq!(
-        changed,
+        next_mcp_snapshot(&mut fake).await,
         vec![
             ("canterlot".to_owned(), "connected".to_owned()),
             ("docs".to_owned(), "failed".to_owned())
         ]
-    );
-    let duplicate = next_mcp_snapshot(&mut fake).await;
-    assert_eq!(
-        duplicate, changed,
-        "a repeated notification does not duplicate the row"
     );
     let with_unknown = next_mcp_snapshot(&mut fake).await;
     assert_eq!(
@@ -2428,7 +2431,8 @@ async fn codex_mcp_status_updates_keep_names_and_drop_foreign_or_raw_fields() {
             ("docs".to_owned(), "failed".to_owned()),
             ("unknown".to_owned(), "unknown".to_owned())
         ],
-        "an unknown word is not success and a malformed name adds nothing"
+        "a repeated notification does not republish, an unknown word is not success, \
+         and a malformed name adds nothing"
     );
     assert!(!format!("{with_unknown:?}").contains(canary));
     fake.close().await;

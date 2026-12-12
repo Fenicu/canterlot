@@ -396,38 +396,27 @@ impl CodexAdapter {
     /// Наблюдение статуса MCP: публикуется только после подтверждения треда и
     /// только для серверов, которые процесс этой сессии действительно держит.
     fn note_mcp_status(&mut self, method: &str, params: &Value) {
-        let Some(servers) = self.mcp_statuses.note(method, params) else {
-            return;
-        };
-        let servers = self.visible_mcp_servers(servers);
-        self.events.push_back(AdapterEvent::McpServers { servers });
+        if let Some(servers) = self.mcp_statuses.note(method, params) {
+            self.events.push_back(AdapterEvent::McpServers { servers });
+        }
     }
 
     fn confirm_mcp_statuses(&mut self, thread_id: &str) {
-        let servers = self.mcp_statuses.confirm(thread_id);
-        let servers = self.visible_mcp_servers(servers);
-        self.events.push_back(AdapterEvent::McpServers { servers });
+        if let Some(servers) = self.mcp_statuses.confirm(thread_id) {
+            self.events.push_back(AdapterEvent::McpServers { servers });
+        }
     }
 
-    /// В изолированной сессии статус чужого сервера не показывается: её дом
-    /// содержит только canterlot и разрешённые владельцем серверы.
-    fn visible_mcp_servers(
-        &self,
-        servers: Vec<canterlot_proto::worker::v1::McpServerStatus>,
-    ) -> Vec<canterlot_proto::worker::v1::McpServerStatus> {
-        if !self.isolate_mcp {
-            return servers;
-        }
-        servers
-            .into_iter()
-            .filter(|server| {
-                server.name == mcp::SERVER_NAME
-                    || self
-                        .delegate_mcp_kept
-                        .iter()
-                        .any(|allowed| allowed == &server.name)
-            })
-            .collect()
+    /// Изолированной сессии доступны только canterlot и оставленные владельцем
+    /// серверы; фильтр применяется до накопления статусов и до занятия места.
+    fn configure_mcp_statuses(&mut self) {
+        let allowed = self.isolate_mcp.then(|| {
+            let mut names = Vec::with_capacity(self.delegate_mcp_kept.len() + 1);
+            names.push(mcp::SERVER_NAME.to_owned());
+            names.extend(self.delegate_mcp_kept.iter().cloned());
+            names
+        });
+        self.mcp_statuses.set_allowed(allowed);
     }
 
     /// Забыть наблюдения прежнего процесса; прежний снимок в хабе заменяется пустым.
@@ -1507,6 +1496,7 @@ impl CodexAdapter {
         } else {
             None
         };
+        self.configure_mcp_statuses();
         let dev = thread::compose_developer_instructions(
             &next,
             &self.owner,
@@ -1646,6 +1636,7 @@ impl CodexAdapter {
                 }
             }
         };
+        self.configure_mcp_statuses();
         let mode = self.mode;
         let model = self
             .effective
@@ -2549,6 +2540,7 @@ impl Adapter for CodexAdapter {
         } else {
             None
         };
+        self.configure_mcp_statuses();
         let launch = LaunchSpec {
             executable: &self.cfg.executable,
             exec_dir: &self.exec_dir,
