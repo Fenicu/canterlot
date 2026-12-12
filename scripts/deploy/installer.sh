@@ -112,7 +112,7 @@ require_version() {
 version_key() {
     local major minor patch
     IFS=. read -r major minor patch <<<"$1"
-    printf '%010d%010d%010d' "$major" "$minor" "$patch"
+    printf '%06d%06d%06d' "$((10#${major}))" "$((10#${minor}))" "$((10#${patch}))"
 }
 
 cmd_detect() {
@@ -215,7 +215,17 @@ hub_baseline() {
         >"${TMP}/manifest.facts"
     fetch_ops "$(host_path "${HUB_OPS}")" "${TMP}/hub-ops"
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/hub-ops" \
-        --role hub --out "${SESSION}/hub-baseline.json" >"${TMP}/hub-baseline.facts"
+        --role hub --out "${TMP}/hub-baseline-new.json" >"${TMP}/hub-baseline.facts"
+    if [[ -f ${SESSION}/hub-baseline.json ]]; then
+        python3 -I -c 'import json,sys
+a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2]))
+if a.get("digest") != b.get("digest") or a.get("hashes") != b.get("hashes"):
+    sys.exit("the hub operation baseline changed since the preflight")' \
+            "${SESSION}/hub-baseline.json" "${TMP}/hub-baseline-new.json" \
+            || die "the hub operation history changed since the pinned baseline"
+    else
+        mv "${TMP}/hub-baseline-new.json" "${SESSION}/hub-baseline.json"
+    fi
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" identity --dir "${TMP}/hub-ops" \
         --manifest "${TMP}/installation.toml" >"${TMP}/identity.facts"
 }
@@ -232,17 +242,29 @@ worker_baseline() {
         || die "cannot read the worker status"
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" worker-snapshot --file "${status}" \
         --out "${SESSION}/worker-executions.json" --version "$1" --hub-version "$2" \
-        --max-age "${INSTALLER_CONNECT_MAX_AGE_S:-300}" >"${TMP}/worker-status.facts" || exit 2
+        >"${TMP}/worker-status.facts" || exit 2
     "${current}/bin/canterlot-worker" capabilities >"${TMP}/worker-capabilities" 2>&1 \
         || die "the worker does not report its capabilities"
-    check_worker_pid "${current}"
+    check_worker_pid current
+    check_caller_context
+    check_worker_live 0
     mkdir -p "${TMP}/worker-ops"
     if [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]]; then
         cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops/" \
             || die "cannot read the worker operation records"
     fi
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/worker-ops" \
-        --role worker --prefix worker_ops_ --out "${SESSION}/worker-baseline.json" >"${TMP}/worker-baseline.facts"
+        --role worker --prefix worker_ops_ --out "${TMP}/worker-baseline-new.json" >"${TMP}/worker-baseline.facts"
+    if [[ -f ${SESSION}/worker-baseline.json ]]; then
+        python3 -I -c 'import json,sys
+a=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2]))
+if a.get("digest") != b.get("digest") or a.get("hashes") != b.get("hashes"):
+    sys.exit("the worker operation baseline changed since the preflight")' \
+            "${SESSION}/worker-baseline.json" "${TMP}/worker-baseline-new.json" \
+            || die "the worker operation history changed since the pinned baseline"
+    else
+        mv "${TMP}/worker-baseline-new.json" "${SESSION}/worker-baseline.json"
+    fi
     # Совместимость живых сопровождений с целевым кодом: тот же spec_compat, что
     # у нативной предпроверки, по каждому различному бинарю. В репозитории, не в проде.
     while IFS= read -r exe; do
@@ -262,22 +284,113 @@ snapshot_ids() {
         "${SESSION}/worker-executions.json" 2>/dev/null || true
 }
 
-# Управляющая служба воркера: живой PID и его exe под релизами воркера. Один
-# status --json этого не доказывает.
+# Управляющая служба воркера: точный юнит, KillMode=process, живой PID, его
+# executable из выбранного релиза и совпадение хеша. Один status --json этого не доказывает.
 check_worker_pid() {
-    local current="$1" pid exe
+    local expected_rel="$1" expected_sha="${2:-}" pid exe want killmode
+    killmode="$(systemctl --user show "${WORKER_UNIT}" -p KillMode --value 2>/dev/null || true)"
+    [[ ${killmode} == "process" ]] \
+        || die "the worker unit ${WORKER_UNIT} has KillMode ${killmode:-unknown}, not process"
     pid="$(systemctl --user show "${WORKER_UNIT}" -p MainPID --value 2>/dev/null || true)"
     if ! [[ ${pid} =~ ^[0-9]+$ ]] || ((pid <= 0)); then
         die "the worker service ${WORKER_UNIT} has no live MainPID"
     fi
     exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
-    [[ ${exe##*/} == "canterlot-worker" ]] || die "worker PID ${pid} runs ${exe:-unknown}, not canterlot-worker"
-    case "${exe}" in
-        "${WORKER_HOME}"/.local/opt/canterlot/releases/*) ;;
-        *) die "worker PID ${pid} runs ${exe}, outside the worker releases" ;;
-    esac
+    want="$(readlink -f "$(worker_path "/.local/opt/canterlot/${expected_rel}/bin/canterlot-worker")" 2>/dev/null || true)"
+    [[ -n ${want} ]] || die "the selected worker release ${expected_rel} has no executable"
+    [[ ${exe} == "${want}" ]] \
+        || die "worker PID ${pid} runs ${exe:-unknown}, not the selected ${want}"
     WORKER_PID_SHA="$(sha256sum "${exe}" 2>/dev/null | cut -d' ' -f1 || true)"
     [[ ${WORKER_PID_SHA} =~ ^[0-9a-f]{64}$ ]] || die "cannot hash the worker executable ${exe}"
+    if [[ -n ${expected_sha} ]]; then
+        [[ ${WORKER_PID_SHA} == "${expected_sha}" ]] \
+            || die "the worker executable ${exe} does not match the selected release"
+    fi
+}
+
+# Вызывающий не должен быть убит перезапуском юнита и не должен висеть под job-shim.
+# Разрешён привязанный supervisor этой машины или standalone вне cgroup юнита.
+check_caller_context() {
+    local ctx rc=0 cgroup self
+    [[ -f "${SCRIPT_DIR}/lib.sh" ]] || die "the caller scanner lib.sh is missing"
+    ctx="$(bash -c 'source "$1/lib.sh"; worker_caller_context "$2" "$3"' _ "${SCRIPT_DIR}" \
+        "${WORKER_HOME}" "$(snapshot_ids)")" || rc=$?
+    ((rc == 0)) || die "cannot establish the caller context"
+    case "${ctx}" in
+        supervisor\ * | standalone) ;;
+        job-shim\ *) die "the release runs under a job-shim (${ctx}); it must not be interrupted by the worker restart" ;;
+        foreign\ *) die "the release runs under a supervisor that is not attached to this machine (${ctx})" ;;
+        *) die "unexpected caller context: ${ctx}" ;;
+    esac
+    cgroup="$(systemctl --user show "${WORKER_UNIT}" -p ControlGroup --value 2>/dev/null || true)"
+    if [[ -n ${cgroup} ]]; then
+        self="$(sed 's/^0:://' /proc/self/cgroup 2>/dev/null || true)"
+        case "${self}" in
+            "${cgroup}" | "${cgroup}"/*)
+                die "the release runs inside the worker unit cgroup ${cgroup}; a restart would kill it" ;;
+        esac
+    fi
+}
+
+worker_machine_id() {
+    sed -n 's/^machine_id[ ]*=[ ]*"\([0-9a-fA-F-]*\)".*/\1/p' "$(worker_path /.config/canterlot/worker.toml)" 2>/dev/null | sed -n 1p
+}
+
+# Реальная доступность машины: журнал текущего запуска юнита заканчивается live,
+# строка machines в базе установщика available и reported_at не старше запуска,
+# каталог возможностей/харнессов совпадает с EXPECT цели.
+check_worker_live() {
+    local wait_s="${1:-0}" waited=0 since since_epoch uptime wlog last_state mid row avail age
+    local caps harnesses exp_caps exp_harness cap h problem
+    since="$(systemctl --user show "${WORKER_UNIT}" -p ActiveEnterTimestamp --value 2>/dev/null || true)"
+    [[ -n ${since} ]] || die "cannot read the start time of ${WORKER_UNIT}"
+    since_epoch="$(date -d "${since}" +%s 2>/dev/null)" || die "cannot parse the start time '${since}'"
+    mid="$(worker_machine_id)"
+    [[ ${mid} =~ ^[0-9a-fA-F-]{36}$ ]] || die "cannot read machine_id from the worker config"
+    exp_caps=""
+    exp_harness=""
+    if [[ -f ${DIST}/EXPECT ]]; then
+        exp_caps="$(sed -n 's/^capabilities=//p' "${DIST}/EXPECT" 2>/dev/null | sed -n 1p || true)"
+        exp_harness="$(sed -n 's/^harnesses=//p' "${DIST}/EXPECT" 2>/dev/null | sed -n 1p || true)"
+    fi
+    while :; do
+        problem=""
+        uptime=$(( $(date +%s) - since_epoch ))
+        if ! wlog="$(journalctl --user -u "${WORKER_UNIT}" --since "${since}" --no-pager)"; then
+            problem="cannot read the worker journal since ${since}"
+        else
+            last_state="$(printf '%s\n' "${wlog}" | grep -E 'session state state="' | tail -1 | sed -n 's/.*state="\([a-z_]*\)".*/\1/p')" || last_state=""
+            [[ ${last_state} == "live" ]] || problem="the worker journal shows no live session (last: ${last_state:-none})"
+        fi
+        if [[ -z ${problem} ]]; then
+            row="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "select availability || ':' || coalesce(floor(extract(epoch from (now() - reported_at)))::bigint::text, 'never') from machines where id = '${mid}'")")" \
+                || die "cannot read the machine row from the installer database"
+            row="${row//[[:space:]]/}"
+            avail="${row%%:*}"
+            age="${row##*:}"
+            if [[ ${avail} != "available" ]]; then
+                problem="the hub does not see the worker: availability '${avail:-missing}'"
+            elif ! [[ ${age} =~ ^[0-9]+$ ]] || ((age > uptime + 5)); then
+                problem="the hub does not see the worker: reported_at ${age} s old, worker started ${uptime} s ago"
+            fi
+        fi
+        if [[ -z ${problem} ]]; then
+            caps="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "select array_to_string(capabilities, ',') from machines where id = '${mid}'")")" \
+                || die "cannot read machines.capabilities"
+            harnesses="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "select string_agg(harness, ',' order by harness) from machine_harnesses where machine_id = '${mid}'")")" \
+                || die "cannot read machine_harnesses"
+            for cap in ${exp_caps}; do
+                case ",${caps}," in *",${cap},"*) ;; *) problem="machine lacks capability ${cap}"; break ;; esac
+            done
+            for h in ${exp_harness}; do
+                case ",${harnesses}," in *",${h},"*) ;; *) problem="machine lacks harness ${h}"; break ;; esac
+            done
+        fi
+        [[ -z ${problem} ]] && return 0
+        ((waited < wait_s)) || die "the worker is not live: ${problem}"
+        sleep 1
+        waited=$((waited + 1))
+    done
 }
 
 # Живые исполнения и оболочки задач: скан /proc по exe и argv, без pgrep -f
@@ -553,7 +666,7 @@ payload_verify_pinned() {
     for key in payload_manifest_sha256 payload_outer_sha256 payload_inventory_sha256; do
         want="$(session_fact "${key}")"
         got="$(sed -n "s/^${key}=//p" "${TMP}/payload-now.facts" | head -1)"
-        [[ -z ${want} || ${want} == "${got}" ]] || return 1
+        [[ ${want} =~ ^[0-9a-f]{64}$ && ${want} == "${got}" ]] || return 1
     done
     cp "${TMP}/payload-now.facts" "${TMP}/payload.facts"
 }
@@ -594,6 +707,7 @@ cmd_stage() {
 
 recheck_hub() {
     check_hub_root
+    check_caller_context
     session_load
     fetch_install_toml
     install_facts >"${TMP}/install.facts" || exit 2
@@ -732,6 +846,9 @@ verify_hub_live() {
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" mounts --file "${mounts}" \
         --source "$(host_path "/opt/canterlot/hub/releases/${VER}")" \
         --dest /opt/canterlot/hub/current >/dev/null || return 1
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" mounts --file "${mounts}" \
+        --source "$(fact_get manifest_dir)" --dest /etc/canterlot/manifest >/dev/null || return 1
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" mount-guard --file "${mounts}" >/dev/null || return 1
     version_out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T hub sha256sum /opt/canterlot/hub/current/bin/canterlot-hub")" \
         || die "cannot hash the hub executable inside the container"
     [[ ${version_out%% *} == "$(sed -n 's/^hub_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
@@ -850,7 +967,8 @@ cmd_hub() {
     local rc=0 verify_rc=0
     set +e
     remote "env -u CANTERLOT_CTL_WORKER_ONLY -u CANTERLOT_CTL_IN_UNIT -u CANTERLOT_REEXEC \
-        timeout ${UPDATE_TIMEOUT} $(shq "${CTL_TARGET}") update --version $(shq "${VER}") --from-dir $(shq "$(stage_path)")"
+        timeout ${UPDATE_TIMEOUT} $(shq "${CTL_TARGET}") update --version $(shq "${VER}") --from-dir $(shq "$(stage_path)")" \
+        >"${SESSION}/hub-update-tool.log" 2>&1
     rc=$?
     set -e
     log "hub update exited ${rc}"
@@ -866,14 +984,14 @@ cmd_hub() {
     fetch_ops "$(host_path "${HUB_OPS}")" "${TMP}/hub-ops-failed" 2>/dev/null || return 3
     if python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-after --dir "${TMP}/hub-ops-failed" \
         --baseline "${SESSION}/hub-baseline.json" --target "${VER}" --role hub \
-        --previous "${HUB_PREVIOUS}" >"${TMP}/hub-failed.facts" 2>/dev/null; then
-        log "the hub recorded Done but the command exited ${rc}: the outcome is ambiguous"
-        return 3
-    fi
-    local result
-    result="$(sed -n 's/^record_result=//p' "${TMP}/hub-failed.facts" 2>/dev/null || true)"
-    if [[ ${result} == "NeedsOwner" || ${result} == "RolledBack" || ${result} == "FailedBeforeChange" || ${result} == "Aborted" ]]; then
-        return 1
+        --previous "${HUB_PREVIOUS}" --outcome-only >"${TMP}/hub-failed.facts" 2>/dev/null; then
+        local result
+        result="$(sed -n 's/^record_result=//p' "${TMP}/hub-failed.facts" | head -1)"
+        case "${result}" in
+            NeedsOwner | RolledBack | FailedBeforeChange | Aborted) return 1 ;;
+            Done) log "the hub recorded Done but the command exited ${rc}: the outcome is ambiguous"; return 3 ;;
+            *) return 3 ;;
+        esac
     fi
     return 3
 }
@@ -926,7 +1044,9 @@ verify_worker_live() {
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" worker-after --file "${status}" \
         --snapshot "${SESSION}/worker-executions.json" --version "${VER}" --hub-version "${VER}" \
         >"${TMP}/worker-after.facts" || return 1
-    check_worker_pid "${current}"
+    check_worker_pid "releases/${VER}" "$(sed -n 's/^worker_bin_sha256=//p' "${TMP}/payload.facts")"
+    check_caller_context
+    check_worker_live "${INSTALLER_CONNECT_WAIT:-60}"
     mkdir -p "${TMP}/worker-ops-after"
     [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]] \
         || return 1
@@ -973,7 +1093,8 @@ cmd_worker() {
     printf 'dispatched=yes\n'
     set +e
     env -u CANTERLOT_CTL_WORKER_ONLY -u CANTERLOT_CTL_IN_UNIT -u CANTERLOT_REEXEC \
-        HOME="${WORKER_HOME}" "${ctl}" update --version "${VER}" --from-dir "${DIST}/publish"
+        HOME="${WORKER_HOME}" "${ctl}" update --version "${VER}" --from-dir "${DIST}/publish" \
+        >"${SESSION}/worker-update-tool.log" 2>&1
     rc=$?
     set -e
     log "worker update exited ${rc}"
@@ -991,14 +1112,14 @@ cmd_worker() {
     cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops-failed/" || return 3
     if python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-after --dir "${TMP}/worker-ops-failed" \
         --baseline "${SESSION}/worker-baseline.json" --target "${VER}" --role worker \
-        >"${TMP}/worker-failed.facts" 2>/dev/null; then
-        log "the worker recorded Done but the command exited ${rc}: the outcome is ambiguous"
-        return 3
-    fi
-    local result
-    result="$(sed -n 's/^record_result=//p' "${TMP}/worker-failed.facts" 2>/dev/null || true)"
-    if [[ ${result} == "NeedsOwner" || ${result} == "RolledBack" || ${result} == "FailedBeforeChange" || ${result} == "Aborted" ]]; then
-        return 1
+        --outcome-only >"${TMP}/worker-failed.facts" 2>/dev/null; then
+        local result
+        result="$(sed -n 's/^record_result=//p' "${TMP}/worker-failed.facts" | head -1)"
+        case "${result}" in
+            NeedsOwner | RolledBack | FailedBeforeChange | Aborted) return 1 ;;
+            Done) log "the worker recorded Done but the command exited ${rc}: the outcome is ambiguous"; return 3 ;;
+            *) return 3 ;;
+        esac
     fi
     return 3
 }
@@ -1028,47 +1149,11 @@ cmd_live() {
     need_value DIST "--dist"
     need_value SESSION "--session"
     session_load
-    local current status
     payload_verify_pinned || exit 2
-    fetch_install_toml
-    install_facts >"${TMP}/install.facts" || exit 2
-    fetch_manifest
-    fetch_ops "$(host_path "${HUB_OPS}")" "${TMP}/hub-ops-live"
-    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-after --dir "${TMP}/hub-ops-live" \
-        --baseline "${SESSION}/hub-baseline.json" --target "${VER}" --role hub \
-        --previous "${HUB_PREVIOUS}" --expect-id "${HUB_RECORD}" >/dev/null || exit 2
-    current="$(remote "readlink $(shq "$(host_path /opt/canterlot/hub/current)")")" || exit 2
-    [[ ${current} == "releases/${VER}" ]] || die "hub current moved away from ${VER}"
-    current="$(remote_sha "$(host_path "/opt/canterlot/hub/current/bin/canterlot-hub")")" || exit 2
-    [[ ${current} == "$(sed -n 's/^hub_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
-        || die "the installed hub executable changed after the update"
-    local ctl_target ctl_sha
-    ctl_target="$(remote_readlink "$(host_path "${INSTALLER_CTL_PATH}")")" || exit 2
-    [[ ${ctl_target} == *"/ctl/${VER}/"* ]] || die "the installed CLI moved away from the target ${VER}"
-    ctl_sha="$(remote_sha "${ctl_target}")" || exit 2
-    [[ ${ctl_sha} == "$(sed -n 's/^ctl_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
-        || die "the installed CLI changed after the update"
-    current="$(worker_path /.local/opt/canterlot/current)"
-    [[ "$(readlink "${current}")" == "releases/${VER}" ]] || die "worker current moved away from ${VER}"
-    current="$(sha256sum "${current}/bin/canterlot-worker" | cut -d' ' -f1)"
-    [[ ${current} == "$(sed -n 's/^worker_bin_sha256=//p' "${TMP}/payload.facts")" ]] \
-        || die "the installed worker executable changed after the update"
-    local live_worker
-    live_worker="$(worker_path /.local/opt/canterlot/current)"
-    "${live_worker}/bin/canterlot-worker" status --json \
-        --config "$(worker_path /.config/canterlot/worker.toml)" >"${TMP}/worker-live.json" \
-        || die "cannot read the worker status"
-    python3 -I "${SCRIPT_DIR}/installer-evidence.py" worker-after --file "${TMP}/worker-live.json" \
-        --snapshot "${SESSION}/worker-executions.json" --version "${VER}" --hub-version "${VER}" \
-        >/dev/null || exit 2
-    check_worker_pid "${live_worker}"
-    mkdir -p "${TMP}/worker-ops-live"
-    [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]] || exit 2
-    cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops-live/" || exit 2
-    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-after \
-        --dir "${TMP}/worker-ops-live" --baseline "${SESSION}/worker-baseline.json" \
-        --target "${VER}" --role worker --expect-id "${WORKER_RECORD}" >/dev/null \
-        || die "the worker operation disappeared before publication"
+    # Полная read-only проверка: payload, записи, живая база, монтирование, probe,
+    # порты, публичная и контейнерная PWA, старые чанки, сокет, worker и его PID.
+    ( verify_hub_live "${HUB_RECORD}" ) || exit 2
+    ( verify_worker_live "${WORKER_RECORD}" ) || exit 2
     printf 'live=ok\n'
 }
 
