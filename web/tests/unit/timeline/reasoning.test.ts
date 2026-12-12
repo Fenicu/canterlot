@@ -3,6 +3,7 @@ import {
   SHORT_REASONING_WORDS,
   liveLineQuiet,
   reasoningDuration,
+  reasoningLiveLines,
   reasoningPresentation,
   reasoningPreview,
   reasoningTail,
@@ -115,6 +116,45 @@ describe("reasoning tail", () => {
     expect(tail.endsWith("строка 399")).toBe(true);
     // Первая строка не обрезана посередине: хвост начинается с целой строки.
     expect(tail.split("\n")[0]).toMatch(/^строка \d+$/);
+  });
+});
+
+describe("live reasoning markup", () => {
+  const textOf = (lines: ReturnType<typeof reasoningLiveLines>): string =>
+    lines.map((line) => line.spans.map((span) => span.text).join("")).join("\n");
+
+  it("strips_streamed_heading_and_bold_markers", () => {
+    const lines = reasoningLiveLines("## План\n**Важно** и ещё");
+    expect(lines.map((line) => line.heading)).toEqual([true, false]);
+    expect(textOf(lines)).toBe("План\nВажно и ещё");
+    expect(lines[1]!.spans).toEqual([
+      { text: "Важно", style: "bold" },
+      { text: " и ещё", style: "plain" },
+    ]);
+  });
+
+  it("keeps_plain_text_literal_asterisks_and_inline_code", () => {
+    const lines = reasoningLiveLines("2 * 3 = 6 и **жирный**\n`a**b**`");
+    expect(textOf(lines)).toBe("2 * 3 = 6 и жирный\na**b**");
+    expect(lines[1]!.spans).toEqual([{ text: "a**b**", style: "code" }]);
+    expect(textOf(reasoningLiveLines("snake_case и 2 * 3"))).toBe("snake_case и 2 * 3");
+  });
+
+  it("keeps_partially_streamed_text_without_waiting_for_the_closer", () => {
+    expect(textOf(reasoningLiveLines("**Head"))).toBe("Head");
+    expect(textOf(reasoningLiveLines("## Head"))).toBe("Head");
+    expect(reasoningLiveLines("## Head")[0]!.heading).toBe(true);
+    expect(reasoningLiveLines("**Head")[0]!.spans).toEqual([{ text: "Head", style: "bold" }]);
+  });
+
+  it("does_not_read_markdown_inside_a_fenced_code_block", () => {
+    const lines = reasoningLiveLines("```\n**not bold**\n```");
+    expect(textOf(lines)).toBe("**not bold**");
+    expect(lines[0]!.spans).toEqual([{ text: "**not bold**", style: "code" }]);
+  });
+
+  it("does_not_open_bold_before_a_space", () => {
+    expect(textOf(reasoningLiveLines("** два **"))).toBe("** два **");
   });
 });
 

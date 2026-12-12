@@ -42,6 +42,53 @@ describe('edit card', () => {
     expect(card.line).toBe('Правка app.py · +1 −1');
   });
 
+  it('pi_edit_counts_lines_from_old_text_and_new_text', () => {
+    const card = edit(made('edit', { path: '/srv/app.ts', edits: [{ oldText: 'a\nb\nc', newText: 'a\nB\nB2\nc' }] }, 'ok'))!;
+    expect(card.data.kind).toBe('edit');
+    expect([card.data.added, card.data.removed]).toEqual([2, 1]);
+    expect(card.line).toBe('Правка app.ts · +2 −1');
+    // Раскрытие получает строки разницы, а не пустоту.
+    expect(card.data.files[0]!.lines.some((line) => line.kind === 'add' && line.text === 'B')).toBe(true);
+    expect(card.data.files[0]!.lines.some((line) => line.kind === 'del' && line.text === 'b')).toBe(true);
+  });
+
+  it('pi_edit_supports_several_edits_with_counts_and_hunks', () => {
+    const card = edit(
+      made(
+        'edit',
+        {
+          path: '/srv/app.ts',
+          edits: [
+            { oldText: 'x', newText: 'y' },
+            { oldText: 'p', newText: 'p\nq' }
+          ]
+        },
+        'ok'
+      )
+    )!;
+    expect([card.data.added, card.data.removed]).toEqual([2, 1]);
+    expect(card.line).toBe('Правка app.ts · +2 −1');
+    expect(card.data.files[0]!.lines.filter((line) => line.kind === 'hunk').map((line) => line.text)).toEqual(['правка 1 из 2', 'правка 2 из 2']);
+  });
+
+  it('pi_edit_counts_an_empty_side_as_an_insertion_or_a_deletion', () => {
+    const inserted = edit(made('edit', { path: '/srv/new.ts', edits: [{ oldText: '', newText: 'one\ntwo' }] }, 'ok'))!;
+    expect([inserted.data.added, inserted.data.removed]).toEqual([2, 0]);
+    expect(inserted.line).toBe('Правка new.ts · +2 −0');
+    const deleted = edit(made('edit', { path: '/srv/old.ts', edits: [{ oldText: 'one\ntwo', newText: '' }] }, 'ok'))!;
+    expect([deleted.data.added, deleted.data.removed]).toEqual([0, 2]);
+    expect(deleted.line).toBe('Правка old.ts · +0 −2');
+  });
+
+  it('pi_edit_does_not_fabricate_counts_from_malformed_edits', () => {
+    const missing = edit(made('edit', { path: '/srv/partial.ts', edits: [{ oldText: 'one' }] }, 'ok'))!;
+    expect(missing.data.counted).toBe(false);
+    expect(missing.line).toBe('Правка partial.ts');
+    const mixed = edit(made('edit', { path: '/srv/mixed.ts', edits: [{ oldText: 'a', newText: 'b' }, { oldText: 'c' }] }, 'ok'))!;
+    expect(mixed.data.counted).toBe(false);
+    expect(mixed.line).toBe('Правка mixed.ts');
+  });
+
   it('claude_write_tells_a_new_file_from_an_overwrite', () => {
     const created = edit(made('Write', { file_path: '/w/docs/new.md', content: '# T\n\ntext\n' }, 'File created successfully at: /w/docs/new.md'))!;
     expect(created.data.kind).toBe('add');
