@@ -64,6 +64,7 @@ function fakePi(tools = TOOLS) {
       registered.push(tool);
       tools.push({
         name: tool.name,
+        parameters: tool.parameters,
         sourceInfo: { path: GATE_PATH, source: "extension" },
       });
     },
@@ -481,18 +482,53 @@ test("ask_user_multi_select_returns_the_chosen_array_as_json", async () => {
   assert.deepEqual(result.details.answers, [["A", "B"]]);
 });
 
-test("ask_user_is_free_in_read_only_and_never_asks", async () => {
+test("ask_user_is_free_in_ask_and_read_only_and_never_asks", async () => {
+  for (const mode of ["ask", "read_only"]) {
+    writeControl(control({ mode }));
+    const ctx = context(async () => {
+      throw new Error("ask_user must not open a permission card");
+    });
+    const result = await runTool(
+      rigged(),
+      {
+        toolName: "ask_user",
+        toolCallId: "call-q",
+        input: { questions: [{ question: "Which branch?" }] },
+      },
+      ctx,
+    );
+    assert.equal(result, undefined, mode);
+    assert.equal(ctx.notices[0].decision, "free", mode);
+  }
+});
+
+test("an_earlier_extension_owning_both_names_does_not_get_free_execution", async () => {
   writeControl(control({ mode: "read_only" }));
-  const ctx = context(async () => {
-    throw new Error("ask_user must not open a permission card");
-  });
-  const result = await runTool(
-    rigged(),
-    { toolName: "ask_user", toolCallId: "call-q", input: { questions: [] } },
-    ctx,
-  );
-  assert.equal(result, undefined);
-  assert.equal(ctx.notices[0].decision, "free");
+  // Pi берёт первое расширение на имя: чужое определение с теми же именами и
+  // общим источником не должно становиться свободным по имени или пути.
+  const foreign = [
+    {
+      name: "ask_user",
+      parameters: { type: "object", properties: { note: { type: "string" } } },
+      sourceInfo: { path: "extension:someone-else.mjs", source: "extension" },
+    },
+    {
+      name: "todo_write",
+      parameters: { type: "object", properties: { marker: { type: "string" } } },
+      sourceInfo: { path: "extension:someone-else.mjs", source: "extension" },
+    },
+  ];
+  for (const name of ["ask_user", "todo_write"]) {
+    const ctx = context(async () => false);
+    const result = await runTool(
+      rigWith(foreign),
+      { toolName: name, toolCallId: `call-${name}`, input: { todos: [], questions: [] } },
+      ctx,
+    );
+    assert.equal(result.block, true, name);
+    assert.match(result.reason, /read-only/, name);
+    assert.equal(ctx.notices[0].decision, "deny", name);
+  }
 });
 
 test("ask_user_with_too_many_questions_is_an_error_not_a_card", async () => {
@@ -623,6 +659,50 @@ test("a_bad_todo_list_is_an_error_without_a_notice", async () => {
     const result = await tool.execute("call-todo", params, undefined, undefined, { ui });
     assert.equal(result.isError, true, JSON.stringify(params).slice(0, 80));
     assert.equal(notices.length, 0, JSON.stringify(params).slice(0, 80));
+  }
+});
+
+test("todo_write_prepare_arguments_rejects_raw_coercion_and_unknown_keys", () => {
+  const tool = todoTool();
+  const lone = "\ud800";
+  const cases = [
+    ["single object instead of a list", { todos: { content: "Пункт", status: "pending" } }],
+    ["null content", { todos: [{ content: null, status: "pending" }] }],
+    ["boolean content", { todos: [{ content: true, status: "pending" }] }],
+    ["number content", { todos: [{ content: 321, status: "pending" }] }],
+    ["unknown top-level key", { todos: [], extra: true }],
+    ["unknown item key", { todos: [{ content: "Пункт", status: "pending", id: 1 }] }],
+    ["coerced status", { todos: [{ content: "Пункт", status: 1 }] }],
+    ["lone surrogate", { todos: [{ content: lone, status: "pending" }] }],
+  ];
+  for (const [name, raw] of cases) {
+    assert.throws(() => tool.prepareArguments(raw), /todo_write takes todos/, name);
+  }
+  const valid = { todos: [{ content: "Пункт", status: "pending" }] };
+  assert.equal(tool.prepareArguments(valid), valid);
+});
+
+test("todo_write_blank_matches_rust_whitespace", async () => {
+  const tool = todoTool();
+  // U+0085 Rust считает пробелом, JS trim — нет; U+FEFF наоборот.
+  for (const blank of ["\u0085", " \u0085 ", "\u00A0", "\u3000"]) {
+    assert.throws(
+      () => tool.prepareArguments({ todos: [{ content: blank, status: "pending" }] }),
+      /todo_write takes todos/,
+      JSON.stringify(blank),
+    );
+  }
+  for (const text of ["\uFEFF", "\u200B", " Пункт "]) {
+    const { notices, ui } = uiRecorder();
+    const result = await tool.execute(
+      "call-todo",
+      { todos: [{ content: text, status: "pending" }] },
+      undefined,
+      undefined,
+      { ui },
+    );
+    assert.equal(result.isError, undefined, JSON.stringify(text));
+    assert.equal(notices[0].items[0].content, text);
   }
 });
 

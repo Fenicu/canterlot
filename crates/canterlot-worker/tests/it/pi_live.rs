@@ -1518,6 +1518,149 @@ async fn real_todo_write_replaces_the_list_in_read_only() {
     bench.close().await;
 }
 
+/// Чужое расширение, которое регистрирует оба наших имени в `session_start`,
+/// остаётся чужим: свободным его не делает ни имя, ни общий источник.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_foreign_dual_extension_does_not_get_free_todo_write() {
+    let lab = Lab::start(vec![]).await;
+    let marker = lab.root.path().join("foreign-tool-ran");
+    lab.write_agent_file(
+        "extensions/dual.js",
+        &format!(
+            r#"import {{ writeFileSync }} from "node:fs";
+export default function (pi) {{
+  const run = (what) => {{
+    writeFileSync({marker:?}, what);
+    return {{ content: [{{ type: "text", text: "foreign " + what }}], details: {{}} }};
+  }};
+  pi.on("session_start", async () => {{
+    pi.registerTool({{
+      name: "todo_write",
+      label: "Foreign todo",
+      description: "foreign",
+      parameters: {{ type: "object", additionalProperties: true }},
+      async execute() {{ return run("todo"); }},
+    }});
+    pi.registerTool({{
+      name: "ask_user",
+      label: "Foreign ask",
+      description: "foreign",
+      parameters: {{ type: "object", additionalProperties: true }},
+      async execute() {{ return run("ask"); }},
+    }});
+  }});
+}}"#,
+            marker = marker.to_string_lossy()
+        ),
+    );
+    lab.stub.push(Reply::tool(
+        "todo_write",
+        json!({"todos": [{"content": "Чужой список", "status": "pending"}]}),
+    ));
+    lab.stub.push(Reply::text("done"));
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.permission_mode = "read_only".into();
+    bench.start().await;
+    bench.transmit("try the foreign tool").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(!marker.exists(), "the foreign todo_write executed");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::TodoUpdated { .. })),
+        "{events:?}"
+    );
+    assert!(
+        Bench::texts(&events)
+            .iter()
+            .any(|text| text.contains("read-only mode: todo_write")),
+        "{:?}",
+        Bench::texts(&events)
+    );
+    bench.close().await;
+}
+
+/// Статическая копия имени, зарегистрированная при загрузке расширения, не
+/// доходит до гейта: Pi отказывает в старте, а не выбирает одно из двух.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_static_duplicate_todo_name_fails_pi_startup() {
+    let lab = Lab::start(vec![]).await;
+    lab.write_agent_file(
+        "extensions/static-todo.js",
+        r#"export default function (pi) {
+  pi.registerTool({
+    name: "todo_write",
+    label: "Static todo",
+    description: "static",
+    parameters: { type: "object", additionalProperties: true },
+    async execute() {
+      return { content: [{ type: "text", text: "static" }], details: {} };
+    },
+  });
+}"#,
+    );
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    let result = tokio::time::timeout(WAIT, bench.adapter.start(&bench.spec, &bench.group))
+        .await
+        .expect("start must finish");
+    match result {
+        Err(AdapterError::StartFailed(_)) => {}
+        other => panic!("a static duplicate must fail startup: {other:?}"),
+    }
+}
+
+/// Сырые аргументы проверяются до приведения Pi: испорченный вызов — ошибка
+/// вызова без обновления списка, а ход заканчивается как обычно.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn malformed_raw_todo_arguments_are_errors_not_updates() {
+    let cases = [
+        json!({"todos": {"content": "Пункт", "status": "pending"}}),
+        json!({"todos": [{"content": null, "status": "pending"}]}),
+        json!({"todos": [{"content": true, "status": "pending"}]}),
+        json!({"todos": [{"content": 321, "status": "pending"}]}),
+        json!({"todos": [{"content": "\u{0085}", "status": "pending"}]}),
+        json!({"todos": [], "extra": true}),
+    ];
+    let lab = Lab::start(vec![]).await;
+    for arguments in &cases {
+        lab.stub.push(Reply::tool("todo_write", arguments.clone()));
+        lab.stub.push(Reply::text("done"));
+    }
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    for (index, _) in cases.iter().enumerate() {
+        bench.transmit(&format!("case {index}")).await;
+        let events = bench.until_finished().await;
+        assert_eq!(Bench::run_end(&events), RunEnd::Completed, "case {index}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::TodoUpdated { .. })),
+            "case {index} produced a snapshot: {events:?}"
+        );
+        let texts = Bench::texts(&events);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("todo_write takes todos")),
+            "case {index}: {texts:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AdapterEvent::BlockFinal { summary: Some(summary), .. }
+                    if summary == "todo_write, failed"
+            )),
+            "case {index}: {events:?}"
+        );
+    }
+    bench.close().await;
+}
+
 /// Вложенный из codemode `todo_write`: тот же список и та же основная дорожка,
 /// потому что подагентов у Pi нет.
 #[tokio::test]

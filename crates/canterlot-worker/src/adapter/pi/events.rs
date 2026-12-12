@@ -174,6 +174,8 @@ pub struct Translator {
     noticed: HashSet<String>,
     /// Проверенные списки `todo_write`, ждущие успешного конца своего вызова.
     pending_todos: HashMap<String, Vec<TodoItem>>,
+    /// Прерывание уже началось: новые списки не принимаются до следующего хода.
+    todos_stopped: bool,
     /// Вызовы, которые уже начали исполняться: повторный `tool_execution_start`
     /// с тем же id — нарушение протокола.
     started_calls: HashSet<String>,
@@ -252,6 +254,7 @@ impl Translator {
             held: HeldTools::default(),
             noticed: HashSet::new(),
             pending_todos: HashMap::new(),
+            todos_stopped: false,
             started_calls: HashSet::new(),
             violation: None,
             usage: BTreeMap::new(),
@@ -314,8 +317,18 @@ impl Translator {
     /// одним `TodoUpdated` только после успешного завершения. У Pi нет
     /// подагентов, поэтому вложенный вызов codemode остаётся в основной дорожке.
     pub fn on_todo_notice(&mut self, notice: &super::gate::TodoNotice) {
+        if self.todos_stopped {
+            return;
+        }
         self.pending_todos
             .insert(notice.tool_call_id.clone(), notice.items.clone());
+    }
+
+    /// Прерывание: списки, ещё не подтверждённые концом вызова, отбрасываются,
+    /// а новые не принимаются до следующего хода. Уже вышедшие остаются.
+    pub fn stop_todos(&mut self) {
+        self.todos_stopped = true;
+        self.pending_todos.clear();
     }
 
     /// Подтверждённый ответ владельца отличает отказ от ошибки исполнения.
@@ -341,6 +354,7 @@ impl Translator {
         self.tools.clear();
         self.noticed.clear();
         self.pending_todos.clear();
+        self.todos_stopped = false;
         self.started_calls.clear();
         self.violation = None;
         self.current = None;
@@ -357,6 +371,7 @@ impl Translator {
         self.tools.clear();
         self.noticed.clear();
         self.pending_todos.clear();
+        self.todos_stopped = false;
         self.started_calls.clear();
         self.violation = None;
         self.current = None;
@@ -1147,7 +1162,7 @@ impl Translator {
             let frame_name = frame.get("toolName").and_then(Value::as_str);
             let identity = tool.name == super::gate::TODO_TOOL
                 && frame_name.is_none_or(|name| name == super::gate::TODO_TOOL);
-            if !failed && executed && !tool.denied && identity {
+            if !failed && executed && !tool.denied && identity && !self.todos_stopped {
                 out.push_back(AdapterEvent::TodoUpdated { lane: None, items });
             }
         }
@@ -1389,6 +1404,8 @@ impl Translator {
         self.blocks.clear();
         self.noticed.clear();
         self.pending_todos.clear();
+        // Ход кончился: запоздавшее уведомление этого хода уже не применится.
+        self.todos_stopped = true;
         self.started_calls.clear();
         self.steers.clear();
         self.prompt_message_seen = false;

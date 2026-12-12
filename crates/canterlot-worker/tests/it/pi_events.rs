@@ -1089,3 +1089,68 @@ fn a_todo_notice_for_another_call_changes_nothing() {
     events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
     assert!(todo_lists(&events).is_empty(), "{events:?}");
 }
+
+#[test]
+fn an_interrupt_drops_a_pending_todo_snapshot() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_todo",
+        vec![todo_update("Не успел", TodoStatus::Completed)],
+    ));
+    translator.stop_todos();
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    assert!(todo_lists(&events).is_empty(), "{events:?}");
+}
+
+#[test]
+fn a_todo_notice_after_the_interrupt_is_ignored() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    translator.stop_todos();
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_todo",
+        vec![todo_update("После прерывания", TodoStatus::Completed)],
+    ));
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    assert!(todo_lists(&events).is_empty(), "{events:?}");
+}
+
+#[test]
+fn a_completed_todo_update_stands_after_an_interrupt() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&todo_start("call_one", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_one",
+        vec![todo_update("Готово до прерывания", TodoStatus::Completed)],
+    ));
+    events.extend(translator.on_frame(&todo_end("call_one", false, true)));
+    translator.stop_todos();
+    events.extend(translator.on_frame(&todo_start("call_two", None)));
+    translator.on_todo_notice(&todo_notice(
+        "call_two",
+        vec![todo_update("После прерывания", TodoStatus::Pending)],
+    ));
+    events.extend(translator.on_frame(&todo_end("call_two", false, true)));
+    let lists = todo_lists(&events);
+    assert_eq!(lists.len(), 1, "{events:?}");
+    assert_eq!(lists[0].1[0].text, "Готово до прерывания");
+}
+
+#[test]
+fn a_new_turn_takes_todo_notices_again() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    translator.stop_todos();
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_todo",
+        vec![todo_update("Новый ход", TodoStatus::InProgress)],
+    ));
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    assert_eq!(todo_lists(&events).len(), 1, "{events:?}");
+}

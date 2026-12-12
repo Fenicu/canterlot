@@ -1522,6 +1522,28 @@ mod tests {
     }
 
     #[test]
+    fn todo_blank_uses_rust_whitespace() {
+        // U+0085 Rust считает пробелом, JS trim — нет; U+FEFF наоборот.
+        for blank in ["\u{0085}", " \u{0085} ", "\u{00a0}", "\u{3000}"] {
+            let frame = notify(todo_value(
+                "call_todo",
+                json!([{"content": blank, "status": "pending"}]),
+            ));
+            assert_eq!(classify(&frame, NONCE), UiFrame::Other, "{blank:?}");
+        }
+        let UiFrame::Todo(notice) = classify(
+            &notify(todo_value(
+                "call_todo",
+                json!([{"content": "\u{feff}", "status": "pending"}]),
+            )),
+            NONCE,
+        ) else {
+            panic!("U+FEFF is text, not whitespace");
+        };
+        assert_eq!(notice.items[0].text, "\u{feff}");
+    }
+
+    #[test]
     fn a_todo_notice_with_another_tool_name_is_foreign() {
         let mut value = todo_value("call_todo", json!([]));
         value["toolName"] = json!("todowrite");

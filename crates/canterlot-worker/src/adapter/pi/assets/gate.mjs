@@ -34,6 +34,8 @@ const TODO_STATUSES = new Set(["pending", "in_progress", "completed", "cancelled
 const TODO_DESCRIPTION =
   "Replace the near-term task list shown above the input. This is not the project plan board.";
 const TODO_SNIPPET = "Replace the near-term task list above the input (not the plan board)";
+const TODO_INVALID =
+  "todo_write takes todos: at most 256 items, each with non-empty content up to 4096 bytes and status pending, in_progress, completed or cancelled";
 const MODES = new Set(["owner", "ask", "bypass", "read_only"]);
 const PATH_TOOLS = new Set(["read", "ls", "grep", "find"]);
 const RECURSIVE_TOOLS = new Set(["grep", "find"]);
@@ -104,12 +106,38 @@ const TODO_PARAMETERS = {
   required: ["todos"],
 };
 
-/// Источник зарегистрированного нами `ask_user`: чужой инструмент с тем же
-/// именем свободным не считается.
-let askUserSource = null;
-
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/// Пробелы ровно как у Rust `char::is_whitespace` (его зовёт `str::trim()` в
+/// `gate.rs`): JS `trim()` не считает пробелом U+0085, а U+FEFF считает, и
+/// расхождение давало бы успешный вызов без обновления списка.
+const RUST_SPACE = /[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/u;
+
+function blank(text) {
+  if (text.length === 0) return true;
+  for (const char of text) {
+    if (!RUST_SPACE.test(char)) return false;
+  }
+  return true;
+}
+
+/// Строка без одиночных суррогатов: такой текст не переживёт JSON-разбор в
+/// воркере, а вызов не должен выглядеть успешным.
+function wellFormed(text) {
+  if (typeof text.isWellFormed === "function") return text.isWellFormed();
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /// Строгая схема: любое расхождение делает политику неизвестной, а значит закрытой.
@@ -159,14 +187,20 @@ function sourceOf(pi, name) {
   return typeof source === "string" && source ? source : null;
 }
 
-/// Инструмент зарегистрирован нашим расширением: `todo_write` и `ask_user` несут
-/// один `sourceInfo.path` (у встроенной фабрики `<inline:N>`). Имя без источника
-/// ничего не доказывает: чужой `todo_write` свободным не становится.
-function ownTool(pi, name) {
-  const source = sourceOf(pi, name);
-  if (source === null) return false;
-  const askUser = sourceOf(pi, "ask_user");
-  return askUser !== null && source === askUser;
+/// Наше определение инструмента: объект схемы тот же, что мы передали в
+/// `registerTool` (Pi отдаёт его же из `getAllTools()`). Источник и имя у чужого
+/// расширения совпадают с нашими, поэтому доказывает только тождество схемы.
+/// Без доказательства инструмент свободным не становится.
+function ownTool(pi, name, parameters) {
+  let tools;
+  try {
+    tools = pi.getAllTools();
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(tools)) return false;
+  const tool = tools.find((candidate) => candidate && candidate.name === name);
+  return Boolean(tool && tool.parameters === parameters);
 }
 
 /// Сервер MCP-инструмента: инструменты всех серверов несут один `sourceInfo.path`,
@@ -410,7 +444,9 @@ function normalizeTodos(params) {
   for (const entry of raw) {
     if (!isObject(entry) || Object.keys(entry).length !== 2) return null;
     const content = typeof entry.content === "string" ? entry.content : null;
-    if (content === null || content.trim().length === 0 || content.includes("\0")) return null;
+    if (content === null || !wellFormed(content) || blank(content) || content.includes("\0")) {
+      return null;
+    }
     if (Buffer.byteLength(content, "utf8") > MAX_TODO_TEXT_BYTES) return null;
     if (!TODO_STATUSES.has(entry.status)) return null;
     items.push({ content, status: entry.status });
@@ -424,11 +460,7 @@ function todoUpdate(ctx, toolCallId, params) {
   const control = readControl();
   if (!control) return todoError("canterlot gate: control file unavailable");
   const items = normalizeTodos(params);
-  if (!items) {
-    return todoError(
-      "todo_write takes todos: at most 256 items, each with non-empty content up to 4096 bytes and status pending, in_progress, completed or cancelled",
-    );
-  }
+  if (!items) return todoError(TODO_INVALID);
   const message = JSON.stringify({
     marker: TODO_MARKER,
     nonce: control.nonce,
@@ -539,6 +571,13 @@ export default function gate(pi) {
     ],
     parameters: TODO_PARAMETERS,
     executionMode: "sequential",
+    // Pi приводит аргументы к схеме до `execute` (`content: 321` становится
+    // строкой). Сырой вход проверяем здесь, до приведения: иначе испорченный
+    // вызов вернул бы успех и ложное обновление.
+    prepareArguments(raw) {
+      if (normalizeTodos(raw) === null) throw new Error(TODO_INVALID);
+      return raw;
+    },
     async execute(toolCallId, params, _signal, _onUpdate, ctx) {
       return todoUpdate(ctx, toolCallId, params);
     },
@@ -546,13 +585,6 @@ export default function gate(pi) {
   pi.on("session_start", async (_event, ctx) => {
     const control = readControl();
     if (!control) return;
-    // Источник инструмента доступен только после привязки сессии. Если Pi его
-    // не показал, остаётся проверка по имени: чужих расширений после нас нет.
-    try {
-      askUserSource = sourceOf(pi, "ask_user");
-    } catch {
-      askUserSource = null;
-    }
     ctx.ui.setStatus("canterlot", "gate-ready:" + control.nonce);
     reportMcp(pi, ctx, control);
   });
@@ -574,10 +606,7 @@ export default function gate(pi) {
 
     // Свой вопрос никогда не просит разрешения и работает в read_only: он сам
     // показывает карточку владельцу. Карточку вызова отпускаем как свободную.
-    if (
-      event.toolName === "ask_user" &&
-      (askUserSource === null || sourceOf(pi, "ask_user") === askUserSource)
-    ) {
+    if (event.toolName === "ask_user" && ownTool(pi, "ask_user", ASK_USER_PARAMETERS)) {
       globalThis[FIRST_INPUTS]?.delete(event.toolCallId);
       ctx.ui.notify(notice(control, event, "free", event.input), "info");
       return undefined;
@@ -585,7 +614,7 @@ export default function gate(pi) {
 
     // Список задач — внутренние метаданные сессии: ни файлов, ни оболочки, ни
     // сети он не трогает, поэтому свободен и в `read_only`, как `ask_user`.
-    if (event.toolName === TODO_TOOL && ownTool(pi, TODO_TOOL)) {
+    if (event.toolName === TODO_TOOL && ownTool(pi, TODO_TOOL, TODO_PARAMETERS)) {
       globalThis[FIRST_INPUTS]?.delete(event.toolCallId);
       ctx.ui.notify(notice(control, event, "free", event.input), "info");
       return undefined;

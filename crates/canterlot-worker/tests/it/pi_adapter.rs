@@ -682,6 +682,93 @@ async fn todo_write_full_snapshot_gives_one_update_in_the_main_lane() {
 }
 
 #[tokio::test]
+async fn interrupt_after_a_todo_notice_drops_the_pending_snapshot() {
+    let first = json!([{"content": "До прерывания", "status": "completed"}]);
+    let second = json!([{"content": "После прерывания", "status": "pending"}]);
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n{}\n{}\n{}\n> {}\n{}\n{}\n{}\n{}\n{}\n> {}\n{}\n{}\n{}\n",
+        json!({"type": "prompt", "message": "First"}),
+        json!({"type": "response", "id": "c0", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        json!({"type": "tool_execution_start", "toolCallId": "call_todo_1",
+               "toolName": "todo_write", "args": {"todos": first}}),
+        todo_notice("call_todo_1", first),
+        json!({"type": "tool_execution_end", "toolCallId": "call_todo_1",
+               "toolName": "todo_write", "result": {"content": [], "details": {}},
+               "isError": false, "durationMs": 2}),
+        json!({"type": "agent_settled", "aborted": false}),
+        json!({"type": "prompt", "message": "Second"}),
+        json!({"type": "response", "id": "c1", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        json!({"type": "tool_execution_start", "toolCallId": "call_todo_2",
+               "toolName": "todo_write", "args": {"todos": second}}),
+        todo_notice("call_todo_2", second.clone()),
+        json!({"type": "tool_execution_update", "toolCallId": "call_todo_2",
+               "toolName": "todo_write", "args": {"todos": second},
+               "partialResult": {"content": []}}),
+        json!({"type": "abort"}),
+        json!({"type": "response", "id": "a0", "command": "abort", "success": true,
+               "data": null}),
+        json!({"type": "tool_execution_end", "toolCallId": "call_todo_2",
+               "toolName": "todo_write", "result": {"content": [], "details": {}},
+               "isError": false, "durationMs": 2}),
+        json!({"type": "agent_settled", "aborted": true}),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("First")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, first_events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let completed = first_events
+        .iter()
+        .filter(|event| matches!(event, AdapterEvent::TodoUpdated { .. }))
+        .count();
+    assert_eq!(completed, 1, "{first_events:?}");
+    bench.expect_awaiting_input().await;
+
+    assert!(matches!(
+        bench.transmit(&bench.input("Second")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let mut pending = Vec::new();
+    loop {
+        let event = bench.event().await;
+        let result_block = matches!(
+            event,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::ToolResult,
+                ..
+            }
+        );
+        pending.push(event);
+        if result_block {
+            break;
+        }
+    }
+    assert!(matches!(
+        bench.adapter.interrupt().await,
+        InterruptOutcome::Acknowledged
+    ));
+    let (end, rest) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Interrupted);
+    pending.extend(rest);
+    let updates = pending
+        .iter()
+        .filter(|event| matches!(event, AdapterEvent::TodoUpdated { .. }))
+        .count();
+    assert_eq!(
+        updates, 0,
+        "a snapshot after the interrupt must not apply: {pending:?}"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
 async fn interrupt_drops_a_pending_permission_request_without_closing_it_twice() {
     let mut bench = Bench::fixture("gate_interrupt");
     bench.spec.permission_mode = "ask".into();
