@@ -143,6 +143,7 @@ SH
     mkdir -p "${FAKE_ROOT}/worker/data/executions/${execution_id}"
     "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker" \
         supervise --exec-dir "${FAKE_ROOT}/worker/data/executions/${execution_id}" >/dev/null 2>&1 &
+    printf '%s\n' "$!" >"${FAKE_ROOT}/state/supervise.pid"
     printf '{"version":"1.0.0","connected":true,"connected_since":"%s","hub_version":"1.0.0","executions":[{"id":"%s","attached":true,"supervisor_exe":"%s"}]}\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${execution_id}" \
         "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker" \
@@ -171,10 +172,34 @@ SH
     printf '1.0.0\n' >"${FAKE_ROOT}/state/container-hub-version"
 }
 
+INSTALLER_ROOTS=()
 setup_installer() {
     setup_case "release-installer-$1"
     make_release_repo
     make_installer_site
+    INSTALLER_ROOTS+=("${FAKE_ROOT}")
+}
+
+cleanup_installer_roots() {
+    local root f pid
+    for root in "${INSTALLER_ROOTS[@]}"; do
+        for f in state/hub-pid state/supervise.pid state/unit-local-canterlot-worker.pid; do
+            [ -f "${root}/${f}" ] || continue
+            pid="$(cat "${root}/${f}")"
+            [ -z "${pid}" ] || kill -KILL "${pid}" 2>/dev/null || true
+        done
+    done
+}
+
+# Фоновые процессы стенда: страховка поверх общего скана FAKE_ROOT.
+teardown_case() {
+    local pid f
+    for f in state/hub-pid state/supervise.pid state/unit-local-canterlot-worker.pid; do
+        [ -f "${FAKE_ROOT}/${f}" ] || continue
+        pid="$(cat "${FAKE_ROOT}/${f}")"
+        [ -z "${pid}" ] || kill -KILL "${pid}" 2>/dev/null || true
+    done
+    harness_cleanup normal
 }
 
 # Вызовы утилиты установщика: строка на вызов.
@@ -775,6 +800,7 @@ assert_eq "$(cat "${FAKE_ROOT}/state/stage.list")" "${expected}" "the stage hold
 teardown_case
 case_end
 
+cleanup_installer_roots
 if [ "${FAIL_COUNT}" = "0" ]; then
     printf 'PASS: all installer release cases\n'
 else
