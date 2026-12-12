@@ -323,13 +323,12 @@ check_caller_context() {
         *) die "unexpected caller context: ${ctx}" ;;
     esac
     cgroup="$(systemctl --user show "${WORKER_UNIT}" -p ControlGroup --value 2>/dev/null || true)"
-    if [[ -n ${cgroup} ]]; then
-        self="$(sed 's/^0:://' /proc/self/cgroup 2>/dev/null || true)"
-        case "${self}" in
-            "${cgroup}" | "${cgroup}"/*)
-                die "the release runs inside the worker unit cgroup ${cgroup}; a restart would kill it" ;;
-        esac
-    fi
+    [[ -n ${cgroup} ]] || die "cannot read the cgroup of ${WORKER_UNIT}; the caller context is not proven"
+    self="$(sed 's/^0:://' /proc/self/cgroup 2>/dev/null || true)"
+    case "${self}" in
+        "${cgroup}" | "${cgroup}"/*)
+            die "the release runs inside the worker unit cgroup ${cgroup}; a restart would kill it" ;;
+    esac
 }
 
 worker_machine_id() {
@@ -716,6 +715,7 @@ recheck_hub() {
     [[ ${HUB_PREVIOUS} == "$(session_fact hub_previous)" ]] \
         || die "the live hub moved from $(session_fact hub_previous) to ${HUB_PREVIOUS} since the preflight"
     destinations
+    worker_destinations
     check_disk
     fetch_manifest
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" manifest --file "${TMP}/installation.toml" \
@@ -918,6 +918,7 @@ cmd_identity() {
     hub_baseline
     check_hub_versions
     destinations
+    worker_destinations
     check_disk
     worker_baseline "${HUB_PREVIOUS}" "${HUB_PREVIOUS}"
     check_worker_versions
@@ -1069,6 +1070,7 @@ cmd_worker() {
     need_value SESSION "--session"
     session_load
     payload_verify_pinned || exit 2
+    ( verify_hub_live "${HUB_RECORD:-}" ) || die "the hub result does not verify before the worker dispatch"
     reject_activity
     local current config rc=0 verify_rc=0
     current="$(worker_path /.local/opt/canterlot/current)"
@@ -1078,7 +1080,11 @@ cmd_worker() {
     [[ "$(sha256sum "${current}/bin/canterlot-worker" | cut -d' ' -f1)" == "${WORKER_PREVIOUS_SHA}" ]] \
         || die "the worker executable changed since the preflight"
     mkdir -p "${TMP}/worker-ops-now"
-    cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops-now/" 2>/dev/null || true
+    if [[ -e "$(worker_path /.local/state/canterlot-ctl/ops)" ]]; then
+        [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]] || die "the worker operation records path is not a directory"
+        cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/worker-ops-now/" \
+            || die "cannot read the worker operation records"
+    fi
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/worker-ops-now" \
         --role worker --prefix worker_ops_ --out "${TMP}/worker-baseline-now.json" >/dev/null
     local want_worker have_worker
