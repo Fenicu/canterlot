@@ -374,7 +374,9 @@ if mode == "cleanup_fail":
     cleanup = {"ok": False, "errors": ["project teardown failed"],
                "remaining": {"containers": ["stuck"]}, "removed": {}}
 if proof:
-    report.update({"jobs": jobs, "cleanup": cleanup, "workers": ["worker-a"]})
+    report.update({"jobs": jobs, "cleanup": cleanup, "workers": [{
+        "index": 0, "group": "main", "nonce": "0123456789abcdef00",
+        "cases": selected or ["fresh_bootstrap"], "complete": True}]})
     report["ok"] = report["ok"] and cleanup["ok"]
 if mode == "skip":
     report["cases"][0]["status"] = "skipped"
@@ -991,6 +993,29 @@ class RunnerTests(unittest.TestCase):
                                      input_sha="0" * 64)
         self.refuses(wrong, "another input fingerprint", "another input")
 
+    def test_recover_check_does_not_repair_or_create_state(self) -> None:
+        path, result = self.fixture.input()
+        self.ok(result, "input")
+        job, _directory, run = self.fixture.run_part(path, "core", daemon=RUNNER_DAEMON)
+        self.ok(run, "core run")
+        ledger = self.fixture.ledger(job)
+        base = ledger.parent.parent
+        job_dir = ledger.parent
+        tmp = ledger / "tmp"
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        modes = {str(item): item.stat().st_mode & 0o777
+                 for item in (base, job_dir, ledger)}
+        done = self.fixture.recover(path, job, check=True, daemon=RUNNER_DAEMON)
+        self.ok(done, "read-only recovery check")
+        self.assertFalse(tmp.exists(), "recover --check created a temporary directory")
+        for item, mode in modes.items():
+            self.assertEqual(Path(item).stat().st_mode & 0o777, mode,
+                             f"recover --check changed the mode of {item}")
+        os.chmod(ledger, 0o755)
+        unsafe = self.fixture.recover(path, job, check=True, daemon=RUNNER_DAEMON)
+        self.refuses(unsafe, "a non-private ledger", "not a private directory")
+
     def test_recover_refuses_foreign_daemon_attempt_symlink_or_active_run(self) -> None:
         path, result = self.fixture.input()
         self.ok(result, "input")
@@ -1295,6 +1320,67 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNone(broken_part["ownership"])
         self.assertNotEqual(broken_part["exit_code"], 0)
 
+    def test_verify_rejects_a_downgraded_cleanup_proof(self) -> None:
+        path, core, updater = self.split()
+        target = self.fixture.work / "verified.json"
+        collected = self.fixture.worker_state / "job-outputs" / core / ".compose-out"
+        part_path = collected / "part.json"
+        report_path = collected / "report.json"
+        ownership_path = collected / "report.json.ownership.json"
+
+        part = json.loads(part_path.read_text())
+        part.pop("cleanup_required")
+        part_path.write_text(json.dumps(part, indent=1) + "\n")
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "a part without cleanup_required", "wrong fields")
+        self.restore(core)
+
+        collected = self.fixture.worker_state / "job-outputs" / core / ".compose-out"
+        part_path = collected / "part.json"
+        part = json.loads(part_path.read_text())
+        part["cleanup_required"] = False
+        part_path.write_text(json.dumps(part, indent=1) + "\n")
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "a part with cleanup_required false", "does not require cleanup proof")
+        self.restore(core)
+
+        collected = self.fixture.worker_state / "job-outputs" / core / ".compose-out"
+        part_path = collected / "part.json"
+        report_path = collected / "report.json"
+        ownership_path = collected / "report.json.ownership.json"
+        report = json.loads(report_path.read_text())
+        for key in ("jobs", "cleanup", "workers"):
+            report.pop(key, None)
+        data = json.dumps(report, indent=1).encode() + b"\n"
+        report_path.write_bytes(data)
+        ownership_path.unlink()
+        part = json.loads(part_path.read_text())
+        part["report"]["sha256"] = hashlib.sha256(data).hexdigest()
+        part["ownership"] = None
+        part_path.write_text(json.dumps(part, indent=1) + "\n")
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "a stripped report and ledger with a matching hash",
+                     "jobs, workers and cleanup proof")
+
+    def test_verify_rejects_boolean_integer_fields(self) -> None:
+        path, core, updater = self.split()
+        target = self.fixture.work / "verified.json"
+        for label, mutate, needle in (
+                ("a boolean format",
+                 lambda part: part.__setitem__("format", True), "wrong format"),
+                ("boolean jobs",
+                 lambda part: part.__setitem__("jobs", True), "bad --jobs"),
+                ("a boolean attempt",
+                 lambda part: part["job"].__setitem__("attempt", True), "bad attempt")):
+            collected = self.fixture.worker_state / "job-outputs" / core / ".compose-out"
+            part_path = collected / "part.json"
+            part = json.loads(part_path.read_text())
+            mutate(part)
+            part_path.write_text(json.dumps(part, indent=1) + "\n")
+            self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                         label, needle)
+            self.restore(core)
+
     def test_verify_rejects_weak_or_mismatched_parallel_proof(self) -> None:
         path, core, updater = self.split()
         target = self.fixture.work / "verified.json"
@@ -1336,7 +1422,23 @@ class RunnerTests(unittest.TestCase):
 
         self.rewrite(core, no_workers)
         self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
-                     "a report without workers", "incomplete parallel proof")
+                     "a report without workers", "complete jobs, workers and cleanup")
+        self.restore(core)
+
+        def incomplete_worker(report):
+            report["workers"][0]["complete"] = False
+
+        self.rewrite(core, incomplete_worker)
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "an incomplete worker", "did not complete")
+        self.restore(core)
+
+        def no_worker_entries(report):
+            report["workers"] = []
+
+        self.rewrite(core, no_worker_entries)
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "an empty workers list", "no workers for its selected cases")
         self.restore(core)
 
         def other_cleanup(report):

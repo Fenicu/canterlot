@@ -645,21 +645,37 @@ def check_cleanup(cleanup, what: str) -> None:
         refuse(f"{what} cleanup retains resources", 1)
 
 
-def check_parallel_report(report: dict, jobs: int, ownership_expected: bool) -> dict | None:
-    """Новый режим обязан назвать число задач, рабочие и ту же уборку; старый — только jobs=1."""
+def check_parallel_report(report: dict, jobs: int) -> dict:
+    """Каждый runner-отчёт обязан назвать задачи, завершённых рабочих и ту же уборку."""
     fields = {key: report.get(key, ...) for key in ("jobs", "cleanup", "workers")}
-    present = [key for key, value in fields.items() if value is not ...]
-    if not present:
-        if jobs > 1 or ownership_expected:
-            refuse("the report has no parallel jobs, workers and cleanup proof", 1)
-        return None
-    if len(present) != 3:
-        refuse("the report has an incomplete parallel proof", 1)
+    if any(value is ... for value in fields.values()):
+        refuse("the report has no complete jobs, workers and cleanup proof", 1)
     if type(fields["jobs"]) is not int or fields["jobs"] != jobs:
         refuse("the report jobs number differs from the requested --jobs", 1)
     check_cleanup(fields["cleanup"], "the report")
-    if not isinstance(fields["workers"], list) or (jobs > 1 and not fields["workers"]):
+    workers = fields["workers"]
+    if not isinstance(workers, list):
         refuse("the report has no workers array", 1)
+    selected = report.get("selected")
+    if selected and not workers:
+        refuse("the report has no workers for its selected cases", 1)
+    indexes = set()
+    for position, worker in enumerate(workers):
+        if not isinstance(worker, dict):
+            refuse(f"the report worker {position} is not an object", 1)
+        index = worker.get("index")
+        if type(index) is not int or index < 0 or index in indexes:
+            refuse(f"the report worker {position} has a bad index", 1)
+        indexes.add(index)
+        for key in ("group", "nonce"):
+            if not isinstance(worker.get(key), str) or not worker[key]:
+                refuse(f"the report worker {position} has no {key}", 1)
+        cases = worker.get("cases")
+        if not isinstance(cases, list) or not cases \
+                or any(not isinstance(name, str) for name in cases):
+            refuse(f"the report worker {position} has no case list", 1)
+        if worker.get("complete") is not True:
+            refuse(f"the report worker {position} did not complete", 1)
     if report.get("retained"):
         refuse("the report retains resources", 1)
     return fields["cleanup"]
@@ -739,8 +755,27 @@ def ensure_plain_directories(path: Path) -> None:
             refuse(f"{current} is not a directory")
 
 
+def check_plain_directories(path: Path) -> None:
+    """Только чтение: каждый компонент уже существует, обычный каталог и не ссылка."""
+    path = Path(path)
+    if not path.is_absolute():
+        refuse(f"{path} is not an absolute path")
+    anchor = Path(path.anchor)
+    current = anchor
+    for part in path.relative_to(anchor).parts:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            refuse(f"{current} does not exist")
+        if stat.S_ISLNK(info.st_mode):
+            refuse(f"{current} is a symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            refuse(f"{current} is not a directory")
+
+
 def private_directory(path: Path, *, create: bool = False) -> None:
-    """Свой каталог журнала: обычный, не ссылка, только этого пользователя."""
+    """Свой каталог журнала: обычный, не ссылка, только этого пользователя и 0700."""
     path = Path(path)
     try:
         info = os.lstat(path)
@@ -758,7 +793,8 @@ def private_directory(path: Path, *, create: bool = False) -> None:
         refuse(f"{path} is not a directory")
     if info.st_uid != os.geteuid():
         refuse(f"{path} is not owned by this user")
-    os.chmod(path, 0o700)
+    if info.st_mode & 0o077:
+        refuse(f"{path} is not a private directory")
 
 
 def evidence_directory(job: str, attempt: int, *, create: bool,
@@ -792,6 +828,7 @@ def evidence_directory(job: str, attempt: int, *, create: bool,
             refuse(f"the recovery ledger {path} is a symlink")
         if not stat.S_ISDIR(info.st_mode):
             refuse(f"the recovery ledger {path} is not a directory")
+    check_plain_directories(base)
     private_directory(base)
     private_directory(job_dir)
     private_directory(target)
@@ -950,23 +987,23 @@ def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
     part_bytes = read_bytes(collected / "part.json", MAX_PART, f"the part record of job {job}",
                             nofollow=True)
     part = parse_json(part_bytes, f"the part record of job {job}")
-    if set(part) - PART_KEYS or (PART_KEYS - {"cleanup_required"}) - set(part):
-        missing = sorted((PART_KEYS - {"cleanup_required"}) - set(part))
+    if set(part) != PART_KEYS:
+        missing = sorted(PART_KEYS - set(part))
         extra = sorted(set(part) - PART_KEYS)
         refuse(f"the part record of job {job} has the wrong fields (missing: "
                f"{', '.join(missing) or 'none'}; extra: {', '.join(extra) or 'none'})")
-    if part["format"] != FORMAT or part["kind"] != KIND_PART:
+    if type(part["format"]) is not int or part["format"] != FORMAT \
+            or part["kind"] != KIND_PART:
         refuse(f"the part record of job {job} has the wrong format")
-    cleanup_required = part.get("cleanup_required", False)
-    if not isinstance(cleanup_required, bool):
-        refuse(f"the part record of job {job} has a bad cleanup requirement")
+    if part["cleanup_required"] is not True:
+        refuse(f"the part record of job {job} does not require cleanup proof")
     job_info = part["job"]
     if not isinstance(job_info, dict) or set(job_info) != {"uuid", "attempt", "dir"}:
         refuse(f"the part record of job {job} has no job identity")
     if job_info["uuid"] != job:
         refuse(f"the part record of job {job} names another job")
     attempt = job_info["attempt"]
-    if not isinstance(attempt, int) or attempt < 1:
+    if type(attempt) is not int or attempt < 1:
         refuse(f"the part record of job {job} has a bad attempt")
     want_dir = job if attempt == 1 else f"{job}-{attempt}"
     if job_info["dir"] != want_dir:
@@ -980,7 +1017,7 @@ def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
         refuse(f"job {job} rehearsal flag does not match the request")
     if part["part"] != expected_part:
         refuse(f"job {job} is part {part['part']!r}, expected {expected_part!r}")
-    if not isinstance(part["jobs"], int) or not 1 <= part["jobs"] <= 4:
+    if type(part["jobs"]) is not int or not 1 <= part["jobs"] <= 4:
         refuse(f"job {job} has a bad --jobs value")
     matrix = part["matrix"]
     if not isinstance(matrix, dict) or set(matrix) != {"list", "selected"}:
@@ -1060,23 +1097,17 @@ def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
     ownership_info = part["ownership"]
     ownership_path = collected / "report.json.ownership.json"
     ownership_present = ownership_path.exists() or ownership_path.is_symlink()
-    ownership_expected = cleanup_required or part["jobs"] > 1 or ownership_info is not None
-    report_cleanup = check_parallel_report(report_doc, part["jobs"], ownership_expected)
+    report_cleanup = check_parallel_report(report_doc, part["jobs"])
     ownership = None
     if ownership_info is None:
-        if ownership_expected:
-            refuse(f"job {job} did not produce the required ownership report")
-        if report_cleanup is not None:
-            refuse(f"job {job} reports parallel cleanup without an ownership report")
-        if ownership_present:
-            refuse(f"job {job} has an ownership report that part.json does not bind")
+        refuse(f"job {job} did not produce the required ownership report")
     else:
         if not isinstance(ownership_info, dict) \
                 or set(ownership_info) != {"path", "sha256"} \
                 or ownership_info["path"] != "report.json.ownership.json":
             refuse(f"job {job} did not name its ownership report")
-        if ownership_path.is_symlink():
-            refuse(f"the ownership report of job {job} is a symlink")
+        if not ownership_present or ownership_path.is_symlink():
+            refuse(f"job {job} has no ordinary bound ownership report")
         ownership = check_ownership(read_bytes(ownership_path, MAX_OWNERSHIP,
                                                f"the ownership report of job {job}",
                                                nofollow=True),
@@ -1470,8 +1501,7 @@ def cmd_run(args) -> int:
     report_cleanup = None
     if report_doc is not None:
         try:
-            report_cleanup = check_parallel_report(report_doc, evidence["jobs"],
-                                                   ownership_present)
+            report_cleanup = check_parallel_report(report_doc, evidence["jobs"])
         except Problem as error:
             print(f"compose-e2e runner: {error}", file=sys.stderr)
             code = code or 1
@@ -1634,7 +1664,6 @@ def cmd_recover(args) -> int:
     child_tmp = ledger / "tmp"
     if child_tmp.is_symlink() or (child_tmp.exists() and not child_tmp.is_dir()):
         refuse(f"the recovery temporary path {child_tmp} is not a plain directory")
-    child_tmp.mkdir(mode=0o700, exist_ok=True)
     env = dict(os.environ)
     env["LC_ALL"] = "C"
     env["TMPDIR"] = str(child_tmp)
