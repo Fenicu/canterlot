@@ -2436,11 +2436,12 @@ async fn real_fork_sends_the_question_as_the_first_request() {
         cut: None,
         side_mcp: true,
     });
+    // Считаем запросы до старта: ход, отправленный во время запуска, тоже виден.
+    let before = stub.requests().len();
     tokio::time::timeout(WAIT, fork.start(&fork_spec, &group))
         .await
         .expect("fork start must finish")
         .expect("fork start");
-    let before = stub.requests().len();
     let first = input("first question");
     match fork.transmit(&first, &group).await {
         TransmitOutcome::Accepted(proof) => assert_eq!(proof.kind, "opencode_inbox_admitted"),

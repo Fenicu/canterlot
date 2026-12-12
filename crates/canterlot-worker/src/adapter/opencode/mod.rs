@@ -546,6 +546,27 @@ fn valid_session_id(id: &str) -> bool {
     })
 }
 
+/// Нативные id проверяются до первого действия с ними: уборка журнали сирот и запрос
+/// форка идут по id, поэтому битый или родительский id нельзя даже трогать.
+fn validate_start_ids(spec: &StartSpec) -> Result<(), AdapterError> {
+    if let Some(native) = spec.native_conversation_id.as_deref() {
+        if !valid_session_id(native) {
+            return Err(AdapterError::StartFailed("resume_failed"));
+        }
+        if let Some(fork) = spec.fork.as_ref()
+            && (!valid_session_id(&fork.parent_native_id) || native == fork.parent_native_id)
+        {
+            // Управляемая копия не может быть родителем: иначе журнал и PATCH задели бы его.
+            return Err(AdapterError::StartFailed("resume_failed"));
+        }
+    } else if let Some(fork) = spec.fork.as_ref()
+        && !valid_session_id(&fork.parent_native_id)
+    {
+        return Err(AdapterError::ForkFailed);
+    }
+    Ok(())
+}
+
 /// `provider/model` каталога в `Model.Ref`; усилие OpenCode называет вариантом.
 fn model_ref(model: &str, effort: &str) -> Option<Value> {
     let (provider, id) = model.split_once('/')?;
@@ -1190,6 +1211,9 @@ impl OpenCodeAdapter {
         parent: &str,
     ) -> Result<String, AdapterError> {
         let failed = || AdapterError::ForkFailed;
+        if !valid_session_id(parent) {
+            return Err(failed());
+        }
         let created = self
             .http()?
             .post(
@@ -1399,6 +1423,7 @@ impl OpenCodeAdapter {
         password: String,
         group: &dyn Containment,
     ) -> Result<bool, AdapterError> {
+        validate_start_ids(spec)?;
         let base = self.spawn_server(spec, env, group).await?;
         let http = Http::new(base, password)
             .await
@@ -1435,6 +1460,7 @@ impl OpenCodeAdapter {
         spec: &StartSpec,
         group: &dyn Containment,
     ) -> Result<Started, AdapterError> {
+        validate_start_ids(spec)?;
         self.mode = PermissionMode::parse(&spec.permission_mode)
             .ok_or(AdapterError::StartFailed("unknown_permission_mode"))?;
         self.isolate_mcp = spec.isolate_mcp;
@@ -1558,6 +1584,9 @@ impl OpenCodeAdapter {
         spec.native_conversation_id = Some(self.session.clone());
         spec.model = self.model.clone();
         spec.effort = self.effort.clone();
+        if validate_start_ids(&spec).is_err() {
+            return Err(INSTRUCTIONS_FAILED);
+        }
         // Каталог готовится раньше остановки: отказ здесь не трогает работающий сервер.
         let (env, password) = self
             .launch_env(next)

@@ -7944,7 +7944,7 @@ async fn fork_fails_when_the_child_keeps_allow_rules_instead_of_read_only() {
 
 // Только 404 доказывает пропажу управляемой копии; прочие отказы перефорк не разрешают.
 #[tokio::test]
-async fn side_resume_refuses_to_reforks_after_an_uncertain_lookup() {
+async fn side_resume_refuses_to_refork_after_an_uncertain_lookup() {
     for (label, reply) in [
         (
             "auth",
@@ -8010,7 +8010,7 @@ async fn side_resume_refuses_to_reforks_after_an_uncertain_lookup() {
 
 // Сбой PATCH или модели после успешного чтения — тоже не повод заводить ещё одну копию.
 #[tokio::test]
-async fn side_resume_refuses_to_reforks_after_a_failed_patch_or_model() {
+async fn side_resume_refuses_to_refork_after_a_failed_patch_or_model() {
     for (label, method, tail) in [("patch", "PATCH", ""), ("model", "POST", "/model")] {
         let parent = "ses_11112222333344445555666677778888";
         let native = "ses_22223333444455556666777788889999";
@@ -8121,6 +8121,15 @@ async fn side_resume_refuses_the_parent_as_the_stored_child_before_any_request()
     let mut script = ready();
     script.steps.clear();
     let mut bench = Bench::new(script);
+    // Инертный журнал родителя: уборка не должна дойти до него даже при пустом списке.
+    let journal = bench
+        .fake
+        .dir
+        .path()
+        .join("data/opencode/shells")
+        .join(format!("{parent}.json"));
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    std::fs::write(&journal, "[]").unwrap();
     bench.spec.native_conversation_id = Some(parent.into());
     bench.spec.permission_mode = "read_only".into();
     bench.spec.fork = Some(ForkSpec {
@@ -8129,6 +8138,11 @@ async fn side_resume_refuses_the_parent_as_the_stored_child_before_any_request()
         side_mcp: true,
     });
     assert_eq!(bench.fail_reason().await, "resume_failed");
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        "[]",
+        "the parent's orphan journal must stay untouched"
+    );
     let requests = bench.fake.requests();
     let path = format!("/api/session/{parent}");
     assert!(
@@ -8146,6 +8160,32 @@ async fn side_resume_refuses_the_parent_as_the_stored_child_before_any_request()
         "{requests:?}"
     );
     bench.fake.wait_gone().await;
+}
+
+// Битый родительский id не должен попасть в путь POST /fork.
+#[tokio::test]
+async fn fork_refuses_an_invalid_parent_before_the_post() {
+    for parent in ["parent", "ses_bad/escape", "ses_"] {
+        let mut script = ready();
+        script.steps.clear();
+        let mut bench = Bench::new(script);
+        bench.spec.native_conversation_id = None;
+        bench.spec.permission_mode = "read_only".into();
+        bench.spec.fork = Some(ForkSpec {
+            parent_native_id: parent.into(),
+            cut: None,
+            side_mcp: true,
+        });
+        assert!(matches!(bench.start().await, Err(AdapterError::ForkFailed)));
+        let requests = bench.fake.requests();
+        assert!(
+            !requests.iter().any(|request| {
+                path_of(request).contains("/api/session/") && path_of(request).ends_with("/fork")
+            }),
+            "{parent}: {requests:?}"
+        );
+        bench.fake.wait_gone().await;
+    }
 }
 
 // Ответ форка без id — ошибка формы, а не повод править родителя или форкать ещё раз.
