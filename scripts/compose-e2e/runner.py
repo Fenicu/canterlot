@@ -49,8 +49,19 @@ MAX_INPUT_B64 = 24576
 MAX_PART = 65536
 MAX_REPORT = 4 * 1024 * 1024
 MAX_OWNERSHIP = 1024 * 1024
+MAX_BINDING = 4096
+MAX_LOG = 4 * 1024 * 1024
+MAX_LOGS = 32
+
+EVIDENCE_FORMAT = 1
+KIND_EVIDENCE = "compose-e2e-evidence"
+EVIDENCE_DIR = "canterlot-compose-e2e"
+EVIDENCE_JOB_KEYS = {"uuid", "attempt", "dir"}
+EVIDENCE_KEYS = {"format", "kind", "job", "input_sha256", "sha", "version", "part",
+                 "daemon", "created_at"}
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 IMAGE_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -67,7 +78,7 @@ INPUT_KEYS = {"format", "kind", "sha", "version", "prepare_id", "rehearsal", "ma
 PART_KEYS = {"format", "kind", "job", "input_sha256", "sha", "version", "part", "jobs",
              "rehearsal", "matrix", "checkout", "images", "docker", "speech", "environment",
              "previous_version", "report", "ownership", "started_at", "finished_at",
-             "duration_seconds", "exit_code", "temp_clean"}
+             "duration_seconds", "exit_code", "temp_clean", "cleanup_required"}
 
 
 class Problem(Exception):
@@ -677,6 +688,215 @@ def check_ownership(data: bytes, jobs: int, report_cleanup: dict | None) -> str:
     return sha256_bytes(data)
 
 
+# --- долговечный журнал уборки вне рабочей копии ---
+#
+# Задача воркера может быть отменена: носитель не соберёт `.compose-out`, а терминальная
+# задача удалит и рабочую копию. Поэтому настоящие report/ownership живут в приватном
+# каталоге состояния этой машины, привязанном к UUID/попытке задачи, входу и Docker-
+# демону, а в `.compose-out` едут только их копии для сбора. После удаления копии
+# `recover` находит журнал по тем же UUID/попытке и проверяет привязку до уборки.
+
+
+def state_root() -> Path:
+    """Каталог состояния пользователя: XDG_STATE_HOME или HOME/.local/state."""
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        root = Path(xdg)
+        if not root.is_absolute():
+            refuse("XDG_STATE_HOME must be an absolute path")
+        return root
+    home = os.environ.get("HOME")
+    if not home:
+        try:
+            home = str(Path.home())
+        except RuntimeError:
+            home = ""
+    if not home or not Path(home).is_absolute():
+        refuse("HOME must be an absolute path to keep the recovery ledger")
+    return Path(home) / ".local" / "state"
+
+
+def ensure_plain_directories(path: Path) -> None:
+    """Создать недостающие каталоги и отвергнуть символическую ссылку в компоненте."""
+    path = Path(path)
+    if not path.is_absolute():
+        refuse(f"{path} is not an absolute path")
+    anchor = Path(path.anchor)
+    current = anchor
+    for part in path.relative_to(anchor).parts:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            try:
+                os.mkdir(current, 0o700)
+            except OSError as error:
+                refuse(f"cannot create {current}: {error.strerror}")
+            info = os.lstat(current)
+        if stat.S_ISLNK(info.st_mode):
+            refuse(f"{current} is a symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            refuse(f"{current} is not a directory")
+
+
+def private_directory(path: Path, *, create: bool = False) -> None:
+    """Свой каталог журнала: обычный, не ссылка, только этого пользователя."""
+    path = Path(path)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        if not create:
+            refuse(f"the recovery ledger {path} does not exist")
+        try:
+            os.mkdir(path, 0o700)
+        except OSError as error:
+            refuse(f"cannot create {path}: {error.strerror}")
+        info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode):
+        refuse(f"{path} is a symlink")
+    if not stat.S_ISDIR(info.st_mode):
+        refuse(f"{path} is not a directory")
+    if info.st_uid != os.geteuid():
+        refuse(f"{path} is not owned by this user")
+    os.chmod(path, 0o700)
+
+
+def evidence_directory(job: str, attempt: int, *, create: bool,
+                       forbidden: Path | None = None) -> Path:
+    """Предсказуемый приватный каталог попытки: <state>/canterlot-compose-e2e/<uuid>/<n>."""
+    base = state_root() / EVIDENCE_DIR
+    if forbidden is not None:
+        real = Path(os.path.realpath(base))
+        if real == forbidden.resolve() or real.is_relative_to(forbidden.resolve()):
+            refuse("the recovery ledger must be outside the job checkout")
+    job_dir = base / job
+    target = job_dir / str(attempt)
+    if create:
+        ensure_plain_directories(job_dir)
+        private_directory(base)
+        private_directory(job_dir)
+        try:
+            os.mkdir(target, 0o700)
+        except FileExistsError:
+            refuse(f"recovery evidence for job {job} attempt {attempt} already exists")
+        except OSError as error:
+            refuse(f"cannot create {target}: {error.strerror}")
+        private_directory(target)
+        return target
+    for path in (base, job_dir, target):
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            refuse(f"there is no recovery evidence for job {job} attempt {attempt}")
+        if stat.S_ISLNK(info.st_mode):
+            refuse(f"the recovery ledger {path} is a symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            refuse(f"the recovery ledger {path} is not a directory")
+    private_directory(base)
+    private_directory(job_dir)
+    private_directory(target)
+    return target
+
+
+def binding_document(job: str, attempt: int, directory: str, input_sha: str,
+                     payload: dict, daemon: str, part: str) -> dict:
+    return {"format": EVIDENCE_FORMAT, "kind": KIND_EVIDENCE,
+            "job": {"uuid": job, "attempt": attempt, "dir": directory},
+            "input_sha256": input_sha, "sha": payload["sha"], "version": payload["version"],
+            "part": part, "daemon": daemon, "created_at": utcnow()}
+
+
+def write_binding(directory: Path, document: dict) -> None:
+    write_atomic(directory / "binding.json",
+                 json.dumps(document, separators=(",", ":"), ensure_ascii=False).encode() + b"\n",
+                 mode=0o600)
+
+
+def read_binding(directory: Path, job: str, attempt: int, directory_name: str,
+                 input_sha: str) -> dict:
+    """Проверить привязку до явной уборки: задача, попытка, вход и демон те же."""
+    data = read_bytes(directory / "binding.json", MAX_BINDING, "the recovery binding",
+                      nofollow=True)
+    document = parse_json(data, "the recovery binding")
+    if set(document) != EVIDENCE_KEYS:
+        refuse("the recovery binding has the wrong fields")
+    if document["format"] != EVIDENCE_FORMAT or document["kind"] != KIND_EVIDENCE:
+        refuse("the recovery binding has the wrong format")
+    identity = document["job"]
+    if not isinstance(identity, dict) or set(identity) != EVIDENCE_JOB_KEYS:
+        refuse("the recovery binding has no job identity")
+    if identity != {"uuid": job, "attempt": attempt, "dir": directory_name}:
+        refuse("the recovery binding belongs to another job or attempt")
+    if document["input_sha256"] != input_sha:
+        refuse("the recovery ledger belongs to another input")
+    require_sha(document["sha"], "the recovery binding sha")
+    require_version(document["version"], "the recovery binding version")
+    if document["part"] not in (CORE, UPDATER, "all"):
+        refuse("the recovery binding has an unknown part")
+    if not isinstance(document["daemon"], str) or not DAEMON_RE.fullmatch(document["daemon"]):
+        refuse("the recovery binding has no Docker daemon id")
+    if not isinstance(document["created_at"], str) or not ISO_RE.fullmatch(document["created_at"]):
+        refuse("the recovery binding has no creation time")
+    return document
+
+
+def collect_evidence(out: Path, evidence: Path) -> list[str]:
+    """Скопировать в .compose-out только обычные report/ownership и журналы ошибок."""
+    problems = []
+    for name, limit in (("report.json", MAX_REPORT),
+                        ("report.json.ownership.json", MAX_OWNERSHIP)):
+        source = evidence / name
+        try:
+            info = os.lstat(source)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            problems.append(f"{name} is not a regular file")
+            continue
+        if info.st_size > limit:
+            problems.append(f"{name} is larger than {limit} bytes")
+            continue
+        try:
+            data = read_bytes(source, limit, name, nofollow=True)
+        except Problem as error:
+            problems.append(str(error))
+            continue
+        write_atomic(out / name, data, mode=0o644)
+    logs = evidence / "report-logs"
+    try:
+        info = os.lstat(logs)
+    except FileNotFoundError:
+        return problems
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        problems.append("the failure logs are not a plain directory")
+        return problems
+    destination = out / "report-logs"
+    destination.mkdir(mode=0o700)
+    for count, name in enumerate(sorted(os.listdir(logs))):
+        if count >= MAX_LOGS:
+            problems.append(f"there are more than {MAX_LOGS} failure logs")
+            break
+        source = logs / name
+        try:
+            meta = os.lstat(source)
+        except OSError as error:
+            problems.append(f"the failure log {name}: {error.strerror}")
+            continue
+        if stat.S_ISLNK(meta.st_mode) or not stat.S_ISREG(meta.st_mode):
+            problems.append(f"the failure log {name} is not a regular file")
+            continue
+        if meta.st_size > MAX_LOG:
+            problems.append(f"the failure log {name} is larger than {MAX_LOG} bytes")
+            continue
+        try:
+            data = read_bytes(source, MAX_LOG, f"the failure log {name}", nofollow=True)
+        except Problem as error:
+            problems.append(str(error))
+            continue
+        write_atomic(destination / name, data, mode=0o644)
+    return problems
+
+
 # --- запись и чтение частей ---
 
 
@@ -694,7 +914,8 @@ def part_evidence(payload: dict, selected: list[str], job: str, attempt: int,
             "docker": docker, "speech": speech, "environment": environment,
             "previous_version": previous_version,
             "report": None, "ownership": None, "started_at": utcnow(), "finished_at": utcnow(),
-            "duration_seconds": 0.0, "exit_code": 1, "temp_clean": True}
+            "duration_seconds": 0.0, "exit_code": 1, "temp_clean": True,
+            "cleanup_required": True}
 
 
 def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
@@ -729,13 +950,16 @@ def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
     part_bytes = read_bytes(collected / "part.json", MAX_PART, f"the part record of job {job}",
                             nofollow=True)
     part = parse_json(part_bytes, f"the part record of job {job}")
-    if set(part) != PART_KEYS:
-        missing = sorted(PART_KEYS - set(part))
+    if set(part) - PART_KEYS or (PART_KEYS - {"cleanup_required"}) - set(part):
+        missing = sorted((PART_KEYS - {"cleanup_required"}) - set(part))
         extra = sorted(set(part) - PART_KEYS)
         refuse(f"the part record of job {job} has the wrong fields (missing: "
                f"{', '.join(missing) or 'none'}; extra: {', '.join(extra) or 'none'})")
     if part["format"] != FORMAT or part["kind"] != KIND_PART:
         refuse(f"the part record of job {job} has the wrong format")
+    cleanup_required = part.get("cleanup_required", False)
+    if not isinstance(cleanup_required, bool):
+        refuse(f"the part record of job {job} has a bad cleanup requirement")
     job_info = part["job"]
     if not isinstance(job_info, dict) or set(job_info) != {"uuid", "attempt", "dir"}:
         refuse(f"the part record of job {job} has no job identity")
@@ -836,12 +1060,12 @@ def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
     ownership_info = part["ownership"]
     ownership_path = collected / "report.json.ownership.json"
     ownership_present = ownership_path.exists() or ownership_path.is_symlink()
-    ownership_expected = part["jobs"] > 1 or ownership_info is not None
+    ownership_expected = cleanup_required or part["jobs"] > 1 or ownership_info is not None
     report_cleanup = check_parallel_report(report_doc, part["jobs"], ownership_expected)
     ownership = None
     if ownership_info is None:
-        if part["jobs"] > 1:
-            refuse(f"job {job} ran with --jobs > 1 without an ownership report")
+        if ownership_expected:
+            refuse(f"job {job} did not produce the required ownership report")
         if report_cleanup is not None:
             refuse(f"job {job} reports parallel cleanup without an ownership report")
         if ownership_present:
@@ -1156,6 +1380,10 @@ def cmd_run(args) -> int:
     docker = probe_docker()
     _candidate, _previous, previous_version = verify_images(
         payload, labels=not payload["rehearsal"])
+    input_sha = sha256_bytes(raw)
+    ledger = evidence_directory(job, attempt, create=True, forbidden=root)
+    write_binding(ledger, binding_document(job, attempt, directory, input_sha, payload,
+                                           docker["id"], args.part))
     temp = Path(tempfile.mkdtemp(prefix="compose-e2e-runner."))
     os.chmod(temp, 0o700)
     code = 1
@@ -1171,19 +1399,25 @@ def cmd_run(args) -> int:
             speech, extra_env = {"mode": "unused", "image": None}, {}
         environment = {"docker_api_version_set": False, "seams": [],
                        "speech_model_override": speech_override}
-        report_path = out / "report.json"
+        report_path = ledger / "report.json"
+        child_tmp = ledger / "tmp"
+        child_tmp.mkdir(mode=0o700)
         out.mkdir(mode=0o700)
         evidence = part_evidence(payload, selected, job, attempt, directory, args.jobs,
                                  docker, speech, environment, previous_version)
         started = datetime.datetime.now(datetime.UTC)
         argv = ["bash", str(root / "scripts/compose-e2e/run.sh"),
                 "--images", str(images_file), "--previous-images", str(previous_file),
-                "--report", str(report_path), "--jobs", str(args.jobs)]
+                "--report", str(report_path), "--jobs", str(args.jobs),
+                "--require-cleanup"]
         for name in selected:
             argv += ["--case", name]
         child_env = dict(os.environ)
         child_env.update(extra_env)
         child_env["LC_ALL"] = "C"
+        # Рабочие каталоги и заголовок владения остаются рядом с журналом: явная уборка
+        # после отмены проверяет тот же tmpdir, а не случайный /tmp следующей сессии.
+        child_env["TMPDIR"] = str(child_tmp)
         try:
             code = subprocess.run(argv, cwd=root, env=child_env).returncode
         except KeyboardInterrupt:
@@ -1207,7 +1441,7 @@ def cmd_run(args) -> int:
     if not temp_clean:
         code = code or 1
     evidence["part"] = args.part
-    evidence["input_sha256"] = sha256_bytes(raw)
+    evidence["input_sha256"] = input_sha
     try:
         after_candidate, after_previous, _ = verify_images(payload, labels=False)
         evidence["images"]["after"] = {"candidate": after_candidate,
@@ -1230,14 +1464,14 @@ def cmd_run(args) -> int:
         except Problem as error:
             print(f"compose-e2e runner: {error}", file=sys.stderr)
             code = code or 1
-    ownership_path = out / "report.json.ownership.json"
+    ownership_path = ledger / "report.json.ownership.json"
     ownership_present = ownership_path.exists() or ownership_path.is_symlink()
     ownership_info = None
     report_cleanup = None
     if report_doc is not None:
         try:
-            report_cleanup = check_parallel_report(
-                report_doc, evidence["jobs"], ownership_present or evidence["jobs"] > 1)
+            report_cleanup = check_parallel_report(report_doc, evidence["jobs"],
+                                                   ownership_present)
         except Problem as error:
             print(f"compose-e2e runner: {error}", file=sys.stderr)
             code = code or 1
@@ -1256,16 +1490,23 @@ def cmd_run(args) -> int:
             except Problem as error:
                 print(f"compose-e2e runner: {error}", file=sys.stderr)
                 code = code or 1
-    elif evidence["jobs"] > 1:
-        print("compose-e2e runner: --jobs > 1 produced no ownership report",
+    else:
+        # Runner всегда просит положительную уборку, даже при --jobs 1: без журнала
+        # владения отмена или сбой уборки остались бы без доказательства.
+        print("compose-e2e runner: the run produced no ownership ledger",
               file=sys.stderr)
         code = code or 1
     if not ownership_present and report_cleanup is not None:
-        print("compose-e2e runner: the report has parallel cleanup without an "
+        print("compose-e2e runner: the report has cleanup proof without an "
               "ownership report", file=sys.stderr)
         code = code or 1
     evidence["ownership"] = ownership_info
     evidence["exit_code"] = 0 if code == 0 else (code or 1)
+    for problem in collect_evidence(out, ledger):
+        print(f"compose-e2e runner: cannot collect the recovery evidence: {problem}",
+              file=sys.stderr)
+        code = code or 1
+        evidence["exit_code"] = code or 1
     write_atomic(out / "part.json",
                  json.dumps(evidence, indent=1, ensure_ascii=False).encode() + b"\n",
                  mode=0o600)
@@ -1356,6 +1597,56 @@ def cmd_verify(args) -> int:
     return 0
 
 
+def cmd_recover(args) -> int:
+    """Проверить или убрать только журнал отменённой задачи runner'а.
+
+    Привязка проверяется до уборки: та же задача, попытка, вход и Docker-демон. Сами
+    ресурсы и живые процессы проверяет общий `run.sh --check-ownership`/`--recover`.
+    """
+    if os.environ.get("DOCKER_API_VERSION"):
+        refuse("DOCKER_API_VERSION is set; the runner never overrides the Docker API version")
+    payload = None
+    if args.input is not None:
+        payload, _raw, input_sha = read_input(args.input)
+    else:
+        input_sha = args.input_sha256
+        if not isinstance(input_sha, str) or not SHA256_RE.fullmatch(input_sha):
+            refuse("--input-sha256 must be a full lowercase 64-hex sha256")
+    job = require_uuid(args.job, "--job")
+    if args.attempt < 1:
+        refuse("--attempt must be positive")
+    directory = job if args.attempt == 1 else f"{job}-{args.attempt}"
+    ledger = evidence_directory(job, args.attempt, create=False)
+    binding = read_binding(ledger, job, args.attempt, directory, input_sha)
+    if payload is not None and (binding["sha"] != payload["sha"]
+                                or binding["version"] != payload["version"]):
+        refuse("the recovery binding names another commit or version")
+    daemon = docker_daemon_id()
+    if daemon != binding["daemon"]:
+        refuse("the recovery ledger belongs to another Docker daemon")
+    ownership = ledger / "report.json.ownership.json"
+    try:
+        ownership_meta = os.lstat(ownership)
+    except FileNotFoundError:
+        refuse(f"there is no usable ownership ledger for job {job} attempt {args.attempt}")
+    if stat.S_ISLNK(ownership_meta.st_mode) or not stat.S_ISREG(ownership_meta.st_mode):
+        refuse(f"there is no usable ownership ledger for job {job} attempt {args.attempt}")
+    child_tmp = ledger / "tmp"
+    if child_tmp.is_symlink() or (child_tmp.exists() and not child_tmp.is_dir()):
+        refuse(f"the recovery temporary path {child_tmp} is not a plain directory")
+    child_tmp.mkdir(mode=0o700, exist_ok=True)
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    env["TMPDIR"] = str(child_tmp)
+    argv = ["bash", str(repo_root() / "scripts/compose-e2e/run.sh"),
+            "--report", str(ledger / "report.json"),
+            "--check-ownership" if args.check else "--recover"]
+    done = command(argv, cwd=repo_root(), env=env, timeout=3600, check=False)
+    sys.stdout.write(done.stdout)
+    sys.stderr.write(done.stderr)
+    return done.returncode
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="scripts/compose-e2e/runner.sh",
@@ -1395,6 +1686,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--rehearsal", action="store_true")
     p.set_defaults(function=cmd_verify)
+
+    p = sub.add_parser("recover", help="check or clean only a runner job recovery ledger")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input", type=Path)
+    source.add_argument("--input-sha256")
+    p.add_argument("--job", required=True)
+    p.add_argument("--attempt", type=int, default=1)
+    p.add_argument("--check", action="store_true",
+                   help="only verify that the ledger owns no remaining resources")
+    p.set_defaults(function=cmd_recover)
 
     return parser.parse_args(argv)
 

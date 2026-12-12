@@ -79,7 +79,82 @@ if role == "docker":
     if argv[:2] == ["compose", "version"]:
         print("5.8.1")
         sys.exit(0)
+    if argv[:2] == ["ps", "-a"] and "--format" in argv:
+        for row in state.get("containers", []):
+            print(f"{row['id']}|{row['name']}")
+        sys.exit(0)
+    if argv[:2] == ["ps", "-aq"]:
+        wanted = set()
+        for index, item in enumerate(argv):
+            if item == "--filter" and argv[index + 1].startswith("label="):
+                key, value = argv[index + 1][len("label="):].split("=", 1)
+                wanted.update(row["id"] for row in state.get("containers", [])
+                              if row.get("labels", {}).get(key) == value)
+        for item in sorted(wanted):
+            print(item)
+        sys.exit(0)
+    if argv[:2] == ["volume", "ls"]:
+        wanted = {}
+        for index, item in enumerate(argv):
+            if item == "--filter" and argv[index + 1].startswith("label="):
+                key, value = argv[index + 1][len("label="):].split("=", 1)
+                wanted[key] = value
+        for name, labels in sorted(state.get("volumes", {}).items()):
+            if all(labels.get(key) == value for key, value in wanted.items()):
+                print(name)
+        sys.exit(0)
+    if argv[:2] == ["network", "ls"]:
+        wanted = {}
+        for index, item in enumerate(argv):
+            if item == "--filter" and argv[index + 1].startswith("label="):
+                key, value = argv[index + 1][len("label="):].split("=", 1)
+                wanted[key] = value
+        for name, labels in sorted(state.get("networks", {}).items()):
+            if all(labels.get(key) == value for key, value in wanted.items()):
+                print(name)
+        sys.exit(0)
+    if argv[:2] == ["volume", "inspect"]:
+        print(argv[-1] if argv[-1] in state.get("volumes", {}) else "no such volume",
+              file=sys.stdout if argv[-1] in state.get("volumes", {}) else sys.stderr)
+        sys.exit(0 if argv[-1] in state.get("volumes", {}) else 1)
+    if argv[:2] == ["rm", "-f"]:
+        wanted = set(argv[2:])
+        before = len(state.get("containers", []))
+        state["containers"] = [row for row in state.get("containers", [])
+                               if row["id"] not in wanted]
+        Path(os.environ["FAKE_DOCKER_STATE"]).write_text(json.dumps(state))
+        sys.exit(0 if len(state["containers"]) != before else 1)
+    if argv[:2] == ["volume", "rm"]:
+        missing = [name for name in argv[2:] if name not in state.get("volumes", {})]
+        for name in argv[2:]:
+            state.get("volumes", {}).pop(name, None)
+        Path(os.environ["FAKE_DOCKER_STATE"]).write_text(json.dumps(state))
+        print("no such volume", file=sys.stderr)
+        sys.exit(1 if missing else 0)
+    if argv[:2] == ["network", "rm"]:
+        missing = [name for name in argv[2:] if name not in state.get("networks", {})]
+        for name in argv[2:]:
+            state.get("networks", {}).pop(name, None)
+        Path(os.environ["FAKE_DOCKER_STATE"]).write_text(json.dumps(state))
+        print("no such network", file=sys.stderr)
+        sys.exit(1 if missing else 0)
+    if argv[:1] == ["rmi"]:
+        missing = [name for name in argv[1:] if name not in state.get("tags", {})]
+        for name in argv[1:]:
+            state.get("tags", {}).pop(name, None)
+        Path(os.environ["FAKE_DOCKER_STATE"]).write_text(json.dumps(state))
+        print("no such image", file=sys.stderr)
+        sys.exit(1 if missing else 0)
     if argv[:2] == ["image", "inspect"]:
+        format_text = argv[argv.index("--format") + 1] if "--format" in argv else ""
+        if "{{.Id}}" in format_text:
+            ref = argv[-1]
+            value = state.get("tags", {}).get(ref)
+            if value is None:
+                print("No such image", file=sys.stderr)
+                sys.exit(1)
+            print(value)
+            sys.exit(0)
         ids = [item for item in argv if item.startswith("sha256:")]
         if any(item not in state["images"] for item in ids):
             print("No such image", file=sys.stderr)
@@ -257,13 +332,50 @@ for name in selected:
 report = {"started_at": "2026-12-12T00:00:00Z", "images": images,
           "previous_images": previous, "selected": selected, "allowed_skips": [],
           "ok": True, "cases": cases, "duration_seconds": 0.0}
-ownership = None
-if jobs > 1 or os.environ.get("FAKE_E2E_FORCE_PARALLEL_REPORT") == "1":
-    cleanup = {"ok": True, "errors": [], "remaining": {}, "removed": {"projects": []}}
+path = Path(option("--report"))
+path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def write_ledger(jobs, cleanup, *, status="cleaned", ok=True):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("fake_ownership", here / "ownership.py")
+    own = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(own)
+    base = "0123456789abcdef"
+    tmpdir = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
+    data = own.new_header(report=path, base_nonce=base, jobs=jobs,
+                          images_sha256="a" * 64, previous_images_sha256=None,
+                          tmpdir=tmpdir)
+    data["parent"]["pid"] = int(os.environ.get("FAKE_E2E_LEDGER_PID", "99999999"))
+    data["parent"]["pid_start"] = os.environ.get("FAKE_E2E_LEDGER_PID_START") or None
+    worker = own.new_worker(
+        data, index=0, nonce=base + "00", group="main",
+        work=tmpdir / f"aio-test-e2e.{base}00.work",
+        ports=[41500, 41501, 41502], registry_port=41509,
+        subnets=["172.30.229.0/24"])
+    worker["cases"] = selected[:1] or ["fresh_bootstrap"]
+    own.add_worker(data, worker)
+    data["status"] = status
+    data["ok"] = ok
+    data["cleanup"] = cleanup
+    own.atomic_write_json(own.path_for(path), data)
+
+
+if os.environ.get("FAKE_E2E_CANCEL") == "1":
+    write_ledger(jobs, None, status="running", ok=False)
+    import signal
+    os.kill(os.getppid(), signal.SIGTERM)
+    raise SystemExit(0)
+
+proof = (jobs > 1 or "--require-cleanup" in sys.argv[1:]
+         or os.environ.get("FAKE_E2E_FORCE_PARALLEL_REPORT") == "1")
+cleanup = {"ok": True, "errors": [], "remaining": {}, "removed": {"projects": []}}
+if mode == "cleanup_fail":
+    cleanup = {"ok": False, "errors": ["project teardown failed"],
+               "remaining": {"containers": ["stuck"]}, "removed": {}}
+if proof:
     report.update({"jobs": jobs, "cleanup": cleanup, "workers": ["worker-a"]})
-    ownership = {"kind": "canterlot-compose-e2e-ownership", "version": 1,
-                 "status": "cleaned", "ok": True, "jobs": jobs,
-                 "cleanup": cleanup, "nonce": "test"}
+    report["ok"] = report["ok"] and cleanup["ok"]
 if mode == "skip":
     report["cases"][0]["status"] = "skipped"
     report["cases"][0]["reason"] = "not installed"
@@ -276,15 +388,12 @@ if mode == "wrong_images":
     report["images"] = {"hub": {"id": "sha256:" + "0" * 64}}
 if mode == "missing":
     report["cases"].pop()
-path = Path(option("--report"))
-path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text(json.dumps(report, indent=1) + "\n")
-if jobs > 1 and ownership is not None \
-        and os.environ.get("FAKE_E2E_NO_OWNERSHIP") != "1":
+if proof and os.environ.get("FAKE_E2E_NO_OWNERSHIP") != "1":
+    status = "cleaned" if cleanup["ok"] else "failed"
     if mode == "ownership":
-        ownership["status"] = "kept"
-    (path.parent / (path.name + ".ownership.json")).write_text(
-        json.dumps(ownership, indent=1) + "\n")
+        status = "kept"
+    write_ledger(jobs, cleanup, status=status, ok=cleanup["ok"])
 if os.environ.get("FAKE_E2E_DRIVE_SPEECH"):
     import importlib.util
     spec = importlib.util.spec_from_file_location(
@@ -307,6 +416,9 @@ def tree(root: Path) -> None:
         target = root / "scripts/compose-e2e" / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
+    # Подставной run.sh строит настоящий заголовок владения: проверка восстановления
+    # разбирает его тем же ownership.py, что и настоящий стенд.
+    shutil.copy2(HERE / "ownership.py", root / "scripts/compose-e2e/ownership.py")
 
 
 class Fixture:
@@ -392,7 +504,8 @@ class Fixture:
     def env(self, *, daemon: str = HELPER_DAEMON, remote: str = RUNNER_DAEMON,
             extra: dict | None = None, path: str | None = None) -> dict:
         environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith(("CANTERLOT_", "FAKE_", "DOCKER_"))}
+                       if not key.startswith(("CANTERLOT_", "FAKE_", "DOCKER_",
+                                              "XDG_STATE_HOME"))}
         environment.update({
             "HOME": str(self.home), "TMPDIR": str(self.base), "LC_ALL": "C",
             "PATH": str(self.tools) + ":" + os.environ.get("PATH", ""),
@@ -457,6 +570,25 @@ class Fixture:
         config = self.worker_state / "worker.toml"
         config.write_text('data_dir = "%s"\n' % self.worker_state)
         return target
+
+    def ledger(self, job: str, attempt: int = 1) -> Path:
+        return (self.home / ".local/state/canterlot-compose-e2e"
+                / job / str(attempt))
+
+    def recover(self, input_path: Path | None, job: str, *, attempt: int = 1,
+                check: bool = False, daemon: str = HELPER_DAEMON,
+                input_sha: str | None = None,
+                extra: dict | None = None) -> subprocess.CompletedProcess:
+        args = ["recover"]
+        if input_path is not None:
+            args += ["--input", str(input_path)]
+        else:
+            args += ["--input-sha256", input_sha or ""]
+        args += ["--job", job, "--attempt", str(attempt)]
+        if check:
+            args.append("--check")
+        return self.run_runner(args, cwd=self.work, daemon=daemon, extra=extra,
+                               script_root=REPO)
 
     def verify(self, input_path: Path, out: Path, *, core: str,
                updater: str | None = None, rehearsal: bool = False) -> subprocess.CompletedProcess:
@@ -820,7 +952,102 @@ class RunnerTests(unittest.TestCase):
                                           extra={"FAKE_SSH_DROP_ONE": "1"})
         self.refuses(dropped, "a missing destination image", "first missing")
 
-    # --- проверка ---
+    def test_run_refuses_a_ledger_inside_the_job_checkout(self) -> None:
+        path, result = self.fixture.input()
+        self.ok(result, "input")
+        raw = path.read_bytes()
+        job, directory = self.fixture.job()
+        run = self.fixture.run_runner(
+            ["run", "--input-b64", base64.b64encode(raw).decode(),
+             "--input-sha256", hashlib.sha256(raw).hexdigest(),
+             "--part", "core", "--jobs", "2"],
+            cwd=directory, extra={"HOME": str(directory)}, script_root=directory)
+        self.refuses(run, "a ledger inside the checkout", "outside the job checkout")
+
+    def test_run_keeps_a_recovery_ledger_outside_the_checkout(self) -> None:
+        path, result = self.fixture.input()
+        self.ok(result, "input")
+        job, directory, run = self.fixture.run_part(path, "core", daemon=RUNNER_DAEMON)
+        self.ok(run, "core run with a recovery ledger")
+        ledger = self.fixture.ledger(job)
+        self.assertFalse(ledger.is_relative_to(directory))
+        for name in ("binding.json", "report.json", "report.json.ownership.json"):
+            self.assertTrue((ledger / name).is_file(), f"{name} is not in {ledger}")
+        self.assertTrue((directory / ".compose-out/report.json").is_file())
+        binding = json.loads((ledger / "binding.json").read_text())
+        self.assertEqual(binding["job"], {"uuid": job, "attempt": 1, "dir": job})
+        self.assertEqual(binding["daemon"], RUNNER_DAEMON)
+        self.assertEqual(binding["input_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        # Терминальная задача удаляет рабочую копию: журнал обязан остаться и пройти
+        # явную проверку по UUID/попытке, входу и демону.
+        shutil.rmtree(directory)
+        self.assertFalse(directory.exists())
+        done = self.fixture.recover(path, job, check=True, daemon=RUNNER_DAEMON)
+        self.ok(done, "recovery check after the checkout was removed")
+        hashed = self.fixture.recover(None, job, check=True, daemon=RUNNER_DAEMON,
+                                      input_sha=binding["input_sha256"])
+        self.ok(hashed, "recovery check by the input fingerprint alone")
+        wrong = self.fixture.recover(None, job, check=True, daemon=RUNNER_DAEMON,
+                                     input_sha="0" * 64)
+        self.refuses(wrong, "another input fingerprint", "another input")
+
+    def test_recover_refuses_foreign_daemon_attempt_symlink_or_active_run(self) -> None:
+        path, result = self.fixture.input()
+        self.ok(result, "input")
+        job, _directory, run = self.fixture.run_part(path, "core", daemon=RUNNER_DAEMON)
+        self.ok(run, "core run")
+        foreign = self.fixture.recover(path, job, check=True, daemon=OTHER_DAEMON)
+        self.refuses(foreign, "a ledger of another daemon", "another Docker daemon")
+        missing = self.fixture.recover(path, job, attempt=2, check=True,
+                                       daemon=RUNNER_DAEMON)
+        self.refuses(missing, "another attempt", "no recovery evidence")
+        ledger = self.fixture.ledger(job)
+        saved = ledger.with_name("saved")
+        os.rename(ledger, saved)
+        os.symlink(saved, ledger)
+        linked = self.fixture.recover(path, job, check=True, daemon=RUNNER_DAEMON)
+        self.refuses(linked, "a symlinked ledger", "symlink")
+        active_job, _active_dir, run = self.fixture.run_part(
+            path, "core", daemon=RUNNER_DAEMON,
+            extra={"FAKE_E2E_CANCEL": "1",
+                   "FAKE_E2E_LEDGER_PID": str(os.getpid()),
+                   "FAKE_E2E_LEDGER_PID_START": pid_start(os.getpid())})
+        self.assertNotEqual(run.returncode, 0, "the fake cancellation must stop the runner")
+        active = self.fixture.recover(path, active_job, check=True, daemon=RUNNER_DAEMON)
+        self.refuses(active, "a ledger of an active run", "still active")
+
+    def test_a_cancelled_run_leaves_a_recoverable_ledger(self) -> None:
+        path, result = self.fixture.input()
+        self.ok(result, "input")
+        project = "aio-test-e2e-0123456789abcdef00-main"
+        state = json.loads(self.fixture.docker_state.read_text())
+        state["containers"] = [{"id": "cancelled-container",
+                                "name": f"{project}-hub-1",
+                                "labels": {"com.docker.compose.project": project}}]
+        state.setdefault("volumes", {})
+        state.setdefault("networks", {})
+        state.setdefault("tags", {})
+        self.fixture.docker_state.write_text(json.dumps(state))
+        job, directory, run = self.fixture.run_part(
+            path, "core", daemon=RUNNER_DAEMON, extra={"FAKE_E2E_CANCEL": "1"})
+        self.assertNotEqual(run.returncode, 0, "a cancelled job must not look successful")
+        self.assertFalse((directory / ".compose-out/part.json").exists())
+        ledger = self.fixture.ledger(job)
+        self.assertTrue((ledger / "binding.json").is_file())
+        self.assertTrue((ledger / "report.json.ownership.json").is_file())
+        shutil.rmtree(directory)
+        check = self.fixture.recover(path, job, check=True, daemon=RUNNER_DAEMON)
+        self.assertNotEqual(check.returncode, 0, "a left resource must not look clean")
+        self.assertIn("cancelled-container", check.stderr)
+        cleaned = self.fixture.recover(path, job, daemon=RUNNER_DAEMON)
+        self.ok(cleaned, "recovery of a cancelled run")
+        after = json.loads(self.fixture.docker_state.read_text())
+        self.assertEqual(after["containers"], [])
+        ownership = json.loads((ledger / "report.json.ownership.json").read_text())
+        self.assertEqual(ownership["status"], "cleaned")
+        self.assertTrue(ownership["cleanup"]["ok"])
+
+# --- проверка ---
 
     def split(self, *, daemon_core: str = RUNNER_DAEMON,
               daemon_updater: str = HELPER_DAEMON, mode: str = "ok") -> tuple[Path, str, str]:
@@ -1048,16 +1275,25 @@ class RunnerTests(unittest.TestCase):
         missing_part = json.loads((self.base / "jobs/personal" / no_owner /
                                    ".compose-out/part.json").read_text())
         self.assertIsNone(missing_part["ownership"])
-        _forced, _forced_dir, run = self.fixture.run_part(
-            path, "all", jobs=1, extra={"FAKE_E2E_FORCE_PARALLEL_REPORT": "1"})
-        self.assertNotEqual(run.returncode, 0)
+        no_single, _directory, run = self.fixture.run_part(
+            path, "all", jobs=1, extra={"FAKE_E2E_NO_OWNERSHIP": "1"})
+        self.assertNotEqual(run.returncode, 0, "a single job without a ledger must fail")
         single, single_dir, run = self.fixture.run_part(path, "all", jobs=1)
         self.ok(run, "single job run")
         single_part = json.loads((single_dir / ".compose-out/part.json").read_text())
-        self.assertIsNone(single_part["ownership"])
+        self.assertIsNotNone(single_part["ownership"], "single jobs keep positive cleanup proof")
+        single_report = json.loads((single_dir / ".compose-out/report.json").read_text())
+        self.assertEqual(single_report["jobs"], 1)
+        self.assertTrue(single_report["cleanup"]["ok"])
         self.fixture.collect(single, single_dir)
         self.ok(self.fixture.verify(path, self.fixture.work / "single.json", core=single),
-                "single job verify")
+                "single job verify with cleanup proof")
+        broken, broken_dir, run = self.fixture.run_part(
+            path, "all", jobs=1, extra={"FAKE_E2E_MODE": "cleanup_fail"})
+        self.assertNotEqual(run.returncode, 0, "a failed single-job teardown must fail")
+        broken_part = json.loads((broken_dir / ".compose-out/part.json").read_text())
+        self.assertIsNone(broken_part["ownership"])
+        self.assertNotEqual(broken_part["exit_code"], 0)
 
     def test_verify_rejects_weak_or_mismatched_parallel_proof(self) -> None:
         path, core, updater = self.split()
@@ -1237,6 +1473,10 @@ class RunnerTests(unittest.TestCase):
         build = (HERE / "runner-speech/build.sh").read_text()
         self.assertIn("debian:trixie-slim@sha256:", build)
         self.assertIn('--build-arg "DEBIAN_BASE=$base"', build)
+
+
+def pid_start(pid: int) -> str:
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
 
 
 if __name__ == "__main__":
