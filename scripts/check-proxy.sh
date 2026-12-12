@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Ссылка восстановления и её токен не должны попасть в трассировку, даже если скрипт
+# запустили с bash -x: выключаем её до первой чувствительной команды.
+set +x
 
 # Приёмка развёртывания: Caddy пропускает к хабу только его собственный вход и вычищает
 # поддельные заголовки. Запускается при развёртывании и после каждого изменения Caddy.
@@ -7,7 +10,7 @@ set -euo pipefail
 
 usage() {
     cat >&2 <<'EOF'
-Использование: check-proxy.sh <origin> [--positive]
+Использование: check-proxy.sh <origin> [--positive [--installer]]
 
 <origin> — внешний адрес, например https://hub.example.com.
 
@@ -24,11 +27,16 @@ usage() {
   Внимание: вход создаёт сеанс, владельцу придёт push о входе; новая ссылка отменяет
   прежнюю неиспользованную ссылку владельца.
 
+--installer — хаб поставлен установщиком (compose): при --positive ссылка выпускается
+  через docker compose на хосте HUB_SSH по раскладке установщика, без native-пути.
+  Только вместе с --positive и не повторяется: без входа режим установщика не проверяется.
+
 Окружение:
   EXPECTED_LOGIN  логин владельца: им подделывается Remote-User, с ним сверяется /api/v1/me
                   (без значения подделывается «owner»).
-  HUB_SSH, HUB_CURRENT, HUB_CONFIG  хост и пути хаба для --positive
-                  (умолчания — scripts/deploy/deploy.conf).
+  HUB_SSH  хост хаба для --positive (умолчание — scripts/deploy/deploy.conf).
+  HUB_CURRENT, HUB_CONFIG  пути native-хаба для --positive.
+                  Для --installer не используются: пути берутся из раскладки установщика.
 EOF
     exit 2
 }
@@ -40,15 +48,29 @@ fail() {
 
 origin=""
 positive=0
+installer=0
 while (($#)); do
     case "$1" in
-        --positive) positive=1; shift ;;
+        --positive)
+            ((positive == 0)) || usage
+            positive=1
+            shift
+            ;;
+        --installer)
+            ((installer == 0)) || usage
+            installer=1
+            shift
+            ;;
         -h | --help) usage ;;
         -*) usage ;;
         *) [[ -z $origin ]] || usage; origin=${1%/}; shift ;;
     esac
 done
 [[ $origin =~ ^https?://[^/[:space:]]+$ ]] || usage
+if ((installer && !positive)); then
+    printf 'check-proxy: --installer requires --positive\n' >&2
+    usage
+fi
 for tool in curl jq; do
     command -v "$tool" >/dev/null || { printf 'check-proxy: %s is required\n' "$tool" >&2; exit 2; }
 done
@@ -77,8 +99,13 @@ request() {
     local method=$1 path=$2
     shift 2
     : >"$headers"
-    # При сбое соединения curl сам печатает код 000.
-    curl -sS --max-time 15 -o "$body" -D "$headers" -w '%{http_code}' -X "$method" "$@" "$origin$path" || true
+    # При сбое соединения curl сам печатает код 000. В режиме установщика сетевые
+    # ошибки curl печатают адрес, поэтому их не показываем; native-режим не меняем.
+    if ((installer)); then
+        curl -sS --max-time 15 -o "$body" -D "$headers" -w '%{http_code}' -X "$method" "$@" "$origin$path" 2>/dev/null || true
+    else
+        curl -sS --max-time 15 -o "$body" -D "$headers" -w '%{http_code}' -X "$method" "$@" "$origin$path" || true
+    fi
 }
 
 has_header() { grep -qi "^$1:" "$headers"; }
@@ -134,21 +161,44 @@ printf 'check-proxy: OK without a session (hub 401 unauthenticated, forged heade
 ((positive)) || exit 0
 
 # --- вход по одноразовой ссылке восстановления ---
-deploy_conf="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deploy/deploy.conf"
-# shellcheck disable=SC1090,SC1091 # deploy.conf лежит в scripts/deploy, путь вычисляется
-source "$deploy_conf"
-shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
-remote="runuser -u canterlot -- $(shq "$HUB_CURRENT/bin/canterlot-hub") auth recovery-link --config $(shq "$HUB_CONFIG") --minutes 5"
-link=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$HUB_SSH" "$remote" </dev/null) \
-    || fail "canterlot-hub auth recovery-link failed on $HUB_SSH"
+deploy_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deploy/lib.sh"
+# shellcheck disable=SC1090,SC1091 # lib.sh лежит в scripts/deploy и сам читает deploy.conf
+source "$deploy_lib"
+
+# Раскладка установщика фиксирована. hub — сервис compose (stack.rs), не имя контейнера:
+# docker compose сам находит контейнер сервиса.
+compose_file=/etc/canterlot/compose/compose.yaml
+installer_bin=/opt/canterlot/hub/current/bin/canterlot-hub
+installer_config=/etc/canterlot/hub/hub.toml
+if ((installer)); then
+    remote="docker compose -f $(shq "$compose_file") exec -T hub $(shq "$installer_bin") auth recovery-link --config $(shq "$installer_config") --minutes 5"
+    link_error="the installer recovery link failed"
+    parse_error="unexpected output of the installer recovery-link command (not printed)"
+else
+    remote="runuser -u canterlot -- $(shq "$HUB_CURRENT/bin/canterlot-hub") auth recovery-link --config $(shq "$HUB_CONFIG") --minutes 5"
+    link_error="canterlot-hub auth recovery-link failed on $HUB_SSH"
+    parse_error="unexpected output of canterlot-hub auth recovery-link (not printed)"
+fi
+# Трассировку выключаем ещё раз прямо перед ссылкой: источник мог включить её снова.
+set +x
+if ((installer)); then
+    # Чужой stderr (ssh, compose) может содержать хост, ссылку или токен: не показываем.
+    link=$(ssh_hub "$remote" 2>/dev/null) || fail "$link_error"
+else
+    link=$(ssh_hub "$remote") || fail "$link_error"
+fi
 if [[ ! $link =~ ^(https?://[^/#[:space:]]+)/recover#([A-Za-z0-9_-]{43})$ ]]; then
     link=""
-    fail "unexpected output of canterlot-hub auth recovery-link (not printed)"
+    fail "$parse_error"
 fi
 link_origin=${BASH_REMATCH[1]}
 token=${BASH_REMATCH[2]}
 link=""
-[[ $link_origin == "$origin" ]] || fail "the hub issues links for $link_origin, not $origin ([auth].origin)"
+if ((installer)); then
+    [[ $link_origin == "$origin" ]] || fail "the installer hub issues links for another origin ([auth].origin)"
+else
+    [[ $link_origin == "$origin" ]] || fail "the hub issues links for $link_origin, not $origin ([auth].origin)"
+fi
 
 : >"$jar"
 status=$(printf '{"token":"%s"}' "$token" | request POST /api/v1/auth/recovery \
@@ -184,7 +234,12 @@ client_ip=$(jq -r --arg sid "$session_id" '.sessions[] | select(.id == $sid) | .
 [[ -n $client_ip ]] || fail "the hub does not know the client IP of this session: add header_up X-Canterlot-Client-Ip to Caddy"
 case $client_ip in
     10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | 127.* | f[cd]*:* | ::1)
-        printf 'check-proxy: WARN: the hub sees a private client IP %s: fine from the LAN, a NAT/docker address otherwise\n' "$client_ip" >&2 ;;
+        if ((installer)); then
+            # Адрес установщика не печатаем: предупреждение остаётся полезным без него.
+            printf 'check-proxy: WARN: the hub sees a private client IP: fine from the LAN, a NAT/docker address otherwise\n' >&2
+        else
+            printf 'check-proxy: WARN: the hub sees a private client IP %s: fine from the LAN, a NAT/docker address otherwise\n' "$client_ip" >&2
+        fi ;;
 esac
 
 status=$(request POST /api/v1/auth/logout -b "$jar" -c "$jar" -H "Origin: $origin" -H 'X-Canterlot-Client: 1')
@@ -193,4 +248,9 @@ signed_in=0
 status=$(request GET /api/v1/me -b "$jar" -c "$jar")
 expect_hub_401 "GET /api/v1/me after logout" "$status" unauthenticated session_revoked
 
-printf 'check-proxy: OK sign-in (login %s, session %s, client IP %s), logged out\n' "$login" "$session_id" "$client_ip"
+if ((installer)); then
+    # Успех установщика не печатает адрес, логин, сеанс и адрес клиента.
+    printf 'check-proxy: OK sign-in through the installer stack, logged out\n'
+else
+    printf 'check-proxy: OK sign-in (login %s, session %s, client IP %s), logged out\n' "$login" "$session_id" "$client_ip"
+fi
