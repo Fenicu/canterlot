@@ -274,9 +274,13 @@ def main(argv):
     args = parser.parse_args(argv)
     try:
         if args.command == "pin":
-            _, digests = check_dist(args.dist, args.version)
-            check_archives(args.dist, args.version, args.sha12)
-            write_manifest(args.session, digests)
+            if os.path.exists(manifest_path(args.session)):
+                # Существующий пин не перезаписывается: изменившийся dist — отказ.
+                verify_manifest(args.dist, args.version, args.session)
+            else:
+                _, digests = check_dist(args.dist, args.version)
+                check_archives(args.dist, args.version, args.sha12)
+                write_manifest(args.session, digests)
         else:
             verify_manifest(args.dist, args.version, args.session)
         for key, value in facts(args.version, args.sha12, args.session, args.dist).items():

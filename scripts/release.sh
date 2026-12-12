@@ -92,7 +92,7 @@ FORGEJO_TOKEN_PATH=${FORGEJO_TOKEN_FILE:-${HOME:-}/.config/forgejo/canterlot-rel
 FORGEJO_USER=${CANTERLOT_FORGEJO_USER:-Fenicu}
 FORGEJO_SCOPE_HINT="the token in FORGEJO_TOKEN_FILE needs the write:package scope besides write:repository"
 IMAGE_NAMES=(hub web worker speech updater)
-GITHUB_REPO=${CANTERLOT_GITHUB_REPO:-Fenicu/canterlot}
+GITHUB_REPO=${CANTERLOT_GITHUB_REPO-Fenicu/canterlot}
 
 head_version() {
     python3 -I -c 'import sys, tomllib
@@ -746,7 +746,7 @@ installer_ctl_sha256() {
 }
 
 preconditions() {
-    local branch head ver att key value bad=() deny dir free tool missing=() user gh_note=""
+    local branch head ver att key value bad=() deny dir free tool missing=() user gh_note="" pinned
     [[ $(git rev-parse --absolute-git-dir) == "$(cd "$(git rev-parse --git-common-dir)" && pwd)" ]] \
         || refuse "run from the main checkout, not from a linked worktree"
     branch=$(git symbolic-ref -q --short HEAD || true)
@@ -822,9 +822,14 @@ preconditions() {
                 refuse "the installer identity preflight failed; see $identity_log"
             fi
         fi
-        if [[ $(phase_status payload) == "done" && ! -f "$INSTALLER_SESSION/payload.manifest" ]]; then
-            log "the pinned payload manifest is gone: the payload phase will be re-pinned from the saved dist"
-            state_set phase_payload ""
+        if [[ $(phase_status payload) == "done" ]]; then
+            if [[ ! -f "$INSTALLER_SESSION/payload.manifest" ]]; then
+                refuse "the pinned payload manifest is gone from $INSTALLER_SESSION; it is never re-pinned over a possibly changed dist"
+            fi
+            for pinned in payload.manifest hub-baseline.json worker-baseline.json; do
+                [[ -f "$INSTALLER_SESSION/$pinned" ]] \
+                    || refuse "the pinned $pinned is missing from $INSTALLER_SESSION; refusing to reconstruct it"
+            done
         fi
     fi
     for dir in "$repo" "$HOME"; do
@@ -1431,8 +1436,19 @@ phase_stage_assets() {
 # образа (regctl туда не пишет), в зеркале — копия по digest. Оба обязаны указывать на digest
 # выпуска.
 phase_promote() {
-    local plog="$STATE_DIR/promote-$VER.log" name ref digest have
+    local plog="$STATE_DIR/promote-$VER.log" name ref digest have smoke
     state_set log_promote "$plog"
+    if [[ ${BACKEND:-native} == installer ]]; then
+        smoke="$STATE_DIR/check-proxy-promote-$VER.log"
+        if ! run_negative_proxy "$smoke"; then
+            phase_set promote failed
+            finish promote_failed 1 "the origin-only smoke failed before moving latest, see $smoke; the release is published, --continue retries the promote"
+        fi
+        if ! installer_verify_live; then
+            phase_set promote failed
+            finish promote_failed 1 "the live evidence no longer verifies before moving latest, see $STATE_DIR/installer-live-$VER.log; the release is published, --continue retries the promote"
+        fi
+    fi
     verify_remote_digests
     for name in "${IMAGE_NAMES[@]}"; do
         ref="$(image_repo "$name"):latest"
@@ -1517,11 +1533,22 @@ installer_operation_body() {
     state_set "${prefix}_dispatched" "$dispatched"
 }
 
+# Начало попытки: все поля исхода пишутся одной атомарной записью вместе с фазой.
+# Иначе старый refused от прошлой попытки переживёт прерывание и разрешит повтор.
+phase_start_operation() {
+    local name=$1 prefix=${1%%-*} stamp
+    stamp=$(ts)
+    state_set_many "phase_$name" "started ${stamp}" \
+        "${prefix}_status" "" "${prefix}_exit" "" "${prefix}_dispatched" no \
+        "${prefix}_record" "" "${prefix}_update_exit" ""
+    log "phase $name: started"
+}
+
 installer_operation() {
     local name=$1 slog=$2
     local prefix=${name%%-*}
     state_set "log_$name" "$slog"
-    phase_set "$name" started
+    phase_start_operation "$name"
     defer_signals
     ( installer_operation_body "$name" "$slog" "${@:3}" )
     exit_on_signals
@@ -1537,8 +1564,16 @@ phase_hub_update() {
         done)
             HUB_RECORD=$(state_get hub_record)
             return 0 ;;
-        "" | refused)
-            if [[ $st == refused ]]; then log "retrying the hub update after a refusal before dispatch"; fi ;;
+        "")
+            ;;
+        refused)
+            if [[ $(state_get hub_dispatched) == no && $(state_get hub_exit) == 2 \
+                && -z $(state_get hub_record) && $(state_get hub_status) == refused ]]; then
+                log "retrying the hub update after a freshly proven refusal before dispatch"
+            else
+                phase_set hub-update ambiguous
+                finish installer_unknown 1 "the saved hub state says refused but does not prove a pre-dispatch refusal; nothing is repeated"
+            fi ;;
         *)
             if [[ -z $(state_get hub_exit) ]]; then
                 phase_set hub-update ambiguous
@@ -1557,8 +1592,12 @@ phase_hub_update() {
                 phase_set hub-update ambiguous
                 finish installer_unknown 1 "the hub update returned 0 before the interruption, but its evidence does not verify; see $vlog and the operation records; nothing is repeated"
             fi
-            phase_set hub-update "$(state_get hub_status)"
-            finish installer_update_failed 1 "the hub update failed with exit $(state_get hub_exit) and status $(state_get hub_status); production is not rolled back by shell; reconcile by hand, then resume only after the records agree"
+            case "$(state_get hub_exit)" in
+                1) phase_set hub-update failed
+                   finish installer_update_failed 1 "the hub update failed with exit 1; production is not rolled back by shell; reconcile by hand" ;;
+                *) phase_set hub-update ambiguous
+                   finish installer_unknown 1 "the hub update has interrupt-time exit $(state_get hub_exit); even a matching Done record is not safe to repeat" ;;
+            esac
             ;;
     esac
     slog="$STATE_DIR/hub-update-$VER.log"
@@ -1606,8 +1645,16 @@ phase_worker_update() {
         done)
             WORKER_RECORD=$(state_get worker_record)
             return 0 ;;
-        "" | refused)
-            if [[ $st == refused ]]; then log "retrying the worker update after a refusal before dispatch"; fi ;;
+        "")
+            ;;
+        refused)
+            if [[ $(state_get worker_dispatched) == no && $(state_get worker_exit) == 2 \
+                && -z $(state_get worker_record) && $(state_get worker_status) == refused ]]; then
+                log "retrying the worker update after a freshly proven refusal before dispatch"
+            else
+                phase_set worker-update ambiguous
+                finish installer_unknown 1 "the saved worker state says refused but does not prove a pre-dispatch refusal; nothing is repeated"
+            fi ;;
         *)
             if [[ -z $(state_get worker_exit) ]]; then
                 phase_set worker-update ambiguous
@@ -1626,8 +1673,12 @@ phase_worker_update() {
                 phase_set worker-update ambiguous
                 finish installer_unknown 1 "the worker update returned 0 before the interruption, but its evidence does not verify; see $vlog; nothing is repeated"
             fi
-            phase_set worker-update "$(state_get worker_status)"
-            finish installer_update_failed 1 "the worker update failed with exit $(state_get worker_exit) and status $(state_get worker_status); reconcile by hand"
+            case "$(state_get worker_exit)" in
+                1) phase_set worker-update failed
+                   finish installer_update_failed 1 "the worker update failed with exit 1; reconcile by hand" ;;
+                *) phase_set worker-update ambiguous
+                   finish installer_unknown 1 "the worker update has interrupt-time exit $(state_get worker_exit); even a matching Done record is not safe to repeat" ;;
+            esac
             ;;
     esac
     slog="$STATE_DIR/worker-update-$VER.log"

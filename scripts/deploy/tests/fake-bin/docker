@@ -158,8 +158,13 @@ if [ "${1:-}" = "compose" ]; then
                     printf '{"ready":true,"version":"%s","status":{}}\n' "${version}"
                     ;;
                 postgres:psql)
-                    # Тождество базы, которое записал fake-canterlot из записи операции.
-                    cat "${FAKE_ROOT}/state/db-identity.txt" 2>/dev/null || exit 1
+                    case "$*" in
+                        *"from machine_harnesses"*) cat "${FAKE_ROOT}/state/installer-machine-harnesses.txt" 2>/dev/null || echo "" ;;
+                        *"array_to_string(capabilities"*) cat "${FAKE_ROOT}/state/installer-machine-caps.txt" 2>/dev/null || echo "" ;;
+                        *"from machines where id"*) cat "${FAKE_ROOT}/state/installer-machine.txt" 2>/dev/null || exit 1 ;;
+                        *"from installation"*) cat "${FAKE_ROOT}/state/db-identity.txt" 2>/dev/null || exit 1 ;;
+                        *) echo "fake-docker: unsupported psql query" >&2; exit 99 ;;
+                    esac
                     ;;
                 caddy:cat)
                     case "${2:-}" in

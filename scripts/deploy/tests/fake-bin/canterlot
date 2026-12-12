@@ -116,7 +116,7 @@ finish_hub_tree() {
     if [ -f "${FAKE_ROOT}/state/hub-pid" ]; then
         kill "$(cat "${FAKE_ROOT}/state/hub-pid")" 2>/dev/null || true
     fi
-    setsid "${hub}/opt/canterlot/hub/releases/${version}/bin/canterlot-hub" serve --config /dev/null \
+    "${hub}/opt/canterlot/hub/releases/${version}/bin/canterlot-hub" serve --config /dev/null \
         >/dev/null 2>&1 9>&- &
     printf '%s\n' "$!" >"${FAKE_ROOT}/state/hub-pid"
     mkdir -p "${hub}/var/lib/canterlot/backups"
@@ -127,8 +127,8 @@ finish_hub_tree() {
     printf '%s\n' "${version}" >"${FAKE_ROOT}/state/container-hub-version"
     printf '{"version":"%s"}\n' "${sha12}" >"${FAKE_ROOT}/state/container-web-version.json"
     cp "${FAKE_ROOT}/state/container-web-version.json" "${FAKE_ROOT}/state/public-web-version.json"
-    printf '[{"Type":"bind","Source":"%s","Destination":"/opt/canterlot/hub/current","RW":false}]\n' \
-        "${hub}/opt/canterlot/hub/releases/${version}" >"${FAKE_ROOT}/state/hub-mounts.json"
+    printf '[{"Type":"bind","Source":"%s","Destination":"/opt/canterlot/hub/current","RW":false},{"Type":"bind","Source":"%s","Destination":"/etc/canterlot/manifest","RW":false}]\n' \
+        "${hub}/opt/canterlot/hub/releases/${version}" "${hub}/etc/canterlot/manifest" >"${FAKE_ROOT}/state/hub-mounts.json"
     printf '{"Ports":{"7443/tcp":[{"HostIp":"192.0.2.5","HostPort":"7443"}]}}\n' \
         >"${FAKE_ROOT}/state/hub-network.json"
     printf '{"Ports":{"80/tcp":[{"HostIp":"192.0.2.5","HostPort":"8080"}]}}\n' \
@@ -159,11 +159,12 @@ restart_worker_control() {
     fi
     # Дочерний демон не должен унаследовать flock выпуска (fd 9), иначе --continue
     # упрётся в собственный «живой» процесс.
-    setsid "${home}/.local/opt/canterlot/current/bin/canterlot-worker" run \
+    "${home}/.local/opt/canterlot/current/bin/canterlot-worker" run \
         --config "${home}/.config/canterlot/worker.toml" >/dev/null 2>&1 9>&- &
     pid=$!
     printf '%s\n' "${pid}" >"${pid_file}"
     printf '1\n' >"${active_file}"
+    date -u +%Y-%m-%dT%H:%M:%SZ >"${FAKE_ROOT}/state/unit-local-canterlot-worker.since"
 }
 
 finish_worker_tree() {

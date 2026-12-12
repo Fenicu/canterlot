@@ -113,7 +113,7 @@ EOF
         "${INSTALLATION_ID}" "${RESTORE_ID}" >"${hub}/etc/canterlot/manifest/installation.toml"
     cp "${FAKE_WORKER_BIN}" "${rel}/bin/canterlot-hub"
     chmod 0755 "${rel}/bin/canterlot-hub"
-    setsid "${rel}/bin/canterlot-hub" serve --config /dev/null >/dev/null 2>&1 &
+    "${rel}/bin/canterlot-hub" serve --config /dev/null >/dev/null 2>&1 &
     printf '%s\n' "$!" >"${FAKE_ROOT}/state/hub-pid"
     ln -sfn releases/1.0.0 "${hub}/opt/canterlot/hub/current"
     mkdir -p "${hub}/opt/canterlot/web/releases/1.0.0/_app/immutable"
@@ -136,21 +136,26 @@ SH
     cp "${FAKE_WORKER_BIN}" "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker"
     chmod 0755 "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker"
     ln -sfn "releases/${LIVE_WORKER_SHA}" "${worker}/.local/opt/canterlot/current"
-    printf '[machine]\nname = "workstation"\n' >"${worker}/.config/canterlot/worker.toml"
+    printf '[machine]\nname = "workstation"\nmachine_id = "00000000-0000-7000-8000-0000000000ab"\n' >"${worker}/.config/canterlot/worker.toml"
     # Одно живое привязанное исполнение и настоящая управляющая служба: драйвер
     # обязан поддержать их, а не запрещать всякую сессию.
     execution_id="01900000-0000-7000-8000-0000000000aa"
     mkdir -p "${FAKE_ROOT}/worker/data/executions/${execution_id}"
-    setsid "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker" \
+    "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker" \
         supervise --exec-dir "${FAKE_ROOT}/worker/data/executions/${execution_id}" >/dev/null 2>&1 &
     printf '{"version":"1.0.0","connected":true,"connected_since":"%s","hub_version":"1.0.0","executions":[{"id":"%s","attached":true,"supervisor_exe":"%s"}]}\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${execution_id}" \
         "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker" \
         >"${FAKE_ROOT}/state/worker-status.json"
-    setsid "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker" run \
+    "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker" run \
         --config "${worker}/.config/canterlot/worker.toml" >/dev/null 2>&1 &
     printf '%s\n' "$!" >"${FAKE_ROOT}/state/unit-local-canterlot-worker.pid"
     printf '1\n' >"${FAKE_ROOT}/state/unit-local-canterlot-worker.active"
+    date -u +%Y-%m-%dT%H:%M:%SZ >"${FAKE_ROOT}/state/unit-local-canterlot-worker.since"
+    printf '/user.slice/fake/session.scope\n' >"${FAKE_ROOT}/state/unit-local-canterlot-worker.cgroup"
+    printf 'available:0\n' >"${FAKE_ROOT}/state/installer-machine.txt"
+    printf 'exec_v1\n' >"${FAKE_ROOT}/state/installer-machine-caps.txt"
+    printf 'claude_code,codex,opencode\n' >"${FAKE_ROOT}/state/installer-machine-harnesses.txt"
     # Доверенный отпечаток установленной утилиты хаба (в работе — site.env).
     export INSTALLER_CTL_SHA256
     INSTALLER_CTL_SHA256="$(sha256sum "${hub}/opt/canterlot/ctl/1.0.0/canterlot" | cut -d' ' -f1)"
@@ -190,6 +195,10 @@ assert_no_native_steps() {
         fi
     done
 }
+
+case_begin "the installer driver is executable in the checkout"
+[ -x "${REPO_ROOT}/scripts/deploy/installer.sh" ] && case_ok "installer.sh has the executable bit" || case_fail "installer.sh is not executable in the checkout"
+case_end
 
 case_begin "adopted hub: installer backend stages the pinned payload and updates hub then worker"
 setup_installer happy
@@ -241,7 +250,7 @@ run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "0" "the resumed run publishes"
 assert_eq "$(rres status)/$(rres published)" "done/yes" "result: done and published"
 assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/1" "the updates are not repeated"
-assert_eq "$(grep -c '^check-proxy ' "${FAKE_ROOT}/state/calls.log")" "4" "the negative check runs before and right before publication, on both attempts"
+assert_eq "$(grep -c '^check-proxy ' "${FAKE_ROOT}/state/calls.log")" "5" "the negative check runs before publication, before promote and on both attempts"
 assert_not_contains "${FAKE_ROOT}/state/calls.log" "--positive" "the resumed publication is still negative-only"
 assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "1" "published once"
 teardown_case
@@ -257,6 +266,68 @@ assert_eq "${RREL_RC}" "2" "a state without backend is refused"
 case "$(rres reason)" in *legacy*|*backend*) case_ok "the refusal names the backend" ;; *) case_fail "reason [$(rres reason)]" ;; esac
 assert_eq "$(installer_calls | wc -l)" "0" "nothing was dispatched"
 assert_eq "$(origin_tag)" "" "no tag was created"
+teardown_case
+case_end
+
+case_begin "version comparison is decimal, not octal"
+setup_installer version
+# shellcheck disable=SC1090 # функция из проверяемого драйвера
+eval "$(sed -n '/^version_key()/,/^}/p' "${REPO_ROOT}/scripts/deploy/installer.sh")"
+[[ "$(version_key 1.78.0)" > "$(version_key 1.72.8)" ]] && case_ok "1.78.0 is newer than 1.72.8" || case_fail "octal comparison"
+[[ "$(version_key 1.78.0)" > "$(version_key 1.77.9)" ]] && case_ok "1.78.0 is newer than 1.77.9" || case_fail "component comparison"
+teardown_case
+case_end
+
+case_begin "a foreign supervisor caller blocks the window"
+setup_installer foreign-caller
+foreign_id="01900000-0000-7000-8000-0000000000cd"
+mkdir -p "${INSTALLER_WORKER_HOME}/data/executions/${foreign_id}"
+cat >"${INSTALLER_WORKER_HOME}/foreign-supervise" <<'SH'
+#!/bin/bash
+cd "$4" && bash scripts/release.sh ship "$5"
+SH
+chmod 0755 "${INSTALLER_WORKER_HOME}/foreign-supervise"
+RREL_RC=0
+"${INSTALLER_WORKER_HOME}/foreign-supervise" supervise --exec-dir \
+    "${INSTALLER_WORKER_HOME}/data/executions/${foreign_id}" "${RREPO}" "${RVER}" \
+    >"${FAKE_ROOT}/release.out" 2>&1 || RREL_RC=$?
+assert_eq "${RREL_RC}" "2" "the run refuses"
+assert_contains "${RDIR}/installer-identity.log" "foreign" "the log names the foreign supervisor"
+assert_eq "$(installer_calls | wc -l)" "0" "nothing was dispatched"
+teardown_case
+case_end
+
+case_begin "a lost pinned manifest is refused, not re-derived"
+setup_installer lost-manifest
+: >"${FAKE_ROOT}/state/proxy-fail"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "the first run stops before publication"
+rm -f "${RDIR}/installer-${RVER}/payload.manifest"
+before="$(hub_calls | wc -l)"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "2" "the resume refuses"
+assert_eq "$(hub_calls | wc -l)" "${before}" "nothing is re-dispatched"
+case "$(rres reason)" in *manifest*|*pinned*) case_ok "the refusal names the lost pin" ;; *) case_fail "reason [$(rres reason)]" ;; esac
+rm -f "${FAKE_ROOT}/state/proxy-fail"
+teardown_case
+case_end
+
+case_begin "a changed payload after the pin blocks publication"
+setup_installer changed-payload
+: >"${FAKE_ROOT}/state/proxy-fail"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "the first run stops before publication"
+printf 'tampered\n' >>"${RDIR}/dist/${RVER}/publish/install.sh" 2>/dev/null || true
+publish="${RDIR}/dist/${RVER}/publish/install.sh"
+if [ ! -f "${publish}" ]; then
+    publish="$(find "${RDIR}/dist" -path '*/publish/install.sh' | head -1)"
+    printf 'tampered\n' >>"${publish}"
+fi
+before="$(hub_calls | wc -l)"
+run_release ship "${RVER}" --continue
+assert_eq "$(rres published)" "no" "nothing is published from changed bytes"
+assert_eq "$(hub_calls | wc -l)" "${before}" "no update is dispatched again"
+rm -f "${FAKE_ROOT}/state/proxy-fail"
 teardown_case
 case_end
 
@@ -309,18 +380,49 @@ assert_contains "${RDIR}/worker-update-${RVER}.log" "missing" "the evidence name
 teardown_case
 case_end
 
-case_begin "control-only connectivity is not a fresh machine"
+case_begin "a control-only worker is refused by the live journal"
 setup_installer control-only
+export FAKE_WORKER_JOURNAL_MODE=backoff
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "the run refuses before the tag"
+assert_contains "${RDIR}/installer-identity.log" "no live session" "the log names the non-live journal"
+assert_eq "$(installer_calls | wc -l)" "0" "nothing was dispatched"
+unset FAKE_WORKER_JOURNAL_MODE
+teardown_case
+case_end
+
+case_begin "an old but healthy connection is accepted"
+setup_installer old-live
 python3 - "${FAKE_ROOT}/state/worker-status.json" <<'PY'
-import json, sys
+import json, sys, datetime
 path = sys.argv[1]
 status = json.load(open(path, encoding="utf-8"))
-status["control_only"] = True
+status["connected_since"] = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=3)).isoformat().replace("+00:00", "Z")
 json.dump(status, open(path, "w", encoding="utf-8"))
 PY
 run_release ship "${RVER}"
-assert_eq "${RREL_RC}" "2" "the run refuses before the tag"
-assert_contains "${RDIR}/installer-identity.log" "control-only" "the log names the control-only connection"
+assert_eq "${RREL_RC}" "0" "an hour-old live connection still ships"
+teardown_case
+case_end
+
+case_begin "wrong KillMode and a mismatched MainPID executable block before mutation"
+setup_installer killmode
+export FAKE_WORKER_KILLMODE=control-group
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "the run refuses"
+assert_contains "${RDIR}/installer-identity.log" "KillMode" "the log names the unit mode"
+assert_eq "$(installer_calls | wc -l)" "0" "nothing was dispatched"
+unset FAKE_WORKER_KILLMODE
+teardown_case
+case_end
+
+case_begin "a MainPID outside the selected release is refused"
+setup_installer wrong-pid
+sleep 30 &
+printf '%s\n' "$!" >"${FAKE_ROOT}/state/unit-local-canterlot-worker.pid"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "the run refuses"
+assert_contains "${RDIR}/installer-identity.log" "not the selected" "the log names the mismatched executable"
 assert_eq "$(installer_calls | wc -l)" "0" "nothing was dispatched"
 teardown_case
 case_end
@@ -359,6 +461,17 @@ assert_eq "${RREL_RC}" "2" "the run refuses"
 assert_contains "${RDIR}/installer-identity.log" "existing tree" "the log names the existing destination"
 assert_eq "$(installer_calls | wc -l)" "0" "no update ran"
 assert_eq "$(origin_tag)" "" "no tag was created"
+teardown_case
+case_end
+
+case_begin "an explicitly empty GitHub destination is refused"
+setup_installer empty-github
+export CANTERLOT_GITHUB_REPO=""
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "the run refuses"
+case "$(rres reason)" in *GitHub*) case_ok "the refusal names the mirror" ;; *) case_fail "reason [$(rres reason)]" ;; esac
+assert_eq "$(installer_calls | wc -l)" "0" "nothing was dispatched"
+unset CANTERLOT_GITHUB_REPO
 teardown_case
 case_end
 
@@ -434,15 +547,46 @@ teardown_case
 case_end
 
 case_begin "hub warnings or a needs-owner record hold publication"
-for flag in installer-hub-warn installer-hub-needs-owner; do
+for flag in installer-hub-warn installer-hub-needs-owner installer-hub-fail; do
     setup_installer "${flag}"
     : >"${FAKE_ROOT}/state/${flag}"
     run_release ship "${RVER}"
     assert_eq "${RREL_RC}" "1" "${flag}: the run stops"
+    if [[ ${flag} == installer-hub-warn ]]; then
+        assert_eq "$(rres status)" "installer_unknown" "${flag}: a Done record with warnings is ambiguous"
+    else
+        assert_eq "$(rres status)" "installer_update_failed" "${flag}: a definitive failure is classified as such"
+    fi
     assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "0" "${flag}: nothing is published"
     assert_eq "$(worker_calls | wc -l)" "0" "${flag}: the worker is not updated after a failed hub"
     teardown_case
 done
+case_end
+
+case_begin "a rolled-back worker is a definitive failure, not unknown"
+setup_installer worker-rollback
+: >"${FAKE_ROOT}/state/installer-worker-rolled-back"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "the run stops"
+assert_eq "$(rres status)" "installer_update_failed" "the rollback is classified as a failure"
+assert_contains "${RDIR}/installer-${RVER}/worker-update-tool.log" "did not reconnect" "the tool log keeps the rollback reason"
+assert_eq "$(rres published)" "no" "nothing is published"
+teardown_case
+case_end
+
+case_begin "a failed promotion cannot move latest after the deployment drifts"
+setup_installer promote-drift
+: >"${FAKE_ROOT}/state/latest-fail"
+run_release ship "${RVER}"
+assert_eq "$(rres status)/$(rres published)" "promote_failed/yes" "the release is published but latest did not move"
+latest_before="$(grep -c 'canterlot-hub:latest' "${FAKE_ROOT}/state/calls.log" || true)"
+rm -f "${FAKE_ROOT}/state/latest-fail"
+ln -sfn releases/1.0.0 "${INSTALLER_HUB_ROOT}/opt/canterlot/hub/current"
+run_release ship "${RVER}" --continue
+assert_eq "$(rres status)/$(rres published)" "promote_failed/yes" "the resume refuses to promote a drifted deployment"
+latest_after="$(grep -c 'canterlot-hub:latest' "${FAKE_ROOT}/state/calls.log" || true)"
+assert_eq "${latest_after}" "${latest_before}" "latest was not moved after the drift"
+teardown_case
 case_end
 
 case_begin "a lost hub reply stays ambiguous and --continue never repeats it"
@@ -459,6 +603,33 @@ run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "1" "a resume refuses the ambiguous operation"
 assert_eq "$(hub_calls | wc -l)" "${before}" "the hub update was not repeated even though a Done record exists"
 assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "0" "nothing is published"
+teardown_case
+case_end
+
+case_begin "a stale refused status cannot re-enable dispatch after interrupted retries"
+setup_installer stale-refused
+: >"${FAKE_ROOT}/state/installer-hub-exit-lost"
+run_release ship "${RVER}"
+assert_eq "$(hub_calls | wc -l)" "1" "the first attempt dispatched once"
+rm -f "${FAKE_ROOT}/state/installer-hub-exit-lost"
+python3 - "${RDIR}/release-${RVER}.state" <<'PY'
+import sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines()
+out = []
+for line in lines:
+    if line.startswith("phase_hub-update="):
+        line = "phase_hub-update=refused stale"
+    elif line.startswith("hub_status="):
+        line = "hub_status=refused"
+    out.append(line)
+open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
+PY
+run_release ship "${RVER}" --continue
+assert_eq "$(hub_calls | wc -l)" "1" "a stale refused state does not dispatch"
+run_release ship "${RVER}" --continue
+assert_eq "$(hub_calls | wc -l)" "1" "a second resume does not dispatch either"
+assert_eq "$(rres published)" "no" "nothing is published"
 teardown_case
 case_end
 

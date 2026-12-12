@@ -216,7 +216,7 @@ def cmd_ops_baseline(args):
 def cmd_ops_after(args):
     with open(args.baseline, encoding="utf-8") as file:
         base = json.load(file)
-    found, facts = baseline_before_after(args.dir)
+    found, facts = baseline_before_after(args.dir, allow_needs_owner=args.outcome_only)
     ids = [rec["id"] for rec in found]
     unknown = set(base["ids"]) - set(ids)
     if unknown:
@@ -240,6 +240,23 @@ def cmd_ops_after(args):
         raise ValueError(f"operation target is {target!r}, not {args.target}")
     if rec.get("kind") != "Update":
         raise ValueError(f"the new operation is {rec.get('kind')}, not Update")
+    if args.outcome_only:
+        details = rec.get("details") or {}
+        identity = rec.get("db_identity") or {}
+        return {
+            "new_ops": len(fresh),
+            "record_id": rec["id"],
+            "record_kind": rec.get("kind"),
+            "record_target": target,
+            "record_previous": rec.get("previous") if rec.get("previous") else "none",
+            "record_phase": rec.get("phase"),
+            "record_result": result_name(rec),
+            "record_traffic": rec.get("traffic") or "",
+            "record_dump": rec.get("dump") or "",
+            "record_manual": len(details.get("manual") or []),
+            "record_warnings": len(details.get("warnings") or []),
+            "record_installation_id": identity.get("installation_id") or "",
+        }
     if rec.get("phase") != "done" or result_name(rec) != "Done":
         raise ValueError(f"operation {rec['id']} is {result_name(rec)} at phase {rec.get('phase')}")
     details = rec.get("details") or {}
@@ -283,13 +300,13 @@ def cmd_ops_after(args):
     }
 
 
-def baseline_before_after(directory):
+def baseline_before_after(directory, allow_needs_owner=False):
     found = records(directory)
     unresolved = [rec for rec in found if rec.get("result") is None]
     if unresolved:
         raise ValueError(f"unfinished operation {unresolved[-1]['id']}")
     last = found[-1] if found else None
-    if last is not None and result_name(last) == "NeedsOwner":
+    if last is not None and result_name(last) == "NeedsOwner" and not allow_needs_owner:
         raise ValueError(f"operation {last['id']} needs the owner")
     return found, {}
 
@@ -327,17 +344,9 @@ def parse_time(text):
 
 
 def execution_snapshot(status, max_age):
-    if status.get("control_only") is True:
-        raise ValueError("the worker reports control-only connectivity")
-    since = parse_time(status.get("connected_since"))
-    if max_age > 0:
-        import datetime
-
-        now = datetime.datetime.now(datetime.timezone.utc)
-        if since is None:
-            raise ValueError("the worker reports no fresh connected_since")
-        if (now - since).total_seconds() > max_age:
-            raise ValueError(f"the worker connection is stale ({status.get('connected_since')})")
+    # connected_since — начало соединения, не heartbeat; свежесть доказывают
+    # журнал юнита и строка machines в базе установщика.
+    _ = max_age
     executions = status.get("executions") or []
     seen = set()
     snapshot = []
@@ -544,6 +553,17 @@ def cmd_mounts(args):
     raise ValueError(f"no mount {args.source} -> {args.dest} (found {found})")
 
 
+def cmd_mount_guard(args):
+    inspect = load_json(args.file)
+    mounts = inspect if isinstance(inspect, list) else (inspect.get("Mounts") or [])
+    forbidden = {"/", "/etc", "/etc/canterlot", "/var/lib/canterlot", "/var/lib"}
+    for mount in mounts:
+        source = mount.get("Source") or ""
+        if source in forbidden:
+            raise ValueError(f"the hub container mounts {source} broadly")
+    return {"mounts": len(mounts)}
+
+
 def cmd_web_version(args):
     text = load_json(args.file)
     version = text.get("version")
@@ -624,6 +644,7 @@ def main(argv):
     one.add_argument("--role", choices=("hub", "worker"), required=True)
     one.add_argument("--expect-id", default="")
     one.add_argument("--previous", default="")
+    one.add_argument("--outcome-only", action="store_true")
     one.set_defaults(func=cmd_ops_after)
 
     one = sub.add_parser("status")
@@ -663,6 +684,10 @@ def main(argv):
     one.add_argument("--source", required=True)
     one.add_argument("--dest", required=True)
     one.set_defaults(func=cmd_mounts)
+
+    one = sub.add_parser("mount-guard")
+    one.add_argument("--file", required=True)
+    one.set_defaults(func=cmd_mount_guard)
 
     one = sub.add_parser("web-version")
     one.add_argument("--file", required=True)

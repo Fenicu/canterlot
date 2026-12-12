@@ -898,6 +898,61 @@ worker_activity_under() {
     return 1
 }
 
+# Контекст вызывающего процесса: job-shim, привязанное или чужое сопровождение.
+# Печатает "job-shim <pid>", "supervisor <id>" (привязанное), "foreign <id>" или
+# "standalone". Только читает /proc; наружу уходят роль и id.
+worker_caller_context() {
+    local root="${1%/}" allowed="${2:-}" pid parent n sub exec_id caller_exe
+    local -a argv=()
+    pid=$$
+    n=0
+    while [ "${n}" -lt 32 ]; do
+        parent="$(awk '{print $4}' "/proc/${pid}/stat" 2>/dev/null || true)"
+        { [ -n "${parent}" ] && [ "${parent}" -gt 1 ]; } 2>/dev/null || break
+        if [ -r "/proc/${parent}/cmdline" ]; then
+            argv=()
+            mapfile -d '' -t argv <"/proc/${parent}/cmdline" 2>/dev/null || true
+            # Подкоманда может быть не argv[1]: обёртка-скрипт получает её
+            # следующим аргументом интерпретатора. Ищем её по argv.
+            sub=""
+            local i arg
+            for i in "${!argv[@]}"; do
+                case "${argv[i]}" in job-shim | supervise) sub="${argv[i]}"; break ;; esac
+            done
+            # Сопровождение другого воркера (другой корень) не говорит ничего о
+            # вызывающем этого воркера и не считается его предком.
+            caller_exe="$(readlink -f "/proc/${parent}/exe" 2>/dev/null || true)"
+            caller_exe="${caller_exe% (deleted)}"
+            case "${caller_exe}" in "${root}"/*) ;; *)
+                case "${argv[0]}" in "${root}"/*) ;; *)
+                    case "${argv[1]:-}" in "${root}"/*) ;; *) sub="" ;; esac ;;
+                esac ;;
+            esac
+            case "${sub}" in
+                job-shim)
+                    printf 'job-shim %s' "${parent}"
+                    return 0 ;;
+                supervise)
+                    exec_id=""
+                    for arg in "${argv[@]}"; do
+                        case "${arg}" in
+                            */executions/*) exec_id="${arg#*/executions/}"; exec_id="${exec_id%%/*}" ;;
+                        esac
+                    done
+                    if [ -n "${exec_id}" ] && in_lines "${exec_id}" "${allowed}"; then
+                        printf 'supervisor %s' "${exec_id}"
+                    else
+                        printf 'foreign %s' "${exec_id:-unknown}"
+                    fi
+                    return 0 ;;
+            esac
+        fi
+        pid="${parent}"
+        n=$((n + 1))
+    done
+    printf 'standalone'
+}
+
 # Версия PWA внутри контейнера Caddy: голый sha без JSON-обёртки.
 # Пустой ответ (контейнер молчит, файла нет) — пустая строка, не UNKNOWN-ловушка.
 container_pwa_sha() {
