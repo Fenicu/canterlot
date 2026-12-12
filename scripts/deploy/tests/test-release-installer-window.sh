@@ -63,7 +63,8 @@ make_repo() {
     mkdir -p "${WORKDIR}/scripts/deploy" "${WORKDIR}/crates/canterlot-worker/tests/it"
     cp "${REPO_ROOT}/scripts/deploy/installer.sh" "${REPO_ROOT}/scripts/deploy/installer-evidence.py" \
         "${REPO_ROOT}/scripts/deploy/installer-payload.py" "${REPO_ROOT}/scripts/deploy/expectations.py" \
-        "${REPO_ROOT}/scripts/deploy/deploy.conf" "${WORKDIR}/scripts/deploy/"
+        "${REPO_ROOT}/scripts/deploy/deploy.conf" "${REPO_ROOT}/scripts/deploy/lib.sh" \
+        "${REPO_ROOT}/scripts/deploy/traps.sh" "${WORKDIR}/scripts/deploy/"
     chmod +x "${WORKDIR}"/scripts/deploy/installer*.py
     (
         cd "${WORKDIR}" || exit 1
@@ -185,6 +186,15 @@ SH
     ln -sfn "releases/111111111111" "${worker}/.local/opt/canterlot/current"
     printf '[machine]\nname = "workstation"\nmachine_id = "00000000-0000-7000-8000-0000000000ab"\n[codex]\n[opencode]\n' \
         >"${worker}/.config/canterlot/worker.toml"
+    # Управляющая служба воркера: живой MainPID из выбранного релиза, KillMode=process
+    # и живой журнал. Окно обязано проверить это до фиксации набора исполнений.
+    "${worker}/.local/opt/canterlot/releases/111111111111/bin/canterlot-worker" run \
+        --config "${worker}/.config/canterlot/worker.toml" >/dev/null 2>&1 &
+    printf '%s\n' "$!" >"${FAKE_ROOT}/state/unit-local-canterlot-worker.pid"
+    printf '1\n' >"${FAKE_ROOT}/state/unit-local-canterlot-worker.active"
+    date -u +%Y-%m-%dT%H:%M:%SZ >"${FAKE_ROOT}/state/unit-local-canterlot-worker.since"
+    printf '/user.slice/fake/session.scope\n' >"${FAKE_ROOT}/state/unit-local-canterlot-worker.cgroup"
+    printf 'available:0\n' >"${FAKE_ROOT}/state/installer-machine.txt"
     python3 - "${FAKE_ROOT}/state/worker-status.json" "${worker}" <<'PY'
 import json, sys
 path, home = sys.argv[1:3]
@@ -254,6 +264,7 @@ run_installer() {
 installer_out() { cat "${FAKE_ROOT}/state/installer.out"; }
 installer_fact() { sed -n "s/^$1=//p" "${FAKE_ROOT}/state/installer.out" | head -1; }
 calls() { cat "${FAKE_ROOT}/state/calls.log"; }
+installer_calls() { grep '^canterlot ' "${FAKE_ROOT}/state/calls.log" || true; }
 cargo_calls() { grep -c '^cargo ' "${FAKE_ROOT}/state/calls.log" || true; }
 compat_runs() { grep -c '^compat ' "${FAKE_ROOT}/state/calls.log" || true; }
 
@@ -266,7 +277,7 @@ fresh_case() {
 
 # --- pbs-state ------------------------------------------------------------------------
 
-case_begin "pbs-state requires the exact archive and storage when volid is known"
+case_begin "pbs-state requires the exact canonical archive, storage and CT when volid is known"
 setup_case pbs-state
 PBS_FILE="${FAKE_ROOT}/state/pbs.json"
 pbs_state() {
@@ -280,20 +291,42 @@ cat >"${PBS_FILE}" <<'EOF'
 [{"vmid":101,"ctime":2000,"volid":"backup_storage:backup/ct/101/right","notes":"pre-new","verification":{"state":"ok"}},
  {"vmid":101,"ctime":2000,"volid":"backup_storage:backup/ct/101/other","notes":"pre-new","verification":{"state":"ok"}}]
 EOF
-pbs_state --volid backup_storage:backup/ct/101/missing --notes pre-new
+pbs_state --volid ct/101/missing --notes pre-new
 assert_eq "$(pbs_value)" "missing" "a note match alone does not prove the named archive"
-pbs_state --volid backup_storage:backup/ct/101/right --notes pre-new
-assert_eq "$(pbs_value)" "ok" "the exact archive is accepted"
+pbs_state --volid ct/101/right --notes pre-new
+assert_eq "$(pbs_value)" "ok" "a bare canonical archive matches the real storage form"
 cat >"${PBS_FILE}" <<'EOF'
 [{"vmid":101,"ctime":2000,"volid":"other:backup/ct/101/right","notes":"pre-new","verification":{"state":"ok"}}]
 EOF
-pbs_state --volid backup/ct/101/right --notes pre-new
+pbs_state --volid backup_storage:backup/ct/101/right --notes pre-new
 assert_eq "$(pbs_value)" "missing" "a snapshot in another storage is not accepted"
+cat >"${PBS_FILE}" <<'EOF'
+[{"vmid":101,"ctime":2000,"volid":"backup_storage:backup/ct/101/right-extra","notes":"pre-new","verification":{"state":"ok"}}]
+EOF
+pbs_state --volid backup_storage:backup/ct/101/right --notes pre-new
+assert_eq "$(pbs_value)" "missing" "a same-suffix longer path is not the named archive"
+cat >"${PBS_FILE}" <<'EOF'
+[{"vmid":101,"ctime":2000,"volid":"backup_storage:foo/ct/101/right","notes":"pre-new","verification":{"state":"ok"}}]
+EOF
+pbs_state --volid backup_storage:backup/ct/101/right --notes pre-new
+assert_eq "$(pbs_value)" "missing" "a wrong prefix inside the same storage is not accepted"
+cat >"${PBS_FILE}" <<'EOF'
+[{"vmid":101,"ctime":2000,"volid":"backup_storage:ct/101/right","notes":"pre-new","verification":{"state":"ok"}}]
+EOF
+pbs_state --volid ct/101/right --notes pre-new
+assert_eq "$(pbs_value)" "ok" "the legacy storage:ct archive form still matches"
+cat >"${PBS_FILE}" <<'EOF'
+[{"vmid":101,"ctime":2000,"volid":"backup_storage:backup/ct/102/right","notes":"pre-new","verification":{"state":"ok"}}]
+EOF
+pbs_state --volid backup_storage:backup/ct/101/right --notes pre-new
+assert_eq "$(pbs_value)" "missing" "another CT archive is not accepted"
 cat >"${PBS_FILE}" <<'EOF'
 [{"vmid":102,"ctime":2000,"volid":"backup_storage:backup/ct/101/right","notes":"pre-new","verification":{"state":"ok"}}]
 EOF
 pbs_state --volid backup_storage:backup/ct/101/right --notes pre-new
-assert_eq "$(pbs_value)" "failed" "another CT with the same archive name is not accepted"
+assert_eq "$(pbs_value)" "failed" "a row for another CT with the same archive is refused"
+pbs_state --volid backup_storage:foo
+assert_eq "$(pbs_value)" "failed" "a malformed named archive is refused instead of falling back to notes"
 cat >"${PBS_FILE}" <<'EOF'
 [{"vmid":101,"ctime":100,"volid":"backup_storage:backup/ct/101/right","notes":"pre-new","verification":{"state":"ok"}}]
 EOF
@@ -357,6 +390,40 @@ for mode in none two bad; do
     [ ! -f "${SESSION}/spec-compat.bin" ] && case_ok "${mode}: no binary pinned" || case_fail "${mode}: a binary was pinned"
     teardown_case
 done
+case_end
+
+case_begin "compat-build refuses an untracked tree"
+fresh_case compat-untracked
+printf 'extra\n' >"${WORKDIR}/untracked.txt"
+run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+assert_eq "${IRC}" "2" "an untracked file is refused"
+assert_eq "$(cargo_calls)" "0" "cargo did not run"
+teardown_case
+case_end
+
+case_begin "compat evidence is a private regular file from the current HEAD"
+fresh_case compat-security
+run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+compat="$(installer_fact compat_sha256)"
+mv "${SESSION}/spec-compat.facts" "${SESSION}/spec-compat.facts.real"
+ln -s spec-compat.facts.real "${SESSION}/spec-compat.facts"
+run_installer stable --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}" --compat-sha256 "${compat}"
+assert_eq "${IRC}" "2" "a symlinked facts file is refused"
+rm -f "${SESSION}/spec-compat.facts"
+mv "${SESSION}/spec-compat.facts.real" "${SESSION}/spec-compat.facts"
+chmod 0644 "${SESSION}/spec-compat.facts"
+run_installer stable --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}" --compat-sha256 "${compat}"
+assert_eq "${IRC}" "2" "facts readable by group or others are refused"
+chmod 0600 "${SESSION}/spec-compat.facts"
+chmod 0755 "${SESSION}/spec-compat.bin"
+run_installer stable --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}" --compat-sha256 "${compat}"
+assert_eq "${IRC}" "2" "a binary readable by group or others is refused"
+chmod 0700 "${SESSION}/spec-compat.bin"
+GIT_CONFIG_GLOBAL="${FAKE_ROOT}/gitconfig" GIT_CONFIG_NOSYSTEM=1 \
+    git -C "${WORKDIR}" commit -q --allow-empty -m "Другой коммит"
+run_installer stable --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}" --compat-sha256 "${compat}"
+assert_eq "${IRC}" "2" "a pinned test from another HEAD is refused"
+teardown_case
 case_end
 
 # --- stable ---------------------------------------------------------------------------
@@ -479,7 +546,54 @@ run_window_case
 assert_eq "${IRC}" "0" "a repeat exits 0"
 assert_eq "$(installer_fact window_sha256)" "${window_hash}" "a repeat returns the same window hash"
 assert_eq "$(compat_runs)" "$((before + 2))" "a repeat re-runs compat against each distinct supervisor"
-inode="$(stat -c %i "${SESSION}/worker-executions.json")"
+snapshot_inode="$(stat -c %i "${SESSION}/worker-executions.json")"
+identity_inode="$(stat -c %i "${SESSION}/identity.facts")"
+python3 - "${FAKE_ROOT}/state/worker-status.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+status = json.load(open(path, encoding="utf-8"))
+status["connected_since"] = "2026-02-02T00:00:00Z"
+status["executions"] = list(reversed(status["executions"]))
+json.dump(status, open(path, "w", encoding="utf-8"))
+PY
+run_window_case
+assert_eq "${IRC}" "0" "reconnection and list order alone do not block a retry"
+assert_eq "$(installer_fact window_sha256)" "${window_hash}" "the retry keeps the window hash"
+assert_eq "$(stat -c %i "${SESSION}/worker-executions.json")" "${snapshot_inode}" "the snapshot is not rewritten on a retry"
+assert_eq "$(stat -c %i "${SESSION}/identity.facts")" "${identity_inode}" "identity.facts is not rewritten on a retry"
+python3 - "${FAKE_ROOT}/state/worker-status.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+status = json.load(open(path, encoding="utf-8"))
+status["executions"][0]["supervisor_exe"] = status["executions"][0]["supervisor_exe"].replace("111111111111", "222222222222")
+json.dump(status, open(path, "w", encoding="utf-8"))
+PY
+run_window_case
+assert_eq "${IRC}" "2" "a changed supervisor path is refused"
+assert_eq "$(stat -c %i "${SESSION}/worker-executions.json")" "${snapshot_inode}" "a changed path does not replace the snapshot"
+python3 - "${FAKE_ROOT}/state/worker-status.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+status = json.load(open(path, encoding="utf-8"))
+status["executions"][0]["supervisor_exe"] = status["executions"][0]["supervisor_exe"].replace("222222222222", "111111111111")
+json.dump(status, open(path, "w", encoding="utf-8"))
+PY
+printf 'changed\n' >>"${INSTALLER_WORKER_HOME}/.local/opt/canterlot/releases/222222222222/bin/canterlot-worker"
+run_window_case
+assert_eq "${IRC}" "2" "a changed supervisor digest is refused"
+assert_eq "$(stat -c %i "${SESSION}/worker-executions.json")" "${snapshot_inode}" "a changed digest does not replace the snapshot"
+cp "${FAKE_WORKER_BIN}" "${INSTALLER_WORKER_HOME}/.local/opt/canterlot/releases/222222222222/bin/canterlot-worker"
+python3 - "${FAKE_ROOT}/state/worker-status.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+status = json.load(open(path, encoding="utf-8"))
+status["executions"][0]["id"] = "01900000-0000-7000-8000-0000000000ee"
+json.dump(status, open(path, "w", encoding="utf-8"))
+PY
+run_window_case
+assert_eq "${IRC}" "2" "a changed execution id is refused"
+assert_eq "$(stat -c %i "${SESSION}/worker-executions.json")" "${snapshot_inode}" "a changed id does not replace the snapshot"
+assert_eq "$(stat -c %i "${SESSION}/identity.facts")" "${identity_inode}" "a rejected retry does not rewrite identity.facts"
 python3 - "${FAKE_ROOT}/state/worker-status.json" <<'PY'
 import json, sys
 path = sys.argv[1]
@@ -489,7 +603,27 @@ json.dump(status, open(path, "w", encoding="utf-8"))
 PY
 run_window_case
 assert_eq "${IRC}" "2" "a changed execution set is refused"
-assert_eq "$(stat -c %i "${SESSION}/worker-executions.json")" "${inode}" "the pinned execution snapshot is not replaced"
+assert_eq "$(stat -c %i "${SESSION}/worker-executions.json")" "${snapshot_inode}" "the pinned execution snapshot is not replaced"
+teardown_case
+case_end
+
+case_begin "a busy window leaves no pins and a later retry succeeds"
+prepare_window window-busy
+shim="${INSTALLER_WORKER_HOME}/.local/opt/canterlot/releases/111111111111/bin/canterlot-worker"
+"${shim}" job-shim >/dev/null 2>&1 &
+shim_pid=$!
+for _ in $(seq 1 200); do
+    tr '\0' '\n' <"/proc/${shim_pid}/cmdline" 2>/dev/null | grep -qx 'job-shim' && break
+done
+run_window_case
+assert_eq "${IRC}" "2" "a job-shim blocks the window before pins"
+[ ! -f "${SESSION}/worker-executions.json" ] && case_ok "no execution snapshot is pinned while busy" || case_fail "an execution snapshot was pinned while busy"
+[ ! -f "${SESSION}/window.manifest" ] && case_ok "no window manifest is pinned while busy" || case_fail "a window manifest was pinned while busy"
+[ ! -f "${SESSION}/window.facts" ] && case_ok "no window evidence is pinned while busy" || case_fail "window evidence was pinned while busy"
+kill "${shim_pid}" 2>/dev/null || true
+wait "${shim_pid}" 2>/dev/null || true
+run_window_case
+assert_eq "${IRC}" "0" "a retry after the busy process ends succeeds"
 teardown_case
 case_end
 
@@ -529,15 +663,72 @@ assert_eq "${IRC}" "2" "an unpinned foreign execution snapshot is refused"
 rm -f "${SESSION}/worker-executions.json"
 run_window_case
 assert_eq "${IRC}" "0" "a fresh window passes"
+snapshot_inode="$(stat -c %i "${SESSION}/worker-executions.json")"
+identity_inode="$(stat -c %i "${SESSION}/identity.facts")"
 rm -f "${SESSION}/window.manifest" "${SESSION}/window.facts"
 run_window_case
-assert_eq "${IRC}" "2" "a snapshot without a window manifest is stale and is not reused"
-rm -f "${SESSION}/worker-executions.json"
+assert_eq "${IRC}" "0" "a completed retry restores only the missing window evidence"
+assert_eq "$(stat -c %i "${SESSION}/worker-executions.json")" "${snapshot_inode}" "the recovered snapshot was not rewritten"
+assert_eq "$(stat -c %i "${SESSION}/identity.facts")" "${identity_inode}" "the recovered identity was not rewritten"
+rm -f "${SESSION}/window.manifest" "${SESSION}/window.facts" \
+    "${SESSION}/worker-executions.json" "${SESSION}/identity.facts"
 run_window_case
 assert_eq "${IRC}" "0" "a fresh window passes again"
 rm -f "${SESSION}/hub-baseline.json"
 run_window_case
 assert_eq "${IRC}" "2" "a missing baseline file is refused"
+teardown_case
+case_end
+
+case_begin "the new branch fails closed when the window evidence is gone"
+prepare_window window-missing-window
+run_window_case
+assert_eq "${IRC}" "0" "the window is pinned first"
+rm -f "${SESSION}/window.manifest" "${SESSION}/window.facts"
+run_installer hub --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+assert_eq "${IRC}" "2" "hub refuses without window evidence"
+assert_contains "${FAKE_ROOT}/state/installer.out" "window" "the refusal names the missing window evidence"
+assert_eq "$(installer_calls | wc -l)" "0" "no update was dispatched"
+teardown_case
+case_end
+
+case_begin "pre-dispatch pins refuse stable host and worker operation drift"
+prepare_window window-pins
+run_window_case
+assert_eq "${IRC}" "0" "the window is pinned first"
+cp "${INSTALLER_HUB_ROOT}/etc/canterlot/install.toml" "${FAKE_ROOT}/state/install.toml.orig"
+printf '\n# drift\n' >>"${INSTALLER_HUB_ROOT}/etc/canterlot/install.toml"
+run_installer hub --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+assert_eq "${IRC}" "2" "a changed install.toml is refused"
+assert_contains "${FAKE_ROOT}/state/installer.out" "install.toml changed" "the refusal names install.toml"
+assert_eq "$(installer_calls | wc -l)" "0" "no update was dispatched"
+cp "${FAKE_ROOT}/state/install.toml.orig" "${INSTALLER_HUB_ROOT}/etc/canterlot/install.toml"
+python3 - "${INSTALLER_WORKER_HOME}/.local/state/canterlot-ctl/ops" <<'PY'
+import datetime, json, os, sys
+out = sys.argv[1]
+now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+record = {
+    "id": "01900000-0000-7000-8000-0000000000dd",
+    "kind": "Update",
+    "target": "1.0.0",
+    "previous": None,
+    "db_identity": None,
+    "dump": None,
+    "phase": "done",
+    "traffic": "Admitted",
+    "history": [[now, "begin"], [now, "done"]],
+    "result": "Done",
+    "workers": [],
+    "details": {"migrations": [], "tables": 1, "reason": None, "warnings": [], "manual": [], "created_paths": [], "adopt": {}},
+}
+with open(os.path.join(out, record["id"] + ".json"), "w", encoding="utf-8") as file:
+    json.dump(record, file, indent=2)
+    file.write("\n")
+PY
+run_installer hub --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+assert_eq "${IRC}" "2" "changed worker operation records are refused before dispatch"
+assert_contains "${FAKE_ROOT}/state/installer.out" "worker operation records changed" "the refusal names the worker operation drift"
+assert_eq "$(installer_calls | wc -l)" "0" "no update was dispatched after the worker operation drift"
 teardown_case
 case_end
 

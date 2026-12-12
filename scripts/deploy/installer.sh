@@ -151,14 +151,30 @@ session_compat_bin() { printf '%s/spec-compat.bin' "${SESSION}"; }
 session_compat_facts() { printf '%s/spec-compat.facts' "${SESSION}"; }
 session_stable_facts() { printf '%s/stable.facts' "${SESSION}"; }
 
+# Закреплённые доказательства — обычные файлы в приватном каталоге, без
+# символьных ссылок и доступа группы/остальных.
+require_private_regular_file() {
+    local path="$1" label="$2" mode
+    [[ -f ${path} && ! -L ${path} ]] || die "${label} must be a regular non-symlink file"
+    [[ -r ${path} ]] || die "${label} is not readable"
+    mode="$(stat -c %a "${path}" 2>/dev/null)" || die "cannot read the mode of ${label}"
+    [[ ${mode} =~ ^[0-7]{3,4}$ ]] || die "the mode of ${label} is unreadable: ${mode:-none}"
+    if ((8#${mode} & 077 || 8#${mode} & 07000)); then
+        die "${label} is accessible to group or others or has special bits (mode ${mode})"
+    fi
+    return 0
+}
+
 # Закреплённый исполняемый тест: факты, бинарь и ожидаемый хеш от №80.
 compat_verify_pinned() {
-    local expected="$1" facts bin sha test source
+    local expected="$1" facts bin sha test source actual
     [[ ${expected} =~ ^[0-9a-f]{64}$ ]] || die "--compat-sha256 must be 64 lowercase hex characters"
     facts="$(session_compat_facts)"
     bin="$(session_compat_bin)"
     [[ -f ${facts} ]] || die "no pinned spec_compat facts in ${SESSION}; run compat-build first"
     [[ -f ${bin} ]] || die "the pinned spec_compat binary is missing from ${SESSION}; it is never rebuilt in the window"
+    require_private_regular_file "${facts}" "the pinned spec_compat facts"
+    require_private_regular_file "${bin}" "the pinned spec_compat binary"
     [[ "$(file_fact "${facts}" format)" == "1" ]] || die "the pinned spec_compat facts have an unsupported format"
     [[ "$(file_fact "${facts}" sha12)" == "${SHA12}" ]] \
         || die "the pinned spec_compat belongs to commit $(file_fact "${facts}" sha12), not ${SHA12}"
@@ -175,6 +191,13 @@ compat_verify_pinned() {
         || die "spec-compat.facts does not match its binary"
     source="$(file_fact "${facts}" source_sha)"
     [[ ${source} =~ ^[0-9a-f]{40}$ ]] || die "the pinned spec_compat records no full source commit"
+    actual="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD 2>/dev/null)" \
+        || die "cannot read the current HEAD of ${REPO_ROOT}"
+    [[ ${actual} =~ ^[0-9a-f]{40}$ ]] || die "the current HEAD ${actual} is not a full commit id"
+    [[ ${actual} == "${source}" ]] \
+        || die "the pinned spec_compat was built from ${source}, not the current HEAD ${actual}"
+    [[ ${actual} == "${SHA12}"* ]] \
+        || die "the current HEAD ${actual} does not match --sha12 ${SHA12}"
     COMPAT_BIN="${bin}"
     COMPAT_TEST="${test}"
 }
@@ -245,9 +268,9 @@ compat_source_head() {
         || die "cannot read HEAD of ${REPO_ROOT} for compat-build"
     [[ ${full} =~ ^[0-9a-f]{40}$ ]] || die "HEAD ${full} is not a full commit id"
     [[ ${full} == "${SHA12}"* ]] || die "HEAD ${full} is not the commit ${SHA12} named by --sha12"
-    dirty="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=no)" \
+    dirty="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=all)" \
         || die "cannot read the worktree status for compat-build"
-    [[ -z ${dirty} ]] || die "the tracked worktree differs from HEAD; compat-build needs the exact commit"
+    [[ -z ${dirty} ]] || die "the worktree differs from HEAD (including untracked files); compat-build needs the exact commit"
     printf '%s' "${full}"
 }
 
@@ -400,8 +423,10 @@ stable_snapshot_facts() {
         cat "${TMP}/manifest.facts"
         printf 'ctl_path=%s\nctl_target=%s\nctl_sha256=%s\n' \
             "$(host_path "${INSTALLER_CTL_PATH}")" "${CTL_TARGET}" "${CTL_SHA}"
-        printf 'hub_previous=%s\nhub_previous_sha256=%s\nweb_previous=%s\nweb_version_sha256=%s\n' \
-            "${HUB_PREVIOUS}" "${HUB_PREVIOUS_SHA}" "${WEB_PREVIOUS}" "${web_version_sha}"
+        printf 'hub_previous=%s\nhub_previous_link=%s\nhub_previous_sha256=%s\n' \
+            "${HUB_PREVIOUS}" "${HUB_PREVIOUS_LINK}" "${HUB_PREVIOUS_SHA}"
+        printf 'web_previous=%s\nweb_previous_link=%s\nweb_version_sha256=%s\n' \
+            "${WEB_PREVIOUS}" "${WEB_PREVIOUS_LINK}" "${web_version_sha}"
         printf 'worker_previous_link=%s\nworker_previous_sha256=%s\nworker_previous=%s\n' \
             "${WORKER_PREVIOUS_LINK}" "${WORKER_PREVIOUS_SHA}" "${WORKER_PREVIOUS_VERSION}"
         cat "${TMP}/hub-baseline.facts"
@@ -520,7 +545,7 @@ verify_window_manifest_if_present() {
 # неизменную базу текущих исполнений и прогнать закреплённый тест. Cargo здесь
 # не вызывается.
 cmd_window() {
-    local stage new_worker current config hub_digest worker_digest snapshot_sha baseline
+    local stage new_worker current config hub_digest worker_digest snapshot_sha baseline pinned=no
     local -a names=()
     require_version
     need_value DIST "--dist"
@@ -530,12 +555,10 @@ cmd_window() {
     require_sha256 STABLE_SHA256 "--stable-sha256"
     mkdir -p "${SESSION}"
     chmod 700 "${SESSION}"
+    [[ -f ${SESSION}/window.manifest ]] && pinned=yes
     compat_verify_pinned "${COMPAT_SHA256}"
     stable_verify_pinned "${STABLE_SHA256}"
     verify_window_manifest_if_present
-    if [[ -f ${SESSION}/worker-executions.json && ! -f ${SESSION}/window.manifest ]]; then
-        die "an execution snapshot without a window manifest exists in ${SESSION}; it is stale and is not reused"
-    fi
     new_worker="${TMP}/stable-window.facts"
     stable_snapshot_facts "${new_worker}"
     cmp -s "${new_worker}" "$(session_stable_facts)" \
@@ -560,9 +583,21 @@ cmd_window() {
         --out "${TMP}/window-executions.json" --version "${HUB_PREVIOUS}" \
         --hub-version "${HUB_PREVIOUS}" >"${TMP}/window-status.facts" || exit 2
     if [[ -f ${SESSION}/worker-executions.json ]]; then
-        cmp -s "${TMP}/window-executions.json" "${SESSION}/worker-executions.json" \
+        python3 -I "${SCRIPT_DIR}/installer-evidence.py" worker-same \
+            --a "${TMP}/window-executions.json" --b "${SESSION}/worker-executions.json" >/dev/null \
             || die "the current executions changed since the window baseline; the snapshot is not replaced"
+    elif [[ ${pinned} == yes ]]; then
+        die "the window baseline names no execution snapshot"
     fi
+    if [[ -f ${SESSION}/identity.facts && ! -f ${SESSION}/worker-executions.json ]]; then
+        die "identity facts exist without a pinned execution snapshot"
+    fi
+    # Живые проверки до любой постоянной фиксации: занятость не оставляет
+    # полузакреплённое окно, а повтор после её снятия начинает с чистого места.
+    check_worker_pid current
+    check_caller_context "${TMP}/window-executions.json"
+    check_worker_live 0 ""
+    reject_activity "${TMP}/window-executions.json"
     compat_check_supervisors "${TMP}/window-status.facts" "${current}/bin/canterlot-worker"
     fetch_ops "$(host_path "${HUB_OPS}")" "${TMP}/window-hub-ops"
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/window-hub-ops" \
@@ -570,63 +605,79 @@ cmd_window() {
     hub_digest="$(file_fact "${TMP}/window-hub-baseline.facts" ops_digest)"
     [[ -n ${hub_digest} && ${hub_digest} == "$(file_fact "$(session_stable_facts)" ops_digest)" ]] \
         || die "the hub operation records changed since the stable snapshot"
-    mkdir -p "${TMP}/window-worker-ops"
-    if [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]]; then
-        cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${TMP}/window-worker-ops/" \
-            || die "cannot read the worker operation records"
-    fi
+    copy_worker_ops "${TMP}/window-worker-ops"
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/window-worker-ops" \
         --role worker --prefix worker_ops_ --out "${TMP}/window-worker-baseline.json" \
         >"${TMP}/window-worker-baseline.facts"
     worker_digest="$(file_fact "${TMP}/window-worker-baseline.facts" worker_ops_digest)"
     [[ -n ${worker_digest} && ${worker_digest} == "$(file_fact "$(session_stable_facts)" worker_ops_digest)" ]] \
         || die "the worker operation records changed since the stable snapshot"
-    install_file_immutable "${TMP}/window-executions.json" "${SESSION}/worker-executions.json" \
-        "the pinned worker execution snapshot"
-    install_file_immutable "${TMP}/window-hub-baseline.json" "${SESSION}/hub-baseline.json" \
-        "the hub operation baseline"
-    install_file_immutable "${TMP}/window-worker-baseline.json" "${SESSION}/worker-baseline.json" \
-        "the worker operation baseline"
-    {
-        printf 'backend=installer\n'
-        printf 'install_toml=%s\n' "$(file_fact "$(session_stable_facts)" install_toml)"
-        printf 'ctl_path=%s\nctl_target=%s\nctl_sha256=%s\n' \
-            "$(file_fact "$(session_stable_facts)" ctl_path)" \
-            "$(file_fact "$(session_stable_facts)" ctl_target)" \
-            "$(file_fact "$(session_stable_facts)" ctl_sha256)"
-        printf 'hub_previous=%s\nhub_previous_sha256=%s\nweb_previous=%s\n' \
-            "${HUB_PREVIOUS}" "${HUB_PREVIOUS_SHA}" "${WEB_PREVIOUS}"
-        printf 'worker_previous_link=%s\nworker_previous_sha256=%s\nworker_previous=%s\n' \
-            "${WORKER_PREVIOUS_LINK}" "${WORKER_PREVIOUS_SHA}" "${WORKER_PREVIOUS_VERSION}"
-        cat "${TMP}/window-hub-baseline.facts"
-        cat "${TMP}/identity.facts"
-        cat "${TMP}/window-status.facts"
-        cat "${TMP}/window-worker-baseline.facts"
-    } >"${TMP}/identity-new.facts"
-    install_file_immutable "${TMP}/identity-new.facts" "${SESSION}/identity.facts" "the identity facts"
-    write_window_manifest "${TMP}/window.manifest"
-    install_file_immutable "${TMP}/window.manifest" "${SESSION}/window.manifest" "the window baseline manifest"
+    if [[ ${pinned} == yes ]]; then
+        cmp -s "${TMP}/window-hub-baseline.json" "${SESSION}/hub-baseline.json" \
+            || die "the hub operation baseline changed since the window; it is not rebaselined"
+        cmp -s "${TMP}/window-worker-baseline.json" "${SESSION}/worker-baseline.json" \
+            || die "the worker operation baseline changed since the window; it is not rebaselined"
+        rm -f -- "${TMP}/window-executions.json" "${TMP}/window-hub-baseline.json" \
+            "${TMP}/window-worker-baseline.json"
+    else
+        if [[ -f ${SESSION}/worker-executions.json ]]; then
+            rm -f -- "${TMP}/window-executions.json"
+        else
+            install_file_immutable "${TMP}/window-executions.json" "${SESSION}/worker-executions.json" \
+                "the pinned worker execution snapshot"
+        fi
+        install_file_immutable "${TMP}/window-hub-baseline.json" "${SESSION}/hub-baseline.json" \
+            "the hub operation baseline"
+        install_file_immutable "${TMP}/window-worker-baseline.json" "${SESSION}/worker-baseline.json" \
+            "the worker operation baseline"
+        if [[ ! -f ${SESSION}/identity.facts ]]; then
+            {
+                printf 'backend=installer\n'
+                printf 'install_toml=%s\n' "$(file_fact "$(session_stable_facts)" install_toml)"
+                printf 'ctl_path=%s\nctl_target=%s\nctl_sha256=%s\n' \
+                    "$(file_fact "$(session_stable_facts)" ctl_path)" \
+                    "$(file_fact "$(session_stable_facts)" ctl_target)" \
+                    "$(file_fact "$(session_stable_facts)" ctl_sha256)"
+                printf 'hub_previous=%s\nhub_previous_link=%s\nhub_previous_sha256=%s\nweb_previous=%s\nweb_previous_link=%s\n' \
+                    "${HUB_PREVIOUS}" "${HUB_PREVIOUS_LINK}" "${HUB_PREVIOUS_SHA}" \
+                    "${WEB_PREVIOUS}" "${WEB_PREVIOUS_LINK}"
+                printf 'worker_previous_link=%s\nworker_previous_sha256=%s\nworker_previous=%s\n' \
+                    "${WORKER_PREVIOUS_LINK}" "${WORKER_PREVIOUS_SHA}" "${WORKER_PREVIOUS_VERSION}"
+                cat "${TMP}/window-hub-baseline.facts"
+                cat "${TMP}/identity.facts"
+                cat "${TMP}/window-status.facts"
+                cat "${TMP}/window-worker-baseline.facts"
+            } >"${TMP}/identity-new.facts"
+            install_file_immutable "${TMP}/identity-new.facts" "${SESSION}/identity.facts" "the identity facts"
+        fi
+        write_window_manifest "${TMP}/window.manifest"
+        install_file_immutable "${TMP}/window.manifest" "${SESSION}/window.manifest" "the window baseline manifest"
+        baseline="$(file_sha "${SESSION}/window.manifest")"
+        snapshot_sha="$(file_sha "${SESSION}/worker-executions.json")"
+        {
+            printf 'format=1\n'
+            printf 'version=%s\nsha12=%s\norigin=%s\n' "${VER}" "${SHA12}" "${ORIGIN}"
+            printf 'compat_sha256=%s\nstable_sha256=%s\n' "${COMPAT_SHA256}" "${STABLE_SHA256}"
+            printf 'preflight_sha256=%s\n' "$(file_sha "${SESSION}/preflight.facts")"
+            printf 'baseline_sha256=%s\nbaseline_files=7\n' "${baseline}"
+            printf 'snapshot_sha256=%s\n' "${snapshot_sha}"
+            printf 'hub_ops_digest=%s\nworker_ops_digest=%s\n' "${hub_digest}" "${worker_digest}"
+            printf 'worker_executions=%s\n' "$(file_fact "${TMP}/window-status.facts" worker_executions)"
+            printf 'identity_sha256=%s\n' "$(file_sha "${SESSION}/identity.facts")"
+        } >"${TMP}/window-new.facts"
+        install_file_immutable "${TMP}/window-new.facts" "${SESSION}/window.facts" "the window evidence"
+    fi
     baseline="$(file_sha "${SESSION}/window.manifest")"
     snapshot_sha="$(file_sha "${SESSION}/worker-executions.json")"
-    {
-        printf 'format=1\n'
-        printf 'version=%s\nsha12=%s\norigin=%s\n' "${VER}" "${SHA12}" "${ORIGIN}"
-        printf 'compat_sha256=%s\nstable_sha256=%s\n' "${COMPAT_SHA256}" "${STABLE_SHA256}"
-        printf 'preflight_sha256=%s\n' "$(file_sha "${SESSION}/preflight.facts")"
-        printf 'baseline_sha256=%s\nbaseline_files=7\n' "${baseline}"
-        printf 'snapshot_sha256=%s\n' "${snapshot_sha}"
-        printf 'hub_ops_digest=%s\nworker_ops_digest=%s\n' "${hub_digest}" "${worker_digest}"
-        printf 'worker_executions=%s\n' "$(file_fact "${TMP}/window-status.facts" worker_executions)"
-        printf 'identity_sha256=%s\n' "$(file_sha "${SESSION}/identity.facts")"
-    } >"${TMP}/window-new.facts"
-    install_file_immutable "${TMP}/window-new.facts" "${SESSION}/window.facts" "the window evidence"
     printf 'window_sha256=%s\nwindow_facts=%s\nbaseline_sha256=%s\nwindow_manifest=%s\n' \
         "$(file_sha "${SESSION}/window.facts")" "${SESSION}/window.facts" "${baseline}" \
         "${SESSION}/window.manifest"
     printf 'compat_sha256=%s\nstable_sha256=%s\npreflight_sha256=%s\nsnapshot_sha256=%s\n' \
         "${COMPAT_SHA256}" "${STABLE_SHA256}" "$(file_sha "${SESSION}/preflight.facts")" "${snapshot_sha}"
     printf 'hub_ops_digest=%s\nworker_ops_digest=%s\nworker_executions=%s\n' \
-        "${hub_digest}" "${worker_digest}" "$(file_fact "${TMP}/window-status.facts" worker_executions)"
+        "$(file_fact "${SESSION}/window.facts" hub_ops_digest)" \
+        "$(file_fact "${SESSION}/window.facts" worker_ops_digest)" \
+        "$(file_fact "${TMP}/window-status.facts" worker_executions)"
     printf 'identity_facts=%s\nworker_snapshot=%s\nhub_baseline=%s\nworker_baseline=%s\n' \
         "${SESSION}/identity.facts" "${SESSION}/worker-executions.json" \
         "${SESSION}/hub-baseline.json" "${SESSION}/worker-baseline.json"
@@ -708,6 +759,15 @@ fetch_ops() {
     # tar мог оставить только каталоги; записи должны быть настоящими JSON.
     if ! compgen -G "${into}/*.json" >/dev/null; then
         die "no operation records in ${dir}"
+    fi
+}
+
+copy_worker_ops() {
+    local into="$1"
+    mkdir -p "${into}"
+    if [[ -d "$(worker_path /.local/state/canterlot-ctl/ops)" ]]; then
+        cp -a "$(worker_path /.local/state/canterlot-ctl/ops)/." "${into}/" \
+            || die "cannot read the worker operation records"
     fi
 }
 
@@ -809,8 +869,9 @@ if a.get("digest") != b.get("digest") or a.get("hashes") != b.get("hashes"):
 }
 
 snapshot_ids() {
+    local file="${1:-${SESSION}/worker-executions.json}"
     python3 -I -c 'import json,sys; print("\n".join(item["id"] for item in json.load(open(sys.argv[1]))["executions"]))' \
-        "${SESSION}/worker-executions.json" 2>/dev/null || true
+        "${file}" 2>/dev/null || true
 }
 
 # Управляющая служба воркера: точный юнит, KillMode=process, живой PID, его
@@ -844,14 +905,14 @@ check_worker_pid() {
 # Вызывающий не должен быть убит перезапуском юнита и не должен висеть под job-shim.
 # Разрешён привязанный supervisor этой машины или standalone вне cgroup юнита.
 check_caller_context() {
-    local ctx rc=0 cgroup self
+    local snapshot="${1:-${SESSION}/worker-executions.json}" ctx rc=0 cgroup self
     case "${WORKER_UNIT}" in
         canterlot-worker | canterlot-worker.service) ;;
         *) die "WORKER_UNIT must be canterlot-worker[.service], not ${WORKER_UNIT}" ;;
     esac
     [[ -f "${SCRIPT_DIR}/lib.sh" ]] || die "the caller scanner lib.sh is missing"
     ctx="$(bash -c 'source "$1/lib.sh"; worker_caller_context "$2" "$3"' _ "${SCRIPT_DIR}" \
-        "${WORKER_HOME}" "$(snapshot_ids)")" || rc=$?
+        "${WORKER_HOME}" "$(snapshot_ids "${snapshot}")")" || rc=$?
     ((rc == 0)) || die "cannot establish the caller context"
     case "${ctx}" in
         supervisor\ * | standalone) ;;
@@ -945,13 +1006,14 @@ check_worker_live() {
 # Скан /proc живёт в lib.sh (правило guardrails): здесь только вызов в подоболочке,
 # чтобы set -e и ловушки библиотеки не попали в драйвер.
 worker_activity() {
+    local file="${1:-${SESSION}/worker-executions.json}"
     [[ -f "${SCRIPT_DIR}/lib.sh" ]] || { printf 'the activity scanner lib.sh is missing' >&2; return 2; }
-    bash -c 'source "$1/lib.sh"; worker_activity_under "$2" "$3"' _ "${SCRIPT_DIR}" "${WORKER_HOME}" "$(snapshot_ids)"
+    bash -c 'source "$1/lib.sh"; worker_activity_under "$2" "$3"' _ "${SCRIPT_DIR}" "${WORKER_HOME}" "$(snapshot_ids "${file}")"
 }
 
 reject_activity() {
-    local found rc=0
-    found="$(worker_activity)" || rc=$?
+    local file="${1:-${SESSION}/worker-executions.json}" found rc=0
+    found="$(worker_activity "${file}")" || rc=$?
     case "${rc}" in
         0) die "active work on the worker: ${found}; finish or stop it first" ;;
         1) return 0 ;;
@@ -1117,6 +1179,7 @@ check_hub_versions() {
     local current link
     link="$(host_path /opt/canterlot/hub/current)"
     current="$(remote "readlink $(shq "${link}")")" || die "cannot read ${link}"
+    HUB_PREVIOUS_LINK="${current}"
     HUB_PREVIOUS="${current##*/}"
     [[ ${HUB_PREVIOUS} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "hub current ${current:-missing} names no version"
     remote_test "$(host_path "/opt/canterlot/hub/releases/${HUB_PREVIOUS}/bin/canterlot-hub")" \
@@ -1125,6 +1188,7 @@ check_hub_versions() {
         || die "cannot read the live hub executable"
     local web
     web="$(remote "readlink $(shq "$(host_path /opt/canterlot/web/build)")")" || die "cannot read the web build link"
+    WEB_PREVIOUS_LINK="${web}"
     WEB_PREVIOUS="${web##*/}"
     [[ ${WEB_PREVIOUS} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "web build ${web:-missing} names no version"
     (( $(version_key "${VER}") > $(version_key "${HUB_PREVIOUS}") )) \
@@ -1254,6 +1318,62 @@ cmd_stage() {
 
 # --- хаб -------------------------------------------------------------------------------
 
+# Непосредственно перед отправкой в hub (и повторно после PBS) новые закреплённые
+# факты сверяются с живым хостом. Отсутствие окна на новой ветке — отказ, а не
+# молчаливый возврат к традиционному пути.
+check_new_branch_pins() {
+    local stable web_file web_sha link sha pin_digest now_digest
+    stable="$(session_stable_facts)"
+    [[ -f ${SESSION}/window.manifest && -f ${SESSION}/window.facts ]] \
+        || die "the new branch has no window.manifest and window.facts; refusing to dispatch"
+    [[ -f ${stable} ]] || die "the new branch has no stable snapshot; refusing to dispatch"
+    [[ "$(file_sha "${TMP}/install.toml")" == "$(file_fact "${stable}" install_toml_sha256)" ]] \
+        || die "install.toml changed since the stable snapshot"
+    [[ "$(file_sha "${TMP}/installation.toml")" == "$(file_fact "${stable}" manifest_sha256)" ]] \
+        || die "the installation manifest changed since the stable snapshot"
+    [[ "$(host_path "${INSTALLER_CTL_PATH}")" == "$(file_fact "${stable}" ctl_path)" ]] \
+        || die "the installed CLI path changed since the stable snapshot"
+    [[ "${CTL_TARGET}" == "$(file_fact "${stable}" ctl_target)" ]] \
+        || die "the installed CLI target changed since the stable snapshot"
+    [[ "${CTL_SHA}" == "$(file_fact "${stable}" ctl_sha256)" ]] \
+        || die "the installed CLI digest changed since the stable snapshot"
+    [[ "${HUB_PREVIOUS_LINK}" == "$(file_fact "${stable}" hub_previous_link)" ]] \
+        || die "the live hub link changed since the stable snapshot"
+    [[ "${HUB_PREVIOUS_SHA}" == "$(file_fact "${stable}" hub_previous_sha256)" ]] \
+        || die "the live hub executable changed since the stable snapshot"
+    [[ "${WEB_PREVIOUS_LINK}" == "$(file_fact "${stable}" web_previous_link)" ]] \
+        || die "the live web link changed since the stable snapshot"
+    web_file="$(host_path /opt/canterlot/web/build/_app/version.json)"
+    web_sha="$(remote_sha "${web_file}")" || die "cannot read the installed PWA version ${web_file}"
+    [[ ${web_sha} == "$(file_fact "${stable}" web_version_sha256)" ]] \
+        || die "the installed PWA version changed since the stable snapshot"
+    link="$(readlink "$(worker_path /.local/opt/canterlot/current)")" \
+        || die "cannot read the worker current link"
+    [[ ${link} == "$(file_fact "${stable}" worker_previous_link)" ]] \
+        || die "the worker current link changed since the stable snapshot"
+    sha="$(sha256sum "$(worker_path /.local/opt/canterlot/current)/bin/canterlot-worker" | cut -d' ' -f1)" \
+        || die "cannot read the live worker executable"
+    [[ ${sha} == "$(file_fact "${stable}" worker_previous_sha256)" ]] \
+        || die "the worker executable changed since the stable snapshot"
+    copy_worker_ops "${TMP}/worker-ops-now"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/worker-ops-now" \
+        --role worker --prefix worker_ops_ --out "${TMP}/worker-baseline-now.json" \
+        >"${TMP}/worker-baseline-now.facts"
+    now_digest="$(file_fact "${TMP}/worker-baseline-now.facts" worker_ops_digest)"
+    pin_digest="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' \
+        "${SESSION}/worker-baseline.json")" \
+        || die "cannot read the pinned worker operation baseline"
+    [[ ${now_digest} == "${pin_digest}" ]] \
+        || die "the worker operation records changed since the window baseline"
+    [[ ${now_digest} == "$(file_fact "${stable}" worker_ops_digest)" ]] \
+        || die "the worker operation records changed since the stable snapshot"
+    now_digest="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' \
+        "${TMP}/hub-baseline-now.json")" \
+        || die "cannot read the current hub operation baseline"
+    [[ ${now_digest} == "$(file_fact "${stable}" ops_digest)" ]] \
+        || die "the hub operation records changed since the stable snapshot"
+}
+
 recheck_hub() {
     local new_branch=no
     check_hub_root
@@ -1261,6 +1381,10 @@ recheck_hub() {
     check_caller_context
     session_load
     [[ "$(session_fact stable_sha256)" =~ ^[0-9a-f]{64}$ ]] && new_branch=yes
+    if [[ ${new_branch} == yes ]]; then
+        [[ -f ${SESSION}/window.manifest && -f ${SESSION}/window.facts ]] \
+            || die "the new branch has no window baseline evidence; refusing to dispatch"
+    fi
     fetch_install_toml
     install_facts >"${TMP}/install.facts" || exit 2
     [[ "$(fact_get manifest_dir)" == "$(host_path /etc/canterlot/manifest)" ]] \
@@ -1285,6 +1409,7 @@ recheck_hub() {
     [[ ${want} == "${have}" ]] \
         || die "the hub operation records changed since the preflight: another operation is in progress"
     if [[ ${new_branch} == yes ]]; then
+        check_new_branch_pins
         check_db_identity || die "the live database identity changed since the preflight"
     fi
     reject_activity
