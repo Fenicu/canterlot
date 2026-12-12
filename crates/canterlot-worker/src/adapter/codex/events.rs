@@ -134,10 +134,6 @@ pub enum Translated {
     Goal {
         goal: Option<GoalState>,
     },
-    McpStatus {
-        name: String,
-        status: String,
-    },
     Ignored,
 }
 
@@ -191,11 +187,6 @@ impl fmt::Debug for Translated {
             Translated::Goal { goal } => f
                 .debug_struct("Goal")
                 .field("present", &goal.is_some())
-                .finish(),
-            Translated::McpStatus { name, status } => f
-                .debug_struct("McpStatus")
-                .field("name", name)
-                .field("status", status)
                 .finish(),
             Translated::Ignored => f.write_str("Ignored"),
         }
@@ -515,7 +506,7 @@ impl Translator {
             "account/rateLimits/updated" => vec![Translated::RateLimits(
                 params.get("rateLimits").cloned().unwrap_or(Value::Null),
             )],
-            "mcpServer/startupStatus/updated" => self.on_mcp_status(params),
+            "mcpServer/startupStatus/updated" => vec![Translated::Ignored],
             "error" => self.on_error(params),
             "warning" => self.on_warning(params),
             "configWarning" => vec![self.optional("codex_config_warning")],
@@ -2104,22 +2095,6 @@ impl Translator {
             Err(_) => return vec![Translated::Ignored],
         };
         vec![Translated::ServerRequestResolved { request_id: id }]
-    }
-
-    fn on_mcp_status(&mut self, params: &Value) -> Vec<Translated> {
-        let name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .or_else(|| params.get("serverName").and_then(Value::as_str))
-            .unwrap_or_default();
-        let status = params
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        vec![Translated::McpStatus {
-            name: name.to_owned(),
-            status: status.to_owned(),
-        }]
     }
 
     fn on_error(&mut self, params: &Value) -> Vec<Translated> {

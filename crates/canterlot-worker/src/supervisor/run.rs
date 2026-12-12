@@ -4355,6 +4355,53 @@ mod tests {
             .collect()
     }
 
+    /// Наблюдаемый снимок MCP доходит до журнала одной записью и режется теми же
+    /// потолками, что и остальные факты; новая запись заменяет прежнюю в хабе.
+    #[tokio::test]
+    async fn mcp_server_snapshot_reaches_the_journal_with_bounded_rows() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        supervisor.mcp_servers_v1 = true;
+        let servers = (0..70)
+            .map(|index| canterlot_proto::worker::v1::McpServerStatus {
+                name: format!("{index:02}-{}", "x".repeat(140)),
+                status: "s".repeat(70),
+            })
+            .collect();
+        supervisor
+            .on_adapter_event(AdapterEvent::McpServers { servers })
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let snapshot = bodies
+            .iter()
+            .find_map(|body| match body {
+                Body::McpServersChanged(fact) => Some(fact),
+                _ => None,
+            })
+            .expect("snapshot recorded");
+        assert_eq!(snapshot.servers.len(), 64);
+        for server in &snapshot.servers {
+            assert!(server.name.chars().count() <= 128);
+            assert!(server.status.chars().count() <= 64);
+        }
+        supervisor
+            .on_adapter_event(AdapterEvent::McpServers {
+                servers: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let empty = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::McpServersChanged(fact) => Some(fact),
+                _ => None,
+            })
+            .next_back()
+            .expect("empty snapshot recorded");
+        assert!(empty.servers.is_empty());
+    }
+
     /// Мелкие дельты копятся в памяти блока и уходят одной записью только по сбросу.
     #[tokio::test]
     async fn small_deltas_are_held_until_a_flush() {

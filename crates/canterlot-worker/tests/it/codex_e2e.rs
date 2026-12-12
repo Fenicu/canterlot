@@ -2275,6 +2275,307 @@ async fn rejected_turn_keeps_the_previous_settings() {
     fake.close().await;
 }
 
+async fn next_mcp_snapshot(fake: &mut Fake) -> Vec<(String, String)> {
+    match fake.event().await {
+        AdapterEvent::McpServers { servers } => servers
+            .into_iter()
+            .map(|server| (server.name, server.status))
+            .collect(),
+        other => panic!("expected an MCP snapshot, got {other:?}"),
+    }
+}
+
+async fn next_mcp_snapshot_skipping_others(fake: &mut Fake) -> Vec<(String, String)> {
+    loop {
+        if let AdapterEvent::McpServers { servers } = fake.event().await {
+            return servers
+                .into_iter()
+                .map(|server| (server.name, server.status))
+                .collect();
+        }
+    }
+}
+
+/// Уведомления до `thread/start` копятся и становятся первым снимком; отказ
+/// сервера canterlot по-прежнему даёт необязательную диагностику.
+#[tokio::test]
+async fn codex_mcp_status_before_thread_start_becomes_the_first_snapshot() {
+    let mut lines = vec![
+        w_in(0, "initialize", json!({"clientInfo": {"name": "t"}})),
+        w_out(json!({"id": 0, "result": {"codexHome": "/h"}})),
+        w_in_notification("initialized"),
+        note(
+            "mcpServer/startupStatus/updated",
+            json!({"name": "canterlot", "status": "starting", "threadId": "thread-main"}),
+        ),
+        note(
+            "mcpServer/startupStatus/updated",
+            json!({"name": "canterlot", "status": "failed", "threadId": "thread-main",
+                "failureReason": "CANARY-PRE-THREAD"}),
+        ),
+        w_in(1, "account/read", json!({"refreshToken": false})),
+        w_out(
+            json!({"id": 1, "result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true}}),
+        ),
+        w_in(2, "config/read", json!({})),
+        w_out(json!({"id": 2, "result": "<omitted: test>"})),
+        note(
+            "mcpServer/startupStatus/updated",
+            json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+        ),
+        note(
+            "mcpServer/startupStatus/updated",
+            json!({"name": "docs", "status": "starting"}),
+        ),
+        w_in(3, "thread/start", json!({})),
+        w_out(json!({"id": 3, "result": thread_result("thread-main", "gpt-6-luna")})),
+    ];
+    lines.push(w_out(json!("@exit")));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    let diagnostic = fake.event().await;
+    assert!(
+        matches!(
+            diagnostic,
+            AdapterEvent::Diagnostic {
+                kind: "mcp_unavailable",
+                required: false,
+                ..
+            }
+        ),
+        "{diagnostic:?}"
+    );
+    let snapshot = next_mcp_snapshot(&mut fake).await;
+    assert_eq!(
+        snapshot,
+        vec![
+            ("canterlot".to_owned(), "connected".to_owned()),
+            ("docs".to_owned(), "starting".to_owned())
+        ]
+    );
+    assert!(!format!("{snapshot:?}").contains("CANARY-PRE-THREAD"));
+    fake.close().await;
+}
+
+/// Изменения после старта приходят снимками: прежние имена не теряются, дубликаты
+/// не задваивают строки, чужой тред и причина отказа в снимок не попадают.
+#[tokio::test]
+async fn codex_mcp_status_updates_keep_names_and_drop_foreign_or_raw_fields() {
+    let canary = "CANARY-STATUS-FIELDS";
+    let mut lines = handshake("thread-main");
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "docs", "status": "starting", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "foreign", "status": "ready", "threadId": "thread-other",
+            "failureReason": canary}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "docs", "status": "failed", "threadId": "thread-main",
+            "failureReason": canary, "error": {"message": canary}}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "unknown", "status": "some-new-word", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "", "status": "ready", "threadId": "thread-main"}),
+    ));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    assert!(next_mcp_snapshot(&mut fake).await.is_empty());
+    assert_eq!(
+        next_mcp_snapshot(&mut fake).await,
+        vec![("canterlot".to_owned(), "connected".to_owned())]
+    );
+    assert_eq!(
+        next_mcp_snapshot(&mut fake).await,
+        vec![
+            ("canterlot".to_owned(), "connected".to_owned()),
+            ("docs".to_owned(), "starting".to_owned())
+        ]
+    );
+    let changed = next_mcp_snapshot(&mut fake).await;
+    assert_eq!(
+        changed,
+        vec![
+            ("canterlot".to_owned(), "connected".to_owned()),
+            ("docs".to_owned(), "failed".to_owned())
+        ]
+    );
+    let duplicate = next_mcp_snapshot(&mut fake).await;
+    assert_eq!(
+        duplicate, changed,
+        "a repeated notification does not duplicate the row"
+    );
+    let with_unknown = next_mcp_snapshot(&mut fake).await;
+    assert_eq!(
+        with_unknown,
+        vec![
+            ("canterlot".to_owned(), "connected".to_owned()),
+            ("docs".to_owned(), "failed".to_owned()),
+            ("unknown".to_owned(), "unknown".to_owned())
+        ],
+        "an unknown word is not success and a malformed name adds nothing"
+    );
+    assert!(!format!("{with_unknown:?}").contains(canary));
+    fake.close().await;
+}
+
+/// Изолированная сессия показывает только canterlot и серверы, оставленные ей
+/// владельцем; статусы чужих серверов не расширяют список.
+#[tokio::test]
+async fn codex_mcp_status_in_an_isolated_session_stays_within_the_allowlist() {
+    let mut lines = handshake("thread-main");
+    lines[5] = w_out(json!({"id": 2, "result": {"config": {
+        "mcp_servers": {"canterlot": {"enabled": true}},
+        "features": {"apps": false, "plugins": false},
+    }}}));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "codex_apps", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "context7", "status": "ready", "threadId": "thread-main"}),
+    ));
+    let mut fake = Fake::with_home(lines);
+    fake.spec.isolate_mcp = true;
+    fake.start().await;
+    assert!(next_mcp_snapshot(&mut fake).await.is_empty());
+    assert_eq!(
+        next_mcp_snapshot(&mut fake).await,
+        vec![("canterlot".to_owned(), "connected".to_owned())]
+    );
+    fake.close().await;
+}
+
+/// Конец процесса убирает прежние строки: пустой снимок идёт до `ProcessExited`.
+#[tokio::test]
+async fn codex_mcp_status_is_cleared_when_the_process_exits() {
+    let mut lines = handshake("thread-main");
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(w_out(json!("@exit")));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    assert!(next_mcp_snapshot(&mut fake).await.is_empty());
+    assert_eq!(
+        next_mcp_snapshot(&mut fake).await,
+        vec![("canterlot".to_owned(), "connected".to_owned())]
+    );
+    assert!(
+        next_mcp_snapshot(&mut fake).await.is_empty(),
+        "the old process rows are removed"
+    );
+    assert!(matches!(
+        fake.event().await,
+        AdapterEvent::ProcessExited { .. }
+    ));
+}
+
+/// Перезапуск процесса заменяет прежний снимок: сначала пусто, затем только
+/// наблюдения нового процесса; старые имена в новый снимок не переезжают.
+#[tokio::test]
+async fn codex_mcp_status_is_replaced_after_an_instructions_restart() {
+    let mut lines = handshake("thread-main");
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+    ));
+    // Второй процесс повторяет рукопожатие из того же файла и возобновляет тред.
+    lines.push(w_in(10, "thread/resume", json!({})));
+    lines.push(w_out(json!({
+        "id": 10,
+        "result": thread_result("thread-main", "gpt-6-luna"),
+    })));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "docs", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.extend(turn_exchange(11, "thread-main", "turn-second"));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    assert!(next_mcp_snapshot(&mut fake).await.is_empty());
+    assert_eq!(
+        next_mcp_snapshot(&mut fake).await,
+        vec![("canterlot".to_owned(), "connected".to_owned())]
+    );
+
+    let mut change = fake.tx("second");
+    change.settings = Some(adapter::SettingsChange {
+        instructions: Some(canterlot_worker::adapter::InstructionSpec {
+            mode: canterlot_worker::adapter::InstructionMode::Owner,
+            text: "changed instructions".into(),
+            preset_id: None,
+            revision: 1,
+            title: String::new(),
+        }),
+        ..Default::default()
+    });
+    match tokio::time::timeout(WAIT, fake.adapter.transmit(&change, &fake.group))
+        .await
+        .expect("transmit must finish")
+    {
+        TransmitOutcome::Accepted(_) => {}
+        other => panic!("delivery after restart: {other:?}"),
+    }
+    let mut cleared = false;
+    let snapshot = loop {
+        let snapshot = next_mcp_snapshot_skipping_others(&mut fake).await;
+        if snapshot.is_empty() {
+            cleared = true;
+            continue;
+        }
+        break snapshot;
+    };
+    assert!(
+        cleared,
+        "the retired process rows are cleared before the new snapshot"
+    );
+    assert_eq!(
+        snapshot,
+        vec![("docs".to_owned(), "connected".to_owned())],
+        "the new process reports only its own server"
+    );
+    fake.close().await;
+}
+
+/// CLI без уведомлений о статусе не получает новых запросов, а снимок остаётся
+/// пустым: отсутствие отчёта не выдаётся за список серверов.
+#[tokio::test]
+async fn codex_without_mcp_status_notifications_asks_for_nothing_extra() {
+    let mut fake = Fake::new(handshake("thread-main"));
+    fake.start().await;
+    assert!(next_mcp_snapshot(&mut fake).await.is_empty());
+    assert!(
+        fake.stdin_methods()
+            .iter()
+            .all(|method| !method.contains("mcpServerStatus")),
+        "{:?}",
+        fake.stdin_methods()
+    );
+    fake.close().await;
+}
+
 #[tokio::test]
 async fn restart_resumes_thread_by_id() {
     let mut fake = Fake::new(evidence_slice("resume", 38, 73));
@@ -5113,9 +5414,15 @@ async fn goal_snapshot(
     )
     .await
     .expect("goal command deadline");
-    let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
-        .await
-        .expect("goal event deadline");
+    let event = loop {
+        let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
+            .await
+            .expect("goal event deadline");
+        match event {
+            AdapterEvent::McpServers { .. } => continue,
+            other => break other,
+        }
+    };
     match event {
         AdapterEvent::Goal { goal } => (outcome, goal),
         other => panic!("expected a goal snapshot, got {other:?}"),

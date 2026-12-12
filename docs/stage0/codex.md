@@ -249,7 +249,7 @@ codex app-server generate-json-schema --out <dir>   # сверка с schema-0.1
 | `promptWellbeingResults: PromptWellbeingResult[]` (оценки запроса) у `AgentMessageModeration` | `item/*`, `turn/*`, ответы и уведомления тредов | добавление, необязательное; адаптер читает элементы как `Value` и поле пропускает |
 | `imageMetadata` у элементов-картинок | `item/*` | добавление, не используется |
 | `DynamicToolCallParams.supportedResultFormat`; `DynamicToolCallResponse` переписан в `anyOf`: прежняя форма `contentItems`+`success` вынесена в определение, рядом варианты `structuredContent`+`success` и `errorMessage` | динамические инструменты | адаптер их не вызывает и таких запросов сервера не получает |
-| `ListMcpServerStatusParams.connectorId`, `McpServerStatusUpdatedNotification.durationMs` | статус MCP | добавление; `on_mcp_status` читает только имя и состояние |
+| `ListMcpServerStatusParams.connectorId`, `McpServerStatusUpdatedNotification.durationMs` | статус MCP | добавление; снимок статусов читает только имя и состояние |
 | Удалено `client_search_provider` (`WebSearchProvider`) у конфига в `ConfigReadResponse` | `config/read` | единственное удаление используемого вызова; адаптер это поле не читает |
 | `ConfigRequirementsReadResponse`: `ConfiguredHookHandler.onFailure` | требования конфига | хуки canterlot не настраивает |
 | `FsGetMetadataResponse.sizeBytes` | `fs/*` | не используется |
@@ -272,7 +272,7 @@ codex app-server generate-json-schema --out <dir>   # сверка с schema-0.1
 | Новое уведомление `thread/sample/textDelta` (`delta`, `requestId`), новый файл типа | `thread/sample` с `stream: true` | адаптер `thread/sample` не вызывает; неизвестное уведомление пропускается с диагностикой `unknown_notification`, состояние хода не меняет |
 | `ImageGenerationInputImage.path`: `AbsolutePathBuf` → `LegacyAppPathString` | элементы генерации картинок | адаптер отправляет `localImage` и не разбирает результаты генерации |
 | `GetAccountRateLimitsParams.threadId` | `account/rateLimits/read` | необязательное добавление; адаптер запрос без него не меняет |
-| `McpServerStatus.httpUrl` | статус MCP | добавление; `on_mcp_status` читает только имя и состояние |
+| `McpServerStatus.httpUrl` | статус MCP | добавление; снимок статусов читает только имя и состояние |
 | `ConfigRequirements.allowLocal`, `allowedModelProviders` | `configRequirements/read` | требования конфига адаптер не читает |
 | `DynamicToolSpec.outputSchema` и `DynamicToolNamespaceTool` | динамические инструменты | адаптер их не объявляет |
 | `OtelExporter`: вариант `gateway`, `otlp-http` и `otlp-grpc` переставлены и получили новые формы | телеметрия | адаптер OTLP не настраивает |

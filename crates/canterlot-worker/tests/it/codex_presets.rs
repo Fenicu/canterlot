@@ -786,9 +786,14 @@ async fn failed_home_in_the_fallback_reports_process_exited() {
         matches!(&out, TransmitOutcome::Rejected(reason) if reason == "instructions_change_failed"),
         "{out:?}"
     );
-    let event = tokio::time::timeout(Duration::from_secs(3), h.adapter.next_event())
-        .await
-        .expect("the session without a server looks alive");
+    let event = loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), h.adapter.next_event())
+            .await
+            .expect("the session without a server looks alive");
+        if !matches!(event, AdapterEvent::McpServers { .. }) {
+            break event;
+        }
+    };
     assert!(
         matches!(event, AdapterEvent::ProcessExited { .. }),
         "{event:?}"
