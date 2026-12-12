@@ -638,6 +638,19 @@ impl Drop for Lookup {
     }
 }
 
+/// Повторное чтение списка MCP после `mcp.status.changed`. Задача отдельная, чтобы
+/// ожидание HTTP не держало ход и подтверждения; пачка событий даёт одно чтение.
+struct McpRefresh {
+    seq: u64,
+    task: tokio::task::JoinHandle<Result<Value, HttpError>>,
+}
+
+impl Drop for McpRefresh {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Список фоновых команд после прерывания; отдельная задача по той же причине.
 struct ShellList {
     command: Uuid,
@@ -660,6 +673,19 @@ async fn shells_done(list: &mut Option<ShellList>) -> Option<Value> {
 async fn lookup_done(lookup: &mut Option<Lookup>) -> bool {
     match lookup {
         Some(pending) => (&mut pending.task).await.unwrap_or(false),
+        None => std::future::pending().await,
+    }
+}
+
+async fn mcp_refresh_done(
+    refresh: &mut Option<McpRefresh>,
+) -> Option<(u64, Result<Value, HttpError>)> {
+    match refresh {
+        Some(pending) => {
+            let seq = pending.seq;
+            let result = (&mut pending.task).await.unwrap_or(Err(HttpError::Lost));
+            Some((seq, result))
+        }
         None => std::future::pending().await,
     }
 }
@@ -835,6 +861,13 @@ pub struct OpenCodeAdapter {
     delegate_mcp_kept: Vec<String>,
     /// Пропущенные разрешённые серверы, о которых уже сообщено.
     delegate_mcp_reported: Vec<String>,
+    /// Последний опубликованный снимок MCP: одинаковый повтор не шлём.
+    mcp_snapshot: Vec<canterlot_proto::worker::v1::McpServerStatus>,
+    /// Номер наблюдённой смены и номер, уже учтённый чтением списка.
+    mcp_change_seq: u64,
+    mcp_refreshed_seq: u64,
+    /// Перечитывание `GET /api/mcp` после `mcp.status.changed`: одна задача на пачку.
+    mcp_refresh: Option<McpRefresh>,
     proc: Option<ServerProcess>,
     http: Option<Http>,
     stream: Option<EventStream>,
@@ -972,6 +1005,10 @@ impl OpenCodeAdapter {
             delegate_mcp: Vec::new(),
             delegate_mcp_kept: Vec::new(),
             delegate_mcp_reported: Vec::new(),
+            mcp_snapshot: Vec::new(),
+            mcp_change_seq: 0,
+            mcp_refreshed_seq: 0,
+            mcp_refresh: None,
             spec: None,
             overflowed: false,
             stuck: failure::StuckWatch::default(),
@@ -1027,6 +1064,70 @@ impl OpenCodeAdapter {
             required,
             field_names: Vec::new(),
         });
+    }
+
+    /// Полный снимок MCP из списка CLI. Одинаковый повтор не шлём: смена статуса,
+    /// ничего не изменившая, не должна давать новую запись в журнал.
+    fn publish_mcp_snapshot(&mut self, servers: Vec<canterlot_proto::worker::v1::McpServerStatus>) {
+        if servers == self.mcp_snapshot {
+            return;
+        }
+        self.mcp_snapshot = servers;
+        self.events.push_back(AdapterEvent::McpServers {
+            servers: self.mcp_snapshot.clone(),
+        });
+    }
+
+    /// Прежний процесс заменяется или уходит: его строки больше не текущие.
+    fn reset_mcp_snapshot(&mut self) {
+        self.mcp_refresh = None;
+        self.mcp_change_seq = 0;
+        self.mcp_refreshed_seq = 0;
+        if !self.mcp_snapshot.is_empty() {
+            self.mcp_snapshot.clear();
+            self.events.push_back(AdapterEvent::McpServers {
+                servers: Vec::new(),
+            });
+        }
+    }
+
+    /// `mcp.status.changed` несёт только имя сервера, поэтому смена статуса — повод
+    /// перечитать полный список. Событие другого каталога не наше.
+    fn note_mcp_status_change(&mut self, event: &Value) {
+        let Some(workdir) = self.spec.as_ref().map(|spec| spec.workdir.as_path()) else {
+            return;
+        };
+        if mcp::is_our_status_change(event, workdir) {
+            self.mcp_change_seq = self.mcp_change_seq.wrapping_add(1);
+        }
+    }
+
+    /// Одно чтение на пачку смен: пока оно идёт, новые события только помечают хвост.
+    fn start_mcp_refresh(&mut self) {
+        if self.mcp_refresh.is_some() || self.mcp_change_seq == self.mcp_refreshed_seq {
+            return;
+        }
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let seq = self.mcp_change_seq;
+        let task = tokio::spawn(async move { http.get("/api/mcp", REQUEST_WAIT).await });
+        self.mcp_refresh = Some(McpRefresh { seq, task });
+    }
+
+    fn on_mcp_refreshed(&mut self, done: Option<(u64, Result<Value, HttpError>)>) {
+        self.mcp_refresh = None;
+        let Some((seq, result)) = done else {
+            return;
+        };
+        // Неудача учтена: следующая смена снова попробует, а цикл без смен не крутится.
+        self.mcp_refreshed_seq = self.mcp_refreshed_seq.max(seq);
+        let Ok(list) = result else {
+            return;
+        };
+        if let Some(servers) = mcp::snapshot(&list, self.isolate_mcp, &self.delegate_mcp_kept) {
+            self.publish_mcp_snapshot(servers);
+        }
     }
 
     fn http(&self) -> Result<&Http, AdapterError> {
@@ -1273,8 +1374,8 @@ impl OpenCodeAdapter {
             } else {
                 self.warmup_wait
             };
-        let (state, proven) = loop {
-            let (state, proven, foreign_pending) =
+        let (state, proven, list) = loop {
+            let (state, proven, foreign_pending, list) =
                 match self.http()?.get("/api/mcp", REQUEST_WAIT).await {
                     Ok(list)
                         if self.isolate_mcp
@@ -1285,12 +1386,17 @@ impl OpenCodeAdapter {
                     Ok(list) => {
                         let foreign = !self.isolate_mcp
                             && mcp::has_pending_foreign(&list, &self.delegate_mcp_kept);
-                        (mcp::state_of(&list), mcp::lists_own_server(&list), foreign)
+                        (
+                            mcp::state_of(&list),
+                            mcp::lists_own_server(&list),
+                            foreign,
+                            Some(list),
+                        )
                     }
                     Err(HttpError::Lost) => {
                         return Err(AdapterError::StartFailed("server_unreachable"));
                     }
-                    Err(_) => (McpState::Pending, false, false),
+                    Err(_) => (McpState::Pending, false, false, None),
                 };
             // Наш сервер сообщил об отказе: дальнейшее ожидание ничего не изменит.
             if self.isolate_mcp && state == McpState::Failed {
@@ -1299,7 +1405,7 @@ impl OpenCodeAdapter {
             // Чужой сервер ещё запускается (с 2.4.1 секундами): первый ход без
             // ожидания не увидел бы его инструменты. Срок общий, отказ не держит.
             if (state != McpState::Pending && !foreign_pending) || Instant::now() >= limit {
-                break (state, proven);
+                break (state, proven, list);
             }
             tokio::time::sleep(POLL_EVERY).await;
         };
@@ -1307,6 +1413,14 @@ impl OpenCodeAdapter {
         // Причина отделена от нарушения изоляции: список не успел собраться, а не чужой.
         if self.isolate_mcp && !proven {
             return Err(AdapterError::StartFailed("mcp_not_ready"));
+        }
+        // Список уже после рукопожатия и проверки изоляции: это первый trustworthy снимок,
+        // а не догадка по конфигурации машины.
+        if proven
+            && let Some(list) = list
+            && let Some(servers) = mcp::snapshot(&list, self.isolate_mcp, &self.delegate_mcp_kept)
+        {
+            self.publish_mcp_snapshot(servers);
         }
         if state == McpState::Connected {
             tokio::time::sleep(MCP_SETTLE).await;
@@ -1594,6 +1708,7 @@ impl OpenCodeAdapter {
             .map_err(|_| INSTRUCTIONS_FAILED)?;
         // Сверка старого сервера новому не поможет: у него свой поток и своё чтение на старте.
         self.resync = None;
+        self.reset_mcp_snapshot();
         let _ = self.stop_server(true).await;
         if self.launch(&spec, &env, password, group).await.is_ok() {
             self.report_restart();
@@ -1645,6 +1760,7 @@ impl OpenCodeAdapter {
         }
         self.proc = None;
         self.exited = true;
+        self.reset_mcp_snapshot();
     }
 
     fn on_broker(&mut self, event: BrokerEvent) {
@@ -2742,6 +2858,7 @@ impl OpenCodeAdapter {
     fn on_stream(&mut self, item: Option<StreamItem>) {
         match item {
             Some(StreamItem::Event(event)) => {
+                self.note_mcp_status_change(&event);
                 let items = self
                     .translator
                     .as_mut()
@@ -2791,6 +2908,7 @@ impl OpenCodeAdapter {
         use std::os::unix::process::ExitStatusExt as _;
         self.exited = true;
         self.db_retry = None;
+        self.reset_mcp_snapshot();
         self.events.push_back(AdapterEvent::ProcessExited {
             code: status.and_then(|status| status.code()),
             signal: status.and_then(|status| status.signal()),
@@ -2830,8 +2948,8 @@ impl OpenCodeAdapter {
         if self.exited {
             return std::future::pending().await;
         }
-        let stream = self.stream.as_mut();
         if let Some((status, until)) = self.exit {
+            let stream = self.stream.as_mut();
             let item = async {
                 match stream {
                     Some(stream) => stream.items.recv().await,
@@ -2847,6 +2965,9 @@ impl OpenCodeAdapter {
             }
             return;
         }
+        // Смену статуса MCP читаем сразу, не дожидаясь ввода; HTTP идёт отдельной задачей.
+        self.start_mcp_refresh();
+        let stream = self.stream.as_mut();
         let (Some(proc), Some(broker)) = (self.proc.as_mut(), self.broker.as_mut()) else {
             return std::future::pending().await;
         };
@@ -2863,6 +2984,7 @@ impl OpenCodeAdapter {
         let shells = &mut self.shells;
         let resync = &mut self.resync;
         let db_retry = &mut self.db_retry;
+        let mcp_refresh = &mut self.mcp_refresh;
         let kill_at = self.kill_at;
         let http = self.http.clone();
         let auth_check = async {
@@ -2880,6 +3002,7 @@ impl OpenCodeAdapter {
         tokio::select! {
             biased;
             item = item => self.on_stream(item),
+            refreshed = mcp_refresh_done(mcp_refresh) => self.on_mcp_refreshed(refreshed),
             event = broker.next() => self.on_broker(event),
             found = lookup_done(lookup) => self.on_lookup(found),
             found = steers_done(steer_lookups) => self.on_steer_lookup(found),

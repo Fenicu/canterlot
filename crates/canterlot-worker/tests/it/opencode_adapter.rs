@@ -119,10 +119,21 @@ impl Bench {
         }
     }
 
-    async fn event(&mut self) -> AdapterEvent {
+    async fn raw_event(&mut self) -> AdapterEvent {
         tokio::time::timeout(WAIT, self.adapter.next_event())
             .await
             .expect("adapter event")
+    }
+
+    /// Снимок MCP приходит сам при старте и после смены статуса: сценарии ниже,
+    /// которым он не нужен, его пропускают.
+    async fn event(&mut self) -> AdapterEvent {
+        loop {
+            let event = self.raw_event().await;
+            if !matches!(event, AdapterEvent::McpServers { .. }) {
+                return event;
+            }
+        }
     }
 
     async fn close(&mut self, mode: CloseMode) {
@@ -1372,6 +1383,151 @@ fn mcp_reply(body: Value) -> Reply {
     }
 }
 
+fn mcp_rows(event: &AdapterEvent) -> Vec<(String, String)> {
+    match event {
+        AdapterEvent::McpServers { servers } => servers
+            .iter()
+            .map(|server| (server.name.clone(), server.status.clone()))
+            .collect(),
+        other => panic!("MCP snapshot expected: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn startup_mcp_snapshot_reaches_the_adapter() {
+    let mut bench = Bench::new(session_only());
+    bench.start_ok().await;
+    assert_eq!(
+        mcp_rows(&bench.raw_event().await),
+        [("canterlot".to_owned(), "connected".to_owned())]
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn mcp_status_change_replaces_the_snapshot_without_error_text() {
+    let mut bench = Bench::new(session_only());
+    let marker = bench.exec_dir.join("mcp-refresh");
+    let location = bench.spec.workdir.to_string_lossy().into_owned();
+    let mut script = session_only();
+    let pending = script.route("GET", "/api/mcp").unwrap().replies[0].clone();
+    let connected = mcp_reply(json!({"data": [
+        {"name": "canterlot", "status": {"status": "connected"}},
+    ]}));
+    let changed = mcp_reply(json!({"data": [
+        {"name": "canterlot", "status": {"status": "connected"}},
+        {"name": "context7", "status": {"status": "failed", "error": "/srv/private/secret"}},
+    ]}));
+    script.set_route(
+        "GET",
+        "/api/mcp",
+        vec![pending, connected, changed.clone(), changed],
+    );
+    script.steps.push(Step::WaitFile {
+        path: marker.clone(),
+    });
+    script.steps.push(Step::Emit {
+        events: vec![json!({
+            "type": "mcp.status.changed",
+            "location": {"directory": location},
+            "data": {"server": "context7"},
+        })],
+    });
+    bench.fake.rewrite(script);
+
+    bench.start_ok().await;
+    assert_eq!(
+        mcp_rows(&bench.raw_event().await),
+        [("canterlot".to_owned(), "connected".to_owned())]
+    );
+
+    std::fs::write(&marker, b"go").unwrap();
+    let rows = mcp_rows(&bench.raw_event().await);
+    assert_eq!(
+        rows,
+        [
+            ("canterlot".to_owned(), "connected".to_owned()),
+            ("context7".to_owned(), "failed".to_owned()),
+        ]
+    );
+    assert!(!format!("{rows:?}").contains("secret"));
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn process_exit_clears_the_mcp_snapshot_before_the_exit_event() {
+    let mut bench = Bench::new(session_only());
+    let marker = bench.exec_dir.join("mcp-exit");
+    let mut script = session_only();
+    script.steps.push(Step::WaitFile {
+        path: marker.clone(),
+    });
+    script.steps.push(Step::Die {
+        code: 7,
+        kill: false,
+    });
+    bench.fake.rewrite(script);
+
+    bench.start_ok().await;
+    assert!(!mcp_rows(&bench.raw_event().await).is_empty());
+    std::fs::write(&marker, b"go").unwrap();
+
+    assert!(mcp_rows(&bench.raw_event().await).is_empty());
+    assert!(matches!(
+        bench.raw_event().await,
+        AdapterEvent::ProcessExited { code: Some(7), .. }
+    ));
+}
+
+#[tokio::test]
+async fn isolated_snapshot_hides_disabled_foreign_rows() {
+    let mut bench = delegated(
+        vec![mcp_reply(json!({"data": [
+            {"name": "canterlot", "status": {"status": "connected"}},
+            {"name": "context7", "status": {"status": "disabled"}},
+            {"name": "nanokvm", "status": {"status": "disabled"}},
+        ]}))],
+        true,
+    );
+    bench.start_ok().await;
+    assert_eq!(
+        mcp_rows(&bench.raw_event().await),
+        [("canterlot".to_owned(), "connected".to_owned())]
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn restart_replaces_the_mcp_snapshot_with_the_new_process() {
+    let (script, session) = resumable(two_turns());
+    let mut bench = Bench::new(script);
+    bench.spec.native_conversation_id = Some(session);
+    bench.spec.instructions = instructions(InstructionMode::Owner, "");
+    bench.start_ok().await;
+    assert!(!mcp_rows(&bench.raw_event().await).is_empty());
+
+    let mut input = bench.input("x");
+    input.settings = Some(instructions_change(preset("Текст", 1)));
+    assert!(!matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Undetermined
+    ));
+
+    // Старый снимок не должен остаться текущим: сначала пустой, затем снимок нового процесса.
+    let mut cleared = false;
+    loop {
+        match bench.raw_event().await {
+            AdapterEvent::McpServers { servers } if servers.is_empty() => cleared = true,
+            AdapterEvent::McpServers { .. } => {
+                assert!(cleared, "the old snapshot was not cleared first");
+                break;
+            }
+            _ => {}
+        }
+    }
+    bench.close(CloseMode::Graceful).await;
+}
+
 #[tokio::test]
 async fn unproven_server_list_fails_with_a_timeout_reason() {
     let refused = Reply {
@@ -1582,7 +1738,7 @@ async fn owner_session_still_starts_when_the_server_list_is_refused() {
     bench.adapter.set_warmup_wait(Duration::from_millis(300));
     bench.start_ok().await;
     assert!(matches!(
-        bench.event().await,
+        bench.raw_event().await,
         AdapterEvent::Diagnostic {
             kind: "mcp_unavailable",
             required: false,
