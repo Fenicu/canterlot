@@ -70,6 +70,10 @@ authed=0
 if [ -n "${jar_in}" ] && grep -q '^session=' "${jar_in}" 2>/dev/null; then authed=1; fi
 extra=()
 mode="${CP_MODE:-hub}"
+if [ "${mode}" = "network-fail" ]; then
+    echo "curl: (7) Failed to connect to hub.example port 443: Connection refused" >&2
+    exit 7
+fi
 if [ "${mode}" = "leak" ] && header Remote-User >/dev/null; then extra+=("X-Canterlot-Proxy-Leak: 1"); fi
 respond() {
     local code=$1 ctype=$2 body=$3 line
@@ -113,6 +117,7 @@ case "${method} ${path}" in
     "GET /api/v1/auth/sessions")
         [ "${authed}" = "1" ] || hub_401 unauthenticated
         ip='"198.51.100.23"'
+        if [ -n "${CP_CLIENT_IP:-}" ]; then ip="\"${CP_CLIENT_IP}\""; fi
         [ "${mode}" != "no-ip" ] || ip=null
         respond 200 application/json "{\"current_id\":\"${SID}\",\"idle_timeout_days\":90,\"sessions\":[{\"id\":\"${SID}\",\"current\":true,\"last_ip\":${ip},\"created_ip\":${ip}},{\"id\":\"01a1cf1a-0000-7000-8000-00000000000b\",\"current\":false,\"last_ip\":\"192.0.2.1\"}]}" ;;
     "POST /api/v1/auth/logout")
@@ -133,6 +138,7 @@ install_fake_docker() {
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"${FAKE_ROOT}/state/docker.args"
+if [ -n "${FAKE_DOCKER_ERR:-}" ]; then printf '%s\n' "${FAKE_DOCKER_ERR}" >&2; fi
 if [ -n "${FAKE_DOCKER_FAIL:-}" ]; then echo "docker: cannot connect" >&2; exit 1; fi
 if [ -n "${FAKE_DOCKER_OUT+x}" ]; then printf '%s\n' "${FAKE_DOCKER_OUT}"; else printf 'https://hub.example/recover#%s\n' "$(cat "${FAKE_ROOT}/state/issued-token")"; fi
 EOF
@@ -287,6 +293,64 @@ assert_eq "$(cat "${FAKE_ROOT}/state/docker.args")" "compose -f /etc/canterlot/c
 assert_eq "$(logouts)" "1" "logged out exactly once"
 assert_eq "$(tmp_left)" "0" "jar and its directory removed"
 no_secret_printed
+teardown_case
+case_end
+
+case_begin "installer positive: a private IPv4 is warned about without the address"
+setup_cp installer-ip4
+install_fake_docker
+CP_CLIENT_IP=127.0.0.1 EXPECTED_LOGIN=owner run_cp --positive --installer
+assert_eq "${CP_RC}" "0" "exit 0"
+assert_contains "${FAKE_ROOT}/cp.log" "WARN: the hub sees a private client IP: fine from the LAN, a NAT/docker address otherwise" "generic private-address warning"
+assert_not_contains "${FAKE_ROOT}/cp.log" "127.0.0.1" "the private IPv4 is not printed"
+no_secret_printed
+teardown_case
+case_end
+
+case_begin "installer positive: a private IPv6 is warned about without the address"
+setup_cp installer-ip6
+install_fake_docker
+CP_CLIENT_IP=::1 EXPECTED_LOGIN=owner run_cp --positive --installer
+assert_eq "${CP_RC}" "0" "exit 0"
+assert_contains "${FAKE_ROOT}/cp.log" "WARN: the hub sees a private client IP: fine from the LAN, a NAT/docker address otherwise" "generic private-address warning"
+assert_not_contains "${FAKE_ROOT}/cp.log" "::1" "the private IPv6 is not printed"
+no_secret_printed
+teardown_case
+case_end
+
+case_begin "installer positive: noisy recovery stderr is suppressed even with bash -x"
+setup_cp installer-stderr-ok
+install_fake_docker
+CP_TRACE=1 FAKE_DOCKER_ERR="ssh: warning for hub.example https://hub.example/recover#${TOKEN}" EXPECTED_LOGIN=owner run_cp --positive --installer
+assert_eq "${CP_RC}" "0" "exit 0"
+assert_contains "${FAKE_ROOT}/cp.log" "check-proxy: OK sign-in through the installer stack, logged out" "installer OK printed"
+assert_not_contains "${FAKE_ROOT}/cp.log" "hub.example" "the host from stderr is hidden"
+no_secret_printed
+teardown_case
+case_end
+
+case_begin "installer: noisy recovery stderr on failure is not echoed"
+setup_cp installer-stderr-fail
+install_fake_docker
+FAKE_DOCKER_FAIL=1 FAKE_DOCKER_ERR="ssh: hub.example https://hub.example/recover#${TOKEN}" run_cp --positive --installer
+assert_eq "${CP_RC}" "1" "exit 1"
+assert_contains "${FAKE_ROOT}/cp.log" "the installer recovery link failed" "safe reason named"
+assert_not_contains "${FAKE_ROOT}/cp.log" "hub.example" "the host from stderr is hidden"
+assert_eq "$(logouts)" "0" "no sign-in, no logout"
+no_secret_printed
+teardown_case
+case_end
+
+case_begin "installer: curl network stderr does not expose the origin, native still shows it"
+setup_cp installer-curl-stderr
+install_fake_docker
+CP_MODE=network-fail run_cp --positive --installer
+assert_eq "${CP_RC}" "1" "installer exit 1"
+assert_not_contains "${FAKE_ROOT}/cp.log" "hub.example" "installer hides the origin"
+assert_not_contains "${FAKE_ROOT}/cp.log" "Failed to connect" "installer hides the curl text"
+CP_MODE=network-fail run_cp
+assert_eq "${CP_RC}" "1" "native exit 1"
+assert_contains "${FAKE_ROOT}/cp.log" "Failed to connect to hub.example" "native curl stderr stays visible"
 teardown_case
 case_end
 

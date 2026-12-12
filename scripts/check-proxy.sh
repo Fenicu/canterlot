@@ -99,8 +99,13 @@ request() {
     local method=$1 path=$2
     shift 2
     : >"$headers"
-    # При сбое соединения curl сам печатает код 000.
-    curl -sS --max-time 15 -o "$body" -D "$headers" -w '%{http_code}' -X "$method" "$@" "$origin$path" || true
+    # При сбое соединения curl сам печатает код 000. В режиме установщика сетевые
+    # ошибки curl печатают адрес, поэтому их не показываем; native-режим не меняем.
+    if ((installer)); then
+        curl -sS --max-time 15 -o "$body" -D "$headers" -w '%{http_code}' -X "$method" "$@" "$origin$path" 2>/dev/null || true
+    else
+        curl -sS --max-time 15 -o "$body" -D "$headers" -w '%{http_code}' -X "$method" "$@" "$origin$path" || true
+    fi
 }
 
 has_header() { grep -qi "^$1:" "$headers"; }
@@ -176,7 +181,12 @@ else
 fi
 # Трассировку выключаем ещё раз прямо перед ссылкой: источник мог включить её снова.
 set +x
-link=$(ssh_hub "$remote") || fail "$link_error"
+if ((installer)); then
+    # Чужой stderr (ssh, compose) может содержать хост, ссылку или токен: не показываем.
+    link=$(ssh_hub "$remote" 2>/dev/null) || fail "$link_error"
+else
+    link=$(ssh_hub "$remote") || fail "$link_error"
+fi
 if [[ ! $link =~ ^(https?://[^/#[:space:]]+)/recover#([A-Za-z0-9_-]{43})$ ]]; then
     link=""
     fail "$parse_error"
@@ -224,7 +234,12 @@ client_ip=$(jq -r --arg sid "$session_id" '.sessions[] | select(.id == $sid) | .
 [[ -n $client_ip ]] || fail "the hub does not know the client IP of this session: add header_up X-Canterlot-Client-Ip to Caddy"
 case $client_ip in
     10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | 127.* | f[cd]*:* | ::1)
-        printf 'check-proxy: WARN: the hub sees a private client IP %s: fine from the LAN, a NAT/docker address otherwise\n' "$client_ip" >&2 ;;
+        if ((installer)); then
+            # Адрес установщика не печатаем: предупреждение остаётся полезным без него.
+            printf 'check-proxy: WARN: the hub sees a private client IP: fine from the LAN, a NAT/docker address otherwise\n' >&2
+        else
+            printf 'check-proxy: WARN: the hub sees a private client IP %s: fine from the LAN, a NAT/docker address otherwise\n' "$client_ip" >&2
+        fi ;;
 esac
 
 status=$(request POST /api/v1/auth/logout -b "$jar" -c "$jar" -H "Origin: $origin" -H 'X-Canterlot-Client: 1')
