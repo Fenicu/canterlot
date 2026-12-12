@@ -35,6 +35,8 @@ FORMAT = 1
 KIND_INPUT = "compose-e2e-input"
 KIND_PART = "compose-e2e-part"
 KIND_VERIFIED = "compose-e2e-verified"
+KIND_OWNERSHIP = "canterlot-compose-e2e-ownership"
+OWNERSHIP_VERSION = 1
 
 IMAGES = ("hub", "web", "worker", "speech", "updater")
 CORE, UPDATER = "core", "updater"
@@ -499,7 +501,12 @@ def prepare_speech(temp: Path) -> tuple[dict, dict]:
     bin_dir = temp / "bin"
     bin_dir.mkdir(mode=0o700)
     wrapper = bin_dir / "espeak-ng"
-    text = "#!/bin/sh\nexec python3 -I {} \"$@\"\n".format(shlex.quote(str(helper)))
+    # drive.run зовёт espeak-ng с clean_env() и выбрасывает CANTERLOT_*: проверенный id
+    # образа должен быть зашит в саму обёртку, а не приходить из внешней среды.
+    text = ("#!/bin/sh\n"
+            f"CANTERLOT_E2E_ESPEAK_IMAGE={shlex.quote(image)}\n"
+            "export CANTERLOT_E2E_ESPEAK_IMAGE\n"
+            f"exec python3 -I {shlex.quote(str(helper))} \"$@\"\n")
     wrapper.write_text(text)
     wrapper.chmod(0o755)
     path = os.environ.get("PATH", "")
@@ -552,7 +559,7 @@ def compose_version() -> str:
 # --- проверка отчёта ---
 
 
-def check_report(data: bytes, payload: dict, selected: list[str]) -> list[dict]:
+def check_report(data: bytes, payload: dict, selected: list[str]) -> tuple[dict, list[dict]]:
     report = parse_json(data, "the report")
     if report.get("ok") is not True:
         refuse("the report is not successful", 1)
@@ -584,7 +591,7 @@ def check_report(data: bytes, payload: dict, selected: list[str]) -> list[dict]:
                 refuse(f"case {entry.get('name')} is not_applicable, which is not allowed", 1)
             if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
                 refuse("update_retry_after_failure is not_applicable without a reason", 1)
-    return cases
+    return report, cases
 
 
 def check_not_applicable(cases: list[dict]) -> dict | None:
@@ -611,25 +618,62 @@ def check_not_applicable(cases: list[dict]) -> dict | None:
                              "to_schema": to_schema}}
 
 
-def check_ownership(data: bytes | None) -> str | None:
-    if data is None:
+def check_cleanup(cleanup, what: str) -> None:
+    """Уборка доказана только положительным отчётом, а не отсутствием ошибок."""
+    if not isinstance(cleanup, dict):
+        refuse(f"{what} has no cleanup object", 1)
+    if cleanup.get("ok") is not True:
+        refuse(f"{what} cleanup is not ok", 1)
+    if cleanup.get("errors") != []:
+        refuse(f"{what} cleanup lists errors", 1)
+    if cleanup.get("remaining") != {}:
+        refuse(f"{what} cleanup lists remaining resources", 1)
+    if not isinstance(cleanup.get("removed"), dict):
+        refuse(f"{what} cleanup has no removed map", 1)
+    if cleanup.get("retained"):
+        refuse(f"{what} cleanup retains resources", 1)
+
+
+def check_parallel_report(report: dict, jobs: int, ownership_expected: bool) -> dict | None:
+    """Новый режим обязан назвать число задач, рабочие и ту же уборку; старый — только jobs=1."""
+    fields = {key: report.get(key, ...) for key in ("jobs", "cleanup", "workers")}
+    present = [key for key, value in fields.items() if value is not ...]
+    if not present:
+        if jobs > 1 or ownership_expected:
+            refuse("the report has no parallel jobs, workers and cleanup proof", 1)
         return None
+    if len(present) != 3:
+        refuse("the report has an incomplete parallel proof", 1)
+    if type(fields["jobs"]) is not int or fields["jobs"] != jobs:
+        refuse("the report jobs number differs from the requested --jobs", 1)
+    check_cleanup(fields["cleanup"], "the report")
+    if not isinstance(fields["workers"], list) or (jobs > 1 and not fields["workers"]):
+        refuse("the report has no workers array", 1)
+    if report.get("retained"):
+        refuse("the report retains resources", 1)
+    return fields["cleanup"]
+
+
+def check_ownership(data: bytes, jobs: int, report_cleanup: dict | None) -> str:
     document = parse_json(data, "the ownership report")
-
-    def walk(value):
-        if isinstance(value, dict):
-            for key, item in value.items():
-                if key in ("ok", "complete", "success", "cleaned") and item is False:
-                    refuse("the ownership report says the cleanup did not complete", 1)
-                if key in ("leftover", "leftovers", "failed", "errors", "remaining") \
-                        and item:
-                    refuse(f"the ownership report lists {key}", 1)
-                walk(item)
-        elif isinstance(value, list):
-            for item in value:
-                walk(item)
-
-    walk(document)
+    if document.get("kind") != KIND_OWNERSHIP:
+        refuse("the ownership report has the wrong kind", 1)
+    if type(document.get("version")) is not int \
+            or document["version"] != OWNERSHIP_VERSION:
+        refuse("the ownership report has the wrong version", 1)
+    if document.get("status") != "cleaned":
+        refuse("the ownership report is not cleaned", 1)
+    if document.get("ok") is not True:
+        refuse("the ownership report is not ok", 1)
+    if type(document.get("jobs")) is not int or document["jobs"] != jobs:
+        refuse("the ownership report jobs number differs from the requested --jobs", 1)
+    if report_cleanup is None:
+        refuse("the ownership report has no matching report cleanup", 1)
+    check_cleanup(document.get("cleanup"), "the ownership report")
+    if document["cleanup"] != report_cleanup:
+        refuse("the ownership cleanup differs from the report cleanup", 1)
+    if document.get("retained"):
+        refuse("the ownership report retains resources", 1)
     return sha256_bytes(data)
 
 
@@ -759,8 +803,15 @@ def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
     else:
         refuse(f"job {job} has an unknown speech mode")
     environment = part["environment"]
-    if environment != {"docker_api_version_set": False, "seams": []}:
+    if not isinstance(environment, dict) \
+            or set(environment) != {"docker_api_version_set", "seams",
+                                    "speech_model_override"} \
+            or environment.get("docker_api_version_set") is not False \
+            or environment.get("seams") != [] \
+            or not isinstance(environment.get("speech_model_override"), bool):
         refuse(f"job {job} ran with a test seam or a Docker API override")
+    if not payload["rehearsal"] and environment["speech_model_override"]:
+        refuse(f"job {job} overrode the speech model repository")
     require_version(part["previous_version"], f"job {job} previous version")
     if not payload["rehearsal"] and \
             version_key(part["previous_version"]) >= version_key(payload["version"]):
@@ -781,14 +832,19 @@ def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
                               nofollow=True)
     if sha256_bytes(report_bytes) != report_info["sha256"]:
         refuse(f"the report of job {job} changed after the run")
-    cases = check_report(report_bytes, payload, selected)
+    report_doc, cases = check_report(report_bytes, payload, selected)
     ownership_info = part["ownership"]
     ownership_path = collected / "report.json.ownership.json"
+    ownership_present = ownership_path.exists() or ownership_path.is_symlink()
+    ownership_expected = part["jobs"] > 1 or ownership_info is not None
+    report_cleanup = check_parallel_report(report_doc, part["jobs"], ownership_expected)
     ownership = None
     if ownership_info is None:
         if part["jobs"] > 1:
             refuse(f"job {job} ran with --jobs > 1 without an ownership report")
-        if ownership_path.exists() or ownership_path.is_symlink():
+        if report_cleanup is not None:
+            refuse(f"job {job} reports parallel cleanup without an ownership report")
+        if ownership_present:
             refuse(f"job {job} has an ownership report that part.json does not bind")
     else:
         if not isinstance(ownership_info, dict) \
@@ -799,7 +855,8 @@ def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
             refuse(f"the ownership report of job {job} is a symlink")
         ownership = check_ownership(read_bytes(ownership_path, MAX_OWNERSHIP,
                                                f"the ownership report of job {job}",
-                                               nofollow=True))
+                                               nofollow=True),
+                                    part["jobs"], report_cleanup)
         if ownership != ownership_info["sha256"]:
             refuse(f"the ownership report of job {job} changed after the run")
     evidence = {"uuid": job, "attempt": attempt, "dir": job_info["dir"],
@@ -818,6 +875,36 @@ def read_part(outputs_root: Path, job: str, expected_part: str, payload: dict,
 # --- подкоманды ---
 
 
+def check_input_output(out: Path, root: Path) -> None:
+    """Вход можно писать вне копии или только в игнорируемый каталог подготовки."""
+    root_real = root.resolve()
+    given = Path(os.path.abspath(out))
+    if out.is_symlink():
+        refuse("the input must not be a symlink")
+    resolved = out.resolve()
+    try:
+        relative = given.relative_to(root_real)
+    except ValueError:
+        if resolved.is_relative_to(root_real):
+            refuse("the input path goes through a symlink into the checkout")
+        return
+    deploy = Path(".superpowers") / "deploy"
+    if relative == deploy or not relative.is_relative_to(deploy):
+        refuse("the input must be outside the checkout or under .superpowers/deploy")
+    current = root_real
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            refuse("the input path goes through a symlink")
+        if not current.is_dir():
+            refuse(f"the input directory {current} does not exist")
+    name = str(relative)
+    if git(root, "ls-files", "--", name).stdout.strip():
+        refuse("the input path is tracked by git")
+    if git(root, "check-ignore", "-q", "--", name, check=False).returncode != 0:
+        refuse("the input path is not ignored by git")
+
+
 def cmd_input(args) -> int:
     root = repo_root()
     out = Path(args.out)
@@ -827,8 +914,7 @@ def cmd_input(args) -> int:
     sha = require_sha(args.sha, "--sha")
     version = require_version(args.version, "--version")
     prepare = require_uuid(args.prepare_id, "--prepare-id")
-    if out.resolve().is_relative_to(root.resolve()):
-        refuse("the input must not be written into the source checkout")
+    check_input_output(out, root)
     check_clean_source(root, sha, None if args.rehearsal else version)
     matrix = case_list(root)
     images = read_images(args.images, "the candidate images")
@@ -1063,6 +1149,10 @@ def cmd_run(args) -> int:
     seams = seam_environment()
     if seams:
         refuse(f"test seam environment is set: {', '.join(seams)}")
+    speech_override = bool(os.environ.get("CANTERLOT_E2E_SPEECH_MODEL_REPO"))
+    if speech_override and not payload["rehearsal"]:
+        refuse("CANTERLOT_E2E_SPEECH_MODEL_REPO overrides the speech model that was "
+               "actually verified; a release run must use the default model")
     docker = probe_docker()
     _candidate, _previous, previous_version = verify_images(
         payload, labels=not payload["rehearsal"])
@@ -1079,7 +1169,8 @@ def cmd_run(args) -> int:
             speech, extra_env = prepare_speech(temp)
         else:
             speech, extra_env = {"mode": "unused", "image": None}, {}
-        environment = {"docker_api_version_set": False, "seams": []}
+        environment = {"docker_api_version_set": False, "seams": [],
+                       "speech_model_override": speech_override}
         report_path = out / "report.json"
         out.mkdir(mode=0o700)
         evidence = part_evidence(payload, selected, job, attempt, directory, args.jobs,
@@ -1125,6 +1216,7 @@ def cmd_run(args) -> int:
         print(f"compose-e2e runner: cannot re-check the images: {error}", file=sys.stderr)
         evidence["images"]["after"] = {}
         code = code or 1
+    report_doc = None
     if not report_path.is_file() or report_path.is_symlink():
         print("compose-e2e runner: the run produced no regular report", file=sys.stderr)
         code = code or 1
@@ -1134,13 +1226,22 @@ def cmd_run(args) -> int:
         evidence["report"] = {"path": "report.json",
                               "sha256": sha256_bytes(report_bytes)}
         try:
-            check_report(report_bytes, payload, selected)
+            report_doc, _cases = check_report(report_bytes, payload, selected)
         except Problem as error:
             print(f"compose-e2e runner: {error}", file=sys.stderr)
             code = code or 1
     ownership_path = out / "report.json.ownership.json"
+    ownership_present = ownership_path.exists() or ownership_path.is_symlink()
     ownership_info = None
-    if ownership_path.exists() or ownership_path.is_symlink():
+    report_cleanup = None
+    if report_doc is not None:
+        try:
+            report_cleanup = check_parallel_report(
+                report_doc, evidence["jobs"], ownership_present or evidence["jobs"] > 1)
+        except Problem as error:
+            print(f"compose-e2e runner: {error}", file=sys.stderr)
+            code = code or 1
+    if ownership_present:
         if ownership_path.is_symlink():
             print("compose-e2e runner: the ownership report is a symlink", file=sys.stderr)
             code = code or 1
@@ -1149,13 +1250,19 @@ def cmd_run(args) -> int:
                 ownership_bytes = read_bytes(ownership_path, MAX_OWNERSHIP,
                                              "the ownership report", nofollow=True)
                 ownership_info = {"path": ownership_path.name,
-                                  "sha256": check_ownership(ownership_bytes)}
+                                  "sha256": check_ownership(ownership_bytes,
+                                                            evidence["jobs"],
+                                                            report_cleanup)}
             except Problem as error:
                 print(f"compose-e2e runner: {error}", file=sys.stderr)
                 code = code or 1
     elif evidence["jobs"] > 1:
         print("compose-e2e runner: --jobs > 1 produced no ownership report",
               file=sys.stderr)
+        code = code or 1
+    if not ownership_present and report_cleanup is not None:
+        print("compose-e2e runner: the report has parallel cleanup without an "
+              "ownership report", file=sys.stderr)
         code = code or 1
     evidence["ownership"] = ownership_info
     evidence["exit_code"] = 0 if code == 0 else (code or 1)
