@@ -732,6 +732,7 @@ check_pin() {
 
 refuse() {
     printf '[%s] REFUSED: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2
+    if [[ ${SPLIT:-0} == 1 ]]; then split_refuse "$*"; fi
     # Отказ — своя попытка: итог прошлой остановки и состояние фаз не трогаются.
     record_attempt refused 2 "$*"
     exit "$FINISH_CODE"
@@ -1721,7 +1722,7 @@ phase_worker_update() {
             if [[ $dispatched == no ]]; then
                 phase_set worker-update refused
                 state_set worker_status refused
-                finish failed_before_cutover 1 "the worker update refused before dispatch, see $slog; nothing changed and --continue may retry after the cause is fixed"
+                finish failed_before_cutover 1 "the worker update refused before dispatch, see $slog; the hub is already updated and the worker was not changed; --continue may retry after the cause is fixed"
             fi
             phase_set worker-update ambiguous
             state_set worker_status ambiguous

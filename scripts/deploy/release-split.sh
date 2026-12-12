@@ -15,7 +15,9 @@ PREPARE_ID=""
 SPLIT_FROM_JOB=""
 SPLIT_UPDATER_JOB=""
 SPLIT_STARTED_EPOCH=0
+SPLIT_ENTER_EPOCH=0
 SPLIT_ACTIVATE_EPOCH=0
+SPLIT_MUTATED=0
 PREVIOUS_TAG=""
 
 split_usage() {
@@ -64,6 +66,7 @@ split_require() {
 split_inventory() {
     local dir=$1 out=$2
     [[ -d $dir ]] || split_fail "the dist directory $dir is missing"
+    [[ -z $(find "$dir" -type l -print -quit) ]] || split_fail "the dist $dir contains a symlink"
     (cd "$dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$out" \
         || split_fail "cannot inventory $dir"
     [[ -s $out ]] || split_fail "the inventory of $dir is empty"
@@ -72,11 +75,11 @@ split_inventory() {
 # --- состояние и итог ---------------------------------------------------------------
 
 split_phase() {
-    local value
-    value=$(state_get "split_phase_$1")
-    [[ -n $value ]] || value=$(state_get "phase_$1")
-    printf '%s\n' "$value" | awk '{print $1}'
+    state_get "split_phase_$1" | awk '{print $1}'
 }
+# Фазы hub-update/worker-update ведёт общий установщик; их отметки читаются
+# отдельно, чтобы legacy-отметка не подменяла раздельное доказательство.
+split_legacy_phase() { state_get "phase_$1" | awk '{print $1}'; }
 split_phase_set() {
     state_set "split_phase_$1" "$2 $(ts)" || split_fail "cannot record split phase $1"
     log "split phase $1: $2"
@@ -85,6 +88,81 @@ split_phase_set() {
 split_require_mode() {
     [[ $(state_get mode) == split && $(state_get format) == 2 ]] \
         || split_refuse "the saved state $STATE is not a split release state; start with prebuild"
+    local key missing=()
+    for key in version tag sha backend preparation_id origin_url dist_root gate_sha256; do
+        [[ -n $(state_get "$key") ]] || missing+=("$key")
+    done
+    ((${#missing[@]} == 0)) \
+        || split_refuse "the split state is incomplete (missing: ${missing[*]}); it is not trusted"
+    [[ $(state_get backend) == installer ]] \
+        || split_refuse "the split state records backend $(state_get backend), not installer"
+    local dup
+    dup=$(awk -F= '{ seen[$1]++ } END { for (k in seen) if (seen[k] > 1) print k }' "$STATE")
+    [[ -z $dup ]] || split_refuse "the split state repeats keys ($(printf '%s' "$dup" | tr '\n' ' ')); it is not trusted"
+}
+
+# Каждый вход раздельного пути проверяет исходный чекаут, а не только HEAD:
+# первичная копия, main, чистое дерево, точный SHA, неизменный origin и backend.
+# detect_backend сам отказывает через split_refuse, потому что refuse() в раздельном
+# режиме направлен сюда.
+split_check_checkout() {
+    local abs common top branch head origin dirty
+    abs=$(git rev-parse --absolute-git-dir 2>/dev/null) || split_refuse "cannot read the git directory"
+    common=$(cd "$(git rev-parse --git-common-dir)" 2>/dev/null && pwd) || split_refuse "cannot read the common git directory"
+    [[ $abs == "$common" ]] || split_refuse "run from the primary checkout, not from a linked worktree"
+    top=$(git rev-parse --show-toplevel 2>/dev/null) || split_refuse "cannot read the checkout root"
+    [[ $(cd "$top" && pwd -P) == "$(cd "$repo" && pwd -P)" ]] \
+        || split_refuse "the checkout root is not this repository"
+    branch=$(git symbolic-ref -q --short HEAD || true)
+    [[ $branch == main ]] || split_refuse "the checkout is on ${branch:-a detached HEAD}, not on main"
+    head=$(git rev-parse HEAD 2>/dev/null) || split_refuse "cannot read HEAD"
+    [[ $head == "$SHA" ]] || split_refuse "HEAD moved from the pinned $SHA to $head"
+    dirty=$(git status --porcelain --untracked-files=all) || split_refuse "cannot read the worktree status"
+    [[ -z $dirty ]] || split_refuse "the worktree is dirty; the split release needs the exact commit"
+    origin=$(git remote get-url origin 2>/dev/null) || split_refuse "no origin remote"
+    [[ $origin == "$(state_get origin_url)" ]] \
+        || split_refuse "origin is $origin, not the pinned $(state_get origin_url)"
+    split_check_gate
+    detect_backend
+    [[ $BACKEND == installer ]] \
+        || split_refuse "the split path is only for an installer host; this host is $BACKEND"
+}
+
+split_check_dist_root() {
+    local now pinned
+    now=$(readlink -f "$DIST_ROOT") || split_refuse "cannot resolve CANTERLOT_DIST_ROOT=$DIST_ROOT"
+    pinned=$(state_get dist_root)
+    [[ -n $pinned && $now == "$pinned" ]] \
+        || split_refuse "CANTERLOT_DIST_ROOT resolves to $now, not the pinned $pinned"
+    [[ $now == /* && $now != / ]] || split_refuse "CANTERLOT_DIST_ROOT is not a safe absolute directory"
+}
+
+# Публикационные адреса закрепляются на prebuild и сверяются до тега и публикации:
+# пустой CANTERLOT_GITHUB_REPO иначе даёт ложный успех публикации.
+split_publication_pins() {
+    printf 'github_repo=%s\nregistry=%s\nmirror_registry=%s\nsite_origin=%s\n' \
+        "$GITHUB_REPO" "$REGISTRY" "$MIRROR_REGISTRY" "$SITE_ORIGIN_EFF"
+}
+
+# Логины обоих реестров проверяются до тега и сразу закрываются: временный
+# вход не должен пережить проверку.
+split_check_registry_login() {
+    registry_open
+    registry_close
+}
+
+split_check_publication() {
+    local key value
+    [[ -n $GITHUB_REPO ]] || split_refuse "CANTERLOT_GITHUB_REPO is empty: publication destinations are not pinned"
+    [[ -s $FORGEJO_TOKEN_PATH ]] || split_refuse "no Forgejo token file $FORGEJO_TOKEN_PATH"
+    [[ $SITE_ORIGIN_EFF =~ ^https://[^/[:space:]]+$ ]] || split_refuse "effective SITE_ORIGIN is not an https origin"
+    while IFS='=' read -r key value; do
+        [[ -z $(state_get "$key") || $(state_get "$key") == "$value" ]] \
+            || split_refuse "publication destination $key changed from $(state_get "$key") to $value"
+    done < <(split_publication_pins)
+    gh_has_write_packages || split_refuse "the gh token has no write:packages scope for the mirror"
+    [[ $(gh api user --jq .login 2>/dev/null || true) =~ ^[A-Za-z0-9-]+$ ]] \
+        || split_refuse "cannot read the gh user name for the mirror login"
 }
 
 split_gate_hash() {
@@ -106,14 +184,15 @@ split_check_gate() {
     local -A have=()
     [[ -f $file ]] || split_refuse "no gate attestation for $SHA ($file): run scripts/gate.sh"
     while IFS='=' read -r key value; do
+        [[ -n $key ]] || continue
+        [[ -z ${have[$key]:-} ]] || split_refuse "the gate attestation repeats the key $key"
+        have[$key]=1
         case "$key" in
-            sha) seen=1; have[sha]=1; [[ $value == "$SHA" ]] || split_refuse "the gate attestation was written for $value, not $SHA" ;;
+            sha) seen=1; [[ $value == "$SHA" ]] || split_refuse "the gate attestation was written for $value, not $SHA" ;;
             test_seams | *_seam*) split_refuse "the gate attestation records a test seam ($key=$value): run a real gate" ;;
             npm_ci_exit | check_exit | web_exit | deploy_exit)
-                have[$key]=1
                 [[ $value == 0 ]] || split_refuse "the gate attestation records $key=$value" ;;
             stress_exit)
-                have[$key]=1
                 case "$value" in 0 | skipped) ;; *) split_refuse "the gate attestation records $key=$value" ;; esac ;;
             release_build_exit)
                 case "$value" in 0 | skipped) ;; *) split_refuse "the gate attestation records $key=$value" ;; esac ;;
@@ -199,7 +278,7 @@ split_journal_brief() {
     local status=$1 code=$2 reason=$3
     printf '\n### release.sh %s %s attempt %s: %s (exit %s), %s UTC\n\n%s. Result `%s`, log `%s`.\n' \
         "$SPLIT_CMD" "$VER" "${ATTEMPT:-?}" "$status" "$code" "$(date -u '+%d.%m, %H:%M')" \
-        "$(one_line "$reason")" "${ATTEMPT_RESULT:-$RESULT}" "$LOG" >>"$JOURNAL" 2>/dev/null || true
+        "$(one_line "$reason")" "${ATTEMPT_RESULT:-$RESULT}" "$LOG" >>"$JOURNAL"
 }
 
 split_append_journal() {
@@ -240,30 +319,41 @@ split_append_journal() {
             done) printf -- '- pending: `EXPECTED_LOGIN=<owner login> scripts/check-proxy.sh %s --positive --installer`\n' "${SITE_ORIGIN_EFF:-<origin>}" ;;
             *) printf -- '- stopped: %s\n' "$reason" ;;
         esac
-    } >>"$JOURNAL" 2>/dev/null || true
+    } >>"$JOURNAL"
 }
 
 split_record_attempt() {
-    local status=$1 code=$2 reason=$3
+    local status=$1 code=$2 reason=$3 failed=""
     trap '' INT TERM
     FINISHED=1
     set +e
-    split_journal_brief "$status" "$code" "$reason"
-    split_write_result "$status" "$code" "$reason" || code=4
+    split_journal_brief "$status" "$code" "$reason" || failed="journal ($JOURNAL)"
+    split_write_result "$status" "$code" "$reason${failed:+; REPORTING FAILED:$failed}" || failed+=" result (${ATTEMPT_RESULT:-$RESULT})"
+    [[ -z $failed ]] || code=4
     FINISH_CODE=$code
+    [[ -z $failed ]] || log "release REPORTING FAILED:$failed; the command outcome is $status"
 }
 
 split_finish_record() {
-    local status=$1 code=$2 reason=$3
+    local status=$1 code=$2 reason=$3 failed="" outcome=$1
     trap '' INT TERM
     FINISHED=1
     set +e
     if [[ $SPLIT_CMD != activate && $SPLIT_STARTED_EPOCH -gt 0 ]]; then
-        state_set timing_command_s "$(split_elapsed "$SPLIT_STARTED_EPOCH")"
+        state_set timing_command_s "$(split_elapsed "$SPLIT_STARTED_EPOCH")" || failed+=" state ($STATE)"
     fi
-    split_append_journal "$status" "$reason"
-    state_set last_status "$status"
-    split_write_result "$status" "$code" "$reason" || code=4
+    split_append_journal "$status" "$reason" || failed="journal ($JOURNAL)"
+    state_set last_status "$status" || failed+=" state ($STATE)"
+    if [[ $status == "done" ]]; then
+        state_set published yes || failed+=" state ($STATE)"
+        PUBLISHED=yes
+    fi
+    if [[ -n $failed ]]; then
+        reason="release $outcome: $reason; REPORTING FAILED:$failed"
+        status=reporting_failed
+        code=4
+    fi
+    split_write_result "$status" "$code" "$reason" || { code=4; failed+=" result ($RESULT)"; }
     FINISH_CODE=$code
     case "$status" in
         awaiting_compose)
@@ -280,11 +370,16 @@ split_finish_record() {
             log "release STOP ($status): $reason; result $RESULT"
             ;;
     esac
+    [[ -z $failed ]] || log "release REPORTING FAILED:$failed; the command outcome is $outcome"
 }
 
 split_finish() { split_finish_record "$1" "$2" "$3"; exit "$FINISH_CODE"; }
 split_refuse() {
     printf '[%s] REFUSED: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2
+    if [[ ${SPLIT_MUTATED:-0} == 1 ]]; then
+        # После успешного хаба отказ не означает «ничего не изменилось».
+        split_fail "$*"
+    fi
     split_record_attempt refused 2 "$*"
     exit "$FINISH_CODE"
 }
@@ -352,7 +447,7 @@ split_prebuild_preconditions() {
         || split_refuse "run from the main checkout, not from a linked worktree"
     branch=$(git symbolic-ref -q --short HEAD || true)
     [[ $branch == main ]] || split_refuse "the checkout is on ${branch:-a detached HEAD}, not on main"
-    [[ -z $(git status --porcelain --untracked-files=normal) ]] \
+    [[ -z $(git status --porcelain --untracked-files=all) ]] \
         || split_refuse "the tree is dirty (git status --porcelain is not empty)"
     head=$(git rev-parse HEAD)
     [[ $head =~ ^[0-9a-f]{40}$ ]] || split_refuse "cannot read HEAD"
@@ -386,9 +481,17 @@ split_prebuild_preconditions() {
         command -v "$tool" >/dev/null 2>&1 || split_refuse "tool missing: $tool"
     done
     [[ -n $GITHUB_REPO ]] || split_refuse "CANTERLOT_GITHUB_REPO is empty"
+    split_check_publication
+    local origin_url dist_root
+    local -a pubpins=()
+    while IFS='=' read -r key value; do pubpins+=("$key" "$value"); done < <(split_publication_pins)
+    origin_url=$(git remote get-url origin 2>/dev/null) || split_refuse "no origin remote"
+    dist_root=$(readlink -f "$DIST_ROOT") || split_refuse "cannot resolve CANTERLOT_DIST_ROOT=$DIST_ROOT"
+    [[ $dist_root == /* && $dist_root != / ]] || split_refuse "CANTERLOT_DIST_ROOT is not a safe absolute directory"
     state_set_many format 2 mode split command prebuild version "$VER" tag "$TAG" sha "$head" \
         backend installer preparation_id "$PREPARE_ID" started_at "$STARTED_AT" previous_tag "$PREVIOUS_TAG" \
-        previous_version "${PREVIOUS_TAG#v}" gate_sha256 "$SPLIT_GATE_HASH" || split_refuse "cannot pin the split state $STATE"
+        previous_version "${PREVIOUS_TAG#v}" gate_sha256 "$SPLIT_GATE_HASH" origin_url "$origin_url" \
+        dist_root "$dist_root" "${pubpins[@]}" || split_refuse "cannot pin the split state $STATE"
     log "pinned split preparation $PREPARE_ID for $VER ($head), previous release $PREVIOUS_TAG; no tag, push or publication in prebuild"
 }
 
@@ -404,16 +507,41 @@ split_installer() {
 # --- prebuild -----------------------------------------------------------------------
 
 split_phase_build() {
-    local d="$DIST_ROOT/$SHA12"
+    local d="$DIST_ROOT/$SHA12" receipt sums release
+    receipt=$(split_ev build-receipt)
+    if [[ $(split_phase build) == "done" ]]; then
+        split_require build_receipt >/dev/null
+        [[ -d $d && ! -L $d ]] || split_fail "the pinned candidate dist $d is missing"
+        dist_ok || split_fail "the pinned candidate dist no longer verifies"
+        return 0
+    fi
     if [[ -e $d ]]; then
-        dist_ok || split_fail "$d exists but is not a complete build of $SHA12; remove it by hand only if it is not the candidate"
-        log "candidate dist $d already exists and verifies"
+        # Первый вход не доверяет старому dist по его собственным SHA256SUMS:
+        # нужен отпечаток, записанный сразу после успешной сборки этого запуска.
+        [[ -f $receipt && ! -L $receipt ]] \
+            || split_fail "an unverified dist exists at $d without a build receipt; move it aside and prebuild into a fresh directory"
+        grep -qx "format=1" "$receipt" && grep -qx "sha=$SHA" "$receipt" \
+            && grep -qx "version=$VER" "$receipt" && grep -qx "dist=$(readlink -f "$d")" "$receipt" \
+            || split_fail "the build receipt does not describe this candidate dist"
+        sums=$(sha256sum "$d/SHA256SUMS" | cut -d' ' -f1)
+        release=$(sha256sum "$d/RELEASE" | cut -d' ' -f1)
+        grep -qx "sha256sums=$sums" "$receipt" && grep -qx "release=$release" "$receipt" \
+            || split_fail "the candidate dist changed since its build receipt; it is not trusted"
+        log "candidate dist $d already exists with the pinned build receipt"
     else
         log "build: scripts/build-release.sh --candidate (no tag, no origin)"
         state_set log_build "$STATE_DIR/build-candidate-$VER.log"
         CANTERLOT_DIST_ROOT="$DIST_ROOT" scripts/build-release.sh --candidate >"$STATE_DIR/build-candidate-$VER.log" 2>&1 \
             || split_fail "scripts/build-release.sh --candidate failed, see $STATE_DIR/build-candidate-$VER.log"
+        [[ -d $d && ! -L $d ]] || split_fail "the candidate build left no dist at $d"
+        sums=$(sha256sum "$d/SHA256SUMS" | cut -d' ' -f1)
+        release=$(sha256sum "$d/RELEASE" | cut -d' ' -f1)
+        printf 'format=1\nsha=%s\nversion=%s\ndist=%s\nsha256sums=%s\nrelease=%s\n' \
+            "$SHA" "$VER" "$(readlink -f "$d")" "$sums" "$release" >"$receipt.tmp.$$" \
+            || split_fail "cannot write the build receipt"
+        mv -fT "$receipt.tmp.$$" "$receipt" || split_fail "cannot install the build receipt"
     fi
+    split_store build_receipt "$receipt"
     dist_ok || split_fail "the candidate dist $d does not verify"
     split_phase_set build "done"
 }
@@ -422,6 +550,13 @@ split_phase_inventory() {
     local inv
     inv=$(split_ev dist-original.sha256)
     mkdir -p "$(split_dir)"
+    if [[ $(split_phase inventory) == "done" ]]; then
+        split_require dist_original >/dev/null
+        split_inventory "$DIST_ROOT/$SHA12" "$STATE_DIR/dist-now.sha256"
+        cmp -s "$STATE_DIR/dist-now.sha256" "$(split_require dist_original)" \
+            || split_fail "the pinned candidate dist changed since the inventory"
+        return 0
+    fi
     if [[ -f $inv ]]; then
         split_require dist_original >/dev/null
         split_inventory "$DIST_ROOT/$SHA12" "$STATE_DIR/dist-now.sha256"
@@ -436,6 +571,10 @@ split_phase_inventory() {
 
 split_phase_images() {
     local built ids
+    if [[ $(split_phase images) == "done" ]]; then
+        split_require images_ids >/dev/null
+        return 0
+    fi
     if [[ -f $(state_get evidence_images_ids) ]]; then
         split_require images_ids >/dev/null
     else
@@ -449,8 +588,23 @@ split_phase_images() {
 }
 
 split_phase_scan() {
-    if [[ $(split_phase scan) == "done" ]]; then return 0; fi
+    local receipt ids log
+    receipt=$(split_ev scan.receipt)
+    if [[ $(split_phase scan) == "done" ]]; then
+        split_require scan >/dev/null
+        log=$(state_get log_scan)
+        [[ -f $log && ! -L $log ]] || split_fail "the pinned scan log is missing"
+        [[ $(sha256sum "$log" | cut -d' ' -f1) == "$(sed -n 's/^log_sha256=//p' "$receipt" | head -1)" ]] \
+            || split_fail "the scan log changed since its receipt"
+        return 0
+    fi
     phase_scan
+    ids=$(split_require images_ids)
+    printf 'format=1\nsha=%s\nversion=%s\nimages_sha256=%s\nlog_sha256=%s\n' \
+        "$SHA" "$VER" "$(sha256sum "$ids" | cut -d' ' -f1)" \
+        "$(sha256sum "$(state_get log_scan)" | cut -d' ' -f1)" >"$receipt" \
+        || split_fail "cannot write the scan receipt"
+    split_store scan "$receipt"
     split_phase_set scan "done"
 }
 
@@ -459,9 +613,11 @@ split_phase_scan() {
 # и выпуск идёт обычным путём.
 split_phase_previous() {
     local tag dir out ids name digest pattern source have=0 ref id json='{}'
-    if [[ -f $(state_get evidence_images_previous) ]]; then
+    if [[ $(split_phase previous) == "done" ]]; then
         split_require images_previous >/dev/null
-        split_phase_set previous "done"
+        split_require previous_compose >/dev/null
+        split_require previous_updater_compose >/dev/null
+        split_require previous_sums >/dev/null
         return 0
     fi
     tag=$(state_get previous_tag)
@@ -470,18 +626,22 @@ split_phase_previous() {
     state_set log_previous "$dir/download.log"
     mkdir -p "$dir"
     : >"$dir/download.log"
-    gh release download "$tag" --repo "$GITHUB_REPO" --pattern compose.yaml --dir "$dir" >>"$dir/download.log" 2>&1 \
+    gh release download "$tag" --repo "$GITHUB_REPO" --pattern compose.yaml --dir "$dir" --clobber >>"$dir/download.log" 2>&1 \
         || split_fail "cannot download compose.yaml of $tag, see $dir/download.log"
     gh release view "$tag" --repo "$GITHUB_REPO" --json assets --jq '.assets[].name' >"$dir/assets.txt" 2>>"$dir/download.log" \
         || split_fail "cannot list the assets of $tag, see $dir/download.log"
     grep -qx 'compose.updater.yaml' "$dir/assets.txt" \
         || split_fail "the previous release $tag has no updater image; the split matrix cannot run, use the usual release path"
     have=1
-    gh release download "$tag" --repo "$GITHUB_REPO" --pattern compose.updater.yaml --dir "$dir" >>"$dir/download.log" 2>&1 \
+    gh release download "$tag" --repo "$GITHUB_REPO" --pattern compose.updater.yaml --dir "$dir" --clobber >>"$dir/download.log" 2>&1 \
         || split_fail "cannot download compose.updater.yaml of $tag"
-    gh release download "$tag" --repo "$GITHUB_REPO" --pattern SHA256SUMS --dir "$dir" >>"$dir/download.log" 2>&1 \
+    gh release download "$tag" --repo "$GITHUB_REPO" --pattern SHA256SUMS --dir "$dir" --clobber >>"$dir/download.log" 2>&1 \
         || split_fail "cannot download SHA256SUMS of $tag"
-    (cd "$dir" && grep -E ' [ *]compose(\.updater)?\.yaml$' SHA256SUMS | sha256sum -c -) >>"$dir/download.log" 2>&1 \
+    grep -q ' compose.yaml$' "$dir/SHA256SUMS" \
+        || split_fail "SHA256SUMS of $tag has no compose.yaml entry"
+    grep -q ' compose.updater.yaml$' "$dir/SHA256SUMS" \
+        || split_fail "SHA256SUMS of $tag has no compose.updater.yaml entry"
+    (cd "$dir" && grep -E ' compose(\.updater)?\.yaml$' SHA256SUMS | sha256sum -c -) >>"$dir/download.log" 2>&1 \
         || split_fail "the compose files of $tag do not verify against SHA256SUMS"
     DOCKER_ENDPOINT=$(docker_endpoint)
     PULL_CONFIG=$(mktemp -d "${TMPDIR:-/tmp}/canterlot-pull.XXXXXX") \
@@ -517,6 +677,11 @@ split_phase_previous() {
 
 split_phase_compat() {
     local out hash
+    if [[ $(split_phase compat) == "done" ]]; then
+        split_require compat >/dev/null
+        [[ $(state_get compat_sha256) =~ ^[0-9a-f]{64}$ ]] || split_fail "the pinned compat hash is missing"
+        return 0
+    fi
     if [[ -f $(state_get evidence_compat) ]]; then
         split_require compat >/dev/null
     else
@@ -537,6 +702,11 @@ split_phase_compat() {
 
 split_phase_stable() {
     local out hash
+    if [[ $(split_phase stable) == "done" ]]; then
+        split_require stable >/dev/null
+        [[ $(state_get stable_sha256) =~ ^[0-9a-f]{64}$ ]] || split_fail "the pinned stable hash is missing"
+        return 0
+    fi
     if [[ -f $(state_get evidence_stable) ]]; then
         split_require stable >/dev/null
     else
@@ -561,6 +731,12 @@ split_phase_input() {
     [[ -x $harness ]] || split_fail "$harness is missing or not executable"
     input=$(split_ev compose-input.json)
     state_set log_input "$STATE_DIR/compose-input-$VER.log"
+    if [[ $(split_phase input) == "done" ]]; then
+        split_require compose_input >/dev/null
+        split_require images_ids >/dev/null
+        split_require images_previous >/dev/null
+        return 0
+    fi
     if [[ -f $input ]]; then
         [[ ! -L $input ]] || split_fail "the existing compose input is a symlink"
         jq -e --arg sha "$SHA" --arg ver "$VER" --arg id "$PREPARE_ID" \
@@ -623,7 +799,7 @@ split_prebuild() {
     split_phase_input
     CURRENT_PHASE="done"
     [[ -n $(state_get previous_tag) ]] || state_set previous_tag "$PREVIOUS_TAG"
-    split_finish_record awaiting_compose 0 \
+    split_finish awaiting_compose 0 \
         "private preparation is complete; compose matrix has not run, nothing is tagged, pushed or published"
 }
 
@@ -640,25 +816,43 @@ split_job_args() {
 }
 
 split_verify_report() {
-    local input out harness mode
+    local input out mode existing tmp
     input=$(split_require compose_input)
-    harness=scripts/compose-e2e/runner.sh
-    out=$(split_ev verified.json)
     mode="all"
-    state_set log_verify "$STATE_DIR/verify-$VER.log"
     [[ -z $SPLIT_UPDATER_JOB ]] || mode="split"
-    rm -f -- "$out"
+    existing=$(split_ev verified.json)
+    if [[ -f $existing ]]; then
+        # Уже проверенный отчёт не заменяется: ни validate, ни stage не ходят в
+        # job-outputs повторно и не зависят от срока хранения задач.
+        split_require verified >/dev/null
+        [[ $(state_get compose_job) == "$SPLIT_FROM_JOB" \
+            && $(state_get compose_updater_job) == "$SPLIT_UPDATER_JOB" ]] \
+            || split_fail "another job pair is already pinned for this preparation"
+        verified_path=$(split_require verified) || exit 2
+        split_check_summary "$verified_path" "$mode"
+        return 0
+    fi
+    if [[ -n $(split_phase tag)$(split_phase push)$(split_phase push-images)$(split_phase stage-assets)$(split_phase payload)$(split_phase stage-installer) ]]; then
+        split_fail "stage already started; a new compose report is never accepted"
+    fi
+    tmp=$(split_ev "verified.new.$$")
+    rm -f -- "$tmp"
+    state_set log_verify "$STATE_DIR/verify-$VER.log"
     if [[ $mode == split ]]; then
-        bash "$harness" verify --input "$input" --from-job "$SPLIT_FROM_JOB" \
-            --updater-job "$SPLIT_UPDATER_JOB" --out "$out" >"$STATE_DIR/verify-$VER.log" 2>&1
+        bash scripts/compose-e2e/runner.sh verify --input "$input" --from-job "$SPLIT_FROM_JOB" \
+            --updater-job "$SPLIT_UPDATER_JOB" --out "$tmp" >"$STATE_DIR/verify-$VER.log" 2>&1
     else
-        bash "$harness" verify --input "$input" --from-job "$SPLIT_FROM_JOB" \
-            --out "$out" >"$STATE_DIR/verify-$VER.log" 2>&1
+        bash scripts/compose-e2e/runner.sh verify --input "$input" --from-job "$SPLIT_FROM_JOB" \
+            --out "$tmp" >"$STATE_DIR/verify-$VER.log" 2>&1
     fi || { tail -20 "$STATE_DIR/verify-$VER.log"; split_fail "compose runner verify refused the job outputs, see $STATE_DIR/verify-$VER.log"; }
-    [[ -f $out && ! -L $out ]] || split_fail "the verified summary is missing or is a symlink"
-    split_check_summary "$out" "$mode"
-    split_store verified "$out"
-    state_set compose_summary_sha256 "$(sha256sum "$out" | cut -d' ' -f1)"
+    [[ -f $tmp && ! -L $tmp ]] || split_fail "the verified summary is missing or is a symlink"
+    split_check_summary "$tmp" "$mode"
+    [[ ! -e $existing && ! -L $existing ]] || split_fail "a verified summary appeared while validating; it is not replaced"
+    mv -fT "$tmp" "$existing" || split_fail "cannot install the verified summary"
+    split_store verified "$existing"
+    state_set_many compose_job "$SPLIT_FROM_JOB" compose_updater_job "$SPLIT_UPDATER_JOB" \
+        compose_summary_sha256 "$(sha256sum "$existing" | cut -d' ' -f1)" \
+        || split_fail "cannot bind the verified summary to its jobs"
 }
 
 split_check_summary() {
@@ -703,6 +897,13 @@ split_validate() {
     [[ -f $STATE ]] || split_refuse "no preparation state $STATE; run prebuild first"
     split_require_mode
     [[ $(state_get sha) == "$SHA" ]] || split_refuse "the saved preparation is for another commit"
+    case "$(state_get last_status)" in
+        prepared | done) split_refuse "the preparation is already $(state_get last_status); validate only runs before stage" ;;
+    esac
+    if [[ -n $(split_phase tag)$(split_phase push)$(split_phase push-images)$(split_phase stage-assets)$(split_phase payload)$(split_phase stage-installer) ]]; then
+        split_refuse "stage already started; validate never runs after a public step"
+    fi
+    split_check_checkout
     split_check_gate
     split_require images_ids >/dev/null
     split_require images_previous >/dev/null
@@ -715,23 +916,43 @@ split_validate() {
     CURRENT_PHASE=report
     split_verify_report
     split_phase_set report "done"
-    split_finish_record awaiting_compose 0 \
+    split_finish awaiting_compose 0 \
         "verified compose report for jobs $SPLIT_FROM_JOB${SPLIT_UPDATER_JOB:+/$SPLIT_UPDATER_JOB}; nothing is tagged, pushed or changed"
 }
 
 # --- stage --------------------------------------------------------------------------
 
 split_tag_signed() {
-    git tag -s "$TAG" -m "Версия $VER" >/dev/null 2>&1 || split_fail "git tag -s $TAG failed"
+    git tag -s "$TAG" "$SHA" -m "Версия $VER" >/dev/null 2>&1 || split_fail "git tag -s $TAG $SHA failed"
+}
+
+split_tag_local_absent() {
+    ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1 \
+        || split_fail "the local tag $TAG already exists; a foreign tag is never adopted"
+}
+
+split_tag_remote_absent() {
+    local refs
+    refs=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}") \
+        || split_fail "cannot read the remote tag $TAG"
+    [[ -z $refs ]] || split_fail "the remote tag $TAG already exists; a foreign tag is never adopted"
 }
 
 split_verify_tag() {
-    local type commit
+    local type commit oid subject pinned
     type=$(git cat-file -t "refs/tags/$TAG" 2>/dev/null) || split_fail "tag $TAG is missing"
     [[ $type == tag ]] || split_fail "tag $TAG is not an annotated tag object"
     commit=$(git rev-parse "$TAG^{commit}") || split_fail "cannot peel tag $TAG"
     [[ $commit == "$SHA" ]] || split_fail "tag $TAG points to $commit, not $SHA"
     git tag -v "$TAG" >/dev/null 2>&1 || split_fail "tag $TAG has no valid signature; a signed tag is required"
+    subject=$(git tag -l --format='%(contents:subject)' "$TAG") \
+        || split_fail "cannot read the tag subject of $TAG"
+    [[ $subject == "Версия $VER" ]] || split_fail "tag $TAG has an unexpected subject: $subject"
+    oid=$(git rev-parse "refs/tags/$TAG")
+    [[ $oid =~ ^[0-9a-f]{40}$ ]] || split_fail "cannot read the tag object id of $TAG"
+    pinned=$(state_get tag_object)
+    [[ -z $pinned || $pinned == "$oid" ]] \
+        || split_fail "tag $TAG object $oid is not the pinned $pinned"
 }
 
 split_tag_intent() {
@@ -740,11 +961,17 @@ split_tag_intent() {
     if [[ -f $file ]]; then
         split_require tag_intent >/dev/null
         grep -qx "sha=$SHA" "$file" && grep -qx "tag=$TAG" "$file" \
-            || split_fail "the tag intent names another commit or tag"
+            && grep -qx "version=$VER" "$file" && grep -qx "preparation_id=$PREPARE_ID" "$file" \
+            || split_fail "the tag intent names another commit, tag or preparation"
         return 0
     fi
     tmp="$file.tmp.$$"
-    printf 'format=1\ntag=%s\nsha=%s\nversion=%s\npreparation_id=%s\n' "$TAG" "$SHA" "$VER" "$PREPARE_ID" >"$tmp" \
+    printf 'format=1
+tag=%s
+sha=%s
+version=%s
+preparation_id=%s
+' "$TAG" "$SHA" "$VER" "$PREPARE_ID" >"$tmp" \
         || split_fail "cannot write the tag intent"
     if ! (set -C; : >"$file") 2>/dev/null; then
         rm -f "$tmp"
@@ -754,23 +981,98 @@ split_tag_intent() {
     split_store tag_intent "$file"
 }
 
-split_remote_sha() {
+split_remote_facts() {
     local refs
     refs=$(git ls-remote origin "refs/heads/main" "refs/tags/$TAG" "refs/tags/$TAG^{}") || return 1
-    grep -qx "$SHA	refs/heads/main" <<<"$refs" && grep -qx "$SHA	refs/tags/$TAG^{}" <<<"$refs"
+    printf '%s\n' "$refs"
+}
+
+split_remote_pinned() {
+    local refs oid main tag peeled
+    refs=$(split_remote_facts) || return 1
+    oid=$(state_get tag_object)
+    main=$(awk '$2 == "refs/heads/main" {print $1}' <<<"$refs")
+    tag=$(awk -v r="refs/tags/$TAG" '$2 == r {print $1}' <<<"$refs")
+    peeled=$(awk -v r="refs/tags/$TAG^{}" '$2 == r {print $1}' <<<"$refs")
+    [[ $main == "$SHA" && $tag == "$oid" && $peeled == "$SHA" ]]
+}
+
+split_phase_tag() {
+    local oid file
+    if [[ $(split_phase tag) == "done" ]]; then
+        split_require tag_intent >/dev/null
+        split_verify_tag
+        oid=$(state_get tag_object)
+        [[ -n $oid ]] || split_fail "the tag object id is not pinned"
+        return 0
+    fi
+    split_check_checkout
+    split_check_publication
+    split_check_gate
+    file=$(split_ev tag-intent)
+    if [[ ! -f $file ]]; then
+        split_tag_local_absent
+        split_tag_remote_absent
+    fi
+    split_tag_intent
+    if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+        split_tag_signed
+    fi
+    split_verify_tag
+    oid=$(git rev-parse "refs/tags/$TAG")
+    state_set_many tag_object "$oid" || split_fail "cannot pin the tag object"
+    printf 'format=1\ntag=%s\nsha=%s\ntag_object=%s\n' "$TAG" "$SHA" "$oid" >"$(split_ev tag-object)" \
+        || split_fail "cannot write the tag object evidence"
+    split_store tag_object "$(split_ev tag-object)"
+    split_phase_set tag "done"
+}
+
+split_phase_push() {
+    local refs oid main tag peeled
+    split_check_checkout
+    split_check_gate
+    oid=$(state_get tag_object)
+    [[ $oid =~ ^[0-9a-f]{40}$ ]] || split_fail "no pinned tag object"
+    [[ $(git rev-parse "refs/tags/$TAG") == "$oid" ]] || split_fail "the local tag object moved from $oid"
+    if [[ $(split_phase push) == "done" ]]; then
+        split_remote_pinned || split_fail "origin no longer shows the pinned main, tag object and commit"
+        return 0
+    fi
+    refs=$(split_remote_facts) || split_fail "cannot read origin"
+    main=$(awk '$2 == "refs/heads/main" {print $1}' <<<"$refs")
+    tag=$(awk -v r="refs/tags/$TAG" '$2 == r {print $1}' <<<"$refs")
+    peeled=$(awk -v r="refs/tags/$TAG^{}" '$2 == r {print $1}' <<<"$refs")
+    [[ -z $tag || $tag == "$oid" ]] \
+        || split_fail "the remote tag $TAG is $tag, not the pinned $oid; it is never overwritten"
+    [[ -z $peeled || $peeled == "$SHA" ]] \
+        || split_fail "the remote tag $TAG peels to $peeled, not $SHA"
+    if [[ $main == "$SHA" && $tag == "$oid" && $peeled == "$SHA" ]]; then
+        log "origin already has main and $TAG at $SHA12"
+    else
+        # Явные объекты: main пиннится SHA, тег — его собственным OID. Оба ref
+        # обновляются одной атомарной операцией; не fast-forward main отвергается.
+        git push --atomic origin "$SHA:refs/heads/main" "$oid:refs/tags/$TAG" \
+            || split_fail "git push --atomic of the pinned main and tag object failed"
+        split_remote_pinned || split_fail "origin does not show the pinned main, tag object and commit after the push"
+    fi
+    split_phase_set push "done"
 }
 
 split_phase_proof() {
-    [[ $(split_phase proof) == "done" ]] && { split_require verified >/dev/null; return 0; }
     split_require images_ids >/dev/null
     split_require images_previous >/dev/null
     split_job_args
-    split_verify_report
+    [[ $(state_get compose_job) == "$SPLIT_FROM_JOB" \
+        && $(state_get compose_updater_job) == "$SPLIT_UPDATER_JOB" ]] \
+        || split_fail "the requested job pair differs from the verified preparation"
+    split_require verified >/dev/null
+    verified_path=$(split_require verified) || exit 2
+    split_check_summary "$verified_path" "$([[ -z $SPLIT_UPDATER_JOB ]] && echo all || echo split)"
     split_phase_set proof "done"
 }
 
 split_phase_recheck() {
-    local out
+    local out name id latest
     # Стабильный снимок допустим на stage и не перезаписывается: он проверяет,
     # что хост с подготовки не изменился. Повтор stage тоже сверяет хост.
     out=$(split_ev stable-stage.facts)
@@ -780,15 +1082,20 @@ split_phase_recheck() {
         || { tail -20 "$out"; split_fail "the stable snapshot changed or cannot be rechecked, see $out"; }
     [[ $(sed -n 's/^stable_sha256=//p' "$out" | head -1) == "$(state_get stable_sha256)" ]] \
         || split_fail "the stable snapshot changed since prebuild; repeat the preparation"
+    # Прежний опубликованный compose-тег пересчитывается до первого публичного шага:
+    # пока шла E2E, мог выйти следующий выпуск.
+    latest=$(previous_compose_tag) || split_fail "cannot re-evaluate the previous published release"
+    [[ $latest == "$(state_get previous_tag)" ]] \
+        || split_fail "the previous published compose release moved from $(state_get previous_tag) to $latest; repeat the preparation"
     # Отпечаток прежнего опубликованного выпуска: те же файлы и та же SHA256SUMS.
     out=$(split_ev previous-stage)
     rm -rf -- "$out"
     mkdir -p "$out"
-    gh release download "$(state_get previous_tag)" --repo "$GITHUB_REPO" --pattern compose.yaml --dir "$out" \
+    gh release download "$(state_get previous_tag)" --repo "$GITHUB_REPO" --pattern compose.yaml --dir "$out" --clobber \
         >"$out/download.log" 2>&1 || split_fail "the previous release files cannot be downloaded again"
-    gh release download "$(state_get previous_tag)" --repo "$GITHUB_REPO" --pattern compose.updater.yaml --dir "$out" \
+    gh release download "$(state_get previous_tag)" --repo "$GITHUB_REPO" --pattern compose.updater.yaml --dir "$out" --clobber \
         >>"$out/download.log" 2>&1 || split_fail "the previous updater compose cannot be downloaded again"
-    gh release download "$(state_get previous_tag)" --repo "$GITHUB_REPO" --pattern SHA256SUMS --dir "$out" \
+    gh release download "$(state_get previous_tag)" --repo "$GITHUB_REPO" --pattern SHA256SUMS --dir "$out" --clobber \
         >>"$out/download.log" 2>&1 || split_fail "the previous SHA256SUMS cannot be downloaded again"
     cmp -s "$out/compose.yaml" "$(split_require previous_compose)" \
         || split_fail "the previous release compose.yaml changed since prebuild"
@@ -796,52 +1103,59 @@ split_phase_recheck() {
         || split_fail "the previous release compose.updater.yaml changed since prebuild"
     cmp -s "$out/SHA256SUMS" "$(split_require previous_sums)" \
         || split_fail "the previous release SHA256SUMS changed since prebuild"
-    local name id
+    grep -q ' compose.yaml$' "$out/SHA256SUMS" \
+        || split_fail "the previous SHA256SUMS has no compose.yaml entry"
+    grep -q ' compose.updater.yaml$' "$out/SHA256SUMS" \
+        || split_fail "the previous SHA256SUMS has no compose.updater.yaml entry"
+    (cd "$out" && grep -E ' compose(\.updater)?\.yaml$' SHA256SUMS | sha256sum -c -) >>"$out/download.log" 2>&1 \
+        || split_fail "the previous compose files do not verify against SHA256SUMS"
+    if [[ -e $(split_ev dist-before-assets) ]]; then
+        # Незаконченный обмен stage-assets: раскладку проверяет и восстанавливает
+        # сама фаза, не удаляя ни одну из копий.
+        log "a private stage-assets backup exists; the dist layout is checked by the stage-assets phase"
+    else
+        split_inventory "$DIST_ROOT/$SHA12" "$STATE_DIR/dist-recheck.sha256"
+        if [[ $(split_phase stage-assets) == "done" ]]; then
+            cmp -s "$STATE_DIR/dist-recheck.sha256" "$(split_require final_dist_inventory)" \
+                || split_fail "the final dist differs from the pinned stage-assets inventory"
+        else
+            cmp -s "$STATE_DIR/dist-recheck.sha256" "$(split_require dist_original)" \
+                || split_fail "the candidate dist differs from the pinned original before the public step"
+        fi
+    fi
+    local name id ids prev
+    ids=$(split_require images_ids) || exit 2
+    prev=$(split_require images_previous) || exit 2
     while IFS= read -r name; do
-        id=$(jq -r --arg n "$name" '.[$n].id // empty' "$(split_require images_ids)") || id=""
+        id=$(jq -r --arg n "$name" '.[$n].id // empty' "$ids") || id=""
         [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] || split_fail "the candidate image $name has no pinned id"
         docker image inspect "$id" >/dev/null 2>&1 || split_fail "the candidate image $name ($id) is no longer local"
-    done < <(jq -r 'keys[]' "$(split_require images_ids)")
+    done < <(jq -r 'keys[]' "$ids")
     while IFS= read -r name; do
-        id=$(jq -r --arg n "$name" '.[$n].id // empty' "$(split_require images_previous)") || id=""
+        id=$(jq -r --arg n "$name" '.[$n].id // empty' "$prev") || id=""
         [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] || split_fail "the previous image $name has no pinned id"
         docker image inspect "$id" >/dev/null 2>&1 || split_fail "the previous image $name ($id) is no longer local"
-    done < <(jq -r 'keys[] | select(. != "_updater")' "$(split_require images_previous)")
+    done < <(jq -r 'keys[] | select(. != "_updater")' "$prev")
+    split_check_image_ids "$ids" candidate
     split_phase_set recheck "done"
 }
 
-split_phase_tag() {
-    local st
-    st=$(split_phase tag)
-    if [[ $st == "done" ]]; then split_verify_tag; return 0; fi
-    split_tag_intent
-    if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-        split_verify_tag
-    else
-        split_tag_signed
-        split_verify_tag
-    fi
-    split_phase_set tag "done"
+split_check_image_ids() {
+    local file=$1 kind=$2 name id evid
+    while IFS= read -r name; do
+        id=$(state_get "image_${name}_id")
+        evid=$(jq -r --arg n "$name" '.[$n].id // empty' "$file") || evid=""
+        [[ $id =~ ^sha256:[0-9a-f]{64}$ && $id == "$evid" ]] \
+            || split_fail "the $kind image $name id $id is not the pinned checked id $evid"
+    done < <(jq -r 'keys[] | select(. != "_updater")' "$file")
 }
 
-split_phase_push() {
-    if [[ $(split_phase push) == "done" ]]; then
-        split_remote_sha || split_fail "origin no longer shows main and $TAG at $SHA"
-        return 0
-    fi
-    split_tag_intent
-    if split_remote_sha; then
-        log "origin already has main and $TAG at $SHA12"
-    else
-        git push --atomic origin "refs/heads/main:refs/heads/main" "refs/tags/$TAG:refs/tags/$TAG" \
-            || split_fail "git push --atomic of main and $TAG failed"
-        split_remote_sha || split_fail "origin does not show main and $TAG at $SHA after the push"
-    fi
-    split_phase_set push "done"
-}
 
 split_phase_push_images() {
     local out
+    split_check_checkout
+    split_check_gate
+    split_check_publication
     if [[ $(split_phase push-images) == "done" ]]; then
         split_require images_final >/dev/null
         split_verify_registries
@@ -863,10 +1177,53 @@ split_verify_registries() {
     alog=$(split_ev anonymous-pull.log)
     : >"$alog"
     require_anonymous_pull "$alog" "$(speech_model_default)"
+    # Учётные данные живут только до конца реестровых проверок: PBS, перезапуск
+    # хаба и воркера не должны видеть временный вход на диске.
+    registry_close
+}
+
+# Точный белый список изменений stage-assets: только штатные compose-файлы,
+# env.example, обе суммы и inventory. Любое иное добавление, удаление или
+# изменение файла — отказ, а не «новая сумма».
+split_assert_stage_assets() {
+    local original=$1 final=$2 dir=$3 path kind rest
+    while read -r path kind rest; do
+        [[ -n $path ]] || continue
+        case "$path" in
+            ./publish/compose.yaml | ./publish/compose.grpc.yaml | ./publish/compose.sandbox.yaml | \
+                ./publish/compose.updater.yaml | ./publish/env.example | ./publish/SHA256SUMS | \
+                ./SHA256SUMS | ./assets.inventory) ;;
+            *) split_fail "stage-assets changed an unexpected path $path ($kind)" ;;
+        esac
+    done < <(awk 'NR==FNR { old[$2]=$1; next }
+        { new[$2]=$1 }
+        END {
+            for (p in old) {
+                if (!(p in new)) print p " removed"
+                else if (old[p] != new[p]) print p " changed"
+            }
+            for (p in new) if (!(p in old)) print p " added"
+        }' "$original" "$final")
+    [[ -f "$dir/assets.inventory" ]] || split_fail "the final dist has no assets.inventory"
+    [[ $(wc -l <"$dir/assets.inventory") == "12" ]] \
+        || split_fail "the final dist inventory does not list exactly 12 files"
+    [[ $(find "$dir/publish" -mindepth 1 -maxdepth 1 -type f | wc -l) == "12" ]] \
+        || split_fail "the final dist publish directory does not hold exactly 12 files"
+    (cd "$dir" && sha256sum --quiet -c SHA256SUMS) \
+        || split_fail "the final dist does not verify against its SHA256SUMS"
+    grep -qx "source=$SHA" "$dir/RELEASE" || split_fail "the final dist RELEASE does not name $SHA"
+    grep -qx 'format=1' "$dir/EXPECT" || split_fail "the final dist EXPECT has no format=1"
+}
+
+split_same_fs() {
+    local a b ma mb
+    ma=$(stat -c %d "$1") || split_fail "cannot stat $1"
+    mb=$(stat -c %d "$2") || split_fail "cannot stat $2"
+    [[ $ma == "$mb" ]] || split_fail "dist and private scratch are on different file systems; atomic rename is not possible"
 }
 
 split_phase_stage_assets() {
-    local src work backup inv
+    local src work backup inv now
     if [[ $(split_phase stage-assets) == "done" ]]; then
         split_require final_dist_inventory >/dev/null
         split_inventory "$DIST_ROOT/$SHA12" "$STATE_DIR/dist-check.sha256"
@@ -877,13 +1234,39 @@ split_phase_stage_assets() {
     src="$DIST_ROOT/$SHA12"
     work=$(split_ev dist-stage-assets)
     backup=$(split_ev dist-before-assets)
-    # Прерывание между двумя rename: исходный каталог лежит в приватной резервной
-    # копии. Незаконченная или уже подменённая копия источником не становится:
-    # возвращаем исходный dist и повторяем stage-assets с начала.
-    if [[ -d $backup ]]; then
-        rm -rf -- "$src"
-        mv "$backup" "$src" || split_fail "cannot restore the candidate dist from $backup"
+    # Прерывание после первого rename: исходный dist лежит в приватной резервной
+    # копии. Никогда не удаляем ни одну из копий: либо доказуемо возвращаем
+    # исходную, либо принимаем только полный финальный dist по белому списку,
+    # иначе останавливаемся на неоднозначной раскладке.
+    if [[ -e $backup || -L $backup ]]; then
+        [[ -d $backup && ! -L $backup ]] || split_fail "the private backup $backup is not a directory; nothing is deleted"
+        split_inventory "$backup" "$STATE_DIR/backup-inv.sha256"
+        cmp -s "$STATE_DIR/backup-inv.sha256" "$(split_require dist_original)" \
+            || split_fail "the private backup is not the pinned original dist; nothing is deleted"
+        if [[ ! -e $src && ! -L $src ]]; then
+            split_same_fs "$(dirname "$src")" "$(dirname "$backup")"
+            mv -fT "$backup" "$src" || split_fail "cannot restore the pinned original dist"
+            log "restored the pinned original dist after an interrupted stage-assets"
+        else
+            split_inventory "$src" "$STATE_DIR/src-inv.sha256"
+            if cmp -s "$STATE_DIR/src-inv.sha256" "$(split_require dist_original)"; then
+                split_fail "both the original dist and its backup exist; the layout is ambiguous and nothing is deleted"
+            fi
+                    original=$(split_require dist_original) || exit 2
+            if ! split_assert_stage_assets "$original" "$STATE_DIR/src-inv.sha256" "$src"; then
+                split_fail "the interrupted final dist is not the exact stage-assets result; nothing is deleted"
+            fi
+            inv=$(split_ev final-dist.sha256)
+            cp "$STATE_DIR/src-inv.sha256" "$inv" || split_fail "cannot record the recovered final dist inventory"
+            split_store final_dist_inventory "$inv"
+            split_phase_set stage-assets "done"
+            log "accepted the complete final dist left by an interrupted stage-assets"
+            return 0
+        fi
     fi
+    [[ -d $src && ! -L $src ]] || split_fail "the candidate dist $src is missing or is a symlink"
+    # work — только приватная новая копия под split-каталогом.
+    case "$work" in "$(split_dir)"/dist-stage-assets) ;; *) split_fail "unsafe private scratch path $work" ;; esac
     rm -rf -- "$work"
     cp -a "$src" "$work" || split_fail "cannot copy the candidate dist for stage-assets"
     # release-assets меняет только штатные compose-файлы и суммы; исходный dist
@@ -891,18 +1274,23 @@ split_phase_stage_assets() {
     bash scripts/compose/release-assets.sh --dist "$work" --images "$(split_require images_final)" --version "$VER" \
         >"$STATE_DIR/stage-assets-$VER.log" 2>&1 \
         || { tail -20 "$STATE_DIR/stage-assets-$VER.log"; split_fail "scripts/compose/release-assets.sh failed on the private copy"; }
+    split_inventory "$work" "$STATE_DIR/work-inv.sha256"
+    original=$(split_require dist_original) || exit 2
+    split_assert_stage_assets "$original" "$STATE_DIR/work-inv.sha256" "$work"
     split_inventory "$src" "$STATE_DIR/dist-now.sha256"
     cmp -s "$STATE_DIR/dist-now.sha256" "$(split_require dist_original)" \
         || split_fail "the candidate dist changed before the atomic placement; nothing is replaced"
-    rm -rf -- "$backup"
-    mv "$src" "$backup" || split_fail "cannot move the candidate dist aside"
-    if ! mv "$work" "$src"; then
-        mv "$backup" "$src" 2>/dev/null || true
+    [[ ! -e $backup && ! -L $backup ]] || split_fail "a private backup already exists; the layout is ambiguous"
+    split_same_fs "$(dirname "$src")" "$(dirname "$work")"
+    mv -fT "$src" "$backup" || split_fail "cannot move the candidate dist aside"
+    if ! mv -fT "$work" "$src"; then
+        mv -fT "$backup" "$src" 2>/dev/null || true
         split_fail "cannot place the final dist; the candidate was restored"
     fi
-    dist_ok || split_fail "the final dist does not verify (SHA256SUMS, RELEASE, EXPECT)"
     inv=$(split_ev final-dist.sha256)
     split_inventory "$src" "$inv"
+    original=$(split_require dist_original) || exit 2
+    split_assert_stage_assets "$original" "$inv" "$src"
     split_store final_dist_inventory "$inv"
     split_phase_set stage-assets "done"
 }
@@ -922,6 +1310,7 @@ split_phase_payload() {
     [[ $hash =~ ^[0-9a-f]{64}$ ]] || split_fail "stable-payload reported no preflight_sha256"
     state_set preflight_sha256 "$hash"
     split_store preflight "$out"
+    split_verify_preflight_files
     split_phase_set payload "done"
 }
 
@@ -936,6 +1325,7 @@ split_phase_stage_installer() {
     dir=$(sed -n 's/^stage_dir=//p' "$out" | head -1)
     [[ -n $dir ]] || split_fail "installer.sh stage named no staging directory"
     state_set_many stage_dir "$dir" staged yes
+    split_verify_preflight_files
     split_store stage "$out"
     split_phase_set stage-installer "done"
 }
@@ -944,11 +1334,16 @@ split_stage() {
     SPLIT_FAIL_STATUS=stage_failed
     SPLIT_FAIL_CODE=1
     [[ $(state_get last_status) != "done" ]] || split_refuse "the release is already activated; stage never runs again"
-    if [[ -n $(split_phase window)$(split_phase hub-update)$(split_phase worker-update) ]]; then
+    if [[ -n $(split_phase window)$(split_legacy_phase hub-update)$(split_legacy_phase worker-update) ]]; then
         split_refuse "activation already started; stage never runs again"
     fi
     split_require_mode
     [[ $(state_get sha) == "$SHA" ]] || split_refuse "the saved preparation is for another commit"
+    split_origin
+    split_check_checkout
+    split_check_dist_root
+    split_check_publication
+    split_check_registry_login
     split_check_gate
     split_require compose_input >/dev/null
     split_require verified >/dev/null
@@ -969,21 +1364,74 @@ split_stage() {
     split_phase_tag
     CURRENT_PHASE=push
     split_phase_push
-    CURRENT_PHASE=push-images
+    CURRENT_PHASE="push-images"
     split_phase_push_images
-    CURRENT_PHASE=stage-assets
+    CURRENT_PHASE="stage-assets"
     split_phase_stage_assets
     CURRENT_PHASE=payload
     split_phase_payload
-    CURRENT_PHASE=stage-installer
+    CURRENT_PHASE="stage-installer"
     split_phase_stage_installer
     CURRENT_PHASE="done"
     state_set prepared_marker yes
-    split_finish_record prepared 0 \
+    split_finish prepared 0 \
         "tag $TAG and versioned images are published, the 12 payload files are staged on the hub; the installation is not switched and nothing is released"
 }
 
 # --- activate -----------------------------------------------------------------------
+
+# Внешние пины установщика проверяются по самим файлам, а не только по
+# stdout-квитанции: подмена preflight.facts или window.* не должна пережить
+# повтор activate.
+split_fact() { sed -n "s/^$2=//p" "$1" 2>/dev/null | sed -n 1p; }
+
+split_verify_preflight_files() {
+    local receipt sf hash stable compat manifest stage
+    receipt=$(split_require preflight)
+    hash=$(state_get preflight_sha256)
+    sf="${INSTALLER_SESSION}/preflight.facts"
+    [[ -f $sf && ! -L $sf ]] || split_fail "the preflight facts ${sf} are missing"
+    [[ $(sha256sum "$sf" | cut -d' ' -f1) == "$hash" ]] \
+        || split_fail "the preflight facts differ from the pinned preflight_sha256"
+    [[ $(sed -n 's/^preflight_sha256=//p' "$receipt" | head -1) == "$hash" ]] \
+        || split_fail "the preflight receipt does not name the pinned facts hash"
+    stable=$(split_fact "$sf" stable_sha256)
+    compat=$(split_fact "$sf" compat_sha256)
+    [[ $stable == "$(state_get stable_sha256)" && $compat == "$(state_get compat_sha256)" ]] \
+        || split_fail "the preflight facts do not bind the pinned stable/compat evidence"
+    manifest=$(split_fact "$sf" payload_manifest_sha256)
+    [[ $manifest =~ ^[0-9a-f]{64}$ ]] || split_fail "the preflight facts have no payload manifest hash"
+    stage=$(split_fact "$sf" stage_dir)
+    [[ -n $stage ]] || split_fail "the preflight facts name no staging directory"
+    if [[ -n $(state_get stage_dir) && $stage != "$(state_get stage_dir)" ]]; then
+        split_fail "the preflight staging directory differs from the pinned one"
+    fi
+}
+
+split_verify_window_files() {
+    local receipt facts manifest baseline hash name expected
+    receipt=$(split_require window)
+    facts=$(sed -n 's/^window_facts=//p' "$receipt" | head -1)
+    manifest=$(sed -n 's/^window_manifest=//p' "$receipt" | head -1)
+    baseline=$(sed -n 's/^baseline_sha256=//p' "$receipt" | head -1)
+    hash=$(sed -n 's/^window_sha256=//p' "$receipt" | head -1)
+    [[ -n $facts && -f $facts && ! -L $facts ]] || split_fail "the window facts are missing or are a symlink"
+    [[ -n $manifest && -f $manifest && ! -L $manifest ]] || split_fail "the window manifest is missing or is a symlink"
+    [[ $(sha256sum "$facts" | cut -d' ' -f1) == "$hash" ]] || split_fail "the window facts differ from window_sha256"
+    [[ $(sha256sum "$manifest" | cut -d' ' -f1) == "$baseline" ]] || split_fail "the window manifest differs from baseline_sha256"
+    [[ $(split_fact "$facts" baseline_sha256) == "$baseline" ]] \
+        || split_fail "the window facts do not name the pinned baseline"
+    [[ $(split_fact "$facts" preflight_sha256) == "$(state_get preflight_sha256)" ]] \
+        || split_fail "the window does not describe the pinned preflight"
+    [[ $(wc -l <"$manifest") == "7" ]] || split_fail "the window manifest does not list 7 baseline files"
+    for name in stable.facts preflight.facts spec-compat.facts identity.facts hub-baseline.json worker-baseline.json worker-executions.json; do
+        expected=$(awk -v n="$name" '$2 == n {print $1}' "$manifest")
+        [[ $expected =~ ^[0-9a-f]{64}$ && -f "${INSTALLER_SESSION}/${name}" && ! -L "${INSTALLER_SESSION}/${name}" ]] \
+            || split_fail "the window baseline file ${name} is missing from the manifest"
+        [[ $(sha256sum "${INSTALLER_SESSION}/${name}" | cut -d' ' -f1) == "$expected" ]] \
+            || split_fail "the window baseline file ${name} changed since the window"
+    done
+}
 
 split_phase_window() {
     local out hash baseline prior
@@ -991,10 +1439,11 @@ split_phase_window() {
     # законно изменились, а закреплённый снимок исполнений нельзя подменять. До
     # первого dispatch (или после отказа до него) окно перепроверяется заново.
     if [[ $(split_phase window) == "done" ]] \
-        && [[ -n $(split_phase hub-update)$(split_phase worker-update) ]]; then
+        && [[ -n $(split_legacy_phase hub-update)$(split_legacy_phase worker-update) ]]; then
         split_require window >/dev/null
         [[ $(state_get window_sha256) =~ ^[0-9a-f]{64}$ ]] \
             || split_fail "the pinned window hash is missing; the baseline is not replaced"
+        split_verify_window_files
         return 0
     fi
     out=$(split_ev window.facts)
@@ -1016,6 +1465,7 @@ split_phase_window() {
         || split_fail "window does not describe the pinned preflight facts"
     state_set_many window_sha256 "$hash" baseline_sha256 "$baseline"
     split_store window "$out"
+    split_verify_window_files
     split_phase_set window "done"
 }
 
@@ -1027,15 +1477,16 @@ split_phase_activate_prechecks() {
     cmp -s "$STATE_DIR/dist-activate.sha256" "$(split_require final_dist_inventory)" \
         || split_fail "the final dist changed since stage"
     split_verify_tag
-    split_remote_sha || split_fail "origin does not show main and $TAG at $SHA"
+    split_remote_pinned || split_fail "origin does not show the pinned main, tag object and commit"
     split_verify_registries
-    local name id
+    local name id final
+    final=$(split_require images_final) || exit 2
     while IFS= read -r name; do
-        id=$(jq -r --arg n "$name" '.[$n].id // empty' "$(split_require images_final)") || id=""
+        id=$(jq -r --arg n "$name" '.[$n].id // empty' "$final") || id=""
         [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] || split_fail "the final image $name has no pinned id"
         docker image inspect "$id" >/dev/null 2>&1 \
             || split_fail "the final image $name ($id) is no longer local; a rebuild would get another id"
-    done < <(jq -r 'keys[]' "$(split_require images_final)")
+    done < <(jq -r 'keys[]' "$final")
     split_installer verify --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
         --session "$INSTALLER_SESSION" >"$STATE_DIR/verify-payload-$VER.log" 2>&1 \
         || { tail -20 "$STATE_DIR/verify-payload-$VER.log"; split_fail "the pinned payload no longer verifies"; }
@@ -1045,6 +1496,11 @@ split_phase_activate_prechecks() {
 split_activate() {
     SPLIT_FAIL_STATUS=activate_failed
     SPLIT_FAIL_CODE=1
+    if [[ $(phase_status publish) == "done" ]]; then PUBLISHED=yes; fi
+    if [[ $(state_get last_status) == "done" ]]; then
+        split_require verified >/dev/null
+        split_finish "done" 0 "the activation is already complete; no window, update, publication or promotion is repeated"
+    fi
     split_require_mode
     [[ $(state_get sha) == "$SHA" ]] || split_refuse "the saved preparation is for another commit"
     [[ $(state_get prepared_marker) == yes ]] || split_refuse "the preparation is not prepared; run stage first"
@@ -1055,30 +1511,49 @@ split_activate() {
     split_require final_dist_inventory >/dev/null
     split_require preflight >/dev/null
     split_require stage >/dev/null
+    split_verify_preflight_files
     split_origin
+    split_check_checkout
+    split_check_publication
     PHASES=(window activate-prechecks hub-update worker-update proxy publish promote journal)
-    SPLIT_ACTIVATE_EPOCH=$SECONDS
+    SPLIT_ACTIVATE_EPOCH=$SPLIT_ENTER_EPOCH
     CURRENT_PHASE=window
     split_phase_window
-    CURRENT_PHASE=activate-prechecks
+    CURRENT_PHASE="activate-prechecks"
     split_phase_activate_prechecks
     # Перед переключением не строится и не проверяется ни один образ: только
     # повторные проверки живого хоста и затем существующие операции установщика.
-    CURRENT_PHASE=hub-update
+    CURRENT_PHASE="hub-update"
     phase_hub_update
-    CURRENT_PHASE=worker-update
+    CURRENT_PHASE="worker-update"
     phase_worker_update
     CURRENT_PHASE=proxy
-    phase_proxy
+    if [[ $(phase_status proxy) == "done" ]]; then
+        PROXY_CHECK=pass
+        log "phase proxy: already done"
+    else
+        phase_proxy
+    fi
     state_set timing_worker_s "$(split_elapsed "$SPLIT_ACTIVATE_EPOCH")"
+    split_check_checkout
+    split_check_publication
     CURRENT_PHASE=publish
-    phase_publish
+    if [[ $(phase_status publish) == "done" ]]; then
+        PUBLISHED=yes
+        log "phase publish: already done"
+    else
+        phase_publish
+    fi
     state_set timing_publish_s "$(split_elapsed "$SPLIT_ACTIVATE_EPOCH")"
     CURRENT_PHASE=promote
-    phase_promote
+    if [[ $(phase_status promote) != "done" ]]; then
+        phase_promote
+    else
+        log "phase promote: already done"
+    fi
     CURRENT_PHASE=journal
     state_set timing_total_s "$(split_elapsed "$SPLIT_ACTIVATE_EPOCH")"
-    split_finish_record "done" 0 \
+    split_finish "done" 0 \
         "hub and worker on $VER, check-proxy passed, $TAG published, compose images $VER are latest; measured total $(state_get timing_total_s) s, publication at $(state_get timing_publish_s) s, worker+proxy at $(state_get timing_worker_s) s (a measurement, not a cutoff)"
 }
 
@@ -1090,6 +1565,7 @@ split_enter() {
     local cmd=$1
     SPLIT=1
     SPLIT_CMD=$cmd
+    SPLIT_MUTATED=0
     TAG="v$VER"
     STATE="$STATE_DIR/release-$VER.state"
     RESULT="$STATE_DIR/release-$VER.result"
@@ -1098,6 +1574,7 @@ split_enter() {
     SPLIT_DIR=$(split_dir)
     STARTED_AT=$(ts)
     SPLIT_STARTED_EPOCH=$SECONDS
+    SPLIT_ENTER_EPOCH=$SECONDS
     mkdir -p "$STATE_DIR" "$SPLIT_DIR"
     exec > >(trap '' INT TERM HUP; exec tee -a --output-error=warn "$LOG") 2>&1
     TEE_PID=$!
@@ -1139,7 +1616,7 @@ split_enter() {
         fi
     fi
     if [[ $cmd == activate ]] && [[ -f $STATE ]]; then
-        if [[ -n $(split_phase window)$(split_phase hub-update) ]] && [[ $CONTINUE == 0 ]]; then
+        if [[ -n $(split_phase window)$(split_legacy_phase hub-update) ]] && [[ $CONTINUE == 0 ]]; then
             log "activate already started: $STATE; repeat with --continue"
             split_record_attempt refused 2 "activate already started ($STATE): repeat with --continue"
             exit "$FINISH_CODE"
@@ -1154,8 +1631,9 @@ split_enter() {
         TAG="v$VER"
         BACKEND=$(state_get backend)
         PREPARE_ID=$(state_get preparation_id)
-        [[ $(git rev-parse HEAD) == "$SHA" ]] \
-            || { split_record_attempt refused 2 "HEAD moved from the pinned $SHA"; exit "$FINISH_CODE"; }
+        split_require_mode
+        split_check_checkout
+        split_check_dist_root
         log "resuming split preparation $PREPARE_ID for $VER ($SHA12)"
     else
         SHA=$(git rev-parse HEAD)
