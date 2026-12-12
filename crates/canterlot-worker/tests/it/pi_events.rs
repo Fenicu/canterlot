@@ -4,10 +4,10 @@
 //! расход, конец хода и диагностика. Только герметичные данные `docs/stage0/evidence/pi`.
 
 use canterlot_worker::adapter::{
-    AdapterEvent, BlockKind, Phase, RunEnd,
+    AdapterEvent, BlockKind, Phase, RunEnd, TodoItem, TodoStatus,
     pi::{
         events::{RunMode, Translator, fixture_frames},
-        gate::{GateDecision, GateNotice},
+        gate::{GateDecision, GateNotice, TodoNotice},
     },
 };
 use serde_json::{Value, json};
@@ -905,4 +905,252 @@ fn status_codes_are_numbers_not_substrings() {
         }
         assert_eq!(finished_category(&events), expected, "{message}");
     }
+}
+
+/// Уведомление `todo_write` в том виде, в каком его принимает переводчик.
+fn todo_update(text: &str, status: TodoStatus) -> TodoItem {
+    TodoItem {
+        text: text.into(),
+        status,
+    }
+}
+
+fn empty_todo_notice(tool_call_id: &str) -> TodoNotice {
+    TodoNotice {
+        tool_call_id: tool_call_id.into(),
+        items: Vec::new(),
+    }
+}
+
+fn todo_notice(tool_call_id: &str, items: Vec<TodoItem>) -> TodoNotice {
+    TodoNotice {
+        tool_call_id: tool_call_id.into(),
+        items,
+    }
+}
+
+fn todo_start(tool_call_id: &str, parent: Option<&str>) -> Value {
+    let mut frame = json!({
+        "type": "tool_execution_start",
+        "toolCallId": tool_call_id,
+        "toolName": "todo_write",
+        "args": {"todos": []},
+    });
+    if let Some(parent) = parent {
+        frame["parentToolCallId"] = json!(parent);
+    }
+    frame
+}
+
+fn todo_end(tool_call_id: &str, failed: bool, with_duration: bool) -> Value {
+    let mut frame = json!({
+        "type": "tool_execution_end",
+        "toolCallId": tool_call_id,
+        "toolName": "todo_write",
+        "result": {"content": [{"type": "text", "text": "Task list updated"}], "details": {}},
+        "isError": failed,
+    });
+    if with_duration {
+        frame["durationMs"] = json!(3);
+    }
+    frame
+}
+
+fn todo_lists(events: &[AdapterEvent]) -> Vec<(Option<Uuid>, Vec<TodoItem>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::TodoUpdated { lane, items } => Some((*lane, items.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_completed_todo_write_gives_one_full_list() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let items = vec![
+        todo_update("Прочитать вход", TodoStatus::Completed),
+        todo_update("Написать тест", TodoStatus::InProgress),
+        todo_update("Отменить лишнее", TodoStatus::Cancelled),
+        todo_update("Отправить отчёт", TodoStatus::Pending),
+    ];
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice("call_todo", items.clone()));
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    let lists = todo_lists(&events);
+    assert_eq!(lists.len(), 1, "{events:?}");
+    assert_eq!(lists[0].0, None, "Pi keeps the main lane");
+    assert_eq!(lists[0].1, items);
+}
+
+#[test]
+fn an_empty_todo_list_clears_the_panel() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&empty_todo_notice("call_todo"));
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    let lists = todo_lists(&events);
+    assert_eq!(lists.len(), 1, "{events:?}");
+    assert!(lists[0].1.is_empty());
+}
+
+#[test]
+fn a_failed_todo_call_changes_nothing() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_todo",
+        vec![todo_update("Пункт", TodoStatus::Completed)],
+    ));
+    events.extend(translator.on_frame(&todo_end("call_todo", true, true)));
+    assert!(todo_lists(&events).is_empty(), "{events:?}");
+}
+
+#[test]
+fn an_incomplete_todo_end_changes_nothing() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_todo",
+        vec![todo_update("Пункт", TodoStatus::Completed)],
+    ));
+    events.extend(translator.on_frame(&todo_end("call_todo", false, false)));
+    assert!(todo_lists(&events).is_empty(), "{events:?}");
+}
+
+#[test]
+fn a_todo_notice_without_an_end_changes_nothing() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_todo",
+        vec![todo_update("Пункт", TodoStatus::Completed)],
+    ));
+    assert!(todo_lists(&events).is_empty(), "{events:?}");
+}
+
+#[test]
+fn a_repeated_notice_and_end_still_give_one_update() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let items = vec![todo_update("Пункт", TodoStatus::Completed)];
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice("call_todo", items.clone()));
+    translator.on_todo_notice(&todo_notice("call_todo", items.clone()));
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    assert_eq!(todo_lists(&events).len(), 1, "{events:?}");
+}
+
+#[test]
+fn a_stale_todo_notice_does_not_survive_the_next_turn() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let _ = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_todo",
+        vec![todo_update("Старый список", TodoStatus::Completed)],
+    ));
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    assert!(todo_lists(&events).is_empty(), "{events:?}");
+}
+
+#[test]
+fn a_nested_codemode_todo_write_stays_in_the_main_lane() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let items = vec![todo_update("Из скрипта", TodoStatus::InProgress)];
+    let mut events = translator.on_frame(&todo_start("call_script/1", Some("call_script")));
+    translator.on_todo_notice(&todo_notice("call_script/1", items.clone()));
+    events.extend(translator.on_frame(&todo_end("call_script/1", false, true)));
+    let lists = todo_lists(&events);
+    assert_eq!(lists.len(), 1, "{events:?}");
+    assert_eq!(lists[0].0, None, "a nested call is not a subagent lane");
+    assert_eq!(lists[0].1, items);
+}
+
+#[test]
+fn a_todo_notice_for_another_call_changes_nothing() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    translator.on_todo_notice(&todo_notice(
+        "call_other",
+        vec![todo_update("Чужой вызов", TodoStatus::Completed)],
+    ));
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    assert!(todo_lists(&events).is_empty(), "{events:?}");
+}
+
+#[test]
+fn an_interrupt_drops_a_pending_todo_snapshot() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_todo",
+        vec![todo_update("Не успел", TodoStatus::Completed)],
+    ));
+    translator.stop_todos();
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    assert!(todo_lists(&events).is_empty(), "{events:?}");
+}
+
+#[test]
+fn a_todo_notice_after_the_interrupt_is_ignored() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    translator.stop_todos();
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_todo",
+        vec![todo_update("После прерывания", TodoStatus::Completed)],
+    ));
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    assert!(todo_lists(&events).is_empty(), "{events:?}");
+}
+
+#[test]
+fn a_completed_todo_update_stands_after_an_interrupt() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&todo_start("call_one", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_one",
+        vec![todo_update("Готово до прерывания", TodoStatus::Completed)],
+    ));
+    events.extend(translator.on_frame(&todo_end("call_one", false, true)));
+    translator.stop_todos();
+    events.extend(translator.on_frame(&todo_start("call_two", None)));
+    translator.on_todo_notice(&todo_notice(
+        "call_two",
+        vec![todo_update("После прерывания", TodoStatus::Pending)],
+    ));
+    events.extend(translator.on_frame(&todo_end("call_two", false, true)));
+    let lists = todo_lists(&events);
+    assert_eq!(lists.len(), 1, "{events:?}");
+    assert_eq!(lists[0].1[0].text, "Готово до прерывания");
+}
+
+#[test]
+fn a_new_turn_takes_todo_notices_again() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    translator.stop_todos();
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&todo_start("call_todo", None));
+    translator.on_todo_notice(&todo_notice(
+        "call_todo",
+        vec![todo_update("Новый ход", TodoStatus::InProgress)],
+    ));
+    events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
+    assert_eq!(todo_lists(&events).len(), 1, "{events:?}");
 }

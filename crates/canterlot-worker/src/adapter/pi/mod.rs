@@ -1359,6 +1359,17 @@ impl PiAdapter {
                     self.gate.on_question_answer(ack);
                     return;
                 }
+                UiFrame::Todo(notice) => {
+                    // Список ждёт успешного конца вызова: уведомление само ничего не шлёт.
+                    // После начала прерывания новый список не принимается.
+                    if !self.aborting.load(Ordering::Relaxed)
+                        && !self.gate.aborting()
+                        && let Some(translator) = self.translator.as_mut()
+                    {
+                        translator.on_todo_notice(&notice);
+                    }
+                    return;
+                }
                 UiFrame::QuestionDialog { ui_id } => {
                     if self.aborting.load(Ordering::Relaxed) || self.gate.aborting() {
                         if !self.queue_dialog_answer(&ui_id, None) {
@@ -1567,6 +1578,10 @@ impl PiAdapter {
     /// отмене, а кадры остаются в буфере канала.
     fn write_invalidate(&mut self, cancelled: bool) -> io::Result<Vec<String>> {
         let out = if cancelled {
+            // Прерывание: неподтверждённые списки задач не должны пережить его.
+            if let Some(translator) = self.translator.as_mut() {
+                translator.stop_todos();
+            }
             self.gate.begin_abort()
         } else {
             self.gate.tighten()

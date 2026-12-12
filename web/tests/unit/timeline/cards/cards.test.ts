@@ -193,6 +193,29 @@ describe('todo', () => {
     expect(resolved.line).toBe('Задачи · 1 из 4 · готово «Нормализатор» · новых 1');
   });
 
+  it('pi_todo_write_with_the_content_shape_diffs_like_the_others', () => {
+    const previous = callBlock('todo_write', { todos: [{ content: 'Прочитать вход', status: 'in_progress' }, { content: 'Написать тест', status: 'pending' }] });
+    const call = made(
+      'todo_write',
+      {
+        todos: [
+          { content: 'Прочитать вход', status: 'completed' },
+          { content: 'Написать тест', status: 'in_progress' },
+          { content: 'Отправить отчёт', status: 'pending' },
+          { content: 'Отменить лишнее', status: 'cancelled' }
+        ]
+      },
+      'Task list updated: 4 items.',
+      { previous: () => previous }
+    );
+    const resolved = card<TodoData>(call)!;
+    expect(resolved.data.done).toBe(1);
+    expect(resolved.data.total).toBe(3);
+    expect(resolved.data.closed.map((item) => item.text)).toEqual(['Прочитать вход']);
+    expect(resolved.data.added.map((item) => item.text)).toEqual(['Отправить отчёт', 'Отменить лишнее']);
+    expect(resolved.line).toBe('Задачи · 1 из 3 · готово «Прочитать вход» · новых 2');
+  });
+
   it('opencode_list_without_a_previous_call_has_no_diff_and_counts_cancelled_out', () => {
     const call = made('todowrite', { todos: [{ content: 'a', status: 'completed', priority: 'high', id: '1' }, { content: 'b', status: 'cancelled', priority: 'low', id: '2' }, { content: 'c', status: 'pending', priority: 'low', id: '3' }] }, '[]');
     const resolved = card<TodoData>(call)!;

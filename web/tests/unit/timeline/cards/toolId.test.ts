@@ -43,6 +43,7 @@ describe('toolId', () => {
     ['mcp__canterlot__session_accept', 'canterlot.session_accept'],
     ['TodoWrite', 'todo.write'],
     ['todowrite', 'todo.write'],
+    ['todo_write', 'todo.write'],
     ['update_plan', 'todo.write'],
     ['todoread', 'todo.read'],
     ['Agent', 'agent.task'],

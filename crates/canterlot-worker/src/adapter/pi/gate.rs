@@ -6,6 +6,7 @@
 //! что не совпало по nonce, — чужой диалог расширения владельца.
 
 use super::events::RunMode;
+use crate::adapter::{TodoItem, TodoStatus};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -13,6 +14,9 @@ pub const GATE_MARKER: &str = "canterlot.gate";
 pub const DECISION_MARKER: &str = "canterlot.decision";
 pub const QUESTION_MARKER: &str = "canterlot.question";
 pub const ANSWER_MARKER: &str = "canterlot.answer";
+/// Уведомление инструмента `todo_write`: проверенный полный список задач.
+pub const TODO_MARKER: &str = "canterlot.todo";
+pub const TODO_TOOL: &str = "todo_write";
 pub const PERMISSION_TITLE_PREFIX: &str = "canterlot.permission:";
 pub const QUESTION_TITLE_PREFIX: &str = "canterlot.question:";
 /// Столько вопросов показывает карточка и принимает `valid_decision`.
@@ -21,6 +25,11 @@ pub const MAX_QUESTIONS: usize = 4;
 pub const MAX_SELECT_OPTIONS: usize = 50;
 /// Потолок карточки вопроса: тот же запас, что у карточки разрешения.
 pub const QUESTION_PAYLOAD_LIMIT: usize = 240_000;
+/// Пределы списка задач — те же, что у супервизора (`supervisor::bounds`):
+/// столько пунктов, столько байт текста и столько байт всей записи.
+pub const MAX_TODO_ITEMS: usize = 256;
+pub const MAX_TODO_TEXT_BYTES: usize = 4_096;
+pub const MAX_TODO_BYTES: usize = 262_144;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateDecision {
@@ -52,6 +61,14 @@ pub struct QuestionNotice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionAck {
     pub tool_call_id: String,
+}
+
+/// Проверенный полный список задач от нашего `todo_write`. Приходит до конца
+/// вызова; переводчик применяет его только к успешно завершённому вызову.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TodoNotice {
+    pub tool_call_id: String,
+    pub items: Vec<TodoItem>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +106,8 @@ pub enum UiFrame {
     Decision(DecisionAck),
     Question(QuestionNotice),
     QuestionAnswer(QuestionAck),
+    /// Полный список задач от нашего `todo_write`.
+    Todo(TodoNotice),
     Confirm {
         ui_id: String,
         notice: GateNotice,
@@ -136,6 +155,53 @@ fn parse_notice(message: &str, nonce: &str) -> Option<GateNotice> {
         generation: value.get("generation").and_then(Value::as_u64)?,
         mode: RunMode::parse(value.get("mode").and_then(Value::as_str)?)?,
         dialog_id: as_nonempty_str(value.get("dialogId")),
+    })
+}
+
+/// Полный список задач от нашего `todo_write`. Проверяется целиком: неверный
+/// пункт или статус отбрасывает весь список, и прежний остаётся у владельца.
+fn parse_todo(message: &str, nonce: &str) -> Option<TodoNotice> {
+    let value: Value = serde_json::from_str(message).ok()?;
+    if value.get("marker").and_then(Value::as_str) != Some(TODO_MARKER) {
+        return None;
+    }
+    if value.get("nonce").and_then(Value::as_str) != Some(nonce) {
+        return None;
+    }
+    if value.get("toolName").and_then(Value::as_str) != Some(TODO_TOOL) {
+        return None;
+    }
+    let raw = value.get("items")?.as_array()?;
+    if raw.len() > MAX_TODO_ITEMS {
+        return None;
+    }
+    let mut items = Vec::with_capacity(raw.len());
+    let mut bytes = 0usize;
+    for entry in raw {
+        let text = entry.get("content").and_then(Value::as_str)?;
+        if text.trim().is_empty() || text.len() > MAX_TODO_TEXT_BYTES || text.contains('\0') {
+            return None;
+        }
+        let status = match entry.get("status").and_then(Value::as_str)? {
+            "pending" => TodoStatus::Pending,
+            "in_progress" => TodoStatus::InProgress,
+            "completed" => TodoStatus::Completed,
+            "cancelled" => TodoStatus::Cancelled,
+            _ => return None,
+        };
+        // Запас на теги protobuf и поля записи: потолок тот же, что у супервизора.
+        bytes = bytes.saturating_add(text.len() + 32);
+        if bytes > MAX_TODO_BYTES {
+            return None;
+        }
+        items.push(TodoItem {
+            text: text.to_owned(),
+            status,
+        });
+    }
+    Some(TodoNotice {
+        tool_call_id: as_nonempty_str(value.get("toolCallId"))?,
+        items,
     })
 }
 
@@ -270,6 +336,9 @@ pub fn classify(frame: &Value, nonce: &str) -> UiFrame {
             }
             if let Some(ack) = parse_answer(message, nonce) {
                 return UiFrame::QuestionAnswer(ack);
+            }
+            if let Some(todo) = parse_todo(message, nonce) {
+                return UiFrame::Todo(todo);
             }
         }
         return UiFrame::Other;
@@ -1346,6 +1415,146 @@ mod tests {
             gate.question_target(&request_id).unwrap_err(),
             "request_not_pending"
         );
+    }
+
+    fn todo_value(tool_call_id: &str, items: Value) -> Value {
+        json!({
+            "marker": TODO_MARKER,
+            "nonce": NONCE,
+            "toolName": "todo_write",
+            "toolCallId": tool_call_id,
+            "items": items,
+        })
+    }
+
+    #[test]
+    fn todo_notice_carries_the_checked_full_list() {
+        let frame = notify(todo_value(
+            "call_todo",
+            json!([
+                {"content": "Прочитать вход", "status": "completed"},
+                {"content": "Написать тест", "status": "in_progress"},
+                {"content": "Отменить лишнее", "status": "cancelled"},
+                {"content": "Отправить отчёт", "status": "pending"},
+            ]),
+        ));
+        let UiFrame::Todo(notice) = classify(&frame, NONCE) else {
+            panic!("expected a todo notice");
+        };
+        assert_eq!(notice.tool_call_id, "call_todo");
+        assert_eq!(
+            notice.items,
+            vec![
+                TodoItem {
+                    text: "Прочитать вход".into(),
+                    status: TodoStatus::Completed,
+                },
+                TodoItem {
+                    text: "Написать тест".into(),
+                    status: TodoStatus::InProgress,
+                },
+                TodoItem {
+                    text: "Отменить лишнее".into(),
+                    status: TodoStatus::Cancelled,
+                },
+                TodoItem {
+                    text: "Отправить отчёт".into(),
+                    status: TodoStatus::Pending,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_todo_notice_clears_the_list() {
+        let UiFrame::Todo(notice) = classify(&notify(todo_value("call_todo", json!([]))), NONCE)
+        else {
+            panic!("expected a todo notice");
+        };
+        assert!(notice.items.is_empty());
+    }
+
+    #[test]
+    fn a_todo_notice_with_another_nonce_is_foreign() {
+        let mut value = todo_value(
+            "call_todo",
+            json!([{"content": "Пункт", "status": "pending"}]),
+        );
+        value["nonce"] = json!("another");
+        assert_eq!(classify(&notify(value), NONCE), UiFrame::Other);
+    }
+
+    #[test]
+    fn a_todo_list_is_rejected_whole_when_any_field_is_wrong() {
+        let cases = [
+            json!([{"content": "", "status": "pending"}]),
+            json!([{"content": "   ", "status": "pending"}]),
+            json!([{"content": "Пункт", "status": "blocked"}]),
+            json!([{"content": "Пункт"}]),
+            json!([{"status": "pending"}]),
+            json!(["Пункт"]),
+            json!({"content": "Пункт", "status": "pending"}),
+        ];
+        for items in cases {
+            assert_eq!(
+                classify(&notify(todo_value("call_todo", items.clone())), NONCE),
+                UiFrame::Other,
+                "{items}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_oversized_todo_list_is_rejected_whole() {
+        let long = "a".repeat(MAX_TODO_TEXT_BYTES + 1);
+        let too_many = Value::Array(
+            (0..=MAX_TODO_ITEMS)
+                .map(|_| json!({"content": "Пункт", "status": "pending"}))
+                .collect(),
+        );
+        for items in [json!([{"content": long, "status": "pending"}]), too_many] {
+            assert_eq!(
+                classify(&notify(todo_value("call_todo", items.clone())), NONCE),
+                UiFrame::Other,
+                "{items}"
+            );
+        }
+    }
+
+    #[test]
+    fn todo_blank_uses_rust_whitespace() {
+        // U+0085 Rust считает пробелом, JS trim — нет; U+FEFF наоборот.
+        for blank in ["\u{0085}", " \u{0085} ", "\u{00a0}", "\u{3000}"] {
+            let frame = notify(todo_value(
+                "call_todo",
+                json!([{"content": blank, "status": "pending"}]),
+            ));
+            assert_eq!(classify(&frame, NONCE), UiFrame::Other, "{blank:?}");
+        }
+        let UiFrame::Todo(notice) = classify(
+            &notify(todo_value(
+                "call_todo",
+                json!([{"content": "\u{feff}", "status": "pending"}]),
+            )),
+            NONCE,
+        ) else {
+            panic!("U+FEFF is text, not whitespace");
+        };
+        assert_eq!(notice.items[0].text, "\u{feff}");
+    }
+
+    #[test]
+    fn a_todo_notice_with_another_tool_name_is_foreign() {
+        let mut value = todo_value("call_todo", json!([]));
+        value["toolName"] = json!("todowrite");
+        assert_eq!(classify(&notify(value), NONCE), UiFrame::Other);
+    }
+
+    #[test]
+    fn a_todo_notice_without_a_call_id_is_foreign() {
+        let mut value = todo_value("call_todo", json!([]));
+        value["toolCallId"] = json!("");
+        assert_eq!(classify(&notify(value), NONCE), UiFrame::Other);
     }
 
     #[test]
