@@ -247,6 +247,13 @@ for name in selected:
 report = {"started_at": "2026-12-12T00:00:00Z", "images": images,
           "previous_images": previous, "selected": selected, "allowed_skips": [],
           "ok": True, "cases": cases, "duration_seconds": 0.0}
+ownership = None
+if jobs > 1 or os.environ.get("FAKE_E2E_FORCE_PARALLEL_REPORT") == "1":
+    cleanup = {"ok": True, "errors": [], "remaining": {}, "removed": {"projects": []}}
+    report.update({"jobs": jobs, "cleanup": cleanup, "workers": ["worker-a"]})
+    ownership = {"kind": "canterlot-compose-e2e-ownership", "version": 1,
+                 "status": "cleaned", "ok": True, "jobs": jobs,
+                 "cleanup": cleanup, "nonce": "test"}
 if mode == "skip":
     report["cases"][0]["status"] = "skipped"
     report["cases"][0]["reason"] = "not installed"
@@ -262,12 +269,12 @@ if mode == "missing":
 path = Path(option("--report"))
 path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text(json.dumps(report, indent=1) + "\n")
-if mode == "ownership":
+if jobs > 1 and ownership is not None \
+        and os.environ.get("FAKE_E2E_NO_OWNERSHIP") != "1":
+    if mode == "ownership":
+        ownership["status"] = "kept"
     (path.parent / (path.name + ".ownership.json")).write_text(
-        json.dumps({"ok": False, "leftovers": ["compose-project"]}) + "\n")
-elif jobs > 1 and os.environ.get("FAKE_E2E_NO_OWNERSHIP") != "1":
-    (path.parent / (path.name + ".ownership.json")).write_text(
-        json.dumps({"ok": True, "resources": []}) + "\n")
+        json.dumps(ownership, indent=1) + "\n")
 raise SystemExit(0 if report["ok"] else 1)
 '''
 
@@ -287,6 +294,8 @@ class Fixture:
         self.base = base
         self.root = base / "checkout"
         self.root.mkdir()
+        (self.root / ".superpowers/deploy").mkdir(parents=True)
+        (self.root / ".gitignore").write_text("/.superpowers/\n")
         self.state = base / "state"
         self.state.mkdir()
         self.home = base / "home"
@@ -490,7 +499,7 @@ class RunnerTests(unittest.TestCase):
         self.refuses(wrong_version, "another version", "differ")
         inside = self.fixture.root / "input.json"
         _path, in_repo = self.fixture.input(out=inside)
-        self.refuses(in_repo, "an input inside the checkout", "source checkout")
+        self.refuses(in_repo, "an input inside the checkout", "outside the checkout")
         self.assertFalse(inside.exists())
 
     def test_input_refuses_previous_without_updater(self) -> None:
@@ -505,6 +514,31 @@ class RunnerTests(unittest.TestCase):
         path.write_text(json.dumps(without))
         _out, result = self.fixture.input(previous=path)
         self.refuses(result, "a previous release marked without the updater", "previous usual")
+
+    def test_input_allows_only_the_ignored_deploy_subtree(self) -> None:
+        deploy = self.fixture.root / ".superpowers/deploy"
+        path, result = self.fixture.input(out=deploy / "input.json")
+        self.ok(result, "an input under .superpowers/deploy")
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.fixture.git("status", "--porcelain").strip(), "")
+        self.assertEqual(self.fixture.git("ls-files", "--", ".superpowers/deploy/input.json"), "")
+        other = self.fixture.root / ".superpowers/other"
+        other.mkdir()
+        _path, result = self.fixture.input(out=other / "input.json")
+        self.refuses(result, "an input outside the deploy subtree", "outside the checkout")
+        traversed = self.fixture.root / ".superpowers/deploy/../input.json"
+        _path, result = self.fixture.input(out=traversed)
+        self.refuses(result, "a traversed input", "outside the checkout")
+        outside = self.base / "outside"
+        outside.mkdir()
+        (deploy / "link").symlink_to(outside)
+        _path, result = self.fixture.input(out=deploy / "link/input.json")
+        self.refuses(result, "a symlinked directory", "symlink")
+        tracked = deploy / "tracked.json"
+        tracked.write_text("{}\n")
+        self.fixture.git("add", "-f", ".superpowers/deploy/tracked.json")
+        _path, result = self.fixture.input(out=tracked)
+        self.refuses(result, "a tracked input path", "tracked by git")
 
     def test_input_rehearsal_records_flag_and_skips_version_tie(self) -> None:
         path, result = self.fixture.input(version="9.9.9", rehearsal=True)
@@ -796,6 +830,10 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(summary["jobs"]["updater"]["daemon"], HELPER_DAEMON)
         self.assertRegex(summary["jobs"]["core"]["ownership_sha256"], r"^[0-9a-f]{64}$")
         self.assertNotIn(str(self.base), first.read_text())
+        inside = self.fixture.root / ".superpowers/deploy/verified.json"
+        self.ok(self.fixture.verify(path, inside, core=core, updater=updater),
+                "verify summary under .superpowers/deploy")
+        self.assertTrue(inside.is_file())
 
     def test_verify_all_mode(self) -> None:
         path, result = self.fixture.input()
@@ -832,6 +870,18 @@ class RunnerTests(unittest.TestCase):
         part_path = collected / "part.json"
         part = json.loads(part_path.read_text())
         part["report"]["sha256"] = hashlib.sha256(data).hexdigest()
+        part_path.write_text(json.dumps(part, indent=1) + "\n")
+
+    def rewrite_ownership(self, job: str, mutate) -> None:
+        collected = self.fixture.worker_state / "job-outputs" / job / ".compose-out"
+        path = collected / "report.json.ownership.json"
+        document = json.loads(path.read_text())
+        mutate(document)
+        data = json.dumps(document, indent=1).encode() + b"\n"
+        path.write_bytes(data)
+        part_path = collected / "part.json"
+        part = json.loads(part_path.read_text())
+        part["ownership"]["sha256"] = hashlib.sha256(data).hexdigest()
         part_path.write_text(json.dumps(part, indent=1) + "\n")
 
     def restore(self, job: str) -> None:
@@ -896,13 +946,19 @@ class RunnerTests(unittest.TestCase):
         target = self.fixture.work / "verified.json"
         collected = self.fixture.worker_state / "job-outputs" / core / ".compose-out"
         ownership = collected / "report.json.ownership.json"
-        ownership.write_text('{"ok": true, "resources": ["changed"]}\n')
+        changed = json.loads(ownership.read_text())
+        changed["nonce"] = "another-run"
+        ownership.write_text(json.dumps(changed) + "\n")
         self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
                      "a changed ownership report", "changed after the run")
         self.restore(core)
         collected = self.fixture.worker_state / "job-outputs" / core / ".compose-out"
         ownership = collected / "report.json.ownership.json"
-        data = b'{"cleaned": false}\n'
+        data = json.dumps({
+            "kind": "canterlot-compose-e2e-ownership", "version": 1,
+            "status": "cleaned", "ok": True, "jobs": 2,
+            "cleanup": {"ok": True, "errors": ["project"], "remaining": {},
+                        "removed": {}}}).encode() + b"\n"
         ownership.write_bytes(data)
         part_path = collected / "part.json"
         part = json.loads(part_path.read_text())
@@ -967,6 +1023,9 @@ class RunnerTests(unittest.TestCase):
         missing_part = json.loads((self.base / "jobs/personal" / no_owner /
                                    ".compose-out/part.json").read_text())
         self.assertIsNone(missing_part["ownership"])
+        _forced, _forced_dir, run = self.fixture.run_part(
+            path, "all", jobs=1, extra={"FAKE_E2E_FORCE_PARALLEL_REPORT": "1"})
+        self.assertNotEqual(run.returncode, 0)
         single, single_dir, run = self.fixture.run_part(path, "all", jobs=1)
         self.ok(run, "single job run")
         single_part = json.loads((single_dir / ".compose-out/part.json").read_text())
@@ -974,6 +1033,58 @@ class RunnerTests(unittest.TestCase):
         self.fixture.collect(single, single_dir)
         self.ok(self.fixture.verify(path, self.fixture.work / "single.json", core=single),
                 "single job verify")
+
+    def test_verify_rejects_weak_or_mismatched_parallel_proof(self) -> None:
+        path, core, updater = self.split()
+        target = self.fixture.work / "verified.json"
+
+        def kept(document):
+            document["status"] = "kept"
+
+        self.rewrite_ownership(core, kept)
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "a kept ownership", "not cleaned")
+        self.restore(core)
+
+        def empty(document):
+            document.clear()
+
+        self.rewrite_ownership(core, empty)
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "an empty ownership", "wrong kind")
+        self.restore(core)
+
+        def wrong_jobs(document):
+            document["jobs"] = 3
+
+        self.rewrite_ownership(core, wrong_jobs)
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "a jobs mismatch", "jobs number")
+        self.restore(core)
+
+        def retained(document):
+            document["retained"] = ["project"]
+
+        self.rewrite_ownership(core, retained)
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "retained resources", "retains")
+        self.restore(core)
+
+        def no_workers(report):
+            report.pop("workers")
+
+        self.rewrite(core, no_workers)
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "a report without workers", "incomplete parallel proof")
+        self.restore(core)
+
+        def other_cleanup(report):
+            report["cleanup"] = {"ok": True, "errors": [], "remaining": {},
+                                 "removed": {"projects": ["other"]}}
+
+        self.rewrite(core, other_cleanup)
+        self.refuses(self.fixture.verify(path, target, core=core, updater=updater),
+                     "another report cleanup", "differs")
 
     def test_verify_compares_the_previous_release_of_both_parts(self) -> None:
         path, core, updater = self.split()
@@ -1002,12 +1113,22 @@ class RunnerTests(unittest.TestCase):
                       {"CANTERLOT_E2E_UNKNOWN": "1"}):
             _job, _directory, run = self.fixture.run_part(path, "core", extra=extra)
             self.refuses(run, f"a test override {sorted(extra)}", "test seam")
+        override = {"CANTERLOT_E2E_SPEECH_MODEL_REPO": "ghcr.example/model"}
+        _job, _directory, run = self.fixture.run_part(path, "core", extra=override)
+        self.refuses(run, "a release speech model override", "speech model")
+        rehearsal, rehearsal_result = self.fixture.input(version="9.9.9", rehearsal=True)
+        self.ok(rehearsal_result, "rehearsal input")
+        _job, directory, run = self.fixture.run_part(rehearsal, "core", extra=override)
+        self.ok(run, "a rehearsal speech model override")
+        part = json.loads((directory / ".compose-out/part.json").read_text())
+        self.assertTrue(part["environment"]["speech_model_override"])
         _job, directory, run = self.fixture.run_part(path, "core",
                                                      extra={"E2E_TRACE": "1"})
         self.ok(run, "tracing")
         part = json.loads((directory / ".compose-out/part.json").read_text())
         self.assertEqual(part["environment"],
-                         {"docker_api_version_set": False, "seams": []})
+                         {"docker_api_version_set": False, "seams": [],
+                          "speech_model_override": False})
 
     def test_verify_rejects_same_daemon_split(self) -> None:
         path, core, updater = self.split(daemon_core=HELPER_DAEMON,
