@@ -299,6 +299,17 @@ scripts/release.sh ship 1.35.0       # тег, push, сборка, stage, реп
 scripts/release.sh ship 1.35.0 --full   # то же без быстрого пути: всегда репетиция и vzdump
 ```
 
+Для принятого хоста установщика тот же выпуск можно готовить заранее и переключать короткой командой:
+
+```bash
+scripts/release.sh prebuild 1.35.0       # приватная сборка и доказательства; конец awaiting_compose
+scripts/release.sh validate 1.35.0 --from-job <UUID> [--updater-job <UUID>]
+scripts/release.sh stage 1.35.0 --from-job <UUID> [--updater-job <UUID>]
+scripts/release.sh activate 1.35.0       # только по слову владельца
+```
+
+`--from-job` принимает только штатный каталог job-outputs после проверки оркестратором `job_status` (успех, код 0, машина, источник, аренда). `prebuild` ничего не публикует; `validate` только проверяет отчёт; `stage` ставит подписанный тег, пушит `main`, versioned-образы и 12 файлов payload, но не переключает установку и не создаёт Release/`latest`; `activate` не собирает и не запускает E2E. Неизменяемые входы и снимки окна лежат в `.superpowers/deploy/split-X.Y.Z/`, состояния `awaiting_compose`, `prepared` и `done` различимы, а legacy `ship` и раздельные команды не смешивают форматы состояния. Подробности — «Раздельная подготовка» в §11.7 [deploy/pilot.md](deploy/pilot.md).
+
 `prepare` правит `Cargo.toml`, `web/package.json`, `docs/api/openapi.json`, бейдж версии и строку «Текущая версия — X.Y.Z.» в `README.md`; формат обоих мест менять нельзя, его сверяет `scripts/check-version.sh`.
 
 Выпуск прикладного кода без миграций идёт быстрым путём: `ship` сам сравнивает развёрнутый релиз с целью (`scripts/deploy/fastpath.sh`, точные хэши коммитов и список прикладного кода). Если изменились только исходники, тесты, веб, документация и номер версии, репетиции нет (`cutover.sh --fast` сам повторяет проверки, и все ворота остаются), а vzdump пропускается, только когда манифест миграций бинаря цели (`canterlot-hub migrations manifest --json`) точно совпал с `_sqlx_migrations` живой базы (проверенный `pg_dump` остаётся точкой отката). Любая неясность — полный путь; путь и причины пишутся в лог, файл итога и журнал. Подробности — §11.1 и §11.7 [deploy/pilot.md](deploy/pilot.md).
