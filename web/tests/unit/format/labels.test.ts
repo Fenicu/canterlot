@@ -71,9 +71,10 @@ describe("format/labels", () => {
 
   it("codex_ask_and_read_only_describe_the_real_access", () => {
     const ask = permissionHint("ask", "codex");
-    expect(ask).toContain("без песочницы");
-    expect(ask).toContain("без вопроса");
-    expect(ask).not.toContain("спрашивает перед действиями");
+    expect(ask).toBe(
+      "Codex работает без песочницы. Команды и правки могут выполняться без вопроса.",
+    );
+    expect(ask).not.toContain("только по запросу самой модели");
 
     const readOnly = permissionHint("read_only", "codex");
     expect(readOnly).toContain("только для чтения");

@@ -24,18 +24,17 @@ export function spawnApprovalView(payload: unknown): SpawnApprovalView {
   const model = text(top.model);
   const base = text(top.base);
   const mode = text(top.permission_mode);
-  const wider =
-    top.wider_than_parent === true
-      ? 'шире, чем у родителя: у этого CLI режим выполняет команды без вопроса'
-      : '';
-  const access = [mode ? permissionHint(mode, harness) : '', wider].filter(Boolean).join(' · ');
+  const wider = top.wider_than_parent === true ? 'Права шире, чем у родителя.' : '';
+  // Доступ Codex называем всегда; чужим харнессам не подставляем подсказку Claude.
+  const access = harness === 'codex' && mode ? permissionHint(mode, 'codex') : '';
+  const rights = [access, wider].filter(Boolean).join(' ');
   const facts = [
     { label: 'Харнесс', value: HARNESS_TITLES[harness] ?? harness },
     { label: 'Модель', value: model ? modelLabel(model) : '' },
     { label: 'Режим', value: mode ? permissionLabel(mode) : '' },
     {
       label: 'Права',
-      value: access
+      value: rights
     },
     { label: 'Каталог', value: text(top.workdir) },
     { label: 'Отдельная рабочая копия', value: top.isolated === true ? (base ? `да, от ${base}` : 'да') : 'нет' }
