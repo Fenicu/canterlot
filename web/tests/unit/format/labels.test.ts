@@ -69,6 +69,21 @@ describe("format/labels", () => {
     expect(permissionHint("unknown_mode", "claude")).toBe("");
   });
 
+  it("codex_ask_and_read_only_describe_the_real_access", () => {
+    const ask = permissionHint("ask", "codex");
+    expect(ask).toContain("без песочницы");
+    expect(ask).toContain("без вопроса");
+    expect(ask).not.toContain("спрашивает перед действиями");
+
+    const readOnly = permissionHint("read_only", "codex");
+    expect(readOnly).toContain("только для чтения");
+    expect(readOnly).toContain("карточ");
+    expect(readOnly).not.toContain("ни о чём не спрашивает");
+
+    expect(permissionHint("bypass", "codex")).not.toBe(ask);
+    expect(permissionHint("owner", "codex")).toContain("config.toml");
+  });
+
   it("efforts_keep_xhigh_and_max_apart", () => {
     expect(effortLabel("xhigh")).toBe("Очень высокое");
     expect(effortLabel("max")).toBe("Максимальное");
