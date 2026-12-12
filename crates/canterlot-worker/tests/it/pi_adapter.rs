@@ -522,7 +522,7 @@ fn prompt_step(runtime: &str, dialog_id: &str, answer: bool) -> String {
 }
 
 fn decision_step(runtime: &str, dialog_id: &str) -> String {
-    vec![
+    [
         json!({"type": "extension_ui_request", "id": "ack-1", "method": "notify",
                "message": json!({
                    "marker": "canterlot.decision",
