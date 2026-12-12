@@ -246,6 +246,8 @@ said=$("$here/build-release-pair.sh" "$busy" 2>&1) || status=$?
 [[ "$status" == 1 && "$said" == *"is not empty"* ]] || fail "a non-empty out dir must be refused, got $status: $said"
 [[ "$(ls -A "$busy")" == keep ]] || fail "build-release-pair.sh touched the refused directory"
 
+python3 -B "$here/test-parallel.py" || fail "the parallel mode decisions are wrong"
+
 python3 -B -c 'import ast, pathlib, sys
 for path in sys.argv[1:]:
     ast.parse(pathlib.Path(path).read_text(), path)' "$here"/*.py

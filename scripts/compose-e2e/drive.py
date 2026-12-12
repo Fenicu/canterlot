@@ -265,10 +265,15 @@ class Stack:
         # Домашний каталог «владельца»: `~` в его override раскрывается от него, а не
         # от домашнего каталога машины, куда тест не должен писать.
         self.home = home
-        self.port = free_port()
-        self.https_port = free_port()
-        self.grpc_port = free_port()
-        self.upstream, self.core = free_subnets(2)
+        # Параллельный режим выдаёт порты и подсети заранее: два процесса не должны
+        # выбрать один и тот же свободный на вид порт или пересечься сетями.
+        self.port = ctx.allocate_port() if hasattr(ctx, "allocate_port") else free_port()
+        self.https_port = ctx.allocate_port() if hasattr(ctx, "allocate_port") else free_port()
+        self.grpc_port = ctx.allocate_port() if hasattr(ctx, "allocate_port") else free_port()
+        if hasattr(ctx, "allocate_subnets"):
+            self.upstream, self.core = ctx.allocate_subnets(2)
+        else:
+            self.upstream, self.core = free_subnets(2)
         self.origin = f"http://localhost:{self.port}"
         self.api = Api(self.origin)
         self.uid = ctx.uid

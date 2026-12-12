@@ -9,12 +9,17 @@
 
 import argparse
 import datetime
+import fcntl
 import hashlib
 import json
+import multiprocessing
+import multiprocessing.connection
 import os
 import re
+import secrets
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -23,9 +28,11 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+from collections import deque
 from pathlib import Path
 
 import drive as d
+import ownership as own
 from drive import ApiError, Failure, check, wait_for
 
 NPM_CACHE = Path(os.environ.get("E2E_NPM_CACHE") or "/tmp/aio-test-npm-cache")
@@ -51,6 +58,13 @@ PINS = {
 SCHEMA = max(
     int(path.name.split("_", 1)[0]) for path in (d.REPO / "crates/canterlot-hub/migrations").glob("*.sql")
 )
+# Параллельный режим: порты и подсети выдаёт родитель до запуска процесса, поэтому
+# соседние стенды не выбирают одно и то же. Стенду нужно три порта, реестру — один;
+# запас покрывает повторную подготовку. Подсетей на процесс — две (один стенд), и после
+# успешной группы они возвращаются в общий пул: свободных /24 всего тридцать.
+STACK_PORTS = 6
+WORKER_SUBNETS = 2
+CHILD_STOP_GRACE = 2.0
 
 
 class Skip(Exception):
@@ -214,7 +228,7 @@ def _require_plain_file(path, what):
     check(meta.st_nlink == 1, f"{what} is a hardlink: {path}")
 
 
-def extract_cli_locks(image, destination, *, name):
+def extract_cli_locks(image, destination, *, name, before_create=None):
     """Lock-файлы CLI из образа воркера выпуска, а не из mutable-тега.
 
     Контейнер только создаётся и не запускается: из образа по неизменяемому id
@@ -226,6 +240,10 @@ def extract_cli_locks(image, destination, *, name):
     destination = Path(destination)
     container = f"aio-test-e2e-locks-{name}"
     scratch = destination.parent / f".{destination.name}.cli-manifest.json"
+    if before_create is not None:
+        # Имя регистрируется во владении до `docker create`: после SIGKILL останется
+        # след, по которому уборка найдёт именно свой контейнер.
+        before_create(container)
     d.run(["docker", "create", "--name", container, image])
     try:
         manifest = None
@@ -291,6 +309,23 @@ def make_updater_inputs_readable(directory, inputs=None):
     return d.make_install_inputs_readable(directory, inputs)
 
 
+def repository_digest(ref, digests):
+    """Digest именно этого репозитория: `RepoDigests` может начинаться с чужого.
+
+    Образ, пришедший из другого реестра, хранит несколько `repo@sha256:…`; первый
+    элемент не доказывает, что запушен нужный тег. Совпадение ищется по точному
+    репозиторию без тега и должно быть единственным.
+    """
+    repository = ref.rsplit(":", 1)[0]
+    check(isinstance(digests, list), f"{ref} has no readable RepoDigests: {digests!r}")
+    matches = [item for item in digests
+               if isinstance(item, str)
+               and re.fullmatch(re.escape(repository) + r"@sha256:[0-9a-f]{64}", item)]
+    check(len(matches) == 1,
+          f"{ref} has {len(matches)} digests for {repository} in RepoDigests: {digests}")
+    return matches[0].split("@", 1)[1]
+
+
 def image_version(images, name="hub"):
     data = json.loads(Path(images).read_text())
     image = (data.get(name) or {}).get("id")
@@ -299,6 +334,28 @@ def image_version(images, name="hub"):
                   '{{index .Config.Labels "org.opencontainers.image.version"}}', image]).stdout.strip()
     check(text, f"image {image} has no release version label")
     return text
+
+
+def project_npm(locks, public, cache=None):
+    """Наполнить общий кэш и собрать публичную проекцию под блокировкой.
+
+    Кэш общий для прогонов и параллельных процессов. Без блокировки два процесса
+    одновременно писали бы один `.part`, а проверка integrity увидела бы чужой хвост.
+    """
+    cache = Path(cache or NPM_CACHE)
+    cache.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(cache / ".e2e-lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        args = [str(d.HERE / "npm-cache.sh"), "--cache", str(cache)]
+        for lock in locks:
+            args += ["--locks", str(lock)]
+        if public is not None:
+            args += ["--public", str(public)]
+        subprocess.run(args, check=True)
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
 
 
 class Releases:
@@ -345,12 +402,24 @@ class Releases:
 
 
 class Context:
-    def __init__(self, images, previous):
+    def __init__(self, images, previous, *, shared=None, nonce=None, work=None, ports=None,
+                 registry_port=None, subnets=None, declared_stacks=None, ownership=None,
+                 worker_index=None):
         self.images = images
         self.previous = previous
-        self.run_id = str(os.getpid())
-        self.work = Path(tempfile.mkdtemp(prefix="aio-test-e2e.", dir=os.environ.get("TMPDIR") or "/tmp"))
-        os.chmod(self.work, 0o755)
+        self.run_id = nonce or str(os.getpid())
+        # В параллельном режиме каталог уже зарегистрирован во владении: создаём его
+        # только здесь и помечаем nonce, чтобы уборка не тронула чужой каталог.
+        if work is None:
+            self.work = Path(tempfile.mkdtemp(prefix="aio-test-e2e.",
+                                              dir=os.environ.get("TMPDIR") or "/tmp"))
+            os.chmod(self.work, 0o755)
+        else:
+            self.work = Path(work)
+            check(not self.work.exists(), f"work directory already exists: {self.work}")
+            self.work.mkdir(parents=True)
+            os.chmod(self.work, 0o755)
+            (self.work / ".ownership-nonce").write_text(f"{self.run_id}\n")
         self.uid = os.getuid() or 1000
         self.gid = os.getgid() or 1000
         self.npm_cache = NPM_CACHE
@@ -368,16 +437,61 @@ class Context:
         # Локальный реестр: та же роль, что у настоящего при публикации выпуска.
         self.registry = None
         self.registry_port = None
+        self.registry_port_hint = registry_port
         self.registry_data = None
         self.published = {}
         self.created_tags = []
         self._previous_locks = None
+        self.shared = shared
+        self.ownership = ownership
+        self.worker_index = worker_index
+        self.ports = list(ports or [])
+        self.subnets = list(subnets or [])
+        self.declared_stacks = None if declared_stacks is None else set(declared_stacks)
+        self.cleanup_errors = []
+
+    def allocate_port(self):
+        """Порт из выданного родителем набора; без набора — свободный сейчас."""
+        if not self.ports:
+            return d.free_port()
+        port = self.ports.pop(0)
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError as error:
+                raise Failure(f"the preallocated port {port} is busy: {error}") from error
+        return port
+
+    def allocate_subnets(self, count):
+        if not self.subnets:
+            return d.free_subnets(count)
+        check(len(self.subnets) >= count, "not enough preallocated test subnets")
+        # Во владении подсеть записана как 172.30.N.0/24, а render.sh ждёт третий октет.
+        return [self.subnets.pop(0).removesuffix(".0/24") for _ in range(count)]
+
+    def register(self, kind, name):
+        """Записать ресурс во владение до его создания."""
+        if self.ownership is None:
+            return
+        try:
+            self.ownership.register(self.worker_index, kind, name)
+        except own.OwnershipError as error:
+            raise Failure(f"cannot register {kind} for this run: {error}") from error
 
     def prepare(self):
         """Реестр npm, образы модели и заглушки — один раз перед первым стендом."""
         if self._prepared:
             return
         self.scripts_dir()
+        if self.shared is not None:
+            # Родитель уже наполнил кэш и собрал публичную проекцию: процесс только
+            # читает её. Общий кэш не удаляется и не меняется.
+            self.npm_registry = Path(self.shared["npm_public"])
+            self._previous_locks = self.shared.get("previous_locks")
+            self.speech_ref = self.shared.get("speech_ref")
+            self.speech_reason = self.shared.get("speech_reason")
+            self._prepared = True
+            return
         if not d.image_present(self.tool_image):
             d.run(["docker", "pull", self.tool_image], timeout=1800)
         # Образ базы общий для всех стендов; случаи обновления не тянут его через пул.
@@ -388,10 +502,7 @@ class Context:
         locks = [str(d.REPO / "cli/locks")]
         if self.previous is not None:
             locks.append(str(self.previous_cli_locks()))
-        args = [str(d.HERE / "npm-cache.sh"), "--cache", str(self.npm_cache)]
-        for lock in locks:
-            args += ["--locks", lock]
-        subprocess.run(args + ["--public", str(self.npm_registry)], check=True)
+        project_npm(locks, self.npm_registry)
         ref = f"{SPEECH_REPO}:{d.DEFAULT_MODEL}"
         if d.image_present(ref) or d.run(["docker", "pull", ref], check_status=False, timeout=1800).returncode == 0:
             self.speech_ref = ref
@@ -405,6 +516,9 @@ class Context:
         Набор берётся из образа прежнего воркера по неизменяемому id: tags меняются, а
         lock-файлы кандидата не содержат архивов, которых у кандидата уже нет.
         """
+        if self._previous_locks is None and self.shared is not None:
+            self._previous_locks = self.shared.get("previous_locks")
+            check(self._previous_locks, "shared preparation has no previous CLI locks")
         if self._previous_locks is None:
             images = json.loads(Path(self.previous).read_text())
             image = (images.get("worker") or {}).get("id")
@@ -435,9 +549,12 @@ class Context:
         if self.registry is not None:
             return
         self.prepare()
-        self.registry_port = d.free_port()
+        self.registry_port = (self.registry_port_hint if self.registry_port_hint is not None
+                              else self.allocate_port())
         name = f"e2e536-{self.run_id}-registry"
         data = f"{name}-data"
+        self.register("registry", name)
+        self.register("registry-volume", data)
         d.run(["docker", "run", "-d", "--name", name,
                "-p", f"127.0.0.1:{self.registry_port}:5000",
                "-v", f"{data}:/var/lib/registry", "registry:2"], timeout=900)
@@ -461,13 +578,17 @@ class Context:
             if not isinstance(entry, dict) or not entry.get("id"):
                 continue
             ref = f"127.0.0.1:{self.registry_port}/canterlot-{name}:{version}"
+            self.register("tag", ref)
             d.run(["docker", "tag", entry["id"], ref])
             d.run(["docker", "push", ref], timeout=3600)
             self.created_tags.append(ref)
-            local = d.run(["docker", "image", "inspect", "--format",
-                           "{{index .RepoDigests 0}}", ref]).stdout.strip()
-            check("@" in local, f"{ref} has no repository digest after the push: {local}")
-            published[name] = {"id": entry["id"], "digest": local.split("@", 1)[1]}
+            raw = d.run(["docker", "image", "inspect", "--format",
+                         "{{json .RepoDigests}}", ref]).stdout.strip()
+            try:
+                digests = json.loads(raw or "[]")
+            except ValueError as error:
+                raise Failure(f"{ref} has unreadable RepoDigests: {raw[:300]!r}") from error
+            published[name] = {"id": entry["id"], "digest": repository_digest(ref, digests)}
         self.published[version] = published
         return published
 
@@ -495,6 +616,9 @@ class Context:
         return stack
 
     def new_stack(self, name, images=None, **kwargs):
+        if self.declared_stacks is not None:
+            check(name in self.declared_stacks,
+                  f"stack {name} was not declared in the ownership file before the run")
         stack = d.Stack(self, name, images or self.images, **kwargs)
         # Запоминается до запуска: упавший стенд тоже гасится и отдаёт журналы.
         self.stacks[name] = stack
@@ -511,6 +635,7 @@ class Context:
             if stack.projects.exists():
                 stack.chown_projects(os.getuid(), os.getgid())
         except Exception as error:
+            self.cleanup_errors.append(f"{stack.project}: {error}")
             print(f"compose-e2e: cleanup of {stack.project} failed: {error}", file=sys.stderr)
 
     def close(self):
@@ -524,7 +649,18 @@ class Context:
             d.run(["docker", "volume", "rm", self.registry_data], check_status=False)
         for ref in self.created_tags:
             d.run(["docker", "rmi", ref], check_status=False)
-        shutil.rmtree(self.work, ignore_errors=True)
+        if self.ownership is not None:
+            # Под параллельным прогоном каталог удаляется только со своим маркером:
+            # подменённый путь оставляем родителю, который откажет и не тронет чужое.
+            try:
+                own.remove_work(self.work, self.run_id)
+            except (OSError, own.OwnershipError) as error:
+                self.cleanup_errors.append(f"{self.work}: {error}")
+                print(f"compose-e2e: cannot remove {self.work}: {error}", file=sys.stderr)
+        else:
+            shutil.rmtree(self.work, ignore_errors=True)
+        if self.ownership is not None and self.cleanup_errors:
+            raise Failure("cleanup failed: " + "; ".join(self.cleanup_errors)[:1500])
 
 
 # --- общий стенд ---
@@ -1668,6 +1804,486 @@ def save_logs(directory, name, ctx):
     return str(path)
 
 
+def run_case(ctx, name, logs):
+    """Один случай: одинаково для последовательного и параллельного прогона."""
+    function, _stack_name = CASES[name]
+    case_started = time.monotonic()
+    entry = {"name": name, "status": "failed"}
+    ctx.used = []
+    try:
+        details = function(ctx)
+        entry["status"] = "passed"
+        if details:
+            entry["details"] = details
+    except Skip as skip:
+        entry.update(status="skipped", reason=str(skip))
+    except NotApplicable as reason:
+        entry.update(status="not_applicable", reason=str(reason))
+    except KeyboardInterrupt:
+        entry["reason"] = "interrupted"
+        raise CaseInterrupted(entry)
+    except Exception as error:
+        entry["reason"] = f"{type(error).__name__}: {error}"[:4000]
+        if not isinstance(error, Failure):
+            traceback.print_exc()
+        path = save_logs(logs, name, ctx)
+        if path:
+            entry["log"] = path
+    finally:
+        entry["duration_seconds"] = round(time.monotonic() - case_started, 1)
+    return entry
+
+
+class CaseInterrupted(Exception):
+    def __init__(self, entry):
+        super().__init__(entry.get("reason", "interrupted"))
+        self.entry = entry
+
+
+def group_cases(selected):
+    """Одна группа — один стенд; случаи внутри группы идут в порядке `--list`."""
+    groups, by_name = [], {}
+    for name in selected:
+        stack = CASES[name][1]
+        if stack not in by_name:
+            by_name[stack] = {"group": stack, "cases": []}
+            groups.append(by_name[stack])
+        by_name[stack]["cases"].append(name)
+    return groups
+
+
+def aggregate_cases(selected, groups, results, errors):
+    """Собрать отчёт в порядке `--list`; пропавший или лишний результат — провал.
+
+    Ребёнок мог умереть между случаями. Его частичный файл принимается только по
+    именам из группы, каждый случай — один раз; остальные получают отказ, а не
+    «не запускался, значит всё хорошо».
+    """
+    entries = []
+    for group in groups:
+        result = results.get(group["group"]) or {}
+        reported = result.get("cases") if isinstance(result, dict) else []
+        if not isinstance(reported, list):
+            reported = []
+        counts, valid = {}, {}
+        for item in reported:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            name = item["name"]
+            counts[name] = counts.get(name, 0) + 1
+            valid[name] = item
+        for name in group["cases"]:
+            count = counts.get(name, 0)
+            if count == 1:
+                entry = dict(valid[name])
+                entry.setdefault("duration_seconds", 0)
+            elif count > 1:
+                entry = {"name": name, "status": "failed", "duration_seconds": 0,
+                         "reason": "duplicate case entry from a worker"}
+            else:
+                reason = (errors.get(group["group"]) or result.get("error")
+                          or "the case did not run: the worker reported no result")
+                entry = {"name": name, "status": "failed", "duration_seconds": 0,
+                         "reason": str(reason)[:4000]}
+            entries.append(entry)
+        foreign = sorted(name for name in counts if name not in group["cases"])
+        if foreign:
+            first = next((entry for entry in entries if entry["name"] in group["cases"]), None)
+            if first is not None:
+                first["unexpected_cases"] = foreign
+    done = {entry["name"] for entry in entries}
+    for name in selected:
+        if name not in done:
+            entries.append({"name": name, "status": "failed", "duration_seconds": 0,
+                            "reason": "the case did not run: no worker result"})
+    order = {name: index for index, name in enumerate(selected)}
+    entries.sort(key=lambda entry: order[entry["name"]])
+    return entries
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def shared_prepare(owner_file, data, images, previous):
+    """Общие ресурсы один раз: образы, кэш npm и lock-файлы прежнего выпуска.
+
+    Публичная проекция npm одна на все процессы: она только читается, а исходный
+    кэш остаётся общим и не удаляется. Контейнер извлечения lock-файлов назван по
+    базовому nonce и записан в заголовке владения до `docker create`.
+    """
+    parent = data["parent"]
+    work = Path(parent["work"])
+    check(not work.exists(), f"shared work directory already exists: {work}")
+    work.mkdir(parents=True)
+    os.chmod(work, 0o755)
+    (work / ".ownership-nonce").write_text(f"{data['base_nonce']}\n")
+    locks = [str(d.REPO / "cli/locks")]
+    previous_locks = None
+    if previous is not None:
+        images_data = json.loads(Path(previous).read_text())
+        image = (images_data.get("worker") or {}).get("id")
+        check(image, f"no worker image id in {previous}")
+        previous_locks = extract_cli_locks(
+            image, work / "previous-cli", name=f"{data['base_nonce']}-previous")
+        locks.append(str(previous_locks))
+    if not d.image_present(TOOL_IMAGE):
+        d.run(["docker", "pull", TOOL_IMAGE], timeout=1800)
+    if not d.image_present(POSTGRES_IMAGE):
+        done = d.run(["docker", "pull", POSTGRES_IMAGE], check_status=False, timeout=1800)
+        check(done.returncode == 0,
+              f"cannot pull {POSTGRES_IMAGE}: {(done.stderr or done.stdout)[-500:]}")
+    public = work / "npm-registry"
+    project_npm(locks, public)
+    speech_ref, speech_reason = None, None
+    ref = f"{SPEECH_REPO}:{d.DEFAULT_MODEL}"
+    if d.image_present(ref) or d.run(["docker", "pull", ref], check_status=False, timeout=1800).returncode == 0:
+        speech_ref = ref
+    else:
+        speech_reason = f"speech model image {ref} is not available"
+    return {"npm_public": str(public),
+            "previous_locks": str(previous_locks) if previous_locks else None,
+            "speech_ref": speech_ref, "speech_reason": speech_reason}
+
+
+def _worker_result(path):
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as error:
+        return {"complete": False, "cases": [], "error": f"worker wrote no result: {error}"}
+    if not isinstance(data, dict):
+        return {"complete": False, "cases": [], "error": "worker result is not an object"}
+    data.setdefault("cases", [])
+    data.setdefault("complete", False)
+    return data
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def _die_with_parent():
+    """Linux: SIGTERM ребёнку, если родителя убили, чтобы он успел убрать свой стенд."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+            return
+        if os.getppid() == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+    except (OSError, AttributeError):
+        return
+
+
+def run_group(spec):
+    """Процесс одной группы: свой nonce, свои ресурсы, свой файл результата."""
+    signal.signal(signal.SIGTERM, _interrupt)
+    _die_with_parent()
+    result_path = Path(spec["result"])
+    entries, error, complete = [], None, False
+    ctx = None
+
+    def write():
+        own.atomic_write_json(result_path, {
+            "index": spec["index"], "nonce": spec["nonce"], "group": spec["group"],
+            "pid": os.getpid(), "cases": entries, "complete": complete, "error": error,
+        })
+
+    try:
+        write()
+        ctx = Context(Path(spec["images"]), Path(spec["previous"]) if spec["previous"] else None,
+                      shared=spec["shared"], nonce=spec["nonce"], work=Path(spec["work"]),
+                      ports=spec["ports"], registry_port=spec["registry_port"],
+                      subnets=spec["subnets"], declared_stacks=[spec["group"]],
+                      ownership=own.Ownership(spec["ownership"]), worker_index=spec["index"])
+        for index, name in enumerate(spec["cases"]):
+            print(f"=== [{spec['group']}] {name}", flush=True)
+            try:
+                entry = run_case(ctx, name, Path(spec["logs"]))
+            except CaseInterrupted as stop:
+                entries.append(stop.entry)
+                write()
+                raise KeyboardInterrupt from None
+            entries.append(entry)
+            write()
+            print(f"--- [{spec['group']}] {name}: {entry['status']} "
+                  f"in {entry['duration_seconds']}s {entry.get('reason', '')[:1500]}", flush=True)
+            stack_name = CASES[name][1]
+            if not any(CASES[later][1] == stack_name for later in spec["cases"][index + 1:]):
+                ctx.drop(stack_name)
+        complete = True
+    except KeyboardInterrupt:
+        error = "interrupted"
+    except BaseException as failure:  # noqa: BLE001 — исход процесса обязан попасть в отчёт
+        error = f"{type(failure).__name__}: {failure}"[:2000]
+        if not isinstance(failure, Failure):
+            traceback.print_exc()
+    finally:
+        if ctx is not None:
+            try:
+                ctx.close()
+            except BaseException as failure:  # noqa: BLE001 — уборку проверит родитель
+                complete = False
+                error = (f"{error}; " if error else "") + f"cleanup: {failure}"[:2000]
+        try:
+            write()
+        except BaseException as failure:  # noqa: BLE001 — родитель увидит отсутствие файла
+            print(f"compose-e2e: cannot write the worker result: {failure}", file=sys.stderr)
+
+
+def _stop_children(running):
+    """Связанная отмена: SIGTERM всем, короткая пауза, затем SIGKILL. Уборка — по владению."""
+    if not running:
+        return
+    for process in running:
+        if process.is_alive():
+            process.terminate()
+    deadline = time.monotonic() + CHILD_STOP_GRACE
+    for process in running:
+        process.join(timeout=max(0.0, deadline - time.monotonic()))
+    for process in running:
+        if process.is_alive():
+            process.kill()
+    for process in running:
+        process.join(timeout=1.0)
+
+
+def run_parallel(args, images, previous, selected, report_path, report, logs, started, write_report):
+    """Ограниченный параллельный прогон по группам стендов."""
+    jobs = args.jobs
+    owner_path = own.path_for(report_path)
+    owner_file = own.Ownership(owner_path)
+    if owner_file.exists():
+        try:
+            existing = owner_file.read()
+        except own.OwnershipError as error:
+            print(f"compose-e2e: cannot read {owner_path}: {error}", file=sys.stderr)
+            return 2
+        if existing.get("status") != "cleaned":
+            print(f"compose-e2e: {owner_path} is from an unfinished run; "
+                  f"verify with --report {report_path} --check-ownership or clean it with "
+                  f"--report {report_path} --recover", file=sys.stderr)
+            return 2
+    tmpdir = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
+    base_nonce = secrets.token_hex(8)
+    try:
+        data = own.new_header(report=report_path, base_nonce=base_nonce, jobs=jobs,
+                              images_sha256=sha256_file(images),
+                              previous_images_sha256=sha256_file(previous) if previous else None,
+                              tmpdir=tmpdir)
+        owner_file.create(data, replace=True)
+    except own.OwnershipError as error:
+        print(f"compose-e2e: cannot create the ownership file: {error}", file=sys.stderr)
+        return 2
+    report.update({"jobs": jobs, "ownership": str(owner_path), "workers": [], "cleanup": None})
+    groups = group_cases(selected)
+    results, errors, workers = {}, {}, []
+    running = {}
+    context = multiprocessing.get_context("fork")
+    shared = None
+    pending = deque(groups)
+    next_index = 0
+    used_ports = set()
+    available = []
+    interrupted = False
+    try:
+        shared = shared_prepare(owner_file, data, images, previous)
+        available = d.free_subnets(30)
+        while pending or running:
+            while pending and len(running) < jobs:
+                group = pending.popleft()
+                index = next_index
+                next_index += 1
+                nonce = f"{base_nonce}{index:02d}"
+                ports = own.allocate_ports(STACK_PORTS, exclude=used_ports)
+                used_ports.update(ports)
+                registry_port = own.allocate_ports(1, exclude=used_ports)[0]
+                used_ports.add(registry_port)
+                check(len(available) >= WORKER_SUBNETS,
+                      "not enough free 172.30.2xx subnets for the parallel run")
+                subnets = [f"{available.pop(0)}.0/24" for _ in range(WORKER_SUBNETS)]
+                work = tmpdir / f"aio-test-e2e.{nonce}.work"
+                worker = own.new_worker(data, index=index, nonce=nonce, group=group["group"],
+                                        work=work, ports=ports, registry_port=registry_port,
+                                        subnets=subnets)
+                worker["cases"] = list(group["cases"])
+                owner_file.add_worker(worker)
+                spec = {
+                    "index": index, "nonce": nonce, "group": group["group"],
+                    "cases": list(group["cases"]), "images": str(images),
+                    "previous": str(previous) if previous else None, "work": str(work),
+                    "ports": ports, "registry_port": registry_port, "subnets": subnets,
+                    "shared": shared, "ownership": str(owner_path), "logs": str(logs),
+                    "result": str(report_path.parent / f".{report_path.name}.worker-{index}.json"),
+                }
+                process = context.Process(target=run_group, args=(spec,),
+                                          name=f"compose-e2e-{group['group']}")
+                process.start()
+                running[process] = spec
+                workers.append({"index": index, "group": group["group"], "nonce": nonce,
+                                "pid": process.pid, "cases": list(group["cases"])})
+            if not running:
+                continue
+            ready = multiprocessing.connection.wait([process.sentinel for process in running],
+                                                    timeout=1.0)
+            for sentinel in ready:
+                process = next(item for item in running if item.sentinel == sentinel)
+                spec = running.pop(process)
+                process.join()
+                result = _worker_result(spec["result"])
+                results[spec["group"]] = result
+                if process.exitcode not in (0, None) or not result.get("complete"):
+                    detail = result.get("error")
+                    errors[spec["group"]] = (
+                        f"worker exited with {process.exitcode}"
+                        + (f": {detail}" if detail else ""))
+                else:
+                    # Стенд погашен и сети удалены: подсети можно отдать следующей группе.
+                    available.extend(item.removesuffix(".0/24") for item in spec["subnets"])
+                for worker in workers:
+                    if worker["index"] == spec["index"]:
+                        worker["complete"] = bool(result.get("complete"))
+                        worker["duration_seconds"] = result.get("duration_seconds")
+    except KeyboardInterrupt:
+        interrupted = True
+        print("compose-e2e: interrupted; stopping the workers", file=sys.stderr)
+        _stop_children(running)
+    except BaseException as error:  # noqa: BLE001 — итог должен быть записан
+        interrupted = True
+        errors["_run"] = f"{type(error).__name__}: {error}"[:2000]
+        traceback.print_exc()
+        _stop_children(running)
+    finally:
+        _stop_children(running)
+        for process, spec in list(running.items()):
+            process.join()
+            result = _worker_result(spec["result"])
+            results[spec["group"]] = result
+            if not result.get("complete"):
+                errors.setdefault(spec["group"], result.get("error") or "worker did not finish")
+            running.pop(process)
+        for path in _result_files(report_path, {"workers": workers}):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        entries = aggregate_cases(selected, groups, results, errors)
+        report["cases"] = entries
+        report["workers"] = workers
+        try:
+            current = owner_file.read()
+        except own.OwnershipError as error:
+            current = None
+            errors["ownership"] = f"cannot read the ownership file: {error}"
+        if errors:
+            report["errors"] = {key: str(value)[:2000] for key, value in errors.items()}
+        if current is None:
+            cleanup = {"ok": False, "errors": [errors.get("ownership", "no ownership file")],
+                       "removed": {}, "remaining": {}}
+        elif os.environ.get("E2E_KEEP") == "1":
+            cleanup = {"ok": True, "retained": True, "errors": [], "removed": {},
+                       "remaining": {}}
+        else:
+            try:
+                cleanup = own.cleanup(current)
+            except (own.OwnershipError, OSError) as error:
+                cleanup = {"ok": False, "errors": [f"{type(error).__name__}: {error}"],
+                           "removed": {}, "remaining": {}}
+        report["cleanup"] = cleanup
+        ok = report_ok(entries, args.allow_skip)
+        if errors or not cleanup.get("ok") or interrupted:
+            ok = False
+        if any(entry.get("unexpected_cases") for entry in entries):
+            ok = False
+        report["ok"] = ok
+        status = ("kept" if cleanup.get("retained") else
+                  ("cleaned" if cleanup.get("ok") else "failed"))
+        try:
+            owner_file.set_status(status, cleanup=cleanup, ok=ok,
+                                  finished_at=datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        except (own.OwnershipError, OSError) as error:
+            report["ok"] = False
+            report.setdefault("errors", {})["ownership"] = f"cannot finish the ownership file: {error}"
+        finally:
+            try:
+                owner_file.release()
+            except OSError:
+                pass
+        report.setdefault("duration_seconds", round(time.monotonic() - started, 1))
+        write_report()
+        print("\ncompose-e2e summary:", flush=True)
+        for entry in entries:
+            print(f"  {entry['status']:<14} {entry['duration_seconds']:>7.1f}s  {entry['name']}"
+                  f"{'  (' + entry['reason'].splitlines()[0][:160] + ')' if entry.get('reason') else ''}")
+        if not cleanup.get("ok"):
+            print(f"compose-e2e: cleanup is incomplete: {'; '.join(cleanup.get('errors', []))[:1500]}")
+        print(f"compose-e2e: {'OK' if report['ok'] else 'FAILED'} in "
+              f"{report['duration_seconds']:.0f}s; report {report_path}", flush=True)
+    return 0 if report["ok"] else 1
+
+
+def _result_files(report_path, data):
+    """Временные файлы результатов воркеров рядом с отчётом (только свои индексы)."""
+    return [report_path.parent / f".{report_path.name}.worker-{worker['index']}.json"
+            for worker in data["workers"]]
+
+
+def recover(args):
+    """Явная проверка (`--check-ownership`) или уборка (`--recover`) только своих ресурсов."""
+    report_path = args.report.resolve()
+    path = own.path_for(report_path)
+    if not path.is_file():
+        print(f"compose-e2e: no ownership file {path}", file=sys.stderr)
+        return 2
+    owner_file = own.Ownership(path)
+    try:
+        data = owner_file.read()
+        tmpdir = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
+        own.validate(data, tmpdir=tmpdir)
+        if Path(data.get("report", "")).resolve() != report_path:
+            raise own.OwnershipError(f"ownership file names another report: {data.get('report')!r}")
+        if args.check_ownership:
+            found = own.scan(data)
+            stale = [path for path in _result_files(report_path, data) if path.exists()]
+            if any(found.values()) or stale:
+                print(f"compose-e2e: this run still owns resources in {path}:", file=sys.stderr)
+                for kind, items in found.items():
+                    for item in items:
+                        print(f"  {kind}: {item}", file=sys.stderr)
+                for item in stale:
+                    print(f"  file: {item}", file=sys.stderr)
+                return 1
+            print(f"compose-e2e: no resources of this run remain ({path})")
+            return 0
+        result = own.cleanup(data)
+        for item in _result_files(report_path, data):
+            try:
+                item.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                result["ok"] = False
+                result["errors"].append(f"worker result file {item}: {error}")
+        owner_file.set_status("cleaned" if result["ok"] else "failed", cleanup=result)
+        if not result["ok"]:
+            print("compose-e2e: cleanup is incomplete:", file=sys.stderr)
+            for error in result["errors"]:
+                print(f"  {error}", file=sys.stderr)
+            return 1
+        owner_file.release()
+        print(f"compose-e2e: own resources are cleaned; verified empty ({path})")
+        return 0
+    except (own.OwnershipError, OSError, ValueError, KeyError) as error:
+        print(f"compose-e2e: refusing recovery: {error}", file=sys.stderr)
+        return 1
+
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="scripts/compose-e2e/run.sh",
@@ -1679,9 +2295,21 @@ def parse_args(argv):
     parser.add_argument("--allow-skip", action="append", default=[], metavar="NAME",
                         help="a skip of this case does not fail the run (repeatable)")
     parser.add_argument("--list", action="store_true", help="print the case names and exit")
+    parser.add_argument("--jobs", type=int, default=1, metavar="N",
+                        help="run stack groups in up to N processes (1..4, default 1)")
+    parser.add_argument("--recover", action="store_true",
+                        help="clean only the resources named by <report>.ownership.json")
+    parser.add_argument("--check-ownership", action="store_true",
+                        help="verify that the interrupted parallel run left no resources")
     args = parser.parse_args(argv)
     if args.list:
         return args
+    if args.recover or args.check_ownership:
+        if not args.report:
+            parser.error("--report is required with --recover and --check-ownership")
+        return args
+    if not 1 <= args.jobs <= 4:
+        parser.error("--jobs must be between 1 and 4")
     if not args.images or not args.report:
         parser.error("--images and --report are required")
     for path in (args.images, args.previous_images):
@@ -1698,6 +2326,8 @@ def main(argv):
     if args.list:
         print("\n".join(CASES))
         return 0
+    if args.recover or args.check_ownership:
+        return recover(args)
     for tool in ("docker", "jq"):
         if shutil.which(tool) is None:
             print(f"compose-e2e: {tool} is not installed", file=sys.stderr)
@@ -1708,7 +2338,6 @@ def main(argv):
     report_path = args.report.resolve()
     report_path.parent.mkdir(parents=True, exist_ok=True)
     logs = report_path.parent / f"{report_path.stem}-logs"
-    ctx = Context(images, previous)
     report = {
         "started_at": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "images": json.loads(images.read_text()),
@@ -1730,36 +2359,22 @@ def main(argv):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupted)
+    if args.jobs > 1:
+        return run_parallel(args, images, previous, selected, report_path, report, logs,
+                            started, write_report)
+    ctx = Context(images, previous)
     try:
         for index, name in enumerate(selected):
             function, stack_name = CASES[name]
             print(f"=== {name}", flush=True)
-            case_started = time.monotonic()
-            entry = {"name": name, "status": "failed"}
-            ctx.used = []
             try:
-                details = function(ctx)
-                entry["status"] = "passed"
-                if details:
-                    entry["details"] = details
-            except Skip as skip:
-                entry.update(status="skipped", reason=str(skip))
-            except NotApplicable as reason:
-                entry.update(status="not_applicable", reason=str(reason))
-            except KeyboardInterrupt:
-                entry["reason"] = "interrupted"
-                raise
-            except Exception as error:
-                entry["reason"] = f"{type(error).__name__}: {error}"[:4000]
-                if not isinstance(error, Failure):
-                    traceback.print_exc()
-                path = save_logs(logs, name, ctx)
-                if path:
-                    entry["log"] = path
-            finally:
-                entry["duration_seconds"] = round(time.monotonic() - case_started, 1)
-                report["cases"].append(entry)
+                entry = run_case(ctx, name, logs)
+            except CaseInterrupted as stop:
+                report["cases"].append(stop.entry)
                 write_report()
+                raise KeyboardInterrupt from None
+            report["cases"].append(entry)
+            write_report()
             print(f"--- {name}: {entry['status']} in {entry['duration_seconds']}s "
                   f"{entry.get('reason', '')[:1500]}", flush=True)
             if stack_name and not any(CASES[later][1] == stack_name for later in selected[index + 1 :]):
