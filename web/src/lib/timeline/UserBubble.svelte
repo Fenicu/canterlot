@@ -398,6 +398,19 @@
   /* Значок держит цель касания, но не делает строку статуса выше: поле съедается отрицательным отступом.
      Обойма не сжимается: иначе последняя кнопка отрывалась бы от пары и вставала отдельной строкой. */
   .message-actions { flex: none; align-items: center; margin-left: auto; margin-block: calc((var(--target) - var(--fs-sm) * var(--lh-body)) / -2); }
+  /* Узкая лента: у футера две постоянные строки. Статус стоит сразу под текстом, обойма действий —
+     своей строкой справа. Ширина пузыря не зависит от подписи: короткое сообщение не меняет размер,
+     когда этап доставки сменяется временем, а действия не перескакивают между строками. */
+  @container (max-width: 40rem) {
+    .bubble { width: 100%; }
+    .status-row { flex-direction: column; align-items: flex-start; row-gap: var(--s2); }
+    /* Подпись дорожки держит тот же кегль и интервал, что и время: футер не меняет высоту,
+       когда идущая доставка сменяется итогом. */
+    .status-row :global(.st-status) { font-size: var(--fs-sm); line-height: var(--lh-body); }
+    /* На своей строке цель касания больше не прячется в строку статуса: её высота честно
+       входит в футер, а зазор до подписи остаётся постоянным. */
+    .message-actions { align-self: flex-end; margin-left: var(--s0); margin-block: var(--s0); }
+  }
   [data-state='rejected'] .status { color: var(--danger); font-weight: var(--weight-medium); }
   [data-state='acceptance_unconfirmed'] .status { color: var(--warning); }
   .files { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s2); margin: 0; padding: 0; list-style: none; }
