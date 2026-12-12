@@ -400,6 +400,17 @@ assert_eq "$(rres published)" "no" "nothing was published"
 teardown_case
 case_end
 
+case_begin "missing or unreadable old chunks block publication"
+setup_installer chunks
+rm -rf "${INSTALLER_HUB_ROOT}/opt/canterlot/web/releases/1.0.0/_app/immutable"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "the run stops"
+assert_eq "$(rres published)" "no" "nothing is published"
+assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "0" "publication did not run"
+assert_contains "${RDIR}/hub-update-${RVER}.log" "immutable chunks" "the log names the missing chunks"
+teardown_case
+case_end
+
 case_begin "a changed database identity blocks publication"
 setup_installer bad-identity
 : >"${FAKE_ROOT}/state/installer-hub-bad-identity"
