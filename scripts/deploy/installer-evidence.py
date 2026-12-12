@@ -570,6 +570,118 @@ def cmd_mount_guard(args):
     return {"mounts": len(mounts)}
 
 
+def cmd_cargo_artifact(args):
+    """Единственный исполняемый тест из вывода cargo --message-format json.
+
+    Cargo печатает по строке JSON на артефакт; не-JSON строки (диагностика) не
+    считаются артефактами. Две разные исполняемые копии одного теста — отказ:
+    закреплять неясный набор нельзя.
+    """
+    found = []
+    with open(args.file, encoding="utf-8") as file:
+        for number, line in enumerate(file, 1):
+            text = line.strip()
+            if not text.startswith("{"):
+                continue
+            try:
+                item = json.loads(text)
+            except ValueError as err:
+                raise ValueError(f"{args.file}:{number}: not a Cargo JSON line: {err}") from err
+            if item.get("reason") != "compiler-artifact":
+                continue
+            target = item.get("target") or {}
+            if target.get("name") != args.target or "test" not in (target.get("kind") or []):
+                continue
+            executable = item.get("executable")
+            if executable:
+                found.append(executable)
+    unique = sorted(set(found))
+    if len(unique) != 1:
+        raise ValueError(f"expected exactly one test executable for {args.target}, found {len(unique)}: {unique}")
+    executable = unique[0]
+    if not os.path.isabs(executable):
+        raise ValueError(f"the test executable is not absolute: {executable}")
+    if not os.path.isfile(executable) or not os.access(executable, os.X_OK):
+        raise ValueError(f"the test executable is missing or not executable: {executable}")
+    return {"compat_executable": executable}
+
+
+def cmd_test_list(args):
+    """Ровно один исполняемый тест с закреплённым именем, а не пропуск или bench."""
+    wanted = f"{args.name}: test"
+    seen = 0
+    with open(args.file, encoding="utf-8") as file:
+        for line in file:
+            if line.strip() == wanted:
+                seen += 1
+    if seen != 1:
+        raise ValueError(f"the test list names {seen} copies of {args.name}, want exactly one executed test")
+    return {"compat_test": args.name}
+
+
+def cmd_db_identity(args):
+    row = args.row.strip()
+    fields = row.split("|")
+    if len(fields) != 5:
+        raise ValueError(f"the database identity query returned an unexpected shape: {row!r}")
+    names = ("system_identifier", "database_oid", "installation_id", "restore_generation", "owner_id")
+    values = dict(zip(names, fields))
+    empty = [name for name in names if not values[name]]
+    if empty:
+        raise ValueError(f"the database identity is incomplete: {empty}")
+    return {f"db_{name}": values[name] for name in names}
+
+
+def cmd_pbs_state(args):
+    """Состояние именно того снимка PBS, который назвал vzdump.
+
+    Если volid известен, совпадение по одной заметке не принимается: нужен точный
+    архив в ожидаемом хранилище, тот же CT и проверка не старше запуска.
+    """
+    rows = load_json(args.file)
+    if not isinstance(rows, list):
+        raise ValueError(f"{args.file}: the PBS content list is not a JSON list")
+    volid = args.volid
+    notes = args.notes
+    started = args.started
+    vmid = str(args.vmid)
+    storage = args.storage
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rid = str(row.get("volid") or "")
+        rnotes = str(row.get("notes") or "")
+        if volid:
+            match = rid == volid or rid.endswith(volid) or rid.endswith("/" + volid.lstrip("/"))
+            if match and storage and not rid.startswith(f"{storage}:"):
+                match = False
+        elif notes:
+            match = rnotes == notes
+        else:
+            try:
+                ctime = float(row.get("ctime") or 0)
+            except (TypeError, ValueError):
+                return {"pbs_state": "failed"}
+            match = str(row.get("vmid")) == vmid and ctime >= started
+        if not match:
+            continue
+        if str(row.get("vmid")) != vmid:
+            return {"pbs_state": "failed"}
+        try:
+            ctime = float(row.get("ctime") or 0)
+        except (TypeError, ValueError):
+            return {"pbs_state": "failed"}
+        if ctime + 60 < started:
+            return {"pbs_state": "missing"}
+        verify = ((row.get("verification") or {}).get("state") or "").lower()
+        if verify == "ok":
+            return {"pbs_state": "ok"}
+        if verify in ("failed", "error"):
+            return {"pbs_state": "failed"}
+        return {"pbs_state": "pending"}
+    return {"pbs_state": "missing"}
+
+
 def cmd_web_version(args):
     text = load_json(args.file)
     version = text.get("version")
@@ -699,6 +811,29 @@ def main(argv):
     one.add_argument("--file", required=True)
     one.add_argument("--sha12", required=True)
     one.set_defaults(func=cmd_web_version)
+
+    one = sub.add_parser("cargo-artifact")
+    one.add_argument("--file", required=True)
+    one.add_argument("--target", default="it")
+    one.set_defaults(func=cmd_cargo_artifact)
+
+    one = sub.add_parser("test-list")
+    one.add_argument("--file", required=True)
+    one.add_argument("--name", required=True)
+    one.set_defaults(func=cmd_test_list)
+
+    one = sub.add_parser("db-identity")
+    one.add_argument("--row", required=True)
+    one.set_defaults(func=cmd_db_identity)
+
+    one = sub.add_parser("pbs-state")
+    one.add_argument("--file", required=True)
+    one.add_argument("--volid", default="")
+    one.add_argument("--notes", default="")
+    one.add_argument("--started", type=int, required=True)
+    one.add_argument("--vmid", required=True)
+    one.add_argument("--storage", required=True)
+    one.set_defaults(func=cmd_pbs_state)
 
     one = sub.add_parser("old-chunks")
     one.add_argument("--current", required=True)

@@ -1,0 +1,549 @@
+#!/usr/bin/env bash
+# Стенд новой ветки установки: compat-build, stable, stable-payload и window.
+# Синтетический хост в FAKE_ROOT, подменённые ssh/docker/psql, фейковый cargo,
+# который отдаёт один Cargo JSON с исполняемым тестом. Настоящие cargo, ssh,
+# docker и systemctl не запускаются.
+# shellcheck disable=SC2015 # assert pattern: both branches always exit 0
+HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${HARNESS_DIR}/../../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib-harness.sh
+# shellcheck disable=SC1091 # общая обвязка лежит рядом и не входит в этот файл
+source "${HARNESS_DIR}/lib-harness.sh"
+unset -f cargo
+
+ORIGIN="https://hub.canterlot.test"
+INSTALLATION_ID="00000000-0000-7000-8000-000000000001"
+RESTORE_ID="00000000-0000-7000-8000-000000000002"
+OWNER_ID="00000000-0000-7000-8000-000000000003"
+SYSTEM_ID="7000000000000000001"
+DATABASE_OID=16384
+SOURCE_SHA=""
+SOURCE_SHA12=""
+RVER="1.1.0"
+SESSION=""
+WORKDIR=""
+
+# Запись Adopt: тот же набор полей, что пишет canterlot-ctl.
+write_adopt() {
+    local dir="$1"
+    mkdir -p "${dir}"
+    python3 - "${dir}" "${INSTALLATION_ID}" "${RESTORE_ID}" "${OWNER_ID}" "${SYSTEM_ID}" "${DATABASE_OID}" <<'PY'
+import datetime, json, os, sys
+out, installation, restore, owner, system, oid = sys.argv[1:7]
+now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+record = {
+    "id": "01900000-0000-7000-8000-000000000001",
+    "kind": "Adopt",
+    "target": "1.0.0",
+    "previous": None,
+    "db_identity": {
+        "system_identifier": system,
+        "database_oid": int(oid),
+        "installation_id": installation,
+        "restore_generation": restore,
+        "owner_id": owner,
+    },
+    "dump": None,
+    "phase": "done",
+    "traffic": "Admitted",
+    "history": [[now, "begin"], [now, "done"]],
+    "result": "Done",
+    "workers": [],
+    "details": {"migrations": [], "tables": 12, "reason": None, "warnings": [], "manual": [], "created_paths": [], "adopt": {}},
+}
+with open(os.path.join(out, record["id"] + ".json"), "w", encoding="utf-8") as file:
+    json.dump(record, file, indent=2)
+    file.write("\n")
+PY
+}
+
+make_repo() {
+    WORKDIR="${FAKE_ROOT}/repo"
+    mkdir -p "${WORKDIR}/scripts/deploy" "${WORKDIR}/crates/canterlot-worker/tests/it"
+    cp "${REPO_ROOT}/scripts/deploy/installer.sh" "${REPO_ROOT}/scripts/deploy/installer-evidence.py" \
+        "${REPO_ROOT}/scripts/deploy/installer-payload.py" "${REPO_ROOT}/scripts/deploy/expectations.py" \
+        "${REPO_ROOT}/scripts/deploy/deploy.conf" "${WORKDIR}/scripts/deploy/"
+    chmod +x "${WORKDIR}"/scripts/deploy/installer*.py
+    (
+        cd "${WORKDIR}" || exit 1
+        export GIT_CONFIG_GLOBAL="${FAKE_ROOT}/gitconfig" GIT_CONFIG_NOSYSTEM=1
+        git config --file "${GIT_CONFIG_GLOBAL}" user.name Fixture
+        git config --file "${GIT_CONFIG_GLOBAL}" user.email fixture@canterlot.invalid
+        git init -q
+        git add -A
+        git commit -q -m "Начало"
+    )
+    SOURCE_SHA="$(GIT_CONFIG_GLOBAL="${FAKE_ROOT}/gitconfig" GIT_CONFIG_NOSYSTEM=1 git -C "${WORKDIR}" rev-parse HEAD)"
+    SOURCE_SHA12="${SOURCE_SHA:0:12}"
+    SESSION="${FAKE_ROOT}/state/session"
+}
+
+make_fake_cargo() {
+    cat >"${FAKE_ROOT}/fake-bin/cargo" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'cargo %s\n' "$*" >>"${FAKE_ROOT}/state/calls.log"
+mode="$(cat "${FAKE_ROOT}/state/cargo-mode" 2>/dev/null || echo single)"
+case " $* " in
+    *" --no-run "*) ;;
+    *) echo "fake-cargo: only --no-run is allowed" >&2; exit 91 ;;
+esac
+case "${mode}" in
+    none) printf '{"reason":"compiler-artifact","target":{"kind":["test"],"name":"it"},"executable":null}\n' ;;
+    two)
+        printf '{"reason":"compiler-artifact","target":{"kind":["test"],"name":"it"},"executable":"%s/state/spec-compat-test"}\n' "${FAKE_ROOT}"
+        printf '{"reason":"compiler-artifact","target":{"kind":["test"],"name":"it"},"executable":"%s/state/spec-compat-test-2"}\n' "${FAKE_ROOT}"
+        ;;
+    bad) printf 'not json\n' ;;
+    *) printf '{"reason":"compiler-artifact","target":{"kind":["test"],"name":"it"},"executable":"%s/state/spec-compat-test"}\n' "${FAKE_ROOT}" ;;
+esac
+SH
+    chmod 0755 "${FAKE_ROOT}/fake-bin/cargo"
+    cat >"${FAKE_ROOT}/state/spec-compat-test" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+mode="$(cat "${FAKE_ROOT}/state/compat-mode" 2>/dev/null || echo ok)"
+case " $* " in
+    *" --list "*)
+        printf 'spec_compat::new_control_side_speaks_to_the_old_release_binary: test\n'
+        exit 0 ;;
+esac
+[ -n "${CANTERLOT_OLD_RELEASE_BIN:-}" ] || { echo "old release binary is not set" >&2; exit 21; }
+case "${mode}" in
+    skip)
+        printf 'running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s\n'
+        exit 0 ;;
+    ignore)
+        printf 'running 1 test\ntest spec_compat::new_control_side_speaks_to_the_old_release_binary ... ignored\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'
+        exit 0 ;;
+    fail) echo "compat failure (fixture)" >&2; exit 1 ;;
+esac
+printf 'compat %s\n' "${CANTERLOT_OLD_RELEASE_BIN}" >>"${FAKE_ROOT}/state/calls.log"
+printf 'running 1 test\ntest spec_compat::new_control_side_speaks_to_the_old_release_binary ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'
+SH
+    chmod 0755 "${FAKE_ROOT}/state/spec-compat-test"
+    cp "${FAKE_ROOT}/state/spec-compat-test" "${FAKE_ROOT}/state/spec-compat-test-2"
+}
+
+make_site() {
+    local hub="${INSTALLER_HUB_ROOT}" worker="${INSTALLER_WORKER_HOME}"
+    local ops="${hub}/var/lib/canterlot/ops" rel="${hub}/opt/canterlot/hub/releases/1.0.0"
+    mkdir -p "${hub}/etc/canterlot" "${hub}/etc/canterlot/manifest" "${hub}/usr/local/bin" \
+        "${hub}/opt/canterlot/ctl/1.0.0" "${rel}/bin" "${hub}/opt/canterlot/web/releases/1.0.0/_app" \
+        "${hub}/var/lib/canterlot/backups" "${hub}/var/lib/canterlot/postgres" \
+        "${hub}/var/lib/canterlot/staging" "${ops}"
+    cat >"${hub}/etc/canterlot/install.toml" <<EOF
+format = 1
+tls = "external"
+origin = "${ORIGIN}"
+grpc_endpoint = "hub.canterlot.test:7443"
+grpc_publish_ip = "192.0.2.5"
+http_publish_ip = "192.0.2.5"
+manifest_dir = "${hub}/etc/canterlot/manifest"
+hub_uid = 980
+hub_gid = 980
+created_paths = []
+adopted_paths = []
+
+[components]
+postgres = true
+hub = true
+web = true
+caddy = true
+worker = false
+host_agent = false
+EOF
+    printf 'installation_id = "%s"\nrestore_generation = "%s"\nrestore_in_progress = false\n' \
+        "${INSTALLATION_ID}" "${RESTORE_ID}" >"${hub}/etc/canterlot/manifest/installation.toml"
+    cp "${FAKE_WORKER_BIN}" "${rel}/bin/canterlot-hub"
+    chmod 0755 "${rel}/bin/canterlot-hub"
+    ln -sfn releases/1.0.0 "${hub}/opt/canterlot/hub/current"
+    printf '<!doctype html>\n' >"${hub}/opt/canterlot/web/releases/1.0.0/200.html"
+    printf '{"version":"111111111111"}\n' >"${hub}/opt/canterlot/web/releases/1.0.0/_app/version.json"
+    printf '// old\n' >"${hub}/opt/canterlot/web/releases/1.0.0/_app/old.js"
+    ln -sfn releases/1.0.0 "${hub}/opt/canterlot/web/build"
+    cat >"${hub}/opt/canterlot/ctl/1.0.0/canterlot" <<SH
+#!/bin/sh
+echo fixture
+SH
+    chmod 0755 "${hub}/opt/canterlot/ctl/1.0.0/canterlot"
+    ln -sfn "${hub}/opt/canterlot/ctl/1.0.0/canterlot" "${hub}/usr/local/bin/canterlot"
+    write_adopt "${ops}"
+    printf '%s|%s|%s|%s|%s\n' "${SYSTEM_ID}" "${DATABASE_OID}" "${INSTALLATION_ID}" "${RESTORE_ID}" "${OWNER_ID}" \
+        >"${FAKE_ROOT}/state/db-identity.txt"
+    export INSTALLER_CTL_SHA256
+    INSTALLER_CTL_SHA256="$(sha256sum "${hub}/opt/canterlot/ctl/1.0.0/canterlot" | cut -d' ' -f1)"
+
+    mkdir -p "${worker}/.local/opt/canterlot/releases/111111111111/bin" \
+        "${worker}/.local/opt/canterlot/releases/222222222222/bin" \
+        "${worker}/.config/canterlot" "${worker}/.local/state/canterlot-ctl/ops"
+    cp "${FAKE_WORKER_BIN}" "${worker}/.local/opt/canterlot/releases/111111111111/bin/canterlot-worker"
+    cp "${FAKE_WORKER_BIN}" "${worker}/.local/opt/canterlot/releases/222222222222/bin/canterlot-worker"
+    chmod 0755 "${worker}/.local/opt/canterlot/releases/111111111111/bin/canterlot-worker" \
+        "${worker}/.local/opt/canterlot/releases/222222222222/bin/canterlot-worker"
+    ln -sfn "releases/111111111111" "${worker}/.local/opt/canterlot/current"
+    printf '[machine]\nname = "workstation"\nmachine_id = "00000000-0000-7000-8000-0000000000ab"\n[codex]\n[opencode]\n' \
+        >"${worker}/.config/canterlot/worker.toml"
+    python3 - "${FAKE_ROOT}/state/worker-status.json" "${worker}" <<'PY'
+import json, sys
+path, home = sys.argv[1:3]
+status = {
+    "version": "1.0.0",
+    "connected": True,
+    "connected_since": "2026-01-01T00:00:00Z",
+    "hub_version": "1.0.0",
+    "executions": [
+        {"id": "01900000-0000-7000-8000-0000000000aa", "attached": True,
+         "supervisor_exe": home + "/.local/opt/canterlot/releases/111111111111/bin/canterlot-worker"},
+        {"id": "01900000-0000-7000-8000-0000000000bb", "attached": True,
+         "supervisor_exe": home + "/.local/opt/canterlot/releases/222222222222/bin/canterlot-worker"},
+        {"id": "01900000-0000-7000-8000-0000000000cc", "attached": True,
+         "supervisor_exe": home + "/.local/opt/canterlot/releases/111111111111/bin/canterlot-worker"},
+    ],
+}
+json.dump(status, open(path, "w", encoding="utf-8"))
+PY
+}
+
+make_dist() {
+    local dist="${FAKE_ROOT}/dist/${SOURCE_SHA12}" pub="${FAKE_ROOT}/dist/${SOURCE_SHA12}/publish"
+    local work="${FAKE_ROOT}/tmp/distwork"
+    rm -rf "${dist}" "${work}"
+    mkdir -p "${pub}" "${work}/hub" "${work}/worker" "${work}/ctl" "${work}/web/_app/immutable"
+    printf '#!/bin/sh\necho install\n' >"${pub}/install.sh"
+    printf 'default-src self\n' >"${pub}/canterlot-csp-${RVER}.txt"
+    printf 'env\n' >"${pub}/env.example"
+    printf 'compose\n' >"${pub}/compose.yaml"
+    printf 'compose\n' >"${pub}/compose.grpc.yaml"
+    printf 'compose\n' >"${pub}/compose.sandbox.yaml"
+    printf 'compose\n' >"${pub}/compose.updater.yaml"
+    printf '#!/bin/sh\necho hub\n' >"${work}/hub/canterlot-hub"
+    printf '#!/bin/sh\necho worker\n' >"${work}/worker/canterlot-worker"
+    printf '#!/bin/sh\necho ctl\n' >"${work}/ctl/canterlot"
+    printf '<!doctype html>\n' >"${work}/web/200.html"
+    printf '{"version":"%s"}\n' "${SOURCE_SHA12}" >"${work}/web/_app/version.json"
+    printf '// new\n' >"${work}/web/_app/immutable/app.js"
+    tar -czf "${pub}/canterlot-hub-${RVER}-x86_64-linux-gnu.tar.gz" -C "${work}/hub" canterlot-hub
+    tar -czf "${pub}/canterlot-worker-${RVER}-x86_64-linux-gnu.tar.gz" -C "${work}/worker" canterlot-worker
+    tar -czf "${pub}/canterlot-${RVER}-x86_64-linux.tar.gz" -C "${work}/ctl" canterlot
+    tar -czf "${pub}/canterlot-web-${RVER}.tar.gz" -C "${work}/web" 200.html _app
+    (
+        cd "${pub}" || exit 1
+        mapfile -t names < <(find . -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+        sha256sum -- "${names[@]}" >SHA256SUMS
+        { printf '%s\n' "${names[@]}"; printf 'SHA256SUMS\n'; } | LC_ALL=C sort >../assets.inventory
+    )
+    (
+        cd "${FAKE_ROOT}/dist/${SOURCE_SHA12}" || exit 1
+        : >SHA256SUMS
+        for name in $(find publish -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort); do
+            printf '%s  publish/%s\n' "$(sha256sum "publish/${name}" | cut -d' ' -f1)" "${name}" >>SHA256SUMS
+        done
+        printf '%s  assets.inventory\n' "$(sha256sum assets.inventory | cut -d' ' -f1)" >>SHA256SUMS
+    )
+    DIST="${FAKE_ROOT}/dist/${SOURCE_SHA12}"
+}
+
+run_installer() {
+    local out="${FAKE_ROOT}/state/installer.out"
+    IRC=0
+    (cd "${WORKDIR}" && bash scripts/deploy/installer.sh "$@") >"${out}" 2>&1 || IRC=$?
+    return 0
+}
+installer_out() { cat "${FAKE_ROOT}/state/installer.out"; }
+installer_fact() { sed -n "s/^$1=//p" "${FAKE_ROOT}/state/installer.out" | head -1; }
+calls() { cat "${FAKE_ROOT}/state/calls.log"; }
+cargo_calls() { grep -c '^cargo ' "${FAKE_ROOT}/state/calls.log" || true; }
+compat_runs() { grep -c '^compat ' "${FAKE_ROOT}/state/calls.log" || true; }
+
+fresh_case() {
+    setup_case "installer-window-$1"
+    make_repo
+    make_fake_cargo
+    make_site
+}
+
+# --- pbs-state ------------------------------------------------------------------------
+
+case_begin "pbs-state requires the exact archive and storage when volid is known"
+setup_case pbs-state
+PBS_FILE="${FAKE_ROOT}/state/pbs.json"
+pbs_state() {
+    PBRC=0
+    python3 -I "${REPO_ROOT}/scripts/deploy/installer-evidence.py" pbs-state --file "${PBS_FILE}" \
+        --started 1000 --vmid 101 --storage backup_storage "$@" >"${FAKE_ROOT}/state/pbs.out" 2>&1 || PBRC=$?
+    if ((PBRC != 0)); then case_fail "pbs-state exited ${PBRC}: $(cat "${FAKE_ROOT}/state/pbs.out")"; fi
+}
+pbs_value() { sed -n "s/^pbs_state=//p" "${FAKE_ROOT}/state/pbs.out" | head -1; }
+cat >"${PBS_FILE}" <<'EOF'
+[{"vmid":101,"ctime":2000,"volid":"backup_storage:backup/ct/101/right","notes":"pre-new","verification":{"state":"ok"}},
+ {"vmid":101,"ctime":2000,"volid":"backup_storage:backup/ct/101/other","notes":"pre-new","verification":{"state":"ok"}}]
+EOF
+pbs_state --volid backup_storage:backup/ct/101/missing --notes pre-new
+assert_eq "$(pbs_value)" "missing" "a note match alone does not prove the named archive"
+pbs_state --volid backup_storage:backup/ct/101/right --notes pre-new
+assert_eq "$(pbs_value)" "ok" "the exact archive is accepted"
+cat >"${PBS_FILE}" <<'EOF'
+[{"vmid":101,"ctime":2000,"volid":"other:backup/ct/101/right","notes":"pre-new","verification":{"state":"ok"}}]
+EOF
+pbs_state --volid backup/ct/101/right --notes pre-new
+assert_eq "$(pbs_value)" "missing" "a snapshot in another storage is not accepted"
+cat >"${PBS_FILE}" <<'EOF'
+[{"vmid":102,"ctime":2000,"volid":"backup_storage:backup/ct/101/right","notes":"pre-new","verification":{"state":"ok"}}]
+EOF
+pbs_state --volid backup_storage:backup/ct/101/right --notes pre-new
+assert_eq "$(pbs_value)" "failed" "another CT with the same archive name is not accepted"
+cat >"${PBS_FILE}" <<'EOF'
+[{"vmid":101,"ctime":100,"volid":"backup_storage:backup/ct/101/right","notes":"pre-new","verification":{"state":"ok"}}]
+EOF
+pbs_state --volid backup_storage:backup/ct/101/right --notes pre-new
+assert_eq "$(pbs_value)" "missing" "an old snapshot is not fresh"
+cat >"${PBS_FILE}" <<'EOF'
+[{"vmid":101,"ctime":2000,"volid":"backup_storage:backup/ct/101/right","notes":"pre-new","verification":{"state":"failed"}}]
+EOF
+pbs_state --volid backup_storage:backup/ct/101/right --notes pre-new
+assert_eq "$(pbs_value)" "failed" "a failed verification is refused"
+cat >"${PBS_FILE}" <<'EOF'
+[{"vmid":101,"ctime":2000,"volid":"backup_storage:backup/ct/101/right","notes":"pre-new","verification":{"state":"pending"}}]
+EOF
+pbs_state --volid backup_storage:backup/ct/101/right --notes pre-new
+assert_eq "$(pbs_value)" "pending" "a pending verification is neither success nor failure"
+cat >"${PBS_FILE}" <<'EOF'
+[{"vmid":101,"ctime":2000,"volid":"backup_storage:backup/ct/101/right","notes":"pre-new","verification":{"state":"ok"}}]
+EOF
+pbs_state --notes pre-new
+assert_eq "$(pbs_value)" "ok" "a legacy note-only record still works when no volid was named"
+teardown_case
+case_end
+
+# --- compat-build ---------------------------------------------------------------------
+
+case_begin "compat-build pins exactly one Cargo test executable and repeats without cargo"
+fresh_case compat
+run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+assert_eq "${IRC}" "0" "compat-build exits 0"
+hash="$(installer_fact compat_sha256)"
+[[ ${hash} =~ ^[0-9a-f]{64}$ ]] && case_ok "compat_sha256 is a sha256" || case_fail "compat_sha256 [${hash}]"
+assert_eq "$(sha256sum "${SESSION}/spec-compat.bin" | cut -d' ' -f1)" "${hash}" "the pinned binary matches the hash"
+assert_eq "$(installer_fact compat_test)" "spec_compat::new_control_side_speaks_to_the_old_release_binary" "the single test is pinned"
+assert_eq "$(cargo_calls)" "1" "cargo ran once"
+run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+assert_eq "${IRC}" "0" "a repeat exits 0"
+assert_eq "$(installer_fact compat_sha256)" "${hash}" "a repeat returns the same hash"
+assert_eq "$(cargo_calls)" "1" "a repeat does not rebuild"
+printf 'tampered\n' >>"${SESSION}/spec-compat.bin"
+run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+assert_eq "${IRC}" "2" "a changed pinned binary is refused"
+assert_eq "$(cargo_calls)" "1" "a changed pin is not silently rebuilt"
+teardown_case
+case_end
+
+case_begin "compat-build refuses a tree that is not the named HEAD"
+fresh_case dirty
+printf 'changed\n' >>"${WORKDIR}/scripts/deploy/installer.sh"
+run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+assert_eq "${IRC}" "2" "a dirty tracked tree is refused"
+assert_eq "$(cargo_calls)" "0" "cargo did not run"
+teardown_case
+case_end
+
+case_begin "compat-build refuses an absent, duplicated or malformed executable"
+for mode in none two bad; do
+    fresh_case "cargo-${mode}"
+    printf '%s\n' "${mode}" >"${FAKE_ROOT}/state/cargo-mode"
+    run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+    assert_eq "${IRC}" "2" "${mode}: refused"
+    [ ! -f "${SESSION}/spec-compat.bin" ] && case_ok "${mode}: no binary pinned" || case_fail "${mode}: a binary was pinned"
+    teardown_case
+done
+case_end
+
+# --- stable ---------------------------------------------------------------------------
+
+case_begin "stable snapshots the host, operations, DB and every current supervisor without cargo"
+fresh_case stable
+run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+compat="$(installer_fact compat_sha256)"
+run_installer stable --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}" --compat-sha256 "${compat}"
+assert_eq "${IRC}" "0" "stable exits 0"
+stable="$(installer_fact stable_sha256)"
+assert_eq "${stable}" "$(sha256sum "${SESSION}/stable.facts" | cut -d' ' -f1)" "stable_sha256 is the facts hash"
+assert_contains "${SESSION}/stable.facts" "hub_previous=1.0.0" "the live hub version is pinned"
+assert_contains "${SESSION}/stable.facts" "worker_previous_link=releases/111111111111" "the worker current link is pinned"
+assert_contains "${SESSION}/stable.facts" "ops_digest=" "the hub operation digest is pinned"
+assert_contains "${SESSION}/stable.facts" "db_identity=ok" "the live database identity is checked"
+[ ! -f "${SESSION}/worker-executions.json" ] && case_ok "stable writes no live execution snapshot" || case_fail "stable wrote worker-executions.json"
+assert_eq "$(cargo_calls)" "1" "stable used the pinned test, not cargo"
+assert_eq "$(compat_runs)" "2" "compat ran against each distinct supervisor binary"
+inode="$(stat -c %i "${SESSION}/stable.facts")"
+run_installer stable --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}" --compat-sha256 "${compat}"
+assert_eq "${IRC}" "0" "a repeat exits 0"
+assert_eq "$(installer_fact stable_sha256)" "${stable}" "a repeat returns the same stable hash"
+assert_eq "$(stat -c %i "${SESSION}/stable.facts")" "${inode}" "the stable snapshot was not rewritten"
+ln -sfn releases/1.0.0 "${INSTALLER_HUB_ROOT}/opt/canterlot/hub/current"
+printf '{"version":"deadbeefdead"}\n' >"${INSTALLER_HUB_ROOT}/opt/canterlot/web/releases/1.0.0/_app/version.json"
+run_installer stable --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}" --compat-sha256 "${compat}"
+assert_eq "${IRC}" "2" "a changed host is refused"
+teardown_case
+case_end
+
+case_begin "stable still checks the current worker when there are no live executions"
+fresh_case stable-empty
+python3 - "${FAKE_ROOT}/state/worker-status.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+status = json.load(open(path, encoding="utf-8"))
+status["executions"] = []
+json.dump(status, open(path, "w", encoding="utf-8"))
+PY
+run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+compat="$(installer_fact compat_sha256)"
+run_installer stable --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}" --compat-sha256 "${compat}"
+assert_eq "${IRC}" "0" "stable exits 0"
+assert_eq "$(compat_runs)" "1" "the current worker binary is always checked"
+teardown_case
+case_end
+
+# --- stable-payload and standard verify/stage ------------------------------------------
+
+case_begin "stable-payload pins the payload once and standard verify and stage use the same session"
+fresh_case payload
+make_dist
+run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+compat="$(installer_fact compat_sha256)"
+run_installer stable --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}" --compat-sha256 "${compat}"
+stable="$(installer_fact stable_sha256)"
+run_installer stable-payload --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+    --origin "${ORIGIN}" --compat-sha256 "${compat}" --stable-sha256 "${stable}"
+assert_eq "${IRC}" "0" "stable-payload exits 0"
+preflight_hash="$(installer_fact preflight_sha256)"
+assert_eq "${preflight_hash}" "$(sha256sum "${SESSION}/preflight.facts" | cut -d' ' -f1)" "preflight_sha256 is the facts hash"
+assert_contains "${SESSION}/preflight.facts" "payload_manifest_sha256=" "the payload manifest is pinned"
+assert_contains "${SESSION}/preflight.facts" "stage_dir=" "the staging path is pinned"
+assert_contains "${SESSION}/preflight.facts" "worker_previous_link=releases/111111111111" "session_load fields are present"
+assert_not_contains "${SESSION}/preflight.facts" "worker_execution_ids" "preflight facts contain no live executions"
+assert_eq "$(installer_fact payload_files)" "12" "exactly 12 files are pinned"
+inode="$(stat -c %i "${SESSION}/preflight.facts")"
+run_installer stable-payload --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+    --origin "${ORIGIN}" --compat-sha256 "${compat}" --stable-sha256 "${stable}"
+assert_eq "${IRC}" "0" "a repeat exits 0"
+assert_eq "$(installer_fact preflight_sha256)" "${preflight_hash}" "a repeat returns the same preflight hash"
+assert_eq "$(stat -c %i "${SESSION}/preflight.facts")" "${inode}" "preflight.facts was not rewritten"
+run_installer verify --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}"
+assert_eq "${IRC}" "0" "standard verify works on the same session"
+run_installer stage --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}"
+assert_eq "${IRC}" "0" "standard stage works on the same session"
+assert_eq "$(find "${INSTALLER_HUB_ROOT}/var/lib/canterlot/staging/installer-${SOURCE_SHA12}" -maxdepth 1 -type f | wc -l)" "12" "the host staging holds 12 files"
+run_installer stable-payload --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+    --origin "${ORIGIN}" --compat-sha256 "${compat}" --stable-sha256 "$(printf '%064d' 0)"
+assert_eq "${IRC}" "2" "a wrong stable hash is refused"
+rm -rf "${INSTALLER_HUB_ROOT}/var/lib/canterlot/staging/installer-${SOURCE_SHA12}"
+teardown_case
+case_end
+
+# --- window ---------------------------------------------------------------------------
+
+run_window_case() {
+    run_installer window --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+        --origin "${ORIGIN}" --compat-sha256 "${COMPAT}" --stable-sha256 "${STABLE}"
+}
+
+prepare_window() {
+    fresh_case "$1"
+    make_dist
+    run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+    COMPAT="$(installer_fact compat_sha256)"
+    run_installer stable --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}" --compat-sha256 "${COMPAT}"
+    STABLE="$(installer_fact stable_sha256)"
+    run_installer stable-payload --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+        --origin "${ORIGIN}" --compat-sha256 "${COMPAT}" --stable-sha256 "${STABLE}"
+    run_installer stage --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}"
+}
+
+case_begin "window pins the current executions and the baseline set, then a repeat does not replace them"
+prepare_window window
+run_window_case
+assert_eq "${IRC}" "0" "window exits 0"
+window_hash="$(installer_fact window_sha256)"
+baseline_hash="$(installer_fact baseline_sha256)"
+assert_eq "${window_hash}" "$(sha256sum "${SESSION}/window.facts" | cut -d' ' -f1)" "window_sha256 is the evidence hash"
+assert_eq "${baseline_hash}" "$(sha256sum "${SESSION}/window.manifest" | cut -d' ' -f1)" "baseline_sha256 is the manifest hash"
+[ -f "${SESSION}/identity.facts" ] && case_ok "identity facts are written" || case_fail "identity facts are missing"
+[ -f "${SESSION}/worker-executions.json" ] && case_ok "the execution snapshot is written" || case_fail "the execution snapshot is missing"
+[ -f "${SESSION}/hub-baseline.json" ] && case_ok "the hub baseline is written" || case_fail "the hub baseline is missing"
+[ -f "${SESSION}/worker-baseline.json" ] && case_ok "the worker baseline is written" || case_fail "the worker baseline is missing"
+assert_eq "$(cargo_calls)" "1" "window used the pinned test, not cargo"
+before="$(compat_runs)"
+run_window_case
+assert_eq "${IRC}" "0" "a repeat exits 0"
+assert_eq "$(installer_fact window_sha256)" "${window_hash}" "a repeat returns the same window hash"
+assert_eq "$(compat_runs)" "$((before + 2))" "a repeat re-runs compat against each distinct supervisor"
+inode="$(stat -c %i "${SESSION}/worker-executions.json")"
+python3 - "${FAKE_ROOT}/state/worker-status.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+status = json.load(open(path, encoding="utf-8"))
+status["executions"] = status["executions"][:-1]
+json.dump(status, open(path, "w", encoding="utf-8"))
+PY
+run_window_case
+assert_eq "${IRC}" "2" "a changed execution set is refused"
+assert_eq "$(stat -c %i "${SESSION}/worker-executions.json")" "${inode}" "the pinned execution snapshot is not replaced"
+teardown_case
+case_end
+
+case_begin "window refuses skipped, ignored or failed pinned tests and a drifted stable snapshot"
+prepare_window window-compat
+printf 'skip\n' >"${FAKE_ROOT}/state/compat-mode"
+run_window_case
+assert_eq "${IRC}" "2" "a skipped test is refused"
+[ ! -f "${SESSION}/window.manifest" ] && case_ok "no baseline is pinned after a skipped test" || case_fail "a baseline was pinned despite the skip"
+printf 'ignore\n' >"${FAKE_ROOT}/state/compat-mode"
+run_window_case
+assert_eq "${IRC}" "2" "an ignored test is refused"
+rm -f "${FAKE_ROOT}/state/compat-mode"
+printf 'fail\n' >"${FAKE_ROOT}/state/compat-mode"
+run_window_case
+assert_eq "${IRC}" "2" "a failed test is refused"
+rm -f "${FAKE_ROOT}/state/compat-mode"
+rm -f "${INSTALLER_HUB_ROOT}/opt/canterlot/backups/keep"
+run_window_case
+assert_eq "${IRC}" "0" "a healthy window then passes"
+printf 'drift\n' >>"${SESSION}/stable.facts"
+run_window_case
+assert_eq "${IRC}" "2" "a changed stable snapshot is refused"
+teardown_case
+case_end
+
+case_begin "window refuses a missing stage, a foreign execution snapshot and lost baseline evidence"
+prepare_window window-guards
+rm -rf "${INSTALLER_HUB_ROOT}/var/lib/canterlot/staging/installer-${SOURCE_SHA12}"
+run_window_case
+assert_eq "${IRC}" "2" "a missing staged payload is refused before the baseline"
+[ ! -f "${SESSION}/worker-executions.json" ] && case_ok "no execution baseline was written" || case_fail "an execution baseline was written"
+run_installer stage --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}"
+printf '{"executions":[]}\n' >"${SESSION}/worker-executions.json"
+run_window_case
+assert_eq "${IRC}" "2" "an unpinned foreign execution snapshot is refused"
+rm -f "${SESSION}/worker-executions.json"
+run_window_case
+assert_eq "${IRC}" "0" "a fresh window passes"
+rm -f "${SESSION}/window.manifest" "${SESSION}/window.facts"
+run_window_case
+assert_eq "${IRC}" "2" "a snapshot without a window manifest is stale and is not reused"
+rm -f "${SESSION}/worker-executions.json"
+run_window_case
+assert_eq "${IRC}" "0" "a fresh window passes again"
+rm -f "${SESSION}/hub-baseline.json"
+run_window_case
+assert_eq "${IRC}" "2" "a missing baseline file is refused"
+teardown_case
+case_end
+
+if [ "${FAIL_COUNT}" = "0" ]; then
+    printf 'PASS: all installer window cases\n'
+else
+    printf 'FAIL: %s installer window check(s) failed\n' "${FAIL_COUNT}" >&2
+fi
+[ "${FAIL_COUNT}" = "0" ]
