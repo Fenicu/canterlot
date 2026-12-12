@@ -6,14 +6,43 @@ use std::path::Path;
 
 pub const SERVER_NAME: &str = canterlot_mcp::SERVER_NAME;
 
+/// Встроенные плагины OpenCode, которые нельзя запускать на общей базе canterlot.
+///
+/// `opencode.fork-notice` на 2.4.6 сам заводит ход в форке: первый обычный ввод даёт
+/// два запроса к модели, и в первом нет вопроса владельца. `opencode.goal` при старте
+/// процесса считает активные цели прошлого процесса брошенными и ставит их на паузу,
+/// хотя та же база обслуживает живой сервер владельца. Оба выключаются штатной
+/// директивой `plugins` в слое конфигурации; проверено на 2.4.1 и 2.4.6.
+pub const SIDE_EFFECT_PLUGINS: [&str; 2] = ["opencode.fork-notice", "opencode.goal"];
+
+fn plugin_removals() -> Vec<String> {
+    SIDE_EFFECT_PLUGINS
+        .iter()
+        .map(|id| format!("-{id}"))
+        .collect()
+}
+
+/// Слой конфигурации без MCP: он нужен пробам, которые запускают сервер на той же
+/// базе, но не обслуживают исполнение.
+pub fn probe_config_content() -> String {
+    json!({"plugins": plugin_removals()}).to_string()
+}
+
 /// Значение `OPENCODE_CONFIG_CONTENT`. `codemode: false` обязателен: иначе инструмент
 /// доступен только изнутри `execute`. `relay_secret` уходит relay в окружении.
-pub fn config_content(relay_exe: &Path, exec_dir: &Path, relay_secret: Option<&str>) -> String {
+/// `suppress_side_effects` добавляет выключение [`SIDE_EFFECT_PLUGINS`], не трогая
+/// остальные поля слоя.
+pub fn config_content(
+    relay_exe: &Path,
+    exec_dir: &Path,
+    relay_secret: Option<&str>,
+    suppress_side_effects: bool,
+) -> String {
     let environment: serde_json::Map<String, Value> = relay_secret
         .map(|secret| (canterlot_mcp::RELAY_SECRET_ENV.to_owned(), secret.into()))
         .into_iter()
         .collect();
-    json!({
+    let mut content = json!({
         "update": "disable",
         "share": "disabled",
         "snapshots": false,
@@ -29,8 +58,11 @@ pub fn config_content(relay_exe: &Path, exec_dir: &Path, relay_secret: Option<&s
             "environment": environment,
             "codemode": false,
         }}},
-    })
-    .to_string()
+    });
+    if suppress_side_effects {
+        content["plugins"] = plugin_removals().into();
+    }
+    content.to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +137,49 @@ pub fn has_pending_foreign(list: &Value, allowed: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn execution_layer_suppresses_side_effect_plugins_and_keeps_the_relay_secret() {
+        let content: Value = serde_json::from_str(&config_content(
+            Path::new("/opt/relay"),
+            Path::new("/srv/execution"),
+            Some("secret"),
+            true,
+        ))
+        .unwrap();
+        assert_eq!(
+            content["plugins"],
+            json!(["-opencode.fork-notice", "-opencode.goal"])
+        );
+        assert_eq!(
+            content["mcp"]["servers"][SERVER_NAME]["environment"][canterlot_mcp::RELAY_SECRET_ENV],
+            "secret"
+        );
+        assert_eq!(content["mcp"]["servers"][SERVER_NAME]["codemode"], false);
+    }
+
+    #[test]
+    fn execution_layer_leaves_old_versions_without_the_plugin_key() {
+        let content: Value = serde_json::from_str(&config_content(
+            Path::new("/opt/relay"),
+            Path::new("/srv/execution"),
+            None,
+            false,
+        ))
+        .unwrap();
+        assert!(content.get("plugins").is_none());
+        assert!(content.get("mcp").is_some());
+    }
+
+    #[test]
+    fn probe_layer_has_only_the_plugin_removals() {
+        let content: Value = serde_json::from_str(&probe_config_content()).unwrap();
+        assert_eq!(
+            content,
+            json!({"plugins": ["-opencode.fork-notice", "-opencode.goal"]})
+        );
+    }
 
     #[test]
     fn status_of_canterlot_is_found_by_name() {

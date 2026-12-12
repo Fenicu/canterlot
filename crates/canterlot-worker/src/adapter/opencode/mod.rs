@@ -304,11 +304,14 @@ async fn discover_inner(
     )
     .await
     .map_err(DiscoverError::Version)?;
+    let lazy_models =
+        version::parse_version(version.label()).is_ok_and(|number| number >= (2, 4, 1));
     let available = probe_models(
         cfg,
         env,
         &layout.tmp(),
-        version::parse_version(version.label()).is_ok_and(|number| number >= (2, 4, 1)),
+        lazy_models,
+        version::suppresses_side_effect_plugins(&version),
         expect_go,
     )
     .await
@@ -383,10 +386,19 @@ async fn probe_models(
     mut env: Vec<(OsString, OsString)>,
     workdir: &Path,
     lazy_models: bool,
+    suppress_side_effects: bool,
     expect_go: bool,
 ) -> Result<(Vec<catalog::ModelEntry>, Vec<auth::AuthMark>), ()> {
     let password = random_password();
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
+    if suppress_side_effects {
+        // Проба заводит временную сессию и активирует плагины на общей базе: без слоя
+        // `opencode.goal` поставил бы на паузу цель живого сервера владельца.
+        env.push((
+            "OPENCODE_CONFIG_CONTENT".into(),
+            mcp::probe_config_content().into(),
+        ));
+    }
     let mut proc = ServerProcess::spawn_probe(&cfg.executable, workdir, &env)
         .await
         .map_err(drop)?;
@@ -467,11 +479,20 @@ async fn probe_models(
 pub async fn catalog_probe(
     cfg: &OpenCodeConfig,
     data_dir: &Path,
+    version: &str,
 ) -> Option<Vec<crate::machine::slash_catalog::CatalogEntry>> {
     let layout = DataLayout::for_worker(cfg, data_dir);
     let mut env = prepared_env(cfg, &layout, layout.tmp()).await.ok()?;
     let password = format!("opencode-catalog-{}", uuid::Uuid::now_v7());
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
+    if version::parse_version(version).is_ok_and(|number| number >= (2, 4, 1)) {
+        // Проба поднимает сервер на общей базе и активирует плагины: без слоя цель
+        // владельца в живом процессе была бы поставлена на паузу.
+        env.push((
+            "OPENCODE_CONFIG_CONTENT".into(),
+            mcp::probe_config_content().into(),
+        ));
+    }
     let mut proc = ServerProcess::spawn_probe(&cfg.executable, &layout.tmp(), &env)
         .await
         .ok()?;
@@ -1304,12 +1325,17 @@ impl OpenCodeAdapter {
         };
         let password = random_password();
         env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
+        let suppress_side_effects = self
+            .version
+            .as_ref()
+            .is_some_and(version::suppresses_side_effect_plugins);
         env.push((
             "OPENCODE_CONFIG_CONTENT".into(),
             mcp::config_content(
                 &relay,
                 &self.exec_dir,
                 self.broker.as_ref().map(Broker::relay_secret),
+                suppress_side_effects,
             )
             .into(),
         ));

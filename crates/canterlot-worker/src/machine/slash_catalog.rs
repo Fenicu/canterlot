@@ -299,7 +299,7 @@ impl Source {
         }
     }
 
-    async fn run(&self) -> Result<Vec<CatalogEntry>, String> {
+    async fn run(&self, version: &str) -> Result<Vec<CatalogEntry>, String> {
         match self {
             Self::Claude { executable } => {
                 crate::adapter::claude_code::catalog::catalog_probe(executable).await
@@ -316,7 +316,7 @@ impl Source {
                 Ok(parse_codex(&reply))
             }
             Self::OpenCode { cfg, data_dir } => {
-                crate::adapter::opencode::catalog_probe(cfg, data_dir)
+                crate::adapter::opencode::catalog_probe(cfg, data_dir, version)
                     .await
                     .ok_or_else(|| "opencode_catalog".to_owned())
             }
@@ -349,7 +349,7 @@ pub async fn load(
         cache.remember(&key, found.clone(), now);
         return found;
     }
-    let result = source.run().await.ok();
+    let result = source.run(version).await.ok();
     cache.remember(&key, result.clone(), now);
     CatalogCache::to_disk(&disk, &key, result.clone(), now);
     result
