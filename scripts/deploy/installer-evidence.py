@@ -632,11 +632,41 @@ def cmd_db_identity(args):
     return {f"db_{name}": values[name] for name in names}
 
 
+def _canonical_pbs_volid(value, storage):
+    """Канонический путь архива: `ct/<id>/<time>`.
+
+    Принимаются только реальная форма `<storage>:backup/ct/<id>/<time>`, её
+    историческая форма `<storage>:ct/<id>/<time>` (стенд) и голая
+    `ct/<id>/<time>`. Любой другой префикс или хвост — не тот архив.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    colon = text.find(":")
+    slash = text.find("/")
+    if colon != -1 and (slash == -1 or colon < slash):
+        prefix, rest = text.split(":", 1)
+        if prefix != storage:
+            return ""
+        parts = [part for part in rest.split("/") if part]
+        if len(parts) == 4 and parts[0] == "backup" and parts[1] == "ct":
+            parts = parts[1:]
+        elif len(parts) == 3 and parts[0] == "ct":
+            pass
+        else:
+            return ""
+    else:
+        parts = [part for part in text.split("/") if part]
+        if len(parts) != 3 or parts[0] != "ct":
+            return ""
+    return "/".join(parts)
+
+
 def cmd_pbs_state(args):
     """Состояние именно того снимка PBS, который назвал vzdump.
 
-    Если volid известен, совпадение по одной заметке не принимается: нужен точный
-    архив в ожидаемом хранилище, тот же CT и проверка не старше запуска.
+    Если volid известен, совпадение по одной заметке не принимается: нужен
+    канонически тот же архив, тот же CT и проверка не старше запуска.
     """
     rows = load_json(args.file)
     if not isinstance(rows, list):
@@ -646,15 +676,16 @@ def cmd_pbs_state(args):
     started = args.started
     vmid = str(args.vmid)
     storage = args.storage
+    wanted = _canonical_pbs_volid(volid, storage) if volid else ""
+    if volid and not wanted:
+        return {"pbs_state": "failed"}
     for row in rows:
         if not isinstance(row, dict):
             continue
         rid = str(row.get("volid") or "")
         rnotes = str(row.get("notes") or "")
-        if volid:
-            match = rid == volid or rid.endswith(volid) or rid.endswith("/" + volid.lstrip("/"))
-            if match and storage and not rid.startswith(f"{storage}:"):
-                match = False
+        if wanted:
+            match = _canonical_pbs_volid(rid, storage) == wanted
         elif notes:
             match = rnotes == notes
         else:
@@ -680,6 +711,43 @@ def cmd_pbs_state(args):
             return {"pbs_state": "failed"}
         return {"pbs_state": "pending"}
     return {"pbs_state": "missing"}
+
+
+def cmd_worker_same(args):
+    """Нормализованное сравнение снимков исполнений.
+
+    Переподключение (connected_since) и порядок списка не меняют набор; id,
+    attached, путь и sha256 сопровождения и версии обязаны совпасть.
+    """
+    first = load_json(args.a)
+    second = load_json(args.b)
+    for key in ("version", "hub_version"):
+        if first.get(key) != second.get(key):
+            raise ValueError(f"the worker snapshots name different {key}: {first.get(key)!r} vs {second.get(key)!r}")
+
+    def normalized(snapshot):
+        found = {}
+        for item in snapshot.get("executions") or []:
+            exec_id = item.get("id")
+            if not exec_id or exec_id in found:
+                raise ValueError(f"bad or duplicate execution id {exec_id!r}")
+            found[exec_id] = {
+                "attached": item.get("attached"),
+                "supervisor_exe": item.get("supervisor_exe"),
+                "sha256": item.get("sha256"),
+            }
+        return found
+
+    left = normalized(first)
+    right = normalized(second)
+    if left != right:
+        missing = sorted(set(left) - set(right))
+        extra = sorted(set(right) - set(left))
+        changed = sorted(key for key in set(left) & set(right) if left[key] != right[key])
+        raise ValueError(
+            f"the worker execution snapshots differ (missing {missing}, extra {extra}, changed {changed})"
+        )
+    return {"worker_snapshot": "same"}
 
 
 def cmd_web_version(args):
@@ -834,6 +902,11 @@ def main(argv):
     one.add_argument("--vmid", required=True)
     one.add_argument("--storage", required=True)
     one.set_defaults(func=cmd_pbs_state)
+
+    one = sub.add_parser("worker-same")
+    one.add_argument("--a", required=True)
+    one.add_argument("--b", required=True)
+    one.set_defaults(func=cmd_worker_same)
 
     one = sub.add_parser("old-chunks")
     one.add_argument("--current", required=True)
