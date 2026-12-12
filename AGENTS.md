@@ -103,6 +103,8 @@ scripts/gate.sh                    # full gate → attestation for this exact co
 scripts/release.sh ship X.Y.Z      # tag, push, build, deploy, publish; `--continue` resumes, `--full` forces the long path
 ```
 
+On an adopted installer host the same release can be prepared in advance and switched in a short window: `prebuild X.Y.Z` (private candidate, `awaiting_compose`), `validate X.Y.Z --from-job UUID [--updater-job UUID]`, `stage …` (signed tag, push, versioned images, 12 staged files; `prepared`), then `activate X.Y.Z` only on the owner's word. The split path never publishes a Release or `latest` before `activate`, never mixes its `format=2` state with legacy `ship`, and is described in [docs/deploy/pilot.md](docs/deploy/pilot.md) §11.7.
+
 - `prepare` and `scripts/check-version.sh` depend on the exact format of the version badge and of the line «Текущая версия — X.Y.Z.» in `README.md`. Do not reword either.
 - Delegates and feature agents commit locally and never tag, push or deploy. Only `main` and `vX.Y.Z` tags are ever pushed; other branches are temporary and local.
 - Do not start delegates or heavy runs on the machine while a deploy is running: its checks treat new processes as foreign.

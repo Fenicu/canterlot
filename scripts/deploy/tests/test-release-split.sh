@@ -1,0 +1,637 @@
+#!/usr/bin/env bash
+# Раздельный выпуск scripts/release.sh: prebuild, validate, stage, activate.
+# Настоящий release.sh работает на синтетическом чекауте с origin; build-release,
+# installer.sh и compose-e2e/runner.sh подменены так, что ни docker, ни ssh, ни
+# настоящий установщик не запускаются. Проверяются переходы состояния, неизменяемые
+# доказательства, запрет публикации в prebuild/validate, тег и образы только на
+# stage, окно и переключение только на activate, resume и отказ в закрытую сторону.
+# shellcheck disable=SC2015 # assert pattern: both branches always exit 0
+# shellcheck disable=SC2016 # образцы вызовов — литеральный текст
+HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091 # общая обвязка лежит рядом
+# shellcheck source=lib-harness.sh
+source "${HARNESS_DIR}/lib-harness.sh"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091 # стенд cutover лежит рядом
+# shellcheck source=cutover-fixture.sh
+source "${HARNESS_DIR}/cutover-fixture.sh"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091 # стенд выпуска лежит рядом
+# shellcheck source=release-fixture.sh
+source "${HARNESS_DIR}/release-fixture.sh"
+unset -f cargo
+
+RVER=1.1.0
+JOB="01900000-0000-7000-8000-0000000000aa"
+UPDATER_JOB="01900000-0000-7000-8000-0000000000bb"
+
+# Прежний опубликованный выпуск: compose.yaml с digest и updater с SHA256SUMS.
+previous_compose() {
+    local dir="${FAKE_ROOT}/state/gh-previous/$1" n i=0 k
+    mkdir -p "${dir}"
+    {
+        echo 'services:'
+        for n in hub web worker speech hub; do
+            i=$((i + 1))
+            k=1
+            [ "${n}" != web ] || k=2
+            [ "${n}" != worker ] || k=3
+            [ "${n}" != speech ] || k=4
+            printf '  s%s:\n    image: ${CANTERLOT_REGISTRY:-ghcr.io/fenicu}/canterlot-%s@sha256:%s%063d\n' "${i}" "${n}" "$2" "${k}"
+        done
+        printf '  speech-model:\n    image: ${CANTERLOT_REGISTRY:-ghcr.io/fenicu}/canterlot-speech-model:${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}\n'
+    } >"${dir}/compose.yaml"
+}
+previous_updater() {
+    local dir="${FAKE_ROOT}/state/gh-previous/$1"
+    mkdir -p "${dir}"
+    printf 'services:\n  updater:\n    image: ${CANTERLOT_REGISTRY:-ghcr.io/fenicu}/canterlot-updater@%s\n' "$2" \
+        >"${dir}/compose.updater.yaml"
+    (cd "${dir}" && sha256sum compose.yaml compose.updater.yaml >SHA256SUMS)
+}
+gh_releases() {
+    local spec out='[]'
+    for spec in "$@"; do
+        out="$(jq -c --arg tag "${spec%%:*}" --arg kind "${spec#*:}" '. + [{tag_name: $tag, draft: ($kind == "draft"), prerelease: ($kind == "pre"),
+            assets: (if $kind == "plain" then [{name: "install.sh"}] else [{name: "install.sh"}, {name: "compose.yaml"}] end)}]' <<<"${out}")"
+    done
+    printf '%s\n' "${out}" >"${FAKE_ROOT}/state/gh-releases.json"
+}
+
+# Подменённый драйвер установщика: тот же CLI, но без ssh, docker и хоста.
+write_fake_installer() {
+    cat >"${RREPO}/scripts/deploy/installer.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "installer $*" >>"${FAKE_ROOT}/state/calls.log"
+cmd="${1:-}"
+shift || true
+session="" dist="" ver="" sha12="" compat="" stable="" updater=""
+while (($#)); do
+    case "$1" in
+        --session) session="$2"; shift 2 ;;
+        --dist) dist="$2"; shift 2 ;;
+        --version) ver="$2"; shift 2 ;;
+        --sha12) sha12="$2"; shift 2 ;;
+        --compat-sha256) compat="$2"; shift 2 ;;
+        --stable-sha256) stable="$2"; shift 2 ;;
+        --origin | --hub-record | --worker-record) shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "${FAKE_ROOT}/state"
+case "${cmd}" in
+    detect) echo "backend=installer" ;;
+    compat-build)
+        [[ ! -e "${FAKE_ROOT}/state/compat-fail" ]] || exit 2
+        mkdir -p "${session}"
+        if [[ ! -f "${session}/spec-compat.facts" ]]; then
+            printf 'compat-test\n' >"${session}/spec-compat.bin"
+            chmod 700 "${session}/spec-compat.bin"
+            printf 'format=1\nsource_sha=%s\nsha12=%s\nversion=%s\ntest_name=spec_compat::new_control_side_speaks_to_the_old_release_binary\ncompat_sha256=%s\n' \
+                "$(git rev-parse HEAD)" "${sha12}" "${ver}" "$(sha256sum "${session}/spec-compat.bin" | cut -d' ' -f1)" >"${session}/spec-compat.facts"
+        fi
+        printf 'compat_sha256=%s\n' "$(sed -n 's/^compat_sha256=//p' "${session}/spec-compat.facts")"
+        ;;
+    stable)
+        [[ "${compat:-}" =~ ^[0-9a-f]{64}$ ]] || exit 2
+        [[ ! -e "${FAKE_ROOT}/state/stable-fail" ]] || exit 2
+        if [[ ! -f "${session}/stable.facts" ]]; then
+            printf 'format=1\nversion=%s\nsha12=%s\nhub_previous=1.0.0\nworker_previous_link=releases/111111111111\nops_digest=%064d\ndb_identity=ok\ncompat_sha256=%s\n' \
+                "${ver}" "${sha12}" 1 "${compat}" >"${session}/stable.facts"
+        fi
+        [[ ! -e "${FAKE_ROOT}/state/stable-drift" ]] || echo 'drift=yes' >>"${session}/stable.facts"
+        if [[ -e "${FAKE_ROOT}/state/hub-was-updated" ]]; then echo 'hub_updated=yes' >>"${session}/stable.facts"; fi
+        printf 'stable_sha256=%s\n' "$(sha256sum "${session}/stable.facts" | cut -d' ' -f1)"
+        ;;
+    stable-payload)
+        [[ -f "${session}/stable.facts" && -f "${session}/spec-compat.facts" ]] || exit 2
+        [[ "$(sha256sum "${session}/stable.facts" | cut -d' ' -f1)" == "${stable}" ]] || exit 2
+        [[ -d "${dist}/publish" ]] || exit 2
+        [[ ! -e "${FAKE_ROOT}/state/payload-drift" ]] || exit 2
+        if [[ ! -f "${session}/preflight.facts" ]]; then
+            {
+                cat "${session}/stable.facts"
+                printf 'stable_sha256=%s\ncompat_sha256=%s\n' "${stable}" "${compat}"
+                printf 'payload_files=12\npayload_manifest_sha256=%064d\npayload_outer_sha256=%064d\npayload_inventory_sha256=%064d\n' 2 3 4
+                printf 'stage_dir=/var/lib/canterlot/staging/installer-%s\n' "${sha12}"
+            } >"${session}/preflight.facts"
+        fi
+        printf 'preflight_sha256=%s\npreflight_facts=%s\nstable_sha256=%s\ncompat_sha256=%s\npayload_files=12\nstage_dir=/var/lib/canterlot/staging/installer-%s\n' \
+            "$(sha256sum "${session}/preflight.facts" | cut -d' ' -f1)" "${session}/preflight.facts" "${stable}" "${compat}" "${sha12}"
+        ;;
+    stage)
+        [[ -f "${session}/preflight.facts" ]] || exit 2
+        [[ ! -e "${FAKE_ROOT}/state/stage-fail" ]] || exit 2
+        dir="${FAKE_ROOT}/stubbed-stage/installer-${sha12}"
+        rm -rf "${dir}"
+        mkdir -p "${dir}"
+        cp "${dist}"/publish/* "${dir}/"
+        printf 'stage_dir=%s\nstaged=yes\n' "${dir}"
+        ;;
+    window)
+        [[ -f "${session}/preflight.facts" && -f "${session}/stable.facts" && -f "${session}/spec-compat.facts" ]] || exit 2
+        [[ ! -e "${FAKE_ROOT}/state/window-drift" ]] || exit 2
+        [[ "$(sed -n 's/^stable_sha256=//p' "${session}/preflight.facts")" == "${stable}" ]] || exit 2
+        printf 'pinned\n' >>"${FAKE_ROOT}/state/compat-runs"
+        if [[ ! -f "${session}/window.facts" ]]; then
+            printf 'format=1\nstable_sha256=%s\nbaseline=%064d\n' "${stable}" 5 >"${session}/window.facts"
+            printf '%064d  worker-executions.json\n' 5 >"${session}/window.manifest"
+        fi
+        printf 'window_sha256=%s\nbaseline_sha256=%s\npreflight_sha256=%s\ncompat_sha256=%s\nstable_sha256=%s\n' \
+            "$(sha256sum "${session}/window.facts" | cut -d' ' -f1)" \
+            "$(sha256sum "${session}/window.manifest" | cut -d' ' -f1)" \
+            "$(sha256sum "${session}/preflight.facts" | cut -d' ' -f1)" "${compat}" "${stable}"
+        ;;
+    hub | worker)
+        [[ "${cmd}" != worker ]] || [[ -n "${updater:-}${1:-}" || "${4:-}" == "" ]] || true
+        echo 'dispatched=yes'
+        if [[ -e "${FAKE_ROOT}/state/hub-lost" && "${cmd}" = hub ]]; then exit 3; fi
+        if [[ -e "${FAKE_ROOT}/state/${cmd}-fail" ]]; then exit 1; fi
+        if [[ -e "${FAKE_ROOT}/state/hub-hang" && "${cmd}" = hub ]]; then exit 3; fi
+        if [[ "${cmd}" = hub ]]; then : >"${FAKE_ROOT}/state/hub-was-updated"; fi
+        printf '%s_record=record-%s\n%s_update_exit=0\n%s_current=releases/%s\n' "${cmd}" "${cmd}" "${cmd}" "${cmd}" "${ver}"
+        ;;
+    hub-verify | worker-verify)
+        printf '%s_record=record-%s\n' "${cmd%-verify}" "${cmd%-verify}"
+        ;;
+    verify) [[ ! -e "${FAKE_ROOT}/state/payload-drift" ]] ;;
+    live) echo 'live=ok' ;;
+    *) echo "fake installer: unsupported ${cmd}" >&2; exit 99 ;;
+esac
+EOF
+    chmod +x "${RREPO}/scripts/deploy/installer.sh"
+}
+
+# Подменённый раздельный стенд Compose: вход и сводка с тем же контрактом, без Docker.
+write_fake_runner() {
+    mkdir -p "${RREPO}/scripts/compose-e2e"
+    cat >"${RREPO}/scripts/compose-e2e/runner.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "runner $*" >>"${FAKE_ROOT}/state/calls.log"
+cmd="${1:-}"
+shift || true
+case "${cmd}" in
+    input)
+        sha="" ver="" pid="" images="" previous="" out=""
+        while (($#)); do
+            case "$1" in
+                --sha) sha="$2"; shift 2 ;;
+                --version) ver="$2"; shift 2 ;;
+                --prepare-id) pid="$2"; shift 2 ;;
+                --images) images="$2"; shift 2 ;;
+                --previous-images) previous="$2"; shift 2 ;;
+                --out) out="$2"; shift 2 ;;
+                --rehearsal) exit 2 ;;
+                *) exit 2 ;;
+            esac
+        done
+        [[ -n "${sha}" && -n "${ver}" && -n "${pid}" && -n "${out}" ]] || exit 2
+        [[ ! -e "${out}" ]] || exit 2
+        matrix="$(python3 - <<'PY'
+names = ["fresh_bootstrap", "restart", "speech", "update_between_releases",
+         "update_retry_after_failure", "updater_between_releases",
+         "updater_restores_on_init_failure", "updater_no_restore_after_migrations",
+         "updater_cross_version"] + [f"case_{i:02d}" for i in range(15)]
+print("\n".join(names))
+PY
+)"
+        python3 - "${out}" "${sha}" "${ver}" "${pid}" "${images}" "${previous}" "${matrix}" <<'PY'
+import json, sys
+out, sha, ver, pid, images, previous, matrix = sys.argv[1:8]
+names = matrix.splitlines()
+def ids(path):
+    data = json.load(open(path, encoding="utf-8"))
+    return {k: {"id": v["id"]} for k, v in data.items() if k != "_updater"}
+doc = {"format": 1, "kind": "compose-e2e-input", "sha": sha, "version": ver,
+       "prepare_id": pid, "rehearsal": False, "matrix": names,
+       "images": ids(images), "previous_images": ids(previous)}
+open(out, "w", encoding="utf-8").write(json.dumps(doc, separators=(",", ":")) + "\n")
+PY
+        ;;
+    verify)
+        input="" job="" updater="" out=""
+        while (($#)); do
+            case "$1" in
+                --input) input="$2"; shift 2 ;;
+                --from-job) job="$2"; shift 2 ;;
+                --updater-job) updater="$2"; shift 2 ;;
+                --out) out="$2"; shift 2 ;;
+                --rehearsal) exit 2 ;;
+                *) exit 2 ;;
+            esac
+        done
+        [[ -f "${input}" && -n "${job}" && -n "${out}" ]] || exit 2
+        [[ ! -e "${FAKE_ROOT}/state/verify-fail" ]] || exit 1
+        python3 - "${input}" "${job}" "${updater}" "${out}" "${FAKE_ROOT}" <<'PY'
+import json, os, sys
+input_path, job, updater, out, root = sys.argv[1:6]
+doc = json.load(open(input_path, encoding="utf-8"))
+sha = doc["sha"]
+if os.path.exists(os.path.join(root, "state/verify-other-sha")):
+    sha = "0" * 40
+mode = "split" if updater else "all"
+cases = [{"name": n, "status": "passed"} for n in doc["matrix"]]
+if os.path.exists(os.path.join(root, "state/verify-skip")):
+    cases[-1]["status"] = "skipped"
+jobs = {("core" if mode == "split" else "all"): {"exit_code": 0, "temp_clean": True, "part": "core" if mode == "split" else "all"}}
+if mode == "split":
+    jobs["updater"] = {"exit_code": 0, "temp_clean": True, "part": "updater"}
+summary = {"format": 1, "kind": "compose-e2e-verified", "release_eligible": True,
+           "rehearsal": False, "sha": sha, "version": doc["version"],
+           "prepare_id": doc["prepare_id"],
+           "input_sha256": __import__("hashlib").sha256(open(input_path, "rb").read()).hexdigest(),
+           "mode": mode,
+           "matrix": {"list": doc["matrix"],
+                      "core": [n for n in doc["matrix"] if not n.startswith("updater_")],
+                      "updater": [n for n in doc["matrix"] if n.startswith("updater_")]},
+           "jobs": jobs, "cases": cases, "not_applicable": [],
+           "images": {"candidate": doc["images"], "previous": doc["previous_images"]}}
+open(out, "w", encoding="utf-8").write(json.dumps(summary, indent=1) + "\n")
+PY
+        ;;
+    *) exit 2 ;;
+esac
+EOF
+    chmod +x "${RREPO}/scripts/compose-e2e/runner.sh"
+}
+
+setup_split() {
+    setup_case "release-split-$1"
+    make_release_repo
+    gh_releases "v1.0.5:compose"
+    previous_compose v1.0.5 5
+    previous_updater v1.0.5 "sha256:$(printf '7%063d' 7)"
+    export INSTALLER_CTL_SHA256
+    INSTALLER_CTL_SHA256="$(printf '9%063d' 9)"
+    write_fake_installer
+    write_fake_runner
+    git -C "${RREPO}" add -A
+    git -C "${RREPO}" commit -qm "Подмены раздельного стенда"
+    attest_head
+    : >"${FAKE_ROOT}/state/calls.log"
+    : >"${FAKE_ROOT}/state/compat-runs"
+}
+
+run_split() {
+    RREL_RC=0
+    (cd "${RREPO}" && bash scripts/release.sh "$@") >"${FAKE_ROOT}/release.out" 2>&1 || RREL_RC=$?
+}
+rres() { sed -n "s/^$1=//p" "${RDIR}/release-${RVER}.result" 2>/dev/null | head -1; }
+rstate() { sed -n "s/^$1=//p" "${RDIR}/release-${RVER}.state" 2>/dev/null | head -1 | awk '{print $1}'; }
+calls_count() { grep -c -- "$1" "${FAKE_ROOT}/state/calls.log" || true; }
+journal() { printf '%s' "${RDIR}/pilot-deploy-log.md"; }
+
+case_begin "prebuild builds a private candidate, pins immutable evidence and stays awaiting_compose"
+setup_split prebuild
+run_split prebuild "${RVER}"
+assert_eq "${RREL_RC}" "0" "prebuild exits 0"
+[ "${RREL_RC}" = "0" ] || tail -25 "${FAKE_ROOT}/release.out"
+assert_eq "$(rres status)/$(rres published)" "awaiting_compose/no" "result: awaiting_compose, nothing published"
+assert_eq "$(rstate format)/$(rstate mode)" "2/split" "state format 2 and split mode"
+[[ "$(rstate preparation_id)" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
+    && case_ok "a preparation UUID is pinned" || case_fail "no preparation UUID"
+for p in build inventory images scan previous compat stable input; do
+    assert_eq "$(rstate "split_phase_${p}")" "done" "phase ${p} is done"
+done
+sha12="$(git -C "${RREPO}" rev-parse --short=12 HEAD)"
+[ -d "${RDIR}/dist/${sha12}" ] && case_ok "the candidate dist is kept" || case_fail "no candidate dist"
+[ -f "${RDIR}/split-${RVER}/compose-input.json" ] && case_ok "the compose input is pinned" || case_fail "no compose input"
+[ -f "${RDIR}/split-${RVER}/images.previous.json" ] && case_ok "the previous images are pinned separately" || case_fail "no previous images"
+[ -f "${RDIR}/split-${RVER}/compat.facts" ] && case_ok "compatibility is prepared early" || case_fail "no compat facts"
+[ -f "${RDIR}/split-${RVER}/stable.facts" ] && case_ok "the stable snapshot is prepared early" || case_fail "no stable facts"
+assert_eq "$(calls_count 'git tag')$(calls_count 'git push')$(calls_count 'docker local push')$(calls_count 'publish-release')" "0000" "no tag, push, image publication or release"
+assert_contains "${FAKE_ROOT}/release.out" "release AWAITING_COMPOSE" "the success is awaiting_compose, not PASS"
+assert_not_contains "${FAKE_ROOT}/release.out" "release PASS" "no release PASS"
+assert_contains "$(journal)" "Split release ${RVER}" "the journal has a split section"
+teardown_case
+case_end
+
+case_begin "prebuild --continue resumes after a interrupted build without reusing an unverified dist"
+setup_split prebuild-resume
+: >"${FAKE_ROOT}/state/build-fail"
+run_split prebuild "${RVER}"
+assert_eq "${RREL_RC}" "1" "the first prebuild stops at the build"
+assert_eq "$(rres status)" "prebuild_failed" "result: prebuild_failed"
+[ ! -d "${RDIR}/dist/$(git -C "${RREPO}" rev-parse --short=12 HEAD)" ] && case_ok "no partial dist was left" || case_fail "a partial dist exists"
+rm -f "${FAKE_ROOT}/state/build-fail"
+run_split prebuild "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "the resume exits 0"
+[ "${RREL_RC}" = "0" ] || tail -25 "${FAKE_ROOT}/release.out"
+assert_eq "$(rres status)" "awaiting_compose" "the resume reaches awaiting_compose"
+assert_eq "$(rstate split_phase_input)" "done" "the input is pinned"
+teardown_case
+case_end
+
+case_begin "validate accepts a complete report and changes nothing public"
+setup_split validate
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "0" "validate exits 0"
+[ "${RREL_RC}" = "0" ] || tail -25 "${FAKE_ROOT}/release.out"
+assert_eq "$(rres status)" "awaiting_compose" "validate keeps awaiting_compose"
+[ -f "${RDIR}/split-${RVER}/verified.json" ] && case_ok "the verified report is pinned" || case_fail "no verified report"
+assert_eq "$(calls_count 'git tag')$(calls_count 'git push')$(calls_count 'docker local push')$(calls_count 'publish-release')" "0000" "validate publishes nothing"
+assert_contains "${FAKE_ROOT}/state/calls.log" "runner verify --input" "the runner verified job outputs"
+teardown_case
+case_end
+
+case_begin "validate refuses a skipped, failed or foreign report before any public step"
+for mode in skip fail foreign; do
+    setup_split "validate-${mode}"
+    run_split prebuild "${RVER}"
+    case "${mode}" in
+        skip) : >"${FAKE_ROOT}/state/verify-skip" ;;
+        fail) : >"${FAKE_ROOT}/state/verify-fail" ;;
+        foreign) : >"${FAKE_ROOT}/state/verify-other-sha" ;;
+    esac
+    run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+    assert_eq "${RREL_RC}" "2" "${mode}: validate refuses"
+    assert_eq "$(rres status)" "refused" "${mode}: status refused"
+    assert_eq "$(calls_count 'git tag')$(calls_count 'docker local push')" "00" "${mode}: no public step"
+    teardown_case
+done
+case_end
+
+case_begin "stage tags, pushes images and stages exactly 12 files, and never publishes or installs"
+setup_split stage
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "0" "stage exits 0"
+[ "${RREL_RC}" = "0" ] || tail -30 "${FAKE_ROOT}/release.out"
+assert_eq "$(rres status)/$(rres published)" "prepared/no" "result: prepared, nothing published"
+assert_eq "$(rstate prepared_marker)" "yes" "the prepared marker is pinned"
+assert_eq "$(git -C "${RREPO}" rev-parse "v${RVER}^{commit}")" "$(git -C "${RREPO}" rev-parse HEAD)" "the signed tag names the prepared commit"
+assert_eq "$(git --git-dir="${FAKE_ROOT}/origin.git" rev-parse "v${RVER}^{commit}")" "$(git -C "${RREPO}" rev-parse HEAD)" "the tag is pushed"
+assert_eq "$(calls_count 'docker local push git.fenicu.com/fenicu/canterlot-')" "5" "five versioned images are pushed"
+assert_eq "$(calls_count 'regctl image copy ')" "5" "five manifests are mirrored"
+stage="$(sed -n 's/^stage_dir=//p' "${RDIR}/split-${RVER}/stage.facts" | head -1)"
+assert_eq "$(find "${stage}" -maxdepth 1 -type f | wc -l)" "12" "exactly 12 payload files are staged on the hub"
+assert_eq "$(calls_count 'publish-release')$(calls_count 'gh release create')$(calls_count 'installer hub ')$(calls_count 'installer window ')" "0000" "no release, no latest, no update, no window"
+assert_contains "$(journal)" "no publication, no update" "the journal says prepared only"
+assert_contains "$(journal)" "release.sh stage" "the journal names the stage command"
+teardown_case
+case_end
+
+case_begin "stage refuses a changed verified report before the tag"
+setup_split stage-tamper
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+printf 'tampered\n' >>"${RDIR}/split-${RVER}/verified.json"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "stage stops"
+assert_eq "$(rstate split_phase_tag)" "" "no tag phase"
+assert_eq "$(calls_count 'git tag')" "0" "the tag was not created"
+assert_contains "${FAKE_ROOT}/release.out" "evidence verified changed" "the refusal names the changed evidence"
+teardown_case
+case_end
+
+case_begin "stage resumes after a push failure without a second tag object"
+setup_split stage-resume
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+: >"${FAKE_ROOT}/state/push-fail"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+rm -f "${FAKE_ROOT}/state/push-fail"
+assert_eq "${RREL_RC}" "1" "the first stage stops at the push"
+assert_eq "$(rstate split_phase_tag)" "done" "the tag is already done"
+assert_eq "$(rstate split_phase_push)" "" "the push is not done"
+tag_calls="$(calls_count 'git tag -s')"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}" --continue
+assert_eq "${RREL_RC}" "0" "the resume exits 0"
+[ "${RREL_RC}" = "0" ] || tail -25 "${FAKE_ROOT}/release.out"
+assert_eq "$(calls_count 'git tag -s')" "${tag_calls}" "no second tag object is created"
+assert_eq "$(rres status)" "prepared" "the resume reaches prepared"
+teardown_case
+case_end
+
+case_begin "activate opens the window, updates hub then worker, and publishes with timings"
+setup_split activate
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+: >"${FAKE_ROOT}/state/calls.log"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "0" "activate exits 0"
+[ "${RREL_RC}" = "0" ] || tail -30 "${FAKE_ROOT}/release.out"
+assert_eq "$(rres status)/$(rres published)" "done/yes" "result: done, published"
+assert_eq "$(calls_count 'installer window ')$(calls_count 'installer hub ')$(calls_count 'installer worker ')" "111" "window, hub and worker ran once each"
+in_order "${FAKE_ROOT}/state/calls.log" "installer window" "installer hub " "installer worker " "check-proxy" "publish-release" "canterlot-hub:latest" \
+    && case_ok "window -> hub -> worker -> proxy -> publish -> latest" || case_fail "activate order differs"
+assert_eq "$(calls_count 'build-release')$(calls_count 'compose-e2e')$(calls_count 'docker local build')" "000" "activate never builds or runs E2E"
+for key in timing_worker_s timing_publish_s timing_total_s; do
+    [[ "$(rres "$key")" =~ ^[0-9]+$ ]] && case_ok "$key is measured" || case_fail "$key is missing"
+done
+assert_contains "$(journal)" "timing: worker+proxy" "the journal records the measured window"
+assert_eq "$(calls_count 'installer validate')" "0" "no stale validate"
+teardown_case
+case_end
+
+case_begin "activate refuses window drift before the hub is dispatched"
+setup_split activate-window
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+: >"${FAKE_ROOT}/state/window-drift"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "1" "activate stops"
+assert_eq "$(rres status)/$(rres published)" "activate_failed/no" "nothing is published"
+assert_eq "$(calls_count 'installer hub ')" "0" "the hub was not dispatched"
+assert_contains "${FAKE_ROOT}/release.out" "window refused" "the refusal names the window"
+teardown_case
+case_end
+
+case_begin "an ambiguous hub outcome is never repeated by --continue"
+setup_split activate-ambiguous
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+: >"${FAKE_ROOT}/state/hub-lost"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "1" "activate stops as ambiguous"
+assert_eq "$(rres status)/$(rres published)" "installer_unknown/no" "result: installer_unknown, nothing published"
+assert_eq "$(calls_count 'installer hub ')" "1" "the hub was dispatched once"
+rm -f "${FAKE_ROOT}/state/hub-lost"
+run_split activate "${RVER}" --continue
+assert_eq "${RREL_RC}" "1" "the resume refuses the ambiguous operation"
+assert_eq "$(calls_count 'installer hub ')" "1" "the hub is not repeated"
+assert_eq "$(calls_count 'publish-release')" "0" "nothing is published"
+teardown_case
+case_end
+
+case_begin "a worker failure after a successful hub is reported as such, never as nothing changed"
+setup_split worker-failure
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+: >"${FAKE_ROOT}/state/worker-fail"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "1" "activate stops"
+assert_eq "$(rres status)/$(rres published)" "installer_update_failed/no" "the worker failure is named and nothing is published"
+assert_eq "$(calls_count 'installer hub ')$(calls_count 'installer worker ')" "11" "the hub succeeded, the worker was dispatched once"
+assert_eq "$(calls_count 'publish-release')" "0" "nothing is published after the worker failure"
+assert_contains "${RDIR}/release-${RVER}.result" "worker update failed" "the reason names the worker"
+rm -f "${FAKE_ROOT}/state/worker-fail"
+run_split activate "${RVER}" --continue
+assert_eq "${RREL_RC}" "1" "a definite worker failure is never retried"
+assert_eq "$(calls_count 'installer worker ')" "1" "the worker was dispatched once"
+assert_eq "$(calls_count 'publish-release')" "0" "nothing is published"
+teardown_case
+case_end
+
+case_begin "a failure after hub and worker resumes without reopening the window or rebuilding"
+setup_split post-update-resume
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+: >"${FAKE_ROOT}/state/proxy-fail"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "1" "activate stops at the proxy"
+assert_eq "$(rres status)/$(rres published)" "stopped_before_publish/no" "the hub and worker applied, publication withheld"
+assert_eq "$(calls_count 'installer window ')$(calls_count 'installer hub ')$(calls_count 'installer worker ')" "111" "the first activate did the window and both updates"
+rm -f "${FAKE_ROOT}/state/proxy-fail"
+: >"${FAKE_ROOT}/state/calls.log"
+run_split activate "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "the resume exits 0"
+[ "${RREL_RC}" = "0" ] || tail -30 "${FAKE_ROOT}/release.out"
+assert_eq "$(rres status)/$(rres published)" "done/yes" "the resume reaches done"
+assert_eq "$(calls_count 'installer window ')$(calls_count 'installer hub ')$(calls_count 'installer worker ')" "000" "the window and both updates are not repeated"
+assert_eq "$(calls_count 'build-release')$(calls_count 'compose-e2e')" "00" "the resume never builds or reruns E2E"
+assert_eq "$(calls_count 'publish-release')" "1" "publication runs once"
+teardown_case
+case_end
+
+case_begin "legacy ship refuses a split state and the split path refuses a legacy state"
+setup_split mixing
+run_split prebuild "${RVER}"
+run_split ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "legacy ship refuses the split state"
+assert_contains "${FAKE_ROOT}/release.out" "belongs to the split" "the reason names the split state"
+assert_eq "$(calls_count 'git tag')" "0" "legacy ship did not tag"
+teardown_case
+case_end
+
+case_begin "prebuild refuses a version whose tag already exists and a native host"
+setup_split preconditions
+git -C "${RREPO}" tag -a "v${RVER}" -m "fixture"
+run_split prebuild "${RVER}"
+assert_eq "${RREL_RC}" "2" "an existing tag refuses the preparation"
+assert_contains "${FAKE_ROOT}/release.out" "not free" "the reason names the busy version"
+assert_eq "$(calls_count 'build-release')" "0" "nothing was built"
+teardown_case
+setup_split preconditions-native
+cat >"${RREPO}/scripts/deploy/installer.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "backend=native"
+EOF
+chmod +x "${RREPO}/scripts/deploy/installer.sh"
+git -C "${RREPO}" add -A
+git -C "${RREPO}" commit -qm "Нативный стенд"
+attest_head
+run_split prebuild "${RVER}"
+assert_eq "${RREL_RC}" "2" "a native host refuses the split path"
+assert_contains "${FAKE_ROOT}/release.out" "only for an adopted installer host" "the reason names the backend"
+teardown_case
+case_end
+
+case_begin "the split gate check demands the full attestation and no test seams"
+setup_split gate-fields
+attestation="${RREPO}/.superpowers/gate/$(git -C "${RREPO}" rev-parse HEAD).ok"
+for variant in missing-deploy seam; do
+    cp "${attestation}" "${FAKE_ROOT}/gate.backup"
+    case "${variant}" in
+        missing-deploy) grep -v '^deploy_exit=' "${FAKE_ROOT}/gate.backup" >"${attestation}" ;;
+        seam) { cat "${FAKE_ROOT}/gate.backup"; printf 'test_seams=1\n'; } >"${attestation}" ;;
+    esac
+    run_split prebuild "${RVER}"
+    assert_eq "${RREL_RC}" "2" "${variant}: prebuild refuses"
+    assert_eq "$(calls_count 'build-release')" "0" "${variant}: nothing was built"
+    cp "${FAKE_ROOT}/gate.backup" "${attestation}"
+    rm -f "${RDIR}/release-${RVER}.state"
+done
+teardown_case
+case_end
+
+case_begin "build-release --candidate keeps a real dist, skips origin and refuses a second build"
+setup_split candidate-build
+cand="${FAKE_ROOT}/candidate"
+mkdir -p "${cand}/scripts" "${cand}/docker/release-build"
+cp "${REPO_ROOT}/scripts/build-release.sh" "${cand}/scripts/"
+cp "${REPO_ROOT}/docker/release-build/Dockerfile" "${cand}/docker/release-build/Dockerfile" 2>/dev/null || printf 'FROM scratch\n' >"${cand}/docker/release-build/Dockerfile"
+cp "${REPO_ROOT}/scripts/release-build/in-container.sh" "${cand}/scripts/release-build/in-container.sh" 2>/dev/null || {
+    mkdir -p "${cand}/scripts/release-build"
+    printf '#!/bin/sh\n' >"${cand}/scripts/release-build/in-container.sh"
+}
+printf 'channel = "stable"\n' >"${cand}/rust-toolchain.toml"
+printf '[workspace]\n\n[workspace.package]\nversion = "1.1.0"\n' >"${cand}/Cargo.toml"
+(
+    cd "${cand}" || exit 1
+    git init -q
+    git add -A
+    git commit -qm Начало
+)
+sha="$(git -C "${cand}" rev-parse HEAD)"
+sha12="${sha:0:12}"
+CANTERLOT_DOCKER=/bin/false
+export CANTERLOT_DOCKER
+rc=0
+(cd "${cand}" && bash scripts/build-release.sh --candidate) >"${FAKE_ROOT}/candidate.out" 2>&1 || rc=$?
+unset CANTERLOT_DOCKER
+assert_eq "${rc}" "1" "a missing docker stops the candidate build"
+assert_contains "${FAKE_ROOT}/candidate.out" "проверка тега на origin пропущена" "the candidate needs no origin tag"
+assert_contains "${FAKE_ROOT}/candidate.out" "закрытая подготовка кандидата" "the candidate mode is named"
+assert_eq "$(grep -c 'ls-remote' "${FAKE_ROOT}/candidate.out" || true)" "0" "origin is never asked for a tag"
+mkdir -p "${cand}/.superpowers/deploy/dist/${sha12}"
+rc=0
+(cd "${cand}" && CANTERLOT_DOCKER=/bin/false bash scripts/build-release.sh --candidate) >"${FAKE_ROOT}/candidate2.out" 2>&1 || rc=$?
+assert_eq "${rc}" "1" "an existing dist refuses a second candidate build"
+assert_contains "${FAKE_ROOT}/candidate2.out" "уже существует" "the reason names the existing dist"
+rc=0
+(cd "${cand}" && bash scripts/build-release.sh --gate --candidate) >"${FAKE_ROOT}/candidate3.out" 2>&1 || rc=$?
+assert_eq "${rc}" "2" "--gate and --candidate do not combine"
+teardown_case
+case_end
+
+case_begin "the split path refuses a legacy state and a completed preparation is not activated by accident"
+setup_split legacy-state
+mkdir -p "${RDIR}"
+printf 'format=1\nversion=%s\ntag=v%s\nsha=%s\nbackend=installer\n' "${RVER}" "${RVER}" \
+    "$(git -C "${RREPO}" rev-parse HEAD)" >"${RDIR}/release-${RVER}.state"
+run_split prebuild "${RVER}" --continue
+assert_eq "${RREL_RC}" "2" "prebuild refuses a legacy state"
+assert_contains "${FAKE_ROOT}/release.out" "not a split preparation" "the reason names the format mix"
+rm -f "${RDIR}/release-${RVER}.state"
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "0" "the first activate passes"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "2" "a second activate without --continue is refused"
+assert_contains "${FAKE_ROOT}/release.out" "activate already started" "the reason asks for --continue"
+assert_eq "$(calls_count 'installer hub ')" "1" "the hub is not dispatched twice"
+teardown_case
+case_end
+
+case_begin "an all-on-one-machine report is accepted with one job and pinned immutably"
+setup_split all-mode
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}"
+assert_eq "${RREL_RC}" "0" "validate accepts an all-mode report"
+sha_before="$(sha256sum "${RDIR}/split-${RVER}/compose-input.json" | cut -d' ' -f1)"
+printf 'x\n' >>"${RDIR}/split-${RVER}/compose-input.json"
+run_split validate "${RVER}" --from-job "${JOB}"
+assert_eq "${RREL_RC}" "2" "a changed compose input is refused"
+assert_contains "${FAKE_ROOT}/release.out" "pinned evidence compose_input changed" "the refusal names the input"
+[ "${sha_before}" != "$(sha256sum "${RDIR}/split-${RVER}/compose-input.json" | cut -d' ' -f1)" ] && case_ok "the test really changed the input" || case_fail "the input did not change"
+run_split stage "${RVER}" --from-job "${JOB}"
+assert_eq "${RREL_RC}" "1" "stage refuses the changed input before the tag"
+assert_eq "$(calls_count 'git tag')" "0" "no tag is created"
+teardown_case
+case_end
+
+printf '\nrelease-split: %s passed, %s failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
+[ "${FAIL_COUNT}" = "0" ]

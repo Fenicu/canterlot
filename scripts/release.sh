@@ -34,7 +34,20 @@
 #       только docker: загрузки regctl реестр не принимает) и токеном gh владельца
 #       (write:packages) во временный конфиг, который удаляется после фазы.
 #
-# Коды выхода: 0 — выпуск опубликован; 1 — остановка (причина в файле итога);
+#   scripts/release.sh prebuild X.Y.Z [--continue]
+#   scripts/release.sh validate X.Y.Z --from-job UUID [--updater-job UUID] [--continue]
+#   scripts/release.sh stage X.Y.Z --from-job UUID [--updater-job UUID] [--continue]
+#   scripts/release.sh activate X.Y.Z [--continue]
+#       раздельная подготовка только для принятого хоста установщика (docs/deploy/pilot.md,
+#       «Раздельная подготовка»). prebuild собирает кандидата без тега и публикации и
+#       закрепляет доказательства; validate проверяет отчёт Compose; stage ставит
+#       подписанный тег, пушит main/тег, versioned-образы и 12 файлов staging, но не
+#       переключает установку; activate по слову владельца открывает окно и выполняет
+#       существующие hub/worker/proxy/publish/promote. Состояние format=2 mode=split
+#       несовместимо с ship и наоборот.
+#
+# Коды выхода: 0 — выпуск опубликован (у раздельных команд — стадия завершена:
+# awaiting_compose/prepared/done, поле published отдельно); 1 — остановка (причина в файле итога);
 # 2 — отказ предусловий или аргументов; 3 — уже идёт другой выпуск или есть
 # сохранённое состояние (нужен --continue); 4 — не записался итог, журнал или
 # состояние (исход выпуска — в том, что записалось, и в логе; --continue допишет).
@@ -63,6 +76,10 @@ usage() {
 Использование:
   scripts/release.sh prepare X.Y.Z
   scripts/release.sh ship X.Y.Z [--continue] [--full]
+  scripts/release.sh prebuild X.Y.Z [--continue]
+  scripts/release.sh validate X.Y.Z --from-job UUID [--updater-job UUID] [--continue]
+  scripts/release.sh stage X.Y.Z --from-job UUID [--updater-job UUID] [--continue]
+  scripts/release.sh activate X.Y.Z [--continue]
 EOF
     exit 2
 }
@@ -561,6 +578,10 @@ finish() {
 }
 finish_record() {
     local status=$1 code=$2 reason=$3 failed="" outcome=$1
+    if [[ ${SPLIT:-0} == 1 ]]; then
+        split_finish_record "$(split_map_status "$status")" "$code" "$reason"
+        return 0
+    fi
     # Как в record_attempt: раздел журнала, состояние и итог пишутся целиком.
     trap '' INT TERM
     FINISHED=1
@@ -629,6 +650,7 @@ on_exit() {
     trap '' PIPE
     restore_log_streams
     set +e
+    if [[ ${SPLIT:-0} == 1 ]]; then split_on_exit "$rc"; fi
     registry_close
     [[ -z $PULL_CONFIG ]] || rm -rf -- "$PULL_CONFIG"
     [[ -z $WARM_PID || -z $SIGNALED ]] || log "warm-up of the spec_compat build cancelled by SIG$SIGNALED"
@@ -2154,6 +2176,11 @@ ship() {
         exit "$FINISH_CODE"
     fi
     if [[ -f $STATE ]]; then
+        if [[ $(state_get mode) == split ]]; then
+            log "the saved state $STATE belongs to the split prebuild/stage/activate path: legacy ship is refused"
+            record_attempt refused 2 "the state $STATE records mode=split; use scripts/release.sh stage/activate with --continue, not legacy ship"
+            exit "$FINISH_CODE"
+        fi
         if [[ $CONTINUE == 0 ]]; then
             report_state
             record_attempt state_exists 3 "a saved release state exists ($STATE): resume with --continue"
@@ -2258,5 +2285,14 @@ case "${1:-}" in
             esac
         done
         ship "$ship_ver" ;;
+    prebuild | validate | stage | activate)
+        [[ $# -ge 2 ]] || usage
+        [[ ${2:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
+        # shellcheck disable=SC1091 # путь к библиотеке задаётся рабочей копией
+        source "$repo/scripts/deploy/release-split.sh"
+        split_cmd=$1
+        split_ver=$2
+        shift 2
+        split_main "$split_cmd" "$split_ver" "$@" ;;
     *) usage ;;
 esac

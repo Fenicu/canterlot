@@ -72,12 +72,19 @@ write_release_fakes() {
     cat >"${FAKE_ROOT}/gitbin/git" <<EOF
 #!/usr/bin/env bash
 # tag -s без ключа подписи: тот же аннотированный тег без подписи.
+if [ "\${1:-}" = tag ] && [ "\${2:-}" = -v ]; then
+    tag=\${3:-}
+    "${REAL_GIT}" rev-parse -q --verify "refs/tags/\${tag}" >/dev/null || exit 1
+    echo "gpg: Good signature (fixture)" >&2
+    exit 0
+fi
 args=()
 for a in "\$@"; do
     if [ "\$a" = "-s" ] && [ "\${1:-}" = "tag" ]; then a=-a; fi
     args+=("\$a")
 done
 case "\${1:-}" in tag | push) echo "git \$*" >>"${FAKE_ROOT}/state/calls.log" ;; esac
+if [ "\${1:-}" = push ] && [ -e "${FAKE_ROOT}/state/push-fail" ]; then echo "push failed (fixture)" >&2; exit 1; fi
 exec "${REAL_GIT}" "\${args[@]}"
 EOF
     cat >"${FAKE_ROOT}/fake-bin/cargo" <<EOF
@@ -107,15 +114,20 @@ EOF
 set -euo pipefail
 cd "$(dirname "$0")/.."
 echo "build-release $*" >>"${FAKE_ROOT}/state/calls.log"
-[ "${2:-}" = --local ] || exit 2
+if [ "${1:-}" = --candidate ]; then
+    sha="$(git rev-parse HEAD)"
+    ver="$(sed -n 's/^version = "\([0-9.]*\)"/\1/p' Cargo.toml | head -1)"
+else
+    [ "${2:-}" = --local ] || exit 2
+    sha="$(git rev-parse "$1^{commit}")"
+    ver="${1#v}"
+fi
 # Заблокированный прогрев: сборка ждёт, пока cargo прогрева действительно запустится.
 if [ -e "${FAKE_ROOT}/state/warm-block" ]; then
     for _ in $(seq 1 100); do [ -f "${FAKE_ROOT}/state/warm.pid" ] && break; sleep 0.1; done
 fi
 if [ -e "${FAKE_ROOT}/state/build-fail" ]; then echo "build failed (fixture)"; exit 1; fi
-sha="$(git rev-parse "$1^{commit}")"
 d="${CANTERLOT_DIST_ROOT}/${sha:0:12}"
-ver="${1#v}"
 mkdir -p "${d}/hub/bin" "${d}/worker/bin" "${d}/ctl/bin" "${d}/web/_app/immutable" "${d}/publish"
 for bin in hub/bin/canterlot-hub hub/bin/canterlot-speech worker/bin/canterlot-worker ctl/bin/canterlot; do
     printf '#!/bin/sh\necho "%s %s"\n' "${bin##*/}" "${ver}" >"${d}/${bin}"
@@ -321,7 +333,7 @@ make_release_repo() {
     printf '.superpowers/\n' >"${RREPO}/.gitignore"
     cp "${REPO_ROOT}/scripts/release.sh" "${REPO_ROOT}/scripts/check-version.sh" "${RREPO}/scripts/"
     cp "${REPO_ROOT}/scripts/deploy/deploy.conf" "${REPO_ROOT}/scripts/deploy/traps.sh" \
-        "${REPO_ROOT}/scripts/deploy/lib.sh" "${RREPO}/scripts/deploy/"
+        "${REPO_ROOT}/scripts/deploy/lib.sh" "${REPO_ROOT}/scripts/deploy/release-split.sh" "${RREPO}/scripts/deploy/"
     # Драйвер установщика — настоящий: подменены только транспорт и утилита на хосте.
     cp "${REPO_ROOT}/scripts/deploy/installer.sh" "${REPO_ROOT}/scripts/deploy/installer-evidence.py" \
         "${REPO_ROOT}/scripts/deploy/installer-payload.py" "${REPO_ROOT}/scripts/deploy/expectations.py" \
