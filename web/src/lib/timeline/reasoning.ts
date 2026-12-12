@@ -44,9 +44,13 @@ export function reasoningPresentation(
 function stripLine(line: string): string {
   let text = line.trim();
   if (FENCE.test(text) || RULE.test(text)) return "";
+  // Одни решётки — недописанный заголовок, а не мысль.
+  if (/^#{1,6}\s*$/u.test(text)) return "";
   text = text.replace(LIST_MARKER, "");
-  text = text.replace(/^(\*\*|__|`+)/, "").replace(/(\*\*|__|`+)$/, "");
-  return text.replace(/\s+/g, " ").trim();
+  const stripped = inlineSpans(text, "plain")
+    .map((span) => span.text)
+    .join("");
+  return stripped.replace(/\s+/g, " ").trim();
 }
 
 function meaningfulLines(text: string): string[] {
@@ -71,10 +75,28 @@ export function reasoningPreview(
 
 /** Хвост для живого окна: весь поток не нужен, окно всё равно показывает последние строки. */
 export function reasoningTail(text: string): string {
-  if (text.length <= TAIL_CHARS) return text;
-  const tail = text.slice(text.length - TAIL_CHARS);
-  const line = tail.indexOf("\n");
-  return line < 0 ? tail : tail.slice(line + 1);
+  // Хвостовые переводы строк не занимают шесть строк окна пустотой: Pi закрывает сводку двумя.
+  let end = text.length;
+  while (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code !== 10 && code !== 13) break;
+    end -= 1;
+  }
+  if (end === 0) return "";
+  let start = end > TAIL_CHARS ? end - TAIL_CHARS : 0;
+  if (start > 0) {
+    // Окно не начинается с младшего суррогата: половина пары — не текст.
+    const code = text.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+    const line = text.indexOf("\n", start);
+    // Длинный абзац не отдаём одним хвостом после последнего перевода строки: если целая
+    // строка заняла почти всё окно, оставляем и её начало, а не пустоту или обрывок.
+    if (line >= 0 && line < end && end - (line + 1) >= TAIL_CHARS / 2) {
+      start = line + 1;
+      while (start < end && (text[start] === "\n" || text[start] === "\r")) start += 1;
+    }
+  }
+  return text.slice(start, end);
 }
 
 /** Куски живой строки: обычный текст, жирный, код и строка-заголовок. */
@@ -129,6 +151,18 @@ function inlineSpans(text: string, base: "plain" | "heading" | "bold"): Reasonin
         i = end + 1;
         continue;
       }
+      const rest = text.slice(i + 1);
+      // Недописанный код не ждёт закрывающей кавычки: содержимое уже код, а знак не мигает.
+      if (end < 0 && rest && !/^\s/.test(rest)) {
+        flush();
+        pushSpan(spans, rest, "code");
+        i = text.length;
+        continue;
+      }
+      if (end < 0 && !rest) {
+        i += 1;
+        continue;
+      }
       plain += ch;
       i += 1;
       continue;
@@ -145,6 +179,12 @@ function inlineSpans(text: string, base: "plain" | "heading" | "bold"): Reasonin
         flush();
         for (const inner of inlineSpans(content, "bold")) pushSpan(spans, inner.text, inner.style);
         i = end >= 0 ? end + 2 : text.length;
+        continue;
+      }
+      // Пара без содержимого в начале строки — только что начатая разметка, а не текст.
+      // Закрывающая пара после слов остаётся текстом: «** два **» — это не жирный.
+      if (end < 0 && content.length === 0 && !/\S/.test(text.slice(0, i))) {
+        i += 2;
         continue;
       }
       plain += marker;
@@ -164,9 +204,12 @@ function inlineSpans(text: string, base: "plain" | "heading" | "bold"): Reasonin
  * поток) и только строками: открытая разметка не ждёт закрывающей пары, чтобы не мигать.
  */
 export function reasoningLiveLines(text: string): ReasoningLiveLine[] {
+  // Завершающие переводы строк не должны занимать строки окна пустотой.
+  const body = text.replace(/[\r\n]+$/u, "");
+  if (!body) return [];
   const lines: ReasoningLiveLine[] = [];
   let fence = false;
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of body.split(/\r?\n/)) {
     if (/^\s{0,3}(?:`{3,}|~{3,})/.test(line)) {
       fence = !fence;
       continue;
@@ -175,9 +218,14 @@ export function reasoningLiveLines(text: string): ReasoningLiveLine[] {
       lines.push({ heading: false, spans: [{ text: line, style: "code" }] });
       continue;
     }
+    // Один-два знака ограды — недописанный код, а не текст: дельта могла разрезать ``` пополам.
+    if (/^\s{0,3}(?:`{1,2}|~{1,2})\s*$/u.test(line)) continue;
+    // Одни решётки — недописанный заголовок, а не текст.
+    if (/^\s{0,3}#{1,6}\s*$/u.test(line)) continue;
     const heading = /^\s{0,3}#{1,6}\s+(.*)$/.exec(line);
     if (heading) {
       const title = heading[1]!.replace(/\s+#+\s*$/, "").trimEnd();
+      if (!title) continue;
       lines.push({ heading: true, spans: inlineSpans(title, "heading") });
       continue;
     }

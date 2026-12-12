@@ -75,8 +75,9 @@
   const tail = $derived(reasoningTail(block.text));
   // Разбирается только хвост живого окна, а не весь поток: дешёвая разметка на каждую дельту.
   const live = $derived(reasoningLiveLines(tail));
+  // В строке во время потока достаточно хвоста: последняя мысль не требует разбора всего блока на каждой дельте.
   const preview = $derived(
-    shown === 'collapsed' ? reasoningPreview(block.text, streaming ? 'live' : 'first') : ''
+    shown === 'collapsed' ? reasoningPreview(streaming ? tail : block.text, streaming ? 'live' : 'first') : ''
   );
   const running = $derived(fmt.duration(liveElapsed(now - (block.startedAt ?? block.createdAt))));
   const duration = $derived(streaming ? running : reasoningDuration(block));
