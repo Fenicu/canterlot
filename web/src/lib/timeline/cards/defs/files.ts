@@ -52,10 +52,12 @@ function pathOf(input: JsonObject): string {
 }
 
 function oldNew(edit: JsonObject): { before: string; after: string } | null {
-  const before = edit.old_string ?? edit.oldString;
-  const after = edit.new_string ?? edit.newString;
-  if (typeof before !== 'string' && typeof after !== 'string') return null;
-  return { before: typeof before === 'string' ? before : '', after: typeof after === 'string' ? after : '' };
+  // Claude и OpenCode кладут строки в snake_case/camelCase, Pi — в oldText/newText.
+  // Обе стороны обязательны: по одной нельзя понять, вставка это или удаление.
+  const before = edit.old_string ?? edit.oldString ?? edit.oldText;
+  const after = edit.new_string ?? edit.newString ?? edit.newText;
+  if (typeof before !== 'string' || typeof after !== 'string') return null;
+  return { before, after };
 }
 
 function file(path: string, kind: ChangeKind, lines: DiffLine[], content?: string): FileChange {
@@ -75,17 +77,22 @@ export function editData(call: CardCall): EditData | null {
   if (!path) return null;
   const edits = list(call.input.edits).filter(isObject);
   if (edits.length > 0) {
+    let counted = !call.partial;
     const lines = edits.flatMap((edit, index) => {
       const pair = oldNew(edit);
-      if (!pair) return [];
+      // Недописанная правка не даёт счёта: по одной стороне нельзя отличить вставку от удаления.
+      if (!pair) {
+        counted = false;
+        return [];
+      }
       const diff = lineDiff(pair.before, pair.after);
       return edits.length > 1 ? [{ kind: 'hunk' as const, text: `правка ${index + 1} из ${edits.length}` }, ...diff] : diff;
     });
-    return finish(call, [file(path, 'edit', lines)]);
+    return finish(call, [file(path, 'edit', lines)], [], counted);
   }
   const pair = oldNew(call.input);
   if (!pair) return null;
-  return finish(call, [file(path, 'edit', lineDiff(pair.before, pair.after))]);
+  return finish(call, [file(path, 'edit', lineDiff(pair.before, pair.after))], [], !call.partial);
 }
 
 /** Write у Claude Code, write у OpenCode: новый текст файла целиком. */
