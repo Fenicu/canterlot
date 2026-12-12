@@ -16,7 +16,8 @@
     lines,
     lang,
     label,
-    signs = false
+    signs = false,
+    wrap = false
   }: {
     lines: CodeLine[];
     lang: string | null;
@@ -24,6 +25,8 @@
     label: string;
     /** Знак строки разницы слева: `+`, `−`. */
     signs?: boolean;
+    /** Узкая карточка команды переносит длинные слова, а не режет их о правый край. */
+    wrap?: boolean;
   } = $props();
 
   /** Перевод строки в конце строки: выделенный и скопированный текст остаётся построчным. */
@@ -68,7 +71,7 @@
 
 <!-- Код не переносится: длинная строка листается вбок внутри блока, а не всей страницей; с клавиатуры до неё доходит Tab. -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-<pre class="code" tabindex="0" role="region" aria-label={label} data-signs={signs ? '' : undefined}><code>{#each lines as line, index (index)}<span class="row" data-kind={line.kind}>{#if signs}<span class="sign" aria-hidden="true">{SIGN[line.kind ?? 'ctx']}</span>{/if}{#if painted?.[index]}{#each painted[index] as token, at (at)}<span class={`token ${token.cls}`}>{token.text}</span>{/each}{:else}{line.text}{/if}{NEWLINE}</span>{/each}</code></pre>
+<pre class="code" tabindex="0" role="region" aria-label={label} data-signs={signs ? '' : undefined} data-wrap={wrap ? '' : undefined}><code>{#each lines as line, index (index)}<span class="row" data-kind={line.kind}>{#if signs}<span class="sign" aria-hidden="true">{SIGN[line.kind ?? 'ctx']}</span>{/if}{#if painted?.[index]}{#each painted[index] as token, at (at)}<span class={`token ${token.cls}`}>{token.text}</span>{/each}{:else}{line.text}{/if}{NEWLINE}</span>{/each}</code></pre>
 
 <style>
   .code {
@@ -89,6 +92,9 @@
   }
   /* Строки растягиваются до самой длинной: фон добавленной строки идёт под весь текст при прокрутке. */
   code { display: block; width: max-content; min-width: 100%; font: inherit; }
+  /* Узкая карточка команды: длинный аргумент переносится по ширине, а не уходит за правый край. */
+  .code[data-wrap] { white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; }
+  .code[data-wrap] code { width: auto; min-width: 0; }
   .row { display: block; padding-inline: var(--s6); }
   .row[data-kind='add'] { background: var(--success-soft); }
   .row[data-kind='del'] { background: var(--danger-soft); }

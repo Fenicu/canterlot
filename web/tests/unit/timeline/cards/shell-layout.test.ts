@@ -100,8 +100,8 @@ describe('layoutCommand corpus', () => {
       "bash|/bin/bash -lc",
       "bash|  sed -n '1,173p'",
       "bash|    tests/integration/test_group_processor.py;",
-      "bash|  rg",
-      "bash|    -n 'build_context|\\[\"event\"\\].*labels'",
+      "bash|  rg -n",
+      "bash|    'build_context|\\[\"event\"\\].*labels'",
       "bash|    tests/test_webhooks.py",
       "bash|    tests/test_channels.py",
       "bash|    app/worker/{channel,webhook,group}.py",
@@ -259,8 +259,8 @@ describe('layoutCommand corpus', () => {
     expect(shown('jq1')).toEqual([
       "bash|curl -sS -H \"Accept: application/json\"",
       "bash|  \"https://api.example.com/v1/items?limit=50\"",
-      "bash|  | jq",
-      "bash|      -r '.items[] | select(.status == \"failed\") | \"\\(.id)\\t\\(.name)\"'",
+      "bash|  | jq -r",
+      "bash|      '.items[] | select(.status == \"failed\") | \"\\(.id)\\t\\(.name)\"'",
     ]);
   });
 
@@ -396,6 +396,18 @@ describe('layoutCommand corpus', () => {
       // сравниваем слова без них.
       const strip = (text: string) => text.replace(/;/g, '').replace(/['"]/g, '');
       expect(strip(rebuilt.join(' ')).split(/\s+/).sort()).toEqual(strip(original).split(/\s+/).sort());
+    }
+  });
+
+  it('keeps_the_command_with_its_flags_at_a_narrow_mobile_width', () => {
+    const command = `rg -n 'very long quoted alternation' src/example.rs | head -24; git status -sb; df -h /`;
+    for (const columns of [24, 32, 40]) {
+      const rows = layoutCommand(command, columns)!;
+      // Флаг держится за командой; при 40 колонках в ту же строку влезает и длинный аргумент.
+      expect(rows[0]!.text.startsWith('rg -n'), `at ${columns}`).toBe(true);
+      expect(rows.map((row) => row.text)).not.toContain('rg');
+      expect(rows.map((row) => row.text)).toContain('git status -sb;');
+      expect(rows.map((row) => row.text)).toContain('df -h /');
     }
   });
 

@@ -4,6 +4,7 @@ import { resolveCard } from '../../../../src/lib/timeline/cards/registry';
 import { cardCall } from '../../../../src/lib/timeline/cards/call';
 import { FeedFolds } from '../../../../src/lib/timeline/folds';
 import ShellCard from '../../../../src/lib/timeline/cards/ShellCard.svelte';
+import CodeLines from '../../../../src/lib/timeline/cards/CodeLines.svelte';
 import type { ShellData } from '../../../../src/lib/timeline/cards/defs/shell';
 import type { CardEnv } from '../../../../src/lib/timeline/cards/types';
 import { callBlock, made, resultBlock } from './helpers';
@@ -169,6 +170,22 @@ describe('shell card row cap', () => {
     expect(target.textContent).toContain('Команда');
     expect(target.querySelector('pre.code')).toBeNull();
     expect(target.querySelector('[aria-label="Скопировать команду"]')).toBeNull();
+  });
+
+  it('wraps_a_narrow_command_with_long_tokens_instead_of_cutting_them', () => {
+    const long = `rg -n '${'very long quoted alternation '.repeat(4).trim()}' src/example.rs | head -24; git status -sb; df -h /`;
+    const target = render(long);
+    const pre = target.querySelector<HTMLElement>('pre.code')!;
+    expect(pre.hasAttribute('data-wrap')).toBe(true);
+    expect(pre.textContent).toContain('very long quoted alternation');
+  });
+
+  it('leaves_unrelated_code_blocks_unwrapped', () => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    instance = mount(CodeLines, { target, props: { lines: [{ text: `${'x'.repeat(120)}` }], lang: 'ts', label: 'Код' } });
+    flushSync();
+    expect(target.querySelector('pre.code')!.hasAttribute('data-wrap')).toBe(false);
   });
 });
 

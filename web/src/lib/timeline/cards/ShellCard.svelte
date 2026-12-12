@@ -17,6 +17,8 @@
   const WHOLE = 18;
   /** Десять нулей в шрифте блока кода: по ним считается ширина одного знака. */
   const PROBE = '0000000000';
+  /** Уже этой ширины длинные аргументы переносятся: на телефоне иначе режутся о правый край. */
+  const WRAP_COLUMNS = 64;
   const key = $derived(`shell:${call.block.id}`);
   const all = $derived(env.folds.isOpen(key));
   // Ширина карточки меряется на месте: на телефоне в строку входит меньше знаков, чем на столе.
@@ -26,6 +28,7 @@
   const lines = $derived(layoutCommand(data.command, columns) ?? data.rows);
   const collapsed = $derived(lines.length > WHOLE ? lines.slice(0, SHOWN) : lines);
   const shown = $derived((all ? lines : collapsed).map((row) => ({ text: row.text, lang: row.lang })));
+  const wrapped = $derived(columns < WRAP_COLUMNS);
 
   function measure(): void {
     const box = codeBox;
@@ -68,7 +71,7 @@
   {#if !env.requested}
     <div class="code-box" bind:this={codeBox}>
       <span class="probe" aria-hidden="true" data-char-probe>{PROBE}</span>
-      <CodeLines lines={shown} lang="bash" label="Команда" />
+      <CodeLines lines={shown} lang="bash" label="Команда" wrap={wrapped} />
     </div>
   {/if}
   <div class="meta" data-role="shell-meta">

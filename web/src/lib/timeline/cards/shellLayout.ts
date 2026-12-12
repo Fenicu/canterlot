@@ -161,9 +161,16 @@ function hasBareNewline(text: string): boolean {
 /** Флаг и его значение держатся вместе: перенос между ними сломал бы чтение. */
 function units(words: Word[]): string[] {
   const out: string[] = [];
+  const command = commandIndex(words);
   for (let i = 0; i < words.length; i += 1) {
     const word = words[i]!;
     const next = words[i + 1];
+    // Имя команды не отрывается от первого флага: «rg -n», а не «rg» на отдельной строке.
+    if (i === command && next && !next.quoted && /^-[^\s-]|^--/.test(next.raw)) {
+      out.push(`${word.raw} ${next.raw}`);
+      i += 1;
+      continue;
+    }
     if (!word.quoted && next && /^(?:\d*[<>]{1,2}&?|&>>?)$/.test(word.raw)) {
       out.push(`${word.raw} ${next.raw}`);
       i += 1;
