@@ -2335,27 +2335,40 @@ impl Adapter for CodexAdapter {
                     GoalAction::Resume | GoalAction::Set => "active",
                     GoalAction::Clear => unreachable!(),
                 };
-                (
-                    "thread/goal/set",
-                    json!({
-                        "threadId": thread_id,
-                        "objective": objective,
-                        "status": status,
-                        "tokenBudget": token_budget,
-                        // Схема app-server: без provenance пользователь не авторизован.
-                        "origin": "user",
-                    }),
-                )
+                let mut params = json!({
+                    "threadId": thread_id,
+                    "objective": objective,
+                    "status": status,
+                    // Схема app-server: без provenance пользователь не авторизован.
+                    "origin": "user",
+                });
+                // Хаб не различает `null` и отсутствие бюджета, а CLI различает:
+                // без ключа он сохраняет прежний лимит, `null` сбрасывает его.
+                if let Some(budget) = token_budget {
+                    params["tokenBudget"] = budget.into();
+                }
+                ("thread/goal/set", params)
             }
         };
         match self.rpc_round(method, params, self.deadline).await {
             Some(Ok(value)) => {
-                let goal = if action == GoalAction::Clear {
-                    None
-                } else {
-                    value.get("goal").and_then(Translator::goal_from_value)
+                if action == GoalAction::Clear {
+                    self.events.push_back(AdapterEvent::Goal { goal: None });
+                    return GoalCommandOutcome::Applied;
+                }
+                // Успешный ответ без цели нельзя принять за снятие: хаб затёр бы
+                // прежнюю верную запись. Такой ответ — отказ без повтора.
+                let Some(goal) = value.get("goal").and_then(Translator::goal_from_value) else {
+                    self.events.push_back(AdapterEvent::Diagnostic {
+                        kind: "codex_goal_invalid",
+                        event_type: "codex_goal_invalid".into(),
+                        required: false,
+                        field_names: Vec::new(),
+                    });
+                    return GoalCommandOutcome::Failed;
                 };
-                self.events.push_back(AdapterEvent::Goal { goal });
+                self.events
+                    .push_back(AdapterEvent::Goal { goal: Some(goal) });
                 GoalCommandOutcome::Applied
             }
             Some(Err(_)) => {

@@ -171,6 +171,95 @@ for raw in sys.stdin:
         print(json.dumps({'id':msg['id'],'result':f if f is not None else {}}),flush=True)
 "#;
 
+// Поддельный app-server для целей: состояние живёт между запросами, поэтому
+// проверяется не только метод, но и параметры `thread/goal/set`. Отсутствие
+// `tokenBudget` сохраняет прежний бюджет, явное число его меняет, `null` сбрасывает.
+pub(crate) const GOAL_REPLAY: &str = r#"#!/usr/bin/env python3
+import json, sys, pathlib
+d = pathlib.Path(__file__).parent
+if '--version' in sys.argv:
+    print('codex-cli 0.177.3'); sys.exit(0)
+log = (d/'stdin.log').open('a')
+state = d/'goal-state.json'
+def load():
+    try: return json.loads(state.read_text())
+    except (FileNotFoundError, json.JSONDecodeError): return None
+def store(goal):
+    if goal is None:
+        try: state.unlink()
+        except FileNotFoundError: pass
+    else: state.write_text(json.dumps(goal, sort_keys=True))
+def fail(rid, message):
+    print(json.dumps({'id': rid, 'error': {'code': -32000, 'message': message}}), flush=True)
+def goal_value(g):
+    return {'threadId': g['threadId'], 'objective': g['objective'], 'status': g['status'],
+            'tokensUsed': g.get('tokensUsed', 0), 'timeUsedSeconds': g.get('timeUsedSeconds', 0),
+            'tokenBudget': g.get('tokenBudget'), 'createdAt': g.get('createdAt', 100),
+            'updatedAt': g.get('updatedAt', 120)}
+def thread_result(p):
+    sandbox = p.get('sandbox') if isinstance(p.get('sandbox'), str) else 'read-only'
+    return {'approvalPolicy': p.get('approvalPolicy') or 'on-request',
+            'model': 'gpt-6-luna',
+            'sandbox': {'type': 'dangerFullAccess'} if sandbox == 'danger-full-access'
+                       else {'type': 'readOnly', 'networkAccess': False},
+            'instructionSources': [],
+            'thread': {'id': 'thread-goal', 'model': 'gpt-6-luna', 'cliVersion': '0.177.3'}}
+for raw in sys.stdin:
+    log.write(raw); log.flush()
+    try: msg = json.loads(raw)
+    except json.JSONDecodeError: continue
+    method = msg.get('method')
+    if not isinstance(method, str): continue
+    rid = msg.get('id')
+    p = msg.get('params') if isinstance(msg.get('params'), dict) else {}
+    if method == 'initialize': result = {'codexHome': str(d/'home')}
+    elif method == 'account/read': result = {'account': {'type': 'chatgpt'}, 'requiresOpenaiAuth': True}
+    elif method == 'config/read': result = {'config': {}, 'origins': {}, 'layers': []}
+    elif method == 'model/list':
+        fixture = d/'fixtures'/'model_list.json'
+        result = json.loads(fixture.read_text()) if fixture.exists() else {'data': []}
+    elif method == 'thread/start': result = thread_result(p)
+    elif method == 'thread/goal/set':
+        objective = p.get('objective')
+        current = load()
+        if objective == 'malformed-goal':
+            result = {'goal': {'objective': 7, 'status': 'active',
+                               'tokenBudget': current.get('tokenBudget') if current else None}}
+        elif objective == 'missing-goal': result = {}
+        elif objective == 'reject-goal':
+            fail(rid, 'goal rejected'); continue
+        else:
+            status = p.get('status')
+            if objective is not None and not isinstance(objective, str):
+                fail(rid, 'invalid objective'); continue
+            if status not in ('active', 'paused'):
+                fail(rid, 'invalid status'); continue
+            if current is None:
+                if objective is None:
+                    fail(rid, 'no goal'); continue
+                current = {'threadId': p.get('threadId'), 'objective': objective,
+                           'status': status, 'tokenBudget': None, 'createdAt': 100}
+            if objective is not None: current['objective'] = objective
+            current['threadId'] = p.get('threadId') or current['threadId']
+            current['status'] = status
+            if 'tokenBudget' in p:
+                budget = p['tokenBudget']
+                if budget is None: current['tokenBudget'] = None
+                elif isinstance(budget, int) and not isinstance(budget, bool) and budget > 0:
+                    current['tokenBudget'] = budget
+                else:
+                    fail(rid, 'invalid budget'); continue
+            current['updatedAt'] = current.get('updatedAt', 120) + 10
+            store(current)
+            result = {'goal': goal_value(current)}
+    elif method == 'thread/goal/clear':
+        store(None)
+        result = {} if (d/'legacy-clear').exists() else {
+            'cleared': True, 'threadId': 'unrelated-thread', 'metrics': {'x': 1}}
+    else: result = {}
+    if rid is not None: print(json.dumps({'id': rid, 'result': result}), flush=True)
+"#;
+
 pub(crate) fn repo_fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/codex")
 }
@@ -277,6 +366,13 @@ struct Fake {
 impl Fake {
     fn new(evidence: Vec<String>) -> Self {
         Self::with_deadline(evidence, WAIT)
+    }
+
+    /// Свой app-server вместо скриптового повтора: состояние запоминает сам двойник.
+    fn with_script(self, script: &str) -> Self {
+        let exe = self.dir.path().join("fake-codex");
+        fake_exec::write_executable(&exe, script, 0o700);
+        self
     }
 
     fn with_deadline(evidence: Vec<String>, transmit_deadline: Duration) -> Self {
@@ -4961,5 +5057,348 @@ async fn goal_autonomous_turns_are_adopted_runs_and_owner_input_waits() {
         active,
         "the goal snapshot must reach the stream: {events:?}"
     );
+    fake.close().await;
+}
+
+fn goal_requests(fake: &Fake) -> Vec<Value> {
+    fake.stdin_log()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|entry: &Value| {
+            matches!(
+                entry["method"].as_str(),
+                Some("thread/goal/set" | "thread/goal/clear")
+            )
+        })
+        .collect()
+}
+
+async fn goal_snapshot(
+    fake: &mut Fake,
+    action: GoalAction,
+    objective: Option<&str>,
+    token_budget: Option<i64>,
+) -> (
+    canterlot_worker::adapter::GoalCommandOutcome,
+    Option<canterlot_proto::goals::GoalState>,
+) {
+    let outcome = tokio::time::timeout(
+        WAIT,
+        fake.adapter.goal_command(action, objective, token_budget),
+    )
+    .await
+    .expect("goal command deadline");
+    let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
+        .await
+        .expect("goal event deadline");
+    match event {
+        AdapterEvent::Goal { goal } => (outcome, goal),
+        other => panic!("expected a goal snapshot, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_goal_without_a_budget_omits_the_key_instead_of_resetting_it() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+
+    let (outcome, goal) =
+        goal_snapshot(&mut fake, GoalAction::Set, Some("neutral objective"), None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    let goal = goal.expect("goal snapshot");
+    assert_eq!(goal.token_budget, None);
+
+    let requests = goal_requests(&fake);
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0]["method"], "thread/goal/set");
+    assert_eq!(requests[0]["params"]["origin"], "user");
+    assert_eq!(requests[0]["params"]["status"], "active");
+    assert_eq!(requests[0]["params"]["objective"], "neutral objective");
+    assert!(
+        requests[0]["params"].get("tokenBudget").is_none(),
+        "a new goal without a budget must not send tokenBudget at all: {requests:?}"
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn a_goal_budget_survives_pause_and_resume_and_changes_only_by_an_explicit_number() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    let goal = goal.expect("goal snapshot");
+    assert_eq!(goal.token_budget, Some(11_000));
+    assert_eq!(goal.status, canterlot_proto::goals::GoalStatus::Active);
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Pause, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    let goal = goal.expect("paused snapshot");
+    assert_eq!(goal.token_budget, Some(11_000), "pause must keep the cap");
+    assert_eq!(goal.status, canterlot_proto::goals::GoalStatus::Paused);
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Resume, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    let goal = goal.expect("resumed snapshot");
+    assert_eq!(goal.token_budget, Some(11_000), "resume must keep the cap");
+    assert_eq!(goal.status, canterlot_proto::goals::GoalStatus::Active);
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Pause, None, Some(12_000)).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("changed snapshot").token_budget, Some(12_000));
+
+    let requests = goal_requests(&fake);
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert_eq!(requests[0]["params"]["tokenBudget"], 11_000);
+    assert_eq!(requests[1]["params"]["status"], "paused");
+    assert!(
+        requests[1]["params"].get("tokenBudget").is_none(),
+        "pause without a budget must omit tokenBudget: {requests:?}"
+    );
+    assert_eq!(requests[2]["params"]["status"], "active");
+    assert!(
+        requests[2]["params"].get("tokenBudget").is_none(),
+        "resume without a budget must omit tokenBudget: {requests:?}"
+    );
+    assert_eq!(requests[3]["params"]["tokenBudget"], 12_000);
+    assert_eq!(requests[1]["params"]["origin"], "user");
+    assert_eq!(requests[1]["params"]["threadId"], "thread-goal");
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn a_non_clear_response_without_a_goal_is_rejected_without_clearing_or_retrying() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("goal snapshot").token_budget, Some(11_000));
+
+    let outcome = tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .goal_command(GoalAction::Set, Some("missing-goal"), None),
+    )
+    .await
+    .expect("goal command deadline");
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Failed
+    );
+    let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
+        .await
+        .expect("diagnostic deadline");
+    match event {
+        AdapterEvent::Diagnostic { kind, .. } => assert_eq!(kind, "codex_goal_invalid"),
+        other => panic!("a missing goal must not become a cleared goal: {other:?}"),
+    }
+
+    let requests = goal_requests(&fake);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|entry| entry["params"]["objective"] == "missing-goal")
+            .count(),
+        1,
+        "a rejected goal must not be retried: {requests:?}"
+    );
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Resume, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    let goal = goal.expect("resumed snapshot");
+    assert_eq!(goal.token_budget, Some(11_000));
+    assert_eq!(goal.status, canterlot_proto::goals::GoalStatus::Active);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn a_non_clear_response_with_a_malformed_goal_is_rejected_without_retrying() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("goal snapshot").token_budget, Some(11_000));
+
+    let outcome = tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .goal_command(GoalAction::Set, Some("malformed-goal"), None),
+    )
+    .await
+    .expect("goal command deadline");
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Failed
+    );
+    let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
+        .await
+        .expect("diagnostic deadline");
+    match event {
+        AdapterEvent::Diagnostic { kind, .. } => assert_eq!(kind, "codex_goal_invalid"),
+        other => panic!("a malformed goal must not be applied: {other:?}"),
+    }
+
+    let requests = goal_requests(&fake);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|entry| entry["params"]["objective"] == "malformed-goal")
+            .count(),
+        1,
+        "a malformed goal must not be retried: {requests:?}"
+    );
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Resume, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("resumed snapshot").token_budget, Some(11_000));
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn a_rejected_goal_command_keeps_the_previous_snapshot_without_retrying() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("goal snapshot").token_budget, Some(11_000));
+
+    let outcome = tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .goal_command(GoalAction::Set, Some("reject-goal"), None),
+    )
+    .await
+    .expect("goal command deadline");
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Failed
+    );
+    let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
+        .await
+        .expect("diagnostic deadline");
+    match event {
+        AdapterEvent::Diagnostic { kind, .. } => assert_eq!(kind, "codex_goal_rejected"),
+        other => panic!("a rejected goal must not change the snapshot: {other:?}"),
+    }
+
+    let requests = goal_requests(&fake);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|entry| entry["params"]["objective"] == "reject-goal")
+            .count(),
+        1,
+        "a rejected goal must not be retried: {requests:?}"
+    );
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Resume, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("resumed snapshot").token_budget, Some(11_000));
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn clear_accepts_the_known_and_the_legacy_response_shapes() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert!(goal.is_some());
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Clear, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal, None);
+
+    let (outcome, goal) =
+        goal_snapshot(&mut fake, GoalAction::Set, Some("neutral objective"), None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert!(goal.is_some());
+
+    std::fs::write(fake.dir.path().join("legacy-clear"), "").unwrap();
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Clear, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal, None);
+
+    let requests = goal_requests(&fake);
+    assert_eq!(requests[3]["method"], "thread/goal/clear");
+    assert_eq!(requests[3]["params"]["origin"], "user");
+    assert_eq!(requests[3]["params"]["threadId"], "thread-goal");
     fake.close().await;
 }
