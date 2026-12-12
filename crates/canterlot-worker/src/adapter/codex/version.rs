@@ -23,6 +23,7 @@ pub const VERIFIED_VERSIONS: &[(u32, u32, u32)] = &[
     (0, 172, 0),
     (0, 174, 0),
     (0, 177, 1),
+    (0, 177, 3),
 ];
 
 const POLICY: VersionPolicy = VersionPolicy {
