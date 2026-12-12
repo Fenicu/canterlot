@@ -85,6 +85,17 @@ fn overrides(lab: &Lab) -> Vec<(OsString, OsString)> {
 /// Минимальный MCP-сервер на stdio: `initialize`, `tools/list` с одним `ping`,
 /// `tools/call`. При старте касается файла-метки, если он задан.
 fn mcp_server(root: &std::path::Path, name: &str, marker: Option<&std::path::Path>) -> PathBuf {
+    mcp_server_with_delay(root, name, marker, 0)
+}
+
+/// Тот же сервер, но с задержкой перед `initialize`: в 1.10 такой сервер с
+/// выдачей `codemode` остаётся pending, пока не зарегистрирует инструменты.
+fn mcp_server_with_delay(
+    root: &std::path::Path,
+    name: &str,
+    marker: Option<&std::path::Path>,
+    delay_ms: u64,
+) -> PathBuf {
     let path = root.join(format!("mcp-{name}.py"));
     let marker = marker
         .map(|path| {
@@ -94,9 +105,14 @@ fn mcp_server(root: &std::path::Path, name: &str, marker: Option<&std::path::Pat
             )
         })
         .unwrap_or_else(|| "None".into());
+    let pause = if delay_ms == 0 {
+        String::new()
+    } else {
+        format!("time.sleep({:.3})\n", delay_ms as f64 / 1000.0)
+    };
     let script = format!(
-        r#"import json, pathlib, sys
-marker = {marker}
+        r#"import json, pathlib, sys, time
+{pause}marker = {marker}
 if marker is not None:
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("started")
@@ -599,6 +615,57 @@ async fn read_only_never_writes_a_scripted_file() {
         Bench::texts(&events)
             .iter()
             .any(|text| text == "read-only mode: write is not allowed")
+    );
+    bench.close().await;
+}
+
+/// В `read_only` `codemode` закрыт до запуска скрипта: вложенный вызов MCP не
+/// исполняется и не создаёт карточку разрешения.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn read_only_blocks_codemode_before_a_nested_mcp_call() {
+    let lab = Lab::start(vec![]).await;
+    let server = mcp_server(lab.root.path(), "scripted", None);
+    lab.write_agent_file(
+        "mcp.json",
+        &json!({"mcpServers": {
+            "scripted": {"command": "python3", "args": [server], "exposure": "codemode"},
+        }})
+        .to_string(),
+    );
+    lab.stub.push(Reply::tool(
+        "codemode",
+        json!({"code": r#"const result = await tools.mcp__scripted__ping({});
+text("CALLED:" + JSON.stringify(result));"#}),
+    ));
+    lab.stub.push(Reply::text("done"));
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.permission_mode = "read_only".into();
+    bench.start().await;
+    bench.transmit("run the scripted call").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, AdapterEvent::RequestOpened { .. })),
+        "read_only must not ask"
+    );
+    assert!(
+        Bench::texts(&events)
+            .iter()
+            .any(|text| text == "read-only mode: codemode is not allowed"),
+        "{:?}",
+        Bench::texts(&events)
+    );
+    assert!(
+        !bench
+            .lab
+            .stub
+            .requests()
+            .iter()
+            .any(|request| request.to_string().contains("scripted pong")),
+        "the scripted MCP tool ran in read_only"
     );
     bench.close().await;
 }
@@ -1277,7 +1344,8 @@ async fn codemode_api_lookup_reaches_a_synthetic_tool() {
     if lab.install.version < (1, 9, 0) {
         return;
     }
-    let server = mcp_server(lab.root.path(), "scripted", None);
+    // Сервер отвечает с задержкой: в 1.10 он остаётся pending, и `api()` ждёт его.
+    let server = mcp_server_with_delay(lab.root.path(), "scripted", None, 4000);
     lab.write_agent_file(
         "mcp.json",
         &json!({"mcpServers": {
@@ -1324,7 +1392,9 @@ async fn codemode_api_lookup_is_gated_in_ask_mode() {
     if lab.install.version < (1, 9, 0) {
         return;
     }
-    let server = mcp_server(lab.root.path(), "scripted", None);
+    // Pending namespace на 1.10: `api()` ждёт сервер, а вложенный вызов всё равно
+    // проходит через карточку разрешения.
+    let server = mcp_server_with_delay(lab.root.path(), "scripted", None, 4000);
     lab.write_agent_file(
         "mcp.json",
         &json!({"mcpServers": {

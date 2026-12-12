@@ -3,7 +3,7 @@
 use crate::adapter::cli_version::{Triple, VersionError, VersionPolicy};
 
 pub const MIN_SUPPORTED_VERSION: Triple = (1, 7, 0);
-pub const VERIFIED_VERSIONS: &[Triple] = &[(1, 7, 0), (1, 8, 0), (1, 9, 1)];
+pub const VERIFIED_VERSIONS: &[Triple] = &[(1, 7, 0), (1, 8, 0), (1, 9, 1), (1, 10, 0)];
 
 // Версия берётся из `package.json`, а не из вывода `--version`.
 const POLICY: VersionPolicy = VersionPolicy {
@@ -23,6 +23,7 @@ pub fn parse_package_version(text: &str) -> Result<(Triple, String), VersionErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::cli_version::CliVersion;
 
     #[test]
     fn package_versions_follow_the_minimum_policy() {
@@ -39,12 +40,30 @@ mod tests {
             Ok(((1, 9, 1), "1.9.1".into()))
         );
         assert_eq!(
+            parse_package_version("1.10.0"),
+            Ok(((1, 10, 0), "1.10.0".into()))
+        );
+        assert_eq!(
             parse_package_version("1.6.9"),
             Err(VersionError::BelowMinimum("1.6.9".into()))
         );
         assert_eq!(
             parse_package_version("1.7.0-rc.1"),
             Err(VersionError::BelowMinimum("1.7.0-rc.1".into()))
+        );
+    }
+
+    #[test]
+    fn verified_release_compares_as_numbers() {
+        // 1.10.0 новее 1.9.1, хотя строка короче по первому разряду.
+        assert!(POLICY.parse("1.10.0").unwrap() > POLICY.parse("1.9.1").unwrap());
+        assert_eq!(
+            POLICY.classify("1.10.0"),
+            Ok(CliVersion::Verified("1.10.0".into()))
+        );
+        assert_eq!(
+            POLICY.classify("1.11.0"),
+            Ok(CliVersion::UntestedNewer("1.11.0".into()))
         );
     }
 }
