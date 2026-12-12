@@ -832,6 +832,55 @@ find_control_worker() {
     printf '%s' "${found}"
 }
 
+# Живые исполнения и оболочки задач под корнем воркера ROOT: supervise, job-shim и
+# процессы, у которых в предках есть job-shim. Печатает первое найденное и возвращает 0;
+# 1 — чисто. Читает /proc/<pid>/cmdline только здесь: наружу уходят pid, подкоманда и путь.
+worker_activity_under() {
+    local root="${1%/}" proc_dir pid exe argv0 sub parent n
+    local -a argv=() parent_argv=()
+    [ -n "${root}" ] || return 1
+    for proc_dir in /proc/[0-9]*; do
+        pid="${proc_dir#/proc/}"
+        exe="$(readlink "${proc_dir}/exe" 2>/dev/null || true)"
+        exe="${exe% (deleted)}"
+        [ -r "${proc_dir}/cmdline" ] || continue
+        argv=()
+        mapfile -d '' -t argv <"${proc_dir}/cmdline" 2>/dev/null || true
+        [ "${#argv[@]}" -gt 0 ] || continue
+        argv0="${argv[0]}"
+        case "${exe}" in "${root}"/*) ;; *)
+            case "${argv0}" in "${root}"/*) ;; *) continue ;; esac ;;
+        esac
+        sub="${argv[1]:-}"
+        case "${sub}" in
+            supervise | job-shim)
+                printf '%s %s %s' "${pid}" "${sub}" "${exe:-${argv0}}"
+                return 0
+                ;;
+        esac
+        parent="${pid}"
+        n=0
+        while [ "${n}" -lt 32 ]; do
+            parent="$(awk '{print $4}' "${proc_dir}/stat" 2>/dev/null || true)"
+            { [ -n "${parent}" ] && [ "${parent}" -gt 1 ]; } 2>/dev/null || break
+            if [ -r "/proc/${parent}/cmdline" ]; then
+                parent_argv=()
+                mapfile -d '' -t parent_argv <"/proc/${parent}/cmdline" 2>/dev/null || true
+                if [ "${parent_argv[1]:-}" = "job-shim" ]; then
+                    case "${parent_argv[0]:-}" in
+                        "${root}"/*)
+                            printf '%s (ancestor %s job-shim %s)' "${pid}" "${parent}" "${parent_argv[0]}"
+                            return 0 ;;
+                    esac
+                fi
+            fi
+            proc_dir="/proc/${parent}"
+            n=$((n + 1))
+        done
+    done
+    return 1
+}
+
 # Версия PWA внутри контейнера Caddy: голый sha без JSON-обёртки.
 # Пустой ответ (контейнер молчит, файла нет) — пустая строка, не UNKNOWN-ловушка.
 container_pwa_sha() {
