@@ -543,6 +543,8 @@ print("hub_probe=ready")
         --sha12 "${SHA12}" >/dev/null || return 1
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" ports --hub "${TMP}/hub-network.json" \
         --caddy "${TMP}/caddy-network.json" --install-toml "${TMP}/install.toml" >/dev/null || return 1
+    remote_test "$(host_path "/opt/canterlot/web/releases/${WEB_PREVIOUS}")" \
+        || die "the previous PWA tree releases/${WEB_PREVIOUS} is gone before the old chunks are checked"
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" old-chunks \
         --current "$(host_path "/opt/canterlot/web/releases/${VER}")" \
         --previous "$(host_path "/opt/canterlot/web/releases/${WEB_PREVIOUS}")" >"${TMP}/chunks.facts" \
@@ -550,7 +552,8 @@ print("hub_probe=ready")
     local socket
     socket="$(fact_get speech_socket)"
     if [[ -n ${socket} ]]; then
-        remote_test "$(host_path "${socket}")" || die "the configured speech socket ${socket} is missing"
+        remote "test -S $(shq "$(host_path "${socket}")")" \
+            || die "the configured speech socket ${socket} is not a socket"
         printf 'speech_socket=ok\n'
     fi
     cat "${TMP}/hub-record.facts"
@@ -854,6 +857,9 @@ while (($#)); do
 done
 ORIGIN="${ORIGIN%/}"
 DIST="${DIST%/}"
+if [[ -n ${DIST} && ${DIST} != /* ]]; then
+    DIST="$(cd "${DIST}" && pwd)" || die "--dist is not an accessible directory"
+fi
 HUB_RECORD="${HUB_RECORD:-}"
 WORKER_RECORD="${WORKER_RECORD:-}"
 
