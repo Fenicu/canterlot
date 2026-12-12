@@ -785,6 +785,8 @@ preconditions() {
     ((${#bad[@]} == 0)) || refuse "effective site values are the neutral example (${bad[*]}): fill .superpowers/site.env"
     [[ $SITE_ORIGIN_EFF =~ ^https://[^/[:space:]]+$ ]] || refuse "effective SITE_ORIGIN is not an https origin"
     detect_backend
+    [[ -n $GITHUB_REPO ]] \
+        || refuse "CANTERLOT_GITHUB_REPO is empty: publication would silently skip the GitHub mirror"
     # Сохранённое состояние принадлежит тому backend, который выбрал прошлый запуск.
     # Старая запись без backend на принятом хосте — не нативный выкат, а чужая схема.
     if [[ -f $STATE ]]; then
@@ -802,8 +804,6 @@ preconditions() {
         ctl_sha=$(installer_ctl_sha256)
         [[ $ctl_sha =~ ^[0-9a-f]{64}$ ]] \
             || refuse "no trusted SHA256 of the installed CLI (INSTALLER_CTL_SHA256 in site.env); the first installed CLI must be pinned by an operator-supplied digest"
-        [[ -n $GITHUB_REPO ]] \
-            || refuse "CANTERLOT_GITHUB_REPO is empty: publication would silently skip the GitHub mirror"
         INSTALLER_SESSION="$STATE_DIR/installer-$VER"
         local target_sha target_sha12 identity_log skip_identity=0
         target_sha=${SHA:-$head}
