@@ -16,7 +16,7 @@ function openRequest(hub: FakeHub, api: FakeHubApi, id: string, kind: string, pa
   return requestId;
 }
 
-test('collapsed pi codemode shows action summary and keeps permission approval actionable', async ({ page }) => {
+test('pi codemode shows each action immediately and keeps permission approval actionable', async ({ page }) => {
   const hub = new FakeHub();
   const api = new FakeHubApi(hub);
   seedMachine(api, { id: 'workstation', name: 'workstation', harnesses: [] });
@@ -41,14 +41,13 @@ test('collapsed pi codemode shows action summary and keeps permission approval a
   await page.goto(`/c/${id}`);
   await expect(page.locator('[data-ready]').first()).toBeVisible({ timeout: 15_000 });
 
-  const script = page.locator('[data-card="script.run"]').first();
-  await expect(script).toBeVisible();
-  await expect(script).toContainText('Поиск документации');
-  await expect(script).toContainText('Чтение настроек');
-  await expect(script).not.toContainText('Скрипт: 2 вызова');
-
-  // Скрипт свёрнут: вложенные вызовы не показаны.
-  await expect(page.locator('[data-card]:not([data-card="script.run"])')).toHaveCount(0);
+  // Обёртки скрипта нет: оба действия стоят обычными карточками сразу.
+  await expect(page.locator('[data-card="script.run"]')).toHaveCount(0);
+  await expect(page.locator('[data-card="context7.query-docs"]')).toHaveCount(1);
+  await expect(page.locator('[data-card="canterlot.settings"]')).toHaveCount(1);
+  await expect(page.locator('[data-card="context7.query-docs"]')).toBeVisible();
+  await expect(page.locator('[data-card="canterlot.settings"]')).toBeVisible();
+  await expect(page.getByText('Скрипт: 2 вызова')).toHaveCount(0);
 
   // Запрос разрешения открыт и доступен для действия без раскрытия скрипта.
   const allow = page.getByRole('button', { name: 'Разрешить' });
@@ -62,18 +61,15 @@ test('collapsed pi codemode shows action summary and keeps permission approval a
   expect(api.decisions.get(requestId)?.decision).toMatchObject({ kind: 'permission', behavior: 'allow' });
   expect(api.decisions.size).toBe(1);
 
-  // Скрипт так и остался свёрнутым.
-  await expect(page.locator('[data-card]:not([data-card="script.run"])')).toHaveCount(0);
+  // Решение владельца не прячет и не дублирует действия.
+  await expect(page.locator('[data-card="context7.query-docs"]')).toHaveCount(1);
+  await expect(page.locator('[data-card="canterlot.settings"]')).toHaveCount(1);
+  await expect(page.locator('[data-card="script.run"]')).toHaveCount(0);
 
-  await page.screenshot({ path: test.info().outputPath('script-summary-collapsed-phone.png'), fullPage: true });
-
-  // После проверки действия можно раскрыть и увидеть вложенные вызовы.
-  await script.locator('button.hit').click();
-  await expect(page.locator('[data-card]:not([data-card="script.run"])')).toHaveCount(2);
-  await page.screenshot({ path: test.info().outputPath('script-summary-expanded-phone.png'), fullPage: true });
+  await page.screenshot({ path: test.info().outputPath('script-actions-phone.png'), fullPage: true });
 });
 
-test('collapsed pi codemode keeps failed nested call visible among noisy children', async ({ page }) => {
+test('pi codemode keeps every child visible including a failed call among reads', async ({ page }) => {
   const hub = new FakeHub();
   const api = new FakeHubApi(hub);
   seedMachine(api, { id: 'workstation', name: 'workstation', harnesses: [] });
@@ -95,22 +91,13 @@ test('collapsed pi codemode keeps failed nested call visible among noisy childre
   await page.goto(`/c/${id}`);
   await expect(page.locator('[data-ready]').first()).toBeVisible({ timeout: 15_000 });
 
-  const script = page.locator('[data-card="script.run"]').first();
-  await expect(script).toBeVisible();
-  // Сводка показывает действия скрипта.
-  await expect(script).toContainText('Чтение файла');
-
-  // Ошибочный вложенный вызов виден без раскрытия; шумные чтения спрятаны.
+  // Ни строки скрипта, ни общей сводки: каждый вызов стоит своей карточкой.
+  await expect(page.locator('[data-card="script.run"]')).toHaveCount(0);
+  await expect(page.locator('[data-card="file.read"]')).toHaveCount(2);
+  await expect(page.getByText('Изучила код')).toHaveCount(0);
   const failed = page.locator('[data-card="shell.exec"]');
   await expect(failed).toBeVisible();
   await expect(failed).toContainText('Команда');
-  await expect(page.locator('[data-card="file.read"]')).toHaveCount(0);
-  await expect(page.locator('.steps, [data-kind="steps"]')).toHaveCount(0);
 
-  // Раскрытие показывает и шумные вызовы (они могут сворачиваться в строку сводки).
-  await script.locator('button.hit').click();
-  await expect(page.getByText('Изучила код')).toBeVisible();
-  await expect(failed).toBeVisible();
-
-  await page.screenshot({ path: test.info().outputPath('script-summary-error-phone.png'), fullPage: true });
+  await page.screenshot({ path: test.info().outputPath('script-actions-error-phone.png'), fullPage: true });
 });

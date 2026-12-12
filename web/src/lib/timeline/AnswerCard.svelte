@@ -13,7 +13,7 @@
   import { apiErrorView } from '#lib/timeline/system.js';
   import { scriptCalls, shownInCard, type BlockLinks } from '#lib/timeline/rows.js';
   import { foldSteps, type CardItem } from '#lib/timeline/steps.js';
-  import { toolError, toolTiming } from '#lib/timeline/present.js';
+  import { toolError } from '#lib/timeline/present.js';
   import { toolId } from '#lib/timeline/cards/toolId.js';
   import LiveLine from '#lib/timeline/LiveLine.svelte';
   import type { InterruptControl } from '#lib/composer/interrupt.svelte.js';
@@ -106,13 +106,6 @@
   const report = (block: BlockModel) => block.parentId === laneRoot && block.kind === 'tool_result' && isMainAgent(block.agent);
   const scriptRunWithCalls = (block: BlockModel): boolean =>
     block.kind === 'tool_call' && toolId(block.toolName) === 'script.run' && scriptCalls(block, links).length > 0;
-  // Ошибка или незавершённый вызов внутри скрипта должен быть виден даже в свёрнутом виде.
-  const stuckInScript = (block: BlockModel): boolean => {
-    if (block.kind !== 'tool_call') return false;
-    const result = links.result(block.id);
-    if (toolError(block, result)) return true;
-    return toolTiming(block, result, working, links.background(block.id)).running;
-  };
   // Итог ветки и скрипт со своими вызовами стоят на виду всегда; что свернуть в строку сводки, решает реестр (`cardNoise`).
   const fold = (list: TimelineEntry[]): CardItem[] =>
     foldSteps(list, { links, working, folds, stays: (block) => report(block) || scriptCalls(block, links).length > 0, noise: (block) => cardNoise(block, links.result(block.id)), label: cardLabel, fold: cardFold });
@@ -136,15 +129,21 @@
         <TextBlock block={{ id: block.id, text: handBackText(block.text), state: 'final' }} />
       </section>
     {:else if block.kind === 'tool_call' || block.kind === 'tool_result'}
-      <ToolCard {block} result={links.result(block.id)} background={links.background(block.id)} {working} {now} {load} {links} {folds} {conversationId} open={folds.isOpen(block.id)} onToggle={() => folds.toggle(block.id)} />
       {@const nested = scriptCalls(block, links)}
-      {#if nested.length > 0}
-        {@const run = scriptRunWithCalls(block)}
-        {@const open = folds.isOpen(block.id)}
-        {@const shown = !run || open ? nested : nested.filter((entry) => entry.kind === 'block' && stuckInScript(entry.block))}
-        {#if shown.length > 0}
-          <div class="nested" data-role={run ? 'script-calls' : undefined}>
-            {#each fold(shown) as item (item.key)}
+      {#if scriptRunWithCalls(block)}
+        <!-- Скрипт Pi с вызовами: действия стоят как обычные строки ленты, без обёртки скрипта.
+             Сам скрипт возвращается только на свою ошибку — и после действий, не вместо них. -->
+        {#each nested as entry (entry.key)}
+          {@render itemRow({ kind: 'entry', key: entry.key, entry })}
+        {/each}
+        {#if toolError(block, links.result(block.id))}
+          <ToolCard {block} result={links.result(block.id)} background={links.background(block.id)} {working} {now} {load} {links} {folds} {conversationId} open={folds.isOpen(block.id)} onToggle={() => folds.toggle(block.id)} />
+        {/if}
+      {:else}
+        <ToolCard {block} result={links.result(block.id)} background={links.background(block.id)} {working} {now} {load} {links} {folds} {conversationId} open={folds.isOpen(block.id)} onToggle={() => folds.toggle(block.id)} />
+        {#if nested.length > 0}
+          <div class="nested">
+            {#each fold(nested) as item (item.key)}
               {@render itemRow(item)}
             {/each}
           </div>

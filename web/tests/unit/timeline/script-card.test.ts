@@ -101,75 +101,82 @@ describe("codemode script card", () => {
   const cards = (target: HTMLElement) =>
     [...target.querySelectorAll<HTMLElement>("[data-card]")].map((card) => card.dataset.card);
 
-  it("nested_calls_are_collapsed_by_default_into_one_action_summary", () => {
+  it("children_render_as_top_level_cards_without_the_script_wrapper", () => {
     const target = render(script(memory, bash));
 
-    // Свёрнуто по умолчанию: вложенные строки скрыты, видна одна сводка действий.
-    expect(cards(target)).toEqual(["script.run"]);
-    const line = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
-    expect(line.textContent).toContain("Обновление памяти");
-    expect(line.textContent).toContain("Команда");
-    expect(line.textContent).not.toContain("Скрипт: 2 вызова");
+    // Действия скрипта стоят сами по себе: ни строки скрипта, ни отступа, ни сводки.
+    expect(cards(target)).toEqual(["canterlot.memory_update", "shell.exec"]);
+    expect(target.querySelector('[data-card="script.run"]')).toBeNull();
+    expect(target.querySelector(".nested")).toBeNull();
+    expect(target.textContent).not.toContain("Скрипт");
     expect(target.textContent).not.toContain("tools.mcp__canterlot__memory_update");
     expect(target.textContent).not.toContain("SCRIPT_OUTPUT");
   });
 
-  it("the_script_and_its_output_open_on_tap", () => {
+  it("one_child_is_immediately_usable_on_its_own", () => {
     const target = render(script(memory));
 
-    // Свёрнуто: только сводка, без вложенных строк.
-    expect(cards(target)).toEqual(["script.run"]);
-    expect(target.textContent).not.toContain("SCRIPT_OUTPUT");
-    target.querySelector<HTMLButtonElement>('[data-card="script.run"] button.hit')!.click();
+    expect(cards(target)).toEqual(["canterlot.memory_update"]);
+    const card = target.querySelector<HTMLElement>('[data-card="canterlot.memory_update"]')!;
+    expect(card.textContent).toContain("Обновление записи: Порядок выката");
+    card.querySelector<HTMLButtonElement>("button.hit")!.click();
     flushSync();
-
-    // Раскрыто: видны вложенные вызовы и подробности скрипта.
-    expect(cards(target)).toEqual(["script.run", "canterlot.memory_update"]);
-    const raw = target.querySelector('[data-card="script.run"] [data-role="card-raw"]')!;
-    expect(raw.textContent).toContain("tools.mcp__canterlot__memory_update");
-    expect(raw.textContent).toContain("SCRIPT_OUTPUT");
+    expect(card.textContent).toContain("Порядок выката");
   });
 
-  it("a_failed_nested_call_says_so_while_the_script_stays_done", () => {
+  it("a_mixed_group_renders_three_specialized_cards_in_order", () => {
+    const routing = (parent: string) =>
+      step("mcp__canterlot__canterlot_routing_policy", {}, JSON.stringify({ policy: null, builtin: { task_types: { chat: {} } } }), { parent });
+    const search = (parent: string) =>
+      step("mcp__canterlot__memory_search", { query: "порядок" }, JSON.stringify({ results: [], match: "newest" }), { parent });
+    const plan = (parent: string) => step("mcp__canterlot__plan_list", {}, JSON.stringify({ tasks: [] }), { parent });
+    const target = render(script(routing, search, plan));
+
+    expect(cards(target)).toEqual([
+      "canterlot.routing_policy",
+      "canterlot.memory_search",
+      "canterlot.plan_list",
+    ]);
+    expect(target.textContent).toContain("Политика маршрутизации");
+    expect(target.textContent).toContain("Поиск в памяти");
+    expect(target.textContent).toContain("План пуст");
+  });
+
+  it("four_repeated_reads_stand_individually_with_their_files", () => {
+    const read = (path: string) => (parent: string) => step("read", { path }, "ok", { parent });
+    const target = render(script(read("/srv/alfa.rs"), read("/srv/bravo.rs"), read("/srv/alfa.rs"), read("/srv/charlie.rs")));
+
+    expect(cards(target)).toEqual(["file.read", "file.read", "file.read", "file.read"]);
+    expect(target.querySelector(".steps")).toBeNull();
+    const text = target.textContent;
+    expect(text).toContain("alfa.rs");
+    expect(text).toContain("bravo.rs");
+    expect(text).toContain("charlie.rs");
+    expect(text).not.toContain("Изучила код");
+    expect(text).not.toContain("script.run");
+  });
+
+  it("a_failed_nested_call_says_so_without_a_fake_parent_card", () => {
     const target = render(
       script((parent) => step("bash", { command: "false" }, "boom", { parent, failed: true })),
     );
 
+    expect(cards(target)).toEqual(["shell.exec"]);
     expect(target.querySelector<HTMLElement>('[data-card="shell.exec"]')!.dataset.state).toBe("error");
-    expect(target.querySelector<HTMLElement>('[data-card="script.run"]')!.dataset.state).toBe("done");
   });
 
-  it("nested_reads_fold_into_one_summary_row_like_direct_ones_when_expanded", () => {
-    const read = (path: string) => (parent: string) => step("read", { path }, "ok", { parent });
-    const target = render(script(read("/srv/a.rs"), read("/srv/b.rs"), memory));
+  it("a_genuine_parent_error_keeps_the_script_once_after_its_children", () => {
+    const [call, result] = step("codemode", { code: SCRIPT }, "boom", { failed: true });
+    const child = step("read", { path: "/srv/a.rs" }, "ok", { parent: idOf(call!) });
+    const target = render([call!, child[0]!, result!]);
 
-    // Свёрнуто: обычные вложенные вызовы скрыты.
-    expect(cards(target)).toEqual(["script.run"]);
-    target.querySelector<HTMLButtonElement>('[data-card="script.run"] button.hit')!.click();
-    flushSync();
-
-    // Раскрыто: чтения сворачиваются в одну строку, как обычно.
-    expect(target.querySelectorAll(".steps")).toHaveLength(1);
-    expect(cards(target)).toEqual(["script.run", "canterlot.memory_update"]);
+    expect(cards(target)).toEqual(["file.read", "script.run"]);
+    expect(target.querySelectorAll('[data-card="script.run"]')).toHaveLength(1);
+    expect(target.querySelector<HTMLElement>('[data-card="script.run"]')!.dataset.state).toBe("error");
+    expect(target.querySelectorAll('[data-card="file.read"]')).toHaveLength(1);
   });
 
-  it("a_failed_nested_call_stays_visible_when_collapsed", () => {
-    const target = render(
-      script(
-        memory,
-        (parent) => step("bash", { command: "false" }, "boom", { parent, failed: true }),
-      ),
-    );
-
-    // Свёрнуто: обычный вложенный вызов скрыт, но отказ виден и назван.
-    expect(cards(target)).toEqual(["script.run", "shell.exec"]);
-    const failed = target.querySelector<HTMLElement>('[data-card="shell.exec"]')!;
-    expect(failed.dataset.state).toBe("error");
-    expect(failed.textContent).toContain("Команда");
-    expect(target.querySelector<HTMLElement>('[data-card="script.run"]')!.textContent).toContain("Обновление памяти");
-  });
-
-  it("a_running_nested_call_stays_visible_when_collapsed", () => {
+  it("a_running_nested_call_stands_on_its_own_while_it_works", () => {
     const [call, result] = step("codemode", { code: SCRIPT }, "SCRIPT_OUTPUT");
     const pending = block("tool_call", { tool: "bash", text: JSON.stringify({ command: "npm test" }), summary: "bash, running", parent: idOf(call!) });
     if (pending.kind !== "block") throw new Error("expected block");
@@ -177,42 +184,40 @@ describe("codemode script card", () => {
     pending.block.finishedAt = null;
     const target = render([call!, pending, result!]);
 
-    // Незаконченный вложенный вызов (ожидает решения/работает) не теряется в свёрнутом виде.
-    expect(cards(target)).toContain("script.run");
-    expect(cards(target)).toContain("shell.exec");
+    expect(cards(target)).toEqual(["shell.exec"]);
     expect(target.querySelector<HTMLElement>('[data-card="shell.exec"]')!.dataset.state).toBe("running");
   });
 
-  it("many_actions_are_bounded_in_the_summary", () => {
-    const reads = ["alfa", "bravo", "charlie", "delta"].map(
-      (name) => (parent: string) => step("read", { path: `/srv/${name}.txt` }, "ok", { parent }),
-    );
-    const other = (parent: string) => step("web_search", { query: "uv docs" }, "ok", { parent });
-    const target = render(script(reads[0]!, reads[1]!, other, reads[2]!, reads[3]!));
+  it("a_streaming_script_without_children_stays_the_generic_block", () => {
+    const [call] = step("codemode", { code: SCRIPT }, "");
+    if (call!.kind !== "block") throw new Error("expected block");
+    call!.block.state = "streaming";
+    call!.block.finishedAt = null;
+    const target = render([call!]);
 
-    const line = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
-    // В строке только первые два действия и счётчик остатка.
-    expect(line.textContent).toContain("Чтение");
-    expect(line.textContent).toContain("+");
-    expect(cards(target)).toEqual(["script.run"]);
+    expect(target.querySelector("[data-card]")).toBeNull();
+    expect(target.querySelector(".tool")!.textContent).toContain("codemode");
   });
 
-  it("unknown_family_write_action_is_not_labelled_as_read", () => {
-    const target = render(
-      script((parent) => step("mcp__taiga__create_issue", { subject: "x" }, "ok", { parent })),
-    );
+  it("a_streaming_script_yields_to_its_first_child_as_soon_as_it_arrives", () => {
+    const [call] = step("codemode", { code: SCRIPT }, "");
+    if (call!.kind !== "block") throw new Error("expected block");
+    call!.block.state = "streaming";
+    call!.block.finishedAt = null;
+    const child = block("tool_call", { tool: "read", text: JSON.stringify({ path: "/srv/live.rs" }), summary: "read, completed", parent: idOf(call!) });
+    if (child.kind !== "block") throw new Error("expected block");
+    const target = render([call!, child]);
 
-    const line = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
-    expect(line.textContent).toContain("Taiga");
-    expect(line.textContent).not.toContain("Чтение Taiga");
-    expect(cards(target)).toEqual(["script.run"]);
+    expect(cards(target)).toEqual(["file.read"]);
+    expect(target.textContent).toContain("live.rs");
+    expect(target.querySelector('[data-card="script.run"]')).toBeNull();
   });
 
   it("a_script_with_calls_is_not_folded_away_with_its_noisy_neighbours", () => {
     const target = render([...step("mcp__other__ping", {}, "pong"), ...script(memory)]);
 
     expect(target.querySelector(".steps")).toBeNull();
-    expect(cards(target)).toContain("script.run");
+    expect(cards(target)).toEqual(["canterlot.memory_update"]);
   });
 
   it("a_script_without_nested_calls_stays_the_generic_tool_block", () => {
