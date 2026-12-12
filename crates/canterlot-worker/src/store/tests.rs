@@ -837,3 +837,167 @@ fn tombstones_leave_the_disk_once_cj_and_inbox_forget_the_commands() {
         "the tombstone is gone from disk"
     );
 }
+
+/// Синтетические квитанции для проверок перезаписи: без записи в журнал, чтобы
+/// подготовка тысяч записей не стоила тысяч синхронизаций.
+fn synthetic_receipts(count: u64) -> Vec<ReceiptEntry> {
+    (0..count)
+        .map(|index| ReceiptEntry {
+            command_id: Uuid::from_u128(u128::from(index) + 1).to_string(),
+            attempt: 1 + (index % 3) as u32,
+            class: if index % 5 == 0 {
+                ReceiptClass::Rejected
+            } else {
+                ReceiptClass::Stored
+            },
+            inbox_seq: (index % 2 == 0).then_some(index + 1),
+            terminal: index % 5 == 0,
+            transmitted: index % 3 == 0,
+            pilot_v1: index % 7 == 0,
+            execution_id: (index % 4 != 0)
+                .then(|| Uuid::from_u128(u128::from(index) + 0x1000).to_string()),
+            forgotten: index % 11 == 0,
+        })
+        .collect()
+}
+
+fn expected_receipt_payloads(live: &[ReceiptEntry]) -> Vec<Vec<u8>> {
+    let mut entries: Vec<&ReceiptEntry> = live.iter().collect();
+    entries.sort_by(|left, right| left.command_id.cmp(&right.command_id));
+    entries
+        .into_iter()
+        .map(|entry| toml::to_string(entry).unwrap().into_bytes())
+        .collect()
+}
+
+fn staged_receipts_journal(dir: &std::path::Path) -> Journal {
+    Journal::create(
+        &dir.join("receipts"),
+        JournalId(Uuid::now_v7()),
+        JournalOptions::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn thousands_of_receipts_are_rewritten_in_bounded_batches() {
+    let dir = private_dir();
+    let live = synthetic_receipts(2000);
+    let mut journal = staged_receipts_journal(dir.path());
+    append_receipt_entries(&mut journal, &live).unwrap();
+    let syncs = journal.sync_count();
+    assert!(
+        syncs <= 8,
+        "{syncs} syncs for {} receipts: the rewrite still syncs per record",
+        live.len()
+    );
+    assert_eq!(journal.last_seq(), live.len() as u64);
+    drop(journal);
+
+    let (journal, report) =
+        Journal::open(&dir.path().join("receipts"), JournalOptions::default()).unwrap();
+    assert!(report.corrupted_tail.is_none());
+    assert_eq!(journal.last_seq(), live.len() as u64);
+    let records = journal.read_from(1, usize::MAX).unwrap();
+    let expected = expected_receipt_payloads(&live);
+    assert_eq!(records.len(), expected.len());
+    for (record, payload) in records.iter().zip(&expected) {
+        assert_eq!(&record.payload, payload);
+    }
+}
+
+#[test]
+fn a_receipt_larger_than_a_batch_stays_one_record() {
+    let dir = private_dir();
+    let mut live = synthetic_receipts(2);
+    let mut large = synthetic_receipts(1).remove(0);
+    large.command_id = "z".repeat(300 * 1024);
+    live.push(large);
+    let mut journal = staged_receipts_journal(dir.path());
+    append_receipt_entries(&mut journal, &live).unwrap();
+    assert!(
+        journal.sync_count() <= 3,
+        "a large receipt must not be split or synced per record"
+    );
+    drop(journal);
+
+    let (journal, _) =
+        Journal::open(&dir.path().join("receipts"), JournalOptions::default()).unwrap();
+    let records = journal.read_from(1, usize::MAX).unwrap();
+    let expected = expected_receipt_payloads(&live);
+    assert_eq!(records.len(), expected.len());
+    for (record, payload) in records.iter().zip(&expected) {
+        assert_eq!(&record.payload, payload);
+    }
+}
+
+#[test]
+fn an_oversized_receipt_is_rejected_without_a_partial_record() {
+    let dir = private_dir();
+    let mut live = synthetic_receipts(1);
+    let mut huge = synthetic_receipts(1).remove(0);
+    // Больше предела записи журнала: перезапись обязана вернуть ошибку, а не
+    // записать обрезанную запись.
+    huge.command_id = "z".repeat(JournalOptions::default().max_record_bytes as usize + 1);
+    live.push(huge);
+    let mut journal = staged_receipts_journal(dir.path());
+    assert!(matches!(
+        append_receipt_entries(&mut journal, &live),
+        Err(StoreError::Journal(JournalError::RecordTooLarge { .. }))
+    ));
+    assert_eq!(journal.last_seq(), 1, "only the complete earlier batch");
+    drop(journal);
+
+    let (journal, report) =
+        Journal::open(&dir.path().join("receipts"), JournalOptions::default()).unwrap();
+    assert!(report.corrupted_tail.is_none());
+    assert_eq!(journal.last_seq(), 1);
+    assert_eq!(journal.read_from(1, usize::MAX).unwrap().len(), 1);
+}
+
+#[test]
+fn emptying_the_receipts_journal_stays_valid() {
+    let dir = private_dir();
+    let mut journal = staged_receipts_journal(dir.path());
+    append_receipt_entries(&mut journal, &[]).unwrap();
+    assert_eq!(journal.sync_count(), 0);
+    assert_eq!(journal.last_seq(), 0);
+    drop(journal);
+    let (journal, _) =
+        Journal::open(&dir.path().join("receipts"), JournalOptions::default()).unwrap();
+    assert_eq!(journal.last_seq(), 0);
+}
+
+#[test]
+fn bulk_forgetting_rewrites_many_tombstones_and_restart_cleans_them_up() {
+    let dir = private_dir();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    let mut live = synthetic_receipts(1200);
+    let mut execution_ids = Vec::new();
+    for receipt in &mut live {
+        receipt.execution_id = Some(receipt.command_id.clone());
+    }
+    for receipt in live {
+        execution_ids.push(receipt.execution_id.clone().unwrap());
+        store.index.insert(receipt.command_id.clone(), receipt);
+    }
+    let removed = store
+        .forget_receipts(&execution_ids, &Uuid::now_v7().to_string())
+        .unwrap();
+    assert_eq!(removed, execution_ids.len());
+    assert!(store.index.is_empty());
+    assert_eq!(store.forgotten.len(), execution_ids.len());
+    assert_eq!(
+        store
+            .forget_receipts(&execution_ids, &Uuid::now_v7().to_string())
+            .unwrap(),
+        0
+    );
+    drop(store);
+
+    // Ни `CJ`, ни inbox этих команд не помнят: при открытии надгробия уходят с диска.
+    let store = WorkerStore::open(dir.path()).unwrap();
+    assert!(store.index.is_empty());
+    assert!(store.forgotten.is_empty());
+    assert_eq!(store.receipts.last_seq(), 0);
+}

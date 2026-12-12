@@ -952,11 +952,7 @@ impl WorkerStore {
         remove_dir_if_exists(&staging)?;
         remove_dir_if_exists(&previous)?;
         let mut journal = Journal::create(&staging, self.receipts.id(), JournalOptions::default())?;
-        let mut entries: Vec<&ReceiptEntry> = live.iter().collect();
-        entries.sort_by(|left, right| left.command_id.cmp(&right.command_id));
-        for entry in entries {
-            journal.append(toml::to_string(entry)?.as_bytes())?;
-        }
+        append_receipt_entries(&mut journal, live)?;
         drop(journal);
         #[cfg(test)]
         self.after_rewrite_step(tests::RewritePoint::BeforeRename);
@@ -1257,6 +1253,47 @@ impl WorkerStore {
         self.hub = hub;
         Ok(())
     }
+}
+
+/// Пачка записей при перезаписи квитанций: заметно меньше сегмента журнала, чтобы
+/// перезапись не плодила лишние сегменты и не держала в памяти весь новый журнал.
+const RECEIPTS_BATCH_BYTES: usize = 256 * 1024;
+/// Предел числа записей в пачке: даже мелкие квитанции не собираются без границы.
+const RECEIPTS_BATCH_RECORDS: usize = 1024;
+
+/// Заполняет новый журнал квитанций в прежнем порядке: по `command_id`, с тем же
+/// представлением записей. Сортировка нужна и проверкам, и восстановлению: номер
+/// записи на диске не обязан совпадать с порядком индекса в памяти.
+fn append_receipt_entries(journal: &mut Journal, live: &[ReceiptEntry]) -> Result<(), StoreError> {
+    let mut entries: Vec<&ReceiptEntry> = live.iter().collect();
+    entries.sort_by(|left, right| left.command_id.cmp(&right.command_id));
+    let mut batch: Vec<Vec<u8>> = Vec::new();
+    let mut bytes = 0usize;
+    for entry in entries {
+        let payload = toml::to_string(entry)?.into_bytes();
+        if !batch.is_empty()
+            && (bytes + payload.len() > RECEIPTS_BATCH_BYTES
+                || batch.len() >= RECEIPTS_BATCH_RECORDS)
+        {
+            append_receipt_batch(journal, &mut batch)?;
+            bytes = 0;
+        }
+        bytes += payload.len();
+        batch.push(payload);
+    }
+    append_receipt_batch(journal, &mut batch)
+}
+
+/// Пишет накопленную пачку одной синхронизацией журнала. Пустую пачку не пишет:
+/// `append_batch` отвергает пустой список.
+fn append_receipt_batch(journal: &mut Journal, batch: &mut Vec<Vec<u8>>) -> Result<(), StoreError> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let payloads: Vec<&[u8]> = batch.iter().map(Vec::as_slice).collect();
+    journal.append_batch(&payloads)?;
+    batch.clear();
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
