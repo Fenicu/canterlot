@@ -95,8 +95,8 @@ PY
 
 finish_hub_tree() {
     local hub="${INSTALLER_HUB_ROOT%/}" previous
-    mkdir -p "${hub}/opt/canterlot/hub/releases/${version}" "${hub}/opt/canterlot/web/releases/${version}"
-    tar -xzf "${hub_archive}" -C "${hub}/opt/canterlot/hub/releases/${version}"
+    mkdir -p "${hub}/opt/canterlot/hub/releases/${version}/bin" "${hub}/opt/canterlot/web/releases/${version}"
+    tar -xzf "${hub_archive}" -C "${hub}/opt/canterlot/hub/releases/${version}/bin"
     previous="$(readlink "${hub}/opt/canterlot/web/build" 2>/dev/null || true)"
     tar -xzf "${web_archive}" -C "${hub}/opt/canterlot/web/releases/${version}"
     # Слияние старых неизменяемых чанков, как делает canterlot update перед admit.
@@ -113,6 +113,12 @@ finish_hub_tree() {
     mv -Tf "${hub}/opt/canterlot/hub/current.new" "${hub}/opt/canterlot/hub/current"
     ln -sfn "releases/${version}" "${hub}/opt/canterlot/web/build.new"
     mv -Tf "${hub}/opt/canterlot/web/build.new" "${hub}/opt/canterlot/web/build"
+    if [ -f "${FAKE_ROOT}/state/hub-pid" ]; then
+        kill "$(cat "${FAKE_ROOT}/state/hub-pid")" 2>/dev/null || true
+    fi
+    setsid "${hub}/opt/canterlot/hub/releases/${version}/bin/canterlot-hub" serve --config /dev/null \
+        >/dev/null 2>&1 9>&- &
+    printf '%s\n' "$!" >"${FAKE_ROOT}/state/hub-pid"
     mkdir -p "${hub}/var/lib/canterlot/backups"
     dump="${hub}/var/lib/canterlot/backups/canterlot-pre-${version}-fixture.dump"
     printf 'fixture dump %s\n' "${version}" >"${dump}"
@@ -120,11 +126,12 @@ finish_hub_tree() {
     printf '%s\n' "${sha}" >"${FAKE_ROOT}/state/container-hub-sha256"
     printf '%s\n' "${version}" >"${FAKE_ROOT}/state/container-hub-version"
     printf '{"version":"%s"}\n' "${sha12}" >"${FAKE_ROOT}/state/container-web-version.json"
+    cp "${FAKE_ROOT}/state/container-web-version.json" "${FAKE_ROOT}/state/public-web-version.json"
     printf '[{"Type":"bind","Source":"%s","Destination":"/opt/canterlot/hub/current","RW":false}]\n' \
         "${hub}/opt/canterlot/hub/releases/${version}" >"${FAKE_ROOT}/state/hub-mounts.json"
-    printf '[{"NetworkSettings":{"Ports":{"7443/tcp":[{"HostIp":"192.0.2.5","HostPort":"7443"}]}}}]\n' \
+    printf '{"Ports":{"7443/tcp":[{"HostIp":"192.0.2.5","HostPort":"7443"}]}}\n' \
         >"${FAKE_ROOT}/state/hub-network.json"
-    printf '[{"NetworkSettings":{"Ports":{"8080/tcp":[{"HostIp":"192.0.2.5","HostPort":"8080"}]}}}]\n' \
+    printf '{"Ports":{"80/tcp":[{"HostIp":"192.0.2.5","HostPort":"8080"}]}}\n' \
         >"${FAKE_ROOT}/state/caddy-network.json"
     printf 'hub-container-1\n' >"${FAKE_ROOT}/state/hub-container-id"
     printf 'caddy-container-1\n' >"${FAKE_ROOT}/state/caddy-container-id"
@@ -142,25 +149,47 @@ with open(path, "w", encoding="utf-8") as file:
 PY
 }
 
+restart_worker_control() {
+    local home="${INSTALLER_WORKER_HOME%/}" pid old pid_file active_file
+    pid_file="${FAKE_ROOT}/state/unit-local-canterlot-worker.pid"
+    active_file="${FAKE_ROOT}/state/unit-local-canterlot-worker.active"
+    if [ -f "${pid_file}" ]; then
+        old="$(cat "${pid_file}")"
+        [ -z "${old}" ] || kill "${old}" 2>/dev/null || true
+    fi
+    # Дочерний демон не должен унаследовать flock выпуска (fd 9), иначе --continue
+    # упрётся в собственный «живой» процесс.
+    setsid "${home}/.local/opt/canterlot/current/bin/canterlot-worker" run \
+        --config "${home}/.config/canterlot/worker.toml" >/dev/null 2>&1 9>&- &
+    pid=$!
+    printf '%s\n' "${pid}" >"${pid_file}"
+    printf '1\n' >"${active_file}"
+}
+
 finish_worker_tree() {
     local home="${INSTALLER_WORKER_HOME%/}"
-    mkdir -p "${home}/.local/opt/canterlot/releases/${version}"
-    tar -xzf "${worker_archive}" -C "${home}/.local/opt/canterlot/releases/${version}"
+    mkdir -p "${home}/.local/opt/canterlot/releases/${version}/bin"
+    tar -xzf "${worker_archive}" -C "${home}/.local/opt/canterlot/releases/${version}/bin"
     ln -sfn "releases/${version}" "${home}/.local/opt/canterlot/current.new"
     mv -Tf "${home}/.local/opt/canterlot/current.new" "${home}/.local/opt/canterlot/current"
-    python3 - "${FAKE_ROOT}/state/worker-status.json" "${version}" <<'PY'
-import json, sys
-path, version = sys.argv[1:3]
+    python3 - "${FAKE_ROOT}/state/worker-status.json" "${version}" \
+        "${FAKE_ROOT}/state/installer-worker-missing-execution" <<'PY'
+import json, os, sys
+path, version, missing_flag = sys.argv[1:4]
 try:
     status = json.load(open(path, encoding="utf-8"))
 except Exception:
     status = {}
 status["version"] = version
 status["connected"] = True
-status["executions"] = []
+executions = status.get("executions") or []
+if os.path.exists(missing_flag) and executions:
+    executions = executions[1:]
+status["executions"] = executions
 with open(path, "w", encoding="utf-8") as file:
     json.dump(status, file)
 PY
+    restart_worker_control
 }
 
 case "${role}" in
@@ -185,6 +214,16 @@ case "${role}" in
         [ ! -e "${FAKE_ROOT}/state/installer-hub-warn" ] || warn='["admit: the Caddyfile reload was retried"]'
         record="$(write_record "${ops}" hub "${version}" 1.0.0 Done \
             "begin,prepare,fence,dump,candidate,admit,post,done" "${dump}" "${warn}" "")"
+        python3 -I -c 'import json,sys
+r=json.load(open(sys.argv[2],encoding="utf-8")); i=r.get("db_identity") or {}
+row=[i.get("system_identifier",""),str(i.get("database_oid","")),i.get("installation_id",""),i.get("restore_generation",""),i.get("owner_id","")]
+open(sys.argv[1],"w",encoding="utf-8").write("|".join(row)+"\n")' \
+            "${FAKE_ROOT}/state/db-identity.txt" "${ops}/${record}.json"
+        if [ -e "${FAKE_ROOT}/state/installer-hub-bad-identity" ]; then
+            python3 -I -c 'import sys
+p=sys.argv[1]; row=open(p,encoding="utf-8").read().strip().split("|"); row[3]="00000000-0000-7000-8000-0000000000ff"; open(p,"w",encoding="utf-8").write("|".join(row)+"\n")' \
+                "${FAKE_ROOT}/state/db-identity.txt"
+        fi
         if [ -e "${FAKE_ROOT}/state/installer-hub-no-record" ]; then
             rm -f "${ops}/${record}.json"
         fi

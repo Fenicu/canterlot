@@ -37,7 +37,7 @@ export -f date
 fake_worker_build() {
     local cache uid source_tmp binary_tmp
     uid="$(id -u)"
-    cache="${HARNESS_CACHE_DIR:-/tmp}/canterlot-fake-worker-v5.${uid}"
+    cache="${HARNESS_CACHE_DIR:-/tmp}/canterlot-fake-worker-v6.${uid}"
     if [ ! -x "${cache}" ]; then
         # Наборы идут параллельно: исходник и бинарь — личные для процесса сборщика,
         # чтобы чужой cat не обнулил компилируемый файл. Готовый бинарь встаёт на место
@@ -53,6 +53,17 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--version") == 0) {
         const char *name = strrchr(argv[0], '/');
         printf("%s 1.17.0\n", name ? name + 1 : argv[0]);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "status") == 0) {
+        const char *root = getenv("FAKE_ROOT");
+        char path[4096];
+        if (!root) return 1;
+        snprintf(path, sizeof path, "%s/state/worker-status.json", root);
+        FILE *f = fopen(path, "r");
+        if (!f) return 1;
+        int c; while ((c = fgetc(f)) != EOF) putchar(c);
+        fclose(f);
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "openapi") == 0) {
@@ -190,6 +201,8 @@ setup_case() {
     # не пишутся даже случайно. Настоящий драйвер установщика видит только стенд.
     export INSTALLER_HUB_ROOT="${FAKE_ROOT}/hub"
     export INSTALLER_WORKER_HOME="${FAKE_ROOT}/worker"
+    # Нативные наборы выката — явный legacy-режим; установщик стенда включает auto.
+    export CANTERLOT_DEPLOY_BACKEND=native
     # Юнит воркера установлен локально, как в документированной установке
     # (~/.config/systemd/user/canterlot-worker.service): настоящий systemd отказывает
     # `mask` поверх существующего файла юнита, и фейк обязан это воспроизводить.

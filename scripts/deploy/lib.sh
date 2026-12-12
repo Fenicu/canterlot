@@ -836,7 +836,7 @@ find_control_worker() {
 # процессы, у которых в предках есть job-shim. Печатает первое найденное и возвращает 0;
 # 1 — чисто. Читает /proc/<pid>/cmdline только здесь: наружу уходят pid, подкоманда и путь.
 worker_activity_under() {
-    local root="${1%/}" proc_dir pid exe argv0 sub parent n
+    local root="${1%/}" allowed="${2:-}" proc_dir pid exe argv0 sub parent n exec_id
     local -a argv=() parent_argv=()
     [ -n "${root}" ] || return 1
     for proc_dir in /proc/[0-9]*; do
@@ -853,9 +853,26 @@ worker_activity_under() {
         esac
         sub="${argv[1]:-}"
         case "${sub}" in
-            supervise | job-shim)
+            job-shim)
                 printf '%s %s %s' "${pid}" "${sub}" "${exe:-${argv0}}"
                 return 0
+                ;;
+            supervise)
+                # Живое сопровождение разрешено, только если его исполнение есть в
+                # снимке привязанных исполнений; чужое или неизвестное — занятость.
+                exec_id=""
+                local arg
+                for arg in "${argv[@]}"; do
+                    case "${arg}" in
+                        */executions/*) exec_id="${arg#*/executions/}"; exec_id="${exec_id%%/*}" ;;
+                    esac
+                done
+                if [ -n "${exec_id}" ] && in_lines "${exec_id}" "${allowed}"; then
+                    :
+                else
+                    printf '%s %s %s (execution %s)' "${pid}" "${sub}" "${exe:-${argv0}}" "${exec_id:-unknown}"
+                    return 0
+                fi
                 ;;
         esac
         parent="${pid}"

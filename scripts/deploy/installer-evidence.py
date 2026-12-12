@@ -66,8 +66,14 @@ def history(record):
     return [item[1] for item in record.get("history") or [] if isinstance(item, list) and len(item) == 2]
 
 
-def identity_digest(ids):
-    body = "".join(f"{item}\n" for item in sorted(ids))
+def record_hash(record):
+    clean = {key: value for key, value in record.items() if key != "_path"}
+    body = json.dumps(clean, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(body).hexdigest()
+
+
+def records_digest(found):
+    body = "".join(f"{rec['id']} {record_hash(rec)}\n" for rec in sorted(found, key=lambda r: r["id"]))
     return hashlib.sha256(body.encode()).hexdigest()
 
 
@@ -142,8 +148,11 @@ def baseline(directory):
     ids = [rec["id"] for rec in found]
     return found, {
         "count": len(found),
-        "digest": identity_digest(ids),
+        "digest": records_digest(found),
+        "hashes": {rec["id"]: record_hash(rec) for rec in found},
         "installation_id": identity.get("installation_id"),
+        "restore_generation": identity.get("restore_generation"),
+        "owner_id": identity.get("owner_id"),
         "database_oid": identity.get("database_oid"),
         "system_identifier": identity.get("system_identifier"),
         "ids": ids,
@@ -166,8 +175,11 @@ def cmd_ops_baseline(args):
         ids = [rec["id"] for rec in found]
         facts = {
             "count": len(found),
-            "digest": identity_digest(ids),
+            "digest": records_digest(found),
+            "hashes": {rec["id"]: record_hash(rec) for rec in found},
             "installation_id": "",
+            "restore_generation": "",
+            "owner_id": "",
             "database_oid": "",
             "system_identifier": "",
             "ids": ids,
@@ -190,6 +202,8 @@ def cmd_ops_baseline(args):
         f"{prefix}count": facts["count"],
         f"{prefix}digest": facts["digest"],
         f"{prefix}installation_id": facts["installation_id"],
+        f"{prefix}restore_generation": facts["restore_generation"],
+        f"{prefix}owner_id": facts["owner_id"],
         f"{prefix}last_id": facts["last_id"],
         f"{prefix}last_kind": facts["last_kind"],
         f"{prefix}last_phase": facts["last_phase"],
@@ -207,6 +221,10 @@ def cmd_ops_after(args):
     unknown = set(base["ids"]) - set(ids)
     if unknown:
         raise ValueError(f"operation records disappeared: {sorted(unknown)}")
+    for rec in found:
+        before = (base.get("hashes") or {}).get(rec["id"])
+        if before is not None and before != record_hash(rec):
+            raise ValueError(f"operation record {rec['id']} changed since the preflight")
     fresh = [rec for rec in found if rec["id"] not in set(base["ids"])]
     if len(fresh) != 1:
         raise ValueError(
@@ -232,8 +250,9 @@ def cmd_ops_after(args):
     phases = history(rec)
     identity = rec.get("db_identity") or {}
     if args.role == "hub":
-        if identity.get("installation_id") != base["installation_id"]:
-            raise ValueError("the hub database identity changed")
+        for key in ("installation_id", "restore_generation", "owner_id", "system_identifier", "database_oid"):
+            if identity.get(key) != base.get(key):
+                raise ValueError(f"the hub database identity changed ({key})")
         if rec.get("traffic") != "Admitted":
             raise ValueError(f"operation {rec['id']} is not Admitted")
         if not rec.get("dump"):
@@ -296,6 +315,125 @@ def cmd_status(args):
     }
 
 
+def parse_time(text):
+    if not text:
+        return None
+    try:
+        import datetime
+
+        return datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def execution_snapshot(status, max_age):
+    if status.get("control_only") is True:
+        raise ValueError("the worker reports control-only connectivity")
+    since = parse_time(status.get("connected_since"))
+    if max_age > 0:
+        import datetime
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if since is None:
+            raise ValueError("the worker reports no fresh connected_since")
+        if (now - since).total_seconds() > max_age:
+            raise ValueError(f"the worker connection is stale ({status.get('connected_since')})")
+    executions = status.get("executions") or []
+    seen = set()
+    snapshot = []
+    for execution in executions:
+        exec_id = execution.get("id")
+        if not exec_id or exec_id in seen:
+            raise ValueError(f"bad or duplicate execution id {exec_id!r}")
+        seen.add(exec_id)
+        if execution.get("attached") is not True:
+            raise ValueError(f"execution {exec_id} is not attached")
+        exe = execution.get("supervisor_exe")
+        if not exe or not os.path.isabs(exe):
+            raise ValueError(f"execution {exec_id} has no absolute supervisor_exe")
+        if not os.path.isfile(exe):
+            raise ValueError(f"execution {exec_id}: supervisor binary {exe} is missing")
+        digest = hashlib.sha256()
+        with open(exe, "rb") as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                digest.update(chunk)
+        snapshot.append(
+            {
+                "id": exec_id,
+                "attached": True,
+                "supervisor_exe": exe,
+                "sha256": digest.hexdigest(),
+            }
+        )
+    return {
+        "version": status.get("version"),
+        "hub_version": status.get("hub_version"),
+        "connected_since": status.get("connected_since"),
+        "executions": snapshot,
+    }
+
+
+def cmd_worker_snapshot(args):
+    status = load_json(args.file)
+    if status.get("connected") is not True:
+        raise ValueError(f"worker is not connected (version {status.get('version')})")
+    if args.version and status.get("version") != args.version:
+        raise ValueError(f"worker runs {status.get('version')}, want {args.version}")
+    if args.hub_version and status.get("hub_version") != args.hub_version:
+        raise ValueError(f"worker sees hub {status.get('hub_version')!r}, want {args.hub_version!r}")
+    snapshot = execution_snapshot(status, args.max_age)
+    os.makedirs(args.out.rsplit("/", 1)[0] or ".", exist_ok=True)
+    with open(args.out + ".tmp", "w", encoding="utf-8") as file:
+        json.dump(snapshot, file, indent=2)
+        file.write("\n")
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(args.out + ".tmp", args.out)
+    ids = [item["id"] for item in snapshot["executions"]]
+    exes = sorted({item["supervisor_exe"] for item in snapshot["executions"]})
+    return {
+        "worker_connected": "yes",
+        "worker_version": status.get("version"),
+        "worker_hub_version": status.get("hub_version") or "",
+        "worker_executions": len(ids),
+        "worker_execution_ids": ",".join(ids),
+        "worker_supervisor_exes": ",".join(exes),
+        "worker_connected_since": status.get("connected_since") or "",
+    }
+
+
+def cmd_worker_after(args):
+    status = load_json(args.file)
+    snapshot = load_json(args.snapshot)
+    if status.get("connected") is not True:
+        raise ValueError("the worker is not connected after the update")
+    if status.get("version") != args.version:
+        raise ValueError(f"the worker runs {status.get('version')}, want {args.version}")
+    if args.hub_version and status.get("hub_version") != args.hub_version:
+        raise ValueError(f"the worker sees hub {status.get('hub_version')!r}, want {args.hub_version!r}")
+    have = execution_snapshot(status, 0)
+    want = snapshot.get("executions") or []
+    want_by_id = {item["id"]: item for item in want}
+    have_by_id = {item["id"]: item for item in have["executions"]}
+    missing = sorted(set(want_by_id) - set(have_by_id))
+    extra = sorted(set(have_by_id) - set(want_by_id))
+    if missing:
+        raise ValueError(f"executions missing after the switch: {missing}")
+    if extra:
+        raise ValueError(f"executions unknown before the switch: {extra}")
+    for exec_id, before in want_by_id.items():
+        after = have_by_id[exec_id]
+        if after["supervisor_exe"] != before["supervisor_exe"]:
+            raise ValueError(f"execution {exec_id} changed its supervisor exe")
+        if after["sha256"] != before["sha256"]:
+            raise ValueError(f"execution {exec_id} changed its supervisor binary")
+    return {
+        "worker_connected": "yes",
+        "worker_executions": len(have["executions"]),
+        "worker_execution_ids": ",".join(sorted(have_by_id)),
+    }
+
+
 def cmd_identity(args):
     _, facts = baseline(args.dir)
     manifest = load_toml(args.manifest)
@@ -316,7 +454,10 @@ def one_inspect(inspect):
 
 def bindings(inspect, port):
     inspect = one_inspect(inspect)
-    network = (inspect.get("NetworkSettings") or {}).get("Ports") or {}
+    # `docker inspect --format '{{json .NetworkSettings}}'` печатает сам объект:
+    # {"Ports": {...}}, а не полный ответ с ключом NetworkSettings.
+    network = inspect.get("NetworkSettings") or inspect
+    network = network.get("Ports") or {}
     found = []
     for key, value in network.items():
         if not str(key).endswith(f"/{port.get('proto', 'tcp')}"):
@@ -328,6 +469,29 @@ def bindings(inspect, port):
     return found
 
 
+def command_ports(inspect, container_port, proto):
+    inspect = one_inspect(inspect)
+    network = inspect.get("NetworkSettings") or inspect
+    ports = network.get("Ports") or {}
+    found = []
+    for key, values in ports.items():
+        if key != f"{container_port}/{proto}":
+            continue
+        for item in values or []:
+            host_port = item.get("HostPort") or ""
+            host_ip = item.get("HostIp") or ""
+            if host_port:
+                found.append((host_ip, host_port))
+    return found
+
+
+def expected_hosts(host_ip):
+    if host_ip:
+        return {str(host_ip)}
+    # Без явного адреса docker публикует на всех интерфейсах и показывает IPv4 и IPv6.
+    return {"0.0.0.0", "::"}
+
+
 def cmd_ports(args):
     state = load_toml(args.install_toml)
     grpc = str(state.get("grpc_endpoint") or "")
@@ -335,24 +499,34 @@ def cmd_ports(args):
     if not grpc_port.isdigit():
         raise ValueError(f"grpc_endpoint {grpc!r} has no port")
     checks = [
-        ("hub", load_json(args.hub), {"host": state.get("grpc_publish_ip"), "container": int(grpc_port), "host_port": grpc_port}),
-        ("caddy", load_json(args.caddy), {"host": state.get("http_publish_ip"), "container": 8080, "host_port": "8080"}),
+        ("hub", load_json(args.hub), 7443, "tcp", grpc_port, state.get("grpc_publish_ip")),
+        # render.rs: публикация external — 8080:80.
+        ("caddy", load_json(args.caddy), 80, "tcp", "8080", state.get("http_publish_ip")),
     ]
     facts = {}
-    for name, inspect, want in checks:
-        found = bindings(inspect, want)
+    for name, inspect, container_port, proto, host_port, host_ip in checks:
+        found = command_ports(inspect, container_port, proto)
+        allowed_hosts = expected_hosts(host_ip)
         if not found:
-            raise ValueError(f"the {name} container publishes no port {want['container']}")
-        matching = [
-            item
-            for item in found
-            if item[1] == want["host_port"] and (not want["host"] or item[0] == want["host"])
-        ]
-        if not matching:
+            raise ValueError(f"the {name} container publishes no {container_port}/{proto} port")
+        bad = [item for item in found if item[1] != host_port or item[0] not in allowed_hosts]
+        if bad:
             raise ValueError(
-                f"the {name} container publishes {found}, not {want['host_port']} on {want['host'] or 'any address'}"
+                f"the {name} container publishes {sorted(set(found))}, expected {host_port} on {sorted(allowed_hosts)}"
             )
-        facts[f"{name}_port"] = f"{matching[0][0]}:{matching[0][1]}"
+        facts[f"{name}_port"] = f"{sorted(set(found))[0][0]}:{host_port}"
+        # Никаких других опубликованных портов у этой службы быть не должно.
+        inspect_one = one_inspect(inspect)
+        network = inspect_one.get("NetworkSettings") or inspect_one
+        extra = []
+        for key, values in (network.get("Ports") or {}).items():
+            if key == f"{container_port}/{proto}":
+                continue
+            for item in values or []:
+                if item.get("HostPort"):
+                    extra.append((key, item.get("HostIp"), item.get("HostPort")))
+        if extra:
+            raise ValueError(f"the {name} container publishes unexpected ports {extra}")
     return facts
 
 
@@ -390,16 +564,37 @@ def tree(directory, suffix):
     return found
 
 
+def hash_list(path):
+    found = {}
+    with open(path, encoding="utf-8") as file:
+        for line in file:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2 or len(parts[0]) != 64:
+                raise ValueError(f"{path}: not a sha256sum line: {line}")
+            name = parts[1].strip().removeprefix("./")
+            if name in found:
+                raise ValueError(f"{path}: duplicate path {name}")
+            found[name] = parts[0]
+    return found
+
+
 def cmd_old_chunks(args):
-    previous = tree(args.previous, "_app/immutable")
-    current = tree(args.current, "_app/immutable")
-    missing = [
-        name
-        for name, size in previous.items()
-        if name not in current or current[name] != size
-    ]
-    if missing:
-        raise ValueError(f"the new PWA tree lost {len(missing)} old chunk(s): {missing[:5]}")
+    previous = hash_list(args.previous)
+    current = hash_list(args.current)
+    if not previous:
+        raise ValueError("the previous PWA has no _app/immutable files")
+    if not current:
+        raise ValueError("the new PWA has no _app/immutable files")
+    missing = [name for name in previous if name not in current]
+    changed = [name for name in previous if name in current and previous[name] != current[name]]
+    if missing or changed:
+        raise ValueError(
+            f"the new PWA tree lost {len(missing)} old chunk(s) and changed {len(changed)}: "
+            f"{(missing + changed)[:5]}"
+        )
     return {"merged_chunks": len(previous)}
 
 
@@ -436,6 +631,21 @@ def main(argv):
     one.add_argument("--version", required=True)
     one.add_argument("--hub-version", default="")
     one.set_defaults(func=cmd_status)
+
+    one = sub.add_parser("worker-snapshot")
+    one.add_argument("--file", required=True)
+    one.add_argument("--out", required=True)
+    one.add_argument("--version", default="")
+    one.add_argument("--hub-version", default="")
+    one.add_argument("--max-age", type=int, default=0)
+    one.set_defaults(func=cmd_worker_snapshot)
+
+    one = sub.add_parser("worker-after")
+    one.add_argument("--file", required=True)
+    one.add_argument("--snapshot", required=True)
+    one.add_argument("--version", required=True)
+    one.add_argument("--hub-version", default="")
+    one.set_defaults(func=cmd_worker_after)
 
     one = sub.add_parser("identity")
     one.add_argument("--dir", required=True)

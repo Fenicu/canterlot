@@ -192,9 +192,9 @@ def check_archives(dist, version, sha12):
     publish = os.path.join(dist, "publish")
     names = archive_names(version)
     facts = {
-        "hub_bin_sha256": archive_member(os.path.join(publish, names["hub"]), "bin/canterlot-hub"),
+        "hub_bin_sha256": archive_member(os.path.join(publish, names["hub"]), "canterlot-hub"),
         "worker_bin_sha256": archive_member(
-            os.path.join(publish, names["worker"]), "bin/canterlot-worker"
+            os.path.join(publish, names["worker"]), "canterlot-worker"
         ),
         "ctl_bin_sha256": archive_member(os.path.join(publish, names["ctl"]), "canterlot"),
     }

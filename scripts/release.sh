@@ -241,7 +241,7 @@ installer_facts() {
                 ops_installation_id | ops_last_id | ops_last_kind | ops_last_phase | ops_last_result | \
                 ops_database_oid | ops_system_identifier | worker_ops_count | worker_ops_digest | \
                 worker_connected | worker_version | worker_hub_version | worker_executions | snapshot | \
-                stage_dir | staged | hub_record | hub_exit | worker_record | worker_exit | worker_current | \
+                stage_dir | staged | hub_record | hub_exit | hub_update_exit | worker_record | worker_exit | worker_update_exit | worker_current | \
                 worker_exe_sha256 | hub_link | hub_exe_sha256 | hub_probe | merged_chunks | speech_socket)
                 state_set "${key}" "${value}" ;;
         esac
@@ -347,7 +347,9 @@ write_result() {
             installer_hub_record "${HUB_RECORD:-$(state_get hub_record)}" \
             installer_worker_record "${WORKER_RECORD:-$(state_get worker_record)}" \
             installer_hub_exit "$(state_get hub_exit)" \
+            installer_hub_update_exit "$(state_get hub_update_exit)" \
             installer_worker_exit "$(state_get worker_exit)" \
+            installer_worker_update_exit "$(state_get worker_update_exit)" \
             installer_stage_dir "$(state_get stage_dir)" \
             installer_ops_digest "$(state_get ops_digest)" \
             installer_payload_manifest "$(state_get payload_manifest_sha256)" \
@@ -817,8 +819,12 @@ preconditions() {
         if ((skip_identity == 0)); then
             if ! (cd "$repo" && bash scripts/deploy/installer.sh identity --version "$VER" --sha12 "$target_sha12" \
                 --session "$INSTALLER_SESSION" --origin "$SITE_ORIGIN_EFF") >"$identity_log" 2>&1; then
-                refuse "the installer identity preflight failed: $(tail -1 "$identity_log" 2>/dev/null); see $identity_log"
+                refuse "the installer identity preflight failed; see $identity_log"
             fi
+        fi
+        if [[ $(phase_status payload) == "done" && ! -f "$INSTALLER_SESSION/payload.manifest" ]]; then
+            log "the pinned payload manifest is gone: the payload phase will be re-pinned from the saved dist"
+            state_set phase_payload ""
         fi
     fi
     for dir in "$repo" "$HOME"; do
@@ -1564,6 +1570,8 @@ phase_hub_update() {
     HUB_RECORD=$(state_get hub_record)
     case "$rc" in
         0)
+            [[ $(state_get hub_update_exit) == 0 ]] \
+                || finish installer_unknown 1 "the hub wrapper exited 0 but the utility exited $(state_get hub_update_exit); see $slog"
             [[ -n $HUB_RECORD ]] || finish installer_unknown 1 "the hub update reported success without a record id; see $slog"
             phase_set hub-update "done"
             stop_if_signaled ;;
@@ -1631,6 +1639,8 @@ phase_worker_update() {
     WORKER_RECORD=$(state_get worker_record)
     case "$rc" in
         0)
+            [[ $(state_get worker_update_exit) == 0 ]] \
+                || finish installer_unknown 1 "the worker wrapper exited 0 but the utility exited $(state_get worker_update_exit); see $slog"
             [[ -n $WORKER_RECORD ]] || finish installer_unknown 1 "the worker update reported success without a record id; see $slog"
             phase_set worker-update "done"
             stop_if_signaled ;;
@@ -1660,11 +1670,8 @@ phase_worker_update() {
 # Негативная проверка без входа: --positive остаётся за оркестратором.
 run_negative_proxy() {
     local plog=$1
-    if [[ ${BACKEND:-native} == installer ]]; then
-        scripts/check-proxy.sh "$SITE_ORIGIN_EFF" --installer >"$plog" 2>&1
-    else
-        scripts/check-proxy.sh "$SITE_ORIGIN_EFF" >"$plog" 2>&1
-    fi
+    # Без сеанса: только origin. --positive/--installer остаются в чек-листе владельца.
+    scripts/check-proxy.sh "$SITE_ORIGIN_EFF" >"$plog" 2>&1
 }
 
 installer_verify_live() {

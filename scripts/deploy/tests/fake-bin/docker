@@ -157,6 +157,10 @@ if [ "${1:-}" = "compose" ]; then
                     version="$(cat "${FAKE_ROOT}/state/container-hub-version" 2>/dev/null || echo 1.0.0)"
                     printf '{"ready":true,"version":"%s","status":{}}\n' "${version}"
                     ;;
+                postgres:psql)
+                    # Тождество базы, которое записал fake-canterlot из записи операции.
+                    cat "${FAKE_ROOT}/state/db-identity.txt" 2>/dev/null || exit 1
+                    ;;
                 caddy:cat)
                     case "${2:-}" in
                         /srv/canterlot-web/build/_app/version.json)
