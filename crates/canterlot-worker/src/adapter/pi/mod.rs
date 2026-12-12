@@ -1359,6 +1359,13 @@ impl PiAdapter {
                     self.gate.on_question_answer(ack);
                     return;
                 }
+                UiFrame::Todo(notice) => {
+                    // Список ждёт успешного конца вызова: уведомление само ничего не шлёт.
+                    if let Some(translator) = self.translator.as_mut() {
+                        translator.on_todo_notice(&notice);
+                    }
+                    return;
+                }
                 UiFrame::QuestionDialog { ui_id } => {
                     if self.aborting.load(Ordering::Relaxed) || self.gate.aborting() {
                         if !self.queue_dialog_answer(&ui_id, None) {

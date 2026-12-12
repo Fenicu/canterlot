@@ -78,6 +78,11 @@ describe('chat/TodoPanel', () => {
 		expect(Number(target.querySelector('[role="meter"]')?.getAttribute('aria-valuenow'))).toBeCloseTo(66.67, 1);
 	});
 
+	it('empty_list_removes_the_panel_from_above_the_composer', () => {
+		const target = show(chatWith([]));
+		expect(target.querySelector('[aria-label="Список задач агента"]')).toBeNull();
+	});
+
 	it('finished_list_says_so_in_the_success_tone', () => {
 		const target = show(chatWith([['Схема', 'completed'], ['Манифест', 'completed']]));
 		expect(target.querySelector('[data-role="strip-count"]')?.textContent).toBe('2/2');

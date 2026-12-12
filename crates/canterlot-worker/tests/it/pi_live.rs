@@ -14,8 +14,8 @@ use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, CloseMode, CompactOutcome,
         DecisionOutcome, ForkSpec, InstructionMode, InstructionSpec, InterruptOutcome, LimitFact,
-        LocalFile, RunEnd, SettingsChange, StartSpec, SteerOutcome, Transmission, TransmitOutcome,
-        pi::PiAdapter,
+        LocalFile, RunEnd, SettingsChange, StartSpec, SteerOutcome, TodoStatus, Transmission,
+        TransmitOutcome, pi::PiAdapter,
     },
     config::PiConfig,
     containment::TreeContainment,
@@ -1462,6 +1462,100 @@ text("CALLED:" + JSON.stringify(result));"#}),
     assert!(seen.contains("SEARCHED:true"), "{seen}");
     assert!(seen.contains("CALLED:"), "{seen}");
     assert!(seen.contains("scripted pong"), "{seen}");
+    bench.close().await;
+}
+
+/// Прямой вызов `todo_write` настоящим Pi: инструмент предложен модели сам (не
+/// через codemode), список доходит одним `TodoUpdated`, а в `read_only` карточки
+/// разрешения нет.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn real_todo_write_replaces_the_list_in_read_only() {
+    let items = json!([
+        {"content": "Прочитать вход", "status": "completed"},
+        {"content": "Написать тест", "status": "in_progress"},
+        {"content": "Отменить лишнее", "status": "cancelled"},
+        {"content": "Отправить отчёт", "status": "pending"},
+    ]);
+    let lab = Lab::start(vec![]).await;
+    lab.stub
+        .push(Reply::tool("todo_write", json!({"todos": items})));
+    lab.stub.push(Reply::text("done"));
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.permission_mode = "read_only".into();
+    bench.start().await;
+    bench.transmit("list the steps").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. })),
+        "todo_write must not open a permission card: {events:?}"
+    );
+    let lists: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::TodoUpdated { lane, items } => Some((*lane, items)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lists.len(), 1, "{events:?}");
+    assert_eq!(lists[0].0, None, "Pi keeps the main lane");
+    assert_eq!(lists[0].1.len(), 4);
+    assert_eq!(lists[0].1[0].text, "Прочитать вход");
+    assert_eq!(lists[0].1[1].status, TodoStatus::InProgress);
+    assert_eq!(lists[0].1[3].status, TodoStatus::Pending);
+    let requests = bench.lab.stub.requests();
+    let first = requests.first().expect("model request");
+    assert!(
+        offered(first).contains(&"todo_write".to_string()),
+        "todo_write must be offered directly: {:?}",
+        offered(first)
+    );
+    let answer = codemode_output(requests.last().unwrap());
+    assert!(answer.contains("Task list updated: 4 items."), "{answer}");
+    bench.close().await;
+}
+
+/// Вложенный из codemode `todo_write`: тот же список и та же основная дорожка,
+/// потому что подагентов у Pi нет.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn real_codemode_todo_write_stays_in_the_main_lane() {
+    let lab = Lab::start(vec![]).await;
+    // Без MCP-сервера с `codemode`-выдачей инструмент выключен: включаем настройкой.
+    let mut settings = crate::pi_lab::settings_json();
+    settings["defaultTools"] = json!(["+codemode"]);
+    fs::write(lab.agent.join("settings.json"), settings.to_string()).unwrap();
+    lab.stub.push(Reply::tool(
+        "codemode",
+        json!({"code": r#"await tools.todo_write({ todos: [
+  { content: "Прочитать вход", status: "completed" },
+  { content: "Из скрипта", status: "in_progress" }
+] });
+text("SCRIPT_OK");"#}),
+    ));
+    lab.stub.push(Reply::text("done"));
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("update the list from a script").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    let lists: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::TodoUpdated { lane, items } => Some((*lane, items)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lists.len(), 1, "{events:?}");
+    assert_eq!(lists[0].0, None, "a nested call is not a subagent lane");
+    assert_eq!(lists[0].1.len(), 2);
+    assert_eq!(lists[0].1[1].text, "Из скрипта");
+    assert_eq!(lists[0].1[1].status, TodoStatus::InProgress);
+    let answer = codemode_output(bench.lab.stub.requests().last().unwrap());
+    assert!(answer.contains("SCRIPT_OK"), "{answer}");
     bench.close().await;
 }
 

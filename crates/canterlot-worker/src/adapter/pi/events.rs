@@ -12,7 +12,7 @@ use super::rpc::DIAGNOSTIC_TYPE;
 use crate::adapter::frame_names::object_field_names;
 use crate::adapter::held_tool::HeldTools;
 use crate::adapter::{
-    AdapterEvent, BlockKind, LimitFact, MediaSource, ModelUsage, Phase, RunEnd, retry,
+    AdapterEvent, BlockKind, LimitFact, MediaSource, ModelUsage, Phase, RunEnd, TodoItem, retry,
 };
 use canterlot_proto::limits::BLOCK_FINAL_INLINE_MAX_BYTES;
 use canterlot_proto::worker::v1::RetryInfo;
@@ -172,6 +172,8 @@ pub struct Translator {
     held: HeldTools,
     /// Уведомления гейта, пришедшие по вызовам текущего хода.
     noticed: HashSet<String>,
+    /// Проверенные списки `todo_write`, ждущие успешного конца своего вызова.
+    pending_todos: HashMap<String, Vec<TodoItem>>,
     /// Вызовы, которые уже начали исполняться: повторный `tool_execution_start`
     /// с тем же id — нарушение протокола.
     started_calls: HashSet<String>,
@@ -249,6 +251,7 @@ impl Translator {
             tool_seq: 0,
             held: HeldTools::default(),
             noticed: HashSet::new(),
+            pending_todos: HashMap::new(),
             started_calls: HashSet::new(),
             violation: None,
             usage: BTreeMap::new(),
@@ -307,6 +310,14 @@ impl Translator {
         out.into()
     }
 
+    /// Проверенный список `todo_write`: запоминается до конца вызова и выходит
+    /// одним `TodoUpdated` только после успешного завершения. У Pi нет
+    /// подагентов, поэтому вложенный вызов codemode остаётся в основной дорожке.
+    pub fn on_todo_notice(&mut self, notice: &super::gate::TodoNotice) {
+        self.pending_todos
+            .insert(notice.tool_call_id.clone(), notice.items.clone());
+    }
+
     /// Подтверждённый ответ владельца отличает отказ от ошибки исполнения.
     pub fn on_gate_decision(&mut self, decision: &super::gate::DecisionAck) {
         if !decision.allowed
@@ -329,6 +340,7 @@ impl Translator {
         self.blocks.clear();
         self.tools.clear();
         self.noticed.clear();
+        self.pending_todos.clear();
         self.started_calls.clear();
         self.violation = None;
         self.current = None;
@@ -344,6 +356,7 @@ impl Translator {
         self.blocks.clear();
         self.tools.clear();
         self.noticed.clear();
+        self.pending_todos.clear();
         self.started_calls.clear();
         self.violation = None;
         self.current = None;
@@ -870,6 +883,8 @@ impl Translator {
         let Some(id) = frame.get("toolCallId").and_then(Value::as_str) else {
             return;
         };
+        // Повтор id не наследует уведомление прошлого запуска.
+        self.pending_todos.remove(id);
         let name = frame
             .get("toolName")
             .and_then(Value::as_str)
@@ -1043,6 +1058,8 @@ impl Translator {
         else {
             return;
         };
+        // Список забираем и без известного вызова: иначе он всплыл бы у чужого.
+        let todo = self.pending_todos.remove(&id);
         let Some(mut tool) = self.tools.remove(&id) else {
             return;
         };
@@ -1124,6 +1141,16 @@ impl Translator {
             block.finished = true;
         }
         finish_block(tool.call_block, call_text, Some(summary), out);
+        // Полный список выходит один раз и только у успешного `todo_write`:
+        // упавший, прерванный или неполный вызов прежний список не трогает.
+        if let Some(items) = todo {
+            let frame_name = frame.get("toolName").and_then(Value::as_str);
+            let identity = tool.name == super::gate::TODO_TOOL
+                && frame_name.is_none_or(|name| name == super::gate::TODO_TOOL);
+            if !failed && executed && !tool.denied && identity {
+                out.push_back(AdapterEvent::TodoUpdated { lane: None, items });
+            }
+        }
         let parent = frame.get("parentToolCallId").and_then(Value::as_str);
         out.push_back(self.phase_after_tool_end(parent));
     }
@@ -1361,6 +1388,7 @@ impl Translator {
         self.current = None;
         self.blocks.clear();
         self.noticed.clear();
+        self.pending_todos.clear();
         self.started_calls.clear();
         self.steers.clear();
         self.prompt_message_seen = false;

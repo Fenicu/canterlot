@@ -15,6 +15,8 @@ const GATE_MARKER = "canterlot.gate";
 const DECISION_MARKER = "canterlot.decision";
 const QUESTION_MARKER = "canterlot.question";
 const ANSWER_MARKER = "canterlot.answer";
+const TODO_MARKER = "canterlot.todo";
+const TODO_TOOL = "todo_write";
 const PERMISSION_TITLE = "canterlot.permission:";
 const QUESTION_TITLE = "canterlot.question:";
 const FIRST_INPUTS = "__canterlotGateFirstInputs";
@@ -22,6 +24,16 @@ const FIRST_INPUTS = "__canterlotGateFirstInputs";
 const PERMISSION_PAYLOAD_LIMIT = 240_000;
 const MAX_QUESTIONS = 4;
 const MAX_QUESTION_OPTIONS = 50;
+/// Те же пределы, что у супервизора и хаба для списка задач: пунктов, байт текста
+/// и всей записи. Вход сверх них гейт отклоняет, а не режет: список полный.
+const MAX_TODO_ITEMS = 256;
+const MAX_TODO_TEXT_BYTES = 4_096;
+const TODO_PAYLOAD_LIMIT = 262_144;
+const TODO_STATUSES = new Set(["pending", "in_progress", "completed", "cancelled"]);
+/// Заголовок панели и описания различают ближний список и доску плана.
+const TODO_DESCRIPTION =
+  "Replace the near-term task list shown above the input. This is not the project plan board.";
+const TODO_SNIPPET = "Replace the near-term task list above the input (not the plan board)";
 const MODES = new Set(["owner", "ask", "bypass", "read_only"]);
 const PATH_TOOLS = new Set(["read", "ls", "grep", "find"]);
 const RECURSIVE_TOOLS = new Set(["grep", "find"]);
@@ -66,6 +78,30 @@ const ASK_USER_PARAMETERS = {
     },
   },
   required: ["questions"],
+};
+
+/// Схема `todo_write`: полный список задач харнесса, а не доска плана. Массив
+/// может быть пустым — это очистка панели. Пределы проверяются и здесь, и в
+/// `execute`: схема только отсекает явно лишнее.
+const TODO_PARAMETERS = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    todos: {
+      type: "array",
+      maxItems: MAX_TODO_ITEMS,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          content: { type: "string", minLength: 1 },
+          status: { type: "string", enum: [...TODO_STATUSES] },
+        },
+        required: ["content", "status"],
+      },
+    },
+  },
+  required: ["todos"],
 };
 
 /// Источник зарегистрированного нами `ask_user`: чужой инструмент с тем же
@@ -121,6 +157,16 @@ function sourceOf(pi, name) {
   const tool = tools.find((candidate) => candidate && candidate.name === name);
   const source = tool && tool.sourceInfo && tool.sourceInfo.path;
   return typeof source === "string" && source ? source : null;
+}
+
+/// Инструмент зарегистрирован нашим расширением: `todo_write` и `ask_user` несут
+/// один `sourceInfo.path` (у встроенной фабрики `<inline:N>`). Имя без источника
+/// ничего не доказывает: чужой `todo_write` свободным не становится.
+function ownTool(pi, name) {
+  const source = sourceOf(pi, name);
+  if (source === null) return false;
+  const askUser = sourceOf(pi, "ask_user");
+  return askUser !== null && source === askUser;
 }
 
 /// Сервер MCP-инструмента: инструменты всех серверов несут один `sourceInfo.path`,
@@ -345,6 +391,62 @@ function errorResult(text) {
   return { content: [{ type: "text", text }], details: { error: true } };
 }
 
+/// Отказ списка задач: в ленте это ошибка вызова, а не успешная замена.
+function todoError(text) {
+  return {
+    content: [{ type: "text", text }],
+    details: { error: true, count: 0 },
+    isError: true,
+  };
+}
+
+/// Полный список из входа: пустой массив допустим и очищает панель. Любое
+/// расхождение отклоняет весь вызов, чтобы старый список остался целым.
+function normalizeTodos(params) {
+  if (!isObject(params) || Object.keys(params).length !== 1) return null;
+  const raw = params.todos;
+  if (!Array.isArray(raw) || raw.length > MAX_TODO_ITEMS) return null;
+  const items = [];
+  for (const entry of raw) {
+    if (!isObject(entry) || Object.keys(entry).length !== 2) return null;
+    const content = typeof entry.content === "string" ? entry.content : null;
+    if (content === null || content.trim().length === 0 || content.includes("\0")) return null;
+    if (Buffer.byteLength(content, "utf8") > MAX_TODO_TEXT_BYTES) return null;
+    if (!TODO_STATUSES.has(entry.status)) return null;
+    items.push({ content, status: entry.status });
+  }
+  return items;
+}
+
+/// Замена списка задач: вход уже проверен, дальше — одно уведомление с nonce.
+/// Воркер применит его только к успешно завершённому вызову с тем же toolCallId.
+function todoUpdate(ctx, toolCallId, params) {
+  const control = readControl();
+  if (!control) return todoError("canterlot gate: control file unavailable");
+  const items = normalizeTodos(params);
+  if (!items) {
+    return todoError(
+      "todo_write takes todos: at most 256 items, each with non-empty content up to 4096 bytes and status pending, in_progress, completed or cancelled",
+    );
+  }
+  const message = JSON.stringify({
+    marker: TODO_MARKER,
+    nonce: control.nonce,
+    toolName: TODO_TOOL,
+    toolCallId,
+    items,
+  });
+  if (Buffer.byteLength(message, "utf8") > TODO_PAYLOAD_LIMIT) {
+    return todoError("the task list is too large to show in the panel");
+  }
+  ctx.ui.notify(message, "info");
+  const text =
+    items.length === 0
+      ? "Task list cleared."
+      : `Task list updated: ${items.length} item${items.length === 1 ? "" : "s"}.`;
+  return { content: [{ type: "text", text }], details: { count: items.length } };
+}
+
 /// Вопрос владельцу через гейт: карточка открывается уведомлением, значения
 /// приходят ответами на `ctx.ui.select`/`ctx.ui.input`. Многовариантный ответ
 /// передаётся JSON-массивом: select Pi возвращает любую строку, варианты он не
@@ -424,6 +526,23 @@ export default function gate(pi) {
       return askUser(ctx, toolCallId, params, signal);
     },
   });
+  // Ближний список задач над вводом. Не доска плана: полный набор пунктов
+  // хода, который заменяется целиком; пустой массив очищает панель.
+  pi.registerTool({
+    name: TODO_TOOL,
+    label: "Todo list",
+    description: TODO_DESCRIPTION,
+    promptSnippet: TODO_SNIPPET,
+    promptGuidelines: [
+      "Call todo_write with the whole near-term list whenever a step starts or finishes; an empty todos array clears it.",
+      "Keep todo_write for the current task; the project plan board is the canterlot plan_* tools.",
+    ],
+    parameters: TODO_PARAMETERS,
+    executionMode: "sequential",
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      return todoUpdate(ctx, toolCallId, params);
+    },
+  });
   pi.on("session_start", async (_event, ctx) => {
     const control = readControl();
     if (!control) return;
@@ -459,6 +578,14 @@ export default function gate(pi) {
       event.toolName === "ask_user" &&
       (askUserSource === null || sourceOf(pi, "ask_user") === askUserSource)
     ) {
+      globalThis[FIRST_INPUTS]?.delete(event.toolCallId);
+      ctx.ui.notify(notice(control, event, "free", event.input), "info");
+      return undefined;
+    }
+
+    // Список задач — внутренние метаданные сессии: ни файлов, ни оболочки, ни
+    // сети он не трогает, поэтому свободен и в `read_only`, как `ask_user`.
+    if (event.toolName === TODO_TOOL && ownTool(pi, TODO_TOOL)) {
       globalThis[FIRST_INPUTS]?.delete(event.toolCallId);
       ctx.ui.notify(notice(control, event, "free", event.input), "info");
       return undefined;

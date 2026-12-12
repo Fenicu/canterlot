@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import gateFirst from "./gate-first.mjs";
 import gate from "./gate.mjs";
 
@@ -25,6 +26,9 @@ const TOOLS = ["read", "ls", "grep", "find"].map((name) => ({
   name,
   sourceInfo: { path: `builtin:${name}`, source: "builtin" },
 }));
+// Настоящий Pi даёт инструментам встроенной фабрики один sourceInfo.path;
+// поддельный повторяет это, чтобы проверка источника была настоящей.
+const GATE_PATH = realpathSync(fileURLToPath(new URL("./gate.mjs", import.meta.url)));
 
 function control(overrides = {}) {
   return {
@@ -60,7 +64,7 @@ function fakePi(tools = TOOLS) {
       registered.push(tool);
       tools.push({
         name: tool.name,
-        sourceInfo: { path: `extension:${tool.name}`, source: "extension" },
+        sourceInfo: { path: GATE_PATH, source: "extension" },
       });
     },
     getAllTools() {
@@ -514,6 +518,145 @@ test("ask_user_with_too_many_questions_is_an_error_not_a_card", async () => {
   );
   assert.equal(result.details.error, true);
   assert.equal(notices.length, 0);
+});
+
+function todoTool() {
+  writeControl(control());
+  const last = fakePi();
+  gate(last);
+  return last.registered.find((candidate) => candidate.name === "todo_write");
+}
+
+function uiRecorder() {
+  const notices = [];
+  return {
+    notices,
+    ui: {
+      notify(message) {
+        notices.push(JSON.parse(message));
+      },
+      setStatus() {},
+    },
+  };
+}
+
+test("todo_write_is_registered_directly_and_sequentially", () => {
+  const tool = todoTool();
+  assert.ok(tool, "todo_write must be registered");
+  assert.equal(tool.executionMode, "sequential");
+  assert.match(tool.description, /near-term/);
+  assert.match(tool.description, /plan board/);
+  assert.match(tool.promptSnippet, /near-term/);
+  assert.match(tool.promptSnippet, /plan board/);
+  const todos = tool.parameters.properties.todos;
+  assert.equal(tool.parameters.additionalProperties, false);
+  assert.equal(tool.parameters.required.length, 1);
+  assert.equal(tool.parameters.required[0], "todos");
+  assert.equal(todos.maxItems, 256);
+  assert.deepEqual(todos.items.properties.status.enum, [
+    "pending",
+    "in_progress",
+    "completed",
+    "cancelled",
+  ]);
+  assert.deepEqual(todos.items.required, ["content", "status"]);
+  assert.equal(todos.items.additionalProperties, false);
+});
+
+test("a_valid_todo_list_is_sent_once_with_the_nonce", async () => {
+  const tool = todoTool();
+  const { notices, ui } = uiRecorder();
+  const result = await tool.execute(
+    "call-todo",
+    {
+      todos: [
+        { content: "Прочитать вход", status: "completed" },
+        { content: "Написать тест", status: "in_progress" },
+        { content: "Отправить отчёт", status: "pending" },
+      ],
+    },
+    undefined,
+    undefined,
+    { ui },
+  );
+  assert.equal(result.isError, undefined);
+  assert.equal(result.details.count, 3);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].marker, "canterlot.todo");
+  assert.equal(notices[0].nonce, "nonce-1");
+  assert.equal(notices[0].toolName, "todo_write");
+  assert.equal(notices[0].toolCallId, "call-todo");
+  assert.equal(notices[0].items.length, 3);
+  assert.deepEqual(notices[0].items[2], {
+    content: "Отправить отчёт",
+    status: "pending",
+  });
+  // Nonce остаётся в служебном уведомлении, а не в результате для модели.
+  assert.equal(JSON.stringify(result).includes("nonce-1"), false);
+});
+
+test("an_empty_todo_list_clears_the_panel", async () => {
+  const tool = todoTool();
+  const { notices, ui } = uiRecorder();
+  const result = await tool.execute("call-todo", { todos: [] }, undefined, undefined, { ui });
+  assert.equal(result.details.count, 0);
+  assert.deepEqual(notices[0].items, []);
+});
+
+test("a_bad_todo_list_is_an_error_without_a_notice", async () => {
+  const tool = todoTool();
+  const cases = [
+    {},
+    { todos: "all" },
+    { todos: [{ content: "", status: "pending" }] },
+    { todos: [{ content: "   ", status: "pending" }] },
+    { todos: [{ content: "Пункт", status: "blocked" }] },
+    { todos: [{ content: "Пункт" }] },
+    { todos: [{ status: "pending" }] },
+    { todos: [{ content: "Пункт", status: "pending", id: 1 }] },
+    { todos: [{ content: "a".repeat(4097), status: "pending" }] },
+    { todos: Array.from({ length: 257 }, () => ({ content: "Пункт", status: "pending" })) },
+    { todos: [], extra: true },
+  ];
+  for (const params of cases) {
+    const { notices, ui } = uiRecorder();
+    const result = await tool.execute("call-todo", params, undefined, undefined, { ui });
+    assert.equal(result.isError, true, JSON.stringify(params).slice(0, 80));
+    assert.equal(notices.length, 0, JSON.stringify(params).slice(0, 80));
+  }
+});
+
+test("todo_write_is_free_in_ask_and_read_only_and_never_asks", async () => {
+  for (const mode of ["ask", "read_only"]) {
+    writeControl(control({ mode }));
+    const ctx = context(async () => {
+      throw new Error("todo_write must not open a permission card");
+    });
+    const result = await runTool(
+      rigged(),
+      { toolName: "todo_write", toolCallId: "call-todo", input: { todos: [] } },
+      ctx,
+    );
+    assert.equal(result, undefined, mode);
+    assert.equal(ctx.notices[0].decision, "free", mode);
+  }
+});
+
+test("a_todo_write_from_another_extension_is_not_free_by_name", async () => {
+  writeControl(control({ mode: "read_only" }));
+  const foreign = {
+    name: "todo_write",
+    sourceInfo: { path: "extension:someone-else.mjs", source: "extension" },
+  };
+  const ctx = context(async () => false);
+  const result = await runTool(rigWith([foreign]), {
+    toolName: "todo_write",
+    toolCallId: "call-todo",
+    input: { todos: [] },
+  }, ctx);
+  assert.equal(result.block, true);
+  assert.match(result.reason, /read-only/);
+  assert.equal(ctx.notices[0].decision, "deny");
 });
 
 let failed = 0;

@@ -69,6 +69,8 @@ export const CANTERLOT_MCP_NAMES = Object.keys(CANTERLOT_TOOLS);
 /** Встроенные инструменты харнессов. Ключ — имя в нижнем регистре. */
 const BUILTIN: Record<string, string> = {
   todowrite: 'todo.write',
+  // Pi: встроенный инструмент ближнего списка задач из расширения canterlot.
+  todo_write: 'todo.write',
   update_plan: 'todo.write',
   todoread: 'todo.read',
   agent: 'agent.task',
