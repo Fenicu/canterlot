@@ -5647,6 +5647,8 @@ mod tests {
             "the slot is released after a lost connection"
         );
         actor.abort();
+        let _ = actor.await;
+        drop(shared);
         thread.close().await.unwrap();
     }
 
@@ -5703,7 +5705,9 @@ mod tests {
             .expect("second catalog task");
         assert_eq!(reply.entries.len(), 1);
         actor.abort();
+        let _ = actor.await;
         drop(peer);
+        drop(shared);
         thread.close().await.unwrap();
     }
 }
