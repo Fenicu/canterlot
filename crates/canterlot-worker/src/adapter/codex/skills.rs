@@ -1,9 +1,21 @@
 //! Проекция живого `skills/list` в имена проектных навыков для сессии.
 //! Только просмотр: пути, описания и содержимое наружу не идут, вызов навыка
 //! эта проекция не разрешает и не подразумевает.
+//!
+//! Транспорт, версию CLI, живость процесса, тред и свежесть ответа проверяет
+//! вызывающий этап: сюда приходят уже доставленный ответ и доверенный
+//! физический `cwd`. Проверка не гарантирует, что сам Codex при обнаружении
+//! не читал другие источники, и не атомарна с возможным чтением файла при
+//! ходе: содержимое здесь не читается, следующий этап обязан перепроверять
+//! привязку в момент использования.
 
-use serde_json::Value;
-use std::path::Path;
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use serde_json::{Map, Value};
+use std::{
+    collections::HashSet,
+    os::fd::OwnedFd,
+    path::{Component, Path},
+};
 
 /// Итог проекции: недоступно, достоверно пусто или имена для показа.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,18 +35,303 @@ const MAX_SCOPE_BYTES: usize = 32;
 const MAX_PLUGIN_BYTES: usize = 256;
 const MAX_DEPENDENCIES: usize = 16;
 
+/// Одна запись ответа после полной структурной проверки. Описание не хранится:
+/// оно нужно только как признак целостной записи и наружу не идёт.
+struct Row {
+    name: String,
+    path: String,
+    scope: String,
+    enabled: bool,
+    plugin: bool,
+    has_dependencies: bool,
+}
+
+impl Row {
+    fn candidate(&self) -> bool {
+        self.enabled && self.scope == "repo" && !self.plugin && !self.has_dependencies
+    }
+}
+
 /// Проекция ответа `skills/list` для точного физического `cwd`.
-pub fn project_skills_list(_cwd: &Path, _reply: &Value) -> SkillsProjection {
-    let _bounds = (
-        MAX_GROUPS,
-        MAX_TOTAL_SKILLS,
-        MAX_PATH_BYTES,
-        MAX_DESCRIPTION_BYTES,
-        MAX_SCOPE_BYTES,
-        MAX_PLUGIN_BYTES,
-        MAX_DEPENDENCIES,
-    );
-    SkillsProjection::Unavailable
+///
+/// Любая неполнота ответа, неоднозначность подписи или непроверяемый файл
+/// кандидата даёт `Unavailable` целиком: частичной проекции нет. Записи вне
+/// кандидатов (выключенные, пользовательские, системные, административные,
+/// плагинные, с зависимостями) сначала проходят ту же структурную проверку и
+/// только потом отбрасываются.
+pub fn project_skills_list(cwd: &Path, reply: &Value) -> SkillsProjection {
+    match project(cwd, reply) {
+        Some(names) if names.is_empty() => SkillsProjection::Empty,
+        Some(names) => SkillsProjection::Names(names),
+        None => SkillsProjection::Unavailable,
+    }
+}
+
+fn project(cwd: &Path, reply: &Value) -> Option<Vec<String>> {
+    let cwd_text = cwd.to_str()?;
+    if cwd_text.is_empty() || cwd_text.len() > MAX_PATH_BYTES {
+        return None;
+    }
+    // Доверенный cwd обязан быть физическим каталогом уже на входе: ссылка в
+    // любом компоненте пути отклоняется, а не разрешается молча.
+    let root = crate::machine::nofollow::open_dir(cwd).ok()?;
+
+    let body = response_body(reply)?;
+    let groups = body.get("data")?.as_array()?;
+    if groups.is_empty() || groups.len() > MAX_GROUPS {
+        return None;
+    }
+
+    let mut seen_cwds: HashSet<&str> = HashSet::new();
+    let mut total = 0usize;
+    let mut matching: Option<Vec<Row>> = None;
+    for group in groups {
+        let fields = group.as_object()?;
+        let group_cwd = required_str(fields, "cwd", MAX_PATH_BYTES)?;
+        if !clean_absolute(group_cwd) || !seen_cwds.insert(group_cwd) {
+            return None;
+        }
+        // Частичный ответ недопустим ни в одной группе, не только в нашей.
+        if !fields
+            .get("errors")?
+            .as_array()
+            .is_some_and(|errors| errors.is_empty())
+        {
+            return None;
+        }
+        let skills = fields.get("skills")?.as_array()?;
+        if skills.len() > MAX_SKILLS_PER_GROUP {
+            return None;
+        }
+        total += skills.len();
+        if total > MAX_TOTAL_SKILLS {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(skills.len());
+        for skill in skills {
+            rows.push(parse_row(skill)?);
+        }
+        // Столкновения проверяются до фильтрации по включению, области,
+        // плагину и зависимостям, иначе скрытый дубликат выглядел бы чистым.
+        let mut labels: HashSet<(&str, String)> = HashSet::new();
+        let mut paths: HashSet<&str> = HashSet::new();
+        for row in &rows {
+            if !labels.insert((row.scope.as_str(), row.name.to_lowercase()))
+                || !paths.insert(row.path.as_str())
+            {
+                return None;
+            }
+        }
+        if group_cwd == cwd_text {
+            if matching.is_some() {
+                return None;
+            }
+            matching = Some(rows);
+        }
+    }
+    let rows = matching?;
+
+    let candidates: Vec<&Row> = rows.iter().filter(|row| row.candidate()).collect();
+    if candidates.is_empty() {
+        return Some(Vec::new());
+    }
+    let agents = open_dir_at(&root, ".agents")?;
+    let skills_dir = open_dir_at(&agents, "skills")?;
+    let mut names = Vec::with_capacity(candidates.len());
+    for row in candidates {
+        if !strict_name_ok(&row.name) {
+            return None;
+        }
+        let expected = cwd
+            .join(".agents")
+            .join("skills")
+            .join(&row.name)
+            .join("SKILL.md");
+        if Path::new(&row.path) != expected.as_path() {
+            return None;
+        }
+        verify_skill_file(&skills_dir, &row.name)?;
+        names.push(row.name.clone());
+    }
+    Some(names)
+}
+
+/// Живой ответ приходит либо телом результата, либо в JSON-RPC обёртке;
+/// обе формы в одной записи недопустимы.
+fn response_body(reply: &Value) -> Option<&Value> {
+    let fields = reply.as_object()?;
+    if fields.contains_key("method") || fields.contains_key("error") {
+        return None;
+    }
+    match fields.get("result") {
+        Some(result) => {
+            if fields.contains_key("data") || !result.is_object() {
+                return None;
+            }
+            Some(result)
+        }
+        None => Some(reply),
+    }
+}
+
+/// Полная проверка одной записи до любой фильтрации: обязательные поля,
+/// типы, границы длины и знакомая область обязательны всегда.
+fn parse_row(value: &Value) -> Option<Row> {
+    let fields = value.as_object()?;
+    let name = required_str(fields, "name", MAX_NAME_BYTES)?;
+    if !tier_name_ok(name) {
+        return None;
+    }
+    // Описание не возвращается, но его отсутствие означает неполную запись.
+    required_str(fields, "description", MAX_DESCRIPTION_BYTES)?;
+    let path = required_str(fields, "path", MAX_PATH_BYTES)?;
+    if !clean_absolute(path) {
+        return None;
+    }
+    let scope = required_str(fields, "scope", MAX_SCOPE_BYTES)?;
+    match scope {
+        "repo" | "user" | "system" | "admin" => {}
+        _ => return None,
+    }
+    let enabled = fields.get("enabled")?.as_bool()?;
+    let plugin = match fields.get("pluginId") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(plugin)) => {
+            if plugin.len() > MAX_PLUGIN_BYTES || plugin.chars().any(char::is_control) {
+                return None;
+            }
+            !plugin.is_empty()
+        }
+        Some(_) => return None,
+    };
+    let has_dependencies = match fields.get("dependencies") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(dependencies)) => {
+            if dependencies.len() > MAX_DEPENDENCIES
+                || dependencies.iter().any(|item| !item.is_object())
+            {
+                return None;
+            }
+            !dependencies.is_empty()
+        }
+        Some(_) => return None,
+    };
+    Some(Row {
+        name: name.to_owned(),
+        path: path.to_owned(),
+        scope: scope.to_owned(),
+        enabled,
+        plugin,
+        has_dependencies,
+    })
+}
+
+fn required_str<'a>(
+    fields: &'a Map<String, Value>,
+    key: &str,
+    max_bytes: usize,
+) -> Option<&'a str> {
+    let text = fields.get(key)?.as_str()?;
+    (text.len() <= max_bytes).then_some(text)
+}
+
+/// Чистый абсолютный путь: без управляющих символов, двойных слэшей,
+/// обратных слэшей и компонентов `.`/`..`.
+fn clean_absolute(text: &str) -> bool {
+    text.starts_with('/')
+        && !text.contains("//")
+        && !text.contains('\\')
+        && !text.chars().any(char::is_control)
+        && Path::new(text)
+            .components()
+            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+}
+
+/// Базовая пригодность имени для любой записи, включая отфильтровываемые.
+fn tier_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && name
+            .chars()
+            .all(|ch| !ch.is_control() && !ch.is_whitespace() && ch != '/' && ch != '\\')
+}
+
+/// Строгая подпись кандидата: одна визуально однозначная компонента пути.
+fn strict_name_ok(name: &str) -> bool {
+    if !tier_name_ok(name) || name.contains("..") {
+        return false;
+    }
+    let first = name.chars().next().is_some_and(char::is_alphanumeric);
+    let last = name.chars().last().is_some_and(char::is_alphanumeric);
+    first
+        && last
+        && name.chars().all(|ch| {
+            (ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.')) && !visually_unsafe(ch)
+        })
+}
+
+fn visually_unsafe(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(code,
+        0x00AD
+        | 0x0300..=0x036F
+        | 0x0483..=0x0489
+        | 0x200B..=0x200F
+        | 0x202A..=0x202E
+        | 0x2060..=0x2064
+        | 0x20D0..=0x20F0
+        | 0xFE00..=0xFE0F
+        | 0xFEFF
+        | 0xFFF9..=0xFFFB
+        | 0xFDD0..=0xFDEF)
+        || (code & 0xFFFE) == 0xFFFE
+}
+
+/// Каталог строго под дескриптором родителя, без перехода по ссылке.
+fn open_dir_at(parent: &OwnedFd, name: &str) -> Option<OwnedFd> {
+    let fd = rustix::fs::openat(
+        parent,
+        name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let kind = FileType::from_raw_mode(rustix::fs::fstat(&fd).ok()?.st_mode);
+    (kind == FileType::Directory).then_some(fd)
+}
+
+fn regular_single_link(stat: &rustix::fs::Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_nlink == 1
+}
+
+fn identity(stat: &rustix::fs::Stat) -> (u64, u64) {
+    (stat.st_dev, stat.st_ino)
+}
+
+/// Содержимое не читается: сверяются тип, одна ссылка и тождество записи
+/// вокруг открытия, чтобы замена файла между проверками была видна.
+fn verify_skill_file(skills_dir: &OwnedFd, name: &str) -> Option<()> {
+    let dir = open_dir_at(skills_dir, name)?;
+    let before = rustix::fs::statat(&dir, "SKILL.md", AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    if !regular_single_link(&before) {
+        return None;
+    }
+    let fd = rustix::fs::openat(
+        &dir,
+        "SKILL.md",
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let opened = rustix::fs::fstat(&fd).ok()?;
+    if !regular_single_link(&opened) {
+        return None;
+    }
+    let after = rustix::fs::statat(&dir, "SKILL.md", AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    if identity(&before) != identity(&opened) || identity(&after) != identity(&opened) {
+        return None;
+    }
+    Some(())
 }
 
 #[cfg(test)]
