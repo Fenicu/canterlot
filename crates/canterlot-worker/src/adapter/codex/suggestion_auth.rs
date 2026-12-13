@@ -124,16 +124,251 @@ pub enum Rejection {
 /// объём, а конфиг и thread не уводят запросы на API-ключ, прокси или чужой
 /// поставщик. Любое отсутствующее или противоречащее поле — отказ.
 pub fn subscription_eligibility(input: &Metadata<'_>) -> Eligibility {
-    let _ = (
-        input.trusted_cli_version,
-        input.limits_observed_at_ms,
-        input.checked_at_ms,
-        input.account_read,
-        input.config_read,
-        input.rate_limits_read,
-        input.thread,
-    );
-    Eligibility::Rejected(Rejection::MalformedMetadata)
+    match check(input) {
+        Ok(()) => Eligibility::Eligible,
+        Err(rejection) => Eligibility::Rejected(rejection),
+    }
+}
+
+fn object<'a>(value: &'a Value) -> Result<&'a serde_json::Map<String, Value>, Rejection> {
+    value.as_object().ok_or(Rejection::MalformedMetadata)
+}
+
+fn check(input: &Metadata<'_>) -> Result<(), Rejection> {
+    if input.trusted_cli_version != SUPPORTED_CLI_VERSION {
+        return Err(Rejection::WrongCliVersion);
+    }
+    let limits_age = input
+        .checked_at_ms
+        .checked_sub(input.limits_observed_at_ms)
+        .ok_or(Rejection::StaleLimits)?;
+    if limits_age > MAX_LIMITS_AGE_MS {
+        return Err(Rejection::StaleLimits);
+    }
+    let (plan, account_id) = check_account(input.account_read)?;
+    check_config(input.config_read)?;
+    check_thread_provider(input.thread)?;
+    check_rate_limits(input.rate_limits_read, plan, account_id)?;
+    Ok(())
+}
+
+/// Аккаунт ChatGPT включённого тарифа; возвращает его план и проверяет привязку
+/// рабочего пространства из того же ответа.
+fn check_account(account_read: &Value) -> Result<(&str, &str), Rejection> {
+    let read = object(account_read)?;
+    let account = match read.get("account") {
+        None | Some(Value::Null) => return Err(Rejection::MissingAccount),
+        Some(account) => object(account)?,
+    };
+    match account.get("type") {
+        Some(Value::String(kind)) if kind == "chatgpt" => {}
+        Some(Value::String("apiKey" | "amazonBedrock" | "gcp")) => {
+            return Err(Rejection::NonChatgptAccount);
+        }
+        Some(Value::String(_)) => return Err(Rejection::UnknownAccount),
+        _ => return Err(Rejection::MalformedMetadata),
+    }
+    // Схема ChatgptAccount требует email (может быть null): без поля ответ не наш.
+    match account.get("email") {
+        Some(Value::Null | Value::String(_)) => {}
+        _ => return Err(Rejection::MalformedMetadata),
+    }
+    let plan = match account.get("planType") {
+        None | Some(Value::Null) => return Err(Rejection::MissingPlan),
+        Some(Value::String(plan)) if USAGE_BASED_PLANS.contains(&plan.as_str()) => {
+            return Err(Rejection::UsageBasedPlan);
+        }
+        Some(Value::String(plan)) if INCLUDED_PLANS.contains(&plan.as_str()) => plan.as_str(),
+        Some(Value::String(_)) => return Err(Rejection::UnknownPlan),
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    };
+    match read.get("userId") {
+        Some(Value::String(user)) if !user.is_empty() => {}
+        None | Some(Value::Null) | Some(Value::String(_)) => {
+            return Err(Rejection::MissingUserId);
+        }
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    }
+    match read.get("requiresOpenaiAuth") {
+        Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) => return Err(Rejection::OpenAiAuthNotRequired),
+        _ => return Err(Rejection::MalformedMetadata),
+    }
+    let routing = match read.get("workspaceRouting") {
+        None | Some(Value::Null) => return Err(Rejection::MissingWorkspaceRouting),
+        Some(routing) => object(routing)?,
+    };
+    let account_id = check_account_binding(routing)?;
+    Ok((plan, account_id))
+}
+
+/// Привязка к рабочему пространству: официальный бэкенд и допустимая политика
+/// маршрутизации; сам идентификатор сверяет чтение лимитов.
+fn check_account_binding(routing: &serde_json::Map<String, Value>) -> Result<&str, Rejection> {
+    let account_id = match routing.get("chatgptAccountId") {
+        Some(Value::String(id)) if !id.is_empty() => id.as_str(),
+        None | Some(Value::Null) | Some(Value::String(_)) => {
+            return Err(Rejection::MissingWorkspaceRouting);
+        }
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    };
+    match routing.get("backendOrigin") {
+        Some(Value::String(origin))
+            if CHATGPT_BACKEND_ORIGINS.contains(&origin.trim_end_matches('/')) => {}
+        Some(Value::String(_)) => return Err(Rejection::NonOfficialBackendOrigin),
+        _ => return Err(Rejection::MalformedMetadata),
+    }
+    match routing.get("accountRoutingOverride") {
+        Some(Value::String("NO_CONSTRAINT" | "us" | "us_cr")) => Ok(account_id),
+        _ => Err(Rejection::MalformedMetadata),
+    }
+}
+
+fn check_config(config_read: &Value) -> Result<(), Rejection> {
+    let read = object(config_read)?;
+    let config = match read.get("config") {
+        Some(config) => object(config)?,
+        None => return Err(Rejection::MalformedMetadata),
+    };
+    // Отсутствие `model_provider` в слоях — штатно: загрузка применяет
+    // встроенный поставщик OpenAI; решает сверка с thread ниже.
+    match config.get("model_provider") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(id)) if id == OPENAI_PROVIDER_ID => {}
+        Some(Value::String(_)) => return Err(Rejection::WrongProvider),
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    }
+    match config.get("forced_login_method") {
+        None | Some(Value::Null) | Some(Value::String("chatgpt")) => {}
+        Some(Value::String(_)) => return Err(Rejection::ForcedLoginMethod),
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    }
+    // Оба адреса живут в дополнительной плоской части ответа config/read:
+    // встроенный поставщик берёт их как есть, поэтому любой чужой — прокси-маршрут.
+    match config.get("openai_base_url") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(url)) if url.trim_end_matches('/') == CHATGPT_CODEX_BASE_URL => {}
+        Some(Value::String(_)) => return Err(Rejection::ProxyEndpoint),
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    }
+    match config.get("chatgpt_base_url") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(url))
+            if [
+                "https://chatgpt.com/backend-api",
+                "https://gov.chatgpt.com/backend-api",
+            ]
+            .contains(&url.trim_end_matches('/')) => {}
+        Some(Value::String(_)) => return Err(Rejection::ProxyEndpoint),
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    }
+    match config.get("model_providers") {
+        None | Some(Value::Null) | Some(Value::Object(_)) => Ok(()),
+        Some(_) => Err(Rejection::MalformedMetadata),
+    }
+}
+
+fn check_thread_provider(thread: &Value) -> Result<(), Rejection> {
+    let thread = object(thread)?;
+    match thread.get("modelProvider") {
+        None | Some(Value::Null) => Err(Rejection::MissingThreadProvider),
+        Some(Value::String(id)) if id == OPENAI_PROVIDER_ID => Ok(()),
+        Some(Value::String(_)) => Err(Rejection::WrongProvider),
+        Some(_) => Err(Rejection::MalformedMetadata),
+    }
+}
+
+/// Чтение лимитов того же аккаунта: сервер разрешил обычный включённый объём,
+/// план совпал, а состояние не ушло в кредиты и не закрыто контролем расходов.
+fn check_rate_limits(
+    rate_limits_read: &Value,
+    plan: &str,
+    account_id: &str,
+) -> Result<(), Rejection> {
+    let read = object(rate_limits_read)?;
+    match read.get("ordinaryUsageAllowed") {
+        Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) => return Err(Rejection::OrdinaryUsageBlocked),
+        None | Some(Value::Null) => return Err(Rejection::OrdinaryUsageUnknown),
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    }
+    // Чтение лимитов обязано быть чтением того же рабочего пространства,
+    // что назвал account/read; идентификатор никуда не пишется и не хешируется.
+    match read.get("accountId") {
+        Some(Value::String(id)) if id == account_id => {}
+        None | Some(Value::Null) | Some(Value::String(_)) => {
+            return Err(Rejection::AccountBindingMismatch);
+        }
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    }
+    let snapshot = match read.get("rateLimits") {
+        None | Some(Value::Null) => return Err(Rejection::MissingRateLimits),
+        Some(snapshot) => object(snapshot)?,
+    };
+    check_snapshot(snapshot, plan)?;
+    if let Some(by_id) = read.get("rateLimitsByLimitId") {
+        if !by_id.is_null() {
+            let by_id = object(by_id)?;
+            match by_id.get("codex") {
+                None | Some(Value::Null) => return Err(Rejection::NonCodexLimit),
+                Some(snapshot) => check_snapshot(object(snapshot)?, plan)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_snapshot(snapshot: &serde_json::Map<String, Value>, plan: &str) -> Result<(), Rejection> {
+    match snapshot.get("limitId") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(id)) if id == "codex" => {}
+        Some(Value::String(_)) => return Err(Rejection::NonCodexLimit),
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    }
+    match snapshot.get("planType") {
+        Some(Value::String(snapshot_plan)) if snapshot_plan == plan => {}
+        None | Some(Value::Null) | Some(Value::String(_)) => {
+            return Err(Rejection::PlanMismatch);
+        }
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    }
+    match snapshot.get("spendControlReached") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => return Err(Rejection::SpendControlReached),
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    }
+    match snapshot.get("rateLimitReachedType") {
+        None | Some(Value::Null) | Some(Value::String("rate_limit_reached")) => {}
+        Some(Value::String(kind)) if CREDIT_REACHED_TYPES.contains(&kind.as_str()) => {
+            return Err(Rejection::CreditsDepleted);
+        }
+        Some(_) => return Err(Rejection::MalformedMetadata),
+    }
+    if let Some(credits) = snapshot.get("credits")
+        && !credits.is_null()
+    {
+        object(credits)?;
+    }
+    let mut window_seen = false;
+    for key in ["primary", "secondary"] {
+        match snapshot.get(key) {
+            None | Some(Value::Null) => {}
+            Some(window) => {
+                let window = object(window)?;
+                match window.get("usedPercent") {
+                    Some(Value::Number(used)) if used.as_f64().is_some_and(f64::is_finite) => {
+                        window_seen = true;
+                    }
+                    _ => return Err(Rejection::MalformedMetadata),
+                }
+            }
+        }
+    }
+    if window_seen {
+        Ok(())
+    } else {
+        Err(Rejection::MissingRateLimits)
+    }
 }
 
 #[cfg(test)]
@@ -240,7 +475,10 @@ mod tests {
         // а отсутствие `model_provider` в слоях конфига — штатный путь
         // (встроенный поставщик применяется при загрузке).
         fixture.thread["cliVersion"] = json!("0.0.0");
-        fixture.config_read["config"].as_object_mut().unwrap().remove("model_provider");
+        fixture.config_read["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("model_provider");
         assert_eq!(check(&fixture), Eligibility::Eligible);
         // Явный официальный конечный пункт поверх умолчания маршрут не меняет.
         fixture.config_read["config"]["openai_base_url"] =
@@ -302,7 +540,10 @@ mod tests {
             rejected(&fixture, expected);
         }
         let mut fixture = fixture();
-        fixture.account_read["account"].as_object_mut().unwrap().remove("planType");
+        fixture.account_read["account"]
+            .as_object_mut()
+            .unwrap()
+            .remove("planType");
         rejected(&fixture, Rejection::MissingPlan);
     }
 
@@ -351,7 +592,11 @@ mod tests {
         fixture.rate_limits_read["ordinaryUsageAllowed"] = json!(null);
         rejected(&fixture, Rejection::OrdinaryUsageUnknown);
         let mut fixture = fixture();
-        fixture.rate_limits_read.as_object_mut().unwrap().remove("ordinaryUsageAllowed");
+        fixture
+            .rate_limits_read
+            .as_object_mut()
+            .unwrap()
+            .remove("ordinaryUsageAllowed");
         rejected(&fixture, Rejection::OrdinaryUsageUnknown);
     }
 
@@ -382,7 +627,11 @@ mod tests {
         fixture.thread["modelProvider"] = json!("custom");
         rejected(&fixture, Rejection::WrongProvider);
         let mut fixture = fixture();
-        fixture.thread.as_object_mut().unwrap().remove("modelProvider");
+        fixture
+            .thread
+            .as_object_mut()
+            .unwrap()
+            .remove("modelProvider");
         rejected(&fixture, Rejection::MissingThreadProvider);
     }
 
@@ -407,7 +656,11 @@ mod tests {
     #[test]
     fn missing_snapshot_or_malformed_types_are_rejected() {
         let mut fixture = fixture();
-        fixture.rate_limits_read.as_object_mut().unwrap().remove("rateLimits");
+        fixture
+            .rate_limits_read
+            .as_object_mut()
+            .unwrap()
+            .remove("rateLimits");
         rejected(&fixture, Rejection::MissingRateLimits);
         let mut fixture = fixture();
         fixture.account_read["account"]["planType"] = json!(42);
