@@ -150,6 +150,18 @@ impl Sj {
                     request.opened.payload_json = Vec::new();
                 }
             }
+            // Хаб новые ответы по неподтверждённой передаче не примет, повтор запрещён:
+            // запрос закрыт для журнала, как и применённый. Передача сохраняется:
+            // повторная команда опознаётся по ней, позднее доказательство дойдёт.
+            Body::DecisionUnconfirmed(f) => {
+                if let Some(request) = self.requests.get_mut(&f.request_id)
+                    && request.transmission.as_deref() == Some(&f.decision_id)
+                {
+                    request.terminal = true;
+                    request.terminal_seq = Some(seq);
+                    request.opened.payload_json = Vec::new();
+                }
+            }
             Body::DecisionNotApplied(f) => {
                 if let Some(request) = self.requests.get_mut(&f.request_id)
                     && (f.reason == "request_closed"
