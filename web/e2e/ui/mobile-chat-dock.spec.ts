@@ -289,7 +289,6 @@ test('нижний ряд не растёт с очередью: 0, 1, 3 и 20 �
 	expect(at0.overflowX).toBeLessThanOrEqual(1);
 	expect(at0.lowerH).toBeGreaterThanOrEqual(104);
 	expect(at0.lowerH).toBeLessThanOrEqual(124);
-	await shot(page, 'rest-384.png');
 
 	arrive(booted, LONG_QUEUED[0]!, 100);
 	await expect(page.locator('[data-dock="queue"]')).toContainText('1');
@@ -301,6 +300,16 @@ test('нижний ряд не растёт с очередью: 0, 1, 3 и 20 �
 	await expect(page.locator('[data-dock="queue"]')).toContainText('3');
 	const at3 = await measure(page);
 	expect(Math.abs(at3.lowerH - at0.lowerH)).toBeLessThanOrEqual(1);
+	// Итоговый снимок покоя: задачи 1/3, план 168/206 и ровно три сообщения в очереди.
+	await shot(page, 'rest-384.png');
+	// Лист очереди с верха: три настоящих сообщения, без прокрученного хвоста списка из двадцати.
+	await page.locator('[data-dock="queue"]').click();
+	const topSheet = page.getByRole('dialog', { name: 'Очередь сообщений' });
+	await expect(topSheet).toBeVisible();
+	await expect(topSheet.getByText(LONG_QUEUED[2]!)).toBeVisible();
+	await shot(page, 'queue-sheet-384.png');
+	await topSheet.getByRole('button', { name: 'Закрыть' }).click();
+	await expect(topSheet).toBeHidden();
 
 	for (let i = 0; i < 17; i++) {
 		arrive(booted, `Уточнение к сводке номер ${i + 4}: сверь заказы по статусам и пришли короткий итог одной строкой`, 103 + i);
@@ -323,7 +332,6 @@ test('нижний ряд не растёт с очередью: 0, 1, 3 и 20 �
 	const last = sheet.getByText(/Уточнение к сводке номер 20/);
 	await last.scrollIntoViewIfNeeded();
 	await expect(last).toBeVisible();
-	await shot(page, 'queue-sheet-384.png');
 	await sheet.getByRole('button', { name: 'Закрыть' }).click();
 	await expect(sheet).toBeHidden();
 });
@@ -364,6 +372,16 @@ test('кнопка контекста не уже 44 px при масштабе 
 	await expect(details).toContainText('из');
 	await ctx.click();
 	await expect(details).toBeHidden();
+
+	// Узкий ряд: слова убраны целиком (не обрезаны посреди буквы), счётчики на месте,
+	// приглашение покоя кончается многоточием, а не срезано браузером.
+	await expect(page.locator('[data-dock="todo"] .word')).toBeHidden();
+	await expect(page.locator('[data-dock="todo"]')).toContainText('1/3');
+	await expect(page.locator('[data-dock="plan"]')).toContainText('168/206');
+	await expect(page.locator('[data-dock="queue"]')).toContainText('1');
+	const placeholder = await page.getByRole('textbox', { name: 'Сообщение' }).getAttribute('placeholder');
+	expect(placeholder).toMatch(/…$/);
+	expect(placeholder).not.toBe('В очередь…');
 });
 
 test('нет контекста и нет разделов — нет ни кнопки, ни пустого ряда', async ({ page }, testInfo) => {
@@ -690,6 +708,30 @@ test('размеры окна 360/390/412 в тёмной и светлой те
 		expect(m.lowerH).toBeLessThanOrEqual(124);
 		if (m.feedBottom !== null) expect(m.feedBottom).toBeLessThanOrEqual(m.lowerTop + 1);
 	}
+	// Обычный масштаб на 360: подписи зон читаются; корневой шрифт 125% на 360/390/412:
+	// цели касания не уже 44 px, счётчики целы, горизонтального переполнения нет.
+	await resizeViewport(page, { width: 360, height: 780 });
+	await expect(page.locator('[data-dock="todo"] .word')).toBeVisible();
+	await expect(page.locator('[data-dock="plan"] .word')).toBeVisible();
+	for (const width of [360, 390, 412]) {
+		await resizeViewport(page, { width, height: 800 });
+		await page.evaluate(() => {
+			document.documentElement.style.fontSize = '20px';
+		});
+		const ctxBox = await page.getByRole('button', { name: /^Контекст:/ }).boundingBox();
+		expect(ctxBox, `контекст при корневом 125% и ширине ${width}`).not.toBeNull();
+		expect(ctxBox!.width).toBeGreaterThanOrEqual(44);
+		expect(ctxBox!.height).toBeGreaterThanOrEqual(44);
+		await expect(page.locator('[data-dock="plan"]')).toContainText('168/206');
+		await expect(page.locator('[data-dock="todo"]')).toContainText('1/3');
+		const m = await measure(page);
+		expect(m.overflowX).toBeLessThanOrEqual(1);
+		if (width === 360) await shot(page, 'root125-360.png');
+		await page.evaluate(() => {
+			document.documentElement.style.fontSize = '';
+		});
+	}
+
 	// Светлая тема тем же путём, что на телефоне владельца.
 	await page.locator('.chat-header').getByRole('button', { name: 'Меню сессии' }).click();
 	await page.getByRole('menuitem', { name: /Светлая тема|Тёмная тема/ }).click();
