@@ -302,6 +302,181 @@ async fn run_finish_without_window_stores_unknown_window_and_zero_keeps_progress
     Ok(())
 }
 
+async fn set_harness(pool: &PgPool, r: &Run, harness: &str) {
+    sqlx::query("update conversations set harness=$2 where id=$1")
+        .bind(r.seed.conversation_id)
+        .bind(harness)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn live_context(pool: &PgPool, r: &Run) -> (Option<i64>, Option<i64>) {
+    sqlx::query_as("select context_tokens,context_window_tokens from executions where id=$1")
+        .bind(r.execution.execution_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn progress(r: &Run, tokens: u64, window: u64) -> Body {
+    Body::ContextProgress(ContextProgress {
+        execution_id: r.execution.execution_id.to_string(),
+        generation: r.execution.generation as u64,
+        context_tokens: tokens,
+        context_window_tokens: window,
+    })
+}
+
+fn main_block(model: &str) -> Body {
+    let Body::BlockStarted(mut fact) = started(Uuid::now_v7(), "text") else {
+        unreachable!()
+    };
+    fact.agent = "main".into();
+    fact.model = model.into();
+    Body::BlockStarted(fact)
+}
+
+// Claude живой прогресс окна не присылает (0): после финальной пары того же исполнения
+// знаменатель прежнего хода сохраняется, и в образце после сжатия тоже.
+#[tokio::test]
+async fn claude_progress_without_window_keeps_the_final_window() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut r = Run::new(&pool).await;
+    set_harness(&pool, &r, "claude_code").await;
+    let i = r.input(&pool).await;
+    let ms = Utc::now().timestamp_millis();
+    r.send(vec![accepted(i.command_id, ms)]).await;
+    r.send(vec![main_block("claude-opus-4-1")]).await;
+    let Body::RunFinished(mut first) = finished(&r, i.command_id, ms + 1000) else {
+        unreachable!()
+    };
+    first.context_tokens = 180_000;
+    first.context_window_tokens = 1_000_000;
+    r.send(vec![Body::RunFinished(first.clone())]).await;
+    assert_eq!(
+        live_context(&pool, &r).await,
+        (Some(180_000), Some(1_000_000))
+    );
+    r.send(vec![progress(&r, 190_000, 0)]).await;
+    assert_eq!(
+        live_context(&pool, &r).await,
+        (Some(190_000), Some(1_000_000)),
+        "ordinary Claude live progress keeps the known window"
+    );
+    let compact = Body::CompactionEvent(CompactionEvent {
+        id: Uuid::now_v7().to_string(),
+        execution_id: r.execution.execution_id.to_string(),
+        generation: r.execution.generation as u64,
+        started: false,
+        manual: true,
+        ok: true,
+        pre_tokens: 190_000,
+    });
+    r.send(vec![compact, progress(&r, 50_000, 0)]).await;
+    assert_eq!(
+        live_context(&pool, &r).await,
+        (Some(50_000), Some(1_000_000)),
+        "post-compaction Claude sample keeps the known window"
+    );
+    Ok(())
+}
+
+// Доказанная смена модели внутри исполнения гасит знаменатель прежней модели;
+// новая финальная пара задаёт новый, и прогресс снова его сохраняет.
+#[tokio::test]
+async fn claude_progress_after_a_proven_switch_drops_the_window() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut r = Run::new(&pool).await;
+    set_harness(&pool, &r, "claude_code").await;
+    let i = r.input(&pool).await;
+    let ms = Utc::now().timestamp_millis();
+    r.send(vec![accepted(i.command_id, ms)]).await;
+    r.send(vec![main_block("claude-opus-4-1")]).await;
+    let Body::RunFinished(mut first) = finished(&r, i.command_id, ms + 1000) else {
+        unreachable!()
+    };
+    first.context_tokens = 180_000;
+    first.context_window_tokens = 1_000_000;
+    r.send(vec![Body::RunFinished(first.clone())]).await;
+    r.send(vec![progress(&r, 190_000, 0)]).await;
+    assert_eq!(
+        live_context(&pool, &r).await,
+        (Some(190_000), Some(1_000_000))
+    );
+    r.send(vec![main_block("claude-sonnet-4-5")]).await;
+    r.send(vec![progress(&r, 195_000, 0)]).await;
+    assert_eq!(
+        live_context(&pool, &r).await,
+        (Some(195_000), None),
+        "a proven switch drops the previous model's window"
+    );
+    let mut adopted = first;
+    adopted.adopted = true;
+    adopted.context_tokens = 195_000;
+    adopted.context_window_tokens = 200_000;
+    r.send(vec![Body::RunFinished(adopted)]).await;
+    r.send(vec![progress(&r, 196_000, 0)]).await;
+    assert_eq!(
+        live_context(&pool, &r).await,
+        (Some(196_000), Some(200_000)),
+        "the new final pair becomes the kept denominator"
+    );
+    Ok(())
+}
+
+// Финальное измерение — не прогресс: даже у Claude токены без окна гасят прежнее окно.
+#[tokio::test]
+async fn claude_final_without_window_drops_the_previous_window() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut r = Run::new(&pool).await;
+    set_harness(&pool, &r, "claude_code").await;
+    let i = r.input(&pool).await;
+    let ms = Utc::now().timestamp_millis();
+    r.send(vec![accepted(i.command_id, ms)]).await;
+    let Body::RunFinished(mut first) = finished(&r, i.command_id, ms + 1000) else {
+        unreachable!()
+    };
+    first.context_tokens = 180_000;
+    first.context_window_tokens = 1_000_000;
+    r.send(vec![Body::RunFinished(first.clone())]).await;
+    let mut adopted = first;
+    adopted.adopted = true;
+    adopted.context_tokens = 190_000;
+    adopted.context_window_tokens = 0;
+    r.send(vec![Body::RunFinished(adopted)]).await;
+    assert_eq!(
+        live_context(&pool, &r).await,
+        (Some(190_000), None),
+        "a final measurement never reuses the previous window"
+    );
+    Ok(())
+}
+
+// Codex называет окно в живом прогрессе сам: его отсутствие — неизвестное окно, и в
+// прогрессе, и в финальном измерении прежнее окно не сохраняется.
+#[tokio::test]
+async fn codex_progress_and_final_without_window_drop_the_window() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut r = Run::new(&pool).await;
+    set_harness(&pool, &r, "codex").await;
+    let i = r.input(&pool).await;
+    let ms = Utc::now().timestamp_millis();
+    r.send(vec![accepted(i.command_id, ms)]).await;
+    r.send(vec![progress(&r, 180_000, 200_000)]).await;
+    r.send(vec![progress(&r, 50_000, 0)]).await;
+    assert_eq!(live_context(&pool, &r).await, (Some(50_000), None));
+    r.send(vec![progress(&r, 180_000, 200_000)]).await;
+    let Body::RunFinished(mut first) = finished(&r, i.command_id, ms + 1000) else {
+        unreachable!()
+    };
+    first.context_tokens = 60_000;
+    first.context_window_tokens = 0;
+    r.send(vec![Body::RunFinished(first)]).await;
+    assert_eq!(live_context(&pool, &r).await, (Some(60_000), None));
+    Ok(())
+}
+
 #[tokio::test]
 async fn review_fix_agent_metadata_is_truncated_at_char_boundaries() {
     let pool = canterlot_hub::testkit::db().await;
