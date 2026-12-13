@@ -282,7 +282,7 @@ impl World {
         if has(cmd, &["exec", "-T", "hub"]) && has(cmd, &["probe"]) {
             return match self.hub.clone() {
                 None => Some(Output::failed(2, "")),
-                Some(version) if version == NEW && self.fail.contains("candidate") => {
+                Some(version) if version != OLD && self.fail.contains("candidate") => {
                     self.events.push(format!("probe not ready {version}"));
                     Some(Output {
                         status: 1,

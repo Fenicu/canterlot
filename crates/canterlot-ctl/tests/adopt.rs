@@ -2250,6 +2250,12 @@ async fn an_edited_compose_during_a_resumed_fence_is_ambiguous() {
 #[tokio::test]
 async fn an_unmarked_no_notify_record_with_edited_compose_is_refused_before_the_window() {
     let fx = Fixture::new();
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "\n[notify.gotify]\nurl = \"https://gotify.example.com\"\ntoken_file = \"gotify.token\"\n",
+        "",
+    );
+    fs::write(&config, text).unwrap();
     fx.run(AdoptPhase::Prepare).await;
     make_unmarked_no_notify(&fx);
     let compose = fx.layout.compose_dir().join("compose.yaml");

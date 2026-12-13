@@ -933,11 +933,11 @@ async fn an_edit_after_the_hub_stopped_stops_the_dump_on_resume() {
     let CtlError::Ambiguous(rec) = err else {
         panic!("expected an ambiguous record, got {err}");
     };
-    assert_eq!(rec.phase, "dump");
     assert!(rec.result.is_none());
-    assert!(web::maintenance_flag(&fx.layout).exists());
     assert_eq!(fx.count("stop hub"), stops, "no second stop");
     assert_eq!(fx.count("pg_dump"), dumps, "no dump on resume");
+    assert_eq!(rec.phase, "dump");
+    assert!(web::maintenance_flag(&fx.layout).exists());
     assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
 }
 
