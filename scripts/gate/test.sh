@@ -11,10 +11,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 # фикстуры: этот сьют гоняет локальный гейт под подменами, и утекшая метка
 # контейнера (CANTERLOT_GATE_CONTAINER) или аренды подавила бы шаги, которые
 # случай ожидает включёнными (например, сборку выпуска за fake docker), а
-# утекшая CANTERLOT_NO_LEASE — проверки классификации аренды. Метки ставит
-# только явное окружение конкретного случая ниже.
+# утекшая CANTERLOT_NO_LEASE — проверки классификации аренды. Утекший
+# CANTERLOT_GATE_TMPDIR (контейнер ставит его в /tmp намеренно) заменил бы
+# выбор каталога в памяти, который проверяет отдельный случай ниже. Метки и
+# значения ставит только явное окружение конкретного случая ниже.
 unset CANTERLOT_GATE_CONTAINER CANTERLOT_FAST_CONTAINER CANTERLOT_NO_LEASE \
-    CANTERLOT_LEASE_HELD CANTERLOT_LEASE_BUDGET
+    CANTERLOT_LEASE_HELD CANTERLOT_LEASE_BUDGET CANTERLOT_GATE_TMPDIR
 
 gate=scripts/gate-remote.sh
 # Литеральный путь: тест удаляет только свой каталог и только с меткой.
