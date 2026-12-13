@@ -29,6 +29,9 @@ message ControlToSupervisor {
     // Защищённый ввод. Сейчас не поддерживается: сопровождение сообщение
     // игнорирует, без передачи, подтверждения и распаковки в прежний конверт.
     GuardedInput guarded_input = 17;
+    // Только при согласованной возможности session_catalog_codex_v1: тот же запрос,
+    // что пришёл хабу по управляющему каналу, в том же виде.
+    canterlot.worker.v1.RequestSessionCatalog request_session_catalog = 18;
   }
 }
 
@@ -60,6 +63,9 @@ message SupervisorToControl {
     AgentCall agent_call = 9;
     ShareUpload share_upload = 10;
     ShareCancel share_cancel = 11;
+    // Только при согласованной возможности session_catalog_codex_v1: тот же ответ,
+    // что уйдёт хабу по управляющему каналу, в том же виде.
+    canterlot.worker.v1.SessionCatalogReply session_catalog = 12;
   }
 }
 

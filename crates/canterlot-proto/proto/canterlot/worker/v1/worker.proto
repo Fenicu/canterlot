@@ -149,7 +149,53 @@ message ControlUp {
     // Только при согласованной возможности opencode_login_v1: состояние входа в OpenCode.
     // Непостоянное сообщение: в журнал не пишется, адрес и код живут только в нём.
     OpenCodeLoginState opencode_login = 26;
+    // Только при согласованной возможности session_catalog_codex_v1: ответ на
+    // `RequestSessionCatalog`. Непостоянное сообщение: в журнал не пишется,
+    // повтор после переподключения не делается.
+    SessionCatalogReply session_catalog = 27;
   }
+}
+
+// Запрос каталога активного исполнения. Идентификаторы чеканит хаб и сверяет
+// на ответе; клиент имя харнесса выставляет из записи исполнения, а путь,
+// имя навыка и исходный источник сюда не попадают никогда.
+message RequestSessionCatalog {
+  string request_id = 1;
+  string conversation_id = 2;
+  string execution_id = 3;
+  uint64 execution_generation = 4;
+  string harness = 5;
+}
+
+enum SessionCatalogStatus {
+  SESSION_CATALOG_STATUS_UNSPECIFIED = 0;
+  SESSION_CATALOG_STATUS_READY = 1;
+  SESSION_CATALOG_STATUS_UNAVAILABLE = 2;
+  SESSION_CATALOG_STATUS_BUSY = 3;
+}
+
+enum SessionCatalogEntryKind {
+  SESSION_CATALOG_ENTRY_KIND_UNSPECIFIED = 0;
+  SESSION_CATALOG_ENTRY_KIND_CODEX_PROJECT_SKILL = 1;
+}
+
+// Одна строка каталога: непрозрачный ключ выбора, вид и имя навыка. Пути,
+// родной id треда, метаданные источника и ключи сюда не попадают.
+message SessionCatalogEntry {
+  string selection_id = 1;
+  SessionCatalogEntryKind kind = 2;
+  string name = 3;
+}
+
+// Ответ на `RequestSessionCatalog`: запрос повторяется целиком для сверки
+// привязки. `snapshot_id` и `selection_id` чеканит живой супервизор; сами по
+// себе правами не являются. Готовый пустой список — достоверно пусто и всё
+// равно требует `snapshot_id`; у `unavailable` и `busy` снимка и строк нет.
+message SessionCatalogReply {
+  RequestSessionCatalog request = 1;
+  SessionCatalogStatus status = 2;
+  string snapshot_id = 3;
+  repeated SessionCatalogEntry entries = 4;
 }
 
 // Какие модели OpenCode попадают в каталог машины; смысл полей тот же, что у ключей
@@ -389,6 +435,10 @@ message ControlDown {
     RequestOpenCodeLogin request_opencode_login = 24;
     // Только при согласованной возможности opencode_login_v1: отменить идущую попытку.
     CancelOpenCodeLogin cancel_opencode_login = 25;
+    // Только при согласованной возможности session_catalog_codex_v1: запрос каталога
+    // активного исполнения. Не `Command`: в outbox и журнал не попадает и после
+    // переподключения не повторяется.
+    RequestSessionCatalog request_session_catalog = 26;
   }
 }
 

@@ -3471,6 +3471,9 @@ impl Worker {
                                 tracing::debug!(seq = ack.seq, "heartbeat acknowledged");
                             }
                         }
+                        // Каталог исполнения пока никем не согласован: запрос
+                        // игнорируется, а не роняет управляющий канал.
+                        Some(control_down::Msg::RequestSessionCatalog(_)) => {}
                         _ => return Err(WorkerError::Protocol),
                     }
                 }

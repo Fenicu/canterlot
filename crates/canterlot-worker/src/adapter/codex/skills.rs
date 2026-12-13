@@ -294,34 +294,10 @@ fn tier_name_ok(name: &str) -> bool {
 }
 
 /// Строгая подпись кандидата: одна визуально однозначная компонента пути.
+/// Правило общее с приёмником каталога исполнения на хабе, чтобы проекция
+/// и получатель не разошлись в допустимых именах.
 fn strict_name_ok(name: &str) -> bool {
-    if !tier_name_ok(name) || name.contains("..") {
-        return false;
-    }
-    let first = name.chars().next().is_some_and(char::is_alphanumeric);
-    let last = name.chars().last().is_some_and(char::is_alphanumeric);
-    first
-        && last
-        && name.chars().all(|ch| {
-            (ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.')) && !visually_unsafe(ch)
-        })
-}
-
-fn visually_unsafe(ch: char) -> bool {
-    let code = ch as u32;
-    matches!(code,
-        0x00AD
-        | 0x0300..=0x036F
-        | 0x0483..=0x0489
-        | 0x200B..=0x200F
-        | 0x202A..=0x202E
-        | 0x2060..=0x2064
-        | 0x20D0..=0x20F0
-        | 0xFE00..=0xFE0F
-        | 0xFEFF
-        | 0xFFF9..=0xFFFB
-        | 0xFDD0..=0xFDEF)
-        || (code & 0xFFFE) == 0xFFFE
+    canterlot_proto::limits::valid_session_catalog_name(name)
 }
 
 /// Каталог строго под дескриптором родителя, без перехода по ссылке.
@@ -918,6 +894,13 @@ mod tests {
             "trailing-",
             "double..dot",
             "\u{202e}reversed",
+            "a\u{3164}b",
+            "a\u{115f}b",
+            "a\u{1160}b",
+            "a\u{ffa0}b",
+            "a\u{17b4}b",
+            "a\u{17b5}b",
+            "\u{3164}",
         ] {
             let mut row = repo_row(dir.path(), "placeholder");
             row["name"] = json!(name);

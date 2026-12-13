@@ -269,6 +269,10 @@ impl WorkerControl for HubGrpc {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_SCHEDULE_PRECHECK_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_precheck(machine_id, connection_id, reply);
                             }
+                            Some(control_up::Msg::SessionCatalog(reply)) => {
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_SESSION_CATALOG_CODEX_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                state.registry.finish_session_catalog(machine_id, connection_id, reply);
+                            }
                             Some(control_up::Msg::OwnerOverview(reply)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OWNER_INSTRUCTIONS_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_owner_overview(machine_id, reply);
