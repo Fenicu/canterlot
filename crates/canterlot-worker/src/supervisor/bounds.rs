@@ -3,7 +3,7 @@
 
 use canterlot_proto::{
     limits::MAX_EVENT_BATCH_BYTES,
-    worker::v1::{AdapterDiagnostic, BackgroundTask, TodoItem, record_body::Body},
+    worker::v1::{AdapterDiagnostic, BackgroundTask, ResolvedForkCut, TodoItem, record_body::Body},
 };
 use prost::Message;
 use serde_json::Value;
@@ -32,8 +32,32 @@ const SUMMARY_BYTES: usize = 4096;
 /// Шаги ужатия: длина строки в байтах и число элементов контейнера.
 const STEPS: [(usize, usize); 4] = [(32_768, usize::MAX), (4_096, 1_024), (512, 128), (128, 16)];
 
+/// Поздняя точка приходит из CLI и хранится в индексируемых полях: её идентификаторы
+/// не подрезаются, а целиком отбрасываются, если не годятся.
+const MAX_FORK_CUT_ID_BYTES: usize = 1024;
+
 fn clip(text: &mut String, limit: usize) {
     text.truncate(text.floor_char_boundary(limit));
+}
+
+/// Пригодна ли необязательная привязка для журнала. Чужой харнесс, NUL, пустой или
+/// переросший предел идентификатор и номер попытки вне i32 — это отсутствие привязки.
+fn valid_late_cut(resolved: &ResolvedForkCut) -> bool {
+    let Some(cut) = &resolved.cut else {
+        return false;
+    };
+    if !matches!(cut.harness.as_str(), "pi" | "opencode") {
+        return false;
+    }
+    let valid_id = |value: &str| {
+        !value.is_empty() && value.len() <= MAX_FORK_CUT_ID_BYTES && !value.contains('\0')
+    };
+    valid_id(&cut.execution_id)
+        && Uuid::parse_str(&cut.execution_id).is_ok()
+        && valid_id(&cut.native_session_id)
+        && valid_id(&cut.cut)
+        && resolved.dispatch_attempt > 0
+        && i32::try_from(resolved.dispatch_attempt).is_ok()
 }
 
 /// Запись, которую можно журналировать: длинные метаданные подрезаны, а всё,
@@ -56,10 +80,25 @@ pub(super) fn bounded_record(execution_id: Uuid, mut body: Body) -> Body {
                 clip(&mut usage.agent, NAME_BYTES);
                 clip(&mut usage.model, NAME_BYTES);
             }
+            if f.resolved_fork_cut
+                .as_ref()
+                .is_some_and(|cut| !valid_late_cut(cut))
+            {
+                f.resolved_fork_cut = None;
+            }
         }
         _ => {}
     }
     if body.encoded_len() <= MAX_RECORD_BYTES {
+        return body;
+    }
+    // Необязательная привязка — первое, что отбрасывается: валидный финал, его расход и
+    // освобождение очереди важнее точки. Идентификаторы при этом не усекаются.
+    let dropped = match &mut body {
+        Body::RunFinished(f) => f.resolved_fork_cut.take().is_some(),
+        _ => false,
+    };
+    if dropped && body.encoded_len() <= MAX_RECORD_BYTES {
         return body;
     }
     tracing::warn!(kind = "record_too_large", "oversized record replaced");
@@ -164,7 +203,7 @@ mod tests {
     use crate::adapter::valid_decision;
     use canterlot_proto::{
         requests::{AnswerValue, DecisionPayload},
-        worker::v1::{BlockStarted, RequestClosed},
+        worker::v1::{BlockStarted, ForkCut, RequestClosed, ResolvedForkCut, RunEnd, RunFinished},
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -361,5 +400,127 @@ mod tests {
     #[test]
     fn payload_that_is_not_an_object_gets_no_preview() {
         assert_eq!(bounded_json("permission", json!("щ".repeat(300_000))), None);
+    }
+
+    fn late_cut(cut: &str, attempt: u32) -> ResolvedForkCut {
+        ResolvedForkCut {
+            cut: Some(ForkCut {
+                harness: "opencode".into(),
+                execution_id: Uuid::now_v7().to_string(),
+                native_session_id: "native-session".into(),
+                cut: cut.into(),
+            }),
+            dispatch_attempt: attempt,
+        }
+    }
+
+    fn late_finish(cut: Option<ResolvedForkCut>, fill: usize) -> Body {
+        Body::RunFinished(RunFinished {
+            execution_id: Uuid::now_v7().to_string(),
+            input_command_id: Uuid::now_v7().to_string(),
+            end: RunEnd::Completed as i32,
+            error_category: "о".repeat(fill),
+            resolved_fork_cut: cut,
+            ..Default::default()
+        })
+    }
+
+    fn kept_cut(body: Body) -> Option<String> {
+        let Body::RunFinished(fact) = body else {
+            panic!("a late cut must not cost the finish: {body:?}");
+        };
+        assert_eq!(fact.end, RunEnd::Completed as i32);
+        fact.resolved_fork_cut
+            .and_then(|resolved| resolved.cut)
+            .map(|cut| cut.cut)
+    }
+
+    #[test]
+    fn a_valid_late_cut_survives_untouched() {
+        assert_eq!(
+            kept_cut(bounded_record(
+                Uuid::now_v7(),
+                late_finish(Some(late_cut("cut-1", 1)), 0)
+            )),
+            Some("cut-1".into())
+        );
+    }
+
+    #[test]
+    fn an_invalid_late_cut_is_dropped_without_touching_the_finish() {
+        let mut unknown_harness = late_cut("cut", 1);
+        unknown_harness.cut.as_mut().unwrap().harness = "synthetic".into();
+        let mut legacy_claude = late_cut("cut", 1);
+        legacy_claude.cut.as_mut().unwrap().harness = "claude_code".into();
+        let mut legacy_codex = late_cut("cut", 1);
+        legacy_codex.cut.as_mut().unwrap().harness = "codex".into();
+        let mut nul_harness = late_cut("cut", 1);
+        nul_harness.cut.as_mut().unwrap().harness = "open\0code".into();
+        let mut nul_native = late_cut("cut", 1);
+        nul_native.cut.as_mut().unwrap().native_session_id = "native\0".into();
+        let mut nul_cut = late_cut("cut", 1);
+        nul_cut.cut.as_mut().unwrap().cut = "cut\0tail".into();
+        let mut empty_native = late_cut("cut", 1);
+        empty_native.cut.as_mut().unwrap().native_session_id.clear();
+        let mut broken_execution = late_cut("cut", 1);
+        broken_execution.cut.as_mut().unwrap().execution_id = "not-a-uuid".into();
+        let mut oversized = late_cut("cut", 1);
+        oversized.cut.as_mut().unwrap().cut = "x".repeat(MAX_REQUEST_ID_BYTES + 1);
+        let cases = [
+            late_cut("", 1),
+            late_cut("cut", 0),
+            late_cut("cut", u32::MAX),
+            unknown_harness,
+            legacy_claude,
+            legacy_codex,
+            nul_harness,
+            nul_native,
+            nul_cut,
+            empty_native,
+            broken_execution,
+            oversized,
+        ];
+        for cut in cases {
+            let body = bounded_record(Uuid::now_v7(), late_finish(Some(cut.clone()), 0));
+            assert_eq!(kept_cut(body), None, "accepted {cut:?}");
+        }
+    }
+
+    /// Привязка, которая не помещается целиком, отбрасывается до замены финала диагностикой.
+    #[test]
+    fn an_oversized_late_cut_is_dropped_and_the_finish_is_measured_again() {
+        let fits = |fill: usize| late_finish(Some(late_cut("cut", 1)), fill).encoded_len();
+        let mut lo = 0usize;
+        let mut hi = MAX_RECORD_BYTES;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if fits(mid) <= MAX_RECORD_BYTES {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let body = bounded_record(Uuid::now_v7(), late_finish(Some(late_cut("cut", 1)), lo));
+        assert_eq!(kept_cut(body), Some("cut".into()));
+        let body = bounded_record(
+            Uuid::now_v7(),
+            late_finish(Some(late_cut("cut", 1)), lo + 1),
+        );
+        assert_eq!(
+            kept_cut(body),
+            None,
+            "the whole cut is dropped to keep the finish"
+        );
+    }
+
+    #[test]
+    fn a_finish_that_does_not_fit_without_the_cut_is_still_replaced_by_a_diagnostic() {
+        let id = Uuid::now_v7();
+        let body = bounded_record(id, late_finish(Some(late_cut("cut", 1)), MAX_RECORD_BYTES));
+        let Body::AdapterDiagnostic(stub) = body else {
+            panic!("no room even for the finish alone: {body:?}");
+        };
+        assert_eq!(stub.event_type, "record_too_large");
+        assert_eq!(stub.execution_id, id.to_string());
     }
 }

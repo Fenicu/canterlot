@@ -2333,5 +2333,164 @@ async fn native_branch_table() {
         deleting_the_source_keeps_an_unconfirmed_start_native,
         deleting_the_source_keeps_an_accepted_child_native,
         record_fork_cut_in_tx_checks,
+        a_legacy_claude_cut_repeat_keeps_the_first_and_does_not_poison,
+        a_conflicted_cut_flips_a_pending_start_to_text,
+        a_claimed_start_keeps_its_recipe_after_a_cut_conflict,
     );
+}
+
+/// Старый путь `InputAccepted` у Claude/Codex не получил конфликтной семантики: повторная
+/// точка не даёт ни новой строки, ни признака недостоверности, первая остаётся.
+async fn a_legacy_claude_cut_repeat_keeps_the_first_and_does_not_poison(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (command, attempt): (Uuid, i32) = sqlx::query_as(
+        "select c.id,c.dispatch_attempt from commands c join inputs i on i.command_id=c.id
+          where i.id=$1",
+    )
+    .bind(n.input)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update commands c set execution_id=$2
+           from inputs i where i.id=$1 and c.id=i.command_id",
+    )
+    .bind(n.input)
+    .bind(n.execution)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    let record = |fact: InputAccepted| {
+        let pool = n.f.pool.clone();
+        let machine = n.f.machine;
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            canterlot_hub::ingest::record_fork_cut_in_tx(&mut tx, machine, &fact)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    let stored = |pool: PgPool, input: Uuid| async move {
+        sqlx::query_as::<_, (String, bool)>(
+            "select cut,conflicted from input_fork_cuts where input_id=$1",
+        )
+        .bind(input)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Другая допустимая точка того же ввода не переписывает первую и не ставит конфликт.
+    record(cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        "another-cut",
+    ))
+    .await;
+    assert_eq!(stored(n.f.pool.clone(), n.input).await, (CUT.into(), false));
+
+    // Невалидная попытка и повтор исходной точки тоже ничего не меняют.
+    record(cut_fact(
+        command,
+        attempt + 1,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        "third-cut",
+    ))
+    .await;
+    record(cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        CUT,
+    ))
+    .await;
+    assert_eq!(stored(n.f.pool.clone(), n.input).await, (CUT.into(), false));
+
+    // Прежний путь не получил нового предела в 1024 байта.
+    sqlx::query("delete from input_fork_cuts where input_id=$1")
+        .bind(n.input)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    let long = "х".repeat(2048);
+    record(cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        &long,
+    ))
+    .await;
+    assert_eq!(stored(n.f.pool.clone(), n.input).await, (long, false));
+
+    // Для решения о ветке точка по-прежнему нативная.
+    let preview = n.preview(n.input, "claude_code", NATIVE_MODEL).await;
+    assert_eq!(preview["start_path"], "native");
+    assert_eq!(preview["start_reason"], Value::Null);
+}
+
+/// Перепроверка перед свежей выдачей видит конфликт как отсутствие точки и переводит
+/// ещё не ушедший старт в текст.
+async fn a_conflicted_cut_flips_a_pending_start_to_text(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, _) = n.branched("продолжай").await;
+    let (command, _, _) = n.start_command(branch).await;
+    let row: CommandRow = sqlx::query_as("select * from commands where id=$1")
+        .bind(command)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update input_fork_cuts set conflicted=true where input_id=$1")
+        .bind(n.input)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    let claim = claim_for_send_with_capabilities(&n.f.pool, &row, &claude_caps())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(claim.newly_claimed);
+    assert!(claim.row.payload.get("fork_recipe").is_none());
+    assert_eq!(n.path(branch).await, ("text".into(), "no_cut_point".into()));
+}
+
+/// Уже выданный рецепт не заменяется задним числом: конфликт точки виден только свежей
+/// выдаче, а захваченный старт живёт с тем, что воркер мог уже применить.
+async fn a_claimed_start_keeps_its_recipe_after_a_cut_conflict(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, _) = n.branched("продолжай").await;
+    let (command, attempt, _) = n.start_command(branch).await;
+    let row: CommandRow = sqlx::query_as("select * from commands where id=$1")
+        .bind(command)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    let first = claim_for_send_with_capabilities(&n.f.pool, &row, &claude_caps())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.newly_claimed);
+    assert_eq!(first.row.payload["fork_recipe"]["cut"], CUT);
+    sqlx::query("update input_fork_cuts set conflicted=true where input_id=$1")
+        .bind(n.input)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    let again = claim_for_send_with_capabilities(&n.f.pool, &row, &claude_caps())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!again.newly_claimed);
+    assert_eq!(again.row.payload["fork_recipe"]["cut"], CUT);
+    assert_eq!(again.row.dispatch_attempt, attempt);
+    assert_eq!(n.path(branch).await.0, "native");
 }
