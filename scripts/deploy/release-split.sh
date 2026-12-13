@@ -89,7 +89,8 @@ split_require_mode() {
     [[ $(state_get mode) == split && $(state_get format) == 2 ]] \
         || split_refuse "the saved state $STATE is not a split release state; start with prebuild"
     local key missing=()
-    for key in version tag sha backend preparation_id origin_url dist_root gate_sha256; do
+    for key in version tag sha backend preparation_id gate_sha256 dist_root \
+        origin_fetch_fingerprint origin_push_fingerprint github_repo registry mirror_registry site_origin; do
         [[ -n $(state_get "$key") ]] || missing+=("$key")
     done
     ((${#missing[@]} == 0)) \
@@ -101,12 +102,32 @@ split_require_mode() {
     [[ -z $dup ]] || split_refuse "the split state repeats keys ($(printf '%s' "$dup" | tr '\n' ' ')); it is not trusted"
 }
 
+# Эффективные fetch- и push-адреса origin пиннятся отпечатком, а не сырым URL:
+# URL может содержать секрет и не должен попадать в состояние или лог. Несколько
+# различных pushurl — неожиданная раскладка, её не угадываем.
+split_origin_fingerprints() {
+    local -a fetch=() push=()
+    local one
+    mapfile -t fetch < <(git remote get-url --all origin 2>/dev/null) || true
+    mapfile -t push < <(git remote get-url --push --all origin 2>/dev/null) || true
+    ((${#fetch[@]})) || split_refuse "origin has no fetch URL"
+    ((${#push[@]})) || split_refuse "origin has no push URL"
+    mapfile -t fetch < <(printf '%s\n' "${fetch[@]}" | LC_ALL=C sort -u)
+    mapfile -t push < <(printf '%s\n' "${push[@]}" | LC_ALL=C sort -u)
+    ((${#fetch[@]} == 1)) || split_refuse "origin has more than one distinct fetch URL; the remote layout is not trusted"
+    ((${#push[@]} == 1)) || split_refuse "origin has more than one distinct push URL; the remote layout is not trusted"
+    one=$(printf '%s' "${fetch[0]}" | sha256sum | cut -d' ' -f1)
+    printf 'fetch=%s\n' "$one"
+    one=$(printf '%s' "${push[0]}" | sha256sum | cut -d' ' -f1)
+    printf 'push=%s\n' "$one"
+}
+
 # Каждый вход раздельного пути проверяет исходный чекаут, а не только HEAD:
 # первичная копия, main, чистое дерево, точный SHA, неизменный origin и backend.
 # detect_backend сам отказывает через split_refuse, потому что refuse() в раздельном
 # режиме направлен сюда.
 split_check_checkout() {
-    local abs common top branch head origin dirty
+    local abs common top branch head dirty
     abs=$(git rev-parse --absolute-git-dir 2>/dev/null) || split_refuse "cannot read the git directory"
     common=$(cd "$(git rev-parse --git-common-dir)" 2>/dev/null && pwd) || split_refuse "cannot read the common git directory"
     [[ $abs == "$common" ]] || split_refuse "run from the primary checkout, not from a linked worktree"
@@ -119,9 +140,14 @@ split_check_checkout() {
     [[ $head == "$SHA" ]] || split_refuse "HEAD moved from the pinned $SHA to $head"
     dirty=$(git status --porcelain --untracked-files=all) || split_refuse "cannot read the worktree status"
     [[ -z $dirty ]] || split_refuse "the worktree is dirty; the split release needs the exact commit"
-    origin=$(git remote get-url origin 2>/dev/null) || split_refuse "no origin remote"
-    [[ $origin == "$(state_get origin_url)" ]] \
-        || split_refuse "origin is $origin, not the pinned $(state_get origin_url)"
+    local fetch_fp push_fp pins
+    pins=$(split_origin_fingerprints) || split_refuse "cannot read the origin destinations"
+    fetch_fp=$(sed -n 's/^fetch=//p' <<<"$pins")
+    push_fp=$(sed -n 's/^push=//p' <<<"$pins")
+    [[ $fetch_fp == "$(state_get origin_fetch_fingerprint)" ]] \
+        || split_refuse "the origin fetch destination changed from the pinned fingerprint"
+    [[ $push_fp == "$(state_get origin_push_fingerprint)" ]] \
+        || split_refuse "the origin push destination changed from the pinned fingerprint"
     split_check_gate
     detect_backend
     [[ $BACKEND == installer ]] \
@@ -152,7 +178,13 @@ split_check_registry_login() {
 }
 
 split_check_publication() {
-    local key value
+    local strict=${1:-} key value
+    if [[ $strict == strict ]]; then
+        for key in github_repo registry mirror_registry site_origin; do
+            [[ -n $(state_get "$key") ]] \
+                || split_refuse "the publication pin $key is missing from the split state; repeat the preparation"
+        done
+    fi
     [[ -n $GITHUB_REPO ]] || split_refuse "CANTERLOT_GITHUB_REPO is empty: publication destinations are not pinned"
     [[ -s $FORGEJO_TOKEN_PATH ]] || split_refuse "no Forgejo token file $FORGEJO_TOKEN_PATH"
     [[ $SITE_ORIGIN_EFF =~ ^https://[^/[:space:]]+$ ]] || split_refuse "effective SITE_ORIGIN is not an https origin"
@@ -185,6 +217,8 @@ split_check_gate() {
     [[ -f $file ]] || split_refuse "no gate attestation for $SHA ($file): run scripts/gate.sh"
     while IFS='=' read -r key value; do
         [[ -n $key ]] || continue
+        # summary и flaky — неавторитетные повторяемые строки настоящего гейта.
+        case "$key" in summary | flaky) continue ;; esac
         [[ -z ${have[$key]:-} ]] || split_refuse "the gate attestation repeats the key $key"
         have[$key]=1
         case "$key" in
@@ -214,7 +248,7 @@ split_write_result() {
     [[ -n $ATTEMPT_RESULT ]] || return 1
     case "$status" in
         awaiting_compose) pending="run the compose matrix through job_run, then validate and stage; nothing is public" ;;
-        prepared) pending="owner word required: scripts/release.sh activate $VER (tag and versioned images are already public; the installation is not switched)" ;;
+        prepared) pending="owner word required: scripts/release.sh activate $VER (tag and versioned images are public; GitHub/Forgejo Release, latest and installation are not changed)" ;;
         done) pending="EXPECTED_LOGIN=<owner login> scripts/check-proxy.sh ${SITE_ORIGIN_EFF:-<origin>} --positive --installer (orchestrator); owner checklist (authenticated checks)" ;;
         *) pending="stopped: $reason" ;;
     esac
@@ -315,7 +349,7 @@ split_append_journal() {
         printf '\n### Left for the owner\n'
         case "$status" in
             awaiting_compose) printf -- '- run the compose matrix through job_run, then `validate` and `stage`\n' ;;
-            prepared) printf -- '- prepared only; no publication, no update. `activate` needs the owner word\n' ;;
+            prepared) printf -- '- prepared only: tag and versioned images are public; GitHub/Forgejo Release, latest and activation are not changed. `activate` needs the owner word\n' ;;
             done) printf -- '- pending: `EXPECTED_LOGIN=<owner login> scripts/check-proxy.sh %s --positive --installer`\n' "${SITE_ORIGIN_EFF:-<origin>}" ;;
             *) printf -- '- stopped: %s\n' "$reason" ;;
         esac
@@ -360,7 +394,7 @@ split_finish_record() {
             log "release AWAITING_COMPOSE: $VER ($SHA12) prepared privately; compose input $(state_get evidence_compose_input); published: no"
             ;;
         prepared)
-            log "release PREPARED: $VER ($SHA12) tagged, images and payload staged; nothing published or installed; owner word is required for activate"
+            log "release PREPARED: $VER ($SHA12): tag and versioned images are public; GitHub/Forgejo Release, latest and the installation are not changed; owner word is required for activate"
             ;;
         done)
             log "release PASS: $VER ($SHA12) activated and published; result $RESULT"
@@ -482,15 +516,20 @@ split_prebuild_preconditions() {
     done
     [[ -n $GITHUB_REPO ]] || split_refuse "CANTERLOT_GITHUB_REPO is empty"
     split_check_publication
-    local origin_url dist_root
+    local dist_root fetch_fp push_fp
     local -a pubpins=()
     while IFS='=' read -r key value; do pubpins+=("$key" "$value"); done < <(split_publication_pins)
-    origin_url=$(git remote get-url origin 2>/dev/null) || split_refuse "no origin remote"
+    pins=$(split_origin_fingerprints) || split_refuse "cannot read the origin destinations"
+    fetch_fp=$(sed -n 's/^fetch=//p' <<<"$pins")
+    push_fp=$(sed -n 's/^push=//p' <<<"$pins")
+    [[ $fetch_fp =~ ^[0-9a-f]{64}$ && $push_fp =~ ^[0-9a-f]{64}$ ]] \
+        || split_refuse "cannot fingerprint the origin destinations"
     dist_root=$(readlink -f "$DIST_ROOT") || split_refuse "cannot resolve CANTERLOT_DIST_ROOT=$DIST_ROOT"
     [[ $dist_root == /* && $dist_root != / ]] || split_refuse "CANTERLOT_DIST_ROOT is not a safe absolute directory"
     state_set_many format 2 mode split command prebuild version "$VER" tag "$TAG" sha "$head" \
         backend installer preparation_id "$PREPARE_ID" started_at "$STARTED_AT" previous_tag "$PREVIOUS_TAG" \
-        previous_version "${PREVIOUS_TAG#v}" gate_sha256 "$SPLIT_GATE_HASH" origin_url "$origin_url" \
+        previous_version "${PREVIOUS_TAG#v}" gate_sha256 "$SPLIT_GATE_HASH" \
+        origin_fetch_fingerprint "$fetch_fp" origin_push_fingerprint "$push_fp" \
         dist_root "$dist_root" "${pubpins[@]}" || split_refuse "cannot pin the split state $STATE"
     log "pinned split preparation $PREPARE_ID for $VER ($head), previous release $PREVIOUS_TAG; no tag, push or publication in prebuild"
 }
@@ -1007,12 +1046,16 @@ split_phase_tag() {
         return 0
     fi
     split_check_checkout
-    split_check_publication
+    split_check_publication strict
     split_check_gate
     file=$(split_ev tag-intent)
     if [[ ! -f $file ]]; then
         split_tag_local_absent
         split_tag_remote_absent
+    fi
+    if [[ -f $file ]] && [[ -z $(state_get tag_object) ]] \
+        && git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+        split_fail "a tag $TAG exists after the tag intent but its object was never pinned; review the tag by hand before retrying"
     fi
     split_tag_intent
     if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
@@ -1058,7 +1101,22 @@ split_phase_push() {
     split_phase_set push "done"
 }
 
+split_verify_scan_receipt() {
+    local receipt ids log
+    receipt=$(split_require scan) || exit 2
+    ids=$(split_require images_ids) || exit 2
+    log=$(state_get log_scan)
+    [[ -f $log && ! -L $log ]] || split_fail "the scan log is missing"
+    grep -qx "sha=$SHA" "$receipt" || split_fail "the scan receipt belongs to another commit"
+    grep -qx "version=$VER" "$receipt" || split_fail "the scan receipt belongs to another version"
+    [[ $(sed -n 's/^images_sha256=//p' "$receipt" | head -1) == "$(sha256sum "$ids" | cut -d' ' -f1)" ]] \
+        || split_fail "the scan receipt does not name the pinned image ids"
+    [[ $(sed -n 's/^log_sha256=//p' "$receipt" | head -1) == "$(sha256sum "$log" | cut -d' ' -f1)" ]] \
+        || split_fail "the scan log changed since its receipt"
+}
+
 split_phase_proof() {
+    split_verify_scan_receipt
     split_require images_ids >/dev/null
     split_require images_previous >/dev/null
     split_job_args
@@ -1069,6 +1127,32 @@ split_phase_proof() {
     verified_path=$(split_require verified) || exit 2
     split_check_summary "$verified_path" "$([[ -z $SPLIT_UPDATER_JOB ]] && echo all || echo split)"
     split_phase_set proof "done"
+}
+
+# До первого публичного шага посторонний dist-before-assets не должен обходить
+# проверку исходного inventory: backup обязан быть закреплённым оригиналом, а
+# src — либо отсутствовать, либо быть полным допустимым финалом. Иначе стоп.
+split_check_interrupted_assets() {
+    local src backup original
+    src="$DIST_ROOT/$SHA12"
+    backup=$(split_ev dist-before-assets)
+    [[ -e $backup || -L $backup ]] || return 1
+    [[ -d $backup && ! -L $backup ]] || split_fail "the private stage-assets backup is not a directory"
+    split_inventory "$backup" "$STATE_DIR/backup-recheck.sha256"
+    original=$(split_require dist_original) || exit 2
+    cmp -s "$STATE_DIR/backup-recheck.sha256" "$original" \
+        || split_fail "a stray private backup is not the pinned original dist"
+    if [[ -e $src || -L $src ]]; then
+        split_inventory "$src" "$STATE_DIR/src-recheck.sha256"
+        if cmp -s "$STATE_DIR/src-recheck.sha256" "$original"; then
+            split_fail "the original dist and its backup both exist; the layout is ambiguous"
+        fi
+        split_assert_stage_assets "$original" "$STATE_DIR/src-recheck.sha256" "$src"
+        log "the interrupted stage-assets destination is the complete allowlisted final dist"
+    else
+        log "only the pinned original backup exists; stage-assets will restore it"
+    fi
+    return 0
 }
 
 split_phase_recheck() {
@@ -1109,11 +1193,7 @@ split_phase_recheck() {
         || split_fail "the previous SHA256SUMS has no compose.updater.yaml entry"
     (cd "$out" && grep -E ' compose(\.updater)?\.yaml$' SHA256SUMS | sha256sum -c -) >>"$out/download.log" 2>&1 \
         || split_fail "the previous compose files do not verify against SHA256SUMS"
-    if [[ -e $(split_ev dist-before-assets) ]]; then
-        # Незаконченный обмен stage-assets: раскладку проверяет и восстанавливает
-        # сама фаза, не удаляя ни одну из копий.
-        log "a private stage-assets backup exists; the dist layout is checked by the stage-assets phase"
-    else
+    if ! split_check_interrupted_assets; then
         split_inventory "$DIST_ROOT/$SHA12" "$STATE_DIR/dist-recheck.sha256"
         if [[ $(split_phase stage-assets) == "done" ]]; then
             cmp -s "$STATE_DIR/dist-recheck.sha256" "$(split_require final_dist_inventory)" \
@@ -1137,6 +1217,7 @@ split_phase_recheck() {
         docker image inspect "$id" >/dev/null 2>&1 || split_fail "the previous image $name ($id) is no longer local"
     done < <(jq -r 'keys[] | select(. != "_updater")' "$prev")
     split_check_image_ids "$ids" candidate
+    split_verify_scan_receipt
     split_phase_set recheck "done"
 }
 
@@ -1151,22 +1232,64 @@ split_check_image_ids() {
 }
 
 
+# Обогащённый images.json обязан называть ровно проверенные id и записанные
+# digest каждого из пяти образов. Чужой или частичный файл не легитимизируется.
+split_verify_enriched_images() {
+    local file=$1 ids name id digest
+    [[ -f $file && ! -L $file ]] || split_fail "the enriched images file $file is missing or is a symlink"
+    ids=$(split_require images_ids) || exit 2
+    jq -e --slurpfile ids "$ids" '
+        (keys | sort) == ["hub", "speech", "updater", "web", "worker"] and
+        all(.[]; (.id | test("^sha256:[0-9a-f]{64}$")) and (.digest | test("^sha256:[0-9a-f]{64}$"))) and
+        all(to_entries[]; .value.id == $ids[0][.key].id)
+    ' "$file" >/dev/null || split_fail "the enriched images file does not match the checked image ids: $file"
+    for name in hub web worker speech updater; do
+        id=$(jq -r --arg n "$name" '.[$n].id' "$file")
+        digest=$(jq -r --arg n "$name" '.[$n].digest' "$file")
+        [[ $id == "$(state_get "image_${name}_id")" && $digest == "$(state_get "image_${name}_digest")" ]] \
+            || split_fail "the enriched image $name does not match the checked id and digest"
+    done
+}
+
+split_install_enriched_images() {
+    local tmp=$1 out
+    out=$(split_ev images.final.json)
+    split_verify_enriched_images "$tmp"
+    if [[ -e $out || -L $out ]]; then
+        cmp -s "$tmp" "$out" \
+            || split_fail "an existing enriched images file differs from the checked images; it is not replaced"
+        rm -f -- "$tmp"
+    else
+        ln "$tmp" "$out" 2>/dev/null || {
+            if [[ -f $out ]] && cmp -s "$tmp" "$out"; then
+                rm -f -- "$tmp"
+            else
+                split_fail "cannot install the enriched images file without clobbering"
+            fi
+        }
+        rm -f -- "$tmp" 2>/dev/null || true
+    fi
+    split_verify_enriched_images "$out"
+}
+
 split_phase_push_images() {
-    local out
+    local out tmp
     split_check_checkout
     split_check_gate
-    split_check_publication
+    split_check_publication strict
     if [[ $(split_phase push-images) == "done" ]]; then
-        split_require images_final >/dev/null
+        out=$(split_require images_final) || exit 2
+        split_verify_enriched_images "$out"
         split_verify_registries
         return 0
     fi
     phase_push_images
     write_images_json || split_fail "cannot write the enriched images file"
-    out=$(split_ev images.final.json)
-    [[ -f $out ]] && split_fail "the enriched images file already exists at $out"
-    cp "$STATE_DIR/images-$VER.json" "$out" || split_fail "cannot save the enriched images file"
-    split_store images_final "$out"
+    tmp=$(split_ev "images.final.new.$$")
+    rm -f -- "$tmp"
+    cp "$STATE_DIR/images-$VER.json" "$tmp" || split_fail "cannot prepare the enriched images file"
+    split_install_enriched_images "$tmp"
+    split_store images_final "$(split_ev images.final.json)"
     split_verify_registries
     split_phase_set push-images "done"
 }
@@ -1342,7 +1465,7 @@ split_stage() {
     split_origin
     split_check_checkout
     split_check_dist_root
-    split_check_publication
+    split_check_publication strict
     split_check_registry_login
     split_check_gate
     split_require compose_input >/dev/null
@@ -1375,7 +1498,7 @@ split_stage() {
     CURRENT_PHASE="done"
     state_set prepared_marker yes
     split_finish prepared 0 \
-        "tag $TAG and versioned images are published, the 12 payload files are staged on the hub; the installation is not switched and nothing is released"
+        "tag $TAG and versioned images are public; GitHub/Forgejo Release, latest and the installation are not changed; the 12 payload files are staged on the hub"
 }
 
 # --- activate -----------------------------------------------------------------------
@@ -1514,7 +1637,7 @@ split_activate() {
     split_verify_preflight_files
     split_origin
     split_check_checkout
-    split_check_publication
+    split_check_publication strict
     PHASES=(window activate-prechecks hub-update worker-update proxy publish promote journal)
     SPLIT_ACTIVATE_EPOCH=$SPLIT_ENTER_EPOCH
     CURRENT_PHASE=window
@@ -1536,7 +1659,7 @@ split_activate() {
     fi
     state_set timing_worker_s "$(split_elapsed "$SPLIT_ACTIVATE_EPOCH")"
     split_check_checkout
-    split_check_publication
+    split_check_publication strict
     CURRENT_PHASE=publish
     if [[ $(phase_status publish) == "done" ]]; then
         PUBLISHED=yes
