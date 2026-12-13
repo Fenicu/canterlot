@@ -287,6 +287,9 @@ export const send: CardLogic<SendData> = {
     const title = quoted(sessionTitle(call, data.sessionId));
     if (call.state === 'running') return say(call.voice, `Пишет ${title}`, `Сообщение ${title}`);
     if (call.state === 'error') return say(call.voice, `Не написала ${title}`, `Сообщение ${title} не отправлено`);
+    if (call.state === 'interrupted') return say(call.voice, `Не успела написать ${title}`, `Сообщение ${title}: прервано`);
+    // Ответа хаба нет: «Написала» было бы догадкой, строка называет только предмет.
+    if (!call.answer) return `Сообщение ${title}`;
     return say(call.voice, `Написала ${title}`, `Сообщение ${title}`);
   }
 };
@@ -317,13 +320,21 @@ export const inspect: CardLogic<InspectData> = {
   },
   summary(call, data) {
     const title = quoted(sessionTitle(call, data.sessionId, data.title));
-    if (call.state === 'running') return say(call.voice, `Смотрит ${data.page ? `ответ ${title}` : title}`, data.page ? `Ответ ${title}` : `Просмотр ${title}`);
+    const what = data.page ? `ответ ${title}` : title;
+    if (call.state === 'running') return say(call.voice, `Смотрит ${what}`, data.page ? `Ответ ${title}` : `Просмотр ${title}`);
     if (call.state === 'error') {
       const why = hubError(call.output) || 'ошибка';
       return data.page
         ? say(call.voice, `Не посмотрела ответ ${title}: ${why}`, `Ответ ${title} не прочитан: ${why}`)
         : say(call.voice, `Не посмотрела ${title}: ${why}`, `Просмотр ${title} не удался: ${why}`);
     }
+    if (call.state === 'interrupted') {
+      return data.page
+        ? say(call.voice, `Не успела прочитать ответ ${title}`, `Ответ ${title}: чтение прервано`)
+        : say(call.voice, `Не успела посмотреть ${title}`, `Просмотр ${title}: прервано`);
+    }
+    // Без ответа хаба прошлое время было бы догадкой.
+    if (!call.answer) return data.page ? `Ответ ${title}` : `Просмотр ${title}`;
     if (data.page) return say(call.voice, `Прочитала ответ ${title}`, `Ответ ${title}`);
     const word = data.state ? ` · ${sessionWord(data.state).word}` : '';
     return say(call.voice, `Посмотрела ${title}${word}`, `Просмотр ${title}${word}`);
@@ -399,6 +410,9 @@ export const wait: CardLogic<WaitData> = {
       const why = hubError(call.output) || 'ошибка';
       return say(call.voice, `Не дождалась ${title}: ${why}`, `Ожидание ${title} не удалось: ${why}`);
     }
+    if (call.state === 'interrupted') return say(call.voice, `Не дождалась ${title}`, `Ожидание ${title}: прервано`);
+    // Без ответа хаба ни итог ожидания, ни срок не известны.
+    if (!call.answer) return `Ожидание ${title}`;
     if (data.timedOut) return say(call.voice, `Не дождалась ${title}`, `Ожидание ${title}: срок вышел`);
     const word = data.state ? ` · ${sessionWord(data.state).word}` : '';
     return say(call.voice, `Дождалась ${title}${word}`, `Ожидание ${title}${word}`);
@@ -431,6 +445,8 @@ function control(
       const title = sessionId ? quoted(sessionTitle(call, sessionId)) : '';
       if (call.state === 'error') return line(`${label}: ${hubError(call.output) || 'ошибка'}`, sessionId, 'ошибка', 'danger');
       if (call.state === 'running' && running) return running(call, sessionId, title);
+      // Оборванный вызов не сделал ничего: строка называет обрыв, а слово берёт `defaultWord`.
+      if (call.state === 'interrupted') return line(`${label}: прервано`, sessionId);
       return build(call, sessionId, title);
     },
     summary: (_call, data) => data.text
@@ -444,8 +460,14 @@ export const stop = control(
     // Ход не шёл или владельца нет: остановки не было, и строка не может её утверждать.
     if (status === 'nothing_running') return line(say(call.voice, `Останавливать было нечего: ${title}`, `Остановка ${title}: ход не шёл`), id, 'не работала');
     if (status === 'owner_lost') return line(say(call.voice, `Не остановила ${title}`, `Остановка ${title} не удалась`), id, 'не удалась', 'danger');
-    const word = status === 'already_stopping' ? 'уже останавливается' : status ? 'копия сохранена' : '';
-    return line(say(call.voice, `Остановила ${title}`, `Остановка ${title}`), id, word);
+    // Хаб отвечает просьбой, а не итогом: «останавливается», пока сессия ещё в работе.
+    const kept = bool(call.answer?.worktree_kept) === true ? ' · копия сохранена' : '';
+    const asked = say(call.voice, `Попросила остановить ${title}${kept}`, `Остановка ${title} запрошена${kept}`);
+    const stopped = call.session(id)?.state === 'stopped';
+    if (status === 'stopping') return line(asked, id, stopped ? 'остановлена' : 'останавливается', stopped ? 'muted' : 'accent');
+    if (status === 'already_stopping') return line(asked, id, stopped ? 'остановлена' : 'уже останавливается', stopped ? 'muted' : 'accent');
+    // Состояния нет — нет и утверждения об остановке.
+    return line(asked, id);
   },
   'Остановка',
   (call, id, title) => (id ? line(say(call.voice, `Останавливает ${title}`, `Остановка ${title}`), id) : null)
@@ -454,20 +476,33 @@ export const stop = control(
 export const interrupt = control(
   (call, id, title) => {
     if (!id) return null;
-    if (str(call.answer?.status) === 'nothing_running') return line(say(call.voice, `Прерывать было нечего: ${title}`, `Прерывание ${title}: ход не шёл`), id, 'ход не шёл');
-    return line(say(call.voice, `Прервала ход ${title}`, `Прерывание хода ${title}`), id);
+    const status = str(call.answer?.status);
+    if (status === 'nothing_running') return line(say(call.voice, `Прерывать было нечего: ${title}`, `Прерывание ${title}: ход не шёл`), id, 'ход не шёл');
+    // Прерывание тоже просьба: «прерывается», пока ход ещё идёт.
+    const asked = say(call.voice, `Попросила прервать ход ${title}`, `Прерывание хода ${title}`);
+    const stopped = call.session(id)?.state === 'stopped';
+    if (status === 'interrupted') return line(asked, id, stopped ? 'остановлена' : 'прерывается', stopped ? 'muted' : 'accent');
+    return line(asked, id);
   },
   'Прерывание',
   (call, id, title) => (id ? line(say(call.voice, `Прерывает ход ${title}`, `Прерывание хода ${title}`), id) : null)
 );
 
 export const subscribe = control(
-  (call, id, title) => (id ? line(say(call.voice, `Подписалась на ${title}`, `Подписка на ${title}`), id) : null),
+  (call, id, title) => {
+    if (!id) return null;
+    if (call.answer?.subscribed !== true) return line(`Подписка на ${title}`, id);
+    return line(say(call.voice, `Подписалась на ${title}`, `Подписка на ${title}`), id);
+  },
   'Подписка',
   (call, id, title) => (id ? line(say(call.voice, `Подписывается на ${title}`, `Подписка на ${title}`), id) : null)
 );
 export const unsubscribe = control(
-  (call, id, title) => (id ? line(say(call.voice, `Отписалась от ${title}`, `Отписка от ${title}`), id) : null),
+  (call, id, title) => {
+    if (!id) return null;
+    if (call.answer?.subscribed !== false) return line(`Отписка от ${title}`, id);
+    return line(say(call.voice, `Отписалась от ${title}`, `Отписка от ${title}`), id);
+  },
   'Отписка',
   (call, id, title) => (id ? line(say(call.voice, `Отписывается от ${title}`, `Отписка от ${title}`), id) : null)
 );
@@ -500,7 +535,9 @@ export const spawnCancel = control(
     if (status === 'already_cancelled') return line('Запуск уже отменён', '', 'уже отменён');
     if (status === 'expired') return line('Запуск уже истёк', '', 'истёк');
     if (status === 'failed') return line('Запуск сорвался', '', 'сорвался', 'danger');
-    return line(say(call.voice, 'Отменила запуск из очереди', 'Отмена запуска из очереди'));
+    if (status === 'cancelled') return line(say(call.voice, 'Отменила запуск из очереди', 'Отмена запуска из очереди'));
+    // Состояния нет: отмена не подтверждена, строка только называет действие.
+    return line('Отмена запуска из очереди');
   },
   'Отмена запуска',
   (call) => line(say(call.voice, 'Отменяет запуск из очереди', 'Отмена запуска из очереди'))
@@ -531,6 +568,8 @@ export const presetSave = control(
   (call) => {
     const title = str(call.input.title);
     const revision = num(call.answer?.revision);
+    // Без ответа хаба «сохранила» было бы догадкой.
+    if (!call.answer) return line(`Пресет «${title}»`);
     return line(say(call.voice, `Сохранила пресет «${title}»`, `Пресет «${title}» сохранён`), '', revision !== null ? `версия ${revision}` : '');
   },
   'Пресет',
@@ -541,6 +580,7 @@ export const presetApply = control(
   (call) => {
     const id = str(call.input.id);
     const name = PRESET_NAMES[id] ?? id;
+    if (!call.answer) return line(`Пресет «${name}»`);
     return line(say(call.voice, `Применила пресет «${name}»`, `Пресет «${name}»`), '', 'со следующего хода');
   },
   'Пресет',

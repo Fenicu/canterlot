@@ -193,6 +193,121 @@ describe('session_stop and session_interrupt: nothing running is not a stop', ()
   });
 });
 
+describe('session_stop: the hub acknowledges a request, not a finished stop', () => {
+  const answer = (status: string, kept = true) => hub({ session_id: CHILD, status, ...(kept ? { worktree_kept: true } : {}) });
+
+  it('stopping_says_she_asked_and_the_copy_is_kept', () => {
+    const call = made('mcp__canterlot__session_stop', { session_id: CHILD }, answer('stopping'), { session });
+    const resolved = resolveCard(call, NOW)!;
+    expect(resolved.line).toBe('Попросила остановить «Карточки ленты» · копия сохранена');
+    expect(resolved.line).not.toContain('Остановила');
+    expect(resolved.word).toEqual({ word: 'останавливается', tone: 'accent' });
+  });
+
+  it('already_stopping_names_the_running_request', () => {
+    const call = made('mcp__canterlot__session_stop', { session_id: CHILD }, answer('already_stopping'), { session });
+    expect(resolveCard(call, NOW)!.word).toEqual({ word: 'уже останавливается', tone: 'accent' });
+  });
+
+  it('the_word_turns_to_stopped_when_the_child_row_stops', () => {
+    const live = { ...rows[CHILD]!, state: 'working' };
+    const call = made('mcp__canterlot__session_stop', { session_id: CHILD }, answer('stopping'), { session: () => live });
+    expect(resolveCard(call, NOW)!.word).toEqual({ word: 'останавливается', tone: 'accent' });
+    live.state = 'stopped';
+    expect(resolveCard(call, NOW)!.word).toEqual({ word: 'остановлена', tone: 'muted' });
+    expect(resolveCard(call, NOW)!.line).toBe('Попросила остановить «Карточки ленты» · копия сохранена');
+  });
+
+  it('a_missing_worktree_answer_does_not_add_the_copy_fact', () => {
+    const call = made('mcp__canterlot__session_stop', { session_id: CHILD }, answer('stopping', false), { session });
+    expect(resolveCard(call, NOW)!.line).toBe('Попросила остановить «Карточки ленты»');
+  });
+
+  it('an_absent_or_unknown_status_claims_nothing', () => {
+    for (const text of [hub({ session_id: CHILD }), hub({ session_id: CHILD, status: 'surprising' }), '']) {
+      const call = made('mcp__canterlot__session_stop', { session_id: CHILD }, text, { session });
+      const resolved = resolveCard(call, NOW)!;
+      expect(resolved.line, text).toBe('Попросила остановить «Карточки ленты»');
+      expect(resolved.word, text).toBeNull();
+    }
+  });
+
+  it('an_interrupt_request_also_stops_short_of_a_claim', () => {
+    const call = made('mcp__canterlot__session_interrupt', { session_id: CHILD }, hub({ status: 'interrupted' }), { session });
+    const resolved = resolveCard(call, NOW)!;
+    expect(resolved.line).toBe('Попросила прервать ход «Карточки ленты»');
+    expect(resolved.word).toEqual({ word: 'прерывается', tone: 'accent' });
+    const done = { ...rows[CHILD]!, state: 'stopped' };
+    const finished = made('mcp__canterlot__session_interrupt', { session_id: CHILD }, hub({ status: 'interrupted' }), { session: () => done });
+    expect(resolveCard(finished, NOW)!.word).toEqual({ word: 'остановлена', tone: 'muted' });
+  });
+});
+
+describe('an interrupted tool call cannot look successful', () => {
+  function interrupted(tool: string, input: unknown): CardCall {
+    return cardCall(callBlock(tool, input), resultBlock('', { summary: 'interrupted' }), { root: true, session });
+  }
+
+  it('send_inspect_and_wait_say_the_turn_was_cut', () => {
+    expect(card(interrupted('mcp__canterlot__session_send', { session_id: CHILD, text: 'Продолжай' }))).toMatchObject({
+      line: 'Не успела написать «Карточки ленты»',
+      word: { word: 'прервано', tone: 'warning' }
+    });
+    expect(card(interrupted('mcp__canterlot__session_inspect', { session_id: CHILD }))!.line).toBe('Не успела посмотреть «Карточки ленты»');
+    expect(card(interrupted('mcp__canterlot__session_inspect', { session_id: CHILD, block_id: 'b1' }))!.line).toBe('Не успела прочитать ответ «Карточки ленты»');
+    expect(card(interrupted('mcp__canterlot__session_wait', { session_id: CHILD }))).toMatchObject({
+      line: 'Не дождалась «Карточки ленты»',
+      word: { word: 'прервано', tone: 'warning' }
+    });
+  });
+
+  it('a_cut_share_is_not_a_delivered_file', () => {
+    const call = interrupted('mcp__canterlot__share_file', { path: '/srv/report.pdf', title: 'Отчёт' });
+    const { target, resolved } = mounted<ShareData>(ShareCard, call);
+    expect(resolved.line).toBe('Не успела передать файл «Отчёт»');
+    expect(resolved.word).toEqual({ word: 'прервано', tone: 'warning' });
+    expect(target.textContent).not.toContain('Передала');
+  });
+
+  it('a_cut_control_call_names_the_interruption', () => {
+    const call = interrupted('mcp__canterlot__session_stop', { session_id: CHILD });
+    const resolved = resolveCard(call, NOW)!;
+    expect(resolved.line).toBe('Остановка: прервано');
+    expect(resolved.word).toEqual({ word: 'прервано', tone: 'warning' });
+    expect(resolveCard(interrupted('mcp__canterlot__preset_save', { title: 'Мой пресет', text: 'x' }), NOW)!.line).toBe('Пресет: прервано');
+  });
+
+  it('a_send_cut_before_its_answer_shows_no_success_word_in_the_card', () => {
+    const { target } = mounted<SendData>(SendCard, interrupted('mcp__canterlot__session_send', { session_id: CHILD, text: 'Продолжай' }));
+    expect(target.textContent).not.toContain('Написала');
+  });
+});
+
+describe('a finished call without a hub answer claims nothing', () => {
+  it('send_inspect_wait_and_share_name_only_their_subject', () => {
+    expect(resolveCard(made('mcp__canterlot__session_send', { session_id: CHILD, text: 'x' }, '', { session }), NOW)!.line).toBe('Сообщение «Карточки ленты»');
+    expect(resolveCard(made('mcp__canterlot__session_inspect', { session_id: CHILD }, '', { session }), NOW)!.line).toBe('Просмотр «Карточки ленты»');
+    expect(resolveCard(made('mcp__canterlot__session_wait', { session_id: CHILD }, '', { session }), NOW)!.line).toBe('Ожидание «Карточки ленты»');
+    expect(resolveCard(made('mcp__canterlot__share_file', { path: '/srv/report.pdf', title: 'Отчёт' }, ''), NOW)!.line).toBe('Файл для владельца «Отчёт»');
+  });
+
+  it('subscriptions_presets_and_spawn_cancel_keep_to_the_action_name', () => {
+    const subscribe = resolveCard(made('mcp__canterlot__session_subscribe', { session_id: CHILD }, '', { session }), NOW)!;
+    expect(subscribe.line).toBe('Подписка на «Карточки ленты»');
+    expect(subscribe.word).toBeNull();
+    expect(resolveCard(made('mcp__canterlot__session_unsubscribe', { session_id: CHILD }, '', { session }), NOW)!.line).toBe('Отписка от «Карточки ленты»');
+    expect(resolveCard(made('mcp__canterlot__preset_save', { title: 'Мой пресет', text: 'x' }, ''), NOW)!.line).toBe('Пресет «Мой пресет»');
+    expect(resolveCard(made('mcp__canterlot__preset_apply', { id: 'clean' }, ''), NOW)!.line).toBe('Пресет «Без инструкций»');
+    expect(resolveCard(made('mcp__canterlot__spawn_cancel', { queue_id: 'q' }, ''), NOW)!.line).toBe('Отмена запуска из очереди');
+  });
+
+  it('a_confirmed_subscription_or_preset_still_reads_as_done', () => {
+    expect(resolveCard(made('mcp__canterlot__session_subscribe', { session_id: CHILD }, hub({ current_state: 'working', subscribed: true }), { session }), NOW)!.line).toBe('Подписалась на «Карточки ленты»');
+    expect(resolveCard(made('mcp__canterlot__session_unsubscribe', { session_id: CHILD }, hub({ subscribed: false }), { session }), NOW)!.line).toBe('Отписалась от «Карточки ленты»');
+    expect(resolveCard(made('mcp__canterlot__preset_save', { title: 'Мой пресет', text: 'x' }, hub({ id: 'p1', revision: 2 })), NOW)!.word).toEqual({ word: 'версия 2', tone: 'muted' });
+  });
+});
+
 describe('spawn_cancel: the answer decides the word and the line', () => {
   it('a_running_cancel_is_present_tense', () => {
     const call = made('mcp__canterlot__spawn_cancel', { queue_id: 'q' }, null, { working: true });
@@ -266,7 +381,7 @@ describe('session links: only a real id becomes a path', () => {
 
   it('a_hostile_id_stays_plain_text_in_the_line', () => {
     const resolved = resolveCard(stop('../evil'), NOW)!;
-    expect(resolved.line).toBe('Остановила «сессия ../evil»');
+    expect(resolved.line).toBe('Попросила остановить «сессия ../evil» · копия сохранена');
     expect(resolved.line).not.toContain('/c/');
   });
 });
