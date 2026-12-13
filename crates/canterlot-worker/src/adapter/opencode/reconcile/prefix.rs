@@ -1368,6 +1368,8 @@ mod tests {
 
         let mut after = turn("a", "settled text", "cmd-1001", 10);
         after.push(user("b-user", "busy text", Some("cmd-1002"), 20));
+        after.push(assistant("b-assistant", "answer:busy text", 21, true));
+        after.push(idle("b-idle", "succeeded", 23));
         after.extend(turn("c", "later text", "cmd-1003", 30));
         // Граница занятого пути обязана быть последней записью.
         let history = accumulate(&after, PageOrder::Ascending, 100, "ses-parent").unwrap();
