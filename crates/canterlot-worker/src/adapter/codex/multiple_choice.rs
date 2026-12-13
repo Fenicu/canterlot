@@ -117,26 +117,45 @@ fn check_serialized(value: &Value) -> Result<(), MultipleChoiceError> {
     Ok(())
 }
 
+// Невидимые по умолчанию кодпоинты переживают NFC и подпись не показывают:
+// в проекции сравнения они снимаются, иначе «Да» и «Да» с хвостом из таких
+// знаков выглядели бы одинаково, но вели в разные варианты.
+fn is_default_ignorable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bcaf}'
+            | '\u{1d173}'..='\u{1d182}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 // Управляющие и невидимые приёмы не чинятся подменой, а отклоняются целиком:
-// иначе подпись на экране и подпись для сравнения разойдутся.
+// иначе подпись на экране и подпись для сравнения разойдутся. Селекторы
+// вида эмодзи (FE0E/FE0F) здесь не запрещены: их допустимость по соседям
+// проверяет `validate_display_text`, а в проекции они снимаются.
 fn is_forbidden_char(ch: char) -> bool {
+    if matches!(ch, '\u{fe0e}' | '\u{fe0f}') {
+        return false;
+    }
     ch.is_control()
+        || is_default_ignorable(ch)
         || matches!(
             ch,
-            '\u{00ad}'
-                | '\u{034f}'
-                | '\u{061c}'
-                | '\u{115f}'
-                | '\u{1160}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{17b4}'..='\u{17b5}'
-                | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-                | '\u{fffe}'
-                | '\u{ffff}'
+            '\u{2028}'..='\u{2029}' | '\u{2800}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
         )
 }
 
@@ -155,6 +174,23 @@ fn validate_display_text(
     if first.is_whitespace() || last.is_whitespace() || text.chars().any(is_forbidden_char) {
         return Err(invalid);
     }
+    // Селектор вида эмодзи допустим только сразу после видимого знака.
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        if matches!(ch, '\u{fe0e}' | '\u{fe0f}')
+            && prev.is_none_or(|p| p.is_whitespace() || is_default_ignorable(p) || p == '\u{2800}')
+        {
+            return Err(invalid);
+        }
+        prev = Some(ch);
+    }
+    // Текст только из пробелов и невидимых знаков не показывает ничего.
+    if !text
+        .chars()
+        .any(|ch| !ch.is_whitespace() && !is_default_ignorable(ch) && ch != '\u{2800}')
+    {
+        return Err(invalid);
+    }
     Ok(())
 }
 
@@ -169,12 +205,11 @@ fn valid_option_id(id: &str) -> bool {
 
 // Сравнение только для коллизий: отображаемый текст не меняется.
 fn normalized_label(label: &str) -> String {
-    let lowered: String = label
+    let visible: String = label
         .nfc()
-        .collect::<String>()
-        .chars()
-        .flat_map(char::to_lowercase)
+        .filter(|ch| !is_default_ignorable(*ch) && *ch != '\u{2800}')
         .collect();
+    let lowered: String = visible.chars().flat_map(char::to_lowercase).collect();
     let renorm: String = lowered.nfc().collect();
     renorm.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -596,6 +631,94 @@ mod tests {
                 "labels {first:?} / {second:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_blank_fillers_and_default_ignorable_only_text() {
+        for bad in [
+            "\u{3164}",
+            "\u{ffa0}",
+            "\u{2800}",
+            "\u{fe0f}",
+            "\u{fe0e}",
+            "\u{e0100}",
+            "\u{e0001}",
+            "\u{180b}",
+            "\u{180d}",
+            "\u{3164}\u{3164}",
+            "\u{fe0f}\u{fe0f}",
+            "Да\u{3164}",
+            "Да\u{2800}",
+            "Да\u{ffa0}",
+            "Да\u{e0061}",
+            "Да\u{e0100}",
+            "Да\u{180b}",
+            "Да\u{180c}",
+            "\u{e0061}Да",
+        ] {
+            let mut args = valid_args();
+            args["options"][0]["label"] = json!(bad);
+            assert_eq!(
+                parse(&args),
+                Err(MultipleChoiceError::InvalidLabel),
+                "label {bad:?}"
+            );
+        }
+        for bad in ["\u{3164}", "\u{2800}", "\u{fe0f}", "\u{e0100}", "\u{180b}"] {
+            let mut args = valid_args();
+            args["question"] = json!(bad);
+            assert_eq!(
+                parse(&args),
+                Err(MultipleChoiceError::InvalidQuestion),
+                "question {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_labels_colliding_after_stripping_default_ignorables() {
+        for [first, second] in [
+            ["Да", "Да\u{fe0f}"],
+            ["Да\u{fe0f}", "Да"],
+            ["Сердце \u{2764}\u{fe0f}", "Сердце \u{2764}"],
+        ] {
+            let mut args = valid_args();
+            args["options"][0]["label"] = json!(first);
+            args["options"][1]["label"] = json!(second);
+            assert_eq!(
+                parse(&args),
+                Err(MultipleChoiceError::AmbiguousLabel),
+                "labels {first:?} / {second:?}"
+            );
+        }
+        let mut args = valid_args();
+        args["options"][1]["label"] = json!("Да\u{e0061}");
+        args["options"][0]["label"] = json!("Да");
+        assert_eq!(parse(&args), Err(MultipleChoiceError::InvalidLabel));
+    }
+
+    #[test]
+    fn accepts_legitimate_cyrillic_combining_and_emoji_variation() {
+        let args = json!({
+            "question": "Выберите варианты?",
+            "options": [
+                {"id": "da", "label": "Да"},
+                {"id": "net", "label": "Нет"},
+                {"id": "cafe", "label": "Cafe\u{301}"},
+                {"id": "heart", "label": "Сердце \u{2764}\u{fe0f}"},
+                {"id": "fly", "label": "Самолёт \u{2708}\u{fe0f}"}
+            ]
+        });
+        let parsed = parse(&args).expect("legitimate text");
+        // Отображаемая подпись не переписывается: вариант селектора остаётся.
+        assert_eq!(
+            parsed.card_payload()["questions"][0]["options"][3]["label"],
+            "Сердце \u{2764}\u{fe0f}"
+        );
+        assert_eq!(
+            parsed.map_decision(&multiple(&["Cafe\u{301}", "Сердце \u{2764}\u{fe0f}", "Да"])),
+            Ok(vec!["cafe".to_owned(), "heart".to_owned(), "da".to_owned()])
+        );
     }
 
     #[test]
