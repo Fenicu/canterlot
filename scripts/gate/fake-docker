@@ -12,6 +12,8 @@
 #   FAKE_DOCKER_WRITE      контейнер кладёт state.tsv в смонтированный на /out каталог;
 #   FAKE_DOCKER_FAST_WRITE контейнер кладёт result.txt/check.log быстрого прогона
 #                          (head/base берутся из команды контейнера);
+#   FAKE_DOCKER_FAST_LINK  вместо result.txt — ссылка на $FAKE_DOCKER_LINK_TARGET;
+#   FAKE_DOCKER_FAST_DUP   result.txt с повторённым полем head;
 #   FAKE_DOCKER_PIDFILE    `run` и `start` пишут pid и спят, `rm` их останавливает;
 #   FAKE_DOCKER_HOLD       `create` или `start`: на этом шаге контейнер появляется
 #                          (у `start` — запускается) только по разрешению из fifo
@@ -66,12 +68,18 @@ wait_release() {
 container_main() {
     if [[ -n "${FAKE_DOCKER_FAST_WRITE:-}" && -n "$1" ]]; then
         printf 'fake fast check log\n' >"$1/check.log"
-        {
-            printf 'head=%s\n' "$fast_head"
-            printf 'base=%s\n' "$fast_base"
-            printf 'exit=%s\n' "${FAKE_DOCKER_RUN_RC:-0}"
-            printf 'duration_s=1\n'
-        } >"$1/result.txt"
+        if [[ -n "${FAKE_DOCKER_FAST_LINK:-}" ]]; then
+            printf 'canary\n' >"$FAKE_DOCKER_LINK_TARGET"
+            ln -s "$FAKE_DOCKER_LINK_TARGET" "$1/result.txt"
+        else
+            {
+                printf 'head=%s\n' "$fast_head"
+                [[ -z "${FAKE_DOCKER_FAST_DUP:-}" ]] || printf 'head=%s\n' "$fast_head"
+                printf 'base=%s\n' "$fast_base"
+                printf 'exit=%s\n' "${FAKE_DOCKER_RUN_RC:-0}"
+                printf 'duration_s=1\n'
+            } >"$1/result.txt"
+        fi
     elif [[ -n "${FAKE_DOCKER_WRITE:-}" && -n "$1" ]]; then
         printf 'schema\t1\nsha\tfake\ncompleted\t1\n' >"$1/state.tsv"
         printf 'fake result\n' >"$1/result.txt"

@@ -107,12 +107,17 @@ has "$container_code" -E 'bash scripts/gate\.sh --no-attest' \
 has "$container_code" -E 'CANTERLOT_NO_LEASE=1' \
     || fail 'in-container.sh не отключает аренду: гейт в контейнере ждал бы воркер, которого там нет'
 # Быстрый путь делегирует ровно настоящий scripts/check.sh --fast --base <base>:
-# своего списка шагов в контейнере нет и там. Разрешённая ровно одна строка
-# вырезается перед запретом остальных вызовов шагов по отдельности.
+# своего списка шагов в контейнере нет и там. Разрешены ровно одна якорная
+# строка вызова целиком и две строки-метки фаз; счётчик всех упоминаний не даёт
+# протащить второй вызов с другой базой на той же или соседней строке.
 # shellcheck disable=SC2016 # ищем буквальный текст команд, а не их значения
-[[ $(grep -cF 'bash scripts/check.sh --fast --base "$fast_base"' <<<"$container_code") == 1 ]] \
-    || fail 'in-container.sh --fast не зовёт ровно один раз scripts/check.sh --fast --base'
-container_code_rest=$(grep -vE 'scripts/check\.sh --fast --base|phase(_done)? "scripts/check\.sh --fast"' <<<"$container_code" || true)
+fast_invocation='bash scripts/check.sh --fast --base "$fast_base") >"$out/check.log" 2>&1 || g=$?'
+[[ $(grep -cF "$fast_invocation" <<<"$container_code") == 1 ]] \
+    || fail 'in-container.sh --fast не зовёт ровно один раз scripts/check.sh --fast --base якорной строкой'
+[[ $(grep -cF 'scripts/check.sh --fast' <<<"$container_code") == 3 ]] \
+    || fail 'in-container.sh: лишнее упоминание scripts/check.sh --fast мимо якорного вызова и меток фаз'
+container_code_rest=$(grep -vF "$fast_invocation" <<<"$container_code" \
+    | grep -vE '^[[:space:]]*phase(_done)? "scripts/check\.sh --fast"$' || true)
 if has "$container_code_rest" -E 'scripts/check(-web)?\.sh|npm (ci|run)|deploy/tests/run\.sh'; then
     fail 'in-container.sh вызывает шаги сам, а не через scripts/gate.sh: списки шагов могут разойтись'
 fi
@@ -154,6 +159,9 @@ has "$fast_runner_code" -F '.fast-out' \
     || fail 'runner-fast.sh не пишет результат в .fast-out'
 if has "$fast_runner_code" -F '.gate-out'; then
     fail 'runner-fast.sh пишет в .gate-out: быстрый прогон не должен давать артефакты полного гейта'
+fi
+if has "$fast_runner_code" -E -- '--network host|PROXY'; then
+    fail 'runner-fast.sh даёт сети хоста или прокси: быстрому маршруту это не положено'
 fi
 has "$fast_job_code" -F '"machine": "auto"' \
     || fail 'fast-job.sh не ставит machine auto'

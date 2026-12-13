@@ -104,23 +104,9 @@ fi
 # следующий scripts/check-web.sh.
 ((no_web)) && want_web=0
 printf 'режим: %s, Rust: %s, web: %s, canterlot-speech: %s\n' "$mode" "$((want_rust))" "$((want_web))" "$((want_speech))"
-
-# Быстрый прогон без настоящего Docker не должен молча пропускать проверки
-# образов: diff по таким путям в контейнере или на машине без Docker здесь
-# отклоняется с направлением на локальную проверку, а не уходит в «skip: ok».
-if [[ "$mode" == fast ]] && ((!unknown)) && fast_docker_changed "$merge_base"; then
-    docker_ok=1
-    if [[ "${CANTERLOT_GATE_CONTAINER:-}" == 1 ]]; then
-        docker_ok=0
-    elif ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
-        docker_ok=0
-    fi
-    if ((!docker_ok)); then
-        printf 'fast: проверки образов в diff требуют настоящего Docker и без него были бы пропущены молча\n' >&2
-        printf 'fast: выполните scripts/check.sh --fast --base %s на машине с Docker (локально)\n' "$merge_base" >&2
-        exit 1
-    fi
-fi
+# Diff по путям с проверками настоящего Docker отклоняет только быстрый
+# маршрутный слой (scripts/gate/fast-job.sh, runner-fast.sh, in-container.sh
+# --fast): прямой локальный --fast сохраняет прежнюю семантику с честным skip.
 
 # Храповик считает паттерны по правилу и файлу за секунды и не зависит от выбранных путей.
 stage "храповик флейковых паттернов"

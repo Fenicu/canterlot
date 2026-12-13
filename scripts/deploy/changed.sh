@@ -113,12 +113,17 @@ fast_docker_path() {
     return 1
 }
 
-# 0 — diff от BASE (плюс неотслеживаемое) затрагивает пути выше; 1 — не затрагивает.
+# 0 — diff от BASE (плюс неотслеживаемое) затрагивает пути выше; 1 — не затрагивает;
+# 2 — diff вычислить не удалось. Вызывающий в быстром маршруте код 2 обязан
+# трактовать отказом, а не разрешением: тихая ошибка git не должна давать зелёный.
 fast_docker_changed() {
-    local base=${1:-} path paths
-    [[ -n "$base" ]] || return 1
-    paths=$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u) \
-        || return 1
+    local base=${1:-} path paths diff_paths untracked
+    [[ -n "$base" ]] || return 2
+    # По отдельности и с проверкой каждого: группа { diff; ls-files; } прячет
+    # код diff за успешным ls-files, и битая база выглядела бы чистым diff.
+    diff_paths=$(git diff --name-only "$base") || return 2
+    untracked=$(git ls-files --others --exclude-standard) || return 2
+    paths=$(printf '%s\n%s\n' "$diff_paths" "$untracked" | sort -u)
     while IFS= read -r path; do
         [[ -n "$path" ]] || continue
         fast_docker_path "$path" && return 0

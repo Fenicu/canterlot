@@ -47,13 +47,17 @@ git merge-base --is-ancestor "$base" "$head" \
     || die "base $base не предок HEAD $head"
 changed=$(git diff --name-only "$base" "$head") || die 'git diff не работает'
 [[ -n "$changed" ]] || die 'пустой diff: от base до head ничего не менялось'
-status_out=$(git status --porcelain) || die 'git status не работает: чистоту дерева не доказать'
+status_out=$(git status --porcelain --untracked-files=all) \
+    || die 'git status не работает: чистоту дерева не доказать'
 [[ -z "$status_out" ]] || die 'рабочая копия грязная: быстрый прогон требует чистого HEAD'
 
 # Проверки образов с настоящим Docker в контейнере молча пропускаются, поэтому
 # такой diff раннер отклоняет до запуска с направлением на локальную проверку:
-# зелёным такой пропуск не засчитывается.
-if fast_docker_changed "$base"; then
+# зелёным такой пропуск не засчитывается. Ошибка вычисления diff — тоже отказ.
+docker_rc=0
+fast_docker_changed "$base" || docker_rc=$?
+[[ "$docker_rc" != 2 ]] || die 'не удалось вычислить diff для проверок Docker: быстрый прогон не запускается'
+if ((docker_rc == 0)); then
     die "diff затрагивает проверки образов, которым нужен настоящий Docker: выполните scripts/check.sh --fast --base $base локально на машине с Docker"
 fi
 
@@ -77,8 +81,13 @@ if [[ -n "$job_suffix" ]]; then
 fi
 git_common=$(git rev-parse --path-format=absolute --git-common-dir) \
     || die 'не удалось найти общий каталог git'
+git_common=$(realpath -e -- "$git_common") || die "общий каталог git не разрешить: $git_common"
 [[ "$git_common" == /* && -d "$git_common" && ! -L "$git_common" ]] \
     || die "общий каталог git не найден: $git_common"
+# Общий git не должен лежать внутри рабочей копии задачи или кэша: монтирование
+# по своему пути и запись кэша обязаны идти мимо чужих деревьев.
+[[ "$git_common" != "$wt" && "$git_common" != "$wt"/* ]] \
+    || die "общий каталог git внутри рабочей копии задачи: $git_common"
 
 parent_of_job=$(dirname "$wt")
 grandparent=$(dirname "$parent_of_job")
@@ -137,6 +146,24 @@ check_no_symlink_chain() {
 check_no_symlink_chain "$wt"
 [[ "$cache_root" != "$wt" && "$cache_root" != "$wt"/* ]] \
     || die "fast-кэш внутри рабочей копии задачи: $cache_root"
+[[ "$cache_root" != "$git_common" && "$cache_root" != "$git_common"/* \
+    && "$git_common" != "$cache_root"/* ]] \
+    || die "fast-кэш пересекается с общим каталогом git: $cache_root и $git_common"
+# Существующие компоненты пути кэша от якоря проверяются до любого mkdir -p:
+# ссылка на промежуточном компоненте увела бы создание каталогов в чужое место,
+# а висячая ссылка через -e не видна — нужен -L на каждом существующем звене.
+cache_rel=${cache_root#"$layout_anchor"/}
+cache_cur=$layout_anchor
+old_ifs=$IFS
+IFS='/'
+# shellcheck disable=SC2086 # расщепление относительного пути кэша по компонентам — намеренное
+for part in $cache_rel; do
+    IFS=$old_ifs
+    cache_cur="$cache_cur/$part"
+    [[ ! -L "$cache_cur" ]] || die "ссылка в пути fast-кэша: $cache_cur"
+    IFS='/'
+done
+IFS=$old_ifs
 [[ -e "$cache_root" ]] || mkdir -p "$cache_root"
 [[ -d "$cache_root" && ! -L "$cache_root" ]] || die "fast-кэш не каталог или ссылка: $cache_root"
 for sub in cargo target npm; do
@@ -148,6 +175,12 @@ done
 mkdir -p "$cache_root/cargo" "$cache_root/target" "$cache_root/npm"
 [[ ! -L "$wt/target" ]] || die "ссылка в рабочей копии: $wt/target"
 [[ ! -L "$wt/.fast-out" ]] || die "ссылка в рабочей копии: $wt/.fast-out"
+# Каталог сборки монтируется поверх $wt/target, а результат пишется в
+# $wt/.fast-out: отслеживаемое git содержимое под этими путями было бы
+# подменено кэшем или результатами прогона.
+tracked_unsafe=$(git ls-files -- target .fast-out) || die 'git ls-files не работает'
+[[ -z "$tracked_unsafe" ]] \
+    || die "target или .fast-out отслеживаются git, быстрый прогон поверх них небезопасен: $tracked_unsafe"
 
 dockerfile="$wt/docker/gate/Dockerfile"
 in_container="$wt/scripts/gate/in-container.sh"
@@ -163,22 +196,9 @@ mkdir -p "$out"
 [[ -d "$out" && ! -L "$out" ]] || die "каталог результата не каталог или ссылка: $out"
 [[ -z "$(ls -A "$out")" ]] || die "каталог $out не пуст: результат прежнего запуска не перезаписывается"
 
-# Выход в сеть облачного раннера идёт через SOCKS5 на loopback машины (его поднимает
-# носитель), а контейнер без хостовой сети до loopback не достанет. Без прокси аргументы
-# остаются прежними: статические раннеры ходят в сеть напрямую.
-proxy_build=()
-proxy_run=()
-if [[ -n "${HTTPS_PROXY:-}" || -n "${https_proxy:-}" ]]; then
-    proxy_build=(--network host)
-    proxy_run=(--network host)
-    for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
-        http_proxy https_proxy all_proxy no_proxy; do
-        value=${!name:-}
-        [[ -n "$value" ]] || continue
-        proxy_build+=(--build-arg "$name=$value")
-        proxy_run+=(-e "$name=$value")
-    done
-fi
+# Быстрый маршрут сети хоста не получает: ни --network host, ни пересылки
+# прокси облака — только обычные статические раннеры/VM и эксклюзивность кэша
+# арендой gate из job_run.
 
 # Ограничения: хосту остаются 2 ядра и 4 ГБ. pids 8192, init, shm и SYS_PTRACE — по тем же
 # причинам, что в scripts/gate/runner-gate.sh (супервизоры, strace в тестах).
@@ -194,7 +214,6 @@ if "$docker_cmd" image inspect "$image" >/dev/null 2>&1; then
 else
     "$docker_cmd" build -t "$image" \
         --build-arg "RUST_VERSION=$rust_version" \
-        "${proxy_build[@]}" \
         -f "$dockerfile" "$wt/docker/gate" || die 'не удалось собрать образ'
 fi
 
@@ -233,7 +252,6 @@ run_args=(
     -e CANTERLOT_GATE_CONTAINER=1
     -e CANTERLOT_FAST_CONTAINER=1
     -w /src
-    "${proxy_run[@]}"
 )
 log "контейнер $name: --cpus $cpus --memory ${mem_mb}m"
 gate_code=0
@@ -250,11 +268,19 @@ log "fast завершился с кодом $gate_code"
 
 # Результат сверяется с задачей: обе SHA и код в result.txt обязаны совпасть с
 # запуском, иначе зелёным его не засчитывают, даже при коде контейнера 0.
-result_head=$(awk -F '=' '$1=="head"{print $2; exit}' "$out/result.txt" 2>/dev/null || true)
-result_base=$(awk -F '=' '$1=="base"{print $2; exit}' "$out/result.txt" 2>/dev/null || true)
-result_exit=$(awk -F '=' '$1=="exit"{print $2; exit}' "$out/result.txt" 2>/dev/null || true)
-[[ -f "$out/result.txt" && -f "$out/check.log" ]] \
-    || die 'fast не оставил result.txt и check.log в .fast-out'
+# Файлы обязаны быть обычными и не ссылками до чтения и дописывания: ссылка из
+# контейнера увела бы чтение и append за пределы рабочей копии.
+[[ -f "$out/result.txt" && ! -L "$out/result.txt" ]] \
+    || die 'fast не оставил обычный result.txt в .fast-out (нет файла или ссылка)'
+[[ -f "$out/check.log" && ! -L "$out/check.log" ]] \
+    || die 'fast не оставил обычный check.log в .fast-out (нет файла или ссылка)'
+for key in head base exit; do
+    [[ $(grep -c "^$key=" "$out/result.txt") == 1 ]] \
+        || die "result.txt: поле $key должно встречаться ровно один раз"
+done
+result_head=$(awk -F '=' '$1=="head"{print $2; exit}' "$out/result.txt")
+result_base=$(awk -F '=' '$1=="base"{print $2; exit}' "$out/result.txt")
+result_exit=$(awk -F '=' '$1=="exit"{print $2; exit}' "$out/result.txt")
 [[ "$result_head" == "$sha" ]] || die "result.txt называет head «${result_head:-пусто}», а не $sha"
 [[ "$result_base" == "$base" ]] || die "result.txt называет base «${result_base:-пусто}», а не $base"
 [[ "$result_exit" == "$gate_code" ]] \

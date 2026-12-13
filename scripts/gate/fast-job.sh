@@ -36,7 +36,8 @@ git merge-base --is-ancestor "$merge_base" "$head" \
     || die "merge-base $merge_base не предок HEAD $head"
 
 # Дерево обязано быть чистым на момент разбора: задача уходит ровно по rev.
-status_out=$(git status --porcelain) || die 'git status не работает: чистоту дерева не доказать'
+status_out=$(git status --porcelain --untracked-files=all) \
+    || die 'git status не работает: чистоту дерева не доказать'
 [[ -z "$status_out" ]] || die 'рабочая копия грязная: закоммитьте или уберите изменения до быстрой задачи'
 
 [[ "$merge_base" != "$head" ]] || die 'пустой diff: merge-base равен HEAD'
@@ -48,7 +49,10 @@ changed=$(git diff --name-only "$merge_base" "$head") || die 'git diff не ра
 # на локальную проверку с Docker — здесь и явно, а не зелёным пропуском.
 # shellcheck disable=SC1091 # путь к changed.sh задаётся рабочей копией
 source scripts/deploy/changed.sh
-if fast_docker_changed "$merge_base"; then
+docker_rc=0
+fast_docker_changed "$merge_base" || docker_rc=$?
+[[ "$docker_rc" != 2 ]] || die 'не удалось вычислить diff для проверок Docker: задача не выдаётся'
+if ((docker_rc == 0)); then
     die "diff затрагивает проверки образов, которым нужен настоящий Docker: выполните scripts/check.sh --fast --base $merge_base локально на машине с Docker"
 fi
 

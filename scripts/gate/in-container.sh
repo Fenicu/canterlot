@@ -99,13 +99,20 @@ if ((fast)); then
         || { echo "FATAL: пустой diff: base равен head" >&2; exit 1; }
     [[ -n "$(git -C "$src" diff --name-only "$fast_base" "$fast_head")" ]] \
         || { echo "FATAL: пустой diff между base и head" >&2; exit 1; }
-    [[ -z "$(git -C "$src" status --porcelain)" ]] \
+    # Код git status проверяется явно: пустой вывод упавшей команды — не чистота.
+    status_out=$(git -C "$src" status --porcelain --untracked-files=all) \
+        || { echo "FATAL: git status в $src не отработал: чистоту не доказать" >&2; exit 1; }
+    [[ -z "$status_out" ]] \
         || { echo "FATAL: рабочая копия $src грязная" >&2; exit 1; }
     # Третий слой отказа Docker-diff (были fast-job и раннер): в контейнере
     # проверки образов без демона молча пропускаются, засчитывать нечего.
+    docker_rc=0
     # shellcheck disable=SC1091 # путь к changed.sh задаётся рабочей копией в $src
-    if (cd "$src" && source scripts/deploy/changed.sh && fast_docker_changed "$fast_base"); then
-        echo "FATAL: diff затрагивает проверки образов, которым нужен настоящий Docker: выполните scripts/check.sh --fast --base $fast_base локально на машине с Docker" >&2
+    (cd "$src" && source scripts/deploy/changed.sh && fast_docker_changed "$fast_base") || docker_rc=$?
+    [[ "$docker_rc" != 2 ]] \
+        || { echo "FATAL: не удалось вычислить diff для проверок Docker в $src" >&2; exit 1; }
+    if ((docker_rc == 0)); then
+        echo "FATAL: diff затрагивает проверки образов, которым нужен настоящий Docker: выполните локально быструю проверку (check.sh --fast) с базой $fast_base на машине с Docker" >&2
         exit 1
     fi
 fi
