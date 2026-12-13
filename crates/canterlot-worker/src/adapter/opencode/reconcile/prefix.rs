@@ -1,7 +1,11 @@
 //! Полная проверка истории для нативного ответвления: отдельный путь поверх `tail_within`.
 
 use serde_json::Value;
-use std::fmt;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryBudgets {
@@ -156,11 +160,318 @@ impl fmt::Display for PrefixError {
 
 impl std::error::Error for PrefixError {}
 
+struct ParsedRecord {
+    record: HistoryRecord,
+    created: u64,
+}
+
+fn kind_tag(kind: RecordKind) -> u8 {
+    match kind {
+        RecordKind::User => 1,
+        RecordKind::Assistant => 2,
+        RecordKind::Idle => 3,
+    }
+}
+
+fn push_field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|key| {
+                    format!(
+                        "{}:{}",
+                        canonical_json(&Value::String((*key).clone())),
+                        canonical_json(&map[*key])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn content_digest(normalized: &Value) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    push_field(&mut hasher, canonical_json(normalized).as_bytes());
+    hasher.finalize().into()
+}
+
+fn check_keys(map: &serde_json::Map<String, Value>, allowed: &[&str]) -> Result<(), PrefixError> {
+    if map.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(PrefixError::UnknownField);
+    }
+    Ok(())
+}
+
+fn required_string(map: &serde_json::Map<String, Value>, key: &str) -> Result<String, PrefixError> {
+    let value = map
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or(PrefixError::UnsupportedRecord)?;
+    Ok(value.to_owned())
+}
+
+fn parse_time(value: Option<&Value>, allowed: &[&str]) -> Result<(Value, u64), PrefixError> {
+    let Some(Value::Object(map)) = value else {
+        return Err(PrefixError::UnsupportedRecord);
+    };
+    check_keys(map, allowed)?;
+    let created = map
+        .get("created")
+        .and_then(Value::as_u64)
+        .ok_or(PrefixError::UnsupportedRecord)?;
+    for key in allowed.iter().skip(1) {
+        if let Some(field) = map.get(*key) {
+            if field.as_u64().is_none() {
+                return Err(PrefixError::UnsupportedRecord);
+            }
+        }
+    }
+    Ok((value.cloned().unwrap_or(Value::Null), created))
+}
+
+fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixError> {
+    let Some(map) = raw.as_object() else {
+        return Err(PrefixError::UnsupportedRecord);
+    };
+    let id = required_string(map, "id")?;
+    if let Some(owner) = map.get("sessionID") {
+        let owner = owner.as_str().ok_or(PrefixError::UnsupportedRecord)?;
+        if owner != session_id {
+            return Err(PrefixError::WrongSession);
+        }
+    }
+    let record_type = required_string(map, "type")?;
+    match record_type.as_str() {
+        "user" => {
+            check_keys(
+                map,
+                &["id", "type", "text", "time", "metadata", "sessionID"],
+            )?;
+            let text = map
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or(PrefixError::UnsupportedRecord)?;
+            let (time, created) = parse_time(map.get("time"), &["created"])?;
+            let mut command_id = None;
+            let mut metadata = Value::Null;
+            if let Some(raw_metadata) = map.get("metadata") {
+                let Some(metadata_map) = raw_metadata.as_object() else {
+                    return Err(PrefixError::UnsupportedRecord);
+                };
+                check_keys(metadata_map, &["canterlot_command"])?;
+                if let Some(command) = metadata_map.get("canterlot_command") {
+                    let command = command
+                        .as_str()
+                        .filter(|text| !text.is_empty())
+                        .ok_or(PrefixError::UnsupportedRecord)?;
+                    command_id = Some(command.to_owned());
+                }
+                metadata = raw_metadata.clone();
+            }
+            let normalized = serde_json::json!({
+                "kind": "user", "text": text, "time": time, "metadata": metadata,
+            });
+            Ok(ParsedRecord {
+                record: HistoryRecord {
+                    id,
+                    kind: RecordKind::User,
+                    content_digest: content_digest(&normalized),
+                    command_id,
+                    completed: false,
+                    idle_outcome: None,
+                },
+                created,
+            })
+        }
+        "assistant" => {
+            check_keys(
+                map,
+                &[
+                    "id",
+                    "type",
+                    "agent",
+                    "content",
+                    "cost",
+                    "finish",
+                    "model",
+                    "time",
+                    "tokens",
+                    "sessionID",
+                ],
+            )?;
+            let agent = required_string(map, "agent")?;
+            let finish = required_string(map, "finish")?;
+            if finish != "stop" {
+                return Err(PrefixError::UnsupportedRecord);
+            }
+            map.get("cost")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .ok_or(PrefixError::UnsupportedRecord)?;
+            let (time, created) = parse_time(
+                map.get("time"),
+                &["created", "firstToken", "streamed", "completed"],
+            )?;
+            let completed = time.get("completed").and_then(Value::as_u64);
+            if completed.is_some_and(|done| done < created) {
+                return Err(PrefixError::UnsupportedRecord);
+            }
+            let Some(content) = map.get("content").and_then(Value::as_array) else {
+                return Err(PrefixError::UnsupportedRecord);
+            };
+            if content.is_empty() {
+                return Err(PrefixError::UnsupportedRecord);
+            }
+            for part in content {
+                let Some(part_map) = part.as_object() else {
+                    return Err(PrefixError::UnsupportedRecord);
+                };
+                check_keys(part_map, &["type", "text"])?;
+                if part_map.get("type").and_then(Value::as_str) != Some("text") {
+                    return Err(PrefixError::UnsupportedRecord);
+                }
+                if part_map.get("text").and_then(Value::as_str).is_none() {
+                    return Err(PrefixError::UnsupportedRecord);
+                }
+            }
+            let Some(model) = map.get("model") else {
+                return Err(PrefixError::UnsupportedRecord);
+            };
+            let Some(model_map) = model.as_object() else {
+                return Err(PrefixError::UnsupportedRecord);
+            };
+            check_keys(model_map, &["id", "providerID", "variant"])?;
+            required_string(model_map, "id")?;
+            required_string(model_map, "providerID")?;
+            if let Some(variant) = model_map.get("variant") {
+                if !(variant.is_string() || variant.is_null()) {
+                    return Err(PrefixError::UnsupportedRecord);
+                }
+            }
+            let Some(tokens) = map.get("tokens") else {
+                return Err(PrefixError::UnsupportedRecord);
+            };
+            let Some(tokens_map) = tokens.as_object() else {
+                return Err(PrefixError::UnsupportedRecord);
+            };
+            check_keys(tokens_map, &["input", "output", "reasoning", "cache"])?;
+            for key in ["input", "output"] {
+                if tokens_map.get(key).and_then(Value::as_u64).is_none() {
+                    return Err(PrefixError::UnsupportedRecord);
+                }
+            }
+            if let Some(reasoning) = tokens_map.get("reasoning") {
+                if reasoning.as_u64().is_none() {
+                    return Err(PrefixError::UnsupportedRecord);
+                }
+            }
+            if let Some(cache) = tokens_map.get("cache") {
+                let Some(cache_map) = cache.as_object() else {
+                    return Err(PrefixError::UnsupportedRecord);
+                };
+                check_keys(cache_map, &["read", "write"])?;
+                for key in ["read", "write"] {
+                    if let Some(field) = cache_map.get(key) {
+                        if field.as_u64().is_none() {
+                            return Err(PrefixError::UnsupportedRecord);
+                        }
+                    }
+                }
+            }
+            let normalized = serde_json::json!({
+                "kind": "assistant", "agent": agent, "content": map["content"],
+                "cost": map["cost"], "finish": finish, "model": model,
+                "time": time, "tokens": tokens,
+            });
+            Ok(ParsedRecord {
+                record: HistoryRecord {
+                    id,
+                    kind: RecordKind::Assistant,
+                    content_digest: content_digest(&normalized),
+                    command_id: None,
+                    completed: completed.is_some(),
+                    idle_outcome: None,
+                },
+                created,
+            })
+        }
+        "idle" => {
+            check_keys(
+                map,
+                &["id", "type", "outcome", "time", "error", "sessionID"],
+            )?;
+            let outcome = match map.get("outcome").and_then(Value::as_str) {
+                Some("succeeded") => IdleOutcome::Succeeded,
+                Some("failed") => IdleOutcome::Failed,
+                _ => return Err(PrefixError::UnsupportedRecord),
+            };
+            if outcome == IdleOutcome::Succeeded && map.contains_key("error") {
+                return Err(PrefixError::UnknownField);
+            }
+            let (time, created) = parse_time(map.get("time"), &["created"])?;
+            let normalized = serde_json::json!({
+                "kind": "idle",
+                "outcome": if outcome == IdleOutcome::Succeeded { "succeeded" } else { "failed" },
+                "error": map.get("error").cloned().unwrap_or(Value::Null),
+                "time": time,
+            });
+            Ok(ParsedRecord {
+                record: HistoryRecord {
+                    id,
+                    kind: RecordKind::Idle,
+                    content_digest: content_digest(&normalized),
+                    command_id: None,
+                    completed: false,
+                    idle_outcome: Some(outcome),
+                },
+                created,
+            })
+        }
+        _ => Err(PrefixError::UnsupportedRecord),
+    }
+}
+
 pub struct HistoryAccumulator {
     session_id: String,
     budgets: HistoryBudgets,
     order: PageOrder,
     complete: bool,
+    wire: Vec<ParsedRecord>,
+    seen_ids: HashSet<String>,
+    issued_cursors: HashSet<String>,
+    seen_next: HashSet<String>,
+    used_cursors: HashSet<String>,
+    pages: usize,
+    bytes_spent: usize,
+    items: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum TurnState {
+    Boundary,
+    AfterUser {
+        assistants: usize,
+        all_completed: bool,
+    },
+    AfterAssistant {
+        assistants: usize,
+        all_completed: bool,
+    },
 }
 
 impl HistoryAccumulator {
@@ -170,6 +481,14 @@ impl HistoryAccumulator {
             budgets,
             order,
             complete: false,
+            wire: Vec::new(),
+            seen_ids: HashSet::new(),
+            issued_cursors: HashSet::new(),
+            seen_next: HashSet::new(),
+            used_cursors: HashSet::new(),
+            pages: 0,
+            bytes_spent: 0,
+            items: 0,
         }
     }
 
@@ -177,44 +496,373 @@ impl HistoryAccumulator {
         self.complete
     }
 
-    pub fn push_page(&mut self, _page: PageInput<'_>) -> Result<(), PrefixError> {
-        let _ = (&self.session_id, &self.budgets, self.order);
-        Err(PrefixError::UnsupportedRecord)
+    pub fn push_page(&mut self, page: PageInput<'_>) -> Result<(), PrefixError> {
+        if self.complete {
+            return Err(PrefixError::AlreadyComplete);
+        }
+        if page.order != self.order || page.requested == 0 {
+            return Err(if page.order != self.order {
+                PrefixError::WrongOrder
+            } else {
+                PrefixError::MalformedPage
+            });
+        }
+        if self.pages >= self.budgets.max_pages {
+            return Err(PrefixError::BudgetExceeded);
+        }
+        let effective_bytes = page.bytes.max(page.reply.to_string().len());
+        let new_bytes = self
+            .bytes_spent
+            .checked_add(effective_bytes)
+            .ok_or(PrefixError::BudgetExceeded)?;
+        if new_bytes > self.budgets.max_bytes {
+            return Err(PrefixError::BudgetExceeded);
+        }
+        if let Some(cursor) = page.using_cursor {
+            if cursor.is_empty() || !self.issued_cursors.contains(cursor) {
+                return Err(PrefixError::MalformedPage);
+            }
+            if !self.used_cursors.insert(cursor.to_owned()) {
+                return Err(PrefixError::LoopingCursor);
+            }
+        } else if self.pages > 0 {
+            return Err(PrefixError::MalformedPage);
+        }
+        let Some(reply_map) = page.reply.as_object() else {
+            return Err(PrefixError::MalformedPage);
+        };
+        check_keys(reply_map, &["data", "cursor"])?;
+        let Some(data) = reply_map.get("data").and_then(Value::as_array) else {
+            return Err(PrefixError::MalformedPage);
+        };
+        if data.len() > page.requested {
+            return Err(PrefixError::MalformedPage);
+        }
+        if self.items + data.len() > self.budgets.max_items {
+            return Err(PrefixError::BudgetExceeded);
+        }
+        let next: Option<String> = match reply_map.get("cursor") {
+            None | Some(Value::Null) => None,
+            Some(cursor) => {
+                let Some(cursor_map) = cursor.as_object() else {
+                    return Err(PrefixError::MalformedPage);
+                };
+                check_keys(cursor_map, &["next"])?;
+                let next = cursor_map
+                    .get("next")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .ok_or(PrefixError::MissingCursor)?;
+                Some(next.to_owned())
+            }
+        };
+        match &next {
+            Some(next) => {
+                if data.len() < page.requested {
+                    return Err(PrefixError::IncompletePagination);
+                }
+                if page.using_cursor == Some(next.as_str()) || self.seen_next.contains(next) {
+                    return Err(PrefixError::LoopingCursor);
+                }
+            }
+            None => {
+                if data.len() == page.requested {
+                    return Err(PrefixError::MissingCursor);
+                }
+            }
+        }
+        for raw in data {
+            let parsed = parse_record(raw, &self.session_id)?;
+            if !self.seen_ids.insert(parsed.record.id.clone()) {
+                return Err(PrefixError::DuplicateId);
+            }
+            self.wire.push(parsed);
+        }
+        self.items += data.len();
+        self.pages += 1;
+        self.bytes_spent = new_bytes;
+        if let Some(next) = next {
+            self.seen_next.insert(next.clone());
+            self.issued_cursors.insert(next);
+        } else {
+            self.complete = true;
+        }
+        Ok(())
     }
 
-    pub fn finish(self) -> Result<FullHistory, PrefixError> {
-        Err(PrefixError::UnsupportedRecord)
+    pub fn finish(mut self) -> Result<FullHistory, PrefixError> {
+        if !self.complete {
+            return Err(PrefixError::IncompletePagination);
+        }
+        if self.order == PageOrder::Descending {
+            self.wire.reverse();
+        }
+        if self
+            .wire
+            .windows(2)
+            .any(|pair| pair[0].created > pair[1].created)
+        {
+            return Err(PrefixError::WrongOrder);
+        }
+        let mut state = TurnState::Boundary;
+        for parsed in &self.wire {
+            state = match (&state, parsed.record.kind) {
+                (TurnState::Boundary, RecordKind::User) => TurnState::AfterUser {
+                    assistants: 0,
+                    all_completed: true,
+                },
+                (
+                    TurnState::AfterUser {
+                        assistants,
+                        all_completed,
+                    }
+                    | TurnState::AfterAssistant {
+                        assistants,
+                        all_completed,
+                    },
+                    RecordKind::Assistant,
+                ) => TurnState::AfterAssistant {
+                    assistants: assistants + 1,
+                    all_completed: *all_completed && parsed.record.completed,
+                },
+                (TurnState::AfterUser { assistants, .. }, RecordKind::Idle)
+                | (TurnState::AfterAssistant { assistants, .. }, RecordKind::Idle) => {
+                    let all_completed = match &state {
+                        TurnState::AfterUser { all_completed, .. }
+                        | TurnState::AfterAssistant { all_completed, .. } => *all_completed,
+                        TurnState::Boundary => false,
+                    };
+                    if *assistants == 0 {
+                        return Err(PrefixError::WrongOrder);
+                    }
+                    if !all_completed {
+                        return Err(PrefixError::PartialRecord);
+                    }
+                    TurnState::Boundary
+                }
+                _ => return Err(PrefixError::WrongOrder),
+            };
+        }
+        let _ = state;
+        let mut hasher = Sha256::new();
+        for parsed in &self.wire {
+            push_field(&mut hasher, parsed.record.id.as_bytes());
+            hasher.update([kind_tag(parsed.record.kind)]);
+            push_field(&mut hasher, &parsed.record.content_digest);
+        }
+        Ok(FullHistory {
+            digest: hasher.finalize().into(),
+            session_id: self.session_id,
+            records: self.wire.into_iter().map(|parsed| parsed.record).collect(),
+        })
     }
+}
+
+fn resolve_index(history: &FullHistory, trusted: &TrustedCut) -> Result<usize, PrefixError> {
+    if trusted.session_id.is_empty()
+        || trusted.command_id.is_empty()
+        || trusted.message_id.as_deref() == Some("")
+    {
+        return Err(PrefixError::UntrustedBinding);
+    }
+    if trusted.session_id != history.session_id {
+        return Err(PrefixError::WrongSession);
+    }
+    let metadata_matches: Vec<usize> = history
+        .records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| {
+            record.kind == RecordKind::User
+                && record.command_id.as_deref() == Some(trusted.command_id.as_str())
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if let Some(hint) = &trusted.message_id {
+        if let Some(index) = history.records.iter().position(|record| &record.id == hint) {
+            let record = &history.records[index];
+            if record.kind != RecordKind::User {
+                return Err(PrefixError::WrongCut);
+            }
+            if record.command_id.as_deref() != Some(trusted.command_id.as_str()) {
+                return Err(PrefixError::TamperedBinding);
+            }
+            if metadata_matches != [index] {
+                return Err(PrefixError::TamperedBinding);
+            }
+            return Ok(index);
+        }
+    }
+    match metadata_matches.as_slice() {
+        [] => Err(PrefixError::CutNotFound),
+        [index] => Ok(*index),
+        _ => Err(PrefixError::AmbiguousProvenance),
+    }
+}
+
+fn verified_cut(history: &FullHistory, index: usize) -> VerifiedCut {
+    let mut hasher = Sha256::new();
+    for record in &history.records[..index] {
+        hasher.update([kind_tag(record.kind)]);
+        push_field(&mut hasher, &record.content_digest);
+    }
+    VerifiedCut {
+        cut_id: history.records[index].id.clone(),
+        prefix_ids: history.records[..index]
+            .iter()
+            .map(|record| record.id.clone())
+            .collect(),
+        prefix_digest: hasher.finalize().into(),
+        prefix_len: index,
+    }
+}
+
+fn check_settled_prefix(history: &FullHistory, index: usize) -> Result<(), PrefixError> {
+    let prefix = &history.records[..index];
+    if prefix
+        .iter()
+        .any(|record| record.kind == RecordKind::Assistant && !record.completed)
+    {
+        return Err(PrefixError::PartialRecord);
+    }
+    if !prefix.is_empty()
+        && !matches!(
+            prefix.last().map(|record| record.kind),
+            Some(RecordKind::Idle)
+        )
+    {
+        return Err(PrefixError::PartialRecord);
+    }
+    Ok(())
 }
 
 pub fn resolve_settled_cut(
-    _history: &FullHistory,
-    _trusted: &TrustedCut,
+    history: &FullHistory,
+    trusted: &TrustedCut,
 ) -> Result<VerifiedCut, PrefixError> {
-    Err(PrefixError::UnsupportedRecord)
+    let index = resolve_index(history, trusted)?;
+    check_settled_prefix(history, index)?;
+    Ok(verified_cut(history, index))
 }
 
 pub fn verify_busy_cut(
-    _first: &FullHistory,
-    _second: &FullHistory,
-    _trusted: &TrustedCut,
-    _parent_active: Option<bool>,
+    first: &FullHistory,
+    second: &FullHistory,
+    trusted: &TrustedCut,
+    parent_active: Option<bool>,
 ) -> Result<VerifiedCut, PrefixError> {
-    Err(PrefixError::UnsupportedRecord)
+    // Активность обязана прийти от сервера-владельца родителя; вид чужого сервера не учитывается.
+    if parent_active != Some(true) {
+        return Err(PrefixError::ActivityUnknown);
+    }
+    assert_stable(first, second)?;
+    let index = resolve_index(first, trusted)?;
+    if index + 1 != first.records.len() {
+        return Err(PrefixError::WrongCut);
+    }
+    if index == 0 {
+        return Err(PrefixError::MissingSucceededIdle);
+    }
+    let preceding = &first.records[index - 1];
+    if preceding.kind != RecordKind::Idle || preceding.idle_outcome != Some(IdleOutcome::Succeeded)
+    {
+        return Err(PrefixError::MissingSucceededIdle);
+    }
+    if index < 2 {
+        return Err(PrefixError::PartialRecord);
+    }
+    let settled = &first.records[index - 2];
+    if settled.kind != RecordKind::Assistant || !settled.completed {
+        return Err(PrefixError::PartialRecord);
+    }
+    check_settled_prefix(first, index)?;
+    Ok(verified_cut(first, index))
 }
 
 pub fn assert_stable(first: &FullHistory, second: &FullHistory) -> Result<[u8; 32], PrefixError> {
-    let _ = (first, second);
-    Err(PrefixError::UnsupportedRecord)
+    if first.session_id != second.session_id {
+        return Err(PrefixError::WrongSession);
+    }
+    let stable = first.records.len() == second.records.len()
+        && first.records.iter().zip(&second.records).all(|(a, b)| {
+            a.id == b.id
+                && a.kind == b.kind
+                && a.content_digest == b.content_digest
+                && a.command_id == b.command_id
+                && a.completed == b.completed
+                && a.idle_outcome == b.idle_outcome
+        });
+    if !stable {
+        return Err(PrefixError::UnstableHistory);
+    }
+    Ok(first.digest)
 }
 
 pub fn verify_child_prefix(
-    _source: &FullHistory,
-    _cut: &VerifiedCut,
-    _child: &FullHistory,
-    _evidence: &ForkEvidence,
+    source: &FullHistory,
+    cut: &VerifiedCut,
+    child: &FullHistory,
+    evidence: &ForkEvidence,
 ) -> Result<ChildVerification, PrefixError> {
-    Err(PrefixError::UnsupportedRecord)
+    if evidence.source_session_id != source.session_id
+        || evidence.child_session_id != child.session_id
+        || source.session_id == child.session_id
+        || source.session_id.is_empty()
+        || child.session_id.is_empty()
+    {
+        return Err(PrefixError::WrongSession);
+    }
+    // Граница из метаданных необходима, но сама по себе ничего не доказывает: ниже сверяется содержимое.
+    if evidence.before_id != cut.cut_id {
+        return Err(PrefixError::TamperedBinding);
+    }
+    if cut.prefix_len > source.records.len() {
+        return Err(PrefixError::WrongCut);
+    }
+    let prefix = &source.records[..cut.prefix_len];
+    let expected_ids: Vec<&str> = prefix.iter().map(|record| record.id.as_str()).collect();
+    let cut_ids: Vec<&str> = cut.prefix_ids.iter().map(String::as_str).collect();
+    if cut_ids != expected_ids {
+        return Err(PrefixError::WrongCut);
+    }
+    if child.records.len() != prefix.len() {
+        return Err(PrefixError::ChildMismatch);
+    }
+    let source_positions: HashMap<&str, usize> = source
+        .records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| (record.id.as_str(), index))
+        .collect();
+    let mut child_seen: HashSet<&str> = HashSet::new();
+    let mut mapping = Vec::with_capacity(prefix.len());
+    let mut hasher = Sha256::new();
+    for (index, (source_record, child_record)) in prefix.iter().zip(&child.records).enumerate() {
+        if source_record.kind != child_record.kind
+            || source_record.content_digest != child_record.content_digest
+        {
+            return Err(PrefixError::ChildMismatch);
+        }
+        if !child_seen.insert(child_record.id.as_str()) {
+            return Err(PrefixError::NonInjectiveRename);
+        }
+        if child_record.id == cut.cut_id {
+            return Err(PrefixError::NonInjectiveRename);
+        }
+        if let Some(position) = source_positions.get(child_record.id.as_str()) {
+            if *position != index {
+                return Err(PrefixError::NonInjectiveRename);
+            }
+        }
+        push_field(&mut hasher, source_record.id.as_bytes());
+        push_field(&mut hasher, child_record.id.as_bytes());
+        push_field(&mut hasher, &source_record.content_digest);
+        mapping.push((source_record.id.clone(), child_record.id.clone()));
+    }
+    Ok(ChildVerification {
+        mapping,
+        digest: hasher.finalize().into(),
+    })
 }
 
 #[cfg(test)]
