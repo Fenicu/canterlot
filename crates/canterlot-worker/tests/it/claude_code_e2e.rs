@@ -965,13 +965,24 @@ async fn version_probe_retries_are_bounded_without_wall_clock() {
     std::fs::write(&exe, b"binary").unwrap();
     let limits = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&limits);
-    let result = cli_version::cached_check(&exe, Duration::from_millis(10), None, move |limit| {
-        let recorder = Arc::clone(&recorder);
-        async move {
-            recorder.lock().unwrap().push(limit);
-            Err(VersionError::Timeout)
-        }
-    })
+    let policy = cli_version::VersionPolicy {
+        prefix: "",
+        minimum: (0, 0, 0),
+        verified: &[],
+    };
+    let result = cli_version::cached_check(
+        &exe,
+        Duration::from_millis(10),
+        None,
+        &policy,
+        move |limit| {
+            let recorder = Arc::clone(&recorder);
+            async move {
+                recorder.lock().unwrap().push(limit);
+                Err(VersionError::Timeout)
+            }
+        },
+    )
     .await;
     assert_eq!(result, Err(VersionError::Timeout));
     assert_eq!(

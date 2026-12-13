@@ -6,7 +6,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 pub use crate::adapter::cli_version::{CliVersion, VersionError};
-use crate::adapter::cli_version::{DEFAULT_PROBE_DEADLINE, cached_check};
+use crate::adapter::cli_version::{DEFAULT_PROBE_DEADLINE, VersionPolicy, cached_check};
 use crate::adapter::codex::process::GroupKill;
 use crate::adapter::{reaped, spawn_with_retry_io};
 
@@ -14,6 +14,13 @@ const OUTPUT_CAP: u64 = 64 * 1024;
 
 pub const MIN_SUPPORTED_VERSION: (u32, u32, u32) = (2, 1, 311);
 pub const VERIFIED_VERSIONS: &[(u32, u32, u32)] = &[(2, 1, 311), (2, 1, 332)];
+
+// Только для переклассификации кэша: проба ниже разбирает вывод по-своему.
+const POLICY: VersionPolicy = VersionPolicy {
+    prefix: "",
+    minimum: MIN_SUPPORTED_VERSION,
+    verified: VERIFIED_VERSIONS,
+};
 
 /// Первая версия, на которой `--prompt-suggestions` проверен вживую; старее флаг не передаётся.
 pub const PROMPT_SUGGESTIONS_MIN_VERSION: (u32, u32, u32) = (2, 1, 317);
@@ -72,7 +79,7 @@ pub async fn check_with_cache(
     first: Duration,
     cache: Option<&Path>,
 ) -> Result<CliVersion, VersionError> {
-    cached_check(executable, first, cache, |limit| {
+    cached_check(executable, first, cache, &POLICY, |limit| {
         check_within(executable, limit)
     })
     .await

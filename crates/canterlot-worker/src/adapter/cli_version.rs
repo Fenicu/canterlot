@@ -102,6 +102,12 @@ impl VersionPolicy {
             Ok(CliVersion::UntestedNewer(label))
         }
     }
+
+    /// Переклассификация метки из кэша по текущей политике: метка хранится
+    /// без подписи CLI, поэтому тот же разбор применим и к ней.
+    pub fn reclassify(&self, cached: &CliVersion) -> Result<CliVersion, VersionError> {
+        self.classify(cached.label())
+    }
 }
 
 /// Успешная проба помнится по самому бинарнику: путь, размер, mtime и inode.
@@ -226,13 +232,32 @@ fn disk_remember(cache: &Path, key: &Path, identity: &Identity, version: &CliVer
     }
 }
 
+enum CacheHit {
+    Fresh(CliVersion),
+    BelowMinimum(String),
+    // Метка не разбирается политикой: попаданию в кэш верить нельзя.
+    Malformed,
+}
+
+fn reclassify_hit(policy: &VersionPolicy, version: &CliVersion) -> CacheHit {
+    match policy.reclassify(version) {
+        Ok(fresh) => CacheHit::Fresh(fresh),
+        Err(VersionError::BelowMinimum(label)) => CacheHit::BelowMinimum(label),
+        Err(_) => CacheHit::Malformed,
+    }
+}
+
 /// Проба с кэшем и повтором только по таймауту: три попытки, повторы вдвое
 /// дольше первой. Худшая добавка к старту — `4 × first` (20 с при умолчании).
 /// `cache` — общий на процессы файл; без него кэш живёт только в памяти.
+/// Попадание в кэш переклассифицируется по `policy` текущего воркера:
+/// прежняя подпись могла устареть после изменения списка проверенных
+/// версий или минимума; неразборчивая метка отправляет на свежую пробу.
 pub async fn cached_check<F, Fut>(
     executable: &Path,
     first: Duration,
     cache: Option<&Path>,
+    policy: &VersionPolicy,
     probe: F,
 ) -> Result<CliVersion, VersionError>
 where
@@ -240,14 +265,33 @@ where
     Fut: Future<Output = Result<CliVersion, VersionError>>,
 {
     if let Some(version) = cached(executable) {
-        return Ok(version);
+        match reclassify_hit(policy, &version) {
+            CacheHit::Fresh(fresh) => {
+                if fresh != version {
+                    remember(executable, fresh.clone());
+                }
+                return Ok(fresh);
+            }
+            CacheHit::BelowMinimum(label) => return Err(VersionError::BelowMinimum(label)),
+            CacheHit::Malformed => {}
+        }
     }
     let current = identity(executable);
-    if let (Some(cache), Some((path, identity))) = (cache, &current)
+    if let Some(cache) = cache
+        && let Some((path, identity)) = &current
         && let Some(version) = disk_cached(cache, path, identity)
     {
-        remember(executable, version.clone());
-        return Ok(version);
+        match reclassify_hit(policy, &version) {
+            CacheHit::Fresh(fresh) => {
+                remember(executable, fresh.clone());
+                if fresh != version {
+                    disk_remember(cache, path, identity, &fresh);
+                }
+                return Ok(fresh);
+            }
+            CacheHit::BelowMinimum(label) => return Err(VersionError::BelowMinimum(label)),
+            CacheHit::Malformed => {}
+        }
     }
     let retry = first.saturating_mul(2);
     for limit in [first, retry, retry] {
@@ -314,9 +358,18 @@ mod disk_cache_tests {
             &identity,
             &CliVersion::Verified("2.1.311".into()),
         );
-        let result = cached_check(&exe, Duration::from_millis(50), Some(&cache), |_| async {
-            Err(VersionError::Failed)
-        })
+        let policy = VersionPolicy {
+            prefix: "",
+            minimum: (2, 1, 0),
+            verified: &[(2, 1, 311)],
+        };
+        let result = cached_check(
+            &exe,
+            Duration::from_millis(50),
+            Some(&cache),
+            &policy,
+            |_| async { Err(VersionError::Failed) },
+        )
         .await;
         assert_eq!(result, Ok(CliVersion::Verified("2.1.311".into())));
     }
