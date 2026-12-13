@@ -12,6 +12,7 @@
   import { waitingForLink } from '#lib/sync/link.js';
   import type { InputView } from '#lib/stores/inputs.js';
   import AttachmentTile from '#lib/timeline/AttachmentTile.svelte';
+  import { pendingCountLabel, pendingSummary } from '#lib/timeline/pendingSummary.js';
   import { turnIsLive } from '#lib/composer/sendRules.js';
   import { CANCEL_REQUESTED_LABEL } from '#lib/stores/inputs.js';
   import type { ChatStore, ScheduledMessage } from '#lib/stores/chat.svelte.js';
@@ -27,12 +28,14 @@
   import { gapFold } from '#lib/ui/fold.js';
   import { swapOn } from '#lib/ui/swap.js';
 
-  let { chat }: { chat: ChatStore } = $props();
-  const items = $derived(chat.strip());
+  // `phone`: очередь живёт только в листе, а телефонный ряд над полем показывает лишь счётчик.
+  // Экземпляр один и тот же при смене раскладки: правки, набранные в очереди, не размонтируются.
+  let { chat, phone = false, sheetOpen = $bindable(false) }: { chat: ChatStore; phone?: boolean; sheetOpen?: boolean } = $props();
+  const summary = $derived(pendingSummary(chat));
+  const items = $derived(summary.items);
   const today = $derived(ticker.day);
-  // Хаб отдаёт и завершённые задания: снимок держит их до 30 дней.
-  const scheduled = $derived(chat.scheduled.filter((item) => item.state === 'pending'));
-  const failed = $derived(chat.scheduled.filter((item) => item.state === 'failed'));
+  const scheduled = $derived(summary.scheduled);
+  const failed = $derived(summary.failed);
   let lost = $state<Record<string, boolean>>({});
   let notes = $state<Record<string, string>>({});
   let editId = $state<string | null>(null);
@@ -42,8 +45,8 @@
 
   const COLLAPSE_ABOVE = 3;
   const VISIBLE = 2;
-  const total = $derived(items.length + scheduled.length + failed.length);
-  const collapsed = $derived(!expanded && total > COLLAPSE_ABOVE);
+  const total = $derived(summary.total);
+  const collapsed = $derived(!phone && !expanded && total > COLLAPSE_ABOVE);
   // Сначала показываем очередь: одно скрытое сообщение заняло бы столько же места, сколько строка «Ещё».
   const shownItems = $derived(collapsed ? items.slice(0, VISIBLE) : items);
   const shownScheduled = $derived(collapsed ? scheduled.slice(0, Math.max(0, VISIBLE - shownItems.length)) : scheduled);
@@ -209,7 +212,7 @@
     editing = { ...editing, [input.key]: true };
   }
 
-  // Карточка удержания просит поправить сообщение: оно может прятаться за «Ещё».
+  // Карточка удержания просит поправить сообщение: оно может прятаться за «Ещё» или за закрытым листом.
   $effect(() => {
     const asked = chat.stripEdit;
     if (!asked) return;
@@ -217,9 +220,16 @@
       chat.stripEdit = null;
       const input = items.find((item) => item.id === asked.inputId);
       if (!input || input.state !== 'queued') return;
-      expanded = true;
+      // На телефоне запрос открывает лист; в обычном виде раскрывает полосу.
+      if (phone) sheetOpen = true;
+      else expanded = true;
       startEdit(input);
-      void tick().then(() => document.getElementById(`strip-edit-${input.key}`)?.focus());
+      void (async () => {
+        await tick();
+        // Лист телефона сперва должен открыться: скрытое поле фокус не примет.
+        if (phone) await tick();
+        document.getElementById(`strip-edit-${input.key}`)?.focus();
+      })();
     });
   });
 
@@ -266,7 +276,7 @@
   }
 </script>
 
-<div class="strip">
+{#snippet queueItems()}
   {#each shownItems as input (input.key)}
     {@const op = getRuntime().journal.ops.get(input.key)}
     <!-- Сообщение встаёт в очередь и уходит из неё складкой, а слово доставки сменяется подписью. -->
@@ -435,12 +445,21 @@
       <span class="actions"><Button onclick={() => takeBackFailed(item)}>Вернуть в черновик</Button></span>
     </div>
   {/each}
-  {#if hidden > 0}
+  {#if !phone && hidden > 0}
     <button type="button" class="more" onclick={() => { expanded = true; }}>Ещё {hidden} в очереди</button>
-  {:else if expanded && total > COLLAPSE_ABOVE}
+  {:else if !phone && expanded && total > COLLAPSE_ABOVE}
     <button type="button" class="more" data-fold onclick={() => { expanded = false; }}>Свернуть</button>
   {/if}
-</div>
+{/snippet}
+
+{#if phone}
+  <!-- Тело листа само прокручивается и ограничено по высоте; второй свёртки внутри не нужно. -->
+  <Sheet open={sheetOpen} title="Очередь сообщений" subtitle={pendingCountLabel(total)} routeKey="pending-queue" onclose={() => { sheetOpen = false; }}>
+    <div class="strip sheet-strip">{@render queueItems()}</div>
+  </Sheet>
+{:else}
+  <div class="strip">{@render queueItems()}</div>
+{/if}
 
 {#if editId !== null}
   <Sheet open title="Изменить отправку" onclose={() => (editId = null)}>
@@ -464,6 +483,8 @@
 <style>
   /* Раскрытая очередь выше своего предела прокручивается сама, а не выдавливает поле ввода. */
   .strip { display: flex; flex-direction: column; gap: var(--s2); flex: 0 1 auto; min-height: 0; max-height: var(--stack-max); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: var(--s3) var(--gutter); }
+  /* В листе прокручивается тело листа: своя прокрутка полосы поверх него не нужна. */
+  .strip.sheet-strip { max-height: none; overflow: visible; padding: var(--s0); }
   /* «Свернуть» закреплена полосой у нижней кромки прокручиваемой очереди: раскрытый список не прячет её. */
   .strip > .more[data-fold] {
     position: sticky;

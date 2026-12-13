@@ -25,10 +25,10 @@ describe('chat/TodoPanel', () => {
 		localStorage.clear();
 	});
 
-	function show(chat: ChatStore): HTMLElement {
+	function show(chat: ChatStore, details = false): HTMLElement {
 		const target = document.createElement('div');
 		document.body.appendChild(target);
-		instance = mount(TodoPanel, { target, props: { chat } });
+		instance = mount(TodoPanel, { target, props: { chat, details } });
 		flushSync();
 		return target;
 	}
@@ -81,6 +81,17 @@ describe('chat/TodoPanel', () => {
 	it('empty_list_removes_the_panel_from_above_the_composer', () => {
 		const target = show(chatWith([]));
 		expect(target.querySelector('[aria-label="Список задач агента"]')).toBeNull();
+	});
+
+	it('details_mode_shows_the_whole_list_without_the_slim_toggle', () => {
+		const target = show(chatWith(owners()), true);
+		// В листе телефона нет второй строки-переключателя: список раскрыт сразу.
+		expect(target.querySelector('button')).toBeNull();
+		const list = target.querySelector<HTMLElement>('ol')!;
+		expect(list.querySelectorAll('li')).toHaveLength(4);
+		expect(list.textContent).toContain('Сводка для оркестратора');
+		// Режим текста на устройстве не меняет выбор свёртки обычной панели.
+		expect(localStorage.getItem('canterlot.todo-open')).toBeNull();
 	});
 
 	it('finished_list_says_so_in_the_success_tone', () => {

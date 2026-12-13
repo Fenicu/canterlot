@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { flushSync, mount, unmount } from "svelte";
+import { flushSync, mount, tick, unmount } from "svelte";
 import PendingStrip from "#lib/timeline/PendingStrip.svelte";
 import { bindReturned } from "#lib/composer/returned.js";
 import type { ChatStore } from "#lib/stores/chat.svelte.js";
 
-vi.mock("#lib/ui/Sheet.svelte", () => ({ default: () => undefined }));
+vi.mock("#lib/ui/Sheet.svelte", async () => ({ default: (await import("../chat/support/SheetStub.svelte")).default }));
 vi.mock("#lib/app/runtime.js", () => ({
   getRuntime: () => ({ journal: { ops: new Map() }, drafts: {} }),
 }));
@@ -40,12 +40,36 @@ describe("timeline/PendingStrip", () => {
     document.body.textContent = "";
   });
 
-  function render(chat: ChatStore): HTMLElement {
+  function render(chat: ChatStore, phone = false): HTMLElement {
     const target = document.createElement("div");
     document.body.appendChild(target);
-    instance = mount(PendingStrip, { target, props: { chat } });
+    instance = mount(PendingStrip, { target, props: { chat, phone } });
     flushSync();
     return target;
+  }
+
+  const manyQueued = () =>
+    ["первое", "второе", "третье", "четвёртое", "пятое"].map((text, index) => ({
+      key: `k${index}`,
+      id: `input-${index}`,
+      text,
+      attachments: [],
+      state: "queued",
+      revision: 1,
+      cancelRequested: false,
+    }));
+
+  function phoneChat(over: Record<string, unknown> = {}): ChatStore {
+    return {
+      id: "conv-1",
+      scheduled: [],
+      inputs: new Map(),
+      strip: () => manyQueued(),
+      queue: { run_slot: "free" },
+      activity: null,
+      detail: null,
+      ...over,
+    } as unknown as ChatStore;
   }
 
   it("only_pending_jobs_promise_a_future_send", () => {
@@ -106,5 +130,40 @@ describe("timeline/PendingStrip", () => {
     await Promise.resolve();
     flushSync();
     expect(target.querySelector("textarea")?.value).toBe("четвёртое");
+  });
+
+  it("phone_queue_lives_inside_one_sheet_without_inline_collapse", () => {
+    const target = render(phoneChat(), true);
+    // Полоса не рисуется в колонку чата: очередь только внутри листа.
+    expect(target.querySelector(":scope > .strip")).toBeNull();
+    const sheet = target.querySelector<HTMLElement>('section[aria-label="Очередь сообщений"]')!;
+    expect(sheet).not.toBeNull();
+    expect(sheet.dataset.open).toBe("false");
+    // Граничного «Ещё» и второй свёртки внутри ограниченного листа нет: видны все пять.
+    for (const text of ["первое", "второе", "третье", "четвёртое", "пятое"]) {
+      expect(sheet.textContent).toContain(text);
+    }
+    expect(sheet.textContent).not.toContain("Ещё");
+    expect(sheet.textContent).not.toContain("Свернуть");
+  });
+
+  it("phone_strip_edit_opens_the_sheet_and_focuses_the_hidden_editor", async () => {
+    const target = render(phoneChat({ stripEdit: { inputId: "input-3" } }), true);
+    await tick();
+    flushSync();
+    await tick();
+    flushSync();
+    const sheet = target.querySelector<HTMLElement>('section[aria-label="Очередь сообщений"]')!;
+    expect(sheet.dataset.open).toBe("true");
+    const editor = target.querySelector<HTMLTextAreaElement>("textarea")!;
+    expect(editor.value).toBe("четвёртое");
+    await vi.waitFor(() => expect(document.activeElement).toBe(editor));
+  });
+
+  it("desktop_still_collapses_above_three_with_more_button", () => {
+    const target = render(phoneChat());
+    expect(target.querySelector(":scope > .strip")).not.toBeNull();
+    expect(target.querySelector('section[aria-label="Очередь сообщений"]')).toBeNull();
+    expect(target.textContent).toContain("Ещё 3 в очереди");
   });
 });

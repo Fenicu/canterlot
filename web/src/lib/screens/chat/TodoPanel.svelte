@@ -8,7 +8,8 @@
 	import { TODO_STATUS_LABEL, todoView } from './todo';
 	import { readTodoOpen, writeTodoOpen } from './todoOpen';
 
-	let { chat, lane = null }: { chat: ChatStore; lane?: string | null } = $props();
+	// `details`: список для телефонного листа — пункты полны сразу, строки-переключателя нет и выбор свёртки не трогается.
+	let { chat, lane = null, details = false }: { chat: ChatStore; lane?: string | null; details?: boolean } = $props();
 
 	const listId = $props.id();
 	const list = $derived(chat.todos.lane(lane));
@@ -44,39 +45,47 @@
 	}
 </script>
 
+{#snippet itemsList()}
+	<!-- Длинный список прокручивается: без фокуса клавиатуре до него не добраться. -->
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<ol class="items" id={listId} tabindex="0" data-live={working ? '' : undefined} use:settle>
+		{#each shown!.items as item, position (position)}
+			<li class="item" data-status={item.status}>
+				<span class="mark" aria-hidden="true"></span>
+				<span class="text">{item.text}{#if item.status === 'completed'}<span class="strike" aria-hidden="true">{item.text}</span>{/if}</span>
+				<span class="word" data-status={item.status}>{TODO_STATUS_LABEL[item.status]}</span>
+			</li>
+		{/each}
+		{#if shown!.omitted > 0}
+			<li class="omitted">{omittedNote(shown!.omitted)}</li>
+		{/if}
+	</ol>
+{/snippet}
+
 {#if shown && view}
 	<section class="todo" aria-label="Список задач агента">
 		<div class="panel">
-			<!-- Свёрнутый список — та же тонкая строка, что полоса плана; касание раскрывает пункты. -->
-			<SlimStrip
-				progress={view.total > 0 ? (view.done / view.total) * 100 : 0}
-				count={`${view.done}/${view.total}`}
-				word={TODO_STATUS_LABEL[view.headlineStatus]}
-				text={view.headline}
-				wordTone={WORD_TONE[view.headlineStatus]}
-				gaugeLabel="Выполнение задач"
-				label={`Задачи агента: готово ${view.done} из ${view.total}. ${TODO_STATUS_LABEL[view.headlineStatus]}: ${view.headline}`}
-				{expanded}
-				controls={listId}
-				onclick={toggle}
-			/>
-			{#if expanded}
-				<div transition:slide={{ duration: durationMs('--duration-expand') }}>
-					<!-- Длинный список прокручивается: без фокуса клавиатуре до него не добраться. -->
-					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-					<ol class="items" id={listId} tabindex="0" data-live={working ? '' : undefined} use:settle>
-						{#each shown.items as item, position (position)}
-							<li class="item" data-status={item.status}>
-								<span class="mark" aria-hidden="true"></span>
-								<span class="text">{item.text}{#if item.status === 'completed'}<span class="strike" aria-hidden="true">{item.text}</span>{/if}</span>
-								<span class="word" data-status={item.status}>{TODO_STATUS_LABEL[item.status]}</span>
-							</li>
-						{/each}
-						{#if shown.omitted > 0}
-							<li class="omitted">{omittedNote(shown.omitted)}</li>
-						{/if}
-					</ol>
-				</div>
+			{#if details}
+				{@render itemsList()}
+			{:else}
+				<!-- Свёрнутый список — та же тонкая строка, что полоса плана; касание раскрывает пункты. -->
+				<SlimStrip
+					progress={view.total > 0 ? (view.done / view.total) * 100 : 0}
+					count={`${view.done}/${view.total}`}
+					word={TODO_STATUS_LABEL[view.headlineStatus]}
+					text={view.headline}
+					wordTone={WORD_TONE[view.headlineStatus]}
+					gaugeLabel="Выполнение задач"
+					label={`Задачи агента: готово ${view.done} из ${view.total}. ${TODO_STATUS_LABEL[view.headlineStatus]}: ${view.headline}`}
+					{expanded}
+					controls={listId}
+					onclick={toggle}
+				/>
+				{#if expanded}
+					<div transition:slide={{ duration: durationMs('--duration-expand') }}>
+						{@render itemsList()}
+					</div>
+				{/if}
 			{/if}
 		</div>
 	</section>
