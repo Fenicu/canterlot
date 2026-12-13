@@ -77,6 +77,20 @@ describe('codex image generation', () => {
     expect(resolved.word).toEqual({ word: 'ошибка', tone: 'danger' });
   });
 
+  it('a_failed_result_without_a_prompt_keeps_the_error_card', () => {
+    const call = cardCall(
+      callBlock('image_generation', ''),
+      resultBlock('Image generation limit reached', { summary: 'error' }),
+      { root: true }
+    );
+    const resolved = resolveCard(call, NOW)!;
+    expect(call.state).toBe('error');
+    expect(resolved.line).toBe('Картинка');
+    expect(resolved.data).toMatchObject({ prompt: '', error: 'Image generation limit reached' });
+    expect(resolved.word).toEqual({ word: 'ошибка', tone: 'danger' });
+    expect(resolveCard(cardCall(callBlock('image_generation', ''), null, { root: true }), NOW)).toBeNull();
+  });
+
   it('an_old_done_block_is_not_reclassified_by_its_text', () => {
     const resolved = card(made('image_generation', 'Image generation limit reached', null))!;
     expect(resolved.line).toBe('Картинка: Image generation limit reached');
@@ -109,5 +123,22 @@ describe('codex image generation card mounted', () => {
     expect(document.body.querySelector('[data-role="image-prompt"]')?.textContent).toBe(prompt);
     expect(document.body.querySelector('[data-role="card-state"]')?.textContent).toBe('ошибка');
     expect(document.body.textContent).toContain('Картинка: Кот в скафандре на фоне Земли');
+  });
+
+  it('shows_the_limit_error_in_russian_without_a_prompt', () => {
+    const call = cardCall(
+      callBlock('image_generation', ''),
+      resultBlock('Image generation limit reached', { summary: 'error' }),
+      { root: true }
+    );
+    const resolved = resolveCard(call, NOW)!;
+    expect((resolved.data as ImageData).error).toBe('Image generation limit reached');
+    const env = { open: true, onToggle: () => undefined, load: async () => ({ text: '', offset: 0, total: 0 }), now: NOW, working: false, links: new Map(), background: null, conversationId: 'conv-1', folds: new FeedFolds(), icon: null, requested: false } as unknown as CardEnv;
+    instance = mount(ImageCard, { target: document.body, props: { call, data: resolved.data as ImageData, line: resolved.line, link: resolved.link, word: resolved.word, grows: false, quiet: false, env } });
+    flushSync();
+    expect(document.body.querySelector('[data-role="image-error"]')?.textContent).toBe('Лимит генерации картинок исчерпан');
+    expect(document.body.querySelector('[data-role="image-prompt"]')?.textContent).toBe('Подсказка не сохранилась');
+    expect(document.body.querySelector('[data-role="card-state"]')?.textContent).toBe('ошибка');
+    expect(document.body.textContent).toContain('Картинка');
   });
 });

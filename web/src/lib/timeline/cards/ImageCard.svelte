@@ -5,7 +5,7 @@
   import { firstLine } from '#lib/timeline/present.js';
   import CardLine from './CardLine.svelte';
   import CardShell from './CardShell.svelte';
-  import type { ImageData } from './defs/image';
+  import { imageErrorText, type ImageData } from './defs/image';
   import type { CardProps } from './types';
 
   let { call, data, line, link, word, grows, quiet, env }: CardProps<ImageData> = $props();
@@ -26,7 +26,7 @@
 <!-- Картинка Codex: подсказка в строке, снимок виден сразу, весь текст открывается по шеврону. -->
 <CardShell {call} {env} {line} {grows} {quiet} status={word?.word ?? ''} tone={word?.tone ?? 'muted'} reveal="подсказку">
   {#snippet head()}<CardLine {line} {link} />{/snippet}
-  {#if data.error}<p class="danger" data-role="image-error">{data.error}</p>{/if}
+  {#if data.error}<p class="danger" data-role="image-error">{imageErrorText(data.error)}</p>{/if}
   {#if shots.length > 0}
     <div class="shots">
       {#each shots as shot (shot.media_id)}
