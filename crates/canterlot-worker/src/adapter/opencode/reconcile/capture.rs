@@ -192,12 +192,168 @@ fn is_captured_version(version: &CliVersion) -> bool {
         && parse_version(version.label()).is_ok_and(|triple| triple == CAPTURE_VERSION)
 }
 
+fn check_live_pair(request: &SettledCaptureRequest<'_>) -> Result<(), CaptureError> {
+    if !super::super::valid_session_id(request.session_id) {
+        return Err(CaptureError::InvalidSession);
+    }
+    for live in [&request.at_transmit, &request.now] {
+        if live.session_id != request.session_id {
+            return Err(CaptureError::InvalidSession);
+        }
+        if !is_captured_version(&live.cli_version) {
+            return Err(CaptureError::UnsupportedVersion);
+        }
+    }
+    if request.at_transmit.cli_version != request.now.cli_version {
+        return Err(CaptureError::UnsupportedVersion);
+    }
+    // Один и тот же живой процесс и поколение на передачу и на захват: эпоха
+    // чужого или уже заменённого сервера границу не доказывает.
+    if request.at_transmit.server_epoch.is_empty()
+        || request.at_transmit.server_epoch != request.now.server_epoch
+    {
+        return Err(CaptureError::StaleEpoch);
+    }
+    if request.at_transmit.generation != request.now.generation
+        || request.now.generation != request.generation
+    {
+        return Err(CaptureError::GenerationMismatch);
+    }
+    let idle = &request.idle_proof;
+    if !idle.idle
+        || idle.session_id != request.session_id
+        || idle.server_epoch != request.now.server_epoch
+        || idle.generation != request.now.generation
+    {
+        return Err(CaptureError::IdleProofMismatch);
+    }
+    Ok(())
+}
+
 /// Захват доказательства: сначала все привязки вызывающего, потом одно стабильное
 /// полное чтение; частичная или неустойчивая история доказательством не становится.
 pub async fn capture_settled_evidence(
-    _request: &SettledCaptureRequest<'_>,
+    request: &SettledCaptureRequest<'_>,
 ) -> Result<SettledEvidence, CaptureError> {
-    Err(CaptureError::BodyMismatch)
+    check_live_pair(request)?;
+    if request.outcome != TransmissionOutcome::Accepted {
+        return Err(CaptureError::NotAccepted);
+    }
+    if request.model_changed {
+        return Err(CaptureError::ModelSwitch);
+    }
+    let transmission = request.transmission;
+    // Обычный текст в очередь: без файлов, без смены настроек и не пустой. Тело
+    // пересобирается настоящим построителем и обязано совпасть с ушедшим точно:
+    // приписанная записка, преобразование или steer-вариант здесь отпадают.
+    if !transmission.files.is_empty()
+        || transmission.settings.is_some()
+        || transmission.attempt == 0
+        || transmission.text.is_empty()
+    {
+        return Err(CaptureError::NotPlainText);
+    }
+    let expected = prompt_body(transmission, false).map_err(|_| CaptureError::BodyBuildFailed)?;
+    if *request.body != expected {
+        return Err(CaptureError::BodyMismatch);
+    }
+    let text = expected["text"]
+        .as_str()
+        .ok_or(CaptureError::BodyMismatch)?;
+    let anchor_id = message_id(transmission.command_id);
+    let trusted = TrustedCut {
+        session_id: request.session_id.to_owned(),
+        command_id: transmission.command_id.to_string(),
+        message_id: anchor_id.clone(),
+        user_text_digest: user_text_digest(text),
+    };
+
+    let history: FullHistory = read_stable_full_history(
+        request.http,
+        request.session_id,
+        request.deadline,
+        request.budgets,
+        request.page_size,
+    )
+    .await?;
+    // Резолвер проверяет метаданные и отпечаток текста единственного якоря и то,
+    // что история в целом устоялась; разновидности finish/rawFinish и неполные
+    // записи уже отрезаны разбором страниц.
+    let cut = resolve_settled_cut(&history, &trusted)?;
+    let records = history.records();
+    let prefix = &records[..cut.prefix_len()];
+    // Префикс обязан быть именно тем, что вызывающий снял до передачи, либо
+    // доказанно пустым; закончившийся неудачей префикс устоявшимся не считается.
+    let fresh_empty = match request.pre_turn {
+        PreTurnPrefix::FreshEmpty => {
+            if cut.prefix_len() != 0 {
+                return Err(CaptureError::PrefixMismatch);
+            }
+            true
+        }
+        PreTurnPrefix::Settled { digest, count } => {
+            if count != cut.prefix_len() || digest != cut.prefix_digest() {
+                return Err(CaptureError::PrefixMismatch);
+            }
+            if !prefix.is_empty()
+                && !matches!(
+                    prefix.last(),
+                    Some(record)
+                        if record.kind == RecordKind::Idle
+                            && record.idle_outcome == Some(IdleOutcome::Succeeded)
+                )
+            {
+                return Err(CaptureError::PrefixNotSettled);
+            }
+            false
+        }
+    };
+    if cut.cut_id() != anchor_id.as_str() {
+        return Err(CaptureError::PrefixMismatch);
+    }
+    // Суффикс — только завершённая успешная работа этого хода: ни позднего
+    // пользователя, ни неудачного idle, ни оборванного ассистента.
+    let suffix = &records[cut.prefix_len() + 1..];
+    if suffix.iter().any(|record| record.kind == RecordKind::User) {
+        return Err(CaptureError::LaterUser);
+    }
+    if suffix
+        .iter()
+        .any(|record| record.kind == RecordKind::Assistant && !record.completed)
+    {
+        return Err(CaptureError::PartialSuffix);
+    }
+    if suffix.iter().any(|record| {
+        record.kind == RecordKind::Idle && record.idle_outcome != Some(IdleOutcome::Succeeded)
+    }) {
+        return Err(CaptureError::FailedSuffix);
+    }
+    if !matches!(
+        suffix.last().map(|record| record.kind),
+        Some(RecordKind::Idle)
+    ) {
+        return Err(CaptureError::PartialSuffix);
+    }
+
+    let body_bytes = serde_json::to_vec(&expected).map_err(|_| CaptureError::BodyBuildFailed)?;
+    Ok(SettledEvidence {
+        session_id: request.session_id.to_owned(),
+        command_id: transmission.command_id,
+        attempt: transmission.attempt,
+        generation: request.generation,
+        version: CAPTURE_VERSION,
+        server_epoch_digest: Sha256::digest(request.now.server_epoch.as_bytes()).into(),
+        anchor_message_id: anchor_id,
+        user_text_digest: trusted.user_text_digest,
+        body_digest: Sha256::digest(&body_bytes).into(),
+        fresh_empty,
+        before_digest: cut.prefix_digest(),
+        before_count: cut.prefix_len(),
+        through_digest: prefix_digest_of(records),
+        through_count: records.len(),
+        suffix_count: suffix.len(),
+        history_digest: history.digest(),
+    })
 }
 
 #[cfg(test)]
@@ -568,6 +724,7 @@ mod tests {
             PreTurnPrefix::Settled { digest, count },
         );
         req.session_id = &fixture_session;
+        req.page_size = 3;
         req.at_transmit.session_id = fixture_session.clone();
         req.now.session_id = fixture_session.clone();
         req.idle_proof.session_id = fixture_session.clone();
