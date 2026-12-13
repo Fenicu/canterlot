@@ -156,6 +156,74 @@ describe("codemode script card", () => {
     expect(text).not.toContain("script.run");
   });
 
+  it("context7_source_children_stand_as_individual_read_and_search_cards", () => {
+    const child = (tool: string, input: Record<string, unknown>, output: string) => (parent: string) => {
+      const entries = step(tool, input, output, { parent });
+      // Pi помечает такие вызовы разрешением по правилам CLI; карточка не должна
+      // превращаться из-за этого в обычный блок с бейджем политики.
+      for (const entry of entries) if (entry.kind === "block") entry.block.approvedBy = "cli_policy";
+      return entries;
+    };
+    const search = child("mcp__canterlot__memory_search", { query: "порядок" }, '{"results":[]}');
+    const read = child(
+      "mcp__context7__read_code",
+      { repo: "demo/reader", version: "v2.0", file_path: "src/parser/reader.rs", offset: 343, limit: 111 },
+      "SOURCE_BODY",
+    );
+    const reread = child(
+      "mcp__context7__read_code",
+      { repo: "demo/reader", version: "v2.0", file_path: "src/parser/writer.rs", offset: 12, limit: 40 },
+      "OTHER_BODY",
+    );
+    const grep = child(
+      "mcp__context7__grep_code",
+      { repo: "demo/reader", pattern: "parse_header", path: "src", glob: "*.rs", head_limit: 13 },
+      "src/lib.rs:1:parse_header",
+    );
+    const target = render(script(search, read, reread, grep));
+
+    expect(cards(target)).toEqual([
+      "canterlot.memory_search",
+      "context7.read_code",
+      "context7.read_code",
+      "context7.grep_code",
+    ]);
+    const text = target.textContent;
+    expect(text).toContain("Чтение: reader.rs · с 343-й строки");
+    expect(text).toContain("Чтение: writer.rs · с 12-й строки");
+    expect(text).toContain("Поиск кода: parse_header");
+    expect(target.querySelector(".tool")).toBeNull();
+    expect(text).not.toContain("Разрешено правилами CLI");
+    expect(text).not.toContain("read_code");
+    expect(text).not.toContain("SOURCE_BODY");
+
+    const first = target.querySelector<HTMLElement>('[data-card="context7.read_code"]')!;
+    first.querySelector<HTMLButtonElement>("button.hit")!.click();
+    flushSync();
+    expect(first.textContent).toContain("src/parser/reader.rs");
+    expect(first.textContent).toContain("SOURCE_BODY");
+  });
+
+  it("a_context7_child_of_a_running_script_stands_as_a_card", () => {
+    const [call] = step("codemode", { code: SCRIPT }, "");
+    if (call!.kind !== "block") throw new Error("expected block");
+    call!.block.state = "streaming";
+    call!.block.finishedAt = null;
+    const child = step(
+      "mcp__context7__read_code",
+      { repo: "demo/reader", file_path: "src/parser/reader.rs", offset: 343 },
+      "SOURCE_BODY",
+      { parent: idOf(call!) },
+    );
+    for (const entry of child) if (entry.kind === "block") entry.block.approvedBy = "cli_policy";
+    const target = render([call!, child[0]!, child[1]!]);
+
+    expect(cards(target)).toEqual(["context7.read_code"]);
+    expect(target.textContent).toContain("Чтение: reader.rs · с 343-й строки");
+    expect(target.querySelector(".tool")).toBeNull();
+    expect(target.textContent).not.toContain("Разрешено правилами CLI");
+  });
+
   it("a_failed_nested_call_says_so_without_a_fake_parent_card", () => {
     const target = render(
       script((parent) => step("bash", { command: "false" }, "boom", { parent, failed: true })),

@@ -106,6 +106,9 @@ pub struct Effective {
     pub sandbox: Value,
     pub instruction_sources: usize,
     pub cli_version: String,
+    /// Каталог из ответа сервера, если он его назвал; расхождение верхнего
+    /// уровня и треда читается как отсутствие, а не как выбор одного.
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -534,6 +537,16 @@ pub fn parse_thread_result(result: &Value) -> Result<Effective, StartError> {
             .and_then(Value::as_str)
             .ok_or(StartError::Protocol)?
             .to_owned(),
+        cwd: {
+            let top = result.get("cwd").and_then(Value::as_str);
+            let nested = thread.get("cwd").and_then(Value::as_str);
+            match (top, nested) {
+                (Some(top), Some(nested)) if top == nested => Some(top.to_owned()),
+                (Some(top), None) => Some(top.to_owned()),
+                (None, Some(nested)) => Some(nested.to_owned()),
+                _ => None,
+            }
+        },
     })
 }
 

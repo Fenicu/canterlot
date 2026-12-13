@@ -2,6 +2,9 @@ use crate::containment::{Containment, ContainmentError};
 use canterlot_proto::goals::GoalState;
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
 use canterlot_proto::worker::v1::LimitWindow as ProtoLimitWindow;
+use canterlot_proto::worker::v1::{
+    RequestSessionCatalog, SessionCatalogReply, SessionCatalogStatus,
+};
 use std::{fmt, path::PathBuf, time::Duration};
 use uuid::Uuid;
 
@@ -1108,6 +1111,196 @@ pub enum AdapterError {
 
 pub const DEFAULT_TRANSMIT_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Отзыв снимка: адаптер отзывает стражу при обесценивании, и готовый
+/// `Ready` в ручке превращается в отказ, даже если его уже предзабрали
+/// опросом готовности. Сам по себе страж права не даёт — только отнимает.
+pub(crate) struct SessionCatalogGuard {
+    revoked: std::sync::Mutex<bool>,
+}
+
+impl SessionCatalogGuard {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            revoked: std::sync::Mutex::new(false),
+        })
+    }
+
+    pub(crate) fn revoke(&self) {
+        *self.revoked.lock().expect("catalog guard lock") = true;
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        *self.revoked.lock().expect("catalog guard lock")
+    }
+}
+
+/// Абсолютный срок каталога от текущего момента.
+pub(crate) fn catalog_deadline_after(timeout: Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now() + timeout
+}
+
+/// Одна операция каталога исполнения: ответ приходит максимум один раз,
+/// опрос ручки не требует хода `next_event` и не ждёт CLI сам.
+pub struct SessionCatalogHandle {
+    receiver: Option<tokio::sync::oneshot::Receiver<SessionCatalogReply>>,
+    taken: Option<SessionCatalogReply>,
+    guard: Option<std::sync::Arc<SessionCatalogGuard>>,
+    /// Абсолютный срок ответа: готовый, но не забранный вовремя снимок —
+    /// протухший, даже если событий больше не было.
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl SessionCatalogHandle {
+    /// Уже готовый ответ: немедленные отказы и умолчание харнесса.
+    pub fn ready(reply: SessionCatalogReply) -> Self {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let _ = sender.send(reply);
+        Self {
+            receiver: Some(receiver),
+            taken: None,
+            guard: None,
+            deadline: None,
+        }
+    }
+
+    pub(crate) fn pending(
+        deadline: tokio::time::Instant,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Sender<SessionCatalogReply>,
+        std::sync::Arc<SessionCatalogGuard>,
+    ) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let guard = SessionCatalogGuard::new();
+        (
+            Self {
+                receiver: Some(receiver),
+                taken: None,
+                guard: Some(guard.clone()),
+                deadline: Some(deadline),
+            },
+            sender,
+            guard,
+        )
+    }
+
+    /// Неблокирующий опрос: `Some` ровно один раз, когда ответ готов.
+    /// Отозванный снимок отдаётся временным отказом, а не готовым списком.
+    pub fn try_take(&mut self) -> Option<SessionCatalogReply> {
+        let reply = if self.taken.is_some() {
+            self.taken.take()?
+        } else {
+            let mut receiver = self.receiver.take()?;
+            match receiver.try_recv() {
+                Ok(reply) => reply,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    self.receiver = Some(receiver);
+                    return None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return None,
+            }
+        };
+        let expired = self
+            .deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+        let revoked = self.guard.as_ref().is_some_and(|guard| guard.revoked());
+        if (expired || revoked) && reply.status == SessionCatalogStatus::Ready as i32 {
+            return Some(match reply.request {
+                Some(request) => session_catalog_refusal(request, SessionCatalogStatus::Busy),
+                None => SessionCatalogReply {
+                    request: None,
+                    status: SessionCatalogStatus::Busy as i32,
+                    snapshot_id: String::new(),
+                    entries: Vec::new(),
+                },
+            });
+        }
+        Some(reply)
+    }
+
+    /// Готов ли ответ или закрыт отправитель без него.
+    pub fn is_finished(&mut self) -> bool {
+        if self.taken.is_some() || self.receiver.is_none() {
+            return true;
+        }
+        match self.try_take() {
+            Some(reply) => {
+                self.taken = Some(reply);
+                true
+            }
+            None => self.receiver.is_none(),
+        }
+    }
+}
+
+impl fmt::Debug for SessionCatalogHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionCatalogHandle")
+            .field("ready", &(self.taken.is_some() || self.receiver.is_none()))
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod catalog_handle_tests {
+    use super::*;
+    use canterlot_proto::worker::v1::{SessionCatalogEntry, SessionCatalogEntryKind};
+
+    fn ready_reply() -> SessionCatalogReply {
+        SessionCatalogReply {
+            request: Some(RequestSessionCatalog {
+                request_id: Uuid::now_v7().to_string(),
+                conversation_id: Uuid::now_v7().to_string(),
+                execution_id: Uuid::now_v7().to_string(),
+                execution_generation: 1,
+                harness: "codex".into(),
+            }),
+            status: SessionCatalogStatus::Ready as i32,
+            snapshot_id: Uuid::now_v7().to_string(),
+            entries: vec![SessionCatalogEntry {
+                selection_id: Uuid::now_v7().to_string(),
+                kind: SessionCatalogEntryKind::CodexProjectSkill as i32,
+                name: "synthetic".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn ready_taken_after_its_absolute_deadline_is_busy() {
+        let (mut handle, sender, _guard) =
+            SessionCatalogHandle::pending(catalog_deadline_after(Duration::ZERO));
+        sender.send(ready_reply()).unwrap();
+        let reply = handle.try_take().expect("answered");
+        assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+        assert!(reply.snapshot_id.is_empty());
+        assert!(reply.entries.is_empty());
+    }
+
+    #[test]
+    fn ready_before_its_deadline_passes_unchanged() {
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
+        let (mut handle, sender, _guard) = SessionCatalogHandle::pending(deadline);
+        sender.send(ready_reply()).unwrap();
+        let reply = handle.try_take().expect("answered");
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.entries.len(), 1);
+    }
+}
+
+/// Ответ без снимка: недоступно или занято; запрос повторяется целиком,
+/// чтобы получатель сверил привязку, а не поверил голому статусу.
+pub(crate) fn session_catalog_refusal(
+    request: RequestSessionCatalog,
+    status: SessionCatalogStatus,
+) -> SessionCatalogReply {
+    SessionCatalogReply {
+        request: Some(request),
+        status: status as i32,
+        snapshot_id: String::new(),
+        entries: Vec::new(),
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Adapter: Send {
     fn capabilities(&self) -> Capabilities;
@@ -1187,6 +1380,21 @@ pub trait Adapter: Send {
     /// Объявляет цель в отчёте машины: без неё PWA прячет управление целью.
     fn supports_goals(&self) -> bool {
         false
+    }
+    /// Запрос каталога живого исполнения (`RequestSessionCatalog` →
+    /// `SessionCatalogReply`). Умолчание инертно: немедленный отказ без
+    /// журнала, события, нового треда и ожидания; произвольный метод CLI
+    /// этот хук не открывает. Реализация обязана сама доказать совпадение
+    /// исполнения, поколения и харнесса, а вызывающий (супервизор/хаб)
+    /// перед вызовом независимо доказывает корень разговора и текущее
+    /// рукопожатие: адаптер их из `StartSpec` не видит. Ручку опрашивают
+    /// отдельно от `next_event`; готовность наступает, пока супервизор
+    /// качает события. Никакого действия выбора здесь не исполняется.
+    fn request_session_catalog(&mut self, request: RequestSessionCatalog) -> SessionCatalogHandle {
+        SessionCatalogHandle::ready(session_catalog_refusal(
+            request,
+            SessionCatalogStatus::Unavailable,
+        ))
     }
     /// Ввод ждёт итога сжатия: служебный ввод этого CLI идёт тем же каналом между
     /// ходами, и чужой итог приписался бы ходу владельца. По умолчанию сжатие
