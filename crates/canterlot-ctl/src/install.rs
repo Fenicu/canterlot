@@ -583,11 +583,13 @@ fn digest_of(bytes: &[u8]) -> String {
 /// Последняя операция, которая писала compose. Только она доказывает версию файла:
 /// более ранние записи могла переписать следующая операция, поэтому их отпечатки и
 /// версии не принимаются.
-pub(crate) fn last_writer(layout: &Layout) -> Result<Option<OpRecord>, CtlError> {
-    Ok(ops::all(&layout.ops_dir())?
-        .into_iter()
-        .rev()
-        .find(|rec| matches!(rec.kind, OpKind::Install | OpKind::Update | OpKind::Adopt)))
+pub(crate) fn last_writer(
+    layout: &Layout,
+    current: &OpRecord,
+) -> Result<Option<OpRecord>, CtlError> {
+    Ok(ops::all(&layout.ops_dir())?.into_iter().rev().find(|rec| {
+        rec.id != current.id && matches!(rec.kind, OpKind::Install | OpKind::Update | OpKind::Adopt)
+    }))
 }
 
 /// Сверяет файлы compose с побайтными рендерами установщика. Разбора YAML нет: любой
@@ -640,7 +642,7 @@ fn write_hub_files(
     // с точным рендером: явное доверие в нём не должно исчезнуть молча.
     if render::installer_public_roots(version) {
         let mut accepted = vec![version.clone()];
-        if let Some(writer) = last_writer(layout)?
+        if let Some(writer) = last_writer(layout, rec)?
             && let Some(previous) = writer.target
         {
             accepted.push(previous);

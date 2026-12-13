@@ -915,7 +915,7 @@ impl Job<'_> {
         if let Some(digest) = &rec.details.compose_digest {
             return Ok(Some(digest.clone()));
         }
-        let Some(writer) = install::last_writer(self.layout)? else {
+        let Some(writer) = install::last_writer(self.layout, rec)? else {
             return Ok(None);
         };
         if writer.kind == OpKind::Adopt && writer.target.as_ref() == Some(target) {
@@ -1763,19 +1763,6 @@ impl Job<'_> {
         let mut release_checked = false;
         let mut precommit_checked = false;
         loop {
-            // Каждый шаг после ограждения, который может запустить или переписать
-            // compose, требует точного рендера цели. `abort` не блокируется.
-            if !matches!(
-                rec.phase.as_str(),
-                "begin" | "prepare" | "fence" | "abort" | "aborted" | "admitted" | "done"
-            ) && render::installer_public_roots(&self.target(rec)?)
-            {
-                match self.compose_evidence(rec) {
-                    Ok(install::ComposeEvidence::Matches) => {}
-                    Ok(install::ComposeEvidence::Missing | install::ComposeEvidence::Altered)
-                    | Err(_) => return Err(self.compose_ambiguous(rec)),
-                }
-            }
             // Доказательство выпуска проверяется один раз за команду, перед первым
             // движением вперёд. Без него продолжение не начинается; у записи прежней
             // версии явный --from-dir позволяет сверить установленное и записать его.
@@ -1795,6 +1782,19 @@ impl Job<'_> {
             {
                 self.ensure_release_evidence(rec)?;
                 release_checked = true;
+            }
+            // Каждый шаг после ограждения, который может запустить или переписать
+            // compose, требует точного рендера цели. `abort` не блокируется.
+            if !matches!(
+                rec.phase.as_str(),
+                "begin" | "prepare" | "fence" | "abort" | "aborted" | "admitted" | "done"
+            ) && render::installer_public_roots(&self.target(rec)?)
+            {
+                match self.compose_evidence(rec) {
+                    Ok(install::ComposeEvidence::Matches) => {}
+                    Ok(install::ComposeEvidence::Missing | install::ComposeEvidence::Altered)
+                    | Err(_) => return Err(self.compose_ambiguous(rec)),
+                }
             }
             // С фазы postgres окно опирается на снятый дамп: поднявшийся снова нативный
             // хаб мог записать в базу после него, и тогда копия в compose устарела.
