@@ -720,7 +720,8 @@ mod tests {
     fn malformed_rows_are_unavailable_even_when_they_would_be_filtered() {
         let dir = tempfile::tempdir().unwrap();
         write_skill(dir.path(), "good");
-        let mut mutations: Vec<Box<dyn Fn(&mut Value)>> = vec![
+        type MutateRow = Box<dyn Fn(&mut Value)>;
+        let mut mutations: Vec<MutateRow> = vec![
             Box::new(|row| {
                 row.as_object_mut().unwrap().remove("enabled");
             }),
