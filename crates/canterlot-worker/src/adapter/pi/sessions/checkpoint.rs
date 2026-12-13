@@ -187,6 +187,13 @@ mod tests {
     const SID: &str = "00000000-0000-0000-0000-000000000001";
     const CWD: &str = "/srv/pi-test/project";
 
+    fn digest_of(bytes: &[u8]) -> [u8; 32] {
+        let digest = Sha256::digest(bytes);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
     fn header_line() -> String {
         json!({
             "type": "session",
@@ -302,7 +309,7 @@ mod tests {
         assert_eq!(snapshot.entry_count, 5);
         assert_eq!(snapshot.pair_count, 1);
         assert_eq!(snapshot.byte_len, bytes.len());
-        assert_eq!(snapshot.sha256, Sha256::digest(&bytes).into());
+        assert_eq!(snapshot.sha256, digest_of(&bytes));
         assert_eq!(verify_snapshot_again(&bytes, &snapshot), Ok(()));
         assert_ne!(
             user_input_fingerprint("alpha"),
@@ -333,7 +340,7 @@ mod tests {
         assert_eq!(cut.prefix_byte_len, lines[0].len() + 1);
         assert_eq!(
             cut.prefix_sha256,
-            Sha256::digest(format!("{}\n", lines[0]).as_bytes()).into()
+            digest_of(format!("{}\n", lines[0]).as_bytes())
         );
     }
 
