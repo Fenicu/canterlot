@@ -890,6 +890,29 @@ impl Job<'_> {
             .ok_or_else(|| CtlError::Other("adopt record without a target version".into()))
     }
 
+    /// Явное доверие в прежнем compose установщика нельзя заменить встроенными
+    /// публичными корнями молча. Читается только собственный файл установщика;
+    /// отсутствие файла — не потеря. Доверие нативной установки здесь не проверяется:
+    /// его настройки в ctl не видны.
+    fn refuse_public_roots_transition(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        let target = self.target(rec)?;
+        if !render::installer_public_roots(&target) {
+            return Ok(());
+        }
+        let path = self.layout.compose_dir().join("compose.yaml");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(CtlError::Other(format!(
+                    "tls_trust_evidence_unavailable: {} cannot be read ({err}); the target {target} enables the installer's public roots and the previous trust cannot be checked",
+                    path.display()
+                )));
+            }
+        };
+        render::check_public_roots_transition(&text, &target)
+    }
+
     fn window_started(&self, rec: &OpRecord) -> bool {
         rec.details.adopt.fence_dropin
             || rec.traffic == Traffic::Fenced
@@ -2655,6 +2678,13 @@ impl Job<'_> {
     }
 
     async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        // Явное доверие в прежнем compose не заменяется молча: отказ до обслуживания
+        // и остановки нативного хаба, возврат — тем же путём, что и сбой окна.
+        if let Err(err) = self.refuse_public_roots_transition(rec) {
+            self.to_native(rec, format!("the switch was refused: {err}"))
+                .await?;
+            return Err(err);
+        }
         let source = self.source_identity(rec)?;
         // Источник ключа перечитывается прямо перед окном. Изменение или пропажа —
         // прямой отказ до обслуживания и остановки нативного хаба, без возврата через
@@ -3453,6 +3483,9 @@ impl Job<'_> {
 
     async fn prepare_inner(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         self.check_explicit_release_args(rec)?;
+        // Прежний compose установщика — единственное доказательство его доверия,
+        // доступное ctl. Проверка идёт до первой записи установщика.
+        self.refuse_public_roots_transition(rec)?;
         let native = self.require_native(rec)?;
         // 1. Отпечаток нативных настроек фиксируется до первой записи.
         let fingerprint = native.fingerprint();

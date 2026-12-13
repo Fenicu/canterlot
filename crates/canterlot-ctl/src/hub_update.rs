@@ -547,6 +547,23 @@ impl Job<'_> {
         CtlError::Ambiguous(rec)
     }
 
+    /// Сверка с прежним compose установщика: явное доверие оператора не заменяется
+    /// встроенными корнями. Читается только собственный файл установщика, а не
+    /// окружение процесса или чужие пути.
+    fn check_trust_transition(&self, target: &Version) -> Result<(), CtlError> {
+        if !render::installer_public_roots(target) {
+            return Ok(());
+        }
+        let path = self.layout.compose_dir().join("compose.yaml");
+        let text = fs::read_to_string(&path).map_err(|err| {
+            CtlError::Other(format!(
+                "tls_trust_evidence_unavailable: the installed compose {} cannot be read ({err}); the target {target} enables the installer's public roots and the previous trust cannot be checked, so nothing was stopped",
+                path.display()
+            ))
+        })?;
+        render::check_public_roots_transition(&text, target)
+    }
+
     /// Записывает ручную проверку в запись (она остаётся незавершённой) и отказывает.
     fn ambiguous(&self, rec: &mut OpRecord, manual: Vec<String>) -> CtlError {
         rec.details.manual = manual;
@@ -656,6 +673,9 @@ impl Job<'_> {
 
     async fn prepare_inner(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let target = self.target(rec)?;
+        // Переход на встроенные публичные корни проверяется до первой записи: явное
+        // доверие оператора в прежнем compose не должно исчезнуть с перерисовкой.
+        self.check_trust_transition(&target)?;
         let assets = release::asset_names(&target);
         let names = [
             assets.hub.as_str(),
@@ -931,6 +951,14 @@ impl Job<'_> {
 
     async fn candidate(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let target = self.target(rec)?;
+        // Окно открыто, но прежний compose ещё не переписан: правка доверия после
+        // подготовки не должна исчезнуть. Возврат идёт тем же путём, что и сбой до
+        // кандидата: прежний выпуск снова работает, обслуживание снимается.
+        if let Err(err) = self.check_trust_transition(&target) {
+            rec.details.reason = Some(format!("candidate refused: {err}"));
+            self.advance(rec, "unfence")?;
+            return Ok(());
+        }
         match &rec.dump {
             Some(dump) if dump.is_file() => {}
             _ => {

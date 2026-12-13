@@ -55,6 +55,13 @@ pub const LAST_HUB_WITHOUT_DEPLOYMENT: (u64, u64, u64) = (1, 69, 0);
 /// Последний выпуск, хаб которого не знает `[dictation]` (таблица появилась в 1.34.0):
 /// старый конфиг с ней не стартует, поэтому для прежних версий она не пишется.
 pub const LAST_HUB_WITHOUT_DICTATION: (u64, u64, u64) = (1, 33, 0);
+/// Первый выпуск, хаб которого понимает встроенный набор публичных корней TLS.
+/// Прежние выпуски получают прежний compose байт-в-байт: их хаб маркера не знает.
+pub const FIRST_HUB_WITH_PUBLIC_ROOTS: (u64, u64, u64) = (1, 75, 0);
+/// Переменная и значение, которыми установщик включает встроенные корни Mozilla:
+/// только служба `hub`, только через сгенерированный compose.
+pub const INSTALLER_TLS_ROOTS: &str = "CANTERLOT_INSTALLER_TLS_ROOTS";
+pub const INSTALLER_TLS_ROOTS_PUBLIC_V1: &str = "public-v1";
 /// Пример адреса PWA, с которым выпуск публикует `canterlot-csp-X.txt`.
 const CSP_SAMPLE_WSS: &str = "wss://chat.example.com";
 
@@ -219,6 +226,12 @@ fn publish(ip: Option<IpAddr>, port: u16, container: u16) -> String {
     }
 }
 
+/// Цель получает маркер публичных корней, только если её хаб его понимает: прежние
+/// выпуски незнакомую переменную не знают, а их рендер должен остаться прежним.
+pub fn installer_public_roots(v: &Version) -> bool {
+    v.key() >= FIRST_HUB_WITH_PUBLIC_ROOTS
+}
+
 pub fn render_compose(s: &InstallState, v: &Version) -> String {
     let release = format!("/opt/canterlot/hub/releases/{}", v.as_str());
     let user = format!("\"{}:{}\"", s.hub_uid, s.hub_gid);
@@ -230,9 +243,18 @@ pub fn render_compose(s: &InstallState, v: &Version) -> String {
     );
     let _ = write!(
         out,
-        "  hub:\n    image: {HUB_IMAGE}\n    restart: unless-stopped\n    user: {user}\n    command: {}\n    depends_on:\n      - postgres\n",
+        "  hub:\n    image: {HUB_IMAGE}\n    restart: unless-stopped\n    user: {user}\n    command: {}\n",
         command(&[HUB_BIN, "serve", "--config", HUB_CONFIG])
     );
+    // Встроенные публичные корни — режим хаба этого выпуска и новее. Служба `hub-init`
+    // маркера не получает: одноразовой инициализации исходящее доверие не нужно.
+    if installer_public_roots(v) {
+        let _ = write!(
+            out,
+            "    environment:\n      {INSTALLER_TLS_ROOTS}: \"{INSTALLER_TLS_ROOTS_PUBLIC_V1}\"\n"
+        );
+    }
+    out.push_str("    depends_on:\n      - postgres\n");
     // Группа сокета диктовки может не совпадать с gid хаба: группу хоста контейнер
     // получает дополнением, иначе 0660-сокет ему недоступен.
     if let Some(gid) = s.speech_gid.filter(|gid| *gid != s.hub_gid) {
@@ -597,4 +619,98 @@ pub fn render_front_block(s: &InstallState, backend: SocketAddr) -> String {
     format!(
         "{host} {{\n    reverse_proxy {backend} {{\n        header_up X-Forwarded-For {{remote_host}}\n        header_up -X-Canterlot-Proxy\n        header_up -X-Canterlot-Client-Ip\n    }}\n}}\n"
     )
+}
+
+/// Что прежний сгенерированный compose задал службе `hub` сверх рендера установщика.
+/// Файл переписывается целиком, поэтому такая настройка исчезла бы вместе с перерисовкой.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct HubTrustPolicy {
+    /// Имена явно заданных хранилищ доверия.
+    pub stores: Vec<&'static str>,
+    /// Окружение хаба приходило из файла, содержимого которого установщик не видит.
+    pub env_file: bool,
+    /// Маркер стоял со значением, которого установщик не знает.
+    pub foreign_marker: bool,
+}
+
+impl HubTrustPolicy {
+    /// Политика совпадает с рендером установщика: терять при перерисовке нечего.
+    pub fn is_installer_default(&self) -> bool {
+        self.stores.is_empty() && !self.env_file && !self.foreign_marker
+    }
+
+    /// Перечень находок для ошибки: имена переменных, без значений и путей.
+    fn names(&self) -> String {
+        let mut names: Vec<String> = self.stores.iter().map(|name| (*name).to_owned()).collect();
+        if self.env_file {
+            names.push("env_file".into());
+        }
+        if self.foreign_marker {
+            names.push(INSTALLER_TLS_ROOTS.into());
+        }
+        names.join(", ")
+    }
+}
+
+/// Значение маркера из строки окружения: форма-отображение или элемент списка.
+fn marker_value(text: &str) -> Option<String> {
+    let raw = text
+        .strip_prefix(&format!("{INSTALLER_TLS_ROOTS}:"))
+        .or_else(|| text.strip_prefix(&format!("- {INSTALLER_TLS_ROOTS}=")))?;
+    Some(raw.trim().trim_matches('"').to_owned())
+}
+
+/// Явные настройки доверия службы `hub` в сгенерированном compose. Службы начинаются
+/// с двух пробелов, их поля — с четырёх; файл пишет установщик, поэтому разбор
+/// остаётся текстовым и не читает чужие файлы.
+pub fn hub_trust_policy(compose: &str) -> HubTrustPolicy {
+    let mut policy = HubTrustPolicy::default();
+    let mut inside = false;
+    for line in compose.lines() {
+        if line == "  hub:" {
+            inside = true;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if !line.trim().is_empty() && !line.starts_with("    ") {
+            break;
+        }
+        let text = line.trim();
+        for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            let map = format!("{name}:");
+            let list = format!("- {name}=");
+            if (text.starts_with(&map) || text.starts_with(&list)) && !policy.stores.contains(&name)
+            {
+                policy.stores.push(name);
+            }
+        }
+        if text.starts_with("env_file:") {
+            policy.env_file = true;
+        }
+        if let Some(value) = marker_value(text)
+            && value != INSTALLER_TLS_ROOTS_PUBLIC_V1
+        {
+            policy.foreign_marker = true;
+        }
+    }
+    policy
+}
+
+/// Отказ до обслуживания, если перерисовка заменила бы явное доверие оператора
+/// встроенными публичными корнями. Прежние цели рендерятся как раньше.
+pub fn check_public_roots_transition(compose: &str, target: &Version) -> Result<(), CtlError> {
+    if !installer_public_roots(target) {
+        return Ok(());
+    }
+    let policy = hub_trust_policy(compose);
+    if policy.is_installer_default() {
+        return Ok(());
+    }
+    let (major, minor, patch) = FIRST_HUB_WITH_PUBLIC_ROOTS;
+    Err(CtlError::Other(format!(
+        "tls_trust_transition_conflict: the installed compose gives the hub explicit TLS trust ({}) and the target {target} switches it to the installer's public roots, so a rewrite would drop that trust; nothing was stopped. Remove the explicit trust from the generated compose or stay before {major}.{minor}.{patch}",
+        policy.names()
+    )))
 }

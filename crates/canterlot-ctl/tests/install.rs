@@ -153,8 +153,6 @@ struct Fixture {
     runner: FakeRunner,
     probe_ready: Arc<AtomicBool>,
     identity: Arc<Mutex<String>>,
-    /// Версия, которую называет подделанный `probe` хаба.
-    hub_version: Arc<Mutex<String>>,
 }
 
 fn args() -> InstallArgs {
@@ -198,6 +196,12 @@ fn has(cmd: &Cmd, needle: &[&str]) -> bool {
 }
 
 fn fixture() -> Fixture {
+    fixture_at(VERSION)
+}
+
+/// Та же установка, но подделанный хаб называет заданную версию: границы выпуска
+/// проверяются на цели, отличной от обычной.
+fn fixture_at(version: &str) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
     let home = dir.path().join("home");
@@ -207,7 +211,7 @@ fn fixture() -> Fixture {
     let runner = FakeRunner::new();
     let probe_ready = Arc::new(AtomicBool::new(true));
     let identity = Arc::new(Mutex::new(identity_line(IDS[1])));
-    let hub_version = Arc::new(Mutex::new(VERSION.to_string()));
+    let hub_version = Arc::new(Mutex::new(version.to_owned()));
     let manifest = layout.manifest_dir().join("installation.toml");
     let home_text = home.display().to_string();
     {
@@ -283,7 +287,6 @@ fn fixture() -> Fixture {
         runner,
         probe_ready,
         identity,
-        hub_version,
     }
 }
 
@@ -429,8 +432,7 @@ async fn install_from_dir_uses_no_network() {
 async fn install_of_a_supported_target_marks_only_the_hub() {
     let release = tempfile::tempdir().unwrap();
     release_dir(release.path(), "1.76.0");
-    let fx = fixture();
-    *fx.hub_version.lock().unwrap() = "1.76.0".into();
+    let fx = fixture_at("1.76.0");
     let mut args = args();
     args.from_dir = Some(release.path().to_path_buf());
     install(args, &fx.layout, &fx.runner, &offline_source(), &host())
