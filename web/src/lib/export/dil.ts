@@ -8,7 +8,7 @@ import {
   stringAttr,
 } from "#lib/render/dil/presentation.js";
 
-// Экспорт картинки не имеет права видеть живую форму: в #97 несохранённые
+// Экспорт картинки не имеет права видеть живую форму: несохранённые
 // правки будут жить в свойствах полей, атрибутах и выбранной ветке условия
 // внутри .dil-part, и клон живого DOM унёс бы их в файл. Поэтому весь узел
 // [data-dil-document] целиком заменяется статичной проекцией, собранной
@@ -54,15 +54,17 @@ function collectNode(
   if (element.tag === "radio-group") {
     const bound = attrValue(element, "value");
     const current = bound?.kind === "variable" ? (state.get(bound.name) ?? "") : "";
-    return element.children
-      .map((child) => {
-        if (child.kind === "element" && child.tag === "radio") {
-          const marker = stringAttr(child, "value") === current && current !== "" ? "[x] " : "[ ] ";
-          return `\n${marker}${collectNode(child, state, current).trim()}`;
-        }
-        return collectNode(child, state, current);
-      })
-      .join("\n");
+    return element.children.map((child) => collectNode(child, state, current)).join("\n");
+  }
+  // Отметка выбора считается у самой радио-точки по groupValue: условные
+  // узлы между группой и точкой ({#if}) это значение уже пробрасывают.
+  if (element.tag === "radio" && groupValue !== null) {
+    const marker =
+      stringAttr(element, "value") === groupValue && groupValue !== "" ? "[x] " : "[ ] ";
+    const inner = element.children
+      .map((child) => collectNode(child, state, groupValue))
+      .join("");
+    return `\n${marker}${inner}`;
   }
   if (element.tag === "divider") return "\n---\n";
   if (element.tag === "icon") return "";
@@ -98,6 +100,24 @@ function staticPre(className: string, text: string): HTMLPreElement {
   pre.style.font = "inherit";
   pre.textContent = text;
   return pre;
+}
+
+/**
+ * Корень экспорта оказался внутри живой формы: сама .dil-part, любой потомок
+ * [data-dil-document] или потомок .dil-part. Предков в клоне детей
+ * уже не будет, сопоставить источник не с чем — фрагмент закрывается целиком,
+ * а не режется на страницы по детям. Целый документ DIL сюда не попадает:
+ * его статичная проекция собирается из сохранённого источника.
+ */
+export function dilBlockedForRoot(root: HTMLElement): HTMLElement | null {
+  if (root.hasAttribute("data-dil-document")) return null;
+  const doc = root.closest("[data-dil-document]");
+  if (!doc && !root.closest(".dil-part")) return null;
+  const blockId =
+    doc?.getAttribute("data-block") ??
+    root.closest("[data-block]")?.getAttribute("data-block") ??
+    null;
+  return blockedElement(blockId);
 }
 
 function blockedElement(blockId: string | null): HTMLDivElement {

@@ -473,6 +473,107 @@ describe("export", () => {
     expect(exported).toContain("Данные остаются на устройстве.");
   });
 
+  test("image_export_fails_closed_when_root_is_dil_part_itself", async () => {
+    const block = dilBlock("dil-1", DIL_SOURCE);
+    const live = liveDilAnswer("dil-1");
+    document.body.appendChild(live);
+    const part = live.querySelector<HTMLElement>(".dil-part");
+    expect(part).not.toBeNull();
+    for (const child of Array.from(part!.children)) {
+      (child as HTMLElement).style.height = "100px";
+    }
+
+    // Корень — сама .dil-part: резать её по детям нельзя, источник уже не найти.
+    await renderAnswerPages(part!, { blocks: [block] });
+
+    const exported = exportedText();
+    expect(exported).not.toContain(SENTINEL);
+    expect(exported).not.toContain("Сравнение");
+    expect(exported).not.toContain("textarea");
+    expect(exported).not.toContain("input");
+    expect(exported).toContain("недоступна в экспорте");
+  });
+
+  test("image_export_fails_closed_when_root_is_inside_dil_part", async () => {
+    const block = dilBlock("dil-1", DIL_SOURCE);
+    const live = liveDilAnswer("dil-1");
+    document.body.appendChild(live);
+    const figure = live.querySelector<HTMLElement>(".dil-part figure");
+    expect(figure).not.toBeNull();
+    for (const child of Array.from(figure!.children)) {
+      (child as HTMLElement).style.height = "100px";
+    }
+
+    // Корень — элемент внутри .dil-part: предки в клон детей не попадают.
+    await renderAnswerPages(figure!, { blocks: [block] });
+
+    const exported = exportedText();
+    expect(exported).not.toContain(SENTINEL);
+    expect(exported).not.toContain("Сравнение");
+    expect(exported).not.toContain("Данные уходят на сервер.");
+    expect(exported).not.toContain("textarea");
+    expect(exported).toContain("data-block=dil-1");
+    expect(exported).toContain("недоступна в экспорте");
+  });
+
+  test("image_export_fails_closed_for_detached_dil_part_wrapper_root", async () => {
+    const block = dilBlock("dil-1", DIL_SOURCE);
+    // Отключённая обёртка без [data-dil-document]: маркеров документа нет,
+    // но класс .dil-part у корня обязан закрывать фрагмент целиком.
+    const part = document.createElement("div");
+    part.className = "dil-part";
+    part.dataset.draft = SENTINEL;
+    const area = document.createElement("textarea");
+    area.value = SENTINEL;
+    area.style.height = "100px";
+    const caption = document.createElement("p");
+    caption.style.height = "100px";
+    caption.textContent = SENTINEL;
+    part.append(area, caption);
+
+    await renderAnswerPages(part, { blocks: [block] });
+
+    const exported = exportedText();
+    expect(exported).not.toContain(SENTINEL);
+    expect(exported).not.toContain("textarea");
+    expect(exported).toContain("недоступна в экспорте");
+  });
+
+  test("image_export_marks_default_radio_wrapped_in_conditional", async () => {
+    const source = [
+      '{@body const [choice, setChoice] = DIL.useState("a", { key: "choice" })}',
+      "<box>",
+      "  <radio-group value={choice} onChange={setChoice}>",
+      '    {#if choice === "a"}',
+      '      <radio value="a">Локально</radio>',
+      '      <radio value="b">На сервере</radio>',
+      "    {/if}",
+      "  </radio-group>",
+      "</box>",
+    ].join("\n");
+    const block = dilBlock("dil-radio", source);
+    const article = document.createElement("article");
+    article.className = "card";
+    const live = document.createElement("div");
+    live.className = "text prose dil-answer";
+    live.dataset.block = "dil-radio";
+    live.dataset.dilDocument = "final";
+    live.style.height = "100px";
+    const part = document.createElement("div");
+    part.className = "dil-part";
+    part.textContent = SENTINEL;
+    live.appendChild(part);
+    article.appendChild(live);
+    document.body.appendChild(article);
+
+    await renderAnswerPages(article, { blocks: [block] });
+
+    const exported = exportedText();
+    expect(exported).not.toContain(SENTINEL);
+    expect(exported).toContain("[x] Локально");
+    expect(exported).toContain("[ ] На сервере");
+  });
+
   test("image_export_from_virtualized_fallback_uses_only_stored_text", async () => {
     const block = dilBlock("dil-1", DIL_SOURCE);
     // Путь виртуализированной ленты: карточки в DOM нет, ExportActions

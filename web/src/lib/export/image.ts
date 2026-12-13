@@ -1,5 +1,5 @@
 import type { BlockModel } from '#lib/stores/blocks.js';
-import { sanitizeDilExportClone } from '#lib/export/dil.js';
+import { dilBlockedForRoot, sanitizeDilExportClone } from '#lib/export/dil.js';
 
 export async function renderAnswerPages(
 	root: HTMLElement,
@@ -12,9 +12,17 @@ export async function renderAnswerPages(
 	const maxCssPx = Math.floor(pageMaxPx / pixelRatio);
 
 	const children = Array.from(root.children) as HTMLElement[];
-	// Корень сам является документом DIL: резать его по детям нельзя — клон
-	// ребёнка (.dil-part) потерял бы связь с сохранённым источником блока.
-	const blocks = root.hasAttribute('data-dil-document') ? [root] : children.length > 0 ? children : [root];
+	// Корень сам является документом DIL либо лежит внутри живой формы
+	// (.dil-part или потомок документа): резать его по детям нельзя — клон
+	// ребёнка потерял бы и связь с источником, и сами маркеры формы.
+	// Документ целиком спроецируется из источника, фрагмент формы закроется.
+	const rootBlocked = dilBlockedForRoot(root);
+	const blocks =
+		root.hasAttribute('data-dil-document') || rootBlocked
+			? [root]
+			: children.length > 0
+				? children
+				: [root];
 
 	const pagesBlocks: HTMLElement[][] = [];
 	let currentPage: HTMLElement[] = [];
@@ -65,7 +73,7 @@ export async function renderAnswerPages(
 
 		for (const item of pageItems) {
 			const clone = item.cloneNode(true) as HTMLElement;
-			const sanitized = sanitizeDilExportClone(clone, sourceBlocks);
+			const sanitized = rootBlocked ?? sanitizeDilExportClone(clone, sourceBlocks);
 			const details = sanitized.querySelectorAll('details');
 			details.forEach((d) => d.removeAttribute('open'));
 			const buttons = sanitized.querySelectorAll('button, [data-theme-toggle]');
