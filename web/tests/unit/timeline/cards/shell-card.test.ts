@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { resolveCard } from '../../../../src/lib/timeline/cards/registry';
 import { cardCall } from '../../../../src/lib/timeline/cards/call';
@@ -88,6 +88,43 @@ describe('shell card', () => {
   it('a_call_without_any_command_falls_back_to_the_generic_block', () => {
     expect(resolveCard(made('Bash', { nothing: true }, 'out'), NOW)).toBeNull();
   });
+
+  it('only_a_whole_call_text_copies_the_command_itself', () => {
+    const call = made('Bash', { command: 'npm test', description: 'Run tests' }, 'ok');
+    expect(shell(call)!.data.copy).toBe('npm test');
+    call.block.truncated = true;
+    expect(shell(call)!.data.copy).toBeNull();
+    const cut = cardCall(callBlock('Bash', '{"command":"npm test","description":"Run tes'), resultBlock('ok'), { root: true });
+    expect(shell(cut)!.data.copy).toBeNull();
+  });
+
+  it('keeps_the_leading_space_and_trailing_newline_of_the_copied_command', () => {
+    const call = made('Bash', { command: '  cargo test --all\n', description: 'Run tests' }, 'ok');
+    expect(shell(call)!.data.copy).toBe('  cargo test --all\n');
+    expect(shell(call)!.data.command).toBe('cargo test --all');
+  });
+
+  // Склейка argv теряет границы аргументов и дописывает лишнее к скрипту: это показ, а не команда.
+  it('shows_a_legacy_argv_command_but_never_copies_it', () => {
+    const flat = shell(made('shell', { command: ['printf', '%s', 'a; echo b'] }, 'ok'))!;
+    expect(flat.data.command).toBe('printf %s a; echo b');
+    expect(flat.data.copy).toBeNull();
+    const wrapped = shell(made('shell', { command: ['bash', '-lc', 'echo ok', 'arg0'] }, 'ok'))!;
+    expect(wrapped.data.command).toBe('echo ok arg0');
+    expect(wrapped.data.copy).toBeNull();
+    const mixed = shell(made('shell', { command: ['bash', '-lc', 'echo ok', 42, null] }, 'ok'))!;
+    expect(mixed.data.command).toBe('echo ok');
+    expect(mixed.data.copy).toBeNull();
+    const single = shell(made('shell', { command: ['echo ok'] }, 'ok'))!;
+    expect(single.data.command).toBe('echo ok');
+    expect(single.data.copy).toBeNull();
+  });
+
+  it('a_command_that_is_neither_a_string_nor_a_list_keeps_the_generic_block', () => {
+    expect(resolveCard(made('shell', { command: 42 }, 'ok'), NOW)).toBeNull();
+    expect(resolveCard(made('shell', { command: { script: 'echo ok' } }, 'ok'), NOW)).toBeNull();
+    expect(resolveCard(made('shell', { command: [] }, 'ok'), NOW)).toBeNull();
+  });
 });
 
 describe('skill card', () => {
@@ -122,10 +159,21 @@ describe('shell card row cap', () => {
     if (instance) void unmount(instance);
     instance = undefined;
     document.body.textContent = '';
+    Reflect.deleteProperty(navigator, 'clipboard');
   });
 
+  /** Синтетический буфер обмена: кнопка копирует в него, а не в системный. */
+  function clipboard(): ReturnType<typeof vi.fn> {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    return writeText;
+  }
+
   function render(command: string, requested = false): HTMLElement {
-    const call = made('Bash', { command }, 'ok');
+    return show(made('Bash', { command }, 'ok'), requested);
+  }
+
+  function show(call: ReturnType<typeof made>, requested = false): HTMLElement {
     const card = shell(call)!;
     const env: CardEnv = {
       open: false,
@@ -187,5 +235,85 @@ describe('shell card row cap', () => {
     flushSync();
     expect(target.querySelector('pre.code')!.hasAttribute('data-wrap')).toBe(false);
   });
+
+  it('codex_call_input_shows_the_folder_beside_the_whole_command', () => {
+    // Так воркер пишет вызов Codex: команда и папка кадра во входе.
+    const target = show(made('shell', { command: 'npm run build', cwd: '/srv/proj' }, 'ok'));
+    expect(target.querySelector('[data-role="shell-cwd"]')?.textContent).toBe('/srv/proj');
+    expect(target.querySelector('[data-role="shell-title"]')?.textContent).toBe('Команда');
+    expect(target.querySelector('pre.code')?.textContent).toContain('npm run build');
+    expect(target.querySelector('[aria-label="Скопировать команду"]')).not.toBeNull();
+  });
+
+  it('claude_call_input_takes_the_description_as_the_title_and_keeps_the_command', () => {
+    const target = show(made('Bash', { command: 'npm test -- --run', description: 'Run unit tests' }, 'ok'));
+    expect(target.querySelector('[data-role="shell-title"]')?.textContent).toBe('Run unit tests');
+    expect(target.querySelector('pre.code')?.textContent).toContain('npm test -- --run');
+    expect(target.querySelector('[data-role="shell-cwd"]')).toBeNull();
+  });
+
+  it('copies_the_whole_bash_command_from_the_call_input', () => {
+    const command = 'set -e\nrg -n "a\\"b" src | head -3\nprintf \'%s\\n\' "\\t \\\\ слэш"';
+    const writeText = clipboard();
+    const target = show(made('Bash', { command, description: 'Run checks' }, 'ok'));
+    target.querySelector<HTMLButtonElement>('[aria-label="Скопировать команду"]')!.click();
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenCalledWith(command);
+  });
+
+  it('copies_the_whole_codex_command_with_its_folder_on_the_row', () => {
+    const command = 'cd web && npm test 2>&1 | tee "a\\"b.log"';
+    const writeText = clipboard();
+    const target = show(made('shell', { command, cwd: '/srv/proj' }, 'ok'));
+    expect(target.querySelector('[data-role="shell-cwd"]')?.textContent).toBe('/srv/proj');
+    target.querySelector<HTMLButtonElement>('[aria-label="Скопировать команду"]')!.click();
+    expect(writeText).toHaveBeenCalledWith(command);
+  });
+
+  it('hides_copy_when_history_returned_only_the_start_of_the_call', () => {
+    const call = made('Bash', { command: 'npm test -- --run', description: 'Run unit tests' }, 'ok');
+    call.block.truncated = true;
+    const target = show(call);
+    expect(target.querySelector('pre.code')?.textContent).toContain('npm test');
+    expect(target.querySelector('[aria-label="Скопировать команду"]')).toBeNull();
+  });
+
+  it('hides_copy_and_keeps_the_row_when_the_call_text_was_cut', () => {
+    const cut = cardCall(callBlock('Bash', '{"command":"npm test","description":"Run tes'), resultBlock('ok'), { root: true });
+    const target = show(cut);
+    expect(target.querySelector('[aria-label="Скопировать команду"]')).toBeNull();
+  });
+
+  it('copies_the_command_without_its_edges_being_shaved', () => {
+    const command = '  npm run build 2>&1 | tail -40\n';
+    const writeText = clipboard();
+    const target = show(made('Bash', { command, description: 'Build' }, 'ok'));
+    target.querySelector<HTMLButtonElement>('[aria-label="Скопировать команду"]')!.click();
+    expect(writeText).toHaveBeenCalledWith(command);
+  });
+
+  it('does_not_offer_copy_for_a_legacy_argv_command', () => {
+    const target = show(made('shell', { command: ['bash', '-lc', 'echo ok', 'arg0'] }, 'ok'));
+    expect(target.querySelector('pre.code')?.textContent).toContain('echo ok arg0');
+    expect(target.querySelector('[aria-label="Скопировать команду"]')).toBeNull();
+  });
+
+  // Сводка воркера — не команда: её видно, но копировать её как полную команду нельзя.
+  const summaries: { name: string; block: () => ReturnType<typeof callBlock> }[] = [
+    { name: 'a_running_call', block: () => callBlock('shell', '', { state: 'streaming', summary: 'npm run build' }) },
+    { name: 'a_stale_call', block: () => callBlock('shell', '', { state: 'stale', summary: 'npm run build' }) },
+    { name: 'an_incomplete_call', block: () => callBlock('Bash', '', { state: 'incomplete', summary: 'npm test -- --run' }) },
+    { name: 'an_empty_final_call', block: () => callBlock('Bash', '', { state: 'final', summary: 'npm test -- --run' }) }
+  ];
+  for (const state of summaries) {
+    it(`shows_but_does_not_copy_the_summary_of_${state.name}`, () => {
+      const call = cardCall(state.block(), null, { root: true, working: state.name === 'a_running_call' });
+      expect(shell(call)!.data.command).toContain('npm');
+      expect(shell(call)!.data.copy).toBeNull();
+      const target = show(call);
+      expect(target.querySelector('pre.code')?.textContent).toContain('npm');
+      expect(target.querySelector('[aria-label="Скопировать команду"]')).toBeNull();
+    });
+  }
 });
 

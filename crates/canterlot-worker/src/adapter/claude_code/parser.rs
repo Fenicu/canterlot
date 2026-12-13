@@ -23,6 +23,10 @@ use super::super::{
 /// Summary of a tool call: tool name plus the identifying argument.
 const TOOL_CALL_SUMMARY_LIMIT: usize = 120;
 
+/// Предел текста вызова в истории: хаб отдаёт первые 4096 байт, и конверт с метой не должен
+/// отнимать место у самой команды — иначе её копия станет короче кадра.
+const CALL_TEXT_PREVIEW_BYTES: usize = 4096;
+
 /// Сводка результата, завершившегося ошибкой: у результата своей сводки нет, отметка
 /// доходит до ленты без новых полей в протоколе, журнале и истории.
 const TOOL_FAILED_SUMMARY: &str = "error";
@@ -1722,7 +1726,7 @@ impl Parser {
         }
         out.push(Parsed::Event(AdapterEvent::BlockFinal {
             block_id,
-            text: call_text(&input),
+            text: call_text(&tool_name, &input),
             summary: Some(tool_summary(&tool_name, &input)),
         }));
         out.push(Parsed::ToolCallComplete {
@@ -2521,13 +2525,42 @@ fn tool_argument(tool_name: &str, input: &serde_json::Value) -> String {
         .to_owned()
 }
 
-/// Текст вызова: команда как есть, остальное сырым входом.
-fn call_text(input: &serde_json::Value) -> String {
-    match input.get("command").and_then(serde_json::Value::as_str) {
-        Some(command) => command.to_owned(),
-        None if input.is_null() => String::new(),
-        None => input.to_string(),
+/// Текст вызова: команда как есть, остальное сырым входом. У Bash описание и папка
+/// (когда кадр её прислал) идут во входе рядом с командой: карточка берёт их оттуда.
+fn call_text(tool_name: &str, input: &serde_json::Value) -> String {
+    let Some(command) = input.get("command").and_then(serde_json::Value::as_str) else {
+        return if input.is_null() {
+            String::new()
+        } else {
+            input.to_string()
+        };
+    };
+    if tool_name != "Bash" {
+        return command.to_owned();
     }
+    let described = input
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty());
+    let cwd = input
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .filter(|dir| !dir.is_empty());
+    if described.is_none() && cwd.is_none() {
+        return command.to_owned();
+    }
+    let mut shown = serde_json::json!({"command": command});
+    if let Some(text) = described {
+        shown["description"] = serde_json::Value::String(text.to_owned());
+    }
+    if let Some(dir) = cwd {
+        shown["cwd"] = serde_json::Value::String(dir.to_owned());
+    }
+    let text = shown.to_string();
+    if text.len() > CALL_TEXT_PREVIEW_BYTES {
+        return command.to_owned();
+    }
+    text
 }
 
 fn tool_summary(tool_name: &str, input: &serde_json::Value) -> String {

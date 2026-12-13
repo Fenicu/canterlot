@@ -8,6 +8,7 @@
   import ToolBlock from '#lib/timeline/ToolBlock.svelte';
   import { cardCall } from './call';
   import { feedCards } from './context';
+  import { callTextWhole } from './defs/shell';
   import { resolveCard, cardMedia, cardResultMedia } from './registry';
   import type { CardEnv } from './types';
   import { str } from './json';
@@ -68,7 +69,10 @@
       : null
   );
   // Команду этого вызова показывает открытая карточка разрешения: строка остаётся, команда уходит.
-  const requested = $derived(block.kind === 'tool_call' && feed.requestedCommands().has(str(call.input.command).trim()));
+  // Начало, отданное историей, за команду не считаем: к разрешению оно не привязано.
+  const requested = $derived(
+    block.kind === 'tool_call' && callTextWhole(call) && feed.requestedCommands().has(str(call.input.command).trim())
+  );
   // Растёт только карточка, пришедшая на глазах; прочитанная история стоит сразу.
   const grows = untrack(() => (card?.def.grows ? arrivedNow(`card:${block.id}`, block.createdAt) : false));
   const env: CardEnv = $derived({ open, onToggle, load, now, working, links, background, conversationId, folds, icon: card?.icon ?? null, requested });

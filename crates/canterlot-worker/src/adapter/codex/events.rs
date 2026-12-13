@@ -1328,10 +1328,7 @@ impl Translator {
                     .unwrap_or_default();
                 let exit = item.get("exitCode").and_then(Value::as_u64);
                 let summary = format!("{}, {}", command_summary(item), call_status(status, exit));
-                let command = item
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let command = command_call_text(item);
                 let output = item
                     .get("aggregatedOutput")
                     .and_then(Value::as_str)
@@ -1356,7 +1353,7 @@ impl Translator {
                 }));
                 out.push(Translated::Event(AdapterEvent::BlockFinal {
                     block_id: block.block_id,
-                    text: command.to_owned(),
+                    text: command,
                     summary: Some(summary),
                 }));
                 out.push(self.item_completed(item));
@@ -2267,6 +2264,34 @@ impl Translator {
             self.approval_items.insert(item_id.to_owned());
         }
         vec![Translated::Ignored]
+    }
+}
+
+/// Хаб отдаёт в истории первые 4096 байт текста вызова: конверт с папкой не должен
+/// отнимать место у самой команды — иначе её копия станет короче кадра.
+const CALL_TEXT_PREVIEW_BYTES: usize = 4096;
+
+/// Текст вызова команды: карточка берёт папку исполнения из входа, поэтому она стоит
+/// рядом с командой. Кадр без папки остаётся голой командой, как и раньше.
+fn command_call_text(item: &Value) -> String {
+    let command = item
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match item
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|dir| !dir.is_empty())
+    {
+        Some(dir) => {
+            let text = serde_json::json!({"command": command, "cwd": dir}).to_string();
+            if text.len() > CALL_TEXT_PREVIEW_BYTES {
+                command.to_owned()
+            } else {
+                text
+            }
+        }
+        None => command.to_owned(),
     }
 }
 
