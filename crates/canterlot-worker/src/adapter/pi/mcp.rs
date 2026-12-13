@@ -31,6 +31,11 @@ const TOOLS_PREFIX: &str = "tools-visible:";
 /// Потолки показа те же, что у сопровождения и хаба.
 pub const MAX_KNOWN_SERVERS: usize = 64;
 pub const MAX_KNOWN_NAME_CHARS: usize = 128;
+/// Потолки observational-канала: проверяются до разбора JSON и до отправки.
+pub const MAX_TOOLS_STATUS_BYTES: usize = 64 * 1024;
+pub const MAX_TOOLS_NAMESPACES: usize = 256;
+pub const MAX_TOOLS_NAMESPACE_CHARS: usize = 256;
+pub const MAX_TOOLS_RUNTIME_CHARS: usize = 128;
 
 /// Наблюдение расширения: экземпляр рантайма и namespace из `pi.getAllTools()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,18 +92,24 @@ pub fn parse_tools_status(frame: &Value, nonce: &str) -> Option<ToolsNotice> {
         return None;
     }
     let text = frame.get("statusText").and_then(Value::as_str)?;
+    if text.len() > MAX_TOOLS_STATUS_BYTES {
+        return None;
+    }
     let rest = text.strip_prefix(TOOLS_PREFIX)?;
     let (runtime, rest) = rest.split_once(':')?;
-    if runtime.is_empty() {
+    if runtime.is_empty()
+        || runtime.chars().count() > MAX_TOOLS_RUNTIME_CHARS
+        || runtime.chars().any(char::is_control)
+    {
         return None;
     }
     let rest = rest.strip_prefix(nonce)?.strip_prefix(':')?;
     let namespaces: Vec<String> = serde_json::from_str(rest).ok()?;
-    // Потолок только отсекает заведомо чужой мусор; имена всё равно сверяются
-    // с отчётом этого исполнения.
-    if namespaces.len() > MAX_KNOWN_SERVERS * 4
+    if namespaces.len() > MAX_TOOLS_NAMESPACES
         || !namespaces.iter().all(|namespace| {
-            namespace.starts_with("mcp__") && !namespace.chars().any(char::is_control)
+            namespace.starts_with("mcp__")
+                && namespace.chars().count() <= MAX_TOOLS_NAMESPACE_CHARS
+                && !namespace.chars().any(char::is_control)
         })
     {
         return None;
@@ -109,10 +120,19 @@ pub fn parse_tools_status(frame: &Value, nonce: &str) -> Option<ToolsNotice> {
     })
 }
 
+/// Имя сервера для показа: только допустимое имя конфигурации MCP, как у
+/// OpenCode. Зарезервированное имя canterlot — наш собственный сервер; владелец
+/// с таким именем уже переименован в отчёте.
+fn visible_name(name: &str) -> bool {
+    name == SERVER_NAME
+        || (name.len() <= MAX_KNOWN_NAME_CHARS && crate::machine::mcp_config::valid_name(name))
+}
+
 /// Имена серверов, которым можно верить при показе: только из отчёта этого
 /// исполнения, с однозначным обратным отображением namespace → имя. Два имени,
-/// слипшиеся после замены `-` на `_`, не показываются ни одним из них; длинные
-/// имена не обрезаются, а пропускаются, чтобы не столкнуться в хабе.
+/// слипшиеся после замены `-` на `_`, не показываются ни одним из них; URL и
+/// пути ключом сервера не считаются. Потолок строк применяется к фактически
+/// видимым серверам при наблюдении, а не к списку конфигурации.
 pub fn known_servers(servers: &[String]) -> Vec<KnownServer> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for name in servers {
@@ -120,13 +140,8 @@ pub fn known_servers(servers: &[String]) -> Vec<KnownServer> {
     }
     let mut known: Vec<KnownServer> = servers
         .iter()
+        .filter(|name| visible_name(name))
         .filter_map(|name| {
-            if name.is_empty()
-                || name.chars().count() > MAX_KNOWN_NAME_CHARS
-                || name.chars().any(char::is_control)
-            {
-                return None;
-            }
             let namespace = namespace(name);
             (counts.get(&namespace) == Some(&1)).then(|| KnownServer {
                 name: name.clone(),
@@ -135,7 +150,6 @@ pub fn known_servers(servers: &[String]) -> Vec<KnownServer> {
         })
         .collect();
     known.sort_by(|left, right| left.name.cmp(&right.name));
-    known.truncate(MAX_KNOWN_SERVERS);
     known
 }
 
@@ -607,13 +621,17 @@ mod tests {
     }
 
     #[test]
-    fn known_servers_keep_only_an_unambiguous_bounded_mapping() {
+    fn known_servers_keep_only_valid_unambiguous_names() {
         let servers = vec![
             "canterlot".to_owned(),
             "context7".to_owned(),
             "a-b".to_owned(),
             "a_b".to_owned(),
             "owner-canterlot".to_owned(),
+            "https://example.invalid/mcp".to_owned(),
+            "../path".to_owned(),
+            "bad name".to_owned(),
+            "-leading".to_owned(),
             "x".repeat(129),
         ];
         let known = known_servers(&servers);
@@ -634,11 +652,15 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn known_servers_keep_every_valid_configured_name_for_the_observed_cap() {
         let many: Vec<String> = (0..70).map(|index| format!("srv-{index:02}")).collect();
         let known = known_servers(&many);
-        assert_eq!(known.len(), 64);
+        assert_eq!(known.len(), 70);
         assert_eq!(known[0].name, "srv-00");
-        assert_eq!(known[63].name, "srv-63");
+        assert_eq!(known[69].name, "srv-69");
     }
 
     #[test]
@@ -762,6 +784,37 @@ mod tests {
         ];
         for frame in invalid {
             assert_eq!(parse_tools_status(&frame, "nonce-1"), None, "{frame}");
+        }
+    }
+
+    #[test]
+    fn an_oversized_or_unbounded_tools_status_is_rejected() {
+        let oversized = format!(
+            r#"tools-visible:runtime-1:nonce-1:["{}"]"#,
+            "x".repeat(MAX_TOOLS_STATUS_BYTES)
+        );
+        let long_runtime = format!(
+            r#"tools-visible:{}:nonce-1:["mcp__canterlot"]"#,
+            "r".repeat(MAX_TOOLS_RUNTIME_CHARS + 1)
+        );
+        let long_namespace = format!(
+            r#"tools-visible:runtime-1:nonce-1:["mcp__{}"]"#,
+            "x".repeat(MAX_TOOLS_NAMESPACE_CHARS)
+        );
+        let too_many = format!(
+            r#"tools-visible:runtime-1:nonce-1:[{}]"#,
+            (0..MAX_TOOLS_NAMESPACES + 1)
+                .map(|_| r#""mcp__canterlot""#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        for text in [oversized, long_runtime, long_namespace, too_many] {
+            assert_eq!(
+                parse_tools_status(&tools_frame(&text), "nonce-1"),
+                None,
+                "{}",
+                text.len()
+            );
         }
     }
 }

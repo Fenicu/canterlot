@@ -584,7 +584,7 @@ impl PiAdapter {
             self.mcp_runtime = Some(notice.runtime);
         }
         let seen: HashSet<&str> = notice.namespaces.iter().map(String::as_str).collect();
-        let servers = self
+        let mut servers: Vec<canterlot_proto::worker::v1::McpServerStatus> = self
             .mcp_known
             .iter()
             .filter(|server| seen.contains(server.namespace.as_str()))
@@ -593,6 +593,7 @@ impl PiAdapter {
                 status: mcp::TOOLS_VISIBLE.to_owned(),
             })
             .collect();
+        servers.truncate(mcp::MAX_KNOWN_SERVERS);
         self.publish_mcp_tools(servers);
     }
 
@@ -2685,10 +2686,11 @@ mod tests {
         }
     }
 
-    fn adapter_with_known(known: &[(&str, &str)]) -> PiAdapter {
+    fn adapter_with_known(known: &[(&str, &str)]) -> (PiAdapter, tempfile::TempDir) {
+        let root = tempfile::TempDir::new().unwrap();
         let mut adapter = PiAdapter::new(
             PiConfig::default(),
-            PathBuf::from("/tmp/pi-108"),
+            root.path().join("exec"),
             Duration::from_secs(1),
         );
         adapter.gate = Gate::new("nonce-1", RunMode::Owner, 1);
@@ -2700,7 +2702,7 @@ mod tests {
                 namespace: (*namespace).into(),
             })
             .collect();
-        adapter
+        (adapter, root)
     }
 
     fn observe(adapter: &mut PiAdapter, runtime: &str, namespaces: &[&str]) {
@@ -2730,7 +2732,7 @@ mod tests {
 
     #[test]
     fn a_tools_report_lists_only_known_namespaces_under_their_safe_names() {
-        let mut adapter = adapter_with_known(&[
+        let (mut adapter, _root) = adapter_with_known(&[
             ("canterlot", "mcp__canterlot"),
             ("context7", "mcp__context7"),
         ]);
@@ -2747,7 +2749,7 @@ mod tests {
 
     #[test]
     fn a_repeated_tools_report_is_not_sent_twice() {
-        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        let (mut adapter, _root) = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
         observe(&mut adapter, "runtime-1", &["mcp__canterlot"]);
         observe(&mut adapter, "runtime-1", &["mcp__canterlot"]);
         assert_eq!(mcp_events(&mut adapter).len(), 1);
@@ -2755,7 +2757,7 @@ mod tests {
 
     #[test]
     fn an_empty_tools_report_clears_previous_names() {
-        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        let (mut adapter, _root) = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
         observe(&mut adapter, "runtime-1", &["mcp__canterlot"]);
         observe(&mut adapter, "runtime-1", &[]);
         let rows = mcp_events(&mut adapter);
@@ -2766,7 +2768,7 @@ mod tests {
 
     #[test]
     fn a_runtime_replacement_clears_names_and_ignores_the_old_runtime() {
-        let mut adapter = adapter_with_known(&[
+        let (mut adapter, _root) = adapter_with_known(&[
             ("canterlot", "mcp__canterlot"),
             ("context7", "mcp__context7"),
         ]);
@@ -2789,14 +2791,15 @@ mod tests {
 
     #[test]
     fn a_tools_report_needs_the_exact_active_runtime() {
-        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        let (mut adapter, _root) = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
         observe(&mut adapter, "", &["mcp__canterlot"]);
         observe(&mut adapter, "runtime-2", &["mcp__canterlot"]);
         assert!(mcp_events(&mut adapter).is_empty());
 
+        let root = tempfile::TempDir::new().unwrap();
         let mut idle = PiAdapter::new(
             PiConfig::default(),
-            PathBuf::from("/tmp/pi-108"),
+            root.path().join("exec"),
             Duration::from_secs(1),
         );
         idle.mcp_known = vec![mcp::KnownServer {
@@ -2809,14 +2812,66 @@ mod tests {
 
     #[test]
     fn a_tools_report_does_not_name_disallowed_namespaces() {
-        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        let (mut adapter, _root) = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
         observe(&mut adapter, "runtime-1", &["mcp__context7"]);
         assert_eq!(mcp_events(&mut adapter), vec![Vec::new()]);
     }
 
     #[test]
+    fn only_observed_rows_are_capped_so_a_later_server_stays_visible() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut adapter = PiAdapter::new(
+            PiConfig::default(),
+            root.path().join("exec"),
+            Duration::from_secs(1),
+        );
+        adapter.gate = Gate::new("nonce-1", RunMode::Owner, 1);
+        adapter.observe_runtime("runtime-1", 1);
+        let names: Vec<String> = (0..70).map(|index| format!("srv-{index:02}")).collect();
+        adapter.mcp_known = mcp::known_servers(&names);
+        adapter.observe_mcp_tools(mcp::ToolsNotice {
+            runtime: "runtime-1".into(),
+            namespaces: vec![mcp::namespace("srv-69")],
+        });
+        let rows = mcp_events(&mut adapter);
+        assert_eq!(
+            rows,
+            vec![vec![("srv-69".to_owned(), "tools_visible".to_owned())]]
+        );
+
+        adapter.observe_mcp_tools(mcp::ToolsNotice {
+            runtime: "runtime-1".into(),
+            namespaces: names.iter().map(|name| mcp::namespace(name)).collect(),
+        });
+        let rows = mcp_events(&mut adapter);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 64, "only the observed rows are capped");
+    }
+
+    #[test]
+    fn a_url_like_configured_name_never_reaches_an_event() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut adapter = PiAdapter::new(
+            PiConfig::default(),
+            root.path().join("exec"),
+            Duration::from_secs(1),
+        );
+        adapter.gate = Gate::new("nonce-1", RunMode::Owner, 1);
+        adapter.observe_runtime("runtime-1", 1);
+        adapter.mcp_known = mcp::known_servers(&["https://example.invalid/mcp".to_owned()]);
+        observe(
+            &mut adapter,
+            "runtime-1",
+            &["mcp__https://example.invalid/mcp"],
+        );
+        let rows = mcp_events(&mut adapter);
+        assert_eq!(rows, vec![Vec::new()]);
+        assert!(!format!("{rows:?}").contains("https"));
+    }
+
+    #[test]
     fn a_malformed_tools_status_leaves_no_user_event() {
-        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        let (mut adapter, _root) = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
         adapter.handle_frame(json!({
             "type": "extension_ui_request",
             "method": "setStatus",
@@ -2824,11 +2879,23 @@ mod tests {
             "statusText": r#"tools-visible:runtime-1:nonce-1:{"secret":"SECRET"}"#,
         }));
         assert!(mcp_events(&mut adapter).is_empty());
+
+        let oversized = format!(
+            r#"tools-visible:runtime-1:nonce-1:["{}"]"#,
+            "x".repeat(70_000)
+        );
+        adapter.handle_frame(json!({
+            "type": "extension_ui_request",
+            "method": "setStatus",
+            "statusKey": mcp::TOOLS_STATUS_KEY,
+            "statusText": oversized,
+        }));
+        assert!(mcp_events(&mut adapter).is_empty());
     }
 
     #[tokio::test]
     async fn a_normal_restart_clears_the_previous_snapshot() {
-        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        let (mut adapter, _root) = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
         observe(&mut adapter, "runtime-1", &["mcp__canterlot"]);
         adapter.stop_for_restart().await;
         let rows = mcp_events(&mut adapter);
