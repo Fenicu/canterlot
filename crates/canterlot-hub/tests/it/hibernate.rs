@@ -638,7 +638,9 @@ async fn historic_shape(pool: &PgPool, steer: bool, mode: HistoricMode) -> Histo
         .execute(pool)
         .await
         .unwrap();
-    let first = owner_input(pool, seed.conversation_id, "первый").await.unwrap();
+    let first = owner_input(pool, seed.conversation_id, "первый")
+        .await
+        .unwrap();
     let first_id = dispatch_with_receipts(
         pool,
         &seed,
@@ -721,11 +723,13 @@ async fn historic_shape(pool: &PgPool, steer: bool, mode: HistoricMode) -> Histo
         resumed.removed
     );
     // Детерминированное вымышленное время неподтверждения — три часа назад.
-    sqlx::query("update commands set completed_at=clock_timestamp()-interval '3 hours' where id=$1")
-        .bind(uncertain_command)
-        .execute(pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "update commands set completed_at=clock_timestamp()-interval '3 hours' where id=$1",
+    )
+    .bind(uncertain_command)
+    .execute(pool)
+    .await
+    .unwrap();
 
     let mut later_id = None;
     if mode != HistoricMode::NoLater {
@@ -775,14 +779,9 @@ async fn historic_shape(pool: &PgPool, steer: bool, mode: HistoricMode) -> Histo
                 .await
                 .unwrap();
         }
-        let started = executions::start(
-            pool,
-            seed.owner_id,
-            seed.conversation_id,
-            Uuid::now_v7(),
-        )
-        .await
-        .unwrap();
+        let started = executions::start(pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
+            .await
+            .unwrap();
         for next in [ExecutionState::Starting, ExecutionState::Running] {
             executions::set_state(pool, started.execution_id, next, None, Uuid::now_v7())
                 .await
@@ -843,8 +842,8 @@ async fn hibernated_stop_count(pool: &PgPool, conversation: Uuid) -> Result<i64,
 /// доказанно завершился. Такая сессия усыпляется ровно один раз и будится
 /// следующим сообщением без повторной передачи старого ввода.
 #[tokio::test]
-async fn historic_steer_uncertainty_with_a_later_completed_turn_hibernates_once_and_wakes_once(
-) -> TestResult {
+async fn historic_steer_uncertainty_with_a_later_completed_turn_hibernates_once_and_wakes_once()
+-> TestResult {
     let pool = canterlot_hub::testkit::db().await;
     let shape = historic_shape(&pool, true, HistoricMode::Complete).await;
     assert_eq!(
