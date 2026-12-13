@@ -1111,11 +1111,35 @@ pub enum AdapterError {
 
 pub const DEFAULT_TRANSMIT_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Отзыв снимка: адаптер отзывает стражу при обесценивании, и готовый
+/// `Ready` в ручке превращается в отказ, даже если его уже предзабрали
+/// опросом готовности. Сам по себе страж права не даёт — только отнимает.
+pub(crate) struct SessionCatalogGuard {
+    revoked: std::sync::Mutex<bool>,
+}
+
+impl SessionCatalogGuard {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            revoked: std::sync::Mutex::new(false),
+        })
+    }
+
+    pub(crate) fn revoke(&self) {
+        *self.revoked.lock().expect("catalog guard lock") = true;
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        *self.revoked.lock().expect("catalog guard lock")
+    }
+}
+
 /// Одна операция каталога исполнения: ответ приходит максимум один раз,
 /// опрос ручки не требует хода `next_event` и не ждёт CLI сам.
 pub struct SessionCatalogHandle {
     receiver: Option<tokio::sync::oneshot::Receiver<SessionCatalogReply>>,
     taken: Option<SessionCatalogReply>,
+    guard: Option<std::sync::Arc<SessionCatalogGuard>>,
 }
 
 impl SessionCatalogHandle {
@@ -1126,34 +1150,59 @@ impl SessionCatalogHandle {
         Self {
             receiver: Some(receiver),
             taken: None,
+            guard: None,
         }
     }
 
-    pub(crate) fn pending() -> (Self, tokio::sync::oneshot::Sender<SessionCatalogReply>) {
+    pub(crate) fn pending() -> (
+        Self,
+        tokio::sync::oneshot::Sender<SessionCatalogReply>,
+        std::sync::Arc<SessionCatalogGuard>,
+    ) {
         let (sender, receiver) = tokio::sync::oneshot::channel();
+        let guard = SessionCatalogGuard::new();
         (
             Self {
                 receiver: Some(receiver),
                 taken: None,
+                guard: Some(guard.clone()),
             },
             sender,
+            guard,
         )
     }
 
     /// Неблокирующий опрос: `Some` ровно один раз, когда ответ готов.
+    /// Отозванный снимок отдаётся временным отказом, а не готовым списком.
     pub fn try_take(&mut self) -> Option<SessionCatalogReply> {
-        if self.taken.is_some() {
-            return self.taken.take();
-        }
-        let mut receiver = self.receiver.take()?;
-        match receiver.try_recv() {
-            Ok(reply) => Some(reply),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                self.receiver = Some(receiver);
-                None
+        let reply = if self.taken.is_some() {
+            self.taken.take()?
+        } else {
+            let mut receiver = self.receiver.take()?;
+            match receiver.try_recv() {
+                Ok(reply) => reply,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    self.receiver = Some(receiver);
+                    return None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return None,
             }
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => None,
+        };
+        if let Some(guard) = &self.guard
+            && guard.revoked()
+            && reply.status == SessionCatalogStatus::Ready as i32
+        {
+            return Some(match reply.request {
+                Some(request) => session_catalog_refusal(request, SessionCatalogStatus::Busy),
+                None => SessionCatalogReply {
+                    request: None,
+                    status: SessionCatalogStatus::Busy as i32,
+                    snapshot_id: String::new(),
+                    entries: Vec::new(),
+                },
+            });
         }
+        Some(reply)
     }
 
     /// Готов ли ответ или закрыт отправитель без него.

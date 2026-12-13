@@ -31,21 +31,25 @@ pub struct CatalogToken {
     pub thread_version: String,
 }
 
-/// Запрос ушёл (или стоит в очереди записи) и ждёт ответ сервера.
+/// Запрос ушёл (или стоит отдельным исходящим сообщением) и ждёт ответ.
 pub struct PendingCatalog {
     pub rpc_id: i64,
     pub request: RequestSessionCatalog,
     pub token: CatalogToken,
     pub deadline: Instant,
     pub sender: oneshot::Sender<SessionCatalogReply>,
+    pub guard: std::sync::Arc<crate::adapter::SessionCatalogGuard>,
 }
 
 /// Ответ сервера получен, фоновая проекция ещё проверяет файлы.
+/// `sender` забирается один раз при завершении ручки; сама задача после
+/// этого остаётся отслеженной до конца, а не отцепляется в никуда.
 pub struct InflightCatalog {
     pub request: RequestSessionCatalog,
     pub token: CatalogToken,
     pub deadline: Instant,
-    pub sender: oneshot::Sender<SessionCatalogReply>,
+    pub sender: Option<oneshot::Sender<SessionCatalogReply>>,
+    pub guard: std::sync::Arc<crate::adapter::SessionCatalogGuard>,
     pub task: tokio::task::JoinHandle<Option<SkillsProjection>>,
 }
 
@@ -54,13 +58,11 @@ pub fn canonical_uuid(text: &str) -> bool {
     Uuid::parse_str(text).is_ok_and(|parsed| parsed != Uuid::nil() && parsed.to_string() == text)
 }
 
-/// Подтверждённый каталог из ответа сервера: чистый абсолютный путь,
-/// канонизированный при рукопожатии, обязан остаться чистым каталогом.
-pub fn canonical_cwd(text: &str) -> Option<PathBuf> {
-    if !clean_absolute(text) {
-        return None;
-    }
-    let canonical = Path::new(text).canonicalize().ok()?;
+/// Канонический доверенный рабочий каталог из запуска. Канонизируется
+/// только он — путь из ответа сервера файловыми вызовами не трогается:
+/// совпадение проверяется строкой сырого ответа с этим доверенным видом.
+pub fn canonical_trusted(workdir: &Path) -> Option<PathBuf> {
+    let canonical = workdir.canonicalize().ok()?;
     let text = canonical.to_str()?;
     (clean_absolute(text) && canonical.is_dir()).then_some(canonical)
 }
