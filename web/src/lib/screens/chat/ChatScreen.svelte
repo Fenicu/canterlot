@@ -196,11 +196,14 @@
 	const phoneLayout = $derived(pane.mode === 'phone');
 	let queueOpen = $state(false);
 	let todoDetailsOpen = $state(false);
+	// Локальные отказы очереди приходят из её единственного экземпляра; другой разговор их не наследует.
+	let queueProblem = $state<string | null>(null);
 	// Другой разговор или уход с телефонной раскладки: листы не переносятся и не всплывают сами.
 	$effect(() => {
 		void chat.id;
 		queueOpen = false;
 		todoDetailsOpen = false;
+		queueProblem = null;
 	});
 	$effect(() => {
 		if (!phoneLayout) {
@@ -491,10 +494,11 @@
 			onopenTodo={() => (todoDetailsOpen = true)}
 			onopenPlan={openPlan}
 			onopenQueue={() => (queueOpen = true)}
+			localProblem={queueProblem}
 		/>
 	{/if}
 
-	<PendingStrip {chat} phone={phoneLayout} bind:sheetOpen={queueOpen} />
+	<PendingStrip {chat} phone={phoneLayout} bind:sheetOpen={queueOpen} bind:queueProblem />
 
 	{#if systemChat}
 		<p class="system-note" data-role="cloud-composer-note">Здесь только карточки облачных окон</p>

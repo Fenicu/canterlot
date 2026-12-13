@@ -46,6 +46,46 @@ export function pendingSummary(
 	};
 }
 
+/** Локальные пометки полосы очереди: отказы отмены и влития живут только в её компоненте. */
+export interface LocalPendingState {
+	cancelNotes: Record<string, string>;
+	lost: Record<string, boolean>;
+	steerNotes: Record<string, string | null>;
+	steered: Record<string, boolean>;
+	notes: Record<string, string>;
+}
+
+/**
+ * Предупреждение для свёрнутого счётчика по тем строкам, что ещё в очереди.
+ * Только счётчики по категориям, без текста сообщений; ушедшая или разрешившаяся строка не считается.
+ */
+export function localPendingProblem(
+	items: readonly InputView[],
+	scheduledAll: readonly ScheduledMessage[],
+	state: LocalPendingState
+): string | null {
+	let cancelFailed = 0;
+	let lostCount = 0;
+	let steerFailed = 0;
+	for (const item of items) {
+		if (state.steered[item.key]) continue;
+		if (state.cancelNotes[item.key]) cancelFailed += 1;
+		else if (state.lost[item.key]) lostCount += 1;
+		else if ((item.state === 'queued' && item.steer === 'returned') || state.steerNotes[item.key]) steerFailed += 1;
+	}
+	let scheduledErrors = 0;
+	for (const item of scheduledAll) {
+		const note = state.notes[item.id];
+		if (note && note !== 'Уже отправлено') scheduledErrors += 1;
+	}
+	const parts: string[] = [];
+	if (cancelFailed > 0) parts.push(`отмена не удалась: ${cancelFailed}`);
+	if (lostCount > 0) parts.push(`передача уже началась: ${lostCount}`);
+	if (steerFailed > 0) parts.push(`влить не удалось: ${steerFailed}`);
+	if (scheduledErrors > 0) parts.push(`ошибка в отложенной отправке: ${scheduledErrors}`);
+	return parts.length > 0 ? parts.join(' · ') : null;
+}
+
 /** Подпись листа очереди: только число сообщений, без обещаний про текущий ход. */
 export function pendingCountLabel(total: number): string {
 	return `${total} ${fmt.plural(total, ['сообщение', 'сообщения', 'сообщений'])}`;

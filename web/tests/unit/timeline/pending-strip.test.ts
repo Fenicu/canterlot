@@ -160,6 +160,13 @@ describe("timeline/PendingStrip", () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(editor));
   });
 
+  it("phone_empty_queue_names_itself_instead_of_a_blank_sheet", () => {
+    const target = render(phoneChat({ strip: () => [], scheduled: [] }), true);
+    const sheet = target.querySelector<HTMLElement>('section[aria-label="Очередь сообщений"]')!;
+    expect(sheet).not.toBeNull();
+    expect(sheet.textContent).toContain("Очередь пуста");
+  });
+
   it("desktop_still_collapses_above_three_with_more_button", () => {
     const target = render(phoneChat());
     expect(target.querySelector(":scope > .strip")).not.toBeNull();

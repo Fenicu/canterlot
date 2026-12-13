@@ -3,7 +3,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import type { ChatStore } from '#lib/stores/chat.svelte.js';
 import type { TodoList, TodoStatus } from '#lib/stores/todos.svelte.js';
 import type { PlanTask, PlanTaskState } from '#lib/stores/plan.svelte.js';
-import { pendingSummary } from '#lib/timeline/pendingSummary.js';
+import { localPendingProblem, pendingSummary } from '#lib/timeline/pendingSummary.js';
 
 let tasks: PlanTask[] = [];
 vi.mock('#lib/app/runtime.js', () => ({
@@ -82,7 +82,11 @@ describe('chat/MobileChatDock', () => {
 		tasks = [];
 	});
 
-	function show(chat: ChatStore, callbacks?: { todo?: () => void; plan?: () => void; queue?: () => void }): HTMLElement {
+	function show(
+		chat: ChatStore,
+		callbacks?: { todo?: () => void; plan?: () => void; queue?: () => void },
+		localProblem?: string | null
+	): HTMLElement {
 		const target = document.createElement('div');
 		document.body.appendChild(target);
 		instance = mount(MobileChatDock, {
@@ -91,7 +95,8 @@ describe('chat/MobileChatDock', () => {
 				chat,
 				onopenTodo: callbacks?.todo ?? vi.fn(),
 				onopenPlan: callbacks?.plan ?? vi.fn(),
-				onopenQueue: callbacks?.queue ?? vi.fn()
+				onopenQueue: callbacks?.queue ?? vi.fn(),
+				localProblem: localProblem ?? null
 			}
 		});
 		flushSync();
@@ -127,6 +132,11 @@ describe('chat/MobileChatDock', () => {
 		const dock = target.querySelector<HTMLElement>('[data-role="mobile-chat-dock"]')!;
 		expect(dock).not.toBeNull();
 		expect(dock.querySelectorAll('button')).toHaveLength(3);
+		// Внешняя обёртка задаёт полевой отступ, поверхность ряда — внутри неё:
+		// правило ширины экрана чата не должно делать пилюлю от края до края.
+		const surface = dock.querySelector<HTMLElement>(':scope > .dock-surface')!;
+		expect(surface).not.toBeNull();
+		expect(surface.querySelectorAll('button')).toHaveLength(3);
 
 		const todo = seg(target, 'todo')!;
 		expect(todo.textContent).toContain('Задачи');
@@ -170,6 +180,22 @@ describe('chat/MobileChatDock', () => {
 		expect(target.querySelectorAll('button')).toHaveLength(1);
 	});
 
+	it('local_queue_problem_warns_without_leaking_message_text', () => {
+		tasks = [];
+		const target = show(
+			chatWith({ items: [queued('a', 'секретный текст сообщения')] }),
+			undefined,
+			'отмена не удалась: 1'
+		);
+		const queue = seg(target, 'queue')!;
+		expect(queue.dataset.problem).toBe('true');
+		expect(queue.getAttribute('aria-label')?.toLowerCase()).toContain('отмена не удалась: 1');
+		expect(queue.getAttribute('aria-label')).not.toContain('секретный текст');
+		expect(queue.textContent).not.toContain('секретный текст');
+		// Высота ряда не растёт: предупреждение — иконка в той же зоне, без отдельного текста.
+		expect(queue.querySelector('.warn')).not.toBeNull();
+	});
+
 	it('failed_and_unknown_are_visible_on_the_collapsed_counter', () => {
 		tasks = [];
 		const target = show(
@@ -198,5 +224,36 @@ describe('timeline/pendingSummary', () => {
 		expect(summary.scheduled).toHaveLength(1);
 		expect(summary.failed).toHaveLength(1);
 		expect(summary.problem?.toLowerCase()).toContain('не отправлено');
+	});
+});
+
+describe('timeline/localPendingProblem', () => {
+	const base = {
+		cancelNotes: {} as Record<string, string>,
+		lost: {} as Record<string, boolean>,
+		steerNotes: {} as Record<string, string | null>,
+		steered: {} as Record<string, boolean>,
+		notes: {} as Record<string, string>
+	};
+
+	it('counts_only_rows_still_present_and_clears_after_departure', () => {
+		const state = { ...base, cancelNotes: { a: 'Нет связи, отмена не отправлена' }, lost: { ghost: true } };
+		const present = [queued('a', 'первое')] as unknown as Parameters<typeof localPendingProblem>[0];
+		expect(localPendingProblem(present, [], state)).toContain('отмена не удалась: 1');
+		// Строка ушла из очереди: её старые пометки предупреждением не висят.
+		expect(localPendingProblem([] as never, [], state)).toBeNull();
+	});
+
+	it('counts_lost_and_steer_returned_but_not_resolved_steer', () => {
+		const returned = [queued('a', 'первое')] as unknown as Parameters<typeof localPendingProblem>[0];
+		(returned[0] as { steer?: string }).steer = 'returned';
+		const problem = localPendingProblem(returned, [], {
+			...base,
+			lost: { b: true },
+			steerNotes: { a: 'Нет связи с хабом, повторите' }
+		});
+		// Одна строка — одно предупреждение: «вернулось» и подпись отказа не суммируются дважды.
+		expect(problem).toContain('влить не удалось: 1');
+		expect(localPendingProblem(returned, [], { ...base, steered: { a: true } })).toBeNull();
 	});
 });

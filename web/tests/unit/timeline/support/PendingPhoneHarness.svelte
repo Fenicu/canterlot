@@ -33,7 +33,7 @@
 	const chat = {
 		id: 'conv-1',
 		scheduled,
-		inputs: new Map(),
+		inputs: untrack(() => new Map(items.map((item) => [item.key, item]))),
 		strip: () => items,
 		queue: { run_slot: 'free' },
 		activity: null,
@@ -42,6 +42,11 @@
 	} as unknown as ChatStore;
 	let phone = $state(true);
 	let open = $state(false);
+	let queueProblem = $state<string | null>(null);
+
+	function removeFirst() {
+		items = items.slice(1);
+	}
 
 	function add() {
 		items = [
@@ -62,4 +67,6 @@
 <button type="button" data-harness="open" onclick={() => (open = true)}>Открыть очередь</button>
 <button type="button" data-harness="add" onclick={add}>Добавить сообщение</button>
 <button type="button" data-harness="flip" onclick={() => (phone = !phone)}>Сменить вид</button>
-<PendingStrip {chat} {phone} bind:sheetOpen={open} />
+<button type="button" data-harness="remove-first" onclick={removeFirst}>Убрать первое сообщение</button>
+<output data-harness="problem">{queueProblem ?? ''}</output>
+<PendingStrip {chat} {phone} bind:sheetOpen={open} bind:queueProblem />

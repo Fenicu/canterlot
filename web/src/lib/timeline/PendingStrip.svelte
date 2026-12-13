@@ -12,7 +12,7 @@
   import { waitingForLink } from '#lib/sync/link.js';
   import type { InputView } from '#lib/stores/inputs.js';
   import AttachmentTile from '#lib/timeline/AttachmentTile.svelte';
-  import { pendingCountLabel, pendingSummary } from '#lib/timeline/pendingSummary.js';
+  import { localPendingProblem, pendingCountLabel, pendingSummary } from '#lib/timeline/pendingSummary.js';
   import { turnIsLive } from '#lib/composer/sendRules.js';
   import { CANCEL_REQUESTED_LABEL } from '#lib/stores/inputs.js';
   import type { ChatStore, ScheduledMessage } from '#lib/stores/chat.svelte.js';
@@ -30,7 +30,9 @@
 
   // `phone`: очередь живёт только в листе, а телефонный ряд над полем показывает лишь счётчик.
   // Экземпляр один и тот же при смене раскладки: правки, набранные в очереди, не размонтируются.
-  let { chat, phone = false, sheetOpen = $bindable(false) }: { chat: ChatStore; phone?: boolean; sheetOpen?: boolean } = $props();
+  // `queueProblem` — наружу только счётчик локальных отказов: свёрнутый ряд показывает предупреждение,
+  // не зная текстов строк и не держа второй копии пометок полосы.
+  let { chat, phone = false, sheetOpen = $bindable(false), queueProblem = $bindable<string | null>(null) }: { chat: ChatStore; phone?: boolean; sheetOpen?: boolean; queueProblem?: string | null } = $props();
   const summary = $derived(pendingSummary(chat));
   const items = $derived(summary.items);
   const today = $derived(ticker.day);
@@ -99,8 +101,32 @@
     }
   }
 
+  // На телефоне недопечатанная правка отложенной отправки переживает закрытие обоих листов:
+  // черновик локален, ничего само не отправляется, сброс — только сохранением.
+  let scheduledDrafts = $state<Record<string, { text: string; at: string }>>({});
+  $effect(() => {
+    const id = editId;
+    const text = editText;
+    const at = editAt;
+    // Текущий набор черновиков читаем вне подписки: эффект ведёт сам факт правки, а не свои записи.
+    if (phone && id) untrack(() => { scheduledDrafts = { ...scheduledDrafts, [id]: { text, at } }; });
+  });
+
+  function dropScheduledDraft(id: string) {
+    if (!(id in scheduledDrafts)) return;
+    const next = { ...scheduledDrafts };
+    delete next[id];
+    scheduledDrafts = next;
+  }
+
   function openEdit(id: string, text: string, raw: string) {
     editId = id;
+    const draft = phone ? scheduledDrafts[id] : undefined;
+    if (draft) {
+      editText = draft.text;
+      editAt = draft.at;
+      return;
+    }
     editText = text;
     const parsed = Date.parse(raw);
     if (!Number.isFinite(parsed)) {
@@ -124,10 +150,12 @@
     savingScheduled = true;
     try {
       await intents.run(`scheduled-edit:${id}:${JSON.stringify(body)}`, (key) => patchScheduled(id, body, key));
+      dropScheduledDraft(id);
       editId = null;
     } catch (err) {
       if (err instanceof ApiError && err.code === 'not_pending') {
         notes = { ...notes, [id]: 'Уже отправлено' };
+        dropScheduledDraft(id);
         editId = null;
       } else editError = errorText(err, 'Сохранить не удалось');
     } finally {
@@ -189,6 +217,8 @@
         steerNotes = { ...steerNotes, [input.key]: sendNowCaption(outcome.reason) };
       } else if (outcome === 'requested') {
         steered = { ...steered, [input.key]: true };
+        // Прошлая неудача влития больше не предупреждение ни строки, ни свёрнутого счётчика.
+        steerNotes = { ...steerNotes, [input.key]: null };
       }
     } finally {
       sending = { ...sending, [input.key]: false };
@@ -274,6 +304,15 @@
       editBusy = { ...editBusy, [input.key]: false };
     }
   }
+
+  // Отказы отмены, потерянная передача и неудавшееся влитие видны и при закрытом листе:
+  // наружу уходит одной строкой только счётчик по категориям, ушедшая строка предупреждение снимает.
+  const localProblem = $derived(
+    localPendingProblem(items, [...scheduled, ...failed], { cancelNotes, lost, steerNotes, steered, notes })
+  );
+  $effect(() => {
+    queueProblem = localProblem;
+  });
 </script>
 
 {#snippet queueItems()}
@@ -453,16 +492,23 @@
 {/snippet}
 
 {#if phone}
-  <!-- Тело листа само прокручивается и ограничено по высоте; второй свёртки внутри не нужно. -->
+  <!-- Тело листа само прокручивается и ограничено по высоте; второй свёртки внутри не нужно.
+       Последняя строка могла уйти, пока лист открыт: пустота объясняется, а не оставляет голую рамку. -->
   <Sheet open={sheetOpen} title="Очередь сообщений" subtitle={pendingCountLabel(total)} routeKey="pending-queue" onclose={() => { sheetOpen = false; }}>
-    <div class="strip sheet-strip">{@render queueItems()}</div>
+    {#if total > 0}
+      <div class="strip sheet-strip">{@render queueItems()}</div>
+    {:else}
+      <p class="empty">Очередь пуста</p>
+    {/if}
   </Sheet>
 {:else}
   <div class="strip">{@render queueItems()}</div>
 {/if}
 
 {#if editId !== null}
-  <Sheet open title="Изменить отправку" onclose={() => (editId = null)}>
+  <!-- Своя запись истории только на телефоне поверх листа очереди: «Назад» закрывает сначала эту форму,
+       потом лист, одним шагом каждый; на обычном виде поведение листа не меняется. -->
+  <Sheet open title="Изменить отправку" routeKey={phone ? 'pending-scheduled-edit' : undefined} onclose={() => (editId = null)}>
     <div class="edit">
       <Field label="Текст">
         {#snippet children({ id })}<textarea {id} bind:value={editText} aria-label="Текст отложенного сообщения"></textarea>{/snippet}
@@ -485,6 +531,7 @@
   .strip { display: flex; flex-direction: column; gap: var(--s2); flex: 0 1 auto; min-height: 0; max-height: var(--stack-max); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: var(--s3) var(--gutter); }
   /* В листе прокручивается тело листа: своя прокрутка полосы поверх него не нужна. */
   .strip.sheet-strip { max-height: none; overflow: visible; padding: var(--s0); }
+  .empty { margin: var(--s0); padding: var(--s6); color: var(--muted); font-size: var(--fs-sm); text-align: center; }
   /* «Свернуть» закреплена полосой у нижней кромки прокручиваемой очереди: раскрытый список не прячет её. */
   .strip > .more[data-fold] {
     position: sticky;

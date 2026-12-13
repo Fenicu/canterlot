@@ -7,6 +7,18 @@ vi.mock('#lib/app/runtime.js', () => ({
 	getRuntime: () => ({ journal: { ops: new Map(), retryNow: vi.fn() }, drafts: {} })
 }));
 
+const cancelMock = vi.hoisted(() => vi.fn());
+vi.mock('#lib/timeline/QueueActions.js', () => ({
+	cancelInput: (...args: unknown[]) => cancelMock(...args),
+	STEER_RETURNED_LABEL: 'Не удалось влить в ход: сообщение уйдёт следующим',
+	editInput: vi.fn(async () => 'noop'),
+	editInputCaption: () => null,
+	sendNow: vi.fn(async () => 'noop'),
+	sendNowCaption: () => null,
+	steerLabel: () => 'Влить',
+	steerSupported: () => false
+}));
+
 const { default: Harness } = await import('./support/PendingPhoneHarness.svelte');
 
 const openDialogs = () =>
@@ -127,6 +139,95 @@ describe('timeline/PendingStrip phone sheet', () => {
 		await vi.waitFor(() => expect(openDialogs()).toHaveLength(1));
 		// Нижний лист очереди остался открыт: возврат из вложенной формы чат не закрывает.
 		expect(openDialogs()[0]).toBe(dialog);
+	});
+
+	it('back_from_nested_scheduled_edit_closes_only_the_child_then_the_parent', async () => {
+		show(true);
+		const dialog = await openQueue();
+		await vi.waitFor(() => expect(page.state.sheet).toBe('pending-queue'));
+
+		buttonIn(dialog, 'Изменить: отложенное').click();
+		await settle();
+		await vi.waitFor(() => expect(openDialogs()).toHaveLength(2));
+		await vi.waitFor(() => expect(page.state.sheet).toBe('pending-scheduled-edit'));
+
+		// «Назад» из вложенной формы: закрывается только она, родительский лист жив и снова верхний в истории.
+		history.back();
+		await settle();
+		await vi.waitFor(() => expect(openDialogs()).toHaveLength(1));
+		expect(openDialogs()[0]).toBe(dialog);
+		await vi.waitFor(() => expect(page.state.sheet).toBe('pending-queue'));
+		expect(dialog.textContent).toContain('отложенное');
+
+		// Следующий «Назад» одним шагом возвращает в чат: лишних записей и висячих слоёв нет.
+		history.back();
+		await settle();
+		await vi.waitFor(() => expect(openDialogs()).toHaveLength(0));
+		await vi.waitFor(() => expect(page.state.sheet).toBeUndefined());
+
+		// Очередь открывается снова штатно.
+		const reopened = await openQueue();
+		expect(reopened.textContent).toContain('отложенное');
+	});
+
+	it('partly_edited_scheduled_text_survives_back_and_parent_reopen_without_saving', async () => {
+		show(true);
+		const dialog = await openQueue();
+		buttonIn(dialog, 'Изменить: отложенное').click();
+		await settle();
+		await vi.waitFor(() => expect(openDialogs()).toHaveLength(2));
+		const nested = openDialogs().at(-1)!;
+		const field = nested.querySelector<HTMLTextAreaElement>('textarea[aria-label="Текст отложенного сообщения"]')!;
+		field.value = 'отложенное правлю';
+		field.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+
+		// Выход «Назад» и закрытие родителя не сохраняют и не выбрасывают набранное.
+		history.back();
+		await settle();
+		await vi.waitFor(() => expect(openDialogs()).toHaveLength(1));
+		buttonIn(dialog, 'Закрыть').click();
+		await settle();
+		await vi.waitFor(() => expect(openDialogs()).toHaveLength(0));
+
+		const reopened = await openQueue();
+		buttonIn(reopened, 'Изменить: отложенное').click();
+		await settle();
+		await vi.waitFor(() => expect(openDialogs()).toHaveLength(2));
+		const again = openDialogs().at(-1)!.querySelector<HTMLTextAreaElement>(
+			'textarea[aria-label="Текст отложенного сообщения"]'
+		)!;
+		expect(again.value).toBe('отложенное правлю');
+	});
+
+	it('late_cancel_failure_is_counted_while_closed_and_clears_when_the_row_leaves', async () => {
+		show();
+		const dialog = await openQueue();
+		let resolveCancel!: (outcome: { failed: string }) => void;
+		cancelMock.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					resolveCancel = resolve;
+				})
+		);
+
+		// Отмена началась, лист закрыт раньше ответа хаба.
+		buttonIn(dialog, 'Отменить: первое').click();
+		await settle();
+		buttonIn(dialog, 'Закрыть').click();
+		await settle();
+		await vi.waitFor(() => expect(openDialogs()).toHaveLength(0));
+		const problemText = () => document.querySelector('[data-harness="problem"]')?.textContent ?? '';
+		expect(problemText()).toBe('');
+
+		// Поздний отказ приходит при закрытом листе: наружу виден только счётчик, не текст сообщения.
+		resolveCancel({ failed: 'Нет связи, отмена не отправлена' });
+		await vi.waitFor(() => expect(problemText()).toContain('отмена не удалась: 1'));
+		expect(problemText()).not.toContain('первое');
+
+		// Строка ушла: предупреждение не висит на пустом месте.
+		harnessButton('remove-first').click();
+		await vi.waitFor(() => expect(problemText()).toBe(''));
 	});
 
 	it('android_back_closes_the_sheet_and_releases_its_history_entry', async () => {

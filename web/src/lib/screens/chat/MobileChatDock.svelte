@@ -10,12 +10,16 @@
 		chat,
 		onopenTodo,
 		onopenPlan,
-		onopenQueue
+		onopenQueue,
+		// Локальные отказы полосы очереди одной фразой-счётчиком: ряд показывает предупреждение,
+		// не зная ни текстов сообщений, ни самих пометок.
+		localProblem = null
 	}: {
 		chat: ChatStore;
 		onopenTodo: () => void;
 		onopenPlan: () => void;
 		onopenQueue: () => void;
+		localProblem?: string | null;
 	} = $props();
 
 	let runtime: Runtime | null = null;
@@ -31,9 +35,10 @@
 	const plan = $derived(planStrip(runtime?.list.plan.of(chat.id) ?? []));
 	const queue = $derived(pendingSummary(chat, runtime?.journal.ops));
 
+	const queueProblem = $derived([queue.problem, localProblem].filter((part): part is string => Boolean(part)).join(' · ') || null);
 	const queueLabel = $derived.by(() => {
 		const base = `Очередь сообщений: ${pendingCountLabel(queue.total)}`;
-		return queue.problem ? `${base}. ${queue.problem[0]!.toUpperCase()}${queue.problem.slice(1)}` : base;
+		return queueProblem ? `${base}. ${queueProblem[0]!.toUpperCase()}${queueProblem.slice(1)}` : base;
 	});
 	const todoLabel = $derived(
 		todo
@@ -48,8 +53,10 @@
 </script>
 
 {#if todo || plan || queue.total > 0}
-	<!-- Один ряд над полем ввода: у каждого раздела своя зона касания, пустой раздел места не занимает. -->
+	<!-- Один ряд над полем ввода: у каждого раздела своя зона касания, пустой раздел места не занимает.
+	     Отступ по краям держит внешняя обёртка: правило ширины экрана чата шире полей ряда. -->
 	<div class="dock" data-role="mobile-chat-dock">
+		<div class="dock-surface">
 		{#if todo}
 			<button
 				type="button"
@@ -83,31 +90,35 @@
 				type="button"
 				class="seg"
 				data-dock="queue"
-				data-problem={queue.problem ? 'true' : undefined}
+				data-problem={queueProblem ? 'true' : undefined}
 				aria-label={queueLabel}
 				onclick={onopenQueue}
 			>
-				{#if queue.problem}<span class="warn" aria-hidden="true"><Icon name="warning" /></span>{/if}
+				{#if queueProblem}<span class="warn" aria-hidden="true"><Icon name="warning" /></span>{/if}
 				<span class="word">Очередь</span>
 				<span class="badge">{queue.total}</span>
 			</button>
 		{/if}
+		</div>
 	</div>
 {/if}
 
 <style>
-	/* Высота цели касания, строки не переносятся: счётчики не должны стоить ленте высоту. */
+	/* Геометрия ряда: поля экрана — обёртке, поверхность пилюли — вложенному ряду. */
 	.dock {
+		padding: var(--s2) var(--gutter) var(--s0);
+		box-sizing: border-box;
+	}
+	/* Высота цели касания, строки не переносятся: счётчики не должны стоить ленте высоту. */
+	.dock-surface {
 		display: flex;
 		flex-wrap: nowrap;
 		white-space: nowrap;
 		align-items: stretch;
 		gap: var(--s2);
-		margin: var(--s2) var(--gutter) var(--s0);
 		padding: var(--s0);
 		border-radius: var(--radius-pill);
 		background: var(--surface);
-		box-sizing: border-box;
 	}
 	.seg {
 		display: flex;
