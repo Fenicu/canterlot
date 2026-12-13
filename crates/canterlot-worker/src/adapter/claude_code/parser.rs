@@ -838,6 +838,19 @@ impl Parser {
         }
     }
 
+    /// Модель блока по его ветке: кадры потомка перезаписывают `current_model` своей
+    /// моделью, и главный блок после них не должен ею называться. Ветка потомка
+    /// свою модель сохраняет.
+    fn block_model(&self, parent_tool_use_id: Option<&str>) -> String {
+        match parent_tool_use_id {
+            None => self
+                .main_model
+                .clone()
+                .unwrap_or_else(|| self.current_model.clone()),
+            Some(_) => self.current_model.clone(),
+        }
+    }
+
     /// Кадры самого CLI (`<synthetic>`): ошибки API, вывод локальных команд, `/goal`.
     /// Их текст разбирают отдельные ветки, блоков модели в них нет.
     fn synthetic_message(message: Option<&serde_json::Value>) -> bool {
@@ -950,7 +963,8 @@ impl Parser {
     }
 
     /// Модель корневого блока главного агента в кадре разбора: только такой блок
-    /// объявляет хабу конкретную модель. Потомок и результат инструмента им не являются.
+    /// объявляет хабу конкретную модель. Хаб признаёт доказательством модели ровно
+    /// текст, рассуждение и вызов: потомок, результат, ошибка и синтетика — не они.
     fn root_block_model(parsed: &Parsed) -> Option<&str> {
         match parsed {
             Parsed::Event(AdapterEvent::BlockStarted {
@@ -961,7 +975,11 @@ impl Parser {
                 ..
             }) if agent == "orchestrator"
                 && !model.is_empty()
-                && !matches!(kind, BlockKind::ToolResult) =>
+                && model != "<synthetic>"
+                && matches!(
+                    kind,
+                    BlockKind::Text | BlockKind::Reasoning | BlockKind::ToolCall
+                ) =>
             {
                 Some(model.as_str())
             }
@@ -1083,7 +1101,7 @@ impl Parser {
             input_command_id: self.input_command,
             parent,
             agent,
-            model: self.current_model.clone(),
+            model: self.block_model(parent_tool_use_id),
             tool_name: None,
             summary: None,
             approved_by: None,
@@ -1479,6 +1497,7 @@ impl Parser {
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_default();
                         let tool_parent = parent.map(str::to_owned);
+                        let block_model = self.block_model(parent);
                         let (agent, parent) = self.agent_of(parent);
                         let block_id = Uuid::now_v7();
                         self.blocks.insert(
@@ -1512,7 +1531,7 @@ impl Parser {
                             input_command_id: self.input_command,
                             parent,
                             agent,
-                            model: self.current_model.clone(),
+                            model: block_model,
                             tool_name: Some(name.to_owned()),
                             summary: None,
                             approved_by: None,
@@ -1634,7 +1653,8 @@ impl Parser {
                                             .get(&tool_use_id)
                                             .cloned()
                                             .unwrap_or_else(|| "orchestrator".to_owned()),
-                                        model: self.current_model.clone(),
+                                        model: self
+                                            .block_model(block.parent_tool_use_id.as_deref()),
                                         tool_name: Some(tool_name),
                                         summary: Some("invalid tool input".to_owned()),
                                         approved_by: None,
@@ -1755,7 +1775,7 @@ impl Parser {
             input_command_id: self.input_command,
             parent,
             agent,
-            model: self.current_model.clone(),
+            model: self.block_model(lane),
             tool_name: None,
             summary: None,
             approved_by: None,
@@ -1798,7 +1818,7 @@ impl Parser {
             input_command_id: self.input_command,
             parent,
             agent,
-            model: self.current_model.clone(),
+            model: self.block_model(lane),
             tool_name: Some(tool_name.clone()),
             summary: None,
             approved_by: None,
@@ -1907,6 +1927,7 @@ impl Parser {
                 })
                 .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str));
             for text in texts {
+                let block_model = self.block_model(parent);
                 let (agent, parent) = self.agent_of(parent);
                 let block_id = Uuid::now_v7();
                 out.push(Parsed::Event(AdapterEvent::BlockStarted {
@@ -1916,7 +1937,7 @@ impl Parser {
                     input_command_id: self.input_command,
                     parent,
                     agent,
-                    model: self.current_model.clone(),
+                    model: block_model,
                     tool_name: None,
                     summary: None,
                     approved_by: None,

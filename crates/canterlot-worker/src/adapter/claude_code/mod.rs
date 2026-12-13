@@ -96,11 +96,11 @@ pub struct ClaudeCodeAdapter {
     /// Модель главного агента, чей корневой блок уже отдан в события: буферизованный
     /// вызов другой модели ещё не объявил её хабу.
     progress_announced_model: Option<String>,
-    /// Первый буферизованный корневой вызов новой модели: его сброс освобождает замер.
-    progress_candidate: Option<Uuid>,
-    /// Замер контекста, привязанный к `progress_block`, и сам этот блок.
-    progress_pending: Option<u64>,
-    progress_block: Option<Uuid>,
+    /// Первый буферизованный корневой вызов новой модели: (блок, модель). Его сброс
+    /// или первый фактический корневой блок той же модели освобождает замер.
+    progress_candidate: Option<(Uuid, String)>,
+    /// Удержанный замер той же модели: (блок-якорь, модель, токены).
+    progress_pending: Option<(Uuid, String, u64)>,
     requests: HashMap<String, (String, Value)>,
     limits_calls: HashMap<Uuid, String>,
     /// Вводы, о которых `transmit` вернул `Undetermined` или `steer` вернул
@@ -189,7 +189,6 @@ impl ClaudeCodeAdapter {
             progress_announced_model: None,
             progress_candidate: None,
             progress_pending: None,
-            progress_block: None,
             requests: HashMap::new(),
             limits_calls: HashMap::new(),
             unconfirmed: HashSet::new(),
@@ -428,7 +427,8 @@ impl ClaudeCodeAdapter {
     }
 
     /// Модель корневого блока главного агента: только такой блок, отданный в события,
-    /// объявляет хабу конкретную модель. Потомок и результат инструмента — не он.
+    /// объявляет хабу конкретную модель. Хаб признаёт доказательством модели ровно
+    /// текст, рассуждение и вызов: потомок, результат, ошибка и синтетика — не они.
     fn progress_root_model(event: &AdapterEvent) -> Option<String> {
         match event {
             AdapterEvent::BlockStarted {
@@ -439,7 +439,11 @@ impl ClaudeCodeAdapter {
                 ..
             } if agent == "orchestrator"
                 && !model.is_empty()
-                && !matches!(kind, BlockKind::ToolResult) =>
+                && model != "<synthetic>"
+                && matches!(
+                    kind,
+                    BlockKind::Text | BlockKind::Reasoning | BlockKind::ToolCall
+                ) =>
             {
                 Some(model.clone())
             }
@@ -450,8 +454,24 @@ impl ClaudeCodeAdapter {
     /// Удержанный замер и его якорь не переживают смену процесса или ввода.
     fn drop_pending_progress(&mut self) {
         self.progress_pending = None;
-        self.progress_block = None;
         self.progress_candidate = None;
+    }
+
+    /// Корневой блок модели уже в событиях: замер той же модели уходит сразу за ним,
+    /// замер чужой модели гасится, а якорь сброшен в любом случае. Вызывать после
+    /// того, как сам блок уже положен в события.
+    fn settle_progress_root(&mut self, model: &str) {
+        self.progress_announced_model = Some(model.to_owned());
+        if let Some((_, pending_model, context_tokens)) = self.progress_pending.take()
+            && pending_model == model
+        {
+            self.events.push_back(AdapterEvent::ContextProgress {
+                context_tokens,
+                context_window_tokens: 0,
+            });
+        }
+        self.progress_candidate = None;
+        self.progress_pending = None;
     }
 
     fn on_parsed(&mut self, parsed: Parsed) {
@@ -527,13 +547,14 @@ impl ClaudeCodeAdapter {
                         if parent.is_none()
                             && agent == "orchestrator"
                             && !model.is_empty()
+                            && model != "<synthetic>"
                             && self.progress_candidate.is_none()
                             && self
                                 .progress_announced_model
                                 .as_deref()
                                 .is_some_and(|announced| announced != model.as_str())
                         {
-                            self.progress_candidate = Some(*block_id);
+                            self.progress_candidate = Some((*block_id, model.clone()));
                         }
                         self.tools.insert(*block_id, event);
                         return;
@@ -559,14 +580,13 @@ impl ClaudeCodeAdapter {
                         self.flush_tool(*parent, mark);
                     }
                     AdapterEvent::ContextProgress { context_tokens, .. } => {
-                        // Замер новой модели ждёт сброса её буферизованного корневого
-                        // вызова: раньше хаб припишет его прежней модели и погасит.
-                        if let Some(block) = self
-                            .progress_candidate
-                            .filter(|block| self.tools.contains_key(block))
+                        // Замер новой модели ждёт первого фактического корневого блока
+                        // той же модели: раньше хаб припишет его прежней модели и погасит.
+                        if let Some((block, model)) = self.progress_candidate.clone()
+                            && self.tools.contains_key(&block)
+                            && self.progress_announced_model.as_deref() != Some(model.as_str())
                         {
-                            self.progress_pending = Some(*context_tokens);
-                            self.progress_block = Some(block);
+                            self.progress_pending = Some((block, model, *context_tokens));
                             return;
                         }
                     }
@@ -576,9 +596,7 @@ impl ClaudeCodeAdapter {
                             self.flush_tool(block, None);
                         }
                         // Неосвобождённый замер ходу не принадлежит.
-                        self.progress_pending = None;
-                        self.progress_block = None;
-                        self.progress_candidate = None;
+                        self.drop_pending_progress();
                     }
                     AdapterEvent::BackgroundWork { .. } => {
                         self.background_changed = Some(Instant::now());
@@ -595,23 +613,21 @@ impl ClaudeCodeAdapter {
                             self.compact_result_due = false;
                             self.events.push_back(AdapterEvent::Compacted { ok: *ok });
                         }
-                        self.progress_pending = None;
-                        self.progress_block = None;
+                        self.drop_pending_progress();
                     }
                     AdapterEvent::CompactionFinished { .. } => {
-                        self.progress_pending = None;
-                        self.progress_block = None;
+                        self.drop_pending_progress();
                     }
                     _ => {}
                 }
-                if let Some(model) = Self::progress_root_model(&event) {
-                    self.progress_announced_model = Some(model);
-                }
+                let root_model = Self::progress_root_model(&event);
                 self.events.push_back(event);
+                if let Some(model) = root_model {
+                    self.settle_progress_root(&model);
+                }
             }
             Parsed::CompactResultConsumed { ok } => {
-                self.progress_pending = None;
-                self.progress_block = None;
+                self.drop_pending_progress();
                 if self.compact_pending.take().is_some() {
                     self.compact_result_due = false;
                     self.events.push_back(AdapterEvent::Compacted { ok });
@@ -756,22 +772,10 @@ impl ClaudeCodeAdapter {
         if let Some(event) = self.tool_finals.remove(&block_id) {
             self.events.push_back(event);
         }
-        if let Some(model) = flushed_model {
-            self.progress_announced_model = Some(model);
-        }
-        // Замер уходит сразу за сброшенным корневым блоком его модели — не раньше
+        // Замер уходит сразу за первым фактическим корневым блоком его модели — не раньше
         // и не заодно с результатом инструмента, который этот сброс вызвал.
-        if self.progress_block == Some(block_id) {
-            self.progress_block = None;
-            if let Some(context_tokens) = self.progress_pending.take() {
-                self.events.push_back(AdapterEvent::ContextProgress {
-                    context_tokens,
-                    context_window_tokens: 0,
-                });
-            }
-        }
-        if self.progress_candidate == Some(block_id) {
-            self.progress_candidate = None;
+        if let Some(model) = flushed_model {
+            self.settle_progress_root(&model);
         }
     }
 
@@ -1403,7 +1407,6 @@ impl ClaudeCodeAdapter {
                     // Очередь здесь взаймы у `self`: поля прогресса сбрасываются прямо,
                     // методом целого `self` это не выйдет.
                     self.progress_pending = None;
-                    self.progress_block = None;
                     self.progress_candidate = None;
                     self.parser.set_input_command(active.command_id);
                     if active.command_id == input.command_id && !written {
