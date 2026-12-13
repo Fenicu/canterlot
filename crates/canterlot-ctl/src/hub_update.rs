@@ -551,7 +551,12 @@ impl Job<'_> {
     /// доверие оператора не отличить от нашего, и режим публичных корней не включается.
     fn compose_before_window(&self, previous: &Version) -> Result<(), CtlError> {
         let path = self.layout.compose_dir().join("compose.yaml");
-        match install::compose_evidence(self.layout, &self.state, std::slice::from_ref(previous))? {
+        match install::compose_evidence(
+            self.layout,
+            &self.state,
+            std::slice::from_ref(previous),
+            None,
+        )? {
             install::ComposeEvidence::Matches => Ok(()),
             install::ComposeEvidence::Missing => Err(CtlError::Other(format!(
                 "tls_trust_evidence_unavailable: {} is missing, so the trust of the installed version {previous} cannot be checked before switching the hub to the installer's public roots; nothing was stopped",
@@ -564,13 +569,35 @@ impl Job<'_> {
         }
     }
 
-    /// Сверка файлов в уже открытом окне: расхождение не двигает операцию и не запускает
-    /// ни одной команды compose; запись остаётся незавершённой с ручными шагами.
-    fn window_evidence(&self, rec: &mut OpRecord, accepted: &[Version]) -> Result<(), CtlError> {
-        match install::compose_evidence(self.layout, &self.state, accepted)? {
-            install::ComposeEvidence::Matches => Ok(()),
-            install::ComposeEvidence::Missing | install::ComposeEvidence::Altered => {
-                Err(self.compose_ambiguous(rec, accepted))
+    /// Точные рендеры, которые шаг обновления вправе увидеть в compose. Прерванная
+    /// перерисовка оставляет ровно прежнюю или целевую версию: других доказательств нет.
+    fn phase_evidence(&self, rec: &OpRecord) -> Option<Vec<Version>> {
+        let target = rec.target.clone()?;
+        if !render::installer_public_roots(&target) {
+            return None;
+        }
+        let previous = rec.previous.clone()?;
+        Some(match rec.phase.as_str() {
+            "fence" | "dump" | "unfence" => vec![previous],
+            "candidate" | "rollback_restore" | "rollback_swap" | "rollback_start" => {
+                vec![previous, target]
+            }
+            "admit" | "post" => vec![target],
+            _ => return None,
+        })
+    }
+
+    /// Общая сверка в начале шага: файлы, которые шаг может использовать или
+    /// переписать, обязаны быть точными рендерами фазы. В окне расхождение — ручная
+    /// неоднозначность, а не догадка; ни одна команда не запускается.
+    fn check_phase_evidence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let Some(accepted) = self.phase_evidence(rec) else {
+            return Ok(());
+        };
+        match install::compose_evidence(self.layout, &self.state, &accepted, None) {
+            Ok(install::ComposeEvidence::Matches) => Ok(()),
+            Ok(install::ComposeEvidence::Missing | install::ComposeEvidence::Altered) | Err(_) => {
+                Err(self.compose_ambiguous(rec, &accepted))
             }
         }
     }
@@ -587,7 +614,7 @@ impl Job<'_> {
             rec,
             vec![
                 format!(
-                    "compose_trust_unverified: {} is not the installer's render of {}; the operation is not advanced and no compose command was run",
+                    "compose_trust_unverified: {} is not the installer's render of {} or cannot be read safely; the operation is not advanced and no compose command was run",
                     path.display(),
                     wanted.join(" or ")
                 ),
@@ -618,6 +645,7 @@ impl Job<'_> {
 
     async fn drive(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         loop {
+            self.check_phase_evidence(rec)?;
             match rec.phase.as_str() {
                 "begin" | "prepare" => self.prepare(rec).await?,
                 "fence" => self.fence(rec).await?,
@@ -908,13 +936,7 @@ impl Job<'_> {
     // ---- fence, dump, unfence --------------------------------------------------------
 
     async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
-        let target = self.target(rec)?;
-        // Повторная сверка до обслуживания и остановки: файл мог измениться после
-        // подготовки, а на продолжении окна записанная фаза уже указывает сюда.
-        if render::installer_public_roots(&target) {
-            let previous = self.previous(rec)?;
-            self.window_evidence(rec, std::slice::from_ref(&previous))?;
-        }
+        // Сверка фазы уже прошла в `drive` до обслуживания и остановки.
         let result = async {
             web::set_maintenance(self.layout)?;
             self.stop_hub().await
@@ -994,13 +1016,6 @@ impl Job<'_> {
 
     async fn candidate(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let target = self.target(rec)?;
-        // Кандидат уже мог поднять контейнер и применить миграции: правка compose здесь
-        // не ведёт ни в прежний выпуск, ни в восстановление базы, а остаётся на ручную
-        // проверку. Принимаются ровно два состояния: до записи цели и после неё.
-        if render::installer_public_roots(&target) {
-            let previous = self.previous(rec)?;
-            self.window_evidence(rec, &[previous, target.clone()])?;
-        }
         match &rec.dump {
             Some(dump) if dump.is_file() => {}
             _ => {
@@ -1328,9 +1343,6 @@ impl Job<'_> {
     async fn admit(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let target = self.target(rec)?;
         let previous = self.previous(rec)?;
-        if render::installer_public_roots(&target) {
-            self.window_evidence(rec, std::slice::from_ref(&target))?;
-        }
         let result = async {
             let hub_parent = self.layout.root.join("opt/canterlot/hub");
             fsx::replace_symlink(

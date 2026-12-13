@@ -2387,9 +2387,10 @@ async fn an_interrupted_probe_revalidates_fenced_compose_before_resume() {
     assert!(text.contains("ports: !reset []"), "{text}");
     fs::write(&fenced, text.replace("    ports: !reset []\n", "")).unwrap();
 
+    // Сверка фазы видит изменённый файл ограждения раньше `verify_precommit_state`.
     let err = fx.run_err(AdoptPhase::Switch).await;
     assert!(
-        err.to_string().contains("rendered_config_unverified"),
+        err.to_string().contains("compose_trust_unverified"),
         "{err}"
     );
     assert!(fx.world().compose_hub.is_none(), "compose must not start");

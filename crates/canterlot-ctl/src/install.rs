@@ -580,14 +580,14 @@ fn digest_of(bytes: &[u8]) -> String {
     out
 }
 
-/// Отпечатки всех compose, записанных операциями этого хоста: запись переживает
-/// смену состояния установки и выпуска, поэтому правка файла видна и после `abort`.
-fn known_digests(layout: &Layout) -> Vec<String> {
-    ops::all(&layout.ops_dir())
-        .unwrap_or_default()
+/// Последняя операция, которая писала compose. Только она доказывает версию файла:
+/// более ранние записи могла переписать следующая операция, поэтому их отпечатки и
+/// версии не принимаются.
+pub(crate) fn last_writer(layout: &Layout) -> Result<Option<OpRecord>, CtlError> {
+    Ok(ops::all(&layout.ops_dir())?
         .into_iter()
-        .filter_map(|rec| rec.details.compose_digest)
-        .collect()
+        .rev()
+        .find(|rec| matches!(rec.kind, OpKind::Install | OpKind::Update | OpKind::Adopt)))
 }
 
 /// Сверяет файлы compose с побайтными рендерами установщика. Разбора YAML нет: любой
@@ -596,14 +596,13 @@ pub(crate) fn compose_evidence(
     layout: &Layout,
     state: &InstallState,
     accepted: &[Version],
+    digest: Option<&str>,
 ) -> Result<ComposeEvidence, CtlError> {
     let dir = layout.compose_dir();
     let Some(base) = read_compose(&dir.join("compose.yaml"))? else {
         return Ok(ComposeEvidence::Missing);
     };
-    let known = known_digests(layout);
-    let digest = digest_of(&base);
-    let matches_digest = known.iter().any(|known| known == &digest);
+    let matches_digest = digest.is_some_and(|digest| digest == digest_of(&base));
     let matches_render = accepted
         .iter()
         .any(|version| render::render_compose(state, version).as_bytes() == base.as_slice());
@@ -628,20 +627,6 @@ fn read_compose(path: &Path) -> Result<Option<Vec<u8>>, CtlError> {
     }
 }
 
-/// Версия, чей рендер мог остаться в compose: последняя завершённая операция, которая
-/// файл писала. Нужна повторной установке после `uninstall` без `--purge`.
-fn last_render_version(layout: &Layout) -> Option<Version> {
-    ops::all(&layout.ops_dir())
-        .ok()?
-        .into_iter()
-        .rev()
-        .find(|rec| {
-            rec.result == Some(OpResult::Done)
-                && matches!(rec.kind, OpKind::Install | OpKind::Update | OpKind::Adopt)
-        })
-        .and_then(|rec| rec.target)
-}
-
 fn write_hub_files(
     layout: &Layout,
     state: &mut InstallState,
@@ -655,8 +640,12 @@ fn write_hub_files(
     // с точным рендером: явное доверие в нём не должно исчезнуть молча.
     if render::installer_public_roots(version) {
         let mut accepted = vec![version.clone()];
-        accepted.extend(last_render_version(layout));
-        match compose_evidence(layout, state, &accepted)? {
+        if let Some(writer) = last_writer(layout)?
+            && let Some(previous) = writer.target
+        {
+            accepted.push(previous);
+        }
+        match compose_evidence(layout, state, &accepted, None)? {
             ComposeEvidence::Missing | ComposeEvidence::Matches => {}
             ComposeEvidence::Altered => {
                 return Err(CtlError::Other(format!(

@@ -899,7 +899,29 @@ impl Job<'_> {
             return Ok(install::ComposeEvidence::Matches);
         }
         let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
-        install::compose_evidence(self.layout, &state, std::slice::from_ref(&target))
+        let digest = self.compose_digest(rec, &target)?;
+        install::compose_evidence(
+            self.layout,
+            &state,
+            std::slice::from_ref(&target),
+            digest.as_deref(),
+        )
+    }
+
+    /// Чем доказан compose этой операции: отпечаток, записанный ею самой, или последней
+    /// переносившей операцией с той же целью. Более старые записи и чужие цели не
+    /// принимаются: следующая операция могла переписать файл.
+    fn compose_digest(&self, rec: &OpRecord, target: &Version) -> Result<Option<String>, CtlError> {
+        if let Some(digest) = &rec.details.compose_digest {
+            return Ok(Some(digest.clone()));
+        }
+        let Some(writer) = install::last_writer(self.layout)? else {
+            return Ok(None);
+        };
+        if writer.kind == OpKind::Adopt && writer.target.as_ref() == Some(target) {
+            return Ok(writer.details.compose_digest);
+        }
+        Ok(None)
     }
 
     fn compose_ambiguous(&self, rec: &mut OpRecord) -> CtlError {
@@ -1741,6 +1763,19 @@ impl Job<'_> {
         let mut release_checked = false;
         let mut precommit_checked = false;
         loop {
+            // Каждый шаг после ограждения, который может запустить или переписать
+            // compose, требует точного рендера цели. `abort` не блокируется.
+            if !matches!(
+                rec.phase.as_str(),
+                "begin" | "prepare" | "fence" | "abort" | "aborted" | "admitted" | "done"
+            ) && render::installer_public_roots(&self.target(rec)?)
+            {
+                match self.compose_evidence(rec) {
+                    Ok(install::ComposeEvidence::Matches) => {}
+                    Ok(install::ComposeEvidence::Missing | install::ComposeEvidence::Altered)
+                    | Err(_) => return Err(self.compose_ambiguous(rec)),
+                }
+            }
             // Доказательство выпуска проверяется один раз за команду, перед первым
             // движением вперёд. Без него продолжение не начинается; у записи прежней
             // версии явный --from-dir позволяет сверить установленное и записать его.
@@ -2690,25 +2725,36 @@ impl Job<'_> {
         // Файл подготовки сверяется до обслуживания и остановки нативного хаба. После
         // прерванного окна его правка — ручная неоднозначность без переписывания и без
         // `to_native`: возврат через него удалил бы или заменил файл оператора.
-        // Запись прежней версии ещё перепишет compose целиком (перенос ключа Gotify):
-        // её файл — не действующее доверие, а остаток незавершённой подготовки.
-        let legacy_conversion = !rec.details.adopt.notify_token_layout_migrated;
-        if !legacy_conversion && render::installer_public_roots(&self.target(rec)?) {
-            match self.compose_evidence(rec)? {
-                install::ComposeEvidence::Matches => {}
-                install::ComposeEvidence::Missing | install::ComposeEvidence::Altered => {
-                    if rec.traffic == Traffic::Fenced || web::maintenance_flag(self.layout).exists()
-                    {
-                        return Err(self.compose_ambiguous(rec));
-                    }
-                    let err = CtlError::Other(format!(
-                        "compose_trust_unverified: {} is not the render of the target {}; the switch does not start and nothing native was touched. Check it and move it aside by hand, then retry",
-                        self.layout.compose_dir().join("compose.yaml").display(),
-                        self.target(rec)?
-                    ));
+        // Запись прежней версии переписывает compose целиком только при переносе ключа
+        // Gotify: без нативного ключа и без старого поля конверсия лишь ставит флаг и
+        // файл не трогает, поэтому такой файл всё равно нужно доказать.
+        let conversion_rewrites = !rec.details.adopt.notify_token_layout_migrated
+            && (self
+                .native
+                .as_ref()
+                .is_some_and(|native| native.notify_token.is_some())
+                || InstallState::load(self.layout)?
+                    .is_some_and(|state| state.notify_token_file.is_some()));
+        if !conversion_rewrites && render::installer_public_roots(&self.target(rec)?) {
+            let evidence = match self.compose_evidence(rec) {
+                Ok(evidence) => evidence,
+                Err(_) if self.window_started(rec) => return Err(self.compose_ambiguous(rec)),
+                Err(err) => {
                     self.fail_before_change(rec, err.to_string())?;
                     return Err(err);
                 }
+            };
+            if evidence != install::ComposeEvidence::Matches {
+                if self.window_started(rec) {
+                    return Err(self.compose_ambiguous(rec));
+                }
+                let err = CtlError::Other(format!(
+                    "compose_trust_unverified: {} is not the render of the target {}; the switch does not start and nothing native was touched. Check it and move it aside by hand, then retry",
+                    self.layout.compose_dir().join("compose.yaml").display(),
+                    self.target(rec)?
+                ));
+                self.fail_before_change(rec, err.to_string())?;
+                return Err(err);
             }
         }
         let source = self.source_identity(rec)?;
