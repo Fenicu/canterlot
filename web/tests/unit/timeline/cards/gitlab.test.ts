@@ -71,6 +71,38 @@ describe('gitlab card', () => {
     expect(version.line).toBe('GitLab · версия 1.2.3');
   });
 
+  it('list_operations_read_the_project_from_the_id_field', () => {
+    const pipelines = card(made('mcp__GitLab__list_pipelines', { id: 'group/demo' }, JSON.stringify(PIPELINES.slice(0, 2))))!;
+    expect(pipelines.line).toBe('GitLab group/demo · запуски: 2 · 1 сбой · 1 идёт');
+    expect(pipelines.data.project).toBe('group/demo');
+    const branches = card(made('mcp__GitLab__list_branches', { id: 'group/demo' }, JSON.stringify([{ name: 'main', commit: { short_id: 'a1b2c3d4' } }])))!;
+    expect(branches.line).toBe('GitLab group/demo · ветки: 1');
+  });
+
+  it('an_id_that_is_a_pipeline_job_or_user_is_not_a_project', () => {
+    const pipeline = card(made('mcp__GitLab__get_pipeline', { id: 501, pipeline_id: 501 }, JSON.stringify({ id: 501, status: 'failed', ref: 'main' })))!;
+    expect(pipeline.line).toBe('GitLab · запуск #501: сбой');
+    const job = card(made('mcp__GitLab__get_job', { id: 77, job_id: 77 }, JSON.stringify({ id: 77, name: 'unit', stage: 'test', status: 'failed' })))!;
+    expect(job.line).toBe('GitLab · задание unit, стадия test: сбой');
+    const user = card(made('mcp__GitLab__get_user', { id: 123 }, JSON.stringify({ id: 123, username: 'ada' })))!;
+    expect(user.line).toBe('GitLab · get user');
+    const events = card(made('mcp__GitLab__list_user_events', { id: 123 }, JSON.stringify([{ id: 1 }])))!;
+    expect(events.line).toBe('GitLab · list user events');
+  });
+
+  it('an_empty_version_has_no_dangling_space', () => {
+    const resolved = card(made('mcp__GitLab__get_mcp_server_version', {}, ''))!;
+    expect(resolved.line).toBe('GitLab · версия');
+    expect(resolved.line).not.toMatch(/\s$/);
+  });
+
+  it('a_status_named_like_an_object_key_stays_a_plain_word', () => {
+    const resolved = card(made('mcp__GitLab__list_pipelines', { id: 'group/demo' }, JSON.stringify([{ id: 1, status: 'constructor' }])))!;
+    expect(resolved.line).toBe('GitLab group/demo · запуски: 1');
+    expect(resolved.line).not.toContain('function');
+    expect(resolved.data.rows[0]!.word).toBe('constructor');
+  });
+
   it('an_error_result_and_an_unreadable_result', () => {
     const failed = made('mcp__GitLab__list_pipelines', { project_id: 'group/proj' }, 'API error: 401 Unauthorized');
     failed.state = 'error';

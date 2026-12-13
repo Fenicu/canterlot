@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import { FeedFolds } from '../../../../src/lib/timeline/folds';
+import BrowserCard from '../../../../src/lib/timeline/cards/BrowserCard.svelte';
+import type { CardEnv } from '../../../../src/lib/timeline/cards/types';
 import { resolveCard, cardFold, cardNoise } from '../../../../src/lib/timeline/cards/registry';
 import {
   browserLine,
@@ -68,6 +72,11 @@ describe('browser tool ids', () => {
     expect(toolId('agent-f-mini2_open_tab')).toBe('browser.open_tab');
     expect(toolId('agent_f_mini2_open_tab')).toBe('browser.open_tab');
     expect(toolId('agent-f-mini2.open_tab')).toBe('browser.open_tab');
+    // Codex: сервер с подчёркиваниями приходит в точечной форме как есть.
+    expect(toolId('agent_f_blue7.click')).toBe('browser.click');
+    expect(toolId('agent_f_mini2.open_tab')).toBe('browser.open_tab');
+    expect(toolId('agent_f.set_dialog_policy')).toBe('browser.set_dialog_policy');
+    expect(toolId('meeting_pipeline.list_runs')).toBe('meeting.list_runs');
   });
 
   it('reads_are_noise_in_the_browser_fold_and_actions_stand_alone', () => {
@@ -182,6 +191,34 @@ describe('browser cards', () => {
     expect(card<BrowserData>(made('mcp__agent-f__unload_tab', {}, ''))!.line).toBe('Выгрузила вкладку из памяти');
   });
 
+  it('upload_file_reads_the_paths_field_and_shows_only_basenames', () => {
+    const one = card<BrowserData>(made('mcp__agent-f-blue7__upload_file', { paths: ['/srv/tester/private/report-final.pdf'] }, ''))!;
+    expect(one.data.files).toEqual(['report-final.pdf']);
+    expect(one.line).toBe('agent-f-blue7 · Загрузила файл «report-final.pdf»');
+    expect(one.line).not.toContain('/srv');
+    expect(one.line).not.toContain('private');
+    const many = card<BrowserData>(made('mcp__agent-f__upload_file', { paths: ['/tmp/a.txt', 'C:\\Users\\tester\\b.txt'] }, ''))!;
+    expect(many.data.files).toEqual(['a.txt', 'b.txt']);
+    expect(many.line).toBe('Загрузила файлы: a.txt, b.txt');
+    expect(many.line).not.toContain('Users');
+    expect(many.line).not.toContain('/tmp');
+  });
+
+  it('select_option_reads_the_values_and_labels_arrays', () => {
+    expect(card<BrowserData>(made('mcp__agent-f__select_option', { values: ['30'] }, ''))!.line).toBe('Выбрала «30»');
+    expect(card<BrowserData>(made('mcp__agent-f__select_option', { labels: ['Thirty'] }, ''))!.line).toBe('Выбрала «Thirty»');
+    expect(card<BrowserData>(made('mcp__agent-f__select_option', { values: ['30', '60'] }, ''))!.line).toBe('Выбрала «30, 60»');
+    expect(card<BrowserData>(made('mcp__agent-f__select_option', { values: ['30'], labels: ['Thirty'] }, ''))!.line).toBe('Выбрала «Thirty»');
+    const leaked = card<BrowserData>(made('mcp__agent-f__select_option', { values: [{ hidden: 'choice-secret' }] }, ''))!;
+    expect(leaked.line).toBe('Выбрала вариант');
+    expect(leaked.line).not.toContain('choice-secret');
+  });
+
+  it('focus_tab_names_the_actual_tab_as_string_or_number', () => {
+    expect(card<BrowserData>(made('mcp__agent-f__focus_tab', { tab: '3' }, ''))!.line).toBe('Переключилась на вкладку «3»');
+    expect(card<BrowserData>(made('mcp__agent-f__focus_tab', { tab: 3 }, ''))!.line).toBe('Переключилась на вкладку «3»');
+  });
+
   it('eval_shows_the_page_or_the_browser_and_keeps_the_code', () => {
     const page = card<BrowserData>(made('mcp__agent-f__eval_page', { code: 'return document.title;' }, 'Result:\nOK\n[since=x]'))!;
     expect(page.line).toBe('Выполнила скрипт на странице');
@@ -209,6 +246,42 @@ describe('browser cards', () => {
     expect(resolved.line).toBe("Нажала «button:has-text('Manage')»");
     expect(resolved.word).toMatchObject({ word: 'ошибка', tone: 'danger' });
     expect(resolved.data).toMatchObject({ errorCode: 'bad_selector', error: "button:has-text('Manage') is not a valid CSS selector." });
+  });
+});
+
+describe('browser card mounted for genuine harness names', () => {
+  let instance: ReturnType<typeof mount> | undefined;
+
+  afterEach(() => {
+    if (instance) void unmount(instance);
+    instance = undefined;
+    document.body.textContent = '';
+  });
+
+  it.each([
+    ['agent_f_blue7.click', 'agent_f_blue7 · Нажала «Manage subscription»'],
+    ['agent_f_mini2.open_tab', 'agent_f_mini2 · Открыла: Example Console · example.com'],
+    ['mcp__plugin_sample7_agent_f_blue7__click', 'agent_f_blue7 · Нажала «Manage subscription»']
+  ])('mounts %s with its line', (toolName, line) => {
+    const call = made(toolName, toolName.endsWith('open_tab') ? { url: 'https://example.com/console/go' } : { selector: '#save' }, CLICK);
+    const resolved = card<BrowserData>(call)!;
+    expect(resolved.line).toBe(line);
+    const env: CardEnv = {
+      open: false,
+      onToggle: () => undefined,
+      load: async () => ({ text: '', offset: 0, total: 0 }) as never,
+      now: NOW,
+      working: false,
+      links: new Map() as never,
+      background: null,
+      conversationId: 'conv-1',
+      folds: new FeedFolds(),
+      icon: null,
+      requested: false
+    };
+    instance = mount(BrowserCard, { target: document.body, props: { call, data: resolved.data, line: resolved.line, word: resolved.word, link: resolved.link, grows: false, quiet: false, env } });
+    flushSync();
+    expect(document.body.textContent).toContain(line);
   });
 });
 

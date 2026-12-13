@@ -179,15 +179,38 @@ function baseName(path: string): string {
 }
 
 function fileNames(value: Json | undefined): string[] {
-  if (typeof value === 'string') return value ? [baseName(value)] : [];
+  // В строку идут только имена файлов: каталоги из пути целиком не показываем.
+  const nameOf = (path: string): string[] => {
+    const name = baseName(path.trim());
+    return name ? [name] : [];
+  };
+  if (typeof value === 'string') return nameOf(value);
   return list(value).flatMap((item) => {
-    if (typeof item === 'string') return [baseName(item)];
+    if (typeof item === 'string') return nameOf(item);
     if (isObject(item)) {
       const path = str(item.path) || str(item.name);
-      return path ? [baseName(path)] : [];
+      return path ? nameOf(path) : [];
     }
     return [];
   });
+}
+
+/** Выбор `select_option` из массива схемы: строки и числа как есть, объекты не читаем. */
+function choiceNames(value: Json | undefined): string {
+  const items = Array.isArray(value) ? value : typeof value === 'string' || typeof value === 'number' ? [value] : [];
+  return items
+    .flatMap((item) => {
+      if (typeof item === 'string') return item.trim() ? [item.trim()] : [];
+      if (typeof item === 'number' && Number.isFinite(item)) return [String(item)];
+      return [];
+    })
+    .join(', ');
+}
+
+/** Вкладка из входа: схема отдаёт её строкой, прежние формы — числом. */
+function tabName(value: Json | undefined): string {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return str(value).trim();
 }
 
 function query(input: CardCall['input']): string {
@@ -269,7 +292,11 @@ export const browser: CardLogic<BrowserData> = {
     const domain = domainOf(url);
     const title = parsed.tab?.title ?? '';
     const fallbackName = str(input.selector) || str(input.ref);
-    const files = fileNames(input.files);
+    // Схема `upload_file` называет поле `paths`; прежняя форма `files` остаётся запасной.
+    const fromPaths = fileNames(input.paths);
+    const files = fromPaths.length > 0 ? fromPaths : fileNames(input.files);
+    const selectChoice = op === 'select_option' ? choiceNames(input.labels) || choiceNames(input.values) : '';
+    const focusTab = op === 'focus_tab' ? tabName(input.tab) : '';
     const error = agentError(parsed.result);
     return {
       op,
@@ -279,7 +306,7 @@ export const browser: CardLogic<BrowserData> = {
       name: clickedName(parsed.result) || draggedName(parsed.result) || typedField(parsed.result) || fallbackName,
       typed: clip(str(input.text), 120),
       keys: str(input.key) || list(input.keys).filter((key): key is string => typeof key === 'string').join(' + '),
-      value: str(input.value) || str(input.label) || str(input.option) || files[0] || query(input) || str(input.title) || str(input.name),
+      value: selectChoice || focusTab || str(input.value) || str(input.label) || str(input.option) || files[0] || query(input) || str(input.title) || str(input.name),
       files,
       code: str(input.code),
       effects: parsed.effects.map(shortenEffect).filter(Boolean),
@@ -334,7 +361,7 @@ function plainSummary(call: CardCall, data: BrowserData): string {
     case 'select_option':
       return `${verb(call, 'Выбирает', 'Выбрала', 'Выбор')}${data.value ? ` «${clip(data.value, 40)}»` : ' вариант'}`;
     case 'upload_file':
-      if (data.files.length > 1) return `Загрузила файлы: ${data.files.map((name) => clip(name, 30)).join(', ')}`;
+      if (data.files.length > 1) return `${verb(call, 'Загружает файлы', 'Загрузила файлы', 'Загрузка файлов')}: ${data.files.map((name) => clip(name, 30)).join(', ')}`;
       return `${verb(call, 'Загружает файл', 'Загрузила файл', 'Загрузка файла')}${data.files[0] ? ` «${clip(data.files[0], 40)}»` : ''}`;
     case 'drag':
       return `${verb(call, 'Перетаскивает', 'Перетащила', 'Перетаскивание')}${data.name ? ` «${clip(data.name, 60)}»` : ' элемент'}`;
