@@ -14,7 +14,7 @@ describe('composer/copy', () => {
 
   it('keeps_the_resting_phone_placeholder_short_but_honest_about_the_queue', () => {
     expect(compactPhonePlaceholder(true)).toBe('В очередь…');
-    expect(compactPhonePlaceholder(false)).toBe('Сообщение агенту…');
+    expect(compactPhonePlaceholder(false)).toBe('Сообщение…');
     expect(compactPhonePlaceholder(false, 'Вопрос в стороне…')).toBe('Вопрос в стороне…');
     expect(compactPhonePlaceholder(true, 'Вопрос в стороне…')).toBe('В очередь…');
   });

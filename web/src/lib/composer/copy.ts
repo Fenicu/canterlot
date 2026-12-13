@@ -8,9 +8,9 @@ export function composerPlaceholder(live: boolean, suggestion: string | null, id
  * Подсказка покоящейся однострочной капсулы: места мало, но во время хода она
  * обязана честно обещать очередь, а не отправку. Полный текст — в развёрнутом виде.
  */
-export function compactPhonePlaceholder(live: boolean, idle = 'Сообщение агенту…'): string {
+export function compactPhonePlaceholder(live: boolean, idle = 'Сообщение…'): string {
   if (live) return 'В очередь…';
-  return idle.trim() ? idle : 'Сообщение агенту…';
+  return idle.trim() ? idle : 'Сообщение…';
 }
 
 /** Имя кнопки отправки: во время хода она ставит сообщение в очередь. */
