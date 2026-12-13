@@ -139,7 +139,7 @@ describe("codemode script card", () => {
     ]);
     expect(target.textContent).toContain("Политика маршрутизации");
     expect(target.textContent).toContain("Поиск в памяти");
-    expect(target.textContent).toContain("План пуст");
+    expect(target.textContent).toContain("Нет открытых задач");
   });
 
   it("four_repeated_reads_stand_individually_with_their_files", () => {

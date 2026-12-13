@@ -267,7 +267,7 @@ export const CHANGE_WORD: Record<MemoryChange, string> = {
 export interface MemoryUpdateData {
   id: string;
   domain: string;
-  /** Как называть запись в строке: тема из прошлого чтения или поиска, новая тема, начало id. */
+  /** Как называть запись в строке: после успешной смены темы — новая, иначе тема из прошлого чтения или поиска, новая тема, начало id. */
   name: string;
   expectedVersion: number | null;
   newVersion: number | null;
@@ -296,12 +296,30 @@ export const memoryUpdate: CardLogic<MemoryUpdateData> = {
     if (has('valid_until')) changes.push('expiry');
     if (has('body')) changes.push('text');
     const subject = str(call.input.subject).trim();
+    const knownSubject = call.memorySubject(id) || '';
+    const expectedVersion = num(call.input.expected_version);
+    const newVersion = num(call.answer?.version);
+    // Ответ хаба темы не несёт, но по контракту всегда несёт настоящий `id` и версию `expected+1`.
+    // Новую тему поверх известной старой ставим именем только по такому полному подтверждению:
+    // усечённый ответ, чужой `id` и неповышенная версия сменой темы не доказывают.
+    const answerId = str(call.answer?.id);
+    const renamed =
+      knownSubject !== '' &&
+      !refusal &&
+      subject !== '' &&
+      subject !== knownSubject &&
+      call.state === 'done' &&
+      answerId !== '' &&
+      answerId === id &&
+      newVersion !== null &&
+      newVersion > 0 &&
+      (expectedVersion === null || newVersion > expectedVersion);
     return {
       id,
       domain: str(call.answer?.domain),
-      name: call.memorySubject(id) || subject || shortId(id),
-      expectedVersion: num(call.input.expected_version),
-      newVersion: num(call.answer?.version),
+      name: renamed ? subject : knownSubject || subject || shortId(id),
+      expectedVersion,
+      newVersion,
       changes,
       subject,
       kind: str(call.input.kind),
