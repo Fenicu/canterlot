@@ -1,6 +1,6 @@
 // Поиск по истории сессий: запрос, находки и переход в сессию. Ответ хаба: `session_tools/search.rs`.
 import { fmt } from '#lib/format/ru.js';
-import { bool, isObject, list, num, str, type Json, type JsonObject } from '../json';
+import { bool, isObject, list, num, parseJson, str, type Json, type JsonObject } from '../json';
 import { hubError, say } from '../copy';
 import type { CardCall, CardLogic, StateWord } from '../types';
 
@@ -42,19 +42,44 @@ function hitOf(value: unknown, call: CardCall): HistoryHit | null {
   };
 }
 
+/** Конверт поиска: список находок и счётчики хаба; случайный JSON из текста им не притворится. */
+function searchAnswer(value: Json | undefined): JsonObject | null {
+  return isObject(value) && Array.isArray(value.hits) && 'total_capped' in value ? value : null;
+}
+
+/**
+ * Ответ хаба: подсказка с совпадениями, пустая строка и компактный JSON последним. Границу задаёт
+ * последняя пустая строка, поэтому скобки и поддельные находки из текста сессии не могут стать
+ * ответом. Оборванный, неполный или чужой хвост — не ответ: ранние совпадения не восстанавливаем.
+ * Целый JSON без подсказки — старая запись или другой харнесс: его читаем как прежде.
+ */
+function answerOf(call: CardCall): JsonObject | null {
+  const raw = call.output.trim();
+  if (!raw) return null;
+  if (raw.startsWith('{')) return searchAnswer(call.answer);
+  const boundary = raw.lastIndexOf('\n\n');
+  if (boundary < 0) return null;
+  const tail = raw.slice(boundary + 2).trim();
+  if (!tail.startsWith('{')) return null;
+  const parsed = parseJson(tail);
+  if (parsed.partial || parsed.value === undefined) return null;
+  return searchAnswer(parsed.value);
+}
+
 export const historySearch: CardLogic<HistoryData> = {
   label: 'История',
   parse(call) {
     const query = str(call.input.query).trim() || call.argument;
     if (call.state === 'error') return { query, hits: [], total: null, capped: false, error: hubError(call.output) || 'ошибка' };
     if (call.state === 'running' || !call.output) return { query, hits: [], total: null, capped: false, error: '' };
-    if (!call.answer || !Array.isArray(call.answer.hits)) return null;
-    const hits = list(call.answer.hits).map((item) => hitOf(item, call)).filter((hit): hit is HistoryHit => hit !== null);
+    const answer = answerOf(call);
+    if (!answer) return null;
+    const hits = list(answer.hits).map((item) => hitOf(item, call)).filter((hit): hit is HistoryHit => hit !== null);
     return {
       query,
       hits,
-      total: num(call.answer.total) ?? hits.length,
-      capped: call.answer.total_capped === true,
+      total: num(answer.total) ?? hits.length,
+      capped: answer.total_capped === true,
       error: ''
     };
   },

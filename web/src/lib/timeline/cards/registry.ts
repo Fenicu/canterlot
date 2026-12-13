@@ -219,7 +219,7 @@ const REGISTRY: Record<string, AnyCard> = {
   'canterlot.opencode_catalog': card(opencodeCatalog),
   'canterlot.settings_propose_opencode': card(settingsProposal),
 
-  'canterlot.alarm_set': card({ ...alarmSet, icon: family.alarms, word: (call, data) => (data.satisfied ? { word: 'уже выполнено', tone: 'success' } : defaultWord(call)) }),
+  'canterlot.alarm_set': card({ ...alarmSet, icon: family.alarms, word: (call, data) => (data.fired ? { word: 'уже сработал', tone: 'success' } : data.satisfied ? { word: 'уже выполнено', tone: 'success' } : defaultWord(call)) }),
   'canterlot.alarm_cancel': card(marked(family.alarms, alarmCancel)),
   'canterlot.alarm_list': card(marked(family.alarms, alarmList), AlarmListCard),
   'canterlot.share_file': card(marked(family.share, share), ShareCard),
@@ -235,7 +235,7 @@ const REGISTRY: Record<string, AnyCard> = {
   'canterlot.job_log': card({ ...jobs.jobLog, icon: family.jobs, word: (call, data) => (call.state === 'done' ? jobs.logWord(data) : defaultWord(call)) }, JobLogCard),
   'canterlot.jobs_list': card({ ...jobs.jobsList, icon: family.jobs, word: (call) => defaultWord(call) }, JobsListCard),
   'canterlot.runners_list': card({ ...jobs.runnersList, icon: family.jobs, word: (call) => defaultWord(call) }, RunnersListCard),
-  'canterlot.runner_propose': card({ ...jobs.runnersList, icon: family.jobs, word: (call) => defaultWord(call) }, RunnersListCard),
+  'canterlot.runner_propose': card({ ...jobs.runnerPropose, icon: family.jobs, word: (call, data) => (data.requestId ? { word: 'предложено', tone: 'muted' } : defaultWord(call)) }),
   'todo.write': card(todo, TodoCard),
   'agent.task': card(subagent, SubagentCard),
   'question.ask': card(question, QuestionCard),

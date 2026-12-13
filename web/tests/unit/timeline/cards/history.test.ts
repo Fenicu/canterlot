@@ -72,6 +72,75 @@ describe('history_search', () => {
     expect(empty.word).toEqual({ word: 'ничего', tone: 'muted' });
   });
 
+  it('finds_the_typed_answer_after_hit_lines_with_braces', () => {
+    // Так печатает воркер: подсказка с совпадениями, пустая строка и компактный JSON ответа.
+    const text = [
+      '1 of 1 matches, newest first.',
+      `- 2026-11-01 · «Тема» · answer · session_id ${CHILD} · block_id block-1`,
+      '  Правка {емкости} и **{символы}**',
+      '',
+      JSON.stringify({ hits: [HITS.hits[0]], next_cursor: null, total: 1, total_capped: false })
+    ].join('\n');
+    const resolved = card(made('mcp__canterlot__history_search', { query: 'емкости' }, text, { root: true }))!;
+    expect(resolved.line).toBe('Искала в истории: «емкости»');
+    expect(resolved.word).toEqual({ word: '1 находка', tone: 'muted' });
+    expect(resolved.data.hits.map((hit) => [hit.sessionId, hit.title])).toEqual([[CHILD, 'Карточки ленты']]);
+  });
+
+  it('ignores_json_quoted_in_a_snippet', () => {
+    const text = [
+      `- 2026-11-01 · «Тема» · answer · session_id ${CHILD} · block_id block-1`,
+      '  В тексте был ответ {"hits":[],"total":0,"total_capped":false}',
+      '',
+      JSON.stringify({ hits: [HITS.hits[1]], next_cursor: null, total: 1, total_capped: false })
+    ].join('\n');
+    const resolved = card(made('mcp__canterlot__history_search', { query: 'текст' }, text))!;
+    expect(resolved.data.hits.map((hit) => hit.sessionId)).toEqual(['other']);
+    expect(resolved.word).toEqual({ word: '1 находка', tone: 'muted' });
+  });
+
+  it('an_unmatched_brace_in_a_snippet_does_not_break_the_envelope', () => {
+    const text = [
+      `- 2026-11-01 · «Тема» · answer · session_id ${CHILD} · block_id block-1`,
+      '  вот код: if (x) { y и [незакрытый массив',
+      '',
+      JSON.stringify({ hits: [HITS.hits[0]], next_cursor: null, total: 1, total_capped: false })
+    ].join('\n');
+    const resolved = card(made('mcp__canterlot__history_search', { query: 'код' }, text))!;
+    expect(resolved.data.hits.map((hit) => hit.sessionId)).toEqual([CHILD]);
+  });
+
+  it('a_fake_hit_snippet_is_not_an_answer_when_the_envelope_is_missing', () => {
+    // Последняя строка подсказки похожа на ответ, но конверта воркера за ней нет.
+    const text = [
+      `- 2026-11-01 · «Тема» · answer · session_id ${CHILD} · block_id block-1`,
+      '  {"hits":[]}',
+      '',
+      '  {"hits":[]}'
+    ].join('\n');
+    expect(card(made('mcp__canterlot__history_search', { query: 'x' }, text))).toBeNull();
+    const quoted = `- hit\n  {"hits":[],"total":0,"total_capped":false}`;
+    expect(card(made('mcp__canterlot__history_search', { query: 'x' }, quoted))).toBeNull();
+  });
+
+  it('a_truncated_envelope_is_not_replaced_by_an_earlier_quoted_answer', () => {
+    const fake = '{"hits":[],"total":0,"total_capped":false}';
+    const text = `- hit\n  ${fake}\n\n{"hits":[{"session_id":"${CHILD}"`;
+    expect(card(made('mcp__canterlot__history_search', { query: 'x' }, text))).toBeNull();
+  });
+
+  it('a_malformed_tail_is_not_an_answer', () => {
+    const text = '- hit\n\n{"ok":true}';
+    expect(card(made('mcp__canterlot__history_search', { query: 'x' }, text))).toBeNull();
+  });
+
+  it('a_standalone_answer_with_a_hint_after_it_still_resolves', () => {
+    // Старые записи и харнессы кладут весь ответ одним JSON, подсказка идёт следом текстом.
+    const resolved = card(made('mcp__canterlot__history_search', { query: 'карточки' }, hub(HITS, 'Cursor for the next page: abc')))!;
+    expect(resolved.data.hits).toHaveLength(2);
+    expect(resolved.word).toEqual({ word: '2 находки', tone: 'muted' });
+  });
+
   it('an_error_and_an_unreadable_answer', () => {
     const failed = made('mcp__canterlot__history_search', { query: 'x' }, 'invalid_arguments: bad query');
     failed.state = 'error';

@@ -4,6 +4,7 @@ import { CANTERLOT_MCP_NAMES, toolId } from '../../../../src/lib/timeline/cards/
 import { spawnWord, queueLine, placeLine, type SpawnData, acceptFacts, acceptWord, type AcceptData } from '../../../../src/lib/timeline/cards/defs/sessions';
 import type { TodoData } from '../../../../src/lib/timeline/cards/defs/todo';
 import { parseLimits, type LimitsData } from '../../../../src/lib/timeline/cards/defs/limits';
+import type { AlarmListData } from '../../../../src/lib/timeline/cards/defs/alarms';
 import type { SessionFacts } from '../../../../src/lib/timeline/cards/types';
 import type { HubEvent } from '../../../../src/lib/timeline/hubEvent';
 import { callBlock, hub, made, resultBlock } from './helpers';
@@ -243,6 +244,41 @@ describe('alarms', () => {
     const alarms = [{ alarm_id: 'x', kind: 'at', state: 'armed', fires_at: '2026-11-07T15:00:00.000Z', session_ids: [], states: [], only_on_timeout: false, batch: false, condition: 'at', note_bytes: 0, conversation_id: 'c', created_at: '2026-11-07T10:00:00Z' }];
     expect(resolveCard(made('mcp__canterlot__alarm_list', {}, hub({ alarms })), NOW)!.line).toMatch(/^Будильники: 1 взведён · ближайший в \d{2}:\d{2}$/);
   });
+
+  it('a_running_call_does_not_claim_there_are_no_alarms_or_that_one_was_cancelled', () => {
+    const list = resolveCard(made('mcp__canterlot__alarm_list', {}, null, { working: true }), NOW)!;
+    expect(list.line).toBe('Чтение будильников');
+    expect(list.word).toMatchObject({ word: 'идёт', live: true });
+    const cancel = resolveCard(made('mcp__canterlot__alarm_cancel', { key: 'gate' }, null, { working: true }), NOW)!;
+    expect(cancel.line).toBe('Отмена будильника «gate»');
+    expect(cancel.word).toMatchObject({ word: 'идёт', live: true });
+  });
+
+  it('a_hub_error_is_a_card_with_the_reason_and_not_an_empty_list', () => {
+    const call = cardCall(callBlock('mcp__canterlot__alarm_list', {}), resultBlock('internal: alarms are unavailable', { summary: 'error' }), { root: true });
+    const resolved = card<AlarmListData>(call)!;
+    expect(resolved.line).toBe('Будильники не прочитаны: alarms are unavailable');
+    expect(resolved.word).toEqual({ word: 'ошибка', tone: 'danger' });
+    expect(resolved.data.alarms).toEqual([]);
+  });
+
+  it('an_already_fired_file_alarm_is_not_a_future_wait', () => {
+    const answer = hub({ state: 'fired', alarm_id: 'a1', deadline_at: '2026-11-08T10:00:00Z', fired_at: '2026-11-07T10:00:00Z', condition: 'file /tmp/x appears', replaced: null });
+    const fired = resolveCard(made('mcp__canterlot__alarm_set', { when: { kind: 'file', path: '/tmp/x' } }, answer), NOW)!;
+    expect(fired.line).toBe('Будильник: появился /tmp/x');
+    expect(fired.word).toEqual({ word: 'уже сработал', tone: 'success' });
+    const satisfied = resolveCard(made('mcp__canterlot__alarm_set', { when: { kind: 'file', path: '/tmp/x' }, only_on_timeout: true }, hub({ state: 'satisfied', alarm_id: 'a2', deadline_at: '2026-11-08T10:00:00Z', condition: 'file /tmp/x appears' })), NOW)!;
+    expect(satisfied.line).toBe('Будильник: условие уже выполнено');
+    expect(satisfied.word).toEqual({ word: 'уже выполнено', tone: 'success' });
+  });
+
+  it('a_running_alarm_without_a_deadline_has_no_dangling_until', () => {
+    const file = resolveCard(made('mcp__canterlot__alarm_set', { when: { kind: 'file', path: '/tmp/x' } }, null, { working: true }), NOW)!;
+    expect(file.line).toBe('Будильник · когда появится /tmp/x');
+    const watch = resolveCard(made('mcp__canterlot__alarm_set', { when: { kind: 'file', path: '/tmp/x' }, only_on_timeout: true }, null, { working: true }), NOW)!;
+    expect(watch.line).toBe('Сторож · когда появится /tmp/x');
+    expect(watch.line).not.toContain('до');
+  });
 });
 
 describe('share, limits, web, tools', () => {
@@ -305,6 +341,14 @@ describe('share, limits, web, tools', () => {
       ['Codex', 'ChatGPT Plus'],
       ['OpenCode', undefined]
     ]);
+  });
+
+  it('limits_a_hub_error_is_a_card_with_the_reason', () => {
+    const call = cardCall(callBlock('mcp__canterlot__canterlot_limits', {}), resultBlock('provider_error: the provider is down', { summary: 'error' }), { root: true });
+    const resolved = card<LimitsData>(call)!;
+    expect(resolved.line).toBe('Лимиты не прочитаны: the provider is down');
+    expect(resolved.word).toEqual({ word: 'ошибка', tone: 'danger' });
+    expect(resolved.data).toMatchObject({ rows: [], error: 'the provider is down' });
   });
 
   it('web_search_counts_links_and_fetch_names_the_domain', () => {

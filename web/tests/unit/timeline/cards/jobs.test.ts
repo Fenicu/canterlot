@@ -1,13 +1,53 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
 import { cardCall } from '../../../../src/lib/timeline/cards/call';
-import type { JobCallData, JobListData, JobLogData, RunnersListData } from '../../../../src/lib/timeline/cards/defs/jobs';
+import type { JobCallData, JobListData, JobLogData, RunnerProposalData, RunnersListData } from '../../../../src/lib/timeline/cards/defs/jobs';
 import { cardIds, resolveCard } from '../../../../src/lib/timeline/cards/registry';
+import type { CardEnv } from '../../../../src/lib/timeline/cards/types';
+import { FeedFolds } from '../../../../src/lib/timeline/folds';
 import { callBlock, hub, made, resultBlock } from './helpers';
 
 const NOW = Date.parse('2026-11-21T10:00:00Z');
 const ID = '01a1b3b9-0000-7000-8000-00000000cc01';
 const OTHER = '01a1b3b9-0000-7000-8000-00000000cc02';
 const RUN = { machine: 'machine-b', workdir: '/h/u/proj', shell: 'npm run build', title: 'Сборка веба', wait_seconds: 20 };
+
+const env: CardEnv = {
+  open: false,
+  onToggle: () => {},
+  icon: null,
+  folds: new FeedFolds(),
+  load: async () => {
+    throw new Error('unused');
+  },
+  now: NOW,
+  working: false,
+  links: null as unknown as CardEnv['links'],
+  background: null,
+  conversationId: '',
+  requested: false
+} as CardEnv;
+
+let instance: ReturnType<typeof mount> | undefined;
+afterEach(() => {
+  if (instance) void unmount(instance);
+  instance = undefined;
+  document.body.textContent = '';
+});
+
+/** Монтирует карточку, которую выбрал реестр: видно и строку, и слово состояния. */
+function rendered(call: ReturnType<typeof made>): string {
+  const resolved = resolveCard(call, NOW);
+  if (!resolved) return '';
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  instance = mount(resolved.view.render as Parameters<typeof mount>[0], {
+    target,
+    props: { call, data: resolved.data, line: resolved.line, link: resolved.link, word: resolved.word, quiet: resolved.def.quiet, grows: false, env }
+  });
+  flushSync();
+  return (target.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
 
 function card<D>(call: ReturnType<typeof made>) {
   const resolved = resolveCard(call, NOW);
@@ -227,6 +267,68 @@ describe('runners_list', () => {
     expect(card<RunnersListData>(made('mcp__canterlot__runners_list', {}, hub({ count: 2, runners: [runner(), { slots_used: 1 }] })))!.data.rows).toHaveLength(1);
     expect(card(made('mcp__canterlot__runners_list', {}, ''))).toBeNull();
     expect(card<RunnersListData>(made('mcp__canterlot__runners_list', {}, hub({ count: 0, runners: [] })))!.line).toBe('Смотрела раннеры: нет');
+  });
+});
+
+describe('runner_propose', () => {
+  const input = { hours: 2, reason: 'Нужен облачный раннер на сборку' };
+  const answer = hub({ request_id: 'req-cloud-1', reservation_kopecks: 12_345, over_budget: false, expires_at: '2026-11-07T12:00:00Z' }, 'The owner decides in the app; wait for the outcome message.');
+
+  it('names_the_window_from_a_submitted_proposal', () => {
+    expect(cardIds()).toContain('canterlot.runner_propose');
+    expect(card<RunnerProposalData>(made('mcp__canterlot__runner_propose', input, answer))!.line).toBe('Облачное окно на 2 ч · резерв 123,45 ₽');
+    expect(card(made('mcp__canterlot__runner_propose', input, hub({ runners: [] })))).toBeNull();
+  });
+
+  it('a_submitted_proposal_is_neutral_not_pending_and_not_running', () => {
+    const resolved = card<RunnerProposalData>(made('mcp__canterlot__runner_propose', input, answer))!;
+    // Ответ доказывает только отправку предложения: решения владельца в нём нет и быть не может.
+    expect(resolved.word).toEqual({ word: 'предложено', tone: 'muted' });
+    expect(resolved.line).not.toMatch(/ждёт|запущено/);
+    expect(resolved.link).toBeNull();
+    expect(resolved.data).toEqual({ requestId: 'req-cloud-1', kopecks: 12_345, overBudget: false, expiresAt: Date.parse('2026-11-07T12:00:00Z'), hours: 2, error: '' });
+  });
+
+  it('an_expired_proposal_still_reads_as_submitted', () => {
+    const expired = hub({ request_id: 'req-cloud-0', reservation_kopecks: 12_345, over_budget: false, expires_at: '2026-11-07T09:00:00Z' });
+    const resolved = card<RunnerProposalData>(made('mcp__canterlot__runner_propose', input, expired))!;
+    expect(resolved.word).toEqual({ word: 'предложено', tone: 'muted' });
+    expect(resolved.line).toBe('Облачное окно на 2 ч · резерв 123,45 ₽');
+  });
+
+  it('an_over_budget_proposal_says_so', () => {
+    const resolved = card<RunnerProposalData>(made('mcp__canterlot__runner_propose', input, hub({ request_id: 'req-cloud-2', reservation_kopecks: 150_000, over_budget: true, expires_at: '2026-11-07T12:00:00Z' })))!;
+    expect(resolved.line).toBe('Облачное окно на 2 ч · резерв 1 500,00 ₽ · сверх бюджета');
+    expect(resolved.word).toEqual({ word: 'предложено', tone: 'muted' });
+  });
+
+  it('running_says_the_window_is_being_proposed', () => {
+    const resolved = card<RunnerProposalData>(made('mcp__canterlot__runner_propose', input, null, { working: true }))!;
+    expect(resolved.line).toBe('Предложение облачного окна на 2 ч');
+    expect(resolved.word).toMatchObject({ word: 'идёт', live: true });
+  });
+
+  it('an_error_names_the_reason_without_creating_a_window', () => {
+    const failed = cardCall(callBlock('mcp__canterlot__runner_propose', input), resultBlock('cloud_disabled: cloud is not configured', { summary: 'error' }), { root: true });
+    const resolved = card<RunnerProposalData>(failed)!;
+    expect(resolved.line).toBe('Облачное окно не предложено: cloud is not configured');
+    expect(resolved.word).toEqual({ word: 'ошибка', tone: 'danger' });
+  });
+
+  it('never_echoes_the_private_prepare_script', () => {
+    const withPrepare = { ...input, prepare: { packages: ['jq'], script: 'echo hidden-setup' } };
+    const line = card<RunnerProposalData>(made('mcp__canterlot__runner_propose', withPrepare, answer))!.line;
+    expect(line).not.toContain('hidden-setup');
+    expect(line).not.toContain('jq');
+  });
+
+  it('mounts_as_a_submitted_proposal_line', () => {
+    const text = rendered(made('mcp__canterlot__runner_propose', input, answer));
+    expect(text).toContain('Облачное окно на 2 ч · резерв 123,45 ₽');
+    expect(text).toContain('предложено');
+    expect(text).not.toContain('ждёт');
+    expect(text).not.toContain('запущено');
+    expect(text).not.toContain('Смотрела раннеры');
   });
 });
 

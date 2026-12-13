@@ -9,7 +9,7 @@
 
 <!-- Те же полосы и цвета, что у полосы лимитов над списком сессий: число — остаток окна. -->
 <CardShell {call} {env} {line} status={word?.word ?? ''} tone={word?.tone ?? 'muted'}>
-  {#snippet head()}<span class="title">Лимиты</span>{#if data.rows.length === 0}<span class="none">данных пока нет</span>{/if}{/snippet}
+  {#snippet head()}{#if data.error}<span class="title">{line}</span>{:else}<span class="title">Лимиты</span>{#if data.rows.length === 0}<span class="none">данных пока нет</span>{/if}{/if}{/snippet}
   {#if data.rows.length > 0}
     <div class="rows">
       {#each data.rows as row (row.label)}
