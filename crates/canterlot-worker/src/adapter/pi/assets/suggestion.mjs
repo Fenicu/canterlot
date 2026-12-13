@@ -63,10 +63,11 @@ const REQUEST_KEYS = [
   "fetch",
 ];
 const USAGE_KEYS = ["input", "output", "cacheRead", "cacheWrite"];
-// C0/C1, невидимые формат-символы (включая ZWJ и мягкий перенос), двунаправленные
-// метки и изоляты, BOM и разделители строк.
-const FORBIDDEN_CHARS =
-  /[\u0000-\u0008\u000B-\u000D\u000E-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2028\u2029\u2066-\u206F\uFEFF]/;
+// Управляющие символы и Unicode Default_Ignorable: двунаправленные метки и
+// изоляты, ZWJ, мягкий перенос, BOM и селекторы вариантов.
+const HIDDEN_CHAR = /[\p{Default_Ignorable_Code_Point}\p{Cc}]/u;
+// Заполнители без смысла: U+2800 не входит в Default_Ignorable.
+const FILLER_CHAR = /[\u2800]/u;
 // Разметка и директивы не должны попасть в черновик как оборот команды.
 const FORBIDDEN_MARKUP = /[<>`]|\{\{|\}\}/;
 const ABORTED = Symbol("aborted");
@@ -428,13 +429,13 @@ function createGuard(fetchImpl, isLive) {
   };
 }
 
-function linkLifetime(signal, lifetimeMs) {
+function linkLifetime(signal, lifetimeMs, setTimer, clearTimer) {
   const controller = new AbortController();
   let timedOut = false;
   const onAbort = () => controller.abort();
   signal.addEventListener("abort", onAbort, { once: true });
   // Таймер живёт только до конца вызова и снимается в `dispose`.
-  const timer = setTimeout(() => {
+  const timer = setTimer(() => {
     timedOut = true;
     controller.abort();
   }, lifetimeMs);
@@ -442,7 +443,7 @@ function linkLifetime(signal, lifetimeMs) {
     controller,
     timedOut: () => timedOut,
     dispose: () => {
-      clearTimeout(timer);
+      clearTimer(timer);
       signal.removeEventListener("abort", onAbort);
     },
   };
@@ -463,20 +464,51 @@ function raceAbort(promise, controller) {
   };
 }
 
+function hasHiddenChar(text) {
+  for (const char of text) {
+    // Перевод строки и табуляция — обычные разделители, не скрытый текст.
+    if (char === "\n" || char === "\t") continue;
+    if (HIDDEN_CHAR.test(char) || FILLER_CHAR.test(char)) return true;
+  }
+  return false;
+}
+
+function hasVisibleText(text) {
+  for (const char of text) {
+    if (FILLER_CHAR.test(char) || /\s/u.test(char)) continue;
+    return true;
+  }
+  return false;
+}
+
 function sanitizeOutput(raw) {
-  // Предел и запрещённые символы проверяются до trim: пробелы и управляющие
-  // символы на краях не должны прятать сырой перебор.
+  // Предел и скрытые символы проверяются до trim: пробелы, заполнители и
+  // управляющие символы на краях не должны прятать сырой перебор.
   if (utf8Bytes(raw) > MAX_TEXT_BYTES) return null;
-  if (FORBIDDEN_CHARS.test(raw) || FORBIDDEN_MARKUP.test(raw)) return null;
+  if (hasHiddenChar(raw) || FORBIDDEN_MARKUP.test(raw)) return null;
   const text = raw.trim();
-  if (text === "") return null;
-  if (FORBIDDEN_CHARS.test(text) || FORBIDDEN_MARKUP.test(text)) return null;
+  if (text === "" || !hasVisibleText(text)) return null;
+  if (hasHiddenChar(text) || FORBIDDEN_MARKUP.test(text)) return null;
   // Команды и шаблоны Pi начинаются с этих префиксов; подсказка их не несёт.
   if (text.startsWith("/") || text.startsWith("!")) return null;
   return text;
 }
 
-function interpret(message, expectedModel, guardStats) {
+// Поздний ответ от ожидаемой модели может нести уже потраченный расход.
+function expiredUsage(message, expectedModel, guardStats) {
+  if (!isPlainObject(message) || message.role !== "assistant") return null;
+  if (
+    message.api !== API ||
+    message.provider !== PROVIDER ||
+    message.model !== expectedModel
+  ) {
+    return null;
+  }
+  if (guardStats.calls !== 1) return null;
+  return usageCounts(message.usage);
+}
+
+function interpret(message, expectedModel, guardStats, expired) {
   if (!isPlainObject(message)) return finish("error", null, null);
   if (message.role !== "assistant") return finish("result", null, null);
   // Чужой провайдер или модель: расход не приписываем ожидаемой модели.
@@ -498,6 +530,10 @@ function interpret(message, expectedModel, guardStats) {
     return finish("result", null, usage);
   }
   if (message.stopReason !== "stop") return finish("stop", null, usage);
+  // Дедлайн проверяется ещё раз непосредственно перед выдачей текста.
+  if (expired()) {
+    return finish("timeout", null, guardStats.calls === 1 ? usage : null);
+  }
   // Текст принимается только после одного действительно успешного запроса.
   if (guardStats.successes !== 1) return finish("refused", null, null);
   const text = blockText(message.content);
@@ -519,7 +555,8 @@ function interpret(message, expectedModel, guardStats) {
  * который её игнорирует. Позднее завершение такого потока отбрасывается; его
  * будущий расход и побочные эффекты снаружи не наблюдаемы.
  */
-export async function generateSuggestion(request) {
+async function generateSuggestionWith(request, now, setTimer, clearTimer) {
+  const startedAt = now();
   const valid = validateRequest(request);
   if (valid === null) return finish("invalid", null, null);
   const {
@@ -531,12 +568,20 @@ export async function generateSuggestion(request) {
     lifetimeMs,
     fetchImpl,
   } = valid;
+  const deadline = startedAt + lifetimeMs;
+  // Абсолютный монотонный дедлайн, а не только таймер: синхронная работа до
+  // первой отправки не должна продлевать срок.
+  const expired = () => now() >= deadline;
   if (signal.aborted) return finish("aborted", null, null);
+  if (expired()) return finish("timeout", null, null);
 
-  const lifetime = linkLifetime(signal, lifetimeMs);
+  const lifetime = linkLifetime(signal, lifetimeMs, setTimer, clearTimer);
   let guard = null;
   try {
-    const live = () => !signal.aborted && !lifetime.controller.signal.aborted;
+    const live = () =>
+      !signal.aborted &&
+      !expired() &&
+      !lifetime.controller.signal.aborted;
     guard = createGuard(fetchImpl, live);
     const context = {
       systemPrompt: SYSTEM_PROMPT,
@@ -558,6 +603,9 @@ export async function generateSuggestion(request) {
       fetch: guard.guarded,
     };
 
+    // Дедлайн проверяется перед созданием потока: просроченный вызов не
+    // доходит до реестра.
+    if (expired()) return finish("timeout", null, null);
     let stream;
     try {
       stream = modelRegistry.streamSimple(model, context, options);
@@ -577,6 +625,7 @@ export async function generateSuggestion(request) {
     try {
       message = await wait.raced;
     } catch {
+      if (expired()) return finish("timeout", null, null);
       const stats = guard.stats();
       return finish(stats.refusals > 0 ? "refused" : "error", null, null);
     } finally {
@@ -588,16 +637,43 @@ export async function generateSuggestion(request) {
       lifetime.controller.signal.aborted ||
       signal.aborted
     ) {
-      return finish(lifetime.timedOut() ? "timeout" : "aborted", null, null);
+      return finish(
+        lifetime.timedOut() || expired() ? "timeout" : "aborted",
+        null,
+        null,
+      );
     }
     const stats = guard.stats();
     // После получения результата новые запросы через сохранённый fetch
     // запрещены, даже пока разбирается ответ.
     guard.complete();
-    return interpret(message, expectedModel, stats);
+    // Ответ мог прийти уже после дедлайна: текст не выдаётся, но реальный
+    // расход ожидаемой модели сохраняется.
+    if (expired()) {
+      return finish(
+        "timeout",
+        null,
+        expiredUsage(message, expectedModel, stats),
+      );
+    }
+    return interpret(message, expectedModel, stats, expired);
   } finally {
     // Закрываем guard на каждом выходе, включая ошибку и отмену.
     guard?.close();
     lifetime.dispose();
   }
 }
+
+/**
+ * Сборка генератора с явными часами и таймером. Боевой вызов использует
+ * монотонные часы и обычный таймер; тесты подставляют детерминированные.
+ */
+export function createSuggestion({
+  now = () => performance.now(),
+  setTimer = (callback, milliseconds) => setTimeout(callback, milliseconds),
+  clearTimer = (timer) => clearTimeout(timer),
+} = {}) {
+  return (request) => generateSuggestionWith(request, now, setTimer, clearTimer);
+}
+
+export const generateSuggestion = createSuggestion();

@@ -10,6 +10,7 @@ import { getEventListeners } from "node:events";
 import { readFileSync } from "node:fs";
 import * as suggestionModule from "./suggestion.mjs";
 import {
+  createSuggestion,
   generateSuggestion,
   SUGGESTION_API,
   SUGGESTION_BASE_URL,
@@ -192,6 +193,7 @@ async function run({
   request = {},
   signal,
   abortWith,
+  suggest = generateSuggestion,
 } = {}) {
   const streams = [];
   const fetches = [];
@@ -214,10 +216,35 @@ async function run({
     ...(signal ? { signal } : {}),
     ...request,
   });
-  const pending = generateSuggestion(built);
+  const pending = suggest(built);
   if (abortWith) queueMicrotask(() => abortWith.abort());
   const result = await pending;
   return { result, streams, fetches, request: built };
+}
+
+// Детерминированные монотонные часы и таймер: без реальных задержек.
+function fakeSuggestion() {
+  let time = 0;
+  const timers = [];
+  const clock = {
+    now: () => time,
+    advance: (milliseconds) => {
+      time += milliseconds;
+    },
+    timers,
+  };
+  const suggest = createSuggestion({
+    now: clock.now,
+    setTimer(callback, milliseconds) {
+      const timer = { callback, milliseconds, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimer(timer) {
+      if (timer) timer.cleared = true;
+    },
+  });
+  return { clock, suggest };
 }
 
 /** Запрос без реестра и транспорта: проверки до обращения к модели. */
@@ -848,6 +875,144 @@ for (const mode of ["concurrent", "sequential"]) {
   assert.equal(fetches.length, 1);
 }
 
+// --- Абсолютный монотонный дедлайн -----------------------------------------
+
+{
+  // Срок истёк ещё до создания потока: реестр не вызывается.
+  let nowCalls = 0;
+  const timers = [];
+  const suggest = createSuggestion({
+    now: () => {
+      nowCalls++;
+      return nowCalls === 1 ? 0 : 7.28;
+    },
+    setTimer: (callback, milliseconds) => {
+      const timer = { callback, milliseconds, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimer: (timer) => {
+      if (timer) timer.cleared = true;
+    },
+  });
+  const { result, streams, fetches } = await run({
+    suggest,
+    request: { lifetimeMs: 1 },
+  });
+  assert.deepEqual(result, { status: "timeout", text: null, usage: null });
+  assert.equal(streams.length, 0, "no stream before the deadline check");
+  assert.equal(fetches.length, 0);
+  assert.equal(timers.length, 0, "no timer is created after early expiry");
+}
+
+{
+  // Срок истёк после создания таймера, но до реестра: поток не создаётся,
+  // таймер снят.
+  let nowCalls = 0;
+  const timers = [];
+  const suggest = createSuggestion({
+    now: () => {
+      nowCalls++;
+      return nowCalls <= 2 ? 0 : 7.28;
+    },
+    setTimer: (callback, milliseconds) => {
+      const timer = { callback, milliseconds, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimer: (timer) => {
+      if (timer) timer.cleared = true;
+    },
+  });
+  const { result, streams, fetches } = await run({
+    suggest,
+    request: { lifetimeMs: 1 },
+  });
+  assert.deepEqual(result, { status: "timeout", text: null, usage: null });
+  assert.equal(streams.length, 0, "no stream after the pre-stream check");
+  assert.equal(fetches.length, 0);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].cleared, true);
+}
+
+{
+  // Синхронная работа перед первым I/O съела срок: guard не отправляет запрос,
+  // хотя таймер ещё не срабатывал.
+  const { clock, suggest } = fakeSuggestion();
+  const { result, streams, fetches } = await run({
+    suggest,
+    request: { lifetimeMs: 1 },
+    reply: async ({ streamOptions }) => {
+      clock.advance(7.28);
+      await streamOptions.fetch(SUGGESTION_ENDPOINT, {
+        method: "POST",
+        headers: {},
+        body: "{}",
+        signal: streamOptions.signal,
+      });
+      return assistantMessage();
+    },
+  });
+  assert.deepEqual(result, { status: "timeout", text: null, usage: null });
+  assert.equal(streams.length, 1, "the stream existed before the expiry");
+  assert.equal(fetches.length, 0, "expiry suppresses I/O");
+  assert.equal(clock.timers.length, 1);
+  assert.equal(clock.timers[0].cleared, true, "timer is cleaned up");
+}
+
+{
+  // Ответ пришёл после дедлайна: текст отброшен, реальный расход ожидаемой
+  // модели сохранён, таймер снят.
+  const { clock, suggest } = fakeSuggestion();
+  const { result, fetches } = await run({
+    suggest,
+    request: { lifetimeMs: 1 },
+    reply: async ({ streamOptions }) => {
+      await streamOptions.fetch(SUGGESTION_ENDPOINT, {
+        method: "POST",
+        headers: {},
+        body: "{}",
+        signal: streamOptions.signal,
+      });
+      clock.advance(7.28);
+      return assistantMessage();
+    },
+  });
+  assert.deepEqual(result, {
+    status: "timeout",
+    text: null,
+    usage: EXPECTED_USAGE,
+  });
+  assert.equal(fetches.length, 1);
+  assert.equal(clock.timers[0].cleared, true, "timer is cleaned up");
+}
+
+{
+  // Поздний ответ с нулевым или чужим расходом не приписывается модели.
+  for (const message of [
+    assistantMessage({ usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }),
+    assistantMessage({ provider: "openai", usage: { input: 9, output: 4, cacheRead: 1, cacheWrite: 0 } }),
+  ]) {
+    const { clock, suggest } = fakeSuggestion();
+    const { result } = await run({
+      suggest,
+      request: { lifetimeMs: 1 },
+      reply: async ({ streamOptions }) => {
+        await streamOptions.fetch(SUGGESTION_ENDPOINT, {
+          method: "POST",
+          headers: {},
+          body: "{}",
+          signal: streamOptions.signal,
+        });
+        clock.advance(7.28);
+        return message;
+      },
+    });
+    assert.deepEqual(result, { status: "timeout", text: null, usage: null });
+    assert.equal(clock.timers[0].cleared, true);
+  }
+}
+
 // --- Разбор ответа модели ---------------------------------------------------
 
 const resultNegatives = [
@@ -915,7 +1080,10 @@ for (const stopReason of ["error", "aborted"]) {
 assert.equal((await textResult("  hello\n")).text, "hello", "edges are trimmed");
 assert.equal((await textResult("Добавь тест для парсера.")).status, "ok", "Cyrillic");
 assert.equal((await textResult("Prüfe das bitte, ok?")).status, "ok", "German");
+assert.equal((await textResult("안녕하세요")).status, "ok", "Korean");
+assert.equal((await textResult("你好，世界")).status, "ok", "Chinese");
 assert.equal((await textResult("Готово 😀")).status, "ok", "emoji without ZWJ");
+assert.equal((await textResult("Готово ❤")).status, "ok", "symbol without variation selector");
 assert.equal((await textResult("a".repeat(SUGGESTION_MAX_TEXT_BYTES))).status, "ok", "2048 bytes");
 assert.equal(
   (await textResult("я".repeat(SUGGESTION_MAX_TEXT_BYTES / 2))).status,
@@ -955,6 +1123,14 @@ const outputNegatives = [
   ["invisible only ZWJ", "\u200D"],
   ["hidden ZWJ prefix slash", "\u200D/model gpt"],
   ["hidden ZWJ prefix bang", "\u200D!ls"],
+  ["Hangul filler only", "\u3164"],
+  ["Hangul filler prefix", "\u3164!ls"],
+  ["Arabic letter mark prefix", "\u061C/help"],
+  ["Braille blank only", "\u2800"],
+  ["Braille blank prefix", "\u2800/model gpt"],
+  ["filler inside text", "hello\u2800world"],
+  ["variation selector only", "\uFE0F"],
+  ["variation selector in text", "heart\uFE0F"],
   ["slash command", "/model gpt"],
   ["leading slash", "  /help"],
   ["bash command", "!cargo test"],
