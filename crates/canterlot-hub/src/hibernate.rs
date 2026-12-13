@@ -281,13 +281,13 @@ async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Error> {
            and not exists(select 1 from queue_state q where q.conversation_id=c.id
                           and (q.run_slot<>'free'
                                or jsonb_array_length(q.hold_reasons)>0
-                               or q.pause_reasons @> '[{"reason":"limit_reached"}]'::jsonb
-                               or q.pause_reasons @> '[{"reason":"session_stuck"}]'::jsonb
-                               or q.pause_reasons @> '[{"reason":"repeated_failure"}]'::jsonb
-                               or q.pause_reasons @> '[{"reason":"unconfirmed_delivery"}]'::jsonb))"#,
+                               or q.pause_reasons @> '[{{"reason":"limit_reached"}}]'::jsonb
+                               or q.pause_reasons @> '[{{"reason":"session_stuck"}}]'::jsonb
+                               or q.pause_reasons @> '[{{"reason":"repeated_failure"}}]'::jsonb
+                               or q.pause_reasons @> '[{{"reason":"unconfirmed_delivery"}}]'::jsonb))"#,
         HISTORIC_UNCERTAINTY_SQL
     );
-    sqlx::query_as(&sql)
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(DEFAULT_IDLE_MINUTES)
         .fetch_all(pool)
         .await
@@ -399,7 +399,7 @@ pub async fn hibernate_in_tx(
          from conversation_derived d where d.conversation_id=$1",
         HISTORIC_UNCERTAINTY_SQL
     );
-    let eligible: bool = sqlx::query_scalar(&eligible_sql)
+    let eligible: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(eligible_sql))
         .bind(conversation_id)
         .bind(idle_minutes)
         .fetch_optional(&mut *conn)
