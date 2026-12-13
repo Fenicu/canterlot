@@ -1,8 +1,9 @@
 // Команды на месте (`job_run`): запуск, состояние, журнал, отмена и список. Ответы хаба: `session_tools/inplace_jobs.rs`.
 import { fmt } from '#lib/format/ru.js';
+import { rubles } from '#lib/format/money.js';
 import { isTerminal, jobHref, jobLabel, jobWord, refusalText } from '#lib/jobs/model.js';
 import { bool, list, num, str, isObject, type JsonObject } from '../json';
-import { say } from '../copy';
+import { hubError, say } from '../copy';
 import type { CardCall, CardLogic, StateWord } from '../types';
 
 /** Код отказа хаба: первое слово ответа вида `код: пояснение`; пусто, если вызов не сорван. */
@@ -297,6 +298,59 @@ export const runnersList: CardLogic<RunnersListData> = {
 };
 
 const QUEUED = new Set(['queued', 'dispatched', 'waiting_lease']);
+
+/* ------------------------------------------------------------------ предложение облака */
+
+/** Ответ `runner_propose`: id карточки на телефоне владельца, резерв и срок её жизни. */
+export interface RunnerProposalData {
+  requestId: string;
+  /** Резерв в копейках: столько записала карточка. */
+  kopecks: number | null;
+  overBudget: boolean;
+  /** Когда карточка перестанет ждать решения. */
+  expiresAt: number | null;
+  /** Сколько часов просил агент: поля ответа с длительностью нет. */
+  hours: number | null;
+  error: string;
+}
+
+function proposalHours(value: number | null): number | null {
+  return value !== null && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/**
+ * Предложение облачного окна: владелец решает в приложении, окно ещё не создано.
+ * Текст подготовки (`prepare.script`, пакеты) во входе не повторяем: он может быть личным.
+ */
+export const runnerPropose: CardLogic<RunnerProposalData> = {
+  label: 'Раннеры',
+  parse(call) {
+    const hours = proposalHours(num(call.input.hours));
+    const empty: RunnerProposalData = { requestId: '', kopecks: null, overBudget: false, expiresAt: null, hours, error: '' };
+    if (call.state === 'error') return { ...empty, error: hubError(call.output) || 'ошибка' };
+    if (call.state === 'running' || !call.output) return empty;
+    const answer = call.answer;
+    const requestId = str(answer?.request_id);
+    if (!requestId) return null;
+    const expires = str(answer?.expires_at);
+    const expiresAt = Date.parse(expires);
+    return {
+      requestId,
+      kopecks: num(answer?.reservation_kopecks),
+      overBudget: bool(answer?.over_budget) === true,
+      expiresAt: Number.isFinite(expiresAt) ? expiresAt : null,
+      hours,
+      error: ''
+    };
+  },
+  summary(_call, data) {
+    if (data.error) return `Облачное окно не предложено: ${data.error}`;
+    const window = data.hours !== null ? ` на ${data.hours} ч` : '';
+    if (!data.requestId) return `Предложение облачного окна${window}`;
+    const reserve = data.kopecks !== null ? ` · резерв ${rubles(data.kopecks)}` : '';
+    return `Облачное окно${window}${reserve}${data.overBudget ? ' · сверх бюджета' : ''}`;
+  }
+};
 
 export const jobsList: CardLogic<JobListData> = {
   label: 'Команда',
