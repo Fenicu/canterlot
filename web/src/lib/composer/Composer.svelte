@@ -46,7 +46,9 @@
   // `hint` — подсказка пустого поля, когда у ленты свой адресат (вопрос в стороне).
   // `compactPhone` — покой одной строкой только в телефонной раскладке основного чата;
   // боковая копия передаёт false и всегда стоит развёрнутой.
-  let { chat, onside, hint, compactPhone = true }: { chat: ChatStore; onside?: (question: string) => boolean | void; hint?: string; compactPhone?: boolean } = $props();
+  // `holdExpanded` — нажатие по нижнему ряду поверх поля ещё не отпущено: покой ждёт,
+  // иначе ряд уезжает из-под пальца до клика (см. ChatScreen).
+  let { chat, onside, hint, compactPhone = true, holdExpanded = false }: { chat: ChatStore; onside?: (question: string) => boolean | void; hint?: string; compactPhone?: boolean; holdExpanded?: boolean } = $props();
   // Сеанс карточек DIL ставит экран этого чата; боковая копия и чужие экраны его не получают.
   const dil = dilSession();
   const runtime = getRuntime();
@@ -311,7 +313,8 @@
       editorOpen: !!editorFile,
       receiving,
       sending: model.sending,
-      warning: !!notice || !!dictationNotice
+      warning: !!notice || !!dictationNotice,
+      hold: holdExpanded
     })
   );
   const placeholder = $derived(
@@ -331,6 +334,46 @@
     const text = suggestion;
     shownSuggestion = text && el ? capToField(el, text) : text;
   });
+
+  // Приглашение покоя на узком окне обрезается только с многоточием на границе знака:
+  // браузер резал бы его посреди буквы («В оче»). Набранный текст это не касается.
+  let fittedPlaceholder = $state('');
+  $effect(() => {
+    void fieldVersion;
+    const el = node;
+    fittedPlaceholder = resting && el ? fitOneLine(el, placeholder) : '';
+  });
+  const shownPlaceholder = $derived(resting && fittedPlaceholder ? fittedPlaceholder : placeholder);
+
+  /** Одна строка в ширину поля: целиком или самая длинная часть с многоточием в конце. */
+  function fitOneLine(el: HTMLTextAreaElement, text: string): string {
+    const style = getComputedStyle(el);
+    const width = el.clientWidth - Number.parseFloat(style.paddingLeft) - Number.parseFloat(style.paddingRight);
+    if (!(width > 0) || !text) return text;
+    const mirror = document.createElement('div');
+    mirror.setAttribute('aria-hidden', 'true');
+    mirror.style.cssText =
+      `position: absolute; top: 0; left: -10000px; width: ${width}px; visibility: hidden; pointer-events: none; ` +
+      `white-space: nowrap; letter-spacing: ${style.letterSpacing}; font-family: ${style.fontFamily}; font-size: ${style.fontSize}; font-weight: ${style.fontWeight};`;
+    document.body.append(mirror);
+    const fits = (value: string) => {
+      mirror.textContent = value;
+      return mirror.scrollWidth <= width + 0.5;
+    };
+    try {
+      if (fits(text)) return text;
+      let low = 0;
+      let high = text.length;
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        if (fits(`${text.slice(0, middle).trimEnd()}…`)) low = middle;
+        else high = middle - 1;
+      }
+      return `${text.slice(0, low).trimEnd()}…`;
+    } finally {
+      mirror.remove();
+    }
+  }
 
   /** Обрезает подсказку по целым строкам поля: последняя видимая кончается многоточием. */
   function capToField(el: HTMLTextAreaElement, text: string): string {
@@ -858,7 +901,7 @@
         onblur={() => void model.flushDraft()}
         rows="1"
         enterkeyhint="enter"
-        placeholder={placeholder}
+        placeholder={shownPlaceholder}
         aria-label="Сообщение"
         aria-describedby={suggestion ? `${reasonId} ${suggestionId}` : reasonId}
         aria-autocomplete={slashOpen ? 'list' : undefined}

@@ -45,9 +45,21 @@ test('очередь остановлена одинаковыми отказа�
   const held = page.locator('.chat-header [data-held-queue]');
   await expect(held).toContainText('Ждут 2 сообщения', { timeout: 15_000 });
   await expect(held).toContainText('одна и та же ошибка повторилась три раза подряд');
+  // На телефоне ждущие сообщения живут в листе очереди за счётчиком нижнего ряда (#232):
+  // открыть его, чтобы убедиться, что сообщения не потерялись вместе с остановкой.
+  const phone = await page.evaluate(() => document.documentElement.clientWidth < 704);
+  if (phone) {
+    // Настоящее касание по зоне очереди, как на телефоне владельца.
+    await page.locator('[data-dock="queue"]').tap();
+    await expect(page.getByRole('dialog', { name: 'Очередь сообщений' })).toBeVisible();
+  }
   // Ждущие сообщения остаются видимыми, а не теряются вместе с остановкой.
   await expect(page.getByText('Итог первого делегата')).toBeVisible();
   await expect(page.getByText('Итог второго делегата')).toBeVisible();
+  if (phone) {
+    await page.getByRole('dialog', { name: 'Очередь сообщений' }).getByRole('button', { name: 'Закрыть' }).click();
+    await expect(page.getByRole('dialog', { name: 'Очередь сообщений' })).toBeHidden();
+  }
 
   await held.getByRole('button', { name: 'Продолжить', exact: true }).click();
   await expect(held).toBeHidden();

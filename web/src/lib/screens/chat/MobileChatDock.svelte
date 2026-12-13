@@ -11,6 +11,7 @@
 		onopenTodo,
 		onopenPlan,
 		onopenQueue,
+		onpressstart = undefined,
 		// Локальные отказы полосы очереди одной фразой-счётчиком: ряд показывает предупреждение,
 		// не зная ни текстов сообщений, ни самих пометок.
 		localProblem = null
@@ -19,6 +20,9 @@
 		onopenTodo: () => void;
 		onopenPlan: () => void;
 		onopenQueue: () => void;
+		// Начало нажатия по ряду: экран чата держит поле развёрнутым до отпускания,
+		// иначе потеря фокуса складывает поле под пальцем (см. ChatScreen).
+		onpressstart?: () => void;
 		localProblem?: string | null;
 	} = $props();
 
@@ -54,8 +58,10 @@
 
 {#if todo || plan || queue.total > 0}
 	<!-- Один ряд над полем ввода: у каждого раздела своя зона касания, пустой раздел места не занимает.
-	     Отступ по краям держит внешняя обёртка: правило ширины экрана чата шире полей ряда. -->
-	<div class="dock" data-role="mobile-chat-dock">
+	     Отступ по краям держит внешняя обёртка: правило ширины экрана чата шире полей ряда.
+	     Обработчик нажатия на обёртке только держит размер поля до отпускания: интерактивны кнопки внутри. -->
+	<!-- svelte-ignore a11y_no_static_element_interactions -->
+	<div class="dock" data-role="mobile-chat-dock" onpointerdown={onpressstart}>
 		<div class="dock-surface">
 		{#if todo}
 			<button
@@ -80,6 +86,7 @@
 				title={plan.text}
 				onclick={onopenPlan}
 			>
+				<span class="seg-icon plan-icon" aria-hidden="true"><Icon name="doc" /></span>
 				{#if plan.tone === 'warning'}<span class="warn" aria-hidden="true"><Icon name="warning" /></span>{/if}
 				<span class="word">План</span>
 				<span class="count">{plan.done}/{plan.total}</span>
@@ -94,6 +101,7 @@
 				aria-label={queueLabel}
 				onclick={onopenQueue}
 			>
+				<span class="seg-icon queue-icon" aria-hidden="true"><Icon name="clock" /></span>
 				{#if queueProblem}<span class="warn" aria-hidden="true"><Icon name="warning" /></span>{/if}
 				<span class="word">Очередь</span>
 				<span class="badge">{queue.total}</span>
@@ -108,6 +116,13 @@
 	.dock {
 		padding: var(--s2) var(--gutter) var(--s0);
 		box-sizing: border-box;
+		container-type: inline-size;
+	}
+	/* Иконки плана и очереди — различители узкого ряда: на нормальной ширине их нет, слово читается. */
+	.seg-icon {
+		display: none;
+		flex: none;
+		color: var(--secondary);
 	}
 	/* Высота цели касания, строки не переносятся: счётчики не должны стоить ленте высоту. */
 	.dock-surface {
@@ -160,6 +175,9 @@
 		flex: none;
 		color: var(--accent-link);
 		font-variant-numeric: tabular-nums;
+		/* Разделитель отделяет счётчик от слова или значка: в узком ряду это единственный текст зоны. */
+		padding-inline-start: var(--s3);
+		border-inline-start: var(--s1) solid var(--line);
 	}
 	.seg[data-tone='warning'] .count {
 		color: var(--warning);
@@ -191,5 +209,20 @@
 	}
 	.seg[data-problem='true'] .warn {
 		color: var(--danger);
+	}
+	/* Узкий ряд (окно 288, крупный корневой шрифт): слова не режутся посреди буквы —
+	   остаются значок, разделитель и счётчик; полное имя по-прежнему в доступном названии.
+	   Предупреждение в узком виде заменяет значок раздела, цвет счётчика тон не теряет.
+	   Блок стоит в конце: правила выше задают display, и равная специфичность решает порядком. */
+	@container (max-width: 20rem) {
+		.word {
+			display: none;
+		}
+		.seg-icon {
+			display: inline-flex;
+		}
+		.warn {
+			display: none;
+		}
 	}
 </style>

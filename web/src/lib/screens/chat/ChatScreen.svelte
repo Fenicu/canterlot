@@ -99,6 +99,7 @@
 	setDilSession(dilChatSession);
 	onDestroy(() => {
 		dilChatSession.clear();
+		window.clearTimeout(dockPressTimer);
 	});
 	const turn = $derived(turnIsLive(chat.activity, chat.queue.run_slot));
 	let armReset = false;
@@ -198,6 +199,40 @@
 	let todoDetailsOpen = $state(false);
 	// Локальные отказы очереди приходят из её единственного экземпляра; другой разговор их не наследует.
 	let queueProblem = $state<string | null>(null);
+	// Нажатие по нижнему ряду поверх поля: пока палец не отпущен, поле не складывается в покой,
+	// иначе потеря фокуса уводит ряд из-под точки касания до клика. Отпускание снимает удержание
+	// только после клика (таймер в ноль, как у капсулы редактора), отменённый жест — сразу.
+	let dockHold = $state(false);
+	let dockPressSeq = 0;
+	let dockPressTimer = 0;
+	function dockPointerDown(): void {
+		dockPressSeq += 1;
+		window.clearTimeout(dockPressTimer);
+		// Держать размер нужно лишь когда поле сейчас развёрнуто фокусом: в покое удержание
+		// развернуло бы его и уронило ряд вверх, а с текстом поле и так не складывается.
+		dockHold = document.activeElement instanceof HTMLTextAreaElement;
+	}
+	function dockPointerUp(): void {
+		// Запасной путь, если клик так и не придёт (отпущено вне окна): основной — оконный клик ниже,
+		// он приходит после обработчика зоны и только тогда снимает удержание.
+		const seq = dockPressSeq;
+		window.clearTimeout(dockPressTimer);
+		dockPressTimer = window.setTimeout(() => {
+			if (dockPressSeq === seq) dockHold = false;
+		}, 250);
+	}
+	function dockClick(): void {
+		const seq = dockPressSeq;
+		window.clearTimeout(dockPressTimer);
+		dockPressTimer = window.setTimeout(() => {
+			if (dockPressSeq === seq) dockHold = false;
+		}, 0);
+	}
+	function dockPointerCancel(): void {
+		dockPressSeq += 1;
+		window.clearTimeout(dockPressTimer);
+		dockHold = false;
+	}
 	// Другой разговор или уход с телефонной раскладки: листы не переносятся и не всплывают сами.
 	$effect(() => {
 		void chat.id;
@@ -361,6 +396,8 @@
 	});
 </script>
 
+<svelte:window onpointerup={dockPointerUp} onpointercancel={dockPointerCancel} onclick={dockClick} />
+
 <section class="screen" data-ready>
 	<ChatHeader
 		{chat}
@@ -494,6 +531,7 @@
 			onopenTodo={() => (todoDetailsOpen = true)}
 			onopenPlan={openPlan}
 			onopenQueue={() => (queueOpen = true)}
+			onpressstart={dockPointerDown}
 			localProblem={queueProblem}
 		/>
 	{/if}
@@ -503,7 +541,7 @@
 	{#if systemChat}
 		<p class="system-note" data-role="cloud-composer-note">Здесь только карточки облачных окон</p>
 	{:else}
-		<Composer {chat} onside={(question) => { if (sideHidden) return false; openSide(question); return true; }} />
+		<Composer {chat} holdExpanded={dockHold} onside={(question) => { if (sideHidden) return false; openSide(question); return true; }} />
 	{/if}
 
 	{#if showSide && SideChat && !sideHidden}

@@ -25,6 +25,8 @@ export interface RestingInput {
 	sending: boolean;
 	/** Видимая причина или служебная строка, которую нельзя прятать в покой. */
 	warning: boolean;
+	/** Нажатие по нижнему ряду ещё не отпущено: поле держит размер, пока ряд не уедет из-под пальца. */
+	hold?: boolean;
 }
 
 export function restingCompact(input: RestingInput): boolean {
@@ -43,6 +45,7 @@ export function restingCompact(input: RestingInput): boolean {
 		!input.editorOpen &&
 		!input.receiving &&
 		!input.sending &&
-		!input.warning
+		!input.warning &&
+		!input.hold
 	);
 }

@@ -150,6 +150,11 @@
 			min-width: calc(var(--target) * 1.25);
 		}
 	}
+	/* Резерв ячейки сам кнопке ширины не даёт: подпись «0%» сжимала её до 25 px при окне 288.
+	   В покое кнопка обязана быть целью касания целиком — у текста может не хватить ширины. */
+	:global(.composer[data-compact-phone]) .ctx {
+		min-width: var(--target);
+	}
 	.ctx {
 		max-width: 100%;
 		display: inline-flex;

@@ -74,7 +74,8 @@ const idleResting: RestingInput = {
 	editorOpen: false,
 	receiving: false,
 	sending: false,
-	warning: false
+	warning: false,
+	hold: false
 };
 
 describe('composer/restingCompact', () => {
@@ -84,7 +85,7 @@ describe('composer/restingCompact', () => {
 		const expanded: (keyof RestingInput)[] = [
 			'focused', 'pressing', 'hasText', 'composing', 'dictating', 'hasAttachments',
 			'suggestion', 'slashOpen', 'snippetsOpen', 'laterOpen', 'editorOpen',
-			'receiving', 'sending', 'warning'
+			'receiving', 'sending', 'warning', 'hold'
 		];
 		for (const key of expanded) {
 			expect(restingCompact({ ...idleResting, [key]: true }), key).toBe(false);
