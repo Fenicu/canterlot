@@ -2209,6 +2209,69 @@ async fn collision_after_the_decision_is_written_is_undetermined_not_applied() {
     fake.close().await;
 }
 
+/// Числовое разрешение открыто; разрешение со строковым id и тем же ключом
+/// отклонено по рендер-ключу и бронирует строковый id само по себе:
+/// неподдержанный запрос на нём ответа не получает, а числовое разрешение
+/// владелец по-прежнему может принять.
+#[tokio::test]
+async fn render_blocked_string_id_gets_no_reply_and_the_first_stays_answerable() {
+    let mut lines = handshake("thread-mini");
+    lines.extend(turn_exchange(10, "thread-mini", "turn-1"));
+    lines.push(w_out(
+        json!({"id": 0, "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread-mini", "turnId": "turn-1", "itemId": "exec-main",
+            "command": "cargo test", "cwd": "/tmp"}}),
+    ));
+    lines.push(w_out(
+        json!({"id": "0", "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread-mini", "turnId": "turn-1", "itemId": "exec-main",
+            "command": "cargo test --release", "cwd": "/tmp"}}),
+    ));
+    lines.push(w_out(json!({"id": "0", "method": "item/tool/call",
+        "params": {"threadId": "thread-mini", "turnId": "turn-1", "itemId": "dyn-1",
+            "tool": "fancy"}})));
+    lines.push(note(
+        "serverRequest/resolved",
+        json!({"threadId": "thread-mini", "requestId": 0}),
+    ));
+    lines.push(turn_end("thread-mini", "turn-1", "completed"));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    let id = fake.start_turn("run it").await;
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("the owner saw no card"),
+            _ => {}
+        }
+    };
+    fake.decide(&request_id, &allow()).await;
+    fake.finish(id).await;
+    let log = fake.stdin_log();
+    let replies: Vec<Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value.get("method").is_none() && value.get("id").is_some())
+        .collect();
+    let numeric: Vec<&Value> = replies.iter().filter(|value| value["id"] == 0).collect();
+    let stringy: Vec<&Value> = replies.iter().filter(|value| value["id"] == "0").collect();
+    assert_eq!(
+        numeric.len(),
+        1,
+        "the numeric permission is answered: {replies:?}"
+    );
+    assert_eq!(
+        numeric[0]["result"],
+        json!({"decision": "accept"}),
+        "{replies:?}"
+    );
+    assert!(
+        stringy.is_empty(),
+        "no reply on the render-blocked string id: {replies:?}"
+    );
+    fake.close().await;
+}
+
 #[tokio::test]
 async fn mcp_tool_approval_waits_for_the_owner_in_ask_mode() {
     let request = serde_json::from_str::<Value>(

@@ -891,7 +891,25 @@ fn string_zero_collides_with_numeric_zero_on_the_render_key() {
             request_id: first.clone()
         })
     );
+    // Строковый id забронирован отказавшейся попыткой независимо: resolved
+    // числового id его не освобождает, освобождает только его собственный.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Str("0".into()),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-1", "second-secret"),
+        ),
+        "other"
+    );
     assert_eq!(requests.on_resolved(&RpcId::Str("0".into())), None);
+    let second = open_cmd(
+        &mut requests,
+        RpcId::Str("0".into()),
+        "exec-1",
+        "second-secret",
+    );
+    assert!(requests.is_pending(&second));
 }
 
 #[test]
@@ -912,6 +930,31 @@ fn slash_in_item_id_can_collide_render_keys_and_is_rejected() {
     let line = requests.answer(&first, &allow()).unwrap();
     assert_eq!(line["id"], 1);
     assert_eq!(line["result"], json!({"decision": "accept"}));
+    assert_eq!(
+        requests.on_resolved(&RpcId::Int(1)),
+        Some(Resolved::Ours {
+            request_id: first.clone()
+        })
+    );
+    // Заблокированный строковый id бронирует сам себя: ни ответа, ни карточки,
+    // пока не придёт его собственный resolved.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Str("0/1".into()),
+            "attestation/generate",
+            &json!({"threadId": "thread-main"}),
+        ),
+        "other"
+    );
+    assert_eq!(requests.on_resolved(&RpcId::Str("0/1".into())), None);
+    let second = open_cmd(
+        &mut requests,
+        RpcId::Str("0/1".into()),
+        "a",
+        "second-secret",
+    );
+    assert!(requests.is_pending(&second));
 }
 
 #[test]
@@ -1019,6 +1062,18 @@ fn refused_render_key_cannot_be_recycled_by_another_typed_id() {
     assert!(!requests.is_pending("exec-1/0"));
     assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
     assert!(!requests.is_pending("exec-1/0"));
+    // Resolved числового id строковый не освобождает: попытка заблокирована
+    // собственным бронированием строкового id до его собственного resolved.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Str("0".into()),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-1", "second"),
+        ),
+        "other"
+    );
+    assert_eq!(requests.on_resolved(&RpcId::Str("0".into())), None);
     // После resolved ключ свободен и для строкового id.
     let second = open_cmd(&mut requests, RpcId::Str("0".into()), "exec-1", "second");
     assert!(requests.is_pending(&second));
@@ -1043,6 +1098,19 @@ fn refused_slash_render_key_cannot_be_recycled() {
     );
     assert_eq!(requests.on_resolved(&RpcId::Int(1)), None);
     assert!(!requests.is_pending("a/0/1"));
+    // Строковый id остался забронированным собственной попыткой.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Str("0/1".into()),
+            "item/commandExecution/requestApproval",
+            &cmd_params("a", "second"),
+        ),
+        "other"
+    );
+    assert_eq!(requests.on_resolved(&RpcId::Str("0/1".into())), None);
+    let second = open_cmd(&mut requests, RpcId::Str("0/1".into()), "a", "second");
+    assert!(requests.is_pending(&second));
 }
 
 #[test]
@@ -1066,6 +1134,151 @@ fn same_render_key_in_a_new_generation_cannot_be_recycled() {
         Err("request_not_pending")
     );
     assert!(requests.is_pending(&stale));
+}
+
+#[test]
+fn render_blocked_typed_id_stays_reserved_in_both_orders() {
+    // Сначала числовой, потом строковый с тем же ключом.
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Str("0".into()),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-1", "second"),
+        ),
+        "other"
+    );
+    // Неподдержанный метод на забронированном строковом id ответа не получает,
+    // а другое разрешение на нём карточку не открывает.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Str("0".into()),
+            "attestation/generate",
+            &json!({"threadId": "thread-main"}),
+        ),
+        "other"
+    );
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Str("0".into()),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-2", "third"),
+        ),
+        "other"
+    );
+    assert!(!requests.is_pending("exec-2/0"));
+    // Первое числовое разрешение по-прежнему отвечаемо.
+    let line = requests.answer(&first, &allow()).unwrap();
+    assert_eq!(line["id"], 0);
+    assert_eq!(line["result"], json!({"decision": "accept"}));
+
+    // Зеркально: сначала строковый, потом числовой.
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Str("0".into()), "exec-1", "first");
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-1", "second"),
+        ),
+        "other"
+    );
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/tool/call",
+            &json!({"itemId": "dyn-1"}),
+        ),
+        "other"
+    );
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-2", "third"),
+        ),
+        "other"
+    );
+    let line = requests.answer(&first, &allow()).unwrap();
+    assert_eq!(line["id"], "0");
+    assert_eq!(line["result"], json!({"decision": "accept"}));
+}
+
+#[test]
+fn capacity_latch_survives_a_freed_slot_until_the_next_generation() {
+    let mut requests = Requests::new();
+    let params = json!({"threadId": "thread-main"});
+    let pending_id = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    requests.answer(&pending_id, &allow()).unwrap();
+    for id in 1..1024 {
+        assert_eq!(
+            send(
+                &mut requests,
+                RpcId::Int(id),
+                "attestation/generate",
+                &params
+            ),
+            "reply",
+            "id {id} fits"
+        );
+    }
+    requests.drain_diagnostics();
+    // Бронирований больше нет места: новый id отклонён по исчерпанию.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(2000),
+            "attestation/generate",
+            &params
+        ),
+        "other"
+    );
+    // Обычное разрешение известного бронирования по-прежнему действительно.
+    assert_eq!(
+        requests.on_resolved(&RpcId::Int(0)),
+        Some(Resolved::Ours {
+            request_id: pending_id.clone()
+        })
+    );
+    // Освободившийся слот отклонённый id не воскрешает: защёлка держится.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(2000),
+            "attestation/generate",
+            &params
+        ),
+        "other",
+        "a dropped-at-capacity id must not become answerable later"
+    );
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(2000),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-9", "late"),
+        ),
+        "other"
+    );
+    assert!(!requests.is_pending("exec-9/2000"));
+    // Сброс защёлки — только новое поколение процесса.
+    requests.next_generation();
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(2000),
+            "attestation/generate",
+            &params
+        ),
+        "reply"
+    );
 }
 
 #[test]
