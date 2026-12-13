@@ -564,7 +564,9 @@ impl Translator {
         }
     }
 
-    fn command(&self) -> Option<Uuid> {
+    /// Команда открытого хода: запоздалое доказательство должно совпасть
+    /// именно с ней, а не с каким-то прежним вводом этого процесса.
+    pub fn command(&self) -> Option<Uuid> {
         self.command
     }
 
