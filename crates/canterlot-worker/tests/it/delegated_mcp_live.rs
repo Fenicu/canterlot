@@ -148,6 +148,7 @@ async fn claude_delegated_session_starts_no_owner_user_project_or_plugin_server(
             permission_mode: "bypass",
             instructions: &instructions,
             isolate_mcp,
+            dil_hint: false,
             prompt_suggestions: false,
             disable_auto_memory: false,
         };

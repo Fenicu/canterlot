@@ -126,6 +126,8 @@ pub struct ClaudeCodeAdapter {
     prompt_suggestions: bool,
     /// Выключение встроенной автопамяти для этого и всех перезапусков CLI исполнения.
     disable_auto_memory: bool,
+    /// Подсказка DIL положена этому разговору (обычный разговор владельца).
+    dil_hint: bool,
     /// `[execution].delegate_mcp_servers`: серверы владельца, разрешённые делегату.
     delegate_mcp: Vec<String>,
     /// Разрешённые серверы, которые попали в `mcp.json` этого исполнения.
@@ -195,6 +197,7 @@ impl ClaudeCodeAdapter {
             isolate_mcp: false,
             prompt_suggestions: false,
             disable_auto_memory: false,
+            dil_hint: false,
             delegate_mcp: Vec::new(),
             delegate_mcp_written: Vec::new(),
             isolation_broken: false,
@@ -1036,6 +1039,7 @@ impl ClaudeCodeAdapter {
             permission_mode: &permission_mode,
             instructions: &next,
             isolate_mcp: self.isolate_mcp,
+            dil_hint: self.dil_hint,
             prompt_suggestions: self.prompt_suggestions,
             disable_auto_memory: self.disable_auto_memory,
         };
@@ -1090,7 +1094,7 @@ impl ClaudeCodeAdapter {
         };
         // Без прежнего файла запасной CLI получил бы новый текст пресета,
         // а адаптер и хаб считали бы действующим старый.
-        if process::write_instructions_file(&self.exec_dir, &previous).is_err() {
+        if process::write_instructions_file(&self.exec_dir, &previous, self.dil_hint).is_err() {
             self.diagnostic("restart_failed", true);
             return Err("instructions_change_failed");
         }
@@ -1107,6 +1111,7 @@ impl ClaudeCodeAdapter {
             permission_mode: &permission_mode,
             instructions: &previous,
             isolate_mcp: self.isolate_mcp,
+            dil_hint: self.dil_hint,
             prompt_suggestions: self.prompt_suggestions,
             disable_auto_memory: self.disable_auto_memory,
         };
@@ -1866,10 +1871,12 @@ impl Adapter for ClaudeCodeAdapter {
             permission_mode: &spec.permission_mode,
             instructions: &spec.instructions,
             isolate_mcp: spec.isolate_mcp,
+            dil_hint: crate::adapter::dil_guidance::eligible(spec),
             prompt_suggestions: self.prompt_suggestions,
             disable_auto_memory: spec.disable_claude_auto_memory,
         };
         self.isolate_mcp = spec.isolate_mcp;
+        self.dil_hint = crate::adapter::dil_guidance::eligible(spec);
         self.disable_auto_memory = spec.disable_claude_auto_memory;
         self.workdir = spec.workdir.clone();
         self.instructions = spec.instructions.clone();

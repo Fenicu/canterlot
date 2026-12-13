@@ -40,6 +40,7 @@ sleep 60
         permission_mode: "owner",
         instructions: &owner,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };

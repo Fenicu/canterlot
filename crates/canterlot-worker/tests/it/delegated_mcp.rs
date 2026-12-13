@@ -102,6 +102,7 @@ fn claude_mcp_config_names_only_canterlot() {
         permission_mode: "bypass",
         instructions: &instructions,
         isolate_mcp: true,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -283,6 +284,7 @@ fn claude_mcp_json(
         permission_mode: "bypass",
         instructions: &instructions,
         isolate_mcp: true,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -353,6 +355,7 @@ fn claude_mcp_config_with_no_allowed_server_is_exactly_as_before() {
         permission_mode: "bypass",
         instructions: &instructions,
         isolate_mcp: true,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };

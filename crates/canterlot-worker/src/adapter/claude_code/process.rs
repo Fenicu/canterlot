@@ -177,24 +177,33 @@ pub fn settings_json(
     settings
 }
 
-/// Текст пресета в `<exec_dir>/instructions.md` (0600); Clean/Owner удаляют устаревший файл.
+/// Текст пресета в `<exec_dir>/instructions.md` (0600); Clean/Owner удаляют
+/// устаревший файл. Подсказка DIL дописывается к тексту пресета тем же файлом
+/// (Claude Code держит последний `--append-system-prompt-file`), а без пресета
+/// файл несёт одну подсказку.
 pub fn write_instructions_file(
     exec_dir: &Path,
     spec: &InstructionSpec,
+    dil_hint: bool,
 ) -> Result<Option<PathBuf>, LaunchError> {
     let path = exec_dir.join("instructions.md");
-    if spec.mode != InstructionMode::Preset {
+    let text = if spec.mode == InstructionMode::Preset {
+        if spec.text.is_empty() {
+            return Err(LaunchError::MissingInstructions);
+        }
+        crate::adapter::dil_guidance::append_to(&spec.text, dil_hint)
+    } else {
+        crate::adapter::dil_guidance::append_to("", dil_hint)
+    };
+    if text.is_empty() {
         if std::fs::symlink_metadata(&path).is_ok() {
             std::fs::remove_file(&path).map_err(LaunchError::Io)?;
         }
         return Ok(None);
     }
-    if spec.text.is_empty() {
-        return Err(LaunchError::MissingInstructions);
-    }
     std::fs::create_dir_all(exec_dir).map_err(LaunchError::Io)?;
     let tmp = exec_dir.join(format!("instructions.md.tmp-{}", std::process::id()));
-    std::fs::write(&tmp, spec.text.as_bytes()).map_err(LaunchError::Io)?;
+    std::fs::write(&tmp, text.as_bytes()).map_err(LaunchError::Io)?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
         .map_err(LaunchError::Io)?;
@@ -270,6 +279,8 @@ pub struct LaunchSpec<'a> {
     pub instructions: &'a InstructionSpec,
     /// Делегированная сессия: только MCP-сервер canterlot из `mcp.json`.
     pub isolate_mcp: bool,
+    /// Обычный разговор владельца: в файл инструкций дописывается подсказка DIL.
+    pub dil_hint: bool,
     /// `--prompt-suggestions`: хаб включил подсказки, сессия не делегат, CLI их знает.
     pub prompt_suggestions: bool,
     /// Настройка владельца «Встроенная память Claude: выключена»: действует только в режиме владельца.
@@ -361,7 +372,7 @@ pub fn build_args(
         args.push("--prompt-suggestions".into());
         args.push("true".into());
     }
-    if spec.instructions.mode == InstructionMode::Preset {
+    if spec.instructions.mode == InstructionMode::Preset || spec.dil_hint {
         args.push("--append-system-prompt-file".into());
         args.push(spec.exec_dir.join("instructions.md").into_os_string());
     }
@@ -507,7 +518,7 @@ pub fn write_exec_files_with(
     let mcp = serde_json::json!({ "mcpServers": servers });
     write_private(&spec.exec_dir.join("mcp.json"), mcp.to_string().as_bytes())
         .map_err(LaunchError::Io)?;
-    write_instructions_file(spec.exec_dir, spec.instructions)?;
+    write_instructions_file(spec.exec_dir, spec.instructions, spec.dil_hint)?;
     Ok(())
 }
 

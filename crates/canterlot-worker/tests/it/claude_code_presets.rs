@@ -266,6 +266,7 @@ fn clean_preset_args_exclude_owner_files_and_auto_memory() {
         permission_mode: "owner",
         instructions: &instructions,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -386,14 +387,16 @@ fn write_instructions_file_stores_preset_text_0600_and_removes_stale() {
     let exec = td.path().join("exec");
     std::fs::create_dir_all(&exec).unwrap();
     let spec = preset_spec("секретный текст");
-    let path = write_instructions_file(&exec, &spec).unwrap().unwrap();
+    let path = write_instructions_file(&exec, &spec, false)
+        .unwrap()
+        .unwrap();
     assert_eq!(path, exec.join("instructions.md"));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "секретный текст");
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     // Clean убирает устаревший файл.
     assert!(
-        write_instructions_file(&exec, &clean_spec())
+        write_instructions_file(&exec, &clean_spec(), false)
             .unwrap()
             .is_none()
     );
@@ -401,7 +404,7 @@ fn write_instructions_file_stores_preset_text_0600_and_removes_stale() {
     // Owner тоже убирает.
     std::fs::write(&path, "x").unwrap();
     assert!(
-        write_instructions_file(&exec, &owner_spec())
+        write_instructions_file(&exec, &owner_spec(), false)
             .unwrap()
             .is_none()
     );
@@ -414,7 +417,7 @@ fn write_instructions_file_appends_the_dil_guidance_once_after_the_preset() {
     let exec = td.path().join("exec");
     std::fs::create_dir_all(&exec).unwrap();
 
-    let path = write_instructions_file(&exec, &preset_spec("ПРЕСЕТ"))
+    let path = write_instructions_file(&exec, &preset_spec("ПРЕСЕТ"), true)
         .unwrap()
         .expect("preset instructions file");
     let text = std::fs::read_to_string(&path).unwrap();
@@ -424,6 +427,43 @@ fn write_instructions_file_appends_the_dil_guidance_once_after_the_preset() {
         1,
         "{text}"
     );
+}
+
+#[test]
+fn build_args_adds_one_instructions_file_for_a_guided_start() {
+    let td = TempDir::new().unwrap();
+    let exec = td.path().join("exec");
+    std::fs::create_dir_all(&exec).unwrap();
+    for spec_instructions in [clean_spec(), preset_spec("текст")] {
+        let mut spec = auto_memory_launch(
+            &spec_instructions,
+            SessionArg::New(Uuid::nil()),
+            &exec,
+            false,
+        );
+        spec.dil_hint = true;
+        let args: Vec<String> = build_args(&spec, &ClaudeCodeConfig::default())
+            .unwrap()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        // Один флаг: Claude Code держит последнее значение, два файла потеряли бы пресет.
+        assert_eq!(
+            args.iter()
+                .filter(|arg| *arg == "--append-system-prompt-file")
+                .count(),
+            1,
+            "{args:?}"
+        );
+        let flag = args
+            .iter()
+            .position(|arg| arg == "--append-system-prompt-file")
+            .unwrap();
+        assert_eq!(
+            args[flag + 1],
+            exec.join("instructions.md").display().to_string()
+        );
+    }
 }
 
 // --- Двойник CLI для проверки перезапуска: логи по pid, init, ответ, usage. ---
@@ -1605,6 +1645,7 @@ fn auto_memory_launch<'a>(
         permission_mode: "owner",
         instructions,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory,
     }

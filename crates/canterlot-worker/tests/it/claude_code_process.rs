@@ -84,6 +84,7 @@ fn owner_preset_args_keep_owner_configuration() {
         permission_mode: "owner",
         instructions: &owner,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -125,6 +126,7 @@ fn one_million_variant_reaches_the_cli_unchanged_on_resume() {
         permission_mode: "owner",
         instructions: &owner,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -166,6 +168,7 @@ fn no_preset_passes_bare_setting_sources_or_strict_mcp() {
             permission_mode: "owner",
             instructions,
             isolate_mcp: false,
+            dil_hint: false,
             prompt_suggestions: false,
             disable_auto_memory: false,
         };
@@ -202,6 +205,7 @@ fn custom_preset_writes_instructions_file_0600_and_appends_it() {
         permission_mode: "owner",
         instructions: &preset,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -257,6 +261,7 @@ fn permission_modes_map_to_cli_values() {
             permission_mode: input,
             instructions: &owner,
             isolate_mcp: false,
+            dil_hint: false,
             prompt_suggestions: false,
             disable_auto_memory: false,
         };
@@ -289,6 +294,7 @@ fn permission_modes_map_to_cli_values() {
         permission_mode: "nope",
         instructions: &owner,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -366,6 +372,7 @@ fn mcp_json_points_relay_at_exec_socket() {
         permission_mode: "owner",
         instructions: &owner,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -425,6 +432,7 @@ printf '%s\n' '{"type":"x"}'
         permission_mode: "owner",
         instructions: &owner,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -510,6 +518,7 @@ head -c 102400 /dev/zero | tr '\0' b 1>&2
         permission_mode: "owner",
         instructions: &owner,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -553,6 +562,7 @@ while :; do sleep 0.1; done
         permission_mode: "owner",
         instructions: &owner,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -611,6 +621,7 @@ sleep 1
         permission_mode: "owner",
         instructions: &owner,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -711,6 +722,7 @@ fn fork_passes_resume_parent_fork_session_and_the_allocated_id() {
         permission_mode: "read_only",
         instructions: &owner,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
@@ -751,6 +763,7 @@ fn fork_at_passes_the_cut_to_resume_session_at() {
         permission_mode: "bypass",
         instructions: &owner,
         isolate_mcp: false,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };
