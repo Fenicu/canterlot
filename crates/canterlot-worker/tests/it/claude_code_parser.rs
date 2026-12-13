@@ -1510,6 +1510,44 @@ fn call_block_carries_the_whole_input() {
     assert_eq!(text, json!({"file_path": "/tmp/a"}).to_string());
 }
 
+// Карточка команды берёт шапку из описания, а команду для показа и копирования — из входа.
+#[test]
+fn bash_call_text_carries_the_description_for_the_card() {
+    let (_, text) = tool_final(
+        "Bash",
+        json!({"command": "npm test -- --run", "description": "Run unit tests"}),
+    );
+    let input: Value = serde_json::from_str(&text).expect("the call carries its input as JSON");
+    assert_eq!(input["command"], "npm test -- --run");
+    assert_eq!(input["description"], "Run unit tests");
+    assert_eq!(input.as_object().map(|map| map.len()), Some(2));
+}
+
+// Папку кадр Bash сегодня не присылает: без неё поля нет, а голая команда остаётся голой.
+#[test]
+fn bash_call_text_adds_the_folder_only_when_the_frame_has_one() {
+    let (_, text) = tool_final("Bash", json!({"command": "ls -a"}));
+    assert_eq!(text, "ls -a");
+    let (_, text) = tool_final(
+        "Bash",
+        json!({"command": "ls -a", "cwd": "/srv/proj", "description": "List files"}),
+    );
+    let input: Value = serde_json::from_str(&text).expect("the call carries its input as JSON");
+    assert_eq!(input["command"], "ls -a");
+    assert_eq!(input["cwd"], "/srv/proj");
+    assert_eq!(input["description"], "List files");
+}
+
+// Чужой инструмент с полем команды не команда оболочки: его текст остаётся голой командой.
+#[test]
+fn a_foreign_tool_keeps_the_plain_command() {
+    let (_, text) = tool_final(
+        "mcp__canterlot__job_run",
+        json!({"command": "ls", "description": "List files"}),
+    );
+    assert_eq!(text, "ls");
+}
+
 fn unknown_names(parsed: &[Parsed]) -> Vec<String> {
     parsed
         .iter()

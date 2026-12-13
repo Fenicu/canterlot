@@ -212,6 +212,91 @@ fn command_items_become_call_and_result_blocks() {
 }
 
 #[test]
+fn shell_call_text_carries_the_working_directory() {
+    let frame = |body: &str| {
+        serde_json::from_str::<Value>(&format!(
+            r#"{{{body},"threadId":"thread","turnId":"turn"}}"#
+        ))
+        .unwrap()
+    };
+    let mut translator = Translator::new("thread", "gpt-6-luna");
+    translator.begin_turn("turn", command_id());
+    let started = translator.feed(
+        "item/started",
+        &frame(r#""item":{"id":"c1","type":"commandExecution","command":"/bin/bash -lc 'ls'","cwd":"/srv/proj","status":"inProgress"}"#),
+    );
+    let block = events_of(&started)
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                block_id,
+                kind: BlockKind::ToolCall,
+                ..
+            } => Some(*block_id),
+            _ => None,
+        })
+        .expect("call block");
+    let done = translator.feed(
+        "item/completed",
+        &frame(r#""item":{"id":"c1","type":"commandExecution","command":"/bin/bash -lc 'ls'","cwd":"/srv/proj","status":"completed","exitCode":0,"aggregatedOutput":""}"#),
+    );
+    let text = events_of(&done)
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::BlockFinal { block_id, text, .. } if *block_id == block => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .expect("call final");
+    let input: Value = serde_json::from_str(&text).expect("the call carries its input as JSON");
+    assert_eq!(input["command"], "/bin/bash -lc 'ls'");
+    assert_eq!(input["cwd"], "/srv/proj");
+    assert_eq!(input.as_object().map(|map| map.len()), Some(2));
+}
+
+#[test]
+fn shell_call_text_without_a_folder_stays_the_plain_command() {
+    let frame = |body: &str| {
+        serde_json::from_str::<Value>(&format!(
+            r#"{{{body},"threadId":"thread","turnId":"turn"}}"#
+        ))
+        .unwrap()
+    };
+    let mut translator = Translator::new("thread", "gpt-6-luna");
+    translator.begin_turn("turn", command_id());
+    let started = translator.feed(
+        "item/started",
+        &frame(r#""item":{"id":"c1","type":"commandExecution","command":"/bin/bash -lc 'ls'","status":"inProgress"}"#),
+    );
+    let block = events_of(&started)
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                block_id,
+                kind: BlockKind::ToolCall,
+                ..
+            } => Some(*block_id),
+            _ => None,
+        })
+        .expect("call block");
+    let done = translator.feed(
+        "item/completed",
+        &frame(r#""item":{"id":"c1","type":"commandExecution","command":"/bin/bash -lc 'ls'","status":"completed","exitCode":0,"aggregatedOutput":""}"#),
+    );
+    let text = events_of(&done)
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::BlockFinal { block_id, text, .. } if *block_id == block => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .expect("call final");
+    assert_eq!(text, "/bin/bash -lc 'ls'");
+}
+
+#[test]
 fn file_change_item_carries_diff_and_declined_status() {
     let frames = codex::replay("permissions");
     let mut translator = Translator::new("01a171c1-2578-7941-bc6d-d6ddc5b5ca1f", "gpt-6-luna");

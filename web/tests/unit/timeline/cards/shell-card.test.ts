@@ -125,7 +125,10 @@ describe('shell card row cap', () => {
   });
 
   function render(command: string, requested = false): HTMLElement {
-    const call = made('Bash', { command }, 'ok');
+    return show(made('Bash', { command }, 'ok'), requested);
+  }
+
+  function show(call: ReturnType<typeof made>, requested = false): HTMLElement {
     const card = shell(call)!;
     const env: CardEnv = {
       open: false,
@@ -186,6 +189,22 @@ describe('shell card row cap', () => {
     instance = mount(CodeLines, { target, props: { lines: [{ text: `${'x'.repeat(120)}` }], lang: 'ts', label: 'Код' } });
     flushSync();
     expect(target.querySelector('pre.code')!.hasAttribute('data-wrap')).toBe(false);
+  });
+
+  it('codex_call_input_shows_the_folder_beside_the_whole_command', () => {
+    // Так воркер пишет вызов Codex: команда и папка кадра во входе.
+    const target = show(made('shell', { command: 'npm run build', cwd: '/srv/proj' }, 'ok'));
+    expect(target.querySelector('[data-role="shell-cwd"]')?.textContent).toBe('/srv/proj');
+    expect(target.querySelector('[data-role="shell-title"]')?.textContent).toBe('Команда');
+    expect(target.querySelector('pre.code')?.textContent).toContain('npm run build');
+    expect(target.querySelector('[aria-label="Скопировать команду"]')).not.toBeNull();
+  });
+
+  it('claude_call_input_takes_the_description_as_the_title_and_keeps_the_command', () => {
+    const target = show(made('Bash', { command: 'npm test -- --run', description: 'Run unit tests' }, 'ok'));
+    expect(target.querySelector('[data-role="shell-title"]')?.textContent).toBe('Run unit tests');
+    expect(target.querySelector('pre.code')?.textContent).toContain('npm test -- --run');
+    expect(target.querySelector('[data-role="shell-cwd"]')).toBeNull();
   });
 });
 
