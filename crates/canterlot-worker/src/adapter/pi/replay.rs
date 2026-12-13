@@ -118,7 +118,10 @@ fn parse_options(args: &[String]) -> Options {
         match args[index].as_str() {
             "--script" => options.script = Some(value(index).into()),
             "--log" => options.log = Some(value(index).into()),
-            "--session" => options.session = Some(value(index).into()),
+            "--session" => {
+                options.session = Some(value(index).into());
+                options.resumed = true;
+            }
             "--session-dir" => options.session_dir = Some(value(index).into()),
             "--control" => options.control = Some(value(index).into()),
             "--exit-on" => options.exit_on = Some(value(index)),
@@ -127,10 +130,6 @@ fn parse_options(args: &[String]) -> Options {
             "--model-mismatch" => options.model_mismatch = true,
             "--missing-model" => options.missing_model = Some(value(index)),
             "--resumed-wrong-model" => options.resumed_wrong_model = true,
-            "--session" => {
-                options.resumed = true;
-                index += 1;
-            }
             "--clear-steer" => options.clear_steer = Some(value(index)),
             "--compact-refused" => options.compact_refused = true,
             "--prompt-refused" => options.prompt_refused = true,

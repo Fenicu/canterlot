@@ -371,6 +371,21 @@ impl PiAdapter {
         reply.get("model").unwrap_or(reply)
     }
 
+    /// Модель из финального состояния старта строкой `провайдер/id`.
+    fn state_model(state: &Value) -> String {
+        format!(
+            "{}/{}",
+            state
+                .pointer("/model/provider")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            state
+                .pointer("/model/id")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+    }
+
     /// Перезапуск обязан продолжить именно ту запись, которую собирался:
     /// другой файл — это другая история, а не успешный resume.
     fn same_native_session(started: &Started, intended: &str) -> bool {
@@ -479,17 +494,7 @@ impl PiAdapter {
         spec: &StartSpec,
         mut state: Value,
     ) -> Result<Value, AdapterError> {
-        let current = format!(
-            "{}/{}",
-            state
-                .pointer("/model/provider")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            state
-                .pointer("/model/id")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        );
+        let current = Self::state_model(&state);
         let mut model_moved = false;
         if !spec.model.is_empty() && current != spec.model {
             let Some((provider, model_id)) = Self::split_model(&spec.model) else {
@@ -519,6 +524,12 @@ impl PiAdapter {
                 .get_state()
                 .await
                 .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
+        }
+        // Успех `set_model` не доказывает модель: подтверждением служит только
+        // финальное состояние. Несовпадение — отказ старта до записи в кэш,
+        // чтобы перезапуск мог откатиться на подтверждённую модель.
+        if !spec.model.is_empty() && Self::state_model(&state) != spec.model {
+            return Err(AdapterError::StartFailed("settings_not_applied"));
         }
         self.model = spec.model.clone();
         self.model_images = Self::images_of_model(state.get("model").unwrap_or(&Value::Null));
@@ -1033,6 +1044,11 @@ impl PiAdapter {
         } else {
             state
         };
+        // Повторный `get_state` без файла сессии — тоже финальное состояние:
+        // старт не объявляется успешным при чужой модели.
+        if !spec.model.is_empty() && Self::state_model(&state) != spec.model {
+            return Err(AdapterError::StartFailed("settings_not_applied"));
+        }
         let session =
             Self::session_of(&state).ok_or(AdapterError::StartFailed("pi_no_session_file"))?;
         if spec.native_conversation_id.is_some() {
@@ -1261,32 +1277,36 @@ impl PiAdapter {
                     json!({"provider": provider, "modelId": model_id}),
                 )
                 .await;
-            let reply = match applied {
-                Ok(reply) => reply,
+            match applied {
+                Ok(reply) => {
+                    let returned = Self::returned_model(&reply);
+                    let got = format!(
+                        "{}/{}",
+                        returned
+                            .get("provider")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        returned.get("id").and_then(Value::as_str).unwrap_or(""),
+                    );
+                    if got != model {
+                        return Err("settings_not_applied");
+                    }
+                    self.model = model.clone();
+                    self.model_images = Self::images_of_model(returned);
+                    if let Some(translator) = self.translator.as_mut() {
+                        translator.set_model(&model);
+                    }
+                }
                 // Живой реестр снят при старте процесса. Явно запрошенная модель,
                 // появившаяся в models.json позже, требует нового процесса.
+                // Успешный перезапуск уже сверил финальное состояние внутри
+                // запуска и записал подтверждённую модель в кэш: вторая
+                // проверка после `CliRestarted` оставила бы ложный кэш при
+                // несовпадении.
                 Err(rpc::RpcError::Refused(refusal)) if Self::model_missing(&refusal, &model) => {
                     self.restart_for_model(&model, &effort, group).await?;
-                    self.get_state().await.map_err(|_| "settings_not_applied")?
                 }
                 Err(_) => return Err("settings_not_applied"),
-            };
-            let returned = Self::returned_model(&reply);
-            let got = format!(
-                "{}/{}",
-                returned
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                returned.get("id").and_then(Value::as_str).unwrap_or(""),
-            );
-            if got != model {
-                return Err("settings_not_applied");
-            }
-            self.model = model.clone();
-            self.model_images = Self::images_of_model(returned);
-            if let Some(translator) = self.translator.as_mut() {
-                translator.set_model(&model);
             }
         }
         if !effort.is_empty() && (effort != self.effort || model_moved) {
