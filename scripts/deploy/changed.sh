@@ -98,6 +98,34 @@ release_build_needed() {
     release_lock_changed "$base"
 }
 
+# Пути, чьи быстрые проверки в scripts/check.sh нуждаются в настоящем Docker
+# (тест caddy образа web, `docker compose config`, сборка слоёв из scratch):
+# без него они молча пропускаются, поэтому diff по ним быстрый прогон в
+# контейнере не засчитывает, а направляет на локальную проверку с Docker.
+fast_docker_path() {
+    case "$1" in
+        docker/compose/* | scripts/compose/* | scripts/compose-e2e/* | cli/* | \
+            scripts/install-tools.sh | crates/canterlot-ctl/src/render.rs | \
+            crates/canterlot-ctl/tests/golden/*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# 0 — diff от BASE (плюс неотслеживаемое) затрагивает пути выше; 1 — не затрагивает.
+fast_docker_changed() {
+    local base=${1:-} path paths
+    [[ -n "$base" ]] || return 1
+    paths=$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u) \
+        || return 1
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        fast_docker_path "$path" && return 0
+    done <<<"$paths"
+    return 1
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     if deploy_tests_needed "$@"; then
         echo run

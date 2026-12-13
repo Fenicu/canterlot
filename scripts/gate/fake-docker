@@ -10,6 +10,8 @@
 #   FAKE_DOCKER_CREATE_RC  код `create`; не 0 — контейнер не создаётся;
 #   FAKE_DOCKER_RUN_RC     код контейнера у `run` и `start` (по умолчанию 0);
 #   FAKE_DOCKER_WRITE      контейнер кладёт state.tsv в смонтированный на /out каталог;
+#   FAKE_DOCKER_FAST_WRITE контейнер кладёт result.txt/check.log быстрого прогона
+#                          (head/base берутся из команды контейнера);
 #   FAKE_DOCKER_PIDFILE    `run` и `start` пишут pid и спят, `rm` их останавливает;
 #   FAKE_DOCKER_HOLD       `create` или `start`: на этом шаге контейнер появляется
 #                          (у `start` — запускается) только по разрешению из fifo
@@ -44,11 +46,13 @@ note_tmp() {
 # Из аргументов `run`/`create`: имя, каталог на /out и --rm.
 parse() {
     local prev="" arg
-    name="" out="" auto_rm=0
+    name="" out="" auto_rm=0 fast_head="" fast_base=""
     for arg in "$@"; do
         [[ "$prev" != --name ]] || name=$arg
         [[ "$arg" != *:/out ]] || out=${arg%:/out}
         [[ "$arg" != --rm ]] || auto_rm=1
+        [[ "$prev" != --head ]] || fast_head=$arg
+        [[ "$prev" != --base ]] || fast_base=$arg
         prev=$arg
     done
 }
@@ -60,7 +64,15 @@ wait_release() {
 
 # Тело контейнера: пишет результат в смонтированный на /out каталог и выходит.
 container_main() {
-    if [[ -n "${FAKE_DOCKER_WRITE:-}" && -n "$1" ]]; then
+    if [[ -n "${FAKE_DOCKER_FAST_WRITE:-}" && -n "$1" ]]; then
+        printf 'fake fast check log\n' >"$1/check.log"
+        {
+            printf 'head=%s\n' "$fast_head"
+            printf 'base=%s\n' "$fast_base"
+            printf 'exit=%s\n' "${FAKE_DOCKER_RUN_RC:-0}"
+            printf 'duration_s=1\n'
+        } >"$1/result.txt"
+    elif [[ -n "${FAKE_DOCKER_WRITE:-}" && -n "$1" ]]; then
         printf 'schema\t1\nsha\tfake\ncompleted\t1\n' >"$1/state.tsv"
         printf 'fake result\n' >"$1/result.txt"
     fi
@@ -92,7 +104,7 @@ case "${1:-}" in
         note_tmp "$@"
         parse "$@"
         [[ "${FAKE_DOCKER_CREATE_RC:-0}" == 0 ]] || exit "$FAKE_DOCKER_CREATE_RC"
-        printf 'out=%s\nauto_rm=%s\n' "$out" "$auto_rm" >"$state/spec.$name"
+        printf 'out=%s\nauto_rm=%s\nfast_head=%s\nfast_base=%s\n' "$out" "$auto_rm" "$fast_head" "$fast_base" >"$state/spec.$name"
         if [[ "${FAKE_DOCKER_HOLD:-}" == create ]]; then
             # Демон живёт отдельно от клиента: отмена запроса клиентом создание не отменяет.
             # shellcheck disable=SC2016 # раскрывается в процессе демона
@@ -129,6 +141,8 @@ case "${1:-}" in
         fi
         out=$(sed -n 's/^out=//p' "$containers/$name")
         auto_rm=$(sed -n 's/^auto_rm=//p' "$containers/$name")
+        fast_head=$(sed -n 's/^fast_head=//p' "$containers/$name")
+        fast_base=$(sed -n 's/^fast_base=//p' "$containers/$name")
         container_main "$out"
         ((!auto_rm)) || rm -f "$containers/$name"
         exit "${FAKE_DOCKER_RUN_RC:-0}"

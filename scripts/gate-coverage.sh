@@ -95,7 +95,9 @@ runner_gate=scripts/gate/runner-gate.sh
 in_container=scripts/gate/in-container.sh
 gate_remote=scripts/gate-remote.sh
 dockerfile=docker/gate/Dockerfile
-for f in "$runner_gate" "$in_container" "$gate_remote" "$dockerfile"; do
+fast_runner=scripts/gate/runner-fast.sh
+fast_job=scripts/gate/fast-job.sh
+for f in "$runner_gate" "$in_container" "$gate_remote" "$dockerfile" "$fast_runner" "$fast_job"; do
     [[ -f "$f" ]] || fail "нет $f"
 done
 container_code=$(uncommented "$in_container")
@@ -104,12 +106,18 @@ has "$container_code" -E 'bash scripts/gate\.sh --no-attest' \
     || fail 'in-container.sh не зовёт scripts/gate.sh --no-attest: контейнерный путь перестал совпадать с гейтом'
 has "$container_code" -E 'CANTERLOT_NO_LEASE=1' \
     || fail 'in-container.sh не отключает аренду: гейт в контейнере ждал бы воркер, которого там нет'
-# Шагов в контейнере по отдельности нет: каждый такой вызов был бы вторым списком.
-if has "$container_code" -E 'scripts/check(-web)?\.sh|npm (ci|run)|deploy/tests/run\.sh'; then
+# Быстрый путь делегирует ровно настоящий scripts/check.sh --fast --base <base>:
+# своего списка шагов в контейнере нет и там. Разрешённая ровно одна строка
+# вырезается перед запретом остальных вызовов шагов по отдельности.
+# shellcheck disable=SC2016 # ищем буквальный текст команд, а не их значения
+[[ $(grep -cF 'bash scripts/check.sh --fast --base "$fast_base"' <<<"$container_code") == 1 ]] \
+    || fail 'in-container.sh --fast не зовёт ровно один раз scripts/check.sh --fast --base'
+container_code_rest=$(grep -vE 'scripts/check\.sh --fast --base|phase(_done)? "scripts/check\.sh --fast"' <<<"$container_code" || true)
+if has "$container_code_rest" -E 'scripts/check(-web)?\.sh|npm (ci|run)|deploy/tests/run\.sh'; then
     fail 'in-container.sh вызывает шаги сам, а не через scripts/gate.sh: списки шагов могут разойтись'
 fi
 # Тестовые швы подменяют или пропускают шаги: в контейнерном пути их быть не должно.
-for f in "$in_container" "$runner_gate" "$gate_remote"; do
+for f in "$in_container" "$runner_gate" "$gate_remote" "$fast_runner" "$fast_job"; do
     if has "$(uncommented "$f")" -E 'CANTERLOT_GATE_(STEP_|DEPLOY_NEEDED|RELEASE_BUILD_NEEDED)'; then
         fail "$f задаёт тестовые швы CANTERLOT_GATE_*: шаги гейта были бы подменены или пропущены"
     fi
@@ -133,10 +141,34 @@ has "$runner_code" -F -- '"$in_container:/build/in-container.sh:ro"' \
 has "$code" -F 'scripts/gate/runner-gate.sh "$sha"' \
     || fail 'gate.sh --runner не запускает scripts/gate/runner-gate.sh на полном sha'
 
+# Быстрый прогон: задача job_run без env/labels на авторазмещении, раннер гоняет
+# тот же in-container.sh в fast-режиме и пишет только .fast-out без аттестации.
+fast_runner_code=$(uncommented "$fast_runner")
+fast_job_code=$(uncommented "$fast_job")
+has "$fast_runner_code" -F 'bash /build/in-container.sh' \
+    || fail 'runner-fast.sh не запускает in-container.sh'
+# shellcheck disable=SC2016 # ищем буквальный текст команд, а не их значения
+has "$fast_runner_code" -F -- '--fast --base "$base" --head "$sha"' \
+    || fail 'runner-fast.sh не передаёт контейнеру --fast --base/--head полными SHA'
+has "$fast_runner_code" -F '.fast-out' \
+    || fail 'runner-fast.sh не пишет результат в .fast-out'
+if has "$fast_runner_code" -F '.gate-out'; then
+    fail 'runner-fast.sh пишет в .gate-out: быстрый прогон не должен давать артефакты полного гейта'
+fi
+has "$fast_job_code" -F '"machine": "auto"' \
+    || fail 'fast-job.sh не ставит machine auto'
+has "$fast_job_code" -F '"placement": ["runner", "local"]' \
+    || fail 'fast-job.sh не ставит placement runner/local'
+has "$fast_job_code" -F '"lease": "gate"' \
+    || fail 'fast-job.sh не ставит lease gate'
+has "$fast_job_code" -F '"outputs": [".fast-out"]' \
+    || fail 'fast-job.sh не собирает .fast-out'
+
 printf 'Состав гейта:\n'
 printf '  версия, fmt, clippy, nextest, речь, эта сверка      %s\n' "$check"
 printf '  статические проверки, vitest, сборки, vitest.build  %s\n' "$web_check"
 printf '  --no-web снимает только веб-этап, Rust и речь целы: да\n'
 printf '  один npm ci, check.sh --all --no-web, профиль stress, наборы выката, check-web.sh: да\n'
 printf '  контейнерный путь (gate-remote.sh, runner-gate.sh) = scripts/gate.sh, наборы выката включены: да\n'
+printf '  быстрый путь (fast-job.sh, runner-fast.sh) = check.sh --fast в .fast-out без аттестации: да\n'
 printf 'Итог: состав гейта на месте\n'

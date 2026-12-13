@@ -4,6 +4,13 @@
 # со своей PostgreSQL на 127.0.0.1:55441.
 #
 #   scripts/gate/in-container.sh --src DIR --out DIR --sha SHA12
+#   scripts/gate/in-container.sh --src DIR --out DIR --sha SHA12 \
+#       --fast --base FULLBASE --head FULLHEAD
+#
+# Быстрый прогон (--fast, scripts/gate/runner-fast.sh) после того же общего
+# приготовления контейнера гоняет scripts/check.sh --fast --base <base> и
+# кладёт в DIR только check.log и result.txt с head/base/exit: без аттестации
+# и без шагов полного гейта по отдельности.
 #
 # Только внутри контейнера гейта: скрипт отказывает без метки CANTERLOT_GATE_CONTAINER=1,
 # которую ставят scripts/gate-remote.sh и scripts/gate/runner-gate.sh, и с непустым /tmp.
@@ -32,19 +39,40 @@ src=""
 out=""
 want_sha=""
 stress_flag=()
+fast=0
+fast_base=""
+fast_head=""
 while (($#)); do
     case "$1" in
         --src) src=${2:?--src требует каталог}; shift ;;
         --out) out=${2:?--out требует каталог}; shift ;;
         --sha) want_sha=${2:?--sha требует sha12}; shift ;;
         --stress) stress_flag=(--stress) ;;
-        *) echo "Использование: $0 --src DIR --out DIR --sha SHA12 [--stress]" >&2; exit 2 ;;
+        --fast) fast=1 ;;
+        --base) fast_base=${2:?--base требует полный sha}; shift ;;
+        --head) fast_head=${2:?--head требует полный sha}; shift ;;
+        *) echo "Использование: $0 --src DIR --out DIR --sha SHA12 [--stress] [--fast --base FULL --head FULL]" >&2; exit 2 ;;
     esac
     shift
 done
 [[ -n "$src" && -n "$out" && -n "$want_sha" ]] \
     || { echo "Использование: $0 --src DIR --out DIR --sha SHA12" >&2; exit 2; }
 [[ "$want_sha" =~ ^[0-9a-f]{12}$ ]] || { echo "FATAL: --sha не sha12: $want_sha" >&2; exit 1; }
+if ((fast)); then
+    if [[ -z "$fast_base" || -z "$fast_head" ]] || (( ${#stress_flag[@]} )); then
+        echo "Использование: $0 --fast требует --base FULL --head FULL без --stress" >&2
+        exit 2
+    fi
+    [[ "$fast_base" =~ ^[0-9a-f]{40}$ ]] \
+        || { echo "FATAL: --base не полный sha: $fast_base" >&2; exit 1; }
+    [[ "$fast_head" =~ ^[0-9a-f]{40}$ ]] \
+        || { echo "FATAL: --head не полный sha: $fast_head" >&2; exit 1; }
+    [[ "${fast_head:0:12}" == "$want_sha" ]] \
+        || { echo "FATAL: HEAD --head $fast_head не совпадает с --sha $want_sha" >&2; exit 1; }
+elif [[ -n "$fast_base" || -n "$fast_head" ]]; then
+    echo "Использование: --base и --head работают только вместе с --fast" >&2
+    exit 2
+fi
 [[ -d "$src" ]] || { echo "FATAL: нет каталога исходников $src" >&2; exit 1; }
 [[ -d "$out" ]] || { echo "FATAL: нет каталога вывода $out" >&2; exit 1; }
 [[ -z "$(ls -A "$out")" ]] || { echo "FATAL: каталог вывода $out не пуст" >&2; exit 1; }
@@ -58,6 +86,29 @@ done
 # Дерево с чужим HEAD гейт бы не заметил, поэтому sha проверяется до любой записи.
 [[ "$(git -C "$src" rev-parse --short=12 HEAD)" == "$want_sha" ]] \
     || { echo "FATAL: HEAD в $src не $want_sha" >&2; exit 1; }
+# Быстрый прогон сверяет полные SHA и чистоту до базы и шагов: рабочая копия
+# задачи обязана быть ровно head с предком base и непустым diff между ними.
+if ((fast)); then
+    full_head=$(git -C "$src" rev-parse HEAD) \
+        || { echo "FATAL: HEAD в $src не читается" >&2; exit 1; }
+    [[ "$full_head" == "$fast_head" ]] \
+        || { echo "FATAL: HEAD в $src $full_head не равен --head $fast_head" >&2; exit 1; }
+    git -C "$src" merge-base --is-ancestor "$fast_base" "$fast_head" \
+        || { echo "FATAL: base $fast_base не предок HEAD $fast_head" >&2; exit 1; }
+    [[ "$fast_base" != "$fast_head" ]] \
+        || { echo "FATAL: пустой diff: base равен head" >&2; exit 1; }
+    [[ -n "$(git -C "$src" diff --name-only "$fast_base" "$fast_head")" ]] \
+        || { echo "FATAL: пустой diff между base и head" >&2; exit 1; }
+    [[ -z "$(git -C "$src" status --porcelain)" ]] \
+        || { echo "FATAL: рабочая копия $src грязная" >&2; exit 1; }
+    # Третий слой отказа Docker-diff (были fast-job и раннер): в контейнере
+    # проверки образов без демона молча пропускаются, засчитывать нечего.
+    # shellcheck disable=SC1091 # путь к changed.sh задаётся рабочей копией в $src
+    if (cd "$src" && source scripts/deploy/changed.sh && fast_docker_changed "$fast_base"); then
+        echo "FATAL: diff затрагивает проверки образов, которым нужен настоящий Docker: выполните scripts/check.sh --fast --base $fast_base локально на машине с Docker" >&2
+        exit 1
+    fi
+fi
 # /tmp — свой tmpfs этого прогона: его монтируют gate-remote.sh и runner-gate.sh, и он
 # уходит вместе с контейнером. Скрипт его не чистит (прежняя чистка на общем /tmp снесла
 # бы файлы выката и сессий машины), а непустой /tmp — значит, контейнер получил чужой
@@ -163,6 +214,26 @@ chmod 0755 "$shim/docker"
 export PATH="$shim:$PATH"
 pg_isready -h 127.0.0.1 -p "$port" -U canterlot -d canterlot >/dev/null || die "pg_isready не видит базу"
 phase_done "PostgreSQL"
+
+# --- быстрый прогон: scripts/check.sh --fast ---
+# Тот же селектор diff, что у локального разработчика, — не копия: контейнер
+# гоняет настоящий scripts/check.sh с --base ровно базой задачи. Результат
+# пишется при любом коде: head/base/exit в result.txt и полный check.log.
+if ((fast)); then
+    phase "scripts/check.sh --fast"
+    g=0
+    (cd "$src" && CANTERLOT_NO_LEASE=1 bash scripts/check.sh --fast --base "$fast_base") >"$out/check.log" 2>&1 || g=$?
+    phase_done "scripts/check.sh --fast"
+    {
+        printf 'head=%s\n' "$fast_head"
+        printf 'base=%s\n' "$fast_base"
+        printf 'exit=%s\n' "$g"
+        printf 'duration_s=%s\n' $((SECONDS - started))
+    } >"$out/result.txt"
+    tail -n 80 "$out/check.log" || true
+    printf '\nfast %s base %s за %ds, код %s\n' "${fast_head:0:12}" "${fast_base:0:12}" $((SECONDS - started)) "$g"
+    exit "$g"
+fi
 
 # --- сам гейт: scripts/gate.sh ---
 # Шаги не перечисляются здесь заново: контейнер гоняет тот же scripts/gate.sh, что и VM
