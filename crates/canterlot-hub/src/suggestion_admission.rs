@@ -220,7 +220,7 @@ pub struct WindowReading {
 }
 
 /// Состояние квоты одной пары (провайдер, учётная запись) из хранилища хаба.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct QuotaState {
     pub provider: String,
     pub account: String,
@@ -253,7 +253,7 @@ impl From<LimitSettings> for AdmissionSettings {
 
 /// Вход чистого предиката. Все проверки владельца, процесса, модели, согласия,
 /// удержаний и одноразового разрешения уже сделал вызывающий под своими замками.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AdmissionInput<'a> {
     pub harness: SuggestionHarness,
     /// Подтверждённая модель хода; вызывающий сверил её с фактическим процессом.
@@ -275,7 +275,7 @@ pub struct AdmissionInput<'a> {
 
 /// Вход транзакционного помощника: квоту, пороги и исчерпание бесплатного уровня
 /// помощник читает сам из базы на том же соединении.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TxRequest<'a> {
     pub harness: SuggestionHarness,
     pub model: &'a str,
@@ -283,6 +283,52 @@ pub struct TxRequest<'a> {
     pub effective_account: &'a str,
     pub proof: Option<&'a ObservedProof>,
     pub now: DateTime<Utc>,
+}
+
+// Метки учётных записей в отладку открытым текстом не попадают.
+impl std::fmt::Debug for QuotaState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuotaState")
+            .field("provider", &self.provider)
+            .field("account", &"<redacted>")
+            .field("data_confidence", &self.data_confidence)
+            .field("five_hour", &self.five_hour)
+            .field("weekly", &self.weekly)
+            .field("monthly", &self.monthly)
+            .field("five_hour_absent_at", &self.five_hour_absent_at)
+            .field("weekly_reserve_active", &self.weekly_reserve_active)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AdmissionInput<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmissionInput")
+            .field("harness", &self.harness)
+            .field("model", &self.model)
+            .field("machine_id", &self.machine_id)
+            .field("effective_account", &"<redacted>")
+            .field("proof", &self.proof)
+            .field("quota", &self.quota)
+            .field("settings", &self.settings)
+            .field("free_tier_exhausted", &self.free_tier_exhausted)
+            .field("now", &self.now)
+            .field("fresh_for", &self.fresh_for)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for TxRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxRequest")
+            .field("harness", &self.harness)
+            .field("model", &self.model)
+            .field("machine_id", &self.machine_id)
+            .field("effective_account", &"<redacted>")
+            .field("proof", &self.proof)
+            .field("now", &self.now)
+            .finish()
+    }
 }
 
 /// Пропущенный в запрос режим после всех проверок.
@@ -703,7 +749,13 @@ pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
             }
             match *provider {
                 "codex" => match input.harness {
-                    SuggestionHarness::Codex => {}
+                    // Встроенный путь Codex — один неквалифицированный физический slug:
+                    // ни префикса провайдера со слешем, ни пробелов в нём быть не должно.
+                    SuggestionHarness::Codex => {
+                        if !single_segment(input.model) {
+                            return Err(Refusal::WrongModel);
+                        }
+                    }
                     SuggestionHarness::Pi => {
                         input
                             .model
