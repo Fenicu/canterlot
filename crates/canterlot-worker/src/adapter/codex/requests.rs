@@ -6,6 +6,7 @@ use super::super::{AdapterEvent, valid_decision};
 use super::rpc::{RpcClient, RpcId};
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
@@ -52,7 +53,7 @@ struct Pending {
     // Поколение процесса и отпечаток кадра: занятый id прежнего процесса уже не
     // блокирует новый, а повтор того же кадра отличим от чужого запроса с тем же id.
     generation: u64,
-    fingerprint: u64,
+    fingerprint: [u8; 32],
     // На этом типизированном id наблюдён конфликт: ответ сюда больше не доказуем.
     ambiguous: bool,
 }
@@ -64,7 +65,7 @@ struct Pending {
 struct Occupant {
     request_id: String,
     generation: u64,
-    fingerprint: u64,
+    fingerprint: [u8; 32],
     ambiguous: bool,
 }
 
@@ -117,6 +118,9 @@ pub struct Requests {
     diagnostics: Vec<AdapterEvent>,
     seen_unsupported: HashSet<String>,
     collision_diagnostics: usize,
+    // Исчерпание бронирований: новые id не принимаем до следующего поколения,
+    // даже если слот освободился, — отклонённый кадр ответом не воскрешаем.
+    capacity_latched: bool,
 }
 
 impl fmt::Debug for Requests {
@@ -177,70 +181,64 @@ fn request_id(item_id: &str, id: &RpcId) -> String {
     format!("{item_id}/{}", rpc_id_string(id))
 }
 
-// Отпечаток кадра для различения повтора и конфликта: только хэш, аргументы
-// никуда не пишутся. Кодировка однозначна: у каждого значения есть метка,
-// длина и терминатор, у массивов и объектов — счётчик элементов и закрывающий
-// маркер, поэтому разные деревья не дают одну последовательность байтов.
-// Ключи объектов сортируются, порядок полей повтора не важен.
-fn request_fingerprint(id: &RpcId, method: &str, params: &Value) -> u64 {
-    fn feed(hash: &mut u64, bytes: &[u8]) {
-        for byte in bytes {
-            *hash ^= u64::from(*byte);
-            *hash = hash.wrapping_mul(0x100_0000_01b3);
-        }
+// Отпечаток кадра для различения повтора и конфликта: дайджест SHA-256
+// однозначной кодировки, сами аргументы никуда не пишутся. Кодировка: у
+// каждого значения есть метка, длина и терминатор, у массивов и объектов —
+// счётчик элементов и закрывающий маркер, поэтому разные деревья не дают
+// одну последовательность байтов. Ключи объектов сортируются.
+fn request_fingerprint(id: &RpcId, method: &str, params: &Value) -> [u8; 32] {
+    fn feed_text(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out.push(b';');
     }
-    fn feed_text(hash: &mut u64, text: &str) {
-        feed(hash, &(text.len() as u64).to_le_bytes());
-        feed(hash, text.as_bytes());
-        feed(hash, b";");
-    }
-    fn feed_value(hash: &mut u64, value: &Value) {
+    fn feed_value(out: &mut Vec<u8>, value: &Value) {
         match value {
-            Value::Null => feed(hash, b"n;"),
-            Value::Bool(flag) => feed(hash, if *flag { b"t;" } else { b"f;" }),
+            Value::Null => out.extend_from_slice(b"n;"),
+            Value::Bool(flag) => out.extend_from_slice(if *flag { b"t;" } else { b"f;" }),
             Value::Number(number) => {
-                feed(hash, b"#");
-                feed_text(hash, &number.to_string());
+                out.push(b'#');
+                feed_text(out, &number.to_string());
             }
             Value::String(text) => {
-                feed(hash, b"s");
-                feed_text(hash, text);
+                out.push(b's');
+                feed_text(out, text);
             }
             Value::Array(items) => {
-                feed(hash, b"[");
-                feed(hash, &(items.len() as u64).to_le_bytes());
+                out.push(b'[');
+                out.extend_from_slice(&(items.len() as u64).to_le_bytes());
                 for item in items {
-                    feed_value(hash, item);
+                    feed_value(out, item);
                 }
-                feed(hash, b"];");
+                out.extend_from_slice(b"];");
             }
             Value::Object(map) => {
-                feed(hash, b"{");
-                feed(hash, &(map.len() as u64).to_le_bytes());
+                out.push(b'{');
+                out.extend_from_slice(&(map.len() as u64).to_le_bytes());
                 let mut keys: Vec<&String> = map.keys().collect();
                 keys.sort();
                 for key in keys {
-                    feed_text(hash, key);
-                    feed_value(hash, &map[key]);
+                    feed_text(out, key);
+                    feed_value(out, &map[key]);
                 }
-                feed(hash, b"};");
+                out.extend_from_slice(b"};");
             }
         }
     }
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    feed_text(&mut hash, method);
+    let mut encoded = Vec::new();
+    feed_text(&mut encoded, method);
     match id {
         RpcId::Int(number) => {
-            feed(&mut hash, b"i");
-            feed(&mut hash, &number.to_le_bytes());
+            encoded.push(b'i');
+            encoded.extend_from_slice(&number.to_le_bytes());
         }
         RpcId::Str(text) => {
-            feed(&mut hash, b"S");
-            feed_text(&mut hash, text);
+            encoded.push(b'S');
+            feed_text(&mut encoded, text);
         }
     }
-    feed_value(&mut hash, params);
-    hash
+    feed_value(&mut encoded, params);
+    Sha256::digest(&encoded).into()
 }
 
 enum Collision {
@@ -248,6 +246,8 @@ enum Collision {
     Duplicate,
     // Тот же id (или ключ карточки), но другой запрос: занятый запрос не трогаем.
     Conflict,
+    // Новому id места нет (или защёлка исчерпания уже стоит): дальше только отказ.
+    Capacity,
 }
 
 impl Requests {
@@ -256,6 +256,7 @@ impl Requests {
     pub fn next_generation(&mut self) {
         self.generation += 1;
         self.rpc_index.clear();
+        self.capacity_latched = false;
     }
 
     pub fn new() -> Self {
@@ -266,6 +267,7 @@ impl Requests {
             diagnostics: Vec::new(),
             seen_unsupported: HashSet::new(),
             collision_diagnostics: 0,
+            capacity_latched: false,
         }
     }
 
@@ -309,7 +311,7 @@ impl Requests {
     fn collision(
         &self,
         id: &RpcId,
-        fingerprint: u64,
+        fingerprint: [u8; 32],
         method: &str,
         params: &Value,
     ) -> Option<Collision> {
@@ -360,8 +362,8 @@ impl Requests {
         }) {
             return Some(Collision::Conflict);
         }
-        if self.rpc_index.len() >= MAX_RESERVATIONS {
-            return Some(Collision::Conflict);
+        if self.capacity_latched || self.rpc_index.len() >= MAX_RESERVATIONS {
+            return Some(Collision::Capacity);
         }
         None
     }
@@ -391,7 +393,7 @@ impl Requests {
 
     // Немедленный ответ (ошибка, отказ elicitation) тоже бронирует id до resolved:
     // до него сервер второй запрос на тот же id законно прислать не может.
-    fn reserve_immediate(&mut self, id: &RpcId, fingerprint: u64) {
+    fn reserve_immediate(&mut self, id: &RpcId, fingerprint: [u8; 32]) {
         self.rpc_index.insert(
             id.clone(),
             Occupant {
@@ -414,51 +416,80 @@ impl Requests {
         // Проверка до любых веток, включая немедленные ответы: ответ на занятый
         // id ушёл бы ожидающему запросу, а не этому.
         if let Some(collision) = self.collision(&id, fingerprint, method, params) {
+            if matches!(collision, Collision::Duplicate) {
+                return Intake::Dropped {
+                    close: None,
+                    conflict: false,
+                };
+            }
+            if matches!(collision, Collision::Capacity) {
+                self.capacity_latched = true;
+            }
             let mut close = None;
-            if matches!(collision, Collision::Conflict) {
-                // Чужой запрос на занятом типизированном id: получатель любого
-                // будущего ответа на этот id больше не доказуем. Живого владельца
-                // без ответа помечаем и просим адаптер закрыть его карточку;
-                // уже отвеченный не трогаем снаружи — исход честно неопределён.
-                if let Some(occupant) = self.rpc_index.get_mut(&id) {
-                    occupant.ambiguous = true;
-                    let request_id = occupant.request_id.clone();
-                    if let Some(pending) = self.pending.get_mut(&request_id)
-                        && pending.rpc_id == id
-                        && pending.generation == occupant.generation
-                    {
-                        if !pending.answered && !pending.ambiguous {
-                            close = Some(request_id);
-                        }
-                        pending.ambiguous = true;
+            // Чужой запрос на занятом типизированном id: получатель любого
+            // будущего ответа на этот id больше не доказуем. Живого владельца
+            // без ответа помечаем и просим адаптер закрыть его карточку;
+            // уже отвеченный не трогаем снаружи — исход честно неопределён.
+            if let Some(occupant) = self.rpc_index.get_mut(&id) {
+                occupant.ambiguous = true;
+                let request_id = occupant.request_id.clone();
+                if let Some(pending) = self.pending.get_mut(&request_id)
+                    && pending.rpc_id == id
+                    && pending.generation == occupant.generation
+                {
+                    if !pending.answered && !pending.ambiguous {
+                        close = Some(request_id);
                     }
-                } else if let Some(candidate) = self.candidate_request_id(&id, method, params)
-                    && let Some(pending) = self.pending.get_mut(&candidate)
+                    pending.ambiguous = true;
+                }
+            } else if matches!(collision, Collision::Conflict) {
+                // Бронирования на этом типизированном id нет: кадр отклонён по
+                // рендер-ключу (или ключу прежнего поколения). Бронируем сам id
+                // независимо — иначе следующий кадр на нём получил бы ответ
+                // не тому запросу. Первый владелец ключа при этом не страдает.
+                let candidate = self.candidate_request_id(&id, method, params);
+                let mut faulted = false;
+                if let Some(candidate) = &candidate
+                    && let Some(pending) = self.pending.get_mut(candidate)
                     && pending.rpc_id == id
                     && pending.generation == self.generation
                 {
                     if !pending.answered && !pending.ambiguous {
-                        close = Some(candidate);
+                        close = Some(candidate.clone());
                     }
                     pending.ambiguous = true;
+                    faulted = true;
                 }
-                if self.collision_diagnostics < MAX_COLLISION_DIAGNOSTICS {
-                    self.collision_diagnostics += 1;
-                    self.diagnostics.push(AdapterEvent::Diagnostic {
-                        kind: "rpc_id_collision",
-                        event_type: "conflicting_reuse".into(),
-                        required: false,
-                        field_names: Vec::new(),
-                    });
+                if self.rpc_index.len() < MAX_RESERVATIONS {
+                    self.rpc_index.insert(
+                        id.clone(),
+                        Occupant {
+                            request_id: candidate.unwrap_or_default(),
+                            generation: self.generation,
+                            fingerprint,
+                            ambiguous: faulted,
+                        },
+                    );
+                } else {
+                    self.capacity_latched = true;
                 }
-                return Intake::Dropped {
-                    close,
-                    conflict: true,
-                };
+            }
+            if self.collision_diagnostics < MAX_COLLISION_DIAGNOSTICS {
+                self.collision_diagnostics += 1;
+                self.diagnostics.push(AdapterEvent::Diagnostic {
+                    kind: "rpc_id_collision",
+                    event_type: if matches!(collision, Collision::Capacity) {
+                        "capacity_exhausted".into()
+                    } else {
+                        "conflicting_reuse".into()
+                    },
+                    required: false,
+                    field_names: Vec::new(),
+                });
             }
             return Intake::Dropped {
-                close: None,
-                conflict: false,
+                close,
+                conflict: true,
             };
         }
         match method {
