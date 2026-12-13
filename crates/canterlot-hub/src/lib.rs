@@ -94,6 +94,7 @@ pub mod snapshot;
 pub mod speed;
 pub mod subscription_registry;
 pub mod subscriptions;
+pub mod suggestion_consent;
 pub mod test_summary;
 pub mod tls;
 pub mod todos;
