@@ -62,6 +62,15 @@ impl App {
             .await
             .unwrap()
     }
+
+    async fn key_rows(&self, key: &str) -> i64 {
+        sqlx::query_scalar("select count(*) from idempotency_keys where owner_id = $1 and key = $2")
+            .bind(self.owner)
+            .bind(key)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
 }
 
 fn path(harness: &str) -> String {
@@ -97,6 +106,18 @@ async fn put(client: &TestClient, harness: &str, key: &str, body: Value) -> Test
         .await
 }
 
+/// Тело как есть: форма запроса проверяется до разбора полей.
+async fn put_raw(client: &TestClient, harness: &str, key: &str, body: &str) -> TestResponse {
+    client
+        .send_raw(
+            Method::PUT,
+            &path(harness),
+            Some(key),
+            body.as_bytes().to_vec(),
+        )
+        .await
+}
+
 fn code(response: &TestResponse) -> String {
     response.json::<Value>()["error"]["code"]
         .as_str()
@@ -114,6 +135,48 @@ async fn revision(pool: &PgPool, owner: Uuid, harness: &str) -> Option<(bool, i6
     .fetch_optional(pool)
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn only_objects_are_accepted_and_rejected_input_keeps_the_key_free() {
+    let pool = testkit::db().await;
+    let app = App::new(&pool).await;
+    // Позиционный массив разбирается в структуру теми же полями, будто это объект.
+    for (harness, key, body) in [
+        ("pi", "array-enabled", "[true, 0, 1]"),
+        ("codex", "array-disabled", "[false, 0, null]"),
+    ] {
+        let write = put_raw(&app.client, harness, key, body).await;
+        assert_eq!(write.status, 400, "{body}: {:?}", write.body);
+        assert_eq!(code(&write), "invalid_request");
+        assert_eq!(
+            revision(&pool, app.owner, harness).await,
+            None,
+            "{body} не должен создавать строку"
+        );
+        assert_eq!(
+            app.key_rows(key).await,
+            0,
+            "{body} не должен занимать ключ до проверки формы"
+        );
+        // Тот же ключ с правильным объектом проходит: отказ ключ не израсходовал.
+        let accepted = put(&app.client, harness, key, enable(0)).await;
+        assert_eq!(accepted.status, 200, "{body}: {:?}", accepted.body);
+        assert_eq!(accepted.json::<Value>()["revision"], 1);
+    }
+    // Повтор поля в объекте по-прежнему отклоняется и тоже не занимает ключ.
+    let duplicate = r#"{"enabled": false, "expected_revision": 0, "enabled": true}"#;
+    let write = put_raw(&app.client, "opencode", "duplicate-field", duplicate).await;
+    assert_eq!(write.status, 400, "{:?}", write.body);
+    assert_eq!(code(&write), "invalid_request");
+    assert_eq!(revision(&pool, app.owner, "opencode").await, None);
+    assert_eq!(app.key_rows("duplicate-field").await, 0);
+    let accepted = put(&app.client, "opencode", "duplicate-field", disable(0)).await;
+    assert_eq!(accepted.status, 200, "{:?}", accepted.body);
+    assert_eq!(
+        accepted.json::<Value>(),
+        consent("opencode", false, 1, None)
+    );
 }
 
 #[tokio::test]

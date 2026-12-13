@@ -59,7 +59,9 @@ impl SuggestionConsentView {
 }
 
 /// Закрытая форма изменения: неизвестные поля и приведение типов отклоняются.
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
+// Атрибут читает `ToSchema`: в схеме он даёт `additionalProperties: false`, как раньше.
+// Сам разбор идёт через ручной `Deserialize` ниже и закрывает форму внутренней структурой.
 #[serde(deny_unknown_fields)]
 pub struct SuggestionConsentBody {
     pub enabled: bool,
@@ -67,6 +69,52 @@ pub struct SuggestionConsentBody {
     pub expected_revision: i64,
     /// Подтверждение предупреждения о цене и полном контексте; обязательно при включении.
     pub notice_version: Option<i32>,
+}
+
+impl<'de> Deserialize<'de> for SuggestionConsentBody {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // `serde_json` разбирает структуру и из массива: позиционная пара значений обошла бы
+        // имена полей, хотя схема требует объект. Принимаем только объект, а закрытую форму и
+        // отказ на повтор поля оставляем внутренней структуре с `deny_unknown_fields`.
+        struct ObjectVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
+            type Value = SuggestionConsentBody;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("object with enabled and expected_revision")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    enabled: bool,
+                    expected_revision: i64,
+                    notice_version: Option<i32>,
+                }
+
+                let Fields {
+                    enabled,
+                    expected_revision,
+                    notice_version,
+                } = Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(SuggestionConsentBody {
+                    enabled,
+                    expected_revision,
+                    notice_version,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor)
+    }
 }
 
 /// Хеш повтора по запросу целиком: харнесс из пути входит вместе с телом, поэтому тот же
