@@ -1668,8 +1668,8 @@ impl CodexAdapter {
         let Some(proc) = self.proc.as_mut() else {
             return;
         };
-        let failed = take_and_write(&mut self.catalog_outbound, proc, |proc, line| {
-            proc.write_message(&line)
+        let failed = take_and_write(&mut self.catalog_outbound, proc, |proc, line| async move {
+            proc.write_message(&line).await
         })
         .await
         .is_err();
