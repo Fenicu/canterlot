@@ -23,7 +23,28 @@ message ControlToSupervisor {
     // Прежде здесь был `canterlot.worker.v1.GoalCommand`: поля 1–3 `GoalRequest`
     // совпадают с ним побайтно, поэтому старое сопровождение читает его как раньше.
     GoalRequest goal = 15;
+    // Защищённый запуск. Сейчас не поддерживается: сопровождение сообщение
+    // игнорирует, без запуска, подтверждения и распаковки в прежний конверт.
+    GuardedStart guarded_start = 16;
+    // Защищённый ввод. Сейчас не поддерживается: сопровождение сообщение
+    // игнорирует, без передачи, подтверждения и распаковки в прежний конверт.
+    GuardedInput guarded_input = 17;
   }
+}
+
+// Отдельный конверт защищённого запуска: исходная команда обязана остаться
+// защищённой; `grant_nonce` появится с будущим одноразовым грантом.
+message GuardedStart {
+  canterlot.worker.v1.Command command = 1;
+  bytes grant_nonce = 2;
+  StartCli start_cli = 3;
+}
+
+// Отдельный конверт защищённого ввода: исходная команда обязана остаться
+// защищённой; `grant_nonce` появится с будущим одноразовым грантом.
+message GuardedInput {
+  canterlot.worker.v1.Command command = 1;
+  bytes grant_nonce = 2;
 }
 
 message SupervisorToControl {

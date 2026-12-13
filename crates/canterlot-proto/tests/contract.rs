@@ -3611,8 +3611,6 @@ fn guarded_limits_cover_nested_text_instructions_meta_and_message() {
 
 #[test]
 fn guarded_debug_redacts_canaries_at_every_level() {
-    use canterlot_proto::limits::MAX_PRESET_TEXT_BYTES;
-    let _ = MAX_PRESET_TEXT_BYTES;
     use canterlot_proto::worker::ipc::{self, control_to_supervisor};
     use canterlot_proto::worker::v1::{GuardedInput, GuardedStart, Instructions};
     let child = "GUARDED_CHILD_CANARY";

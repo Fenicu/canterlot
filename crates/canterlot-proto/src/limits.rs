@@ -124,15 +124,30 @@ pub fn check_deliver_input(cmd: &Command) -> Result<(), LimitError> {
         });
     }
 
-    let Some(command::Kind::DeliverInput(input)) = &cmd.kind else {
-        if let Some(command::Kind::StartExecution(start)) = &cmd.kind
-            && let Some(instructions) = &start.instructions
-            && instructions.text.len() > MAX_PRESET_TEXT_BYTES
-        {
-            return Err(LimitError::InstructionsText {
-                actual: instructions.text.len(),
-            });
-        }
+    // Защищённые предложения проверяются по вложенным запускам и вводам, но
+    // по всей команде целиком: обёртка входит и в общий предел выше, и в
+    // мету ввода ниже. Копий на проверку не делается.
+    let start_instructions = match &cmd.kind {
+        Some(command::Kind::StartExecution(start)) => start.instructions.as_ref(),
+        Some(command::Kind::GuardedStart(guarded)) => guarded
+            .start
+            .as_ref()
+            .and_then(|start| start.instructions.as_ref()),
+        _ => None,
+    };
+    if let Some(instructions) = start_instructions
+        && instructions.text.len() > MAX_PRESET_TEXT_BYTES
+    {
+        return Err(LimitError::InstructionsText {
+            actual: instructions.text.len(),
+        });
+    }
+    let input = match &cmd.kind {
+        Some(command::Kind::DeliverInput(input)) => Some(input),
+        Some(command::Kind::GuardedInput(guarded)) => guarded.input.as_ref(),
+        _ => None,
+    };
+    let Some(input) = input else {
         return Ok(());
     };
     let text_bytes = input

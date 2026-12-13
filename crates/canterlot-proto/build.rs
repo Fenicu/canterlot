@@ -16,6 +16,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".canterlot.worker.ipc.v1.AgentCall",
             ".canterlot.worker.ipc.v1.AgentCallResult",
             ".canterlot.worker.ipc.v1.GoalRequest",
+            ".canterlot.worker.ipc.v1.GuardedStart",
+            ".canterlot.worker.ipc.v1.GuardedInput",
         ])
         .compile_protos(&["proto/canterlot/worker/v1/ipc.proto"], &["proto"])?;
     tonic_prost_build::configure()
@@ -101,6 +103,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".canterlot.worker.v1.OwnerJobSubmit",
             ".canterlot.worker.v1.OwnerJobFinished",
             ".canterlot.worker.v1.OpenCodeLoginState",
+            ".canterlot.worker.v1.NativeChildBinding",
+            ".canterlot.worker.v1.GuardedStart",
+            ".canterlot.worker.v1.GuardedInput",
         ])
         .build_server(true)
         .build_client(true)
