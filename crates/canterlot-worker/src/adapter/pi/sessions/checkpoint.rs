@@ -257,6 +257,16 @@ fn check_keys(
     Ok(())
 }
 
+/// Присутствующая фаза разбирается как строка: явный null не сливается
+/// с отсутствующим полем, а отклоняется ошибкой разбора.
+fn deserialize_present_phase<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    String::deserialize(deserializer).map(Some)
+}
+
 /// Строгая форма подписи текста Pi 1.10.0: только `v`, `id` и необязательная
 /// `phase`; derive отклоняет неизвестные и дублирующиеся поля.
 #[derive(serde::Deserialize)]
@@ -264,7 +274,7 @@ fn check_keys(
 struct TextSignatureV1 {
     v: u64,
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_phase")]
     phase: Option<String>,
 }
 
@@ -273,7 +283,9 @@ struct TextSignatureV1 {
 fn validate_text_signature(value: &Value) -> Result<(), CheckpointError> {
     use serde::Deserialize as _;
     let signature = value.as_str().ok_or(CheckpointError::NotTextOnly)?;
-    if signature.is_empty() || signature.len() > MAX_TEXT_SIGNATURE_BYTES {
+    // Энкодер пишет литеральный объект без пробелов: массив и ведущий
+    // пробел derive пропустил бы, но строгая форма их не предусматривает.
+    if !signature.starts_with('{') || signature.len() > MAX_TEXT_SIGNATURE_BYTES {
         return Err(CheckpointError::NotTextOnly);
     }
     let mut deserializer = serde_json::Deserializer::from_str(signature);
@@ -1836,6 +1848,12 @@ mod tests {
             // Подпись обязана быть строкой.
             json!(42),
             json!(null),
+            // Сериализованный массив derive принял бы за struct: нужен литерал-объект.
+            json!(json!([1, "msg_a", "final_answer"]).to_string()),
+            // Пробел перед объектом: энкодер пишет компактный JSON без него.
+            json!(format!(" {}", signature_v1("msg_a", Some("final_answer")))),
+            // Явный null вместо отсутствующей фазы — не та же форма.
+            json!(json!({"v": 1, "id": "msg_a", "phase": null}).to_string()),
         ];
         for signature in rejected {
             assert_eq!(
