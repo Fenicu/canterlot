@@ -1305,7 +1305,6 @@ mod tests {
 
     #[test]
     fn wrong_model_and_unsupported_paths_are_refused_without_inference() {
-        let codex_proof = subscription_proof("codex");
         let codex_state = quota("codex");
         // Pi без точного префикса подписочного провайдера.
         let mut pi_proof = subscription_proof("codex");
