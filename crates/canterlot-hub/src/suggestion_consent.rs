@@ -47,8 +47,13 @@ pub struct UnknownHarness;
 impl FromStr for Harness {
     type Err = UnknownHarness;
 
-    fn from_str(_value: &str) -> Result<Self, Self::Err> {
-        Err(UnknownHarness)
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "pi" => Ok(Harness::Pi),
+            "codex" => Ok(Harness::Codex),
+            "opencode" => Ok(Harness::Opencode),
+            _ => Err(UnknownHarness),
+        }
     }
 }
 
@@ -107,19 +112,120 @@ pub async fn read(
     owner_id: Uuid,
     harness: Harness,
 ) -> Result<Consent, sqlx::Error> {
-    let _ = (conn, owner_id, harness);
-    Ok(Consent::DISABLED)
+    let row: Option<(bool, i64, Option<i32>)> = sqlx::query_as(
+        "select enabled, revision, notice_version from suggestion_consent
+          where owner_id = $1 and harness = $2",
+    )
+    .bind(owner_id)
+    .bind(harness.as_str())
+    .fetch_optional(conn)
+    .await?;
+    Ok(
+        row.map_or(Consent::DISABLED, |(enabled, revision, notice_version)| {
+            Consent {
+                enabled,
+                revision,
+                notice_version,
+            }
+        }),
+    )
 }
 
 /// Изменение согласия под ожидаемой ревизией в транзакции вызывающего.
+///
+/// Строка берётся под `for update`, поэтому одновременные записи с одной ревизией
+/// выстраиваются в очередь: запись проходит ровно у одного, остальные получают
+/// [`ConsentError::Stale`]. Включение требует подтверждения действующего предупреждения;
+/// выключение строку не удаляет и подтверждённую версию не сбрасывает. Каждое успешное
+/// изменение, даже с тем же значением, увеличивает ревизию — будущая выдача разрешения
+/// сравнивает именно её и не может опереться на устаревшее согласие.
 pub async fn put_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     harness: Harness,
     put: PutConsent,
 ) -> Result<Consent, ConsentError> {
-    let _ = (conn, owner_id, harness, put);
-    Err(ConsentError::Stale)
+    if put.expected_revision < 0 {
+        return Err(ConsentError::InvalidExpectedRevision);
+    }
+    let notice_version = match (put.enabled, put.notice_version) {
+        (true, None) => return Err(ConsentError::NoticeRequired),
+        (true, Some(version)) => {
+            if version != SUPPORTED_NOTICE_VERSION {
+                return Err(ConsentError::UnknownNoticeVersion);
+            }
+            Some(SUPPORTED_NOTICE_VERSION)
+        }
+        (false, None) => None,
+        (false, Some(version)) => {
+            if version != SUPPORTED_NOTICE_VERSION {
+                return Err(ConsentError::UnknownNoticeVersion);
+            }
+            Some(SUPPORTED_NOTICE_VERSION)
+        }
+    };
+    let revision: Option<i64> = sqlx::query_scalar(
+        "select revision from suggestion_consent
+          where owner_id = $1 and harness = $2 for update",
+    )
+    .bind(owner_id)
+    .bind(harness.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(revision) = revision else {
+        if put.expected_revision != 0 {
+            return Err(ConsentError::Stale);
+        }
+        let row: Option<(bool, i64, Option<i32>)> = sqlx::query_as(
+            "insert into suggestion_consent
+                 (owner_id, harness, enabled, revision, notice_version)
+             values ($1, $2, $3, 1, $4)
+             on conflict (owner_id, harness) do nothing
+             returning enabled, revision, notice_version",
+        )
+        .bind(owner_id)
+        .bind(harness.as_str())
+        .bind(put.enabled)
+        .bind(notice_version)
+        .fetch_optional(&mut *conn)
+        .await?;
+        // Проигравший одновременную вставку не трогает чужую строку.
+        return row
+            .map(|(enabled, revision, notice_version)| Consent {
+                enabled,
+                revision,
+                notice_version,
+            })
+            .ok_or(ConsentError::Stale);
+    };
+    if revision != put.expected_revision {
+        return Err(ConsentError::Stale);
+    }
+    if revision == i64::MAX {
+        return Err(ConsentError::RevisionOverflow);
+    }
+    let row: Option<(bool, i64, Option<i32>)> = sqlx::query_as(
+        "update suggestion_consent
+            set enabled = $3,
+                notice_version = coalesce($4, notice_version),
+                revision = revision + 1,
+                updated_at = clock_timestamp()
+          where owner_id = $1 and harness = $2 and revision = $5
+          returning enabled, revision, notice_version",
+    )
+    .bind(owner_id)
+    .bind(harness.as_str())
+    .bind(put.enabled)
+    .bind(notice_version)
+    .bind(put.expected_revision)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.map(|(enabled, revision, notice_version)| Consent {
+        enabled,
+        revision,
+        notice_version,
+    })
+    .ok_or(ConsentError::Stale)
 }
 
 #[cfg(test)]
