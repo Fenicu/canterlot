@@ -2353,3 +2353,121 @@ mod fork_cut_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod context_progress_order_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn feed(adapter: &mut ClaudeCodeAdapter, frame: Value) {
+        adapter.feed(StdoutLine::Line(frame.to_string()));
+    }
+
+    fn drain(adapter: &mut ClaudeCodeAdapter) -> Vec<AdapterEvent> {
+        adapter.events.drain(..).collect()
+    }
+
+    fn progress_at(events: &[AdapterEvent], tokens: u64) -> Option<usize> {
+        events.iter().position(|event| {
+            matches!(event, AdapterEvent::ContextProgress { context_tokens, .. } if *context_tokens == tokens)
+        })
+    }
+
+    #[test]
+    fn buffered_tool_root_releases_new_model_progress_on_flush() {
+        let model_a = "claude-opus-5-5";
+        let model_b = "claude-opus-5-6";
+        let command_a = Uuid::parse_str("f9ec973c-53f4-4369-9109-786f38fcb361").unwrap();
+        let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        let mut adapter = ClaudeCodeAdapter::new(
+            ClaudeCodeConfig::default(),
+            PathBuf::from("/tmp/exec"),
+            Duration::from_secs(1),
+        );
+        // Ход A: главный текстовый блок издан сразу, ход закрыт итогом.
+        adapter.parser.set_input_command(command_a);
+        for frame in [
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_a","role":"assistant","model":model_a,"usage":{"input_tokens":1000}}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+            json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":[command_a.to_string()],"modelUsage":{model_a:{"contextWindow":200000}}}),
+        ] {
+            feed(&mut adapter, frame);
+        }
+        let a_events = drain(&mut adapter);
+        assert!(
+            a_events.iter().any(|event| matches!(
+                event,
+                AdapterEvent::BlockStarted { model, parent: None, .. } if model == model_a
+            )),
+            "A root block must be delivered: {a_events:?}"
+        );
+
+        // Ход B начинается с единственного вызова инструмента: адаптер держит его
+        // до результата, а замер 50 000 новой модели не должен его обогнать.
+        adapter.parser.set_input_command(command_b);
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_b","role":"assistant","model":model_b,"usage":{"input_tokens":50000}}}}),
+        );
+        assert!(
+            progress_at(&drain(&mut adapter), 50_000).is_none(),
+            "new-model progress must wait for its root block"
+        );
+        for frame in [
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_b","name":"Bash","input":{}}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+        ] {
+            feed(&mut adapter, frame);
+        }
+        let buffered = drain(&mut adapter);
+        assert!(
+            progress_at(&buffered, 50_000).is_none(),
+            "buffered tool root must not be overtaken by its progress: {buffered:?}"
+        );
+        assert!(
+            !buffered.iter().any(|event| matches!(
+                event,
+                AdapterEvent::BlockStarted { model, kind: BlockKind::ToolCall, .. } if model == model_b
+            )),
+            "a buffered tool call must not be forced out early: {buffered:?}"
+        );
+
+        // Результат инструмента сбрасывает вызов: порядок — корень, прогресс, результат.
+        feed(
+            &mut adapter,
+            json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_b","content":"ok"}]}}),
+        );
+        let flushed = drain(&mut adapter);
+        let root_at = flushed.iter().position(|event| {
+            matches!(event, AdapterEvent::BlockStarted {
+                kind: BlockKind::ToolCall,
+                parent: None,
+                model,
+                ..
+            } if model == model_b)
+        });
+        let root_at = root_at.expect("flushed B tool root");
+        let root_id = match &flushed[root_at] {
+            AdapterEvent::BlockStarted { block_id, .. } => *block_id,
+            _ => unreachable!(),
+        };
+        let progress = progress_at(&flushed, 50_000).expect("progress after the root flush");
+        let result_at = flushed
+            .iter()
+            .position(|event| {
+                matches!(event, AdapterEvent::BlockStarted {
+                    kind: BlockKind::ToolResult,
+                    parent: Some(parent),
+                    ..
+                } if *parent == root_id)
+            })
+            .expect("tool result of the B call");
+        assert!(
+            root_at < progress && progress < result_at,
+            "root, then progress, then tool result: {flushed:?}"
+        );
+    }
+}

@@ -2328,6 +2328,150 @@ fn live_context_progress_is_rate_limited() {
     );
 }
 
+fn progress_tokens(parsed: &[Parsed]) -> Vec<u64> {
+    parsed
+        .iter()
+        .filter_map(|p| match p {
+            Parsed::Event(AdapterEvent::ContextProgress {
+                context_tokens,
+                context_window_tokens: 0,
+            }) => Some(*context_tokens),
+            _ => None,
+        })
+        .collect()
+}
+
+fn root_block_index(parsed: &[Parsed], model: &str) -> Option<usize> {
+    parsed.iter().position(|p| {
+        matches!(p, Parsed::Event(AdapterEvent::BlockStarted {
+            parent: None,
+            agent,
+            model: block_model,
+            kind,
+            ..
+        }) if agent == "orchestrator"
+            && block_model == model
+            && !matches!(kind, BlockKind::ToolResult))
+    })
+}
+
+fn progress_index(parsed: &[Parsed], tokens: u64) -> Option<usize> {
+    parsed.iter().position(|p| {
+        matches!(p, Parsed::Event(AdapterEvent::ContextProgress {
+            context_tokens,
+            ..
+        }) if *context_tokens == tokens)
+    })
+}
+
+fn stream_text_turn(parser: &mut Parser, command: Uuid, model: &str, msg_id: &str, usage: u64) {
+    parser.set_input_command(command);
+    for frame in [
+        json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":msg_id,"role":"assistant","model":model,"usage":{"input_tokens":usage,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}),
+        json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}),
+        json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}}),
+        json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+        json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":[command.to_string()],"modelUsage":{model:{"contextWindow":200000}}}),
+    ] {
+        parser.feed(&frame.to_string());
+    }
+}
+
+#[test]
+fn context_progress_after_model_switch_waits_for_stream_root_block() {
+    let model_a = "claude-opus-5-5";
+    let model_b = "claude-opus-5-6";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    // Ход A: корневой блок модели A издан парой «старт — финал», ход закрыт.
+    let mut a_parsed = Vec::new();
+    parser.set_input_command(command_a);
+    for frame in [
+        json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_a","role":"assistant","model":model_a,"usage":{"input_tokens":1000}}}}),
+        json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}),
+        json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A"}}}),
+        json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+        json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":[command_a.to_string()],"modelUsage":{model_a:{"contextWindow":200000}}}),
+    ] {
+        a_parsed.extend(parser.feed(&frame.to_string()));
+    }
+    let a_root = root_block_index(&a_parsed, model_a).expect("A root block");
+    let a_block_id = match &a_parsed[a_root] {
+        Parsed::Event(AdapterEvent::BlockStarted { block_id, .. }) => *block_id,
+        _ => unreachable!(),
+    };
+    assert!(
+        a_parsed.iter().any(|p| matches!(
+            p,
+            Parsed::Event(AdapterEvent::BlockFinal { block_id, .. }) if *block_id == a_block_id
+        )),
+        "A root block must be finalised: {a_parsed:?}"
+    );
+    assert!(
+        a_parsed
+            .iter()
+            .any(|p| matches!(p, Parsed::Event(AdapterEvent::RunFinished { .. })))
+    );
+
+    // Ход B: `message_start` сразу называет 50 000. Прогресс ещё не отдан.
+    parser.set_input_command(command_b);
+    let mut b_parsed = parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_b","role":"assistant","model":model_b,"usage":{"input_tokens":50000}}}})
+            .to_string(),
+    );
+    assert_eq!(
+        progress_tokens(&b_parsed),
+        Vec::<u64>::new(),
+        "50k of the new model must not be delivered before its root block: {b_parsed:?}"
+    );
+    // Блок потомка не освобождает замер главного агента.
+    b_parsed.extend(parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":"toolu_child","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}})
+            .to_string(),
+    ));
+    assert_eq!(
+        progress_tokens(&b_parsed),
+        Vec::<u64>::new(),
+        "a subagent block must not release the main progress: {b_parsed:?}"
+    );
+    // Первый главный блок B освобождает замер сразу за собой.
+    b_parsed.extend(parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}})
+            .to_string(),
+    ));
+    let b_root = root_block_index(&b_parsed, model_b).expect("B root block");
+    assert_eq!(progress_tokens(&b_parsed), vec![50_000]);
+    let b_progress = progress_index(&b_parsed, 50_000).unwrap();
+    assert!(
+        b_root < b_progress,
+        "B root block must precede its progress: {b_parsed:?}"
+    );
+}
+
+#[test]
+fn context_progress_after_model_switch_waits_for_whole_root_block() {
+    let model_a = "claude-opus-5-5";
+    let model_b = "claude-opus-5-6";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    stream_text_turn(&mut parser, command_a, model_a, "msg_a", 1_000);
+
+    parser.set_input_command(command_b);
+    let b_parsed = parser.feed(
+        &json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":"msg_b","role":"assistant","model":model_b,"content":[{"type":"text","text":"B"}],"usage":{"input_tokens":50000}}})
+            .to_string(),
+    );
+    let b_root = root_block_index(&b_parsed, model_b).expect("whole B root block");
+    assert_eq!(progress_tokens(&b_parsed), vec![50_000]);
+    let b_progress = progress_index(&b_parsed, 50_000).unwrap();
+    assert!(
+        b_root < b_progress,
+        "whole B root block must precede its progress: {b_parsed:?}"
+    );
+}
+
 #[test]
 fn duplicate_compact_boundary_is_dropped_by_frame_identity() {
     let mut parser = Parser::new();
