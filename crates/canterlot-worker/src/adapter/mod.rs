@@ -1134,6 +1134,11 @@ impl SessionCatalogGuard {
     }
 }
 
+/// Абсолютный срок каталога от текущего момента.
+pub(crate) fn catalog_deadline_after(timeout: Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now() + timeout
+}
+
 /// Одна операция каталога исполнения: ответ приходит максимум один раз,
 /// опрос ручки не требует хода `next_event` и не ждёт CLI сам.
 pub struct SessionCatalogHandle {
@@ -1263,7 +1268,7 @@ mod catalog_handle_tests {
     #[test]
     fn ready_taken_after_its_absolute_deadline_is_busy() {
         let (mut handle, sender, _guard) =
-            SessionCatalogHandle::pending(tokio::time::Instant::now());
+            SessionCatalogHandle::pending(catalog_deadline_after(Duration::ZERO));
         sender.send(ready_reply()).unwrap();
         let reply = handle.try_take().expect("answered");
         assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
@@ -1273,7 +1278,7 @@ mod catalog_handle_tests {
 
     #[test]
     fn ready_before_its_deadline_passes_unchanged() {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
         let (mut handle, sender, _guard) = SessionCatalogHandle::pending(deadline);
         sender.send(ready_reply()).unwrap();
         let reply = handle.try_take().expect("answered");

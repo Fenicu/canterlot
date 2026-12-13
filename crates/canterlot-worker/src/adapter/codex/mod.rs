@@ -774,7 +774,7 @@ impl CodexAdapter {
                 SessionCatalogStatus::Unavailable,
             ));
         }
-        let deadline = Instant::now() + self.catalog_timeout;
+        let deadline = crate::adapter::catalog_deadline_after(self.catalog_timeout);
         let (handle, sender, guard) = SessionCatalogHandle::pending(deadline);
         let (id, message) = self.rpc.request(
             "skills/list",
@@ -3441,6 +3441,7 @@ impl Adapter for CodexAdapter {
 #[cfg(test)]
 mod catalog_revalidate_tests {
     use super::*;
+    use crate::adapter::catalog_deadline_after;
 
     fn request() -> RequestSessionCatalog {
         RequestSessionCatalog {
@@ -3488,7 +3489,7 @@ mod catalog_revalidate_tests {
 
     #[test]
     fn live_pending_passes_the_flush_boundary() {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
         let (mut adapter, mut handle) = adapter_with_pending(deadline);
         assert!(adapter.revalidate_catalog_outbound());
         assert!(adapter.catalog_outbound.is_some());
@@ -3498,7 +3499,8 @@ mod catalog_revalidate_tests {
 
     #[test]
     fn expired_pending_is_forgotten_at_the_flush_boundary() {
-        let (mut adapter, mut handle) = adapter_with_pending(Instant::now());
+        let (mut adapter, mut handle) =
+            adapter_with_pending(catalog_deadline_after(Duration::ZERO));
         assert!(!adapter.revalidate_catalog_outbound());
         assert!(adapter.catalog_outbound.is_none());
         assert!(adapter.catalog_pending.is_none());
@@ -3508,7 +3510,7 @@ mod catalog_revalidate_tests {
 
     #[test]
     fn dropped_handle_is_forgotten_at_the_flush_boundary() {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
         let (mut adapter, handle) = adapter_with_pending(deadline);
         drop(handle);
         assert!(!adapter.revalidate_catalog_outbound());
@@ -3519,7 +3521,7 @@ mod catalog_revalidate_tests {
 
     #[test]
     fn busy_adapter_blocks_the_flush_boundary() {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
         let (mut adapter, mut handle) = adapter_with_pending(deadline);
         adapter.pending_instructions = Some(PendingInstructions::new("synthetic"));
         assert!(!adapter.revalidate_catalog_outbound());
