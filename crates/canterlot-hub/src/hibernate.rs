@@ -154,10 +154,13 @@ struct Candidate {
 /// Ввод с неподтверждённым приёмом перестаёт держать усыпление только как
 /// завершённая история: сама неподтверждённая команда (вливание по
 /// `target_command_id` или прямая выдача) завершена с этим исходом на старом
-/// конечном исполнении того же разговора, никакой нынешней выдачи или
-/// вливания по этому вводу в пути нет, повторного противоречивого
-/// неподтверждения нет, а позже обычный ввод того же разговора с большим
-/// номером был принят агентом и его ход доказанно завершился обычным концом.
+/// конечном исполнении того же разговора, поколения команд совпадают с
+/// поколениями их исполнений, а у вливания исходная выдача осталась
+/// нетронутой удержанной командой без назначения и захвата. Никакой
+/// нынешней выдачи или вливания по этому вводу в пути нет, другого
+/// неподтверждения по этому вводу нет вовсе, а позже обычный ввод того же
+/// разговора с большим номером на том же или более позднем поколении был
+/// принят агентом и его ход доказанно завершился обычным концом.
 /// Живущее исполнение обязано быть новым поколением той же родной сессии.
 /// Состояние ввода при этом не меняется: правдивое `acceptance_unconfirmed`
 /// остаётся в истории, а пауза `unconfirmed_delivery` по-прежнему ветирует
@@ -181,6 +184,8 @@ const HISTORIC_UNCERTAINTY_SQL: &str = r#"exists(
                and later_c.last_status = 'accepted'
              join executions later_e on later_e.id = later_c.execution_id
                and later_e.conversation_id = i.conversation_id
+               and later_e.generation >= old_e.generation
+               and later_c.execution_generation = later_e.generation
                and later_e.native_conversation_id = old_e.native_conversation_id
              join runs r on r.input_command_id = later_c.id
                and r.execution_id = later_c.execution_id
@@ -194,10 +199,20 @@ const HISTORIC_UNCERTAINTY_SQL: &str = r#"exists(
                and uc.last_status = 'acceptance_undetermined'
                and uc.completed_at is not null
                and uc.execution_id is not null
+               and uc.execution_generation = old_e.generation
                and old_e.conversation_id = i.conversation_id
                and old_e.state in ('stopped','failed')
                and old_e.native_conversation_id is not null
                and case when uc.kind = 'steer_input' then uc.target_command_id else uc.id end = i.command_id
+               and (uc.kind <> 'steer_input'
+                    or exists(select 1 from commands held_d
+                              where held_d.id = i.command_id
+                                and held_d.conversation_id = i.conversation_id
+                                and held_d.kind = 'deliver_input'
+                                and held_d.delivery_state = 'held'
+                                and held_d.dispatch_attempt = 0
+                                and held_d.execution_id is null
+                                and held_d.dispatch_claimed_at is null))
                and not exists(select 1 from commands infl
                               where infl.conversation_id = i.conversation_id
                                 and infl.delivery_state <> 'completed'
@@ -219,14 +234,7 @@ const HISTORIC_UNCERTAINTY_SQL: &str = r#"exists(
                                 and other_uc.kind in ('deliver_input','steer_input')
                                 and case when other_uc.kind = 'steer_input'
                                          then other_uc.target_command_id else other_uc.id end = i.command_id
-                                and other_uc.last_status = 'acceptance_undetermined'
-                                and (other_uc.delivery_state <> 'completed'
-                                     or not exists(select 1 from executions oe
-                                                   where oe.id = other_uc.execution_id
-                                                     and oe.conversation_id = i.conversation_id
-                                                     and oe.state in ('stopped','failed')
-                                                     and oe.generation < live_e.generation
-                                                     and oe.native_conversation_id = old_e.native_conversation_id))))"#;
+                                and other_uc.last_status = 'acceptance_undetermined'))"#;
 
 /// Все сессии, которые по данным хаба достаточно долго доказательно простаивают.
 /// Простой отсчитывается от последнего признака работы: начала состояния `idle` и конца

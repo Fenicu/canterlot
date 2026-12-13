@@ -880,6 +880,29 @@ async fn historic_steer_uncertainty_with_a_later_completed_turn_hibernates_once_
             .await?;
     assert_eq!((later_state.as_str(), later_confirmed), ("accepted", true));
 
+    // Ранее отклонённое вливание того же ввода усыплению не мешает: оно не
+    // является вторым неподтверждённым получателем.
+    let old_generation: i64 = sqlx::query_scalar("select generation from executions where id=$1")
+        .bind(shape.old_execution_id)
+        .fetch_one(&pool)
+        .await?;
+    sqlx::query(
+        "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,
+                               kind,payload,target_command_id,delivery_state,last_status,
+                               dispatch_attempt,completed_at)
+         values($1,$2,$3,$4,$5,'steer_input',
+                jsonb_build_object('input_id',$6::text),$7,'completed','explicit_rejection',0,clock_timestamp())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(shape.seed.machine_id)
+    .bind(shape.seed.conversation_id)
+    .bind(shape.old_execution_id)
+    .bind(old_generation)
+    .bind(shape.uncertain_id.to_string())
+    .bind(shape.uncertain_deliver_command)
+    .execute(&pool)
+    .await?;
+
     assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 1);
     assert_eq!(
         hibernated_stop_count(&pool, shape.seed.conversation_id).await?,
@@ -892,8 +915,8 @@ async fn historic_steer_uncertainty_with_a_later_completed_turn_hibernates_once_
         "exactly one ordinary hibernation command"
     );
 
-    // Wake without replay: a new owner message resumes the same native session
-    // and is delivered once; the historic input is not touched.
+    // Пробуждение без повтора: новое сообщение владельца возобновляет ту же
+    // родную сессию и доставляется один раз; исторический ввод не тронут.
     let live = shape.live_run.as_ref().unwrap();
     Ingest::new(pool.clone())
         .apply_batch(
@@ -993,6 +1016,77 @@ async fn historic_uncertainty_is_not_relaxed_for_incomplete_or_active_shapes() -
 
     assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
     for shape in [&no_later, &current, &active, &paused] {
+        let mut conn = pool.acquire().await?;
+        assert!(
+            !hibernate::hibernate_in_tx(&mut conn, shape.seed.conversation_id).await?,
+            "locked recheck refuses conversation {}",
+            shape.seed.conversation_id
+        );
+        drop(conn);
+        assert_eq!(
+            hibernated_stop_count(&pool, shape.seed.conversation_id).await?,
+            0
+        );
+    }
+    Ok(())
+}
+
+/// Противоречия в самой исторической записи усыплению мешают: второе
+/// неподтверждение того же ввода, поколение команды не того исполнения или
+/// ожидание исходной выдачи вместо нетронутой удержанной. Ни выборка, ни
+/// перепроверка под замком такую сессию не усыпляют.
+#[tokio::test]
+async fn contradictory_historic_uncertainty_shapes_stay_blocked() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+
+    let duplicate = historic_shape(&pool, true, HistoricMode::Complete).await;
+    let old_generation: i64 = sqlx::query_scalar("select generation from executions where id=$1")
+        .bind(duplicate.old_execution_id)
+        .fetch_one(&pool)
+        .await?;
+    sqlx::query(
+        "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,
+                               kind,payload,target_command_id,delivery_state,last_status,
+                               dispatch_attempt,completed_at)
+         values($1,$2,$3,$4,$5,'steer_input',
+                jsonb_build_object('input_id',$6::text),$7,'completed','acceptance_undetermined',0,clock_timestamp()-interval '3 hours')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(duplicate.seed.machine_id)
+    .bind(duplicate.seed.conversation_id)
+    .bind(duplicate.old_execution_id)
+    .bind(old_generation)
+    .bind(duplicate.uncertain_id.to_string())
+    .bind(duplicate.uncertain_deliver_command)
+    .execute(&pool)
+    .await?;
+
+    let uc_generation = historic_shape(&pool, true, HistoricMode::Complete).await;
+    sqlx::query("update commands set execution_generation=execution_generation+9 where id=$1")
+        .bind(uc_generation.uncertain_command)
+        .execute(&pool)
+        .await?;
+
+    let later_generation = historic_shape(&pool, true, HistoricMode::Complete).await;
+    let later_command = command_of(&pool, later_generation.later_id.unwrap()).await;
+    sqlx::query("update commands set execution_generation=execution_generation+9 where id=$1")
+        .bind(later_command)
+        .execute(&pool)
+        .await?;
+
+    let pending_deliver = historic_shape(&pool, true, HistoricMode::Complete).await;
+    sqlx::query("update commands set delivery_state='pending' where id=$1")
+        .bind(pending_deliver.uncertain_deliver_command)
+        .execute(&pool)
+        .await?;
+
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
+    for shape in [
+        &duplicate,
+        &uc_generation,
+        &later_generation,
+        &pending_deliver,
+    ] {
         let mut conn = pool.acquire().await?;
         assert!(
             !hibernate::hibernate_in_tx(&mut conn, shape.seed.conversation_id).await?,
