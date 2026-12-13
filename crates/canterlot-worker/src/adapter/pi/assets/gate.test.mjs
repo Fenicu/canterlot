@@ -445,6 +445,7 @@ test("ask_user_select_and_input_titles_carry_the_nonce", async () => {
     ["input", "canterlot.question:nonce-1"],
   ]);
   assert.equal(notices[0].marker, "canterlot.question");
+  assert.equal(typeof notices[0].runtime, "string");
   assert.equal(notices[0].questions[0].id, "q0");
   assert.equal(notices[0].questions[1].id, "q1");
   assert.equal(notices[1].marker, "canterlot.answer");
@@ -621,6 +622,7 @@ test("a_valid_todo_list_is_sent_once_with_the_nonce", async () => {
   assert.equal(result.details.count, 3);
   assert.equal(notices.length, 1);
   assert.equal(notices[0].marker, "canterlot.todo");
+  assert.equal(typeof notices[0].runtime, "string");
   assert.equal(notices[0].nonce, "nonce-1");
   assert.equal(notices[0].toolName, "todo_write");
   assert.equal(notices[0].toolCallId, "call-todo");
@@ -777,6 +779,37 @@ async function stopSession(instance, ctx, reason = "fork") {
 function mcpStatuses(ctx) {
   return ctx.statuses.filter(([key]) => key === "canterlot-mcp");
 }
+
+test("runtime_status_carries_a_monotonic_instance_number", async () => {
+  writeControl(control());
+  const first = fakePi([]);
+  const firstGate = fakePi([]);
+  gateFirst(firstGate);
+  gate(first);
+  const firstCtx = context();
+  await startSession(firstGate, firstCtx);
+  await startSession(first, firstCtx);
+  await stopSession(firstGate, firstCtx);
+  await stopSession(first, firstCtx);
+  const second = fakePi([]);
+  const secondGate = fakePi([]);
+  gateFirst(secondGate);
+  gate(second);
+  const secondCtx = context();
+  await startSession(secondGate, secondCtx);
+  await startSession(second, secondCtx);
+
+  const status = (ctx) =>
+    ctx.statuses.find(([key]) => key === "canterlot-runtime")?.[1] ?? "";
+  const firstStatus = status(firstCtx);
+  const secondStatus = status(secondCtx);
+  const seqOf = (text) => Number(text.slice(text.lastIndexOf(":") + 1));
+  assert.equal(seqOf(secondStatus), seqOf(firstStatus) + 1);
+  assert.notEqual(
+    firstStatus.slice(0, firstStatus.lastIndexOf(":")),
+    secondStatus.slice(0, secondStatus.lastIndexOf(":")),
+  );
+});
 
 test("mcp_readiness_timer_is_cancelled_at_session_shutdown", async () => {
   writeControl(control());

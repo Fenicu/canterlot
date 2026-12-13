@@ -493,14 +493,14 @@ fn gate_notice_message(tool_call_id: &str, runtime: &str, dialog_id: &str) -> St
     .to_string()
 }
 
-fn prompt_step(runtime: &str, dialog_id: &str, answer: bool) -> String {
+fn prompt_step(runtime: &str, seq: u64, dialog_id: &str, answer: bool, stale: bool) -> String {
     let message = gate_notice_message("call_1", runtime, dialog_id);
     let mut frames = vec![
         json!({"type": "response", "command": "prompt", "success": true,
                "data": {"disposition": "started"}}),
         json!({"type": "extension_ui_request", "id": format!("runtime-{runtime}"),
                "method": "setStatus", "statusKey": "canterlot-runtime",
-               "statusText": runtime}),
+               "statusText": format!("{runtime}:{seq}")}),
         json!({"type": "agent_start"}),
         json!({"type": "tool_execution_start", "toolCallId": "call_1",
                "toolName": "bash", "args": {"command": "printf GATED"}}),
@@ -534,6 +534,9 @@ fn decision_step(runtime: &str, dialog_id: &str) -> String {
                    "allowed": true,
                }).to_string(),
                "notifyType": "info"}),
+        json!({"type": "tool_execution_end", "toolCallId": "call_1",
+               "toolName": "bash",
+               "result": {"content": [], "details": {}}, "isError": false}),
         json!({"type": "agent_settled", "aborted": false}),
     ]
     .iter()
@@ -547,9 +550,9 @@ async fn a_new_runtime_closes_the_old_request_and_reopens_a_reused_call_id() {
     let script = format!(
         "> {}\n{}\n> {}\n{}\n> {}\n{}\n",
         json!({"id": "c0", "type": "prompt", "message": "first"}),
-        prompt_step("runtime-test", "dialog-1", false),
+        prompt_step("runtime-test", 1, "dialog-1", false, false),
         json!({"id": "c1", "type": "prompt", "message": "second"}),
-        prompt_step("runtime-test-2", "dialog-2", true),
+        prompt_step("runtime-test-2", 2, "dialog-2", true, true),
         json!({"type": "extension_ui_response", "id": "ui-dialog-2", "confirmed": true}),
         decision_step("runtime-test-2", "dialog-2"),
     );
@@ -600,8 +603,14 @@ async fn a_new_runtime_closes_the_old_request_and_reopens_a_reused_call_id() {
         decide(&mut bench, &reopened, allow()).await,
         DecisionOutcome::Applied(_)
     ));
-    let (end, _) = bench.until_finished().await;
+    let (end, events) = bench.until_finished().await;
     assert_eq!(end, RunEnd::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::TodoUpdated { .. })),
+        "a stale todo notice reached the translator: {events:?}"
+    );
     bench.close().await;
 }
 

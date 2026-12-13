@@ -534,6 +534,7 @@ struct PendingAsk {
     tool_call_id: String,
     ui_id: Option<String>,
     dialog_id: Option<String>,
+    generation: u64,
     answered: bool,
     expected_allowed: Option<bool>,
 }
@@ -646,6 +647,16 @@ impl Gate {
         &self.runtime
     }
 
+    /// Кадр принадлежит уже привязанному экземпляру. До первой привязки
+    /// принимаются и кадры старой версии гейта без runtime; после неё пустой
+    /// runtime — это запоздавший кадр прежнего экземпляра, а не доказательство.
+    pub fn belongs(&self, runtime: &str) -> bool {
+        if self.runtime.is_empty() {
+            return true;
+        }
+        !runtime.is_empty() && self.runtime == runtime
+    }
+
     /// Смена экземпляра расширения: старые карточки и подтверждения больше не
     /// действуют, хотя nonce и поколение политики те же. Возвращает закрытые id.
     pub fn observe_runtime(&mut self, runtime: &str) -> Vec<String> {
@@ -670,13 +681,13 @@ impl Gate {
     /// Кадр принадлежит текущему экземпляру. Пустой runtime — кадр старой
     /// версии гейта; такой не доказывает чужого происхождения.
     fn accepts(&mut self, runtime: &str) -> bool {
-        if runtime.is_empty() {
+        if self.runtime.is_empty() {
+            if !runtime.is_empty() {
+                self.runtime = runtime.to_owned();
+            }
             return true;
         }
-        if self.runtime.is_empty() {
-            self.runtime = runtime.to_owned();
-        }
-        self.runtime == runtime
+        !runtime.is_empty() && self.runtime == runtime
     }
 
     /// Есть открытое подтверждение или вопрос: вливать в ход сейчас нельзя.
@@ -714,6 +725,7 @@ impl Gate {
                         tool_call_id: notice.tool_call_id.clone(),
                         ui_id: None,
                         dialog_id: None,
+                        generation: notice.generation,
                         answered: false,
                         expected_allowed: None,
                     },
@@ -917,6 +929,13 @@ impl Gate {
         };
         if !pending.answered {
             return AckOutcome::Ignored;
+        }
+        if ack.generation < pending.generation {
+            self.mismatches.insert(
+                ack.tool_call_id,
+                "decision acknowledgement is older than the request".into(),
+            );
+            return AckOutcome::Mismatch;
         }
         if ack.dialog_id != dialog_id || ack.allowed != expected {
             self.mismatches.insert(
@@ -1760,5 +1779,57 @@ mod tests {
         old_answer.runtime = "runtime-2".into();
         gate.on_question_answer(old_answer);
         assert!(gate.answer_acks.contains_key("call_q"));
+    }
+    #[test]
+    fn a_frame_without_runtime_is_rejected_after_binding() {
+        let mut gate = Gate::new(NONCE, RunMode::Ask, 3);
+        gate.observe_runtime("runtime-1");
+        assert!(gate.belongs("runtime-1"));
+        assert!(!gate.belongs(""));
+        assert!(!gate.belongs("runtime-2"));
+
+        let mut notice = ask_notice("call_1");
+        notice.runtime.clear();
+        assert_eq!(gate.on_notice(&notice), NoticeAction::Ignore);
+        let mut ack = DecisionAck {
+            tool_call_id: "call_1".into(),
+            allowed: true,
+            generation: 3,
+            dialog_id: "dialog-1".into(),
+            runtime: String::new(),
+        };
+        assert_eq!(gate.on_decision(ack.clone()), AckOutcome::Ignored);
+        ack.runtime = "runtime-1".into();
+        assert_eq!(gate.on_decision(ack), AckOutcome::Ignored);
+    }
+
+    #[test]
+    fn an_ack_older_than_the_request_is_a_mismatch_and_a_newer_one_is_accepted() {
+        let mut gate = Gate::new(NONCE, RunMode::Ask, 3);
+        let NoticeAction::Open(request_id) = gate.on_notice(&ask_notice("call_1")) else {
+            panic!("request must open");
+        };
+        let _ = gate.on_confirm("call_1", "ui-1", &ask_notice("call_1"));
+        gate.mark_answered(&request_id, true);
+
+        let stale = DecisionAck {
+            tool_call_id: "call_1".into(),
+            allowed: true,
+            generation: 2,
+            dialog_id: "dialog-1".into(),
+            runtime: "runtime-1".into(),
+        };
+        assert_eq!(gate.on_decision(stale), AckOutcome::Mismatch);
+        assert!(!gate.take_ack("call_1", "dialog-1", true));
+
+        let broadened = DecisionAck {
+            tool_call_id: "call_1".into(),
+            allowed: true,
+            generation: 4,
+            dialog_id: "dialog-1".into(),
+            runtime: "runtime-1".into(),
+        };
+        assert_eq!(gate.on_decision(broadened), AckOutcome::Matched);
+        assert!(gate.take_ack("call_1", "dialog-1", true));
     }
 }

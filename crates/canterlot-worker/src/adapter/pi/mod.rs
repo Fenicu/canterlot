@@ -142,6 +142,8 @@ pub struct PiAdapter {
     mcp_allowed: Vec<String>,
     /// Что гейт увидел в `pi.getAllTools()`: доказательство готовности canterlot.
     mcp_namespaces: Option<Vec<String>>,
+    /// Номер последнего принятого экземпляра расширения в этом процессе.
+    runtime_seq: u64,
     /// Вызовы `canterlot_limits`, чей ответ ждёт замена местным снимком.
     limits_calls: HashMap<Uuid, String>,
     /// Конец хода ждёт статистику контекста; переживает отмену `next_event`.
@@ -191,6 +193,7 @@ impl PiAdapter {
             isolated: false,
             mcp_allowed: Vec::new(),
             mcp_namespaces: None,
+            runtime_seq: 0,
             limits_calls: HashMap::new(),
             finishing: None,
             stats_seq: 0,
@@ -357,6 +360,12 @@ impl PiAdapter {
         reply.get("model").unwrap_or(reply)
     }
 
+    /// Перезапуск обязан продолжить именно ту запись, которую собирался:
+    /// другой файл — это другая история, а не успешный resume.
+    fn same_native_session(started: &Started, intended: &str) -> bool {
+        started.native_conversation_id == intended
+    }
+
     async fn request(&mut self, kind: &str, body: Value) -> Result<Value, rpc::RpcError> {
         let proc = self.proc.as_mut().ok_or(rpc::RpcError::Closed)?;
         proc.channel().request(kind, body, self.deadline).await
@@ -410,8 +419,10 @@ impl PiAdapter {
                     .get("statusText")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if key == RUNTIME_STATUS_KEY && !text.is_empty() {
-                    self.observe_runtime(text);
+                if key == RUNTIME_STATUS_KEY {
+                    if let Some((runtime, seq)) = Self::runtime_status(&frame) {
+                        self.observe_runtime(runtime, seq);
+                    }
                     continue;
                 }
                 if let Some(namespaces) = Self::parse_mcp_status(&frame, nonce) {
@@ -504,23 +515,31 @@ impl PiAdapter {
         Ok(state)
     }
 
-    /// Статус экземпляра рантайма расширения из кадра `setStatus`.
-    fn runtime_status(frame: &Value) -> Option<&str> {
+    /// Статус экземпляра рантайма расширения: `<id>:<номер>`. Номер растёт в
+    /// пределах процесса, поэтому запоздавший статус прежнего экземпляра
+    /// отличим от нового.
+    fn runtime_status(frame: &Value) -> Option<(&str, u64)> {
         if frame.get("type").and_then(Value::as_str) != Some("extension_ui_request")
             || frame.get("method").and_then(Value::as_str) != Some("setStatus")
             || frame.get("statusKey").and_then(Value::as_str) != Some(RUNTIME_STATUS_KEY)
         {
             return None;
         }
-        frame
+        let (runtime, seq) = frame
             .get("statusText")
-            .and_then(Value::as_str)
-            .filter(|runtime| !runtime.is_empty())
+            .and_then(Value::as_str)?
+            .rsplit_once(':')?;
+        let seq = seq.parse::<u64>().ok()?;
+        (!runtime.is_empty()).then_some((runtime, seq))
     }
 
     /// Новый экземпляр расширения: закрыть карточки прежнего. Его подтверждения
     /// гейт больше не принимает, хотя nonce и поколение те же.
-    fn observe_runtime(&mut self, runtime: &str) {
+    fn observe_runtime(&mut self, runtime: &str, seq: u64) {
+        if seq <= self.runtime_seq {
+            return;
+        }
+        self.runtime_seq = seq;
         for request_id in self.gate.observe_runtime(runtime) {
             self.events.push_back(AdapterEvent::RequestClosed {
                 request_id,
@@ -599,8 +618,8 @@ impl PiAdapter {
             let Some(frame) = frame else {
                 break;
             };
-            if let Some(runtime) = Self::runtime_status(&frame) {
-                self.observe_runtime(runtime);
+            if let Some((runtime, seq)) = Self::runtime_status(&frame) {
+                self.observe_runtime(runtime, seq);
                 continue;
             }
             if let Some(namespaces) = Self::parse_mcp_status(&frame, nonce) {
@@ -953,6 +972,7 @@ impl PiAdapter {
         }
         self.translator = None;
         self.pending_frames.clear();
+        self.runtime_seq = 0;
         self.exited = false;
     }
 
@@ -975,7 +995,7 @@ impl PiAdapter {
             .as_ref()
             .map(|translator| translator.session().to_owned())
             .ok_or("instructions_change_failed")?;
-        spec.native_conversation_id = Some(session);
+        spec.native_conversation_id = Some(session.clone());
         spec.instructions = next;
         spec.model = change.model.clone().unwrap_or_else(|| self.model.clone());
         spec.effort = change.effort.clone().unwrap_or_else(|| self.effort.clone());
@@ -988,26 +1008,26 @@ impl PiAdapter {
 
         self.stop_for_restart().await;
         match self.spawn_process(&spec, group).await {
-            Ok(started) => {
+            Ok(started) if Self::same_native_session(&started, &session) => {
                 self.events.push_back(AdapterEvent::CliRestarted {
                     cli_pid: started.cli_pid,
                     cli_start_ticks: started.cli_start_ticks,
                 });
                 Ok(())
             }
-            Err(_) => {
+            Ok(_) | Err(_) => {
                 self.stop_for_restart().await;
                 let mut fallback = spec;
                 fallback.instructions = previous;
                 match self.spawn_process(&fallback, group).await {
-                    Ok(started) => {
+                    Ok(started) if Self::same_native_session(&started, &session) => {
                         self.events.push_back(AdapterEvent::CliRestarted {
                             cli_pid: started.cli_pid,
                             cli_start_ticks: started.cli_start_ticks,
                         });
                         Err("instructions_change_failed")
                     }
-                    Err(_) => {
+                    Ok(_) | Err(_) => {
                         self.stop_for_restart().await;
                         self.exited = true;
                         self.diagnostic("restart_failed", true);
@@ -1028,12 +1048,19 @@ impl PiAdapter {
         effort: &str,
         group: &dyn Containment,
     ) -> Result<(), &'static str> {
-        let previous = self.spec.clone().ok_or("settings_not_applied")?;
+        let mut previous = self.spec.clone().ok_or("settings_not_applied")?;
         let session = self
             .translator
             .as_ref()
             .map(|translator| translator.session().to_owned())
             .ok_or("settings_not_applied")?;
+        // Запасной запуск возвращает последнюю подтверждённую модель и уровень,
+        // а не снимок `spec` на момент старта процесса: обычный `set_model`
+        // меняет модель без перезапуска и `spec` остаётся прежним.
+        previous.native_conversation_id = Some(session.clone());
+        previous.model = self.model.clone();
+        previous.effort = self.effort.clone();
+        previous.permission_mode = self.mode.as_str().to_owned();
         let state = self.get_state().await.map_err(|_| "settings_not_applied")?;
         let idle = state.get("isStreaming").and_then(Value::as_bool) == Some(false)
             && state.get("isCompacting").and_then(Value::as_bool) == Some(false)
@@ -1047,33 +1074,30 @@ impl PiAdapter {
         }
 
         let mut next = previous.clone();
-        next.native_conversation_id = Some(session.clone());
         next.model = model.to_owned();
         next.effort = effort.to_owned();
         next.permission_mode = self.mode.as_str().to_owned();
 
         self.stop_for_restart().await;
         match self.spawn_process(&next, group).await {
-            Ok(started) => {
+            Ok(started) if Self::same_native_session(&started, &session) => {
                 self.events.push_back(AdapterEvent::CliRestarted {
                     cli_pid: started.cli_pid,
                     cli_start_ticks: started.cli_start_ticks,
                 });
                 Ok(())
             }
-            Err(_) => {
+            Ok(_) | Err(_) => {
                 self.stop_for_restart().await;
-                let mut fallback = previous;
-                fallback.native_conversation_id = Some(session);
-                match self.spawn_process(&fallback, group).await {
-                    Ok(started) => {
+                match self.spawn_process(&previous, group).await {
+                    Ok(started) if Self::same_native_session(&started, &session) => {
                         self.events.push_back(AdapterEvent::CliRestarted {
                             cli_pid: started.cli_pid,
                             cli_start_ticks: started.cli_start_ticks,
                         });
                         Err("settings_not_applied")
                     }
-                    Err(_) => {
+                    Ok(_) | Err(_) => {
                         self.stop_for_restart().await;
                         self.exited = true;
                         self.diagnostic("restart_failed", true);
@@ -1400,13 +1424,16 @@ impl PiAdapter {
             return;
         }
         if kind == Some("extension_ui_request") {
-            if let Some(runtime) = Self::runtime_status(&frame) {
-                self.observe_runtime(runtime);
+            if let Some((runtime, seq)) = Self::runtime_status(&frame) {
+                self.observe_runtime(runtime, seq);
                 return;
             }
             let nonce = self.gate.nonce().to_owned();
             match gate::classify(&frame, &nonce) {
                 UiFrame::Notice(notice) => {
+                    if !self.gate.belongs(&notice.runtime) {
+                        return;
+                    }
                     let events = match self.translator.as_mut() {
                         Some(translator) => translator.on_gate_notice(&notice),
                         None => Vec::new(),
@@ -1429,6 +1456,9 @@ impl PiAdapter {
                     return;
                 }
                 UiFrame::Decision(ack) => {
+                    if !self.gate.belongs(&ack.runtime) {
+                        return;
+                    }
                     if let Some(translator) = self.translator.as_mut() {
                         translator.on_gate_decision(&ack);
                     }
@@ -1492,6 +1522,9 @@ impl PiAdapter {
                     return;
                 }
                 UiFrame::Todo(notice) => {
+                    if !self.gate.belongs(&notice.runtime) {
+                        return;
+                    }
                     // Список ждёт успешного конца вызова: уведомление само ничего не шлёт.
                     // После начала прерывания новый список не принимается.
                     if !self.aborting.load(Ordering::Relaxed)
@@ -1762,8 +1795,8 @@ impl PiAdapter {
         if frame.get("type").and_then(Value::as_str) != Some("extension_ui_request") {
             return false;
         }
-        if let Some(runtime) = Self::runtime_status(frame) {
-            self.observe_runtime(runtime);
+        if let Some((runtime, seq)) = Self::runtime_status(frame) {
+            self.observe_runtime(runtime, seq);
             return true;
         }
         let nonce = self.gate.nonce().to_owned();
@@ -2521,5 +2554,42 @@ mod tests {
         ));
         assert!(!PiAdapter::model_missing("401 invalid api key", "mock/y"));
         assert!(!PiAdapter::model_missing("", "mock/y"));
+    }
+
+    #[test]
+    fn a_restart_must_continue_the_intended_session_file() {
+        let started = Started {
+            native_conversation_id: "/sessions/a.jsonl".into(),
+            cli_pid: 1,
+            cli_start_ticks: 1,
+            fresh_fork: false,
+        };
+        assert!(PiAdapter::same_native_session(
+            &started,
+            "/sessions/a.jsonl"
+        ));
+        assert!(!PiAdapter::same_native_session(
+            &started,
+            "/sessions/b.jsonl"
+        ));
+    }
+
+    #[test]
+    fn a_runtime_status_needs_an_instance_and_a_sequence() {
+        let frame = |text: &str| {
+            json!({
+                "type": "extension_ui_request",
+                "method": "setStatus",
+                "statusKey": RUNTIME_STATUS_KEY,
+                "statusText": text,
+            })
+        };
+        assert_eq!(
+            PiAdapter::runtime_status(&frame("runtime-1:7")),
+            Some(("runtime-1", 7))
+        );
+        for text in ["runtime-1", "runtime-1:", ":7", "runtime-1:no", ""] {
+            assert_eq!(PiAdapter::runtime_status(&frame(text)), None, "{text}");
+        }
     }
 }

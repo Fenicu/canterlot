@@ -246,6 +246,9 @@ impl Fake {
                 return;
             }
             value["nonce"] = json!(self.nonce);
+            if value.get("runtime").is_none() {
+                value["runtime"] = json!(TEST_RUNTIME);
+            }
             *message = json!(value.to_string());
         };
         match method {
@@ -635,7 +638,7 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         "id": Uuid::now_v7().to_string(),
         "method": "setStatus",
         "statusKey": "canterlot-runtime",
-        "statusText": TEST_RUNTIME,
+        "statusText": format!("{TEST_RUNTIME}:1"),
     }))
     .await;
     fake.send(json!({

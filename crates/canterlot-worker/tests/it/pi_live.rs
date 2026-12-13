@@ -2380,6 +2380,80 @@ async fn model_added_to_linked_models_is_applied_after_a_restart() {
     reopen.close().await;
 }
 
+// После обычной смены A -> B без перезапуска отказ для C возвращает запасной
+// запуск на последнюю подтверждённую B с её уровнем, а не на стартовую A.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_rejected_model_after_a_confirmed_switch_falls_back_to_the_latest_model() {
+    let lab = Lab::start(vec![
+        Reply::text("first"),
+        Reply::text("second"),
+        Reply::text("third"),
+    ])
+    .await;
+    add_mock_model(&lab, "y", "Confirmed model");
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("first").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    bench.await_input().await;
+
+    bench
+        .transmit_with(
+            "second",
+            Some(SettingsChange {
+                model: Some("mock/y".into()),
+                effort: Some("high".into()),
+                ..SettingsChange::default()
+            }),
+        )
+        .await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::CliRestarted { .. })),
+        "a model already in the live registry must not restart: {events:?}"
+    );
+    bench.await_input().await;
+    assert_eq!(bench.lab.stub.requests().last().unwrap()["model"], "y");
+
+    let mut input = bench.input("rejected");
+    input.settings = Some(SettingsChange {
+        model: Some("mock/missing".into()),
+        ..SettingsChange::default()
+    });
+    let outcome = tokio::time::timeout(WAIT, bench.adapter.transmit(&input, &bench.group))
+        .await
+        .expect("transmit");
+    assert!(
+        matches!(outcome, TransmitOutcome::Rejected(ref reason) if reason == "settings_not_applied"),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        bench.lab.stub.requests().len(),
+        2,
+        "the rejected input must not reach the provider"
+    );
+
+    bench.transmit("third").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    let requests = bench.lab.stub.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(requests[2]["model"], "y");
+    assert!(
+        serde_json::to_string(&requests[2])
+            .unwrap()
+            .contains("\"high\""),
+        "the confirmed effort must survive the fallback: {}",
+        requests[2]
+    );
+    bench.close().await;
+}
+
 // Отказ для несуществующей модели не выбирает другую молча: проход отвергнут,
 // процесс возвращён на прежнюю модель, следующий ход работает.
 #[tokio::test]

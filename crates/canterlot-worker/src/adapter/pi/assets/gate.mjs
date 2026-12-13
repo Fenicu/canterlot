@@ -21,8 +21,11 @@ const PERMISSION_TITLE = "canterlot.permission:";
 const QUESTION_TITLE = "canterlot.question:";
 const FIRST_INPUTS = "__canterlotGateFirstInputs";
 const RUNTIME_GLOBAL = "__canterlotGateRuntime";
+const RUNTIME_SEQ_GLOBAL = "__canterlotGateRuntimeSeq";
 /// Статус экземпляра расширения: замена сессии создаёт новый рантайм с тем же
-/// nonce и поколением политики, поэтому воркер различает их только так.
+/// nonce и поколением политики, поэтому воркер различает их по id и номеру.
+/// Номер растёт в пределах процесса: запоздавший статус прежнего экземпляра
+/// приходит с меньшим номером и не возвращает гейт назад.
 const RUNTIME_STATUS = "canterlot-runtime";
 /// Потолок полной карточки разрешения: запрос владельцу должен влезть в пакет хаба.
 const PERMISSION_PAYLOAD_LIMIT = 240_000;
@@ -544,6 +547,8 @@ async function askUser(ctx, toolCallId, params, signal, runtime, stale) {
 
 export default function gate(pi) {
   let runtime = currentRuntime() ?? crypto.randomUUID();
+  const runtimeSeq = (Number(globalThis[RUNTIME_SEQ_GLOBAL]) || 0) + 1;
+  globalThis[RUNTIME_SEQ_GLOBAL] = runtimeSeq;
   let live = true;
   let mcp = null;
 
@@ -630,7 +635,7 @@ export default function gate(pi) {
     if (!control) return;
     // Новый экземпляр рантайма: воркер закрывает карточки прежнего и не
     // принимает его подтверждения, хотя nonce и поколение те же.
-    ctx.ui.setStatus(RUNTIME_STATUS, runtime);
+    ctx.ui.setStatus(RUNTIME_STATUS, runtime + ":" + runtimeSeq);
     ctx.ui.setStatus("canterlot", "gate-ready:" + control.nonce);
     startMcp(ctx, control);
   });
