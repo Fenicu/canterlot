@@ -187,7 +187,16 @@ impl Http {
         builder: reqwest::RequestBuilder,
         limit: Duration,
     ) -> Result<(Value, usize), HttpError> {
-        let body = self.send(builder, limit, MAX_BODY_BYTES).await?;
+        self.json_capped(builder, limit, MAX_BODY_BYTES).await
+    }
+
+    async fn json_capped(
+        &self,
+        builder: reqwest::RequestBuilder,
+        limit: Duration,
+        cap: usize,
+    ) -> Result<(Value, usize), HttpError> {
+        let body = self.send(builder, limit, cap).await?;
         if body.is_empty() {
             return Ok((Value::Null, 0));
         }
@@ -206,6 +215,17 @@ impl Http {
         limit: Duration,
     ) -> Result<(Value, usize), HttpError> {
         self.json(self.request(Method::GET, path), limit).await
+    }
+
+    /// GET с жёстким потолком тела: превышение отсекается при чтении, до разбора JSON.
+    pub async fn get_bounded(
+        &self,
+        path: &str,
+        limit: Duration,
+        cap: usize,
+    ) -> Result<(Value, usize), HttpError> {
+        self.json_capped(self.request(Method::GET, path), limit, cap)
+            .await
     }
 
     pub async fn post(
