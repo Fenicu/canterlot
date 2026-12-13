@@ -1778,6 +1778,17 @@ mod tests {
                 window: Window::FiveHour,
             },
         );
+        // Подтверждение отсутствия обязано совпадать и по отметке времени.
+        let mut wrong_time = subscription_proof("codex");
+        wrong_time.corroboration.as_mut().unwrap().five_hour = Some(WindowCorroboration::Absent {
+            observed_at: now() - chrono::TimeDelta::seconds(120),
+        });
+        assert_refusal(
+            &codex_input(&wrong_time, Some(&absent_state)),
+            Refusal::CorroborationMismatch {
+                window: Window::FiveHour,
+            },
+        );
     }
 
     async fn owner(pool: &sqlx::PgPool) -> Uuid {
