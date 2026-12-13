@@ -2247,6 +2247,23 @@ async fn an_edited_compose_during_a_resumed_fence_is_ambiguous() {
 
 /// Запись без незавершённой конверсии Gotify не перерисовывает compose: изменённый
 /// файл нельзя молча пометить сконвертированным и пустить в окно.
+/// Без базы чужой файл ограждения — не «чистая» пара: подготовка его не перезаписывает.
+#[tokio::test]
+async fn a_foreign_fenced_file_without_base_refuses_prepare() {
+    let fx = Fixture::new();
+    let fenced = fx.layout.compose_dir().join("compose.fenced.yaml");
+    let text = "name: canterlot\nservices:\n  hub:\n    image: foreign\n";
+    write(&fenced, text);
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string().contains("compose_fenced_unverified"),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(&fenced).unwrap(), text);
+    assert!(fx.world().native_hub);
+}
+
 #[tokio::test]
 async fn an_unmarked_no_notify_record_with_edited_compose_is_refused_before_the_window() {
     let fx = Fixture::new();

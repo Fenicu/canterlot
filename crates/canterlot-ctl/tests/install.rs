@@ -23,12 +23,13 @@ use axum::{
     routing::get,
 };
 use canterlot_ctl::{
-    cli::{InstallArgs, TlsMode, UninstallArgs},
+    cli::{InstallArgs, TlsMode, UninstallArgs, Version},
     error::CtlError,
     install::{Host, install},
     layout::Layout,
     ops::{self, DbIdentity, OpKind, OpRecord, OpResult},
     release::ReleaseSource,
+    render,
     runner::{Cmd, FakeRunner, Output},
     state::InstallState,
     status::status,
@@ -494,6 +495,132 @@ async fn a_reinstall_refuses_an_edited_compose_without_overwriting_it() {
             .iter()
             .any(|cmd| has(cmd, &["hub-init"]) || has(cmd, &["up", "-d"])),
         "{late:#?}"
+    );
+}
+
+/// Без базы оставшийся файл ограждения — не «чистая» пара: изменённый или чужой файл
+/// не перезаписывается повторной установкой.
+#[tokio::test]
+async fn a_reinstall_refuses_an_edited_fenced_file_when_the_base_is_missing() {
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), "1.76.0");
+    let fx = fixture_at("1.76.0");
+    install_at(&fx, release.path(), true).await;
+    let dir = fx.layout.compose_dir();
+    std::fs::remove_file(dir.join("compose.yaml")).unwrap();
+    let fenced = dir.join("compose.fenced.yaml");
+    let mut text = std::fs::read_to_string(&fenced).unwrap();
+    text.push_str("# operator edit\n");
+    std::fs::write(&fenced, &text).unwrap();
+    let before = fx.runner.calls().len();
+
+    let mut args = args();
+    args.from_dir = Some(release.path().to_path_buf());
+    args.hub_only = true;
+    let err = install(args, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("compose_fenced_unverified"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&fenced).unwrap(), text);
+    assert!(
+        !dir.join("compose.yaml").exists(),
+        "the base is not recreated"
+    );
+    let calls = fx.runner.calls();
+    let late = &calls[before..];
+    assert!(
+        !late
+            .iter()
+            .any(|cmd| has(cmd, &["hub-init"]) || has(cmd, &["up", "-d"])),
+        "{late:#?}"
+    );
+}
+
+/// Точный файл ограждения без базы терять нечего: установка принимает пару и пишет
+/// базу заново.
+#[tokio::test]
+async fn a_reinstall_accepts_an_exact_fenced_leftover_without_base() {
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), "1.76.0");
+    let fx = fixture_at("1.76.0");
+    install_at(&fx, release.path(), true).await;
+    let dir = fx.layout.compose_dir();
+    std::fs::remove_file(dir.join("compose.yaml")).unwrap();
+    let fenced = std::fs::read_to_string(dir.join("compose.fenced.yaml")).unwrap();
+
+    install_at(&fx, release.path(), true).await;
+    assert!(dir.join("compose.yaml").is_file());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("compose.fenced.yaml")).unwrap(),
+        fenced
+    );
+}
+
+/// Неудавшаяся попытка, которая compose не писала, не скрывает настоящего автора файла.
+#[tokio::test]
+async fn a_failed_attempt_without_a_compose_write_does_not_hide_the_previous_writer() {
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), "1.76.0");
+    let fx = fixture_at("1.76.0");
+    install_at(&fx, release.path(), true).await;
+    let mut failed = OpRecord::new(OpKind::Update, Some(Version::parse("1.77.0").unwrap()));
+    failed.previous = Some(Version::parse("1.76.0").unwrap());
+    let mut failed = ops::begin(&fx.layout.ops_dir(), failed).unwrap();
+    ops::finish(
+        &fx.layout.ops_dir(),
+        &mut failed,
+        OpResult::FailedBeforeChange {
+            reason: "synthetic".into(),
+        },
+    )
+    .unwrap();
+
+    install_at(&fx, release.path(), true).await;
+    let compose = std::fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    assert!(
+        compose.contains("      CANTERLOT_INSTALLER_TLS_ROOTS: \"public-v1\"\n"),
+        "{compose}"
+    );
+}
+
+/// Рендер неудавшейся цели тоже не доказательство: автор файла — предыдущая установка.
+#[tokio::test]
+async fn an_unrelated_render_from_a_failed_target_is_not_evidence() {
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), "1.76.0");
+    let fx = fixture_at("1.76.0");
+    install_at(&fx, release.path(), true).await;
+    let mut failed = OpRecord::new(OpKind::Update, Some(Version::parse("1.77.0").unwrap()));
+    failed.previous = Some(Version::parse("1.76.0").unwrap());
+    let mut failed = ops::begin(&fx.layout.ops_dir(), failed).unwrap();
+    ops::finish(
+        &fx.layout.ops_dir(),
+        &mut failed,
+        OpResult::FailedBeforeChange {
+            reason: "synthetic".into(),
+        },
+    )
+    .unwrap();
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    std::fs::write(
+        &compose,
+        render::render_compose(&state, &Version::parse("1.77.0").unwrap()),
+    )
+    .unwrap();
+
+    let mut args = args();
+    args.from_dir = Some(release.path().to_path_buf());
+    args.hub_only = true;
+    let err = install(args, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("compose_trust_unverified"),
+        "{err}"
     );
 }
 

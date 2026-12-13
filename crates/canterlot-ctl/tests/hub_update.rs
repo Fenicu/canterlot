@@ -1002,3 +1002,21 @@ async fn an_edit_before_unfence_does_not_start_the_old_hub() {
     assert_eq!(fx.count("up hub 1.2.3"), ups, "no old hub start");
     assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
 }
+
+/// Запись без прежней версии не считается старой целью: сверка файлов обязана
+/// отказать, а не выключиться на защищённой фазе.
+#[tokio::test]
+async fn a_record_without_previous_does_not_bypass_the_phase_check() {
+    let fx = Fixture::new();
+    let dir = fx.release("1.76.0");
+    let mut rec = OpRecord::new(OpKind::Update, Some(v("1.76.0")));
+    ops::advance(&fx.layout.ops_dir(), &mut rec, "dump").unwrap();
+
+    let err = fx.update_from(&dir).await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous record, got {err}");
+    };
+    assert_eq!(rec.phase, "dump");
+    assert!(rec.result.is_none());
+    assert!(fx.events().is_empty(), "{:#?}", fx.events());
+}
