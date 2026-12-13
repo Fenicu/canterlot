@@ -142,6 +142,17 @@ mod tests {
     }
 
     #[test]
+    fn suggestion_javascript_tests_pass() {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/adapter/pi/assets/suggestion.test.mjs");
+        let status = Command::new("node")
+            .arg(script)
+            .status()
+            .expect("node must be installed for the Pi suggestion tests");
+        assert!(status.success());
+    }
+
+    #[test]
     fn launch_command_runs_node_with_launcher_and_env() {
         let dir = TempDir::new().unwrap();
         let assets = PiAssets {
