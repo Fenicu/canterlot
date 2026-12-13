@@ -22,6 +22,7 @@ import {
   putProjectInstruction,
   setConversationGroups,
   resume,
+  getModelUsage,
 } from "#lib/api/client.js";
 import { uploadLimits, loadConfig } from "#lib/api/config.js";
 
@@ -51,6 +52,35 @@ describe("api/client", () => {
     ]);
     expect(new Headers(calls[1]?.[1].headers).get("Idempotency-Key")).toBe("k-mem");
     expect(JSON.parse(String(calls[1]?.[1].body))).toEqual({ claude_auto_memory: "off" });
+  });
+
+  it("model_usage_uses_canonical_pair_query_and_the_abort_signal", async () => {
+    const calls: Array<[string, RequestInit]> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push([url, init]);
+        return new Response(JSON.stringify({ models: [], has_undated_usage: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const controller = new AbortController();
+    const all = await getModelUsage(undefined, { signal: controller.signal });
+    expect(all.data).toEqual({ models: [], has_undated_usage: false });
+    await getModelUsage(
+      { from: "2026-01-01T00:00:00.000Z", to: "2026-01-08T00:00:00.000Z" },
+      { signal: controller.signal },
+    );
+    expect(calls.map(([url]) => url)).toEqual([
+      "/api/v1/model-usage",
+      "/api/v1/model-usage?from=2026-01-01T00%3A00%3A00.000Z&to=2026-01-08T00%3A00%3A00.000Z",
+    ]);
+    // http() может обернуть сигнал таймаутом, но отмена вызывающего обязана дойти до запроса.
+    expect(calls.every(([, init]) => init.signal instanceof AbortSignal)).toBe(true);
+    controller.abort();
+    expect(calls.every(([, init]) => init.signal?.aborted)).toBe(true);
   });
 
   it("branch_preview_carries_the_requested_harness_and_model", async () => {

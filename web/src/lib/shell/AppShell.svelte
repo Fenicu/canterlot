@@ -51,7 +51,7 @@
   const dock = $derived(dockForm(viewport));
   const path = $derived(page.url.pathname);
   const onSessions = $derived(path === '/' || path === '/sessions');
-  const standalonePage = $derived(path === '/settings' || path === '/settings/sign-in' || path === '/changes' || path === '/share' || path === '/search' || path === '/bookmarks' || path === '/plan' || path.startsWith('/plan/'));
+  const standalonePage = $derived(path === '/settings' || path === '/settings/sign-in' || path === '/changes' || path === '/share' || path === '/search' || path === '/bookmarks' || path === '/model-usage' || path === '/plan' || path.startsWith('/plan/'));
   // Кнопка «Новая сессия» на телефоне помнит открытую группу: форма возьмёт её прошлую сессию.
   const createHref = $derived(activeGroupId() ? `/new?group=${encodeURIComponent(activeGroupId())}` : '/new');
   const onChat = $derived(path.startsWith('/c/'));

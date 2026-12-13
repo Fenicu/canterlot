@@ -80,6 +80,19 @@ export function modelBenchmarks(
   return http("GET", "/api/v1/model-benchmarks", undefined, opts);
 }
 
+// Расход моделей владельца: без диапазона — всё время, с диапазоном — пара from/to.
+export function getModelUsage(
+  range: { from: string; to: string } | undefined,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["get__api_v1_model_usage"]>>> {
+  return http(
+    "GET",
+    withQuery("/api/v1/model-usage", range ? { from: range.from, to: range.to } : undefined),
+    undefined,
+    opts,
+  );
+}
+
 export function refreshModelBenchmarks(
   opts?: RequestOptions,
 ): Promise<HttpResponse<Ok<operations["post__api_v1_model_benchmarks_refresh"]>>> {

@@ -194,8 +194,27 @@ describe("screens/model-usage view", () => {
       ],
     };
     const rows = buildUsageView(report, { withCache: true, sort: "total" }).rows;
-    expect(rows.find((r) => r.model.endsWith("deepseek-v4.1-flash"))?.label).toBe("Deepseek V4.1 Flash");
+    expect(rows.find((r) => r.model.endsWith("deepseek-v4.1-flash"))?.label).toBe("DeepSeek V4.1 Flash");
     expect(rows.find((r) => r.model.endsWith("kimi-for-coding"))?.label).toBe("Kimi For Coding");
+  });
+
+  it("same_label_under_the_same_provider_shows_the_full_model_id", () => {
+    const report: ModelUsageReport = {
+      has_undated_usage: false,
+      models: [
+        { model: "prov/widget-a", input_tokens: "10", output_tokens: "5", cache_read_tokens: "0", cache_write_tokens: "0" },
+        { model: "prov/widget_a", input_tokens: "20", output_tokens: "5", cache_read_tokens: "0", cache_write_tokens: "0" },
+        { model: "deepseek/widget-a", input_tokens: "30", output_tokens: "5", cache_read_tokens: "0", cache_write_tokens: "0" },
+      ],
+    };
+    const rows = buildUsageView(report, { withCache: true, sort: "total" }).rows;
+    // Одинаковый провайдер и одинаковая краткая подпись не различаются подсказкой — нужен полный id.
+    expect(rows.find((r) => r.model === "prov/widget-a")?.label).toBe("prov/widget-a");
+    expect(rows.find((r) => r.model === "prov/widget_a")?.label).toBe("prov/widget_a");
+    // Другой провайдер с той же подписью различается подсказкой, причём с фирменным регистром.
+    const third = rows.find((r) => r.model === "deepseek/widget-a");
+    expect(third?.label).toBe("Widget A");
+    expect(third?.providerHint).toBe("DeepSeek");
   });
 
   it("track_share_compares_the_selected_measure_to_its_leader_only", () => {
