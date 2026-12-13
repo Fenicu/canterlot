@@ -164,6 +164,7 @@ pub fn finished(r: &Run, command: Uuid, ms: i64) -> Body {
         git: None,
         end: canterlot_proto::worker::v1::RunEnd::Completed as i32,
         error_category: String::new(),
+        resolved_fork_cut: None,
     })
 }
 pub fn observation(used: u32, ms: i64) -> LimitObservation {

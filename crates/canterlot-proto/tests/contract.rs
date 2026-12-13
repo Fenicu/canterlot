@@ -1157,6 +1157,46 @@ fn pilot_payloads_are_redacted_in_debug() {
 }
 
 #[test]
+fn resolved_fork_cut_is_an_optional_field_12() {
+    use canterlot_proto::worker::v1::{ForkCut, ResolvedForkCut, RunFinished};
+    #[derive(Clone, PartialEq, Message)]
+    struct OldRunFinished {
+        #[prost(string, tag = "1")]
+        execution_id: String,
+        #[prost(string, tag = "2")]
+        input_command_id: String,
+    }
+    let empty = RunFinished {
+        resolved_fork_cut: Some(ResolvedForkCut::default()),
+        ..Default::default()
+    };
+    assert_eq!(empty.encode_to_vec(), [0x62, 0x00], "field 12, length 0");
+    let full = RunFinished {
+        execution_id: "execution".into(),
+        input_command_id: "input".into(),
+        resolved_fork_cut: Some(ResolvedForkCut {
+            cut: Some(ForkCut {
+                harness: "opencode".into(),
+                execution_id: "execution".into(),
+                native_session_id: "native".into(),
+                cut: "cut".into(),
+            }),
+            dispatch_attempt: 3,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        OldRunFinished::decode(full.encode_to_vec().as_slice()).unwrap(),
+        OldRunFinished {
+            execution_id: "execution".into(),
+            input_command_id: "input".into(),
+        },
+        "an old decoder skips the late binding"
+    );
+    assert_roundtrip(full);
+}
+
+#[test]
 fn n_minus_one_decoders_skip_new_fields() {
     use canterlot_proto::worker::v1::*;
     #[derive(Clone, PartialEq, Message)]
@@ -1215,6 +1255,7 @@ fn n_minus_one_decoders_skip_new_fields() {
         git: None,
         end: canterlot_proto::worker::v1::RunEnd::Completed as i32,
         error_category: "overloaded".into(),
+        resolved_fork_cut: None,
     };
     assert_eq!(
         OldRunFinished::decode(new.encode_to_vec().as_slice()).unwrap(),
