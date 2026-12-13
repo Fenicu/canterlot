@@ -103,6 +103,28 @@ describe('shell card', () => {
     expect(shell(call)!.data.copy).toBe('  cargo test --all\n');
     expect(shell(call)!.data.command).toBe('cargo test --all');
   });
+
+  // Склейка argv теряет границы аргументов и дописывает лишнее к скрипту: это показ, а не команда.
+  it('shows_a_legacy_argv_command_but_never_copies_it', () => {
+    const flat = shell(made('shell', { command: ['printf', '%s', 'a; echo b'] }, 'ok'))!;
+    expect(flat.data.command).toBe('printf %s a; echo b');
+    expect(flat.data.copy).toBeNull();
+    const wrapped = shell(made('shell', { command: ['bash', '-lc', 'echo ok', 'arg0'] }, 'ok'))!;
+    expect(wrapped.data.command).toBe('echo ok arg0');
+    expect(wrapped.data.copy).toBeNull();
+    const mixed = shell(made('shell', { command: ['bash', '-lc', 'echo ok', 42, null] }, 'ok'))!;
+    expect(mixed.data.command).toBe('echo ok');
+    expect(mixed.data.copy).toBeNull();
+    const single = shell(made('shell', { command: ['echo ok'] }, 'ok'))!;
+    expect(single.data.command).toBe('echo ok');
+    expect(single.data.copy).toBeNull();
+  });
+
+  it('a_command_that_is_neither_a_string_nor_a_list_keeps_the_generic_block', () => {
+    expect(resolveCard(made('shell', { command: 42 }, 'ok'), NOW)).toBeNull();
+    expect(resolveCard(made('shell', { command: { script: 'echo ok' } }, 'ok'), NOW)).toBeNull();
+    expect(resolveCard(made('shell', { command: [] }, 'ok'), NOW)).toBeNull();
+  });
 });
 
 describe('skill card', () => {
@@ -268,6 +290,12 @@ describe('shell card row cap', () => {
     const target = show(made('Bash', { command, description: 'Build' }, 'ok'));
     target.querySelector<HTMLButtonElement>('[aria-label="Скопировать команду"]')!.click();
     expect(writeText).toHaveBeenCalledWith(command);
+  });
+
+  it('does_not_offer_copy_for_a_legacy_argv_command', () => {
+    const target = show(made('shell', { command: ['bash', '-lc', 'echo ok', 'arg0'] }, 'ok'));
+    expect(target.querySelector('pre.code')?.textContent).toContain('echo ok arg0');
+    expect(target.querySelector('[aria-label="Скопировать команду"]')).toBeNull();
   });
 
   // Сводка воркера — не команда: её видно, но копировать её как полную команду нельзя.
