@@ -132,6 +132,47 @@ describe('context7 source cards', () => {
     expect(long.length).toBeLessThan(90);
   });
 
+  it('authorization_values_and_url_userinfo_never_reach_the_line', () => {
+    const docs = resolveCard(
+      made(
+        'mcp__context7__query-docs',
+        { libraryId: '/vercel/next.js', query: 'routing Authorization: Bearer SYNTH_ONE SYNTH_TWO' },
+        'docs'
+      ),
+      NOW
+    )!.line;
+    expect(docs).toContain('routing');
+    expect(docs).toContain('Authorization: …');
+    expect(docs).not.toContain('SYNTH_ONE');
+    expect(docs).not.toContain('SYNTH_TWO');
+    expect(docs).not.toContain('Bearer');
+
+    const grep = resolveCard(
+      made('mcp__context7__grep_code', { ...GREP, pattern: 'https://alice:SYNTHPASS@example.com/docs?x=1' }, 'hit'),
+      NOW
+    )!.line;
+    expect(grep).toContain('https://example.com/docs');
+    expect(grep).not.toContain('SYNTHPASS');
+    expect(grep).not.toContain('alice');
+  });
+
+  it('question_marks_of_a_search_pattern_are_not_url_queries', () => {
+    expect(resolveCard(made('mcp__context7__grep_code', { ...GREP, pattern: 'colou?r=red' }, 'hit'), NOW)!.line).toBe(
+      'Поиск кода: colou?r=red'
+    );
+    expect(resolveCard(made('mcp__context7__grep_code', { ...GREP, pattern: 'token validation' }, 'hit'), NOW)!.line).toBe(
+      'Поиск кода: token validation'
+    );
+  });
+
+  it('a_very_long_subject_is_clipped_without_leaking_its_tail', () => {
+    const pattern = `${'a'.repeat(20_000)} token=SYNTHSECRET_TAIL`;
+    const line = resolveCard(made('mcp__context7__grep_code', { ...GREP, pattern }, 'hit'), NOW)!.line;
+    expect(line.startsWith('Поиск кода: aaa')).toBe(true);
+    expect(line.length).toBeLessThan(90);
+    expect(line).not.toContain('SYNTHSECRET_TAIL');
+  });
+
   it('malformed_foreign_and_unknown_calls_keep_the_generic_fallback', () => {
     const cases: [string, unknown][] = [
       ['mcp__context7__read_code', { repo: 'demo/reader' }],

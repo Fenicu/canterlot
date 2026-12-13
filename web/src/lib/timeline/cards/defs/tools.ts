@@ -542,11 +542,21 @@ function libraryName(id: string): string {
   return parts.at(-1) ?? id;
 }
 
-/** Строку ленты не должны уносить переводы строк, query-строки URL и явные секреты из входа. */
+/**
+ * Строку ленты не должны уносить переводы строк, query-строки URL и явные секреты из входа.
+ * Чистим только ограниченное начало: в обрезанный вывод всё равно попадает оно одно,
+ * а общий поиск `?key=` по длинному входу без пробелов квадратично буксует на телефоне.
+ * `?` в glob и regex запроса за URL не считаем — query срезаем лишь после схемы URL.
+ */
 function cleanSubject(raw: string): string {
-  let text = raw.replace(/\s+/g, ' ').trim();
-  text = text.replace(/\b(password|passwd|secret|token|api[_-]?key|authorization)\b(\s*[:=]\s*)\S+/gi, '$1$2…');
-  text = text.replace(/\S+\?[\w.-]+=[^\s]*/g, (match) => match.split('?')[0] ?? match);
+  let text = raw.replace(/\s+/g, ' ').trim().slice(0, 256);
+  // Userinfo (`https://user:pass@host/…`) в строке ленты не нужен.
+  text = text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+(?::[^\s/@]*)?@/gi, '$1');
+  text = text.replace(/([a-z][a-z0-9+.-]*:\/\/[^\s?#]*)(?:[?#][^\s]*)?/gi, '$1');
+  // Значение явного секрета и всё, что идёт за ним, не показываем: у Authorization
+  // после `Bearer` идёт ещё сам токен, одним словом тут не обойтись.
+  const credentials = /\b(password|passwd|secret|token|api[_-]?key|authorization)\b\s*[:=]/i.exec(text);
+  if (credentials) text = `${text.slice(0, credentials.index)}${credentials[1]}: …`;
   return text;
 }
 
