@@ -162,7 +162,9 @@ fn check_account(account_read: &Value) -> Result<(&str, &str), Rejection> {
     };
     match account.get("type") {
         Some(Value::String(kind)) if kind == "chatgpt" => {}
-        Some(Value::String("apiKey" | "amazonBedrock" | "gcp")) => {
+        Some(Value::String(kind))
+            if matches!(kind.as_str(), "apiKey" | "amazonBedrock" | "gcp") =>
+        {
             return Err(Rejection::NonChatgptAccount);
         }
         Some(Value::String(_)) => return Err(Rejection::UnknownAccount),
@@ -219,7 +221,9 @@ fn check_account_binding(routing: &serde_json::Map<String, Value>) -> Result<&st
         _ => return Err(Rejection::MalformedMetadata),
     }
     match routing.get("accountRoutingOverride") {
-        Some(Value::String("NO_CONSTRAINT" | "us" | "us_cr")) => Ok(account_id),
+        Some(Value::String(kind)) if matches!(kind.as_str(), "NO_CONSTRAINT" | "us" | "us_cr") => {
+            Ok(account_id)
+        }
         _ => Err(Rejection::MalformedMetadata),
     }
 }
@@ -239,7 +243,8 @@ fn check_config(config_read: &Value) -> Result<(), Rejection> {
         Some(_) => return Err(Rejection::MalformedMetadata),
     }
     match config.get("forced_login_method") {
-        None | Some(Value::Null) | Some(Value::String("chatgpt")) => {}
+        None | Some(Value::Null) => {}
+        Some(Value::String(kind)) if kind == "chatgpt" => {}
         Some(Value::String(_)) => return Err(Rejection::ForcedLoginMethod),
         Some(_) => return Err(Rejection::MalformedMetadata),
     }
@@ -338,7 +343,8 @@ fn check_snapshot(snapshot: &serde_json::Map<String, Value>, plan: &str) -> Resu
         Some(_) => return Err(Rejection::MalformedMetadata),
     }
     match snapshot.get("rateLimitReachedType") {
-        None | Some(Value::Null) | Some(Value::String("rate_limit_reached")) => {}
+        None | Some(Value::Null) => {}
+        Some(Value::String(kind)) if kind == "rate_limit_reached" => {}
         Some(Value::String(kind)) if CREDIT_REACHED_TYPES.contains(&kind.as_str()) => {
             return Err(Rejection::CreditsDepleted);
         }
