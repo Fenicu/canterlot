@@ -859,7 +859,18 @@ mod tests {
                 notice_version: None,
             }
         );
-        let enabled = put(&pool, owner_id, Harness::Pi, enable()).await.unwrap();
+        let enabled = put(
+            &pool,
+            owner_id,
+            Harness::Pi,
+            PutConsent {
+                enabled: true,
+                expected_revision: 2,
+                notice_version: Some(SUPPORTED_NOTICE_VERSION),
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(
             enabled,
             Consent {
