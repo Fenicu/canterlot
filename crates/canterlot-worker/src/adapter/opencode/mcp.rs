@@ -43,6 +43,7 @@ pub fn config_content(
     exec_dir: &Path,
     relay_secret: Option<&str>,
     suppress_side_effects: bool,
+    dil_hint: bool,
 ) -> String {
     let environment: serde_json::Map<String, Value> = relay_secret
         .map(|secret| (canterlot_mcp::RELAY_SECRET_ENV.to_owned(), secret.into()))
@@ -67,6 +68,13 @@ pub fn config_content(
     });
     if suppress_side_effects {
         content["plugins"] = plugin_removals().into();
+    }
+    if dil_hint {
+        // Только этот ключ: остальные поля слоя и политика каталогов не тронуты,
+        // записи `instructions` разных документов OpenCode объединяет.
+        content["instructions"] = json!([crate::adapter::dil_guidance::hint_path(exec_dir)
+            .display()
+            .to_string()]);
     }
     content.to_string()
 }
@@ -237,6 +245,7 @@ mod tests {
             Path::new("/srv/execution"),
             Some("secret"),
             true,
+            false,
         ))
         .unwrap();
         assert_eq!(
@@ -257,9 +266,14 @@ mod tests {
             Path::new("/srv/execution"),
             None,
             false,
+            false,
         ))
         .unwrap();
         assert!(content.get("plugins").is_none());
+        assert!(
+            content.get("instructions").is_none(),
+            "no hint without the flag"
+        );
         assert!(content.get("mcp").is_some());
     }
 
@@ -270,6 +284,7 @@ mod tests {
             Path::new("/srv/execution"),
             None,
             false,
+            true,
         ))
         .unwrap();
         assert_eq!(

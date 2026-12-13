@@ -1520,6 +1520,13 @@ impl OpenCodeAdapter {
             .version
             .as_ref()
             .is_some_and(version::suppresses_side_effect_plugins);
+        // Подсказка DIL — только обычный разговор владельца; слой конфигурации
+        // тот же, что несёт MCP relay, каталоги владельца не подменяются.
+        let dil_hint = !self.isolate_mcp && !self.side;
+        if dil_hint {
+            crate::adapter::dil_guidance::write_hint_file(&self.exec_dir)
+                .map_err(|_| AdapterError::StartFailed("instructions_failed"))?;
+        }
         env.push((
             "OPENCODE_CONFIG_CONTENT".into(),
             mcp::config_content(
@@ -1527,6 +1534,7 @@ impl OpenCodeAdapter {
                 &self.exec_dir,
                 self.broker.as_ref().map(Broker::relay_secret),
                 suppress_side_effects,
+                dil_hint,
             )
             .into(),
         ));
