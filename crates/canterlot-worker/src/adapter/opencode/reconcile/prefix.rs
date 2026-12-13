@@ -234,7 +234,7 @@ mod tests {
     fn assistant(id: &str, text: &str, created: u64, completed: bool) -> Value {
         let mut time = json!({"created": created});
         if completed {
-            time["completed"] = created + 2;
+            time["completed"] = (created + 2).into();
         }
         json!({
             "id": id, "type": "assistant", "agent": "synthetic-agent",
