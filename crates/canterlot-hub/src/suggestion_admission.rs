@@ -15,9 +15,11 @@
 //! Право не выводится из имени провайдера, освобождения от лимитов, псевдонима или
 //! суффикса `-free`. Поддерживаются только: Pi `openai-codex/*` и Codex ChatGPT с
 //! явным совпадающим доказательством подписки Codex; OpenCode `opencode-go/*` с
-//! доказательством Go (не `opencode/*` Zen); нулевая модель вне подписки — только со
-//! свежей проверенной нулевой ценой по каждой значимой категории и без запасного
-//! платного пути. Все прочие пути отклоняются с типизированным отказом.
+//! доказательством Go (не `opencode/*` Zen); единственный нулевой путь первого
+//! выпуска — `opencode-go/<id>-free`, и только со свежей проверенной нулевой ценой
+//! по каждой значимой категории, без запасного платного пути, а также с теми же
+//! окнами Go, что и подписка. Суффикс — лишь фильтр, никогда не доказательство.
+//! Все прочие пути отклоняются с типизированным отказом.
 //!
 //! Коды отказов (`Refusal::code`): `missing_machine`, `missing_proof`,
 //! `unknown_endpoint`, `endpoint_basis_mismatch`, `missing_account_identity`,
@@ -29,7 +31,17 @@
 //! `remaining_below_threshold`, `weekly_owner_reserve`, `weekly_reserve_active`,
 //! `free_tier_exhausted`, `future_zero_charge`, `stale_zero_charge`,
 //! `expired_zero_charge`, `missing_charge_tier`, `nonzero_charge_tier`,
-//! `invalid_charge_tier`, `zero_fallback_unproven`.
+//! `invalid_charge_tier`, `zero_fallback_unproven`, `proof_binding_mismatch`,
+//! `missing_window_corroboration`, `corroboration_mismatch`.
+//!
+//! Общий флаг точности строки `provider_limits` не доказательство: запись одного
+//! точного окна может скрыть оценку другого. Поэтому каждое применимое окно обязано
+//! подтверждаться отдельным точным наблюдением из того же доверенного доказательства,
+//! дословно совпадающим с сохранённой строкой (значение, время наблюдения, сброс,
+//! а для отсутствующего пятичасового окна — время отметки об отсутствии).
+//! Вызывающий обязан поставлять такое подтверждение; без него — отказ. Доказательство
+//! привязано к точным ожидаемым харнессу, полной модели и машине, а не только к
+//! учётной записи, и не переиспользуется для другого контекста.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
@@ -133,9 +145,15 @@ pub enum BillingBasis {
     ZeroPriced(ZeroChargeEvidence),
 }
 
-/// Точное наблюдение биллинга из доверенного процесса.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Точное наблюдение биллинга из доверенного процесса. Привязано к ожидаемому
+/// контексту: доказательство для другого харнесса, модели или машины не проходит.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ObservedProof {
+    /// Харнесс, для которого процесс наблюдал этот режим оплаты.
+    pub harness: SuggestionHarness,
+    /// Полный подтверждённый id модели этого наблюдения.
+    pub model: String,
+    pub machine_id: Uuid,
     /// Учётная запись, названная процессом из данных входа провайдера.
     pub account: String,
     pub observed_at: DateTime<Utc>,
@@ -145,6 +163,52 @@ pub struct ObservedProof {
     pub paid_api: PaidRisk,
     pub paid_overage: PaidOverageRisk,
     pub basis: BillingBasis,
+    /// Отдельное точное подтверждение окон из того же доверенного источника.
+    /// Общий флаг точности сохранённой строки доказательством не считается.
+    pub corroboration: Option<QuotaCorroboration>,
+}
+
+// Учётная запись в наблюдении может быть идентификатором входа провайдера:
+// в отладку и журналы она открытым текстом не попадает.
+impl std::fmt::Debug for ObservedProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObservedProof")
+            .field("harness", &self.harness)
+            .field("model", &self.model)
+            .field("machine_id", &self.machine_id)
+            .field("account", &"<redacted>")
+            .field("observed_at", &self.observed_at)
+            .field("expires_at", &self.expires_at)
+            .field("endpoint", &self.endpoint)
+            .field("paid_api", &self.paid_api)
+            .field("paid_overage", &self.paid_overage)
+            .field("basis", &self.basis)
+            .field("corroboration", &self.corroboration)
+            .finish()
+    }
+}
+
+/// Одно окно, подтверждённое отдельным точным наблюдением доверенного источника.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorroboratedWindow {
+    pub reading: WindowReading,
+    pub confidence: DataConfidence,
+}
+
+/// Подтверждение одного окна: присутствуют точные показания либо (только для
+/// пятичасового окна) подтверждение его отсутствия с отметкой времени.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCorroboration {
+    Present(CorroboratedWindow),
+    Absent { observed_at: DateTime<Utc> },
+}
+
+/// Послойные подтверждения окон одной пары. Отсутствие поля — окно не подтверждено.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaCorroboration {
+    pub five_hour: Option<WindowCorroboration>,
+    pub weekly: Option<WindowCorroboration>,
+    pub monthly: Option<WindowCorroboration>,
 }
 
 /// Одно окно квоты в пермилле расхода.
@@ -228,10 +292,20 @@ pub enum AdmittedBasis {
     ZeroPriced,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Admission {
     pub basis: AdmittedBasis,
     pub account: String,
+}
+
+// Как и в наблюдении, метка учётной записи в отладку открытым текстом не попадает.
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admission")
+            .field("basis", &self.basis)
+            .field("account", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Типизированный отказ с устойчивым машинным кодом. Тексты ошибок — английские;
@@ -310,6 +384,12 @@ pub enum Refusal {
     InvalidChargeTier { tier: ChargeTier },
     #[error("zero_fallback_unproven")]
     ZeroFallbackUnproven,
+    #[error("proof_binding_mismatch")]
+    ProofBindingMismatch,
+    #[error("missing_window_corroboration")]
+    MissingWindowCorroboration { window: Window },
+    #[error("corroboration_mismatch")]
+    CorroborationMismatch { window: Window },
 }
 
 impl Refusal {
@@ -352,6 +432,9 @@ impl Refusal {
             Refusal::NonZeroChargeTier { .. } => "nonzero_charge_tier",
             Refusal::InvalidChargeTier { .. } => "invalid_charge_tier",
             Refusal::ZeroFallbackUnproven => "zero_fallback_unproven",
+            Refusal::ProofBindingMismatch => "proof_binding_mismatch",
+            Refusal::MissingWindowCorroboration { .. } => "missing_window_corroboration",
+            Refusal::CorroborationMismatch { .. } => "corroboration_mismatch",
         }
     }
 }
@@ -422,6 +505,140 @@ fn check_charge_tier(value: Option<i64>, tier: ChargeTier) -> Result<(), Refusal
     }
 }
 
+fn well_formed_model(model: &str) -> bool {
+    !model.is_empty()
+        && model == model.trim()
+        && !model.starts_with('/')
+        && !model.ends_with('/')
+        && !model.split('/').any(|segment| segment.is_empty())
+        && model.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
+fn single_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && c != '/')
+}
+
+fn corroboration_for<'a>(
+    proof: &'a ObservedProof,
+    window: Window,
+) -> Option<&'a WindowCorroboration> {
+    let corroboration = proof.corroboration.as_ref()?;
+    match window {
+        Window::FiveHour => corroboration.five_hour.as_ref(),
+        Window::Weekly => corroboration.weekly.as_ref(),
+        Window::Monthly => corroboration.monthly.as_ref(),
+        Window::WeeklyFable => None,
+    }
+}
+
+fn check_present_corroboration(
+    proof: &ObservedProof,
+    window: Window,
+    reading: &WindowReading,
+) -> Result<(), Refusal> {
+    let Some(corroboration) = corroboration_for(proof, window) else {
+        return Err(Refusal::MissingWindowCorroboration { window });
+    };
+    let WindowCorroboration::Present(corroborated) = corroboration else {
+        return Err(Refusal::CorroborationMismatch { window });
+    };
+    if corroborated.confidence == DataConfidence::Estimated {
+        return Err(Refusal::EstimatedWindow { window });
+    }
+    if corroborated.reading != *reading {
+        return Err(Refusal::CorroborationMismatch { window });
+    }
+    Ok(())
+}
+
+fn check_absent_corroboration(
+    proof: &ObservedProof,
+    absent_at: DateTime<Utc>,
+) -> Result<(), Refusal> {
+    let window = Window::FiveHour;
+    let Some(corroboration) = corroboration_for(proof, window) else {
+        return Err(Refusal::MissingWindowCorroboration { window });
+    };
+    match corroboration {
+        WindowCorroboration::Absent { observed_at } if *observed_at == absent_at => Ok(()),
+        _ => Err(Refusal::CorroborationMismatch { window }),
+    }
+}
+
+/// Общая проверка сохранённой квоты и её послойного подтверждения для применимых
+/// окон подписки. Провайдер для нулевого Go-пути — тот же `opencode`.
+fn check_quota_windows(
+    input: &AdmissionInput<'_>,
+    proof: &ObservedProof,
+    provider: &str,
+    subscription: &crate::subscription_registry::Subscription,
+) -> Result<(), Refusal> {
+    let now = input.now;
+    let Some(quota) = input.quota else {
+        return Err(Refusal::MissingQuotaRow);
+    };
+    if quota.provider != provider {
+        return Err(Refusal::ProviderMismatch);
+    }
+    if !canterlot_proto::limits::valid_account(&quota.account) {
+        return Err(Refusal::MissingAccountIdentity);
+    }
+    if quota.account != input.effective_account {
+        return Err(Refusal::CrossAccount);
+    }
+    if quota.weekly_reserve_active {
+        return Err(Refusal::WeeklyReserveActive);
+    }
+    if input.free_tier_exhausted {
+        return Err(Refusal::FreeTierExhausted);
+    }
+    for window in subscription.windows.iter().copied() {
+        let reading = match window {
+            Window::FiveHour => quota.five_hour.as_ref(),
+            Window::Weekly => quota.weekly.as_ref(),
+            Window::Monthly => quota.monthly.as_ref(),
+            Window::WeeklyFable => None,
+        };
+        let reading = if window == Window::FiveHour {
+            match (reading, quota.five_hour_absent_at) {
+                (Some(_), Some(_)) => {
+                    return Err(Refusal::ContradictoryWindow { window });
+                }
+                (None, Some(absent_at)) => {
+                    // Подтверждённое отсутствие пятичасового окна разрешено только Codex.
+                    if provider != "codex" {
+                        return Err(Refusal::MissingWindow { window });
+                    }
+                    if quota.data_confidence == DataConfidence::Estimated {
+                        return Err(Refusal::EstimatedWindow { window });
+                    }
+                    if absent_at > now {
+                        return Err(Refusal::FutureWindow { window });
+                    }
+                    if now - absent_at > fresh_window(input.fresh_for) {
+                        return Err(Refusal::StaleWindow { window });
+                    }
+                    check_absent_corroboration(proof, absent_at)?;
+                    continue;
+                }
+                (None, None) => return Err(Refusal::MissingWindow { window }),
+                (Some(reading), None) => reading,
+            }
+        } else {
+            let Some(reading) = reading else {
+                return Err(Refusal::MissingWindow { window });
+            };
+            reading
+        };
+        check_reading(reading, window, quota, input.settings, now, input.fresh_for)?;
+        check_present_corroboration(proof, window, reading)?;
+    }
+    Ok(())
+}
+
 /// Чистый предикат: детерминированная проверка доказательства и квоты.
 pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
     if input.machine_id == Uuid::nil() {
@@ -438,6 +655,18 @@ pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
     }
     if proof.account != input.effective_account {
         return Err(Refusal::CrossAccount);
+    }
+    if !well_formed_model(input.model) {
+        return Err(Refusal::WrongModel);
+    }
+    // Доказательство действует только в своём контексте: чужие харнесс, модель
+    // или машина не переиспользуются даже при той же учётной записи.
+    if proof.harness != input.harness
+        || proof.model != input.model
+        || proof.machine_id != input.machine_id
+        || proof.machine_id == Uuid::nil()
+    {
+        return Err(Refusal::ProofBindingMismatch);
     }
     if proof.endpoint == EndpointKind::Unknown {
         return Err(Refusal::UnknownEndpoint);
@@ -464,9 +693,6 @@ pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
     if proof_expires <= proof.observed_at {
         return Err(Refusal::ContradictoryProof);
     }
-    if input.model.is_empty() {
-        return Err(Refusal::WrongModel);
-    }
     match &proof.basis {
         BillingBasis::Subscription { provider } => {
             if proof.endpoint != EndpointKind::Subscription {
@@ -485,7 +711,7 @@ pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
                         input
                             .model
                             .strip_prefix("openai-codex/")
-                            .filter(|rest| !rest.is_empty())
+                            .filter(|rest| single_segment(rest))
                             .ok_or(Refusal::WrongModel)?;
                     }
                     SuggestionHarness::Opencode => return Err(Refusal::UnsupportedPath),
@@ -495,69 +721,13 @@ pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
                         input
                             .model
                             .strip_prefix("opencode-go/")
-                            .filter(|rest| !rest.is_empty())
+                            .filter(|rest| single_segment(rest))
                             .ok_or(Refusal::WrongModel)?;
                     }
                     _ => return Err(Refusal::UnsupportedPath),
                 },
             }
-            let Some(quota) = input.quota else {
-                return Err(Refusal::MissingQuotaRow);
-            };
-            if quota.provider != *provider {
-                return Err(Refusal::ProviderMismatch);
-            }
-            if !canterlot_proto::limits::valid_account(&quota.account) {
-                return Err(Refusal::MissingAccountIdentity);
-            }
-            if quota.account != input.effective_account {
-                return Err(Refusal::CrossAccount);
-            }
-            if quota.weekly_reserve_active {
-                return Err(Refusal::WeeklyReserveActive);
-            }
-            if input.free_tier_exhausted {
-                return Err(Refusal::FreeTierExhausted);
-            }
-            for window in subscription.windows.iter().copied() {
-                let reading = match window {
-                    Window::FiveHour => quota.five_hour.as_ref(),
-                    Window::Weekly => quota.weekly.as_ref(),
-                    Window::Monthly => quota.monthly.as_ref(),
-                    Window::WeeklyFable => None,
-                };
-                let reading = if window == Window::FiveHour {
-                    match (reading, quota.five_hour_absent_at) {
-                        (Some(_), Some(_)) => {
-                            return Err(Refusal::ContradictoryWindow { window });
-                        }
-                        (None, Some(absent_at)) => {
-                            // Подтверждённое отсутствие пятичасового окна разрешено только Codex.
-                            if *provider != "codex" {
-                                return Err(Refusal::MissingWindow { window });
-                            }
-                            if quota.data_confidence == DataConfidence::Estimated {
-                                return Err(Refusal::EstimatedWindow { window });
-                            }
-                            if absent_at > now {
-                                return Err(Refusal::FutureWindow { window });
-                            }
-                            if now - absent_at > fresh_window(input.fresh_for) {
-                                return Err(Refusal::StaleWindow { window });
-                            }
-                            continue;
-                        }
-                        (None, None) => return Err(Refusal::MissingWindow { window }),
-                        (Some(reading), None) => reading,
-                    }
-                } else {
-                    let Some(reading) = reading else {
-                        return Err(Refusal::MissingWindow { window });
-                    };
-                    reading
-                };
-                check_reading(reading, window, quota, input.settings, now, input.fresh_for)?;
-            }
+            check_quota_windows(input, proof, provider, subscription)?;
             Ok(Admission {
                 basis: AdmittedBasis::Subscription { provider },
                 account: input.effective_account.to_owned(),
@@ -567,9 +737,22 @@ pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
             if proof.endpoint != EndpointKind::ZeroPriced {
                 return Err(Refusal::EndpointBasisMismatch);
             }
-            if input.free_tier_exhausted {
-                return Err(Refusal::FreeTierExhausted);
+            // Единственный нулевой путь: OpenCode `opencode-go/<id>-free`.
+            // Суффикс — только фильтр списка; Zen и произвольные провайдеры запрещены
+            // при любом основании, а окна нужны те же, что у подписки Go.
+            if input.harness != SuggestionHarness::Opencode {
+                return Err(Refusal::UnsupportedPath);
             }
+            input
+                .model
+                .strip_prefix("opencode-go/")
+                .and_then(|rest| rest.strip_suffix("-free"))
+                .filter(|id| single_segment(id))
+                .ok_or(Refusal::WrongModel)?;
+            let Some(subscription) = crate::subscription_registry::by_id("opencode") else {
+                return Err(Refusal::UnsupportedProvider);
+            };
+            check_quota_windows(input, proof, "opencode", subscription)?;
             if evidence.verified_at > now {
                 return Err(Refusal::FutureZeroCharge);
             }
@@ -601,15 +784,20 @@ fn stored_reading(
     used: Option<i32>,
     observed_at: Option<DateTime<Utc>>,
     resets_at: Option<DateTime<Utc>>,
-) -> Option<WindowReading> {
-    let observed_at = observed_at?;
-    let used = used?;
-    Some(WindowReading {
-        // Вне диапазона базы — заведомо противоречивое значение, предикат откажет.
-        used_permille: u16::try_from(used).unwrap_or(u16::MAX),
-        observed_at,
-        resets_at,
-    })
+    window: Window,
+) -> Result<Option<WindowReading>, Refusal> {
+    // Частичная пара «значение/время» или один лишь срок сброса — противоречивые
+    // сохранённые данные: молча выбрасывать их нельзя, предикат обязан отказать.
+    match (used, observed_at) {
+        (None, None) if resets_at.is_none() => Ok(None),
+        (Some(used), Some(observed_at)) => Ok(Some(WindowReading {
+            // Вне диапазона базы — заведомо противоречивое значение, предикат откажет.
+            used_permille: u16::try_from(used).unwrap_or(u16::MAX),
+            observed_at,
+            resets_at,
+        })),
+        _ => Err(Refusal::ContradictoryWindow { window }),
+    }
 }
 
 /// Минимальный помощник чтения на соединении вызывающего.
@@ -632,8 +820,14 @@ pub async fn admit_in_tx(
     let free_tier_exhausted = exhausted
         .iter()
         .any(|row| row.covers(request.harness.as_str(), request.model, None));
-    let quota_state: Option<QuotaState> = match request.proof.map(|proof| &proof.basis) {
-        Some(BillingBasis::Subscription { provider }) => {
+    // Нулевой путь первого выпуска — только Go: строка квоты читается и для него.
+    let quota_provider: Option<&str> = match request.proof.map(|proof| &proof.basis) {
+        Some(BillingBasis::Subscription { provider }) => Some(provider),
+        Some(BillingBasis::ZeroPriced(_)) => Some("opencode"),
+        None => None,
+    };
+    let quota_state: Option<QuotaState> = match quota_provider {
+        Some(provider) => {
             type StoredRow = (
                 String,
                 String,
@@ -658,12 +852,13 @@ pub async fn admit_in_tx(
                         five_hour_absent_at, weekly_reserve_active, data_confidence
                    from provider_limits where provider = $1 and account = $2",
             )
-            .bind(*provider)
+            .bind(provider)
             .bind(request.effective_account)
             .fetch_optional(&mut *conn)
             .await?;
-            row.map(
-                |(
+            match row {
+                None => None,
+                Some((
                     provider,
                     account,
                     fh_used,
@@ -678,21 +873,37 @@ pub async fn admit_in_tx(
                     five_hour_absent_at,
                     weekly_reserve_active,
                     confidence,
-                )| QuotaState {
-                    provider,
-                    account,
-                    data_confidence: DataConfidence::from_stored(
-                        confidence.as_deref().unwrap_or("exact"),
-                    ),
-                    five_hour: stored_reading(fh_used, fh_observed, fh_resets),
-                    weekly: stored_reading(wk_used, wk_observed, wk_resets),
-                    monthly: stored_reading(mo_used, mo_observed, mo_resets),
-                    five_hour_absent_at,
-                    weekly_reserve_active,
-                },
-            )
+                )) => {
+                    // Отметка об отсутствии окна допустима лишь при пустых полях окна.
+                    if five_hour_absent_at.is_some()
+                        && (fh_used.is_some() || fh_observed.is_some() || fh_resets.is_some())
+                    {
+                        return Err(Refusal::ContradictoryWindow {
+                            window: Window::FiveHour,
+                        }
+                        .into());
+                    }
+                    Some(QuotaState {
+                        provider,
+                        account,
+                        data_confidence: DataConfidence::from_stored(
+                            confidence.as_deref().unwrap_or("exact"),
+                        ),
+                        five_hour: stored_reading(
+                            fh_used,
+                            fh_observed,
+                            fh_resets,
+                            Window::FiveHour,
+                        )?,
+                        weekly: stored_reading(wk_used, wk_observed, wk_resets, Window::Weekly)?,
+                        monthly: stored_reading(mo_used, mo_observed, mo_resets, Window::Monthly)?,
+                        five_hour_absent_at,
+                        weekly_reserve_active,
+                    })
+                }
+            }
         }
-        _ => None,
+        None => None,
     };
     let input = AdmissionInput {
         harness: request.harness,
@@ -734,7 +945,7 @@ mod tests {
         WindowReading {
             used_permille,
             observed_at: now() - chrono::TimeDelta::seconds(60),
-            resets_at: Some(now() + chrono::TimeDelta::hours(6)),
+            resets_at: Some(now() + chrono::TimeDelta::days(1)),
         }
     }
 
@@ -751,8 +962,48 @@ mod tests {
         }
     }
 
+    fn full_corroboration() -> QuotaCorroboration {
+        QuotaCorroboration {
+            five_hour: Some(WindowCorroboration::Present(CorroboratedWindow {
+                reading: reading(100),
+                confidence: DataConfidence::Exact,
+            })),
+            weekly: Some(WindowCorroboration::Present(CorroboratedWindow {
+                reading: reading(200),
+                confidence: DataConfidence::Exact,
+            })),
+            monthly: Some(WindowCorroboration::Present(CorroboratedWindow {
+                reading: reading(300),
+                confidence: DataConfidence::Exact,
+            })),
+        }
+    }
+
+    fn bind(proof: &mut ObservedProof, harness: SuggestionHarness, model: &str) {
+        proof.harness = harness;
+        proof.model = model.to_owned();
+        proof.machine_id = Uuid::from_u128(1);
+    }
+
+    fn corroborate(proof: &mut ObservedProof, window: Window, value: WindowReading) {
+        let corroborated = WindowCorroboration::Present(CorroboratedWindow {
+            reading: value,
+            confidence: DataConfidence::Exact,
+        });
+        let corroboration = proof.corroboration.as_mut().expect("corroboration");
+        match window {
+            Window::FiveHour => corroboration.five_hour = Some(corroborated),
+            Window::Weekly => corroboration.weekly = Some(corroborated),
+            Window::Monthly => corroboration.monthly = Some(corroborated),
+            Window::WeeklyFable => {}
+        }
+    }
+
     fn subscription_proof(provider: &'static str) -> ObservedProof {
         ObservedProof {
+            harness: SuggestionHarness::Codex,
+            model: "gpt-6.1-sol".to_owned(),
+            machine_id: Uuid::from_u128(1),
             account: "owner".to_owned(),
             observed_at: now() - chrono::TimeDelta::seconds(60),
             expires_at: Some(now() + chrono::TimeDelta::hours(1)),
@@ -760,6 +1011,7 @@ mod tests {
             paid_api: PaidRisk::Excluded,
             paid_overage: PaidOverageRisk::Excluded,
             basis: BillingBasis::Subscription { provider },
+            corroboration: Some(full_corroboration()),
         }
     }
 
@@ -777,6 +1029,9 @@ mod tests {
 
     fn zero_proof() -> ObservedProof {
         ObservedProof {
+            harness: SuggestionHarness::Opencode,
+            model: "opencode-go/deepseek-v4.1-flash-free".to_owned(),
+            machine_id: Uuid::from_u128(1),
             account: "owner".to_owned(),
             observed_at: now() - chrono::TimeDelta::seconds(60),
             expires_at: Some(now() + chrono::TimeDelta::hours(1)),
@@ -784,6 +1039,7 @@ mod tests {
             paid_api: PaidRisk::Excluded,
             paid_overage: PaidOverageRisk::Excluded,
             basis: BillingBasis::ZeroPriced(zero_evidence()),
+            corroboration: Some(full_corroboration()),
         }
     }
 
@@ -825,7 +1081,13 @@ mod tests {
             admitted.basis,
             AdmittedBasis::Subscription { provider: "codex" }
         );
-        let mut pi = codex_input(&proof, Some(&state));
+        let mut pi_proof = subscription_proof("codex");
+        bind(
+            &mut pi_proof,
+            SuggestionHarness::Pi,
+            "openai-codex/gpt-6.1-sol",
+        );
+        let mut pi = codex_input(&pi_proof, Some(&state));
         pi.harness = SuggestionHarness::Pi;
         pi.model = "openai-codex/gpt-6.1-sol";
         assert!(evaluate(&pi).is_ok());
@@ -835,10 +1097,21 @@ mod tests {
 
     #[test]
     fn go_succeeds_and_free_suffix_never_skips_go_quota() {
-        let proof = subscription_proof("opencode");
+        let mut proof = subscription_proof("opencode");
+        bind(
+            &mut proof,
+            SuggestionHarness::Opencode,
+            "opencode-go/deepseek-v4.1-flash",
+        );
         let state = quota("opencode");
         assert!(evaluate(&go_input(&proof, Some(&state))).is_ok());
-        let mut free_labelled = go_input(&proof, Some(&state));
+        let mut free_proof = subscription_proof("opencode");
+        bind(
+            &mut free_proof,
+            SuggestionHarness::Opencode,
+            "opencode-go/deepseek-v4.1-flash-free",
+        );
+        let mut free_labelled = go_input(&free_proof, Some(&state));
         free_labelled.model = "opencode-go/deepseek-v4.1-flash-free";
         assert!(evaluate(&free_labelled).is_ok());
         let mut exhausted = quota("opencode");
@@ -852,7 +1125,7 @@ mod tests {
         // Модель Go с суффиксом при пустом месяце обязана отказать так же.
         let mut missing = quota("opencode");
         missing.monthly = None;
-        let mut labelled = go_input(&proof, Some(&missing));
+        let mut labelled = go_input(&free_proof, Some(&missing));
         labelled.model = "opencode-go/deepseek-v4.1-flash-free";
         assert_refusal(
             &labelled,
@@ -863,20 +1136,29 @@ mod tests {
     }
 
     #[test]
-    fn zero_priced_succeeds_without_subscription_quota_only_with_full_evidence() {
+    fn zero_priced_go_free_succeeds_with_go_quota_and_zero_tiers() {
         let proof = zero_proof();
-        let mut input = codex_input(&proof, None);
-        input.harness = SuggestionHarness::Pi;
-        input.model = "home-gemma/27b";
+        let state = quota("opencode");
+        let mut input = codex_input(&proof, Some(&state));
+        input.harness = SuggestionHarness::Opencode;
+        input.model = "opencode-go/deepseek-v4.1-flash-free";
         let admitted = evaluate(&input).unwrap();
         assert_eq!(admitted.basis, AdmittedBasis::ZeroPriced);
+        // Прежний «домашний» путь больше не допустим ни при каком нулевом доказательстве.
+        let mut home_proof = zero_proof();
+        bind(&mut home_proof, SuggestionHarness::Pi, "home-gemma/27b");
+        let mut home = codex_input(&home_proof, Some(&state));
+        home.harness = SuggestionHarness::Pi;
+        home.model = "home-gemma/27b";
+        assert_refusal(&home, Refusal::UnsupportedPath);
+
         let mut nonzero = zero_proof();
         if let BillingBasis::ZeroPriced(evidence) = &mut nonzero.basis {
             evidence.output_per_million = Some(1);
         }
-        let mut input = codex_input(&nonzero, None);
-        input.harness = SuggestionHarness::Pi;
-        input.model = "home-gemma/27b";
+        let mut input = codex_input(&nonzero, Some(&state));
+        input.harness = SuggestionHarness::Opencode;
+        input.model = "opencode-go/deepseek-v4.1-flash-free";
         assert_refusal(
             &input,
             Refusal::NonZeroChargeTier {
@@ -887,9 +1169,9 @@ mod tests {
         if let BillingBasis::ZeroPriced(evidence) = &mut missing_tier.basis {
             evidence.cache_write_per_million = None;
         }
-        let mut input = codex_input(&missing_tier, None);
-        input.harness = SuggestionHarness::Pi;
-        input.model = "home-gemma/27b";
+        let mut input = codex_input(&missing_tier, Some(&state));
+        input.harness = SuggestionHarness::Opencode;
+        input.model = "opencode-go/deepseek-v4.1-flash-free";
         assert_refusal(
             &input,
             Refusal::MissingChargeTier {
@@ -900,9 +1182,9 @@ mod tests {
         if let BillingBasis::ZeroPriced(evidence) = &mut negative.basis {
             evidence.input_per_million = Some(-1);
         }
-        let mut input = codex_input(&negative, None);
-        input.harness = SuggestionHarness::Pi;
-        input.model = "home-gemma/27b";
+        let mut input = codex_input(&negative, Some(&state));
+        input.harness = SuggestionHarness::Opencode;
+        input.model = "opencode-go/deepseek-v4.1-flash-free";
         assert_refusal(
             &input,
             Refusal::InvalidChargeTier {
@@ -913,47 +1195,48 @@ mod tests {
         if let BillingBasis::ZeroPriced(evidence) = &mut fallback.basis {
             evidence.fallback = FallbackKind::Unknown;
         }
-        let mut input = codex_input(&fallback, None);
-        input.harness = SuggestionHarness::Pi;
-        input.model = "home-gemma/27b";
+        let mut input = codex_input(&fallback, Some(&state));
+        input.harness = SuggestionHarness::Opencode;
+        input.model = "opencode-go/deepseek-v4.1-flash-free";
         assert_refusal(&input, Refusal::ZeroFallbackUnproven);
         let mut stale = zero_proof();
         if let BillingBasis::ZeroPriced(evidence) = &mut stale.basis {
             evidence.verified_at = now() - chrono::TimeDelta::seconds(2101);
         }
-        let mut input = codex_input(&stale, None);
-        input.harness = SuggestionHarness::Pi;
-        input.model = "home-gemma/27b";
+        let mut input = codex_input(&stale, Some(&state));
+        input.harness = SuggestionHarness::Opencode;
+        input.model = "opencode-go/deepseek-v4.1-flash-free";
         assert_refusal(&input, Refusal::StaleZeroCharge);
     }
 
     #[test]
     fn zero_priced_must_not_bypass_allowlist_or_go_quota() {
-        // RED: положительное нулевое доказательство не должно пропускать Zen.
-        let proof = zero_proof();
-        let mut zen = codex_input(&proof, None);
+        // Zen запрещён при любом основании, в том числе нулевом.
+        let mut zen_proof = zero_proof();
+        bind(
+            &mut zen_proof,
+            SuggestionHarness::Opencode,
+            "opencode/some-zen-model-free",
+        );
+        let mut zen = codex_input(&zen_proof, None);
         zen.harness = SuggestionHarness::Opencode;
         zen.model = "opencode/some-zen-model-free";
-        assert!(
-            evaluate(&zen).is_err(),
-            "Zen under zero basis must be refused"
-        );
-        // RED: Go-free без строки квоты Go проходить не должен.
+        assert_refusal(&zen, Refusal::WrongModel);
+        // Go-free без строки квоты Go проходить не должен.
+        let proof = zero_proof();
         let mut go_free = codex_input(&proof, None);
         go_free.harness = SuggestionHarness::Opencode;
         go_free.model = "opencode-go/deepseek-v4.1-flash-free";
-        assert!(
-            evaluate(&go_free).is_err(),
-            "Go-free without Go quota must be refused"
+        assert_refusal(&go_free, Refusal::MissingQuotaRow);
+        // Нулевое основание вне opencode-go/*-free недопустимо.
+        let mut arbitrary_proof = zero_proof();
+        bind(
+            &mut arbitrary_proof,
+            SuggestionHarness::Codex,
+            "gpt-6.1-sol",
         );
-        // RED: произвольная модель Codex/Pi при нулевом доказательстве недопустима.
-        let mut arbitrary = codex_input(&proof, None);
-        arbitrary.harness = SuggestionHarness::Codex;
-        arbitrary.model = "gpt-6.1-sol";
-        assert!(
-            evaluate(&arbitrary).is_err(),
-            "zero basis outside opencode-go/*-free must be refused"
-        );
+        let arbitrary = codex_input(&arbitrary_proof, None);
+        assert_refusal(&arbitrary, Refusal::UnsupportedPath);
     }
 
     #[test]
@@ -1028,21 +1311,36 @@ mod tests {
         let codex_proof = subscription_proof("codex");
         let codex_state = quota("codex");
         // Pi без точного префикса подписочного провайдера.
-        let mut pi_wrong = codex_input(&codex_proof, Some(&codex_state));
+        let mut pi_proof = subscription_proof("codex");
+        bind(&mut pi_proof, SuggestionHarness::Pi, "kimi-coding/k3");
+        let mut pi_wrong = codex_input(&pi_proof, Some(&codex_state));
         pi_wrong.harness = SuggestionHarness::Pi;
         pi_wrong.model = "kimi-coding/k3";
         assert_refusal(&pi_wrong, Refusal::WrongModel);
-        let mut pi_empty = codex_input(&codex_proof, Some(&codex_state));
+        let mut pi_empty_proof = subscription_proof("codex");
+        bind(&mut pi_empty_proof, SuggestionHarness::Pi, "openai-codex/");
+        let mut pi_empty = codex_input(&pi_empty_proof, Some(&codex_state));
         pi_empty.harness = SuggestionHarness::Pi;
         pi_empty.model = "openai-codex/";
         assert_refusal(&pi_empty, Refusal::WrongModel);
         // OpenCode с подпиской Codex — неподдерживаемый путь, а не вывод по префиксу.
-        let mut oc_wrong = codex_input(&codex_proof, Some(&codex_state));
+        let mut oc_proof = subscription_proof("codex");
+        bind(
+            &mut oc_proof,
+            SuggestionHarness::Opencode,
+            "opencode-go/deepseek-v4.1-flash",
+        );
+        let mut oc_wrong = codex_input(&oc_proof, Some(&codex_state));
         oc_wrong.harness = SuggestionHarness::Opencode;
         oc_wrong.model = "opencode-go/deepseek-v4.1-flash";
         assert_refusal(&oc_wrong, Refusal::UnsupportedPath);
 
-        let go_proof = subscription_proof("opencode");
+        let mut go_proof = subscription_proof("opencode");
+        bind(
+            &mut go_proof,
+            SuggestionHarness::Opencode,
+            "opencode/some-zen-model",
+        );
         let go_state = quota("opencode");
         // Zen `opencode/*` — не Go, даже если доказательство названо подпиской Go.
         let mut zen = go_input(&go_proof, Some(&go_state));
@@ -1179,12 +1477,17 @@ mod tests {
 
     #[test]
     fn codex_allows_confirmed_fresh_five_hour_absence_but_go_does_not() {
-        let proof = subscription_proof("codex");
+        let absent_at = now() - chrono::TimeDelta::seconds(60);
+        let mut proof = subscription_proof("codex");
+        proof.corroboration.as_mut().unwrap().five_hour = Some(WindowCorroboration::Absent {
+            observed_at: absent_at,
+        });
         let mut absent = quota("codex");
         absent.five_hour = None;
-        absent.five_hour_absent_at = Some(now() - chrono::TimeDelta::seconds(60));
+        absent.five_hour_absent_at = Some(absent_at);
         assert!(evaluate(&codex_input(&proof, Some(&absent))).is_ok());
 
+        let proof = subscription_proof("codex");
         let mut stale_absent = quota("codex");
         stale_absent.five_hour = None;
         stale_absent.five_hour_absent_at = Some(now() - chrono::TimeDelta::seconds(2101));
@@ -1205,10 +1508,15 @@ mod tests {
             },
         );
 
-        let go_proof = subscription_proof("opencode");
+        let mut go_proof = subscription_proof("opencode");
+        bind(
+            &mut go_proof,
+            SuggestionHarness::Opencode,
+            "opencode-go/deepseek-v4.1-flash",
+        );
         let mut go_absent = quota("opencode");
         go_absent.five_hour = None;
-        go_absent.five_hour_absent_at = Some(now() - chrono::TimeDelta::seconds(60));
+        go_absent.five_hour_absent_at = Some(absent_at);
         assert_refusal(
             &go_input(&go_proof, Some(&go_absent)),
             Refusal::MissingWindow {
@@ -1219,34 +1527,39 @@ mod tests {
 
     #[test]
     fn threshold_boundaries_and_owner_reserve_are_permille_exact() {
-        let proof = subscription_proof("codex");
-
         // Остаток 51 промилле при пороге 5% проходит, ровно 50 — отказ.
+        let mut proof = subscription_proof("codex");
+        corroborate(&mut proof, Window::Weekly, reading(949));
         let mut passing = quota("codex");
         passing.weekly = Some(reading(949));
         assert!(evaluate(&codex_input(&proof, Some(&passing))).is_ok());
+        let mut at_limit_proof = subscription_proof("codex");
+        corroborate(&mut at_limit_proof, Window::Weekly, reading(950));
         let mut at_limit = quota("codex");
         at_limit.weekly = Some(reading(950));
         assert_refusal(
-            &codex_input(&proof, Some(&at_limit)),
+            &codex_input(&at_limit_proof, Some(&at_limit)),
             Refusal::BelowThreshold {
                 window: Window::Weekly,
             },
         );
 
         // Порог владельца выше минимума: 20% → 201 проходит, 200 отказывает.
-        let danger_state = quota("codex");
-        let mut danger20 = codex_input(&proof, Some(&danger_state));
+        let mut danger_proof = subscription_proof("codex");
+        corroborate(&mut danger_proof, Window::Weekly, reading(799));
+        let mut danger20_state = quota("codex");
+        danger20_state.weekly = Some(reading(799));
+        let mut danger20 = codex_input(&danger_proof, Some(&danger20_state));
         danger20.settings.danger_remaining_pct = 20;
-        let mut state = quota("codex");
-        state.weekly = Some(reading(799));
-        danger20.quota = Some(&state);
         assert!(evaluate(&danger20).is_ok());
-        let mut state = quota("codex");
-        state.weekly = Some(reading(800));
-        danger20.quota = Some(&state);
+        let mut danger20_at = codex_input(&danger_proof, Some(&danger20_state));
+        danger20_at.settings.danger_remaining_pct = 20;
+        let mut at_state = quota("codex");
+        at_state.weekly = Some(reading(800));
+        danger20_at.quota = Some(&at_state);
+        danger20_at.settings.danger_remaining_pct = 20;
         assert_refusal(
-            &danger20,
+            &danger20_at,
             Refusal::BelowThreshold {
                 window: Window::Weekly,
             },
@@ -1254,17 +1567,20 @@ mod tests {
 
         // Недельный резерв владельца выше красного порога: остаток 200 при резерве 20% отказывает,
         // 201 проходит; пятичасовое окно резервом не затрагивается.
-        let reserve_state = quota("codex");
-        let mut reserve_input = codex_input(&proof, Some(&reserve_state));
+        let mut reserve_proof = subscription_proof("codex");
+        corroborate(&mut reserve_proof, Window::Weekly, reading(800));
+        let mut reserve_state = quota("codex");
+        reserve_state.weekly = Some(reading(800));
+        let mut reserve_input = codex_input(&reserve_proof, Some(&reserve_state));
         reserve_input.settings.reserve_remaining_pct = 20;
-        let mut state = quota("codex");
-        state.weekly = Some(reading(800));
-        reserve_input.quota = Some(&state);
         assert_refusal(&reserve_input, Refusal::WeeklyOwnerReserve);
-        let mut state = quota("codex");
-        state.weekly = Some(reading(799));
-        reserve_input.quota = Some(&state);
-        assert!(evaluate(&reserve_input).is_ok());
+        let mut reserve_ok_proof = subscription_proof("codex");
+        corroborate(&mut reserve_ok_proof, Window::Weekly, reading(799));
+        let mut reserve_ok_state = quota("codex");
+        reserve_ok_state.weekly = Some(reading(799));
+        let mut reserve_ok = codex_input(&reserve_ok_proof, Some(&reserve_ok_state));
+        reserve_ok.settings.reserve_remaining_pct = 20;
+        assert!(evaluate(&reserve_ok).is_ok());
     }
 
     #[test]
@@ -1343,6 +1659,13 @@ mod tests {
                 tier: ChargeTier::Input,
             },
             Refusal::ZeroFallbackUnproven,
+            Refusal::ProofBindingMismatch,
+            Refusal::MissingWindowCorroboration {
+                window: Window::Weekly,
+            },
+            Refusal::CorroborationMismatch {
+                window: Window::Weekly,
+            },
         ];
         let mut codes: Vec<&str> = refusals.iter().map(Refusal::code).collect();
         let total = codes.len();
@@ -1363,6 +1686,97 @@ mod tests {
             }
             .code(),
             "remaining_below_threshold"
+        );
+    }
+
+    #[test]
+    fn proof_binding_mismatch_and_debug_redaction() {
+        let state = quota("codex");
+        let mut wrong_harness = subscription_proof("codex");
+        bind(&mut wrong_harness, SuggestionHarness::Pi, "gpt-6.1-sol");
+        assert_refusal(
+            &codex_input(&wrong_harness, Some(&state)),
+            Refusal::ProofBindingMismatch,
+        );
+        let mut wrong_model = subscription_proof("codex");
+        bind(&mut wrong_model, SuggestionHarness::Codex, "other-model");
+        assert_refusal(
+            &codex_input(&wrong_model, Some(&state)),
+            Refusal::ProofBindingMismatch,
+        );
+        let mut wrong_machine = subscription_proof("codex");
+        wrong_machine.machine_id = Uuid::from_u128(2);
+        assert_refusal(
+            &codex_input(&wrong_machine, Some(&state)),
+            Refusal::ProofBindingMismatch,
+        );
+        // Метка учётной записи открытым текстом в Debug не попадает.
+        let proof = subscription_proof("codex");
+        let rendered = format!("{proof:?}");
+        assert!(
+            !rendered.contains("owner"),
+            "debug leaks account: {rendered}"
+        );
+        assert!(rendered.contains("<redacted>"));
+        let admitted = evaluate(&codex_input(&proof, Some(&state))).unwrap();
+        let rendered = format!("{admitted:?}");
+        assert!(
+            !rendered.contains("owner"),
+            "debug leaks account: {rendered}"
+        );
+    }
+
+    #[test]
+    fn corroboration_is_required_and_must_agree_with_stored_row() {
+        let state = quota("codex");
+        // Сохранённый общий флаг Exact сам по себе не доказательство (маскировка):
+        // без послойного подтверждения — отказ до окон.
+        let mut no_corroboration = subscription_proof("codex");
+        no_corroboration.corroboration = None;
+        assert_refusal(
+            &codex_input(&no_corroboration, Some(&state)),
+            Refusal::MissingWindowCorroboration {
+                window: Window::FiveHour,
+            },
+        );
+        let mut missing_weekly = subscription_proof("codex");
+        missing_weekly.corroboration.as_mut().unwrap().weekly = None;
+        assert_refusal(
+            &codex_input(&missing_weekly, Some(&state)),
+            Refusal::MissingWindowCorroboration {
+                window: Window::Weekly,
+            },
+        );
+        let mut mismatch = subscription_proof("codex");
+        corroborate(&mut mismatch, Window::Weekly, reading(201));
+        assert_refusal(
+            &codex_input(&mismatch, Some(&state)),
+            Refusal::CorroborationMismatch {
+                window: Window::Weekly,
+            },
+        );
+        let mut estimated = subscription_proof("codex");
+        estimated.corroboration.as_mut().unwrap().weekly =
+            Some(WindowCorroboration::Present(CorroboratedWindow {
+                reading: reading(200),
+                confidence: DataConfidence::Estimated,
+            }));
+        assert_refusal(
+            &codex_input(&estimated, Some(&state)),
+            Refusal::EstimatedWindow {
+                window: Window::Weekly,
+            },
+        );
+        // Отсутствующее окно требует подтверждения именно отсутствия, а не показаний.
+        let proof = subscription_proof("codex");
+        let mut absent_state = quota("codex");
+        absent_state.five_hour = None;
+        absent_state.five_hour_absent_at = Some(now() - chrono::TimeDelta::seconds(60));
+        assert_refusal(
+            &codex_input(&proof, Some(&absent_state)),
+            Refusal::CorroborationMismatch {
+                window: Window::FiveHour,
+            },
         );
     }
 
@@ -1470,6 +1884,112 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(exact, 0, "the helper must not manufacture a backing row");
+    }
+
+    #[tokio::test]
+    async fn tx_helper_zero_go_free_reads_go_row() {
+        let pool = crate::testkit::db().await;
+        let owner_id = owner(&pool).await;
+        insert_limits(
+            &pool,
+            "opencode",
+            "owner",
+            now() - chrono::TimeDelta::seconds(60),
+        )
+        .await;
+        let proof = zero_proof();
+        let request = TxRequest {
+            harness: SuggestionHarness::Opencode,
+            model: "opencode-go/deepseek-v4.1-flash-free",
+            machine_id: Uuid::from_u128(1),
+            effective_account: "owner",
+            proof: Some(&proof),
+            now: now(),
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        let admitted = admit_in_tx(&mut conn, owner_id, &LimitsConfig::default(), request)
+            .await
+            .unwrap();
+        assert_eq!(admitted.basis, AdmittedBasis::ZeroPriced);
+    }
+
+    #[tokio::test]
+    async fn tx_helper_refuses_partial_tuple_and_absent_contradiction() {
+        let pool = crate::testkit::db().await;
+        let owner_id = owner(&pool).await;
+        insert_limits(
+            &pool,
+            "codex",
+            "owner",
+            now() - chrono::TimeDelta::seconds(60),
+        )
+        .await;
+        // Частичная пара окна: значение есть, времени наблюдения нет.
+        sqlx::query("update provider_limits set weekly_observed_at=null where provider='codex'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let proof = subscription_proof("codex");
+        let mut conn = pool.acquire().await.unwrap();
+        let error = admit_in_tx(
+            &mut conn,
+            owner_id,
+            &LimitsConfig::default(),
+            tx_request(&proof),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AdmissionError::Refusal(Refusal::ContradictoryWindow {
+                window: Window::Weekly
+            })
+        ));
+        // Отметка об отсутствии при любом поле пятичасового окна противоречива.
+        sqlx::query(
+            "update provider_limits set weekly_observed_at=$1, five_hour_absent_at=$1              where provider='codex'",
+        )
+        .bind(now() - chrono::TimeDelta::seconds(60))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let error = admit_in_tx(
+            &mut conn,
+            owner_id,
+            &LimitsConfig::default(),
+            tx_request(&proof),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AdmissionError::Refusal(Refusal::ContradictoryWindow {
+                window: Window::FiveHour
+            })
+        ));
+        // И при одном лишь сроке сброса пятичасового окна.
+        sqlx::query(
+            "update provider_limits set five_hour_used_permille=null,              five_hour_observed_at=null where provider='codex'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let error = admit_in_tx(
+            &mut conn,
+            owner_id,
+            &LimitsConfig::default(),
+            tx_request(&proof),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AdmissionError::Refusal(Refusal::ContradictoryWindow {
+                window: Window::FiveHour
+            })
+        ));
     }
 
     #[tokio::test]
