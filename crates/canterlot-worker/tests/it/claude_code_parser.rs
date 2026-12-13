@@ -2925,6 +2925,222 @@ fn system_init_switch_to_new_main_replaces_finished_window() {
 }
 
 #[test]
+fn second_turn_without_usage_does_not_repeat_previous_measurement() {
+    let model_a = "claude-opus-5-5";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    parser.set_input_command(command_a);
+    let mut a_parsed = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(50_000)),
+    );
+    a_parsed.extend(parser.feed(&cost_turn(
+        command_a,
+        json!({model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}),
+    )));
+    let (_, tokens, window) = finished_fields(&a_parsed);
+    assert_eq!((tokens, window), (50_000, 1_000_000));
+
+    // Второй ход той же модели: настоящий корневой текст есть, замера нет.
+    parser.set_input_command(command_b);
+    let mut b_parsed = feed_all(&mut parser, &root_text_frames(model_a, "msg_a2", None));
+    b_parsed.extend(parser.feed(&cost_turn(
+        command_b,
+        json!({model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}),
+    )));
+    let (usage, tokens, window) = finished_fields(&b_parsed);
+    assert_eq!(
+        (tokens, window),
+        (0, 1_000_000),
+        "a missing measurement is not the previous turn's 50k again, but the known window stays"
+    );
+    assert_eq!(
+        model_usage_of(&usage, model_a).input_tokens,
+        0,
+        "the cumulative delta of the unchanged baseline is still zero"
+    );
+}
+
+#[test]
+fn switched_back_without_usage_does_not_resurrect_first_measurement() {
+    let model_a = "claude-opus-5-5";
+    let model_b = "claude-opus-5-6";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let command_c = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+    let mut parser = Parser::new();
+    parser.set_input_command(command_a);
+    let mut parsed = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(50_000)),
+    );
+    parsed.extend(parser.feed(&cost_turn(
+        command_a,
+        json!({model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}),
+    )));
+    assert_eq!(finished_fields(&parsed).1, 50_000);
+
+    parser.set_input_command(command_b);
+    let mut parsed = feed_all(&mut parser, &root_text_frames(model_b, "msg_b", None));
+    parsed.extend(parser.feed(&cost_turn(
+        command_b,
+        json!({
+            model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000)),
+            model_b: cumulative_entry(300, 30, 0.9, Some(200_000)),
+        }),
+    )));
+    assert_eq!(
+        (finished_fields(&parsed).1, finished_fields(&parsed).2),
+        (0, 200_000),
+        "the B turn without a measurement reports none of A's tokens"
+    );
+
+    parser.set_input_command(command_c);
+    let mut parsed = feed_all(&mut parser, &root_text_frames(model_a, "msg_a2", None));
+    parsed.extend(parser.feed(&cost_turn(
+        command_c,
+        json!({
+            model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000)),
+            model_b: cumulative_entry(300, 30, 0.9, Some(200_000)),
+        }),
+    )));
+    assert_eq!(
+        (finished_fields(&parsed).1, finished_fields(&parsed).2),
+        (0, 1_000_000),
+        "switching back to A does not resurrect the first turn's measurement"
+    );
+}
+
+#[test]
+fn synthetic_error_zero_usage_does_not_replace_valid_measurement() {
+    let model_a = "claude-opus-5-5";
+    let command = command_id();
+    let mut parser = Parser::new();
+    parser.set_input_command(command);
+    let _ = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(50_000)),
+    );
+    // Форма синтетического отказа из service_failure.jsonl: модель `<synthetic>`,
+    // явный usage нулями — это маркер отсутствия расхода, не замер модели.
+    let synthetic = parser.feed(
+        &json!({"type":"assistant","parent_tool_use_id":null,
+            "error":"server_error","is_api_error_message":true,"api_error_status":null,
+            "message":{"id":"syn","model":"<synthetic>","role":"assistant",
+                "content":[{"type":"text","text":"API Error: Connection refused"}],
+                "usage":{"input_tokens":0,"cache_read_input_tokens":0,
+                    "cache_creation_input_tokens":0,"output_tokens":0}}})
+        .to_string(),
+    );
+    assert!(
+        synthetic.iter().any(|p| matches!(
+            p,
+            Parsed::AssistantError { kind, .. } if kind == "server_error"
+        )),
+        "the synthetic error is still reported: {synthetic:?}"
+    );
+    let parsed = parser.feed(
+        &json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "api_error_status":500,"user_message_uuids":[command],
+            "modelUsage":{model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}})
+        .to_string(),
+    );
+    let (_, tokens, window) = finished_fields(&parsed);
+    assert_eq!(
+        (tokens, window),
+        (50_000, 1_000_000),
+        "the valid measurement survives the synthetic zero marker"
+    );
+}
+
+#[test]
+fn steer_during_turn_keeps_measurement_for_combined_final() {
+    let model_a = "claude-opus-5-5";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    parser.set_input_command(command_a);
+    let _ = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(50_000)),
+    );
+    // Владелец дописывает сообщение в идущий ход: замер хода общий, не сбрасывается.
+    parser.set_input_command(command_b);
+    let parsed = parser.feed(&cost_turn(
+        command_b,
+        json!({model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}),
+    ));
+    let (_, tokens, window) = finished_fields(&parsed);
+    assert_eq!(
+        (tokens, window),
+        (50_000, 1_000_000),
+        "the combined final of a steered turn keeps its measurement"
+    );
+}
+
+#[test]
+fn adopted_wake_turn_keeps_measurement_when_message_is_written() {
+    let rows = fixtures::replay_fixture_rows("background_wake_2_1_326");
+    let mut parser = Parser::new();
+    let mut before = replay_rows(&mut parser, &rows[..rows.len() - 2]);
+    before.extend(
+        parser.feed(
+            &json!({"type":"stream_event","parent_tool_use_id":null,
+            "event":{"type":"message_start","message":{"id":"w","model":"m",
+                "usage":{"input_tokens":50_000}}}})
+            .to_string(),
+        ),
+    );
+    let first = *adopted(&before).last().expect("the wake turn is adopted");
+    let second = Uuid::now_v7();
+    parser.set_input_command(second);
+    let parsed = parser.feed(&merged_result(second));
+    assert_eq!(finished(&parsed), [first, second]);
+    let tokens: Vec<u64> = parsed
+        .iter()
+        .filter_map(|p| match p {
+            Parsed::Event(AdapterEvent::RunFinished { context_tokens, .. }) => {
+                Some(*context_tokens)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        [0, 50_000],
+        "the adopted run gets no measurement, the written message gets the turn's"
+    );
+}
+
+#[test]
+fn reset_process_drops_measurement_of_the_dead_turn() {
+    let model_a = "claude-opus-5-5";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    parser.set_input_command(command_a);
+    let _ = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(50_000)),
+    );
+    // CLI перезапущен посреди хода: его замер новому процессу не принадлежит.
+    parser.reset_process();
+    parser.set_input_command(command_b);
+    let mut parsed = feed_all(&mut parser, &root_text_frames(model_a, "msg_a2", None));
+    parsed.extend(parser.feed(&cost_turn(
+        command_b,
+        json!({model_a: cumulative_entry(300, 30, 0.9, Some(1_000_000))}),
+    )));
+    let (_, tokens, window) = finished_fields(&parsed);
+    assert_eq!(
+        (tokens, window),
+        (0, 1_000_000),
+        "the dead process's measurement is not reported by the new turn"
+    );
+}
+
+#[test]
 fn duplicate_compact_boundary_is_dropped_by_frame_identity() {
     let mut parser = Parser::new();
     parser.mark_compact_manual(Uuid::now_v7());
