@@ -17,11 +17,17 @@
 //! согласие и единственность брони.
 //!
 //! Порядок блокировок внутри модуля всегда один: согласие → замок пары «провайдер,
-//! аккаунт» → предохранитель → попытка. Замок аккаунта нужен только брони, согласие —
-//! брони и выдаче; расчёт и истечение берут предохранитель до попытки. Вызывающий не
-//! должен брать эти строки в обратном порядке и не должен держать блокировку дольше
-//! короткой транзакции: бронь фиксируется до сетевого вызова, а не после него.
-//! Вызовы не ходят в сеть и не ждут её; разговор, команду и исполнение они только читают.
+//! аккаунт» → предохранитель → попытка. Замок аккаунта берут бронь, выдача и сверка;
+//! расчёт и истечение берут предохранитель до попытки. Вызывающий не должен брать эти
+//! строки в обратном порядке и не должен держать блокировку дольше короткой транзакции:
+//! бронь фиксируется до сетевого вызова, а не после него. Вызовы не ходят в сеть и не
+//! ждут её; разговор, команду и исполнение они только читают.
+//!
+//! Брошенная выдача не исчезает молча: [`reconcile_in_tx`] переводит все истёкшие выдачи
+//! счёта в `unknown`, считает их неудачами и сохраняет паузу. Вызывающий обязан звать
+//! сверку в **отдельной** транзакции и коммитить её до [`reserve_in_tx`]; пока в счёте
+//! осталась истёкшая выдача, бронь отвечает [`ReserveError::StaleGrant`]. Так третья
+//! потеря оставляет паузу даже тогда, когда следующая бронь уже отклонена.
 //!
 //! Встроенные повторы самого CLI не создают новых строк: одна строка — одна попытка
 //! Canterlot на исходный ход, сколько бы запросов ни сделал клиент внутри себя.
@@ -30,12 +36,16 @@
 //! возвращает [`CancelOutcome::TooLate`] и ничего не меняет. Просроченная бронь не
 //! выдаётся, просроченная выдача при первом же расчёте становится `unknown`, а поздняя
 //! квитанция с точной прежней личностью может один раз уточнить такой расход. Повторная
-//! квитанция не переписывает счётчики и ничего не начисляет второй раз.
+//! квитанция не переписывает счётчики и ничего не начисляет второй раз. Позднее уточнение
+//! старой попытки не снимает более новые неудачи и действующую паузу: порядок расчётов
+//! хранится в `settled_seq`, а не выводится из времени.
 //!
 //! `account_binding` — непрозрачный ключ аккаунта от вызывающего, не токен, не почта и не
 //! иной секрет. Текста подсказки, черновика, путей, ошибок и идентификаторов авторизации
 //! в таблице нет; `model` — только имя ожидаемой модели как неизменяемая привязка.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -140,6 +150,8 @@ pub enum RefusalReason {
     LimitsChanged,
     /// Живой процесс или его граница больше не подтверждены.
     ProcessLost,
+    /// Исходная команда или номер её отправки уже другие.
+    DispatchChanged,
 }
 
 impl RefusalReason {
@@ -153,6 +165,7 @@ impl RefusalReason {
             RefusalReason::DraftChanged => "draft_changed",
             RefusalReason::LimitsChanged => "limits_changed",
             RefusalReason::ProcessLost => "process_lost",
+            RefusalReason::DispatchChanged => "dispatch_changed",
         }
     }
 }
@@ -170,6 +183,7 @@ impl FromStr for RefusalReason {
             "draft_changed" => Ok(RefusalReason::DraftChanged),
             "limits_changed" => Ok(RefusalReason::LimitsChanged),
             "process_lost" => Ok(RefusalReason::ProcessLost),
+            "dispatch_changed" => Ok(RefusalReason::DispatchChanged),
             other => Err(format!("unknown suggestion refusal reason: {other}")),
         }
     }
@@ -232,7 +246,7 @@ impl Usage {
 }
 
 /// Запрос брони на исходный ход. Идентификатор попытки выбирает сервер, не клиент.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Reservation {
     pub owner_id: Uuid,
     pub conversation_id: Uuid,
@@ -240,11 +254,31 @@ pub struct Reservation {
     pub input_command_id: Uuid,
     pub execution_id: Uuid,
     pub execution_generation: i64,
+    /// Номер отправки исходной команды, а не поколение исполнения.
+    pub dispatch_attempt: i32,
     /// Ревизия согласия, которую вызывающий видел и подтвердил.
     pub consent_revision: i64,
     pub provider: String,
     pub account_binding: String,
     pub model: String,
+}
+
+impl fmt::Debug for Reservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reservation")
+            .field("owner_id", &self.owner_id)
+            .field("conversation_id", &self.conversation_id)
+            .field("harness", &self.harness)
+            .field("input_command_id", &self.input_command_id)
+            .field("execution_id", &self.execution_id)
+            .field("execution_generation", &self.execution_generation)
+            .field("dispatch_attempt", &self.dispatch_attempt)
+            .field("consent_revision", &self.consent_revision)
+            .field("provider", &self.provider)
+            .field("account_binding", &"<redacted>")
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 impl Reservation {
@@ -258,6 +292,7 @@ impl Reservation {
             input_command_id: self.input_command_id,
             execution_id: self.execution_id,
             execution_generation: self.execution_generation,
+            dispatch_attempt: self.dispatch_attempt,
             provider: self.provider.clone(),
             account_binding: self.account_binding.clone(),
             model: self.model.clone(),
@@ -266,7 +301,7 @@ impl Reservation {
 }
 
 /// Точная личность попытки: любое расхождение — отказ, а не новая попытка.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Identity {
     pub attempt_id: Uuid,
     pub owner_id: Uuid,
@@ -275,9 +310,28 @@ pub struct Identity {
     pub input_command_id: Uuid,
     pub execution_id: Uuid,
     pub execution_generation: i64,
+    pub dispatch_attempt: i32,
     pub provider: String,
     pub account_binding: String,
     pub model: String,
+}
+
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Identity")
+            .field("attempt_id", &self.attempt_id)
+            .field("owner_id", &self.owner_id)
+            .field("conversation_id", &self.conversation_id)
+            .field("harness", &self.harness)
+            .field("input_command_id", &self.input_command_id)
+            .field("execution_id", &self.execution_id)
+            .field("execution_generation", &self.execution_generation)
+            .field("dispatch_attempt", &self.dispatch_attempt)
+            .field("provider", &self.provider)
+            .field("account_binding", &"<redacted>")
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 /// Владелец и разговор, которым принадлежит строка. Для чтения, отмены и отказа.
@@ -289,7 +343,7 @@ pub struct Locator {
 }
 
 /// Сохранённая попытка. Полей с текстом здесь нет и не появится.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Attempt {
     pub id: Uuid,
     pub owner_id: Uuid,
@@ -298,6 +352,7 @@ pub struct Attempt {
     pub input_command_id: Uuid,
     pub execution_id: Uuid,
     pub execution_generation: i64,
+    pub dispatch_attempt: i32,
     pub consent_revision: i64,
     pub provider: String,
     pub account_binding: String,
@@ -308,7 +363,36 @@ pub struct Attempt {
     pub expires_at: DateTime<Utc>,
     pub granted_at: Option<DateTime<Utc>>,
     pub settled_at: Option<DateTime<Utc>>,
+    /// Номер первого расчёта у предохранителя: упорядочивает поздние квитанции.
+    pub settled_seq: Option<i64>,
     pub usage: Usage,
+}
+
+impl fmt::Debug for Attempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Attempt")
+            .field("id", &self.id)
+            .field("owner_id", &self.owner_id)
+            .field("conversation_id", &self.conversation_id)
+            .field("harness", &self.harness)
+            .field("input_command_id", &self.input_command_id)
+            .field("execution_id", &self.execution_id)
+            .field("execution_generation", &self.execution_generation)
+            .field("dispatch_attempt", &self.dispatch_attempt)
+            .field("consent_revision", &self.consent_revision)
+            .field("provider", &self.provider)
+            .field("account_binding", &"<redacted>")
+            .field("model", &self.model)
+            .field("state", &self.state)
+            .field("refusal_reason", &self.refusal_reason)
+            .field("reserved_at", &self.reserved_at)
+            .field("expires_at", &self.expires_at)
+            .field("granted_at", &self.granted_at)
+            .field("settled_at", &self.settled_at)
+            .field("settled_seq", &self.settled_seq)
+            .field("usage", &self.usage)
+            .finish()
+    }
 }
 
 impl Attempt {
@@ -345,6 +429,12 @@ pub enum ReserveError {
     InvalidBinding,
     #[error("invalid execution generation")]
     InvalidGeneration,
+    #[error("invalid dispatch attempt")]
+    InvalidDispatch,
+    #[error("dispatch attempt does not match the input command")]
+    DispatchMismatch,
+    #[error("a granted attempt expired and needs reconciliation")]
+    StaleGrant,
     #[error("suggestion consent is disabled or stale")]
     ConsentChanged,
     #[error("suggestion account is paused")]
@@ -417,6 +507,22 @@ pub enum AttemptError {
     Db(#[from] sqlx::Error),
 }
 
+/// Итог отдельной транзакции сверки: сколько брошенных выдач стало `unknown` и какая
+/// пауза теперь действует по счёту.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reconciled {
+    pub expired: u64,
+    pub paused_until: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReconcileError {
+    #[error("invalid attempt binding")]
+    InvalidBinding,
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
 #[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,
@@ -426,6 +532,7 @@ struct Row {
     input_command_id: Uuid,
     execution_id: Uuid,
     execution_generation: i64,
+    dispatch_attempt: i32,
     consent_revision: i64,
     provider: String,
     account_binding: String,
@@ -436,6 +543,7 @@ struct Row {
     expires_at: DateTime<Utc>,
     granted_at: Option<DateTime<Utc>>,
     settled_at: Option<DateTime<Utc>>,
+    settled_seq: Option<i64>,
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     cache_read_tokens: Option<i64>,
@@ -448,16 +556,17 @@ struct CommandRow {
     kind: String,
     execution_id: Option<Uuid>,
     execution_generation: Option<i64>,
+    dispatch_attempt: i32,
 }
 
 macro_rules! attempt_select {
     ($tail:literal) => {
         concat!(
             "select id, owner_id, conversation_id, harness, input_command_id, ",
-            "execution_id, execution_generation, consent_revision, provider, ",
-            "account_binding, model, state, refusal_reason, reserved_at, expires_at, ",
-            "granted_at, settled_at, input_tokens, output_tokens, cache_read_tokens, ",
-            "cache_write_tokens from suggestion_attempts ",
+            "execution_id, execution_generation, dispatch_attempt, consent_revision, ",
+            "provider, account_binding, model, state, refusal_reason, reserved_at, ",
+            "expires_at, granted_at, settled_at, settled_seq, input_tokens, output_tokens, ",
+            "cache_read_tokens, cache_write_tokens from suggestion_attempts ",
             $tail
         )
     };
@@ -476,6 +585,7 @@ fn map_attempt(row: Row) -> Result<Attempt, sqlx::Error> {
         input_command_id: row.input_command_id,
         execution_id: row.execution_id,
         execution_generation: row.execution_generation,
+        dispatch_attempt: row.dispatch_attempt,
         consent_revision: row.consent_revision,
         provider: row.provider,
         account_binding: row.account_binding,
@@ -486,6 +596,7 @@ fn map_attempt(row: Row) -> Result<Attempt, sqlx::Error> {
         expires_at: row.expires_at,
         granted_at: row.granted_at,
         settled_at: row.settled_at,
+        settled_seq: row.settled_seq,
         usage: Usage {
             input_tokens: row.input_tokens,
             output_tokens: row.output_tokens,
@@ -521,6 +632,7 @@ fn same_identity(row: &Attempt, identity: &Identity) -> bool {
         && row.input_command_id == identity.input_command_id
         && row.execution_id == identity.execution_id
         && row.execution_generation == identity.execution_generation
+        && row.dispatch_attempt == identity.dispatch_attempt
         && row.provider == identity.provider
         && row.account_binding == identity.account_binding
         && row.model == identity.model
@@ -545,13 +657,50 @@ struct BreakerKey<'a> {
     account_binding: &'a str,
 }
 
+/// Скользящее состояние предохранителя: до трёх времён неудач и номер последнего расчёта.
+struct Breaker {
+    recent_failures: Vec<DateTime<Utc>>,
+    paused_until: Option<DateTime<Utc>>,
+    last_seq: i64,
+}
+
+/// Замок пары «провайдер, аккаунт»: одна живая попытка на все CLI и устройства.
+async fn lock_account(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    provider: &str,
+    account_binding: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into suggestion_attempt_accounts (owner_id, provider, account_binding)
+         values ($1, $2, $3)
+         on conflict do nothing",
+    )
+    .bind(owner_id)
+    .bind(provider)
+    .bind(account_binding)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "select 1 from suggestion_attempt_accounts
+          where owner_id = $1 and provider = $2 and account_binding = $3
+            for update",
+    )
+    .bind(owner_id)
+    .bind(provider)
+    .bind(account_binding)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Строка предохранителя всегда существует и заблокирована до строки попытки: порядок
 /// блокировок одинаков во всех путях, поэтому одновременный расчёт не может поменяться
 /// местами и заклинить.
 async fn lock_breaker(
     conn: &mut PgConnection,
     key: &BreakerKey<'_>,
-) -> Result<(i32, Option<DateTime<Utc>>, Option<DateTime<Utc>>), sqlx::Error> {
+) -> Result<Breaker, sqlx::Error> {
     sqlx::query(
         "insert into suggestion_attempt_breakers
              (owner_id, harness, provider, account_binding)
@@ -564,8 +713,12 @@ async fn lock_breaker(
     .bind(key.account_binding)
     .execute(&mut *conn)
     .await?;
-    sqlx::query_as(
-        "select failure_streak, last_failure_at, paused_until
+    let (recent_failures, paused_until, last_seq): (
+        Vec<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        i64,
+    ) = sqlx::query_as(
+        "select recent_failures, paused_until, last_seq
            from suggestion_attempt_breakers
           where owner_id = $1 and harness = $2 and provider = $3
             and account_binding = $4
@@ -576,24 +729,45 @@ async fn lock_breaker(
     .bind(key.provider)
     .bind(key.account_binding)
     .fetch_one(&mut *conn)
-    .await
+    .await?;
+    Ok(Breaker {
+        recent_failures,
+        paused_until,
+        last_seq,
+    })
 }
 
-async fn fail_breaker(
+/// Добавляет неудачу и пересчитывает окно. Хранятся только три самых новых времени:
+/// пауза наступает, когда между новейшей и третьей новейшей неудачей не больше 30 минут.
+/// Точная граница входит в окно, как и в требовании «в пределах 30 минут».
+fn with_failure(breaker: &mut Breaker, failed_at: DateTime<Utc>, now: DateTime<Utc>) {
+    let mut failures = std::mem::take(&mut breaker.recent_failures);
+    failures.push(failed_at);
+    failures.sort_unstable();
+    if let Some(newest) = failures.last().copied() {
+        failures.retain(|at| newest - *at <= BREAKER_WINDOW);
+        if failures.len() > 3 {
+            failures.drain(0..failures.len() - 3);
+        }
+        let computed =
+            (failures.len() == BREAKER_FAILURES as usize).then_some(newest + BREAKER_PAUSE);
+        breaker.paused_until = match (breaker.paused_until, computed) {
+            (Some(existing), Some(computed)) => Some(existing.max(computed)),
+            (Some(existing), None) if existing > now => Some(existing),
+            (_, computed) => computed,
+        };
+    }
+    breaker.recent_failures = failures;
+}
+
+async fn save_breaker(
     conn: &mut PgConnection,
     key: &BreakerKey<'_>,
-    streak: i32,
-    last_failure_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
+    breaker: &Breaker,
 ) -> Result<(), sqlx::Error> {
-    let streak = match last_failure_at {
-        Some(last) if now <= last + BREAKER_WINDOW => (streak + 1).min(BREAKER_FAILURES),
-        _ => 1,
-    };
-    let paused_until = (streak >= BREAKER_FAILURES).then_some(now + BREAKER_PAUSE);
     sqlx::query(
         "update suggestion_attempt_breakers
-            set failure_streak = $5, last_failure_at = $6, paused_until = $7
+            set recent_failures = $5, paused_until = $6, last_seq = $7
           where owner_id = $1 and harness = $2 and provider = $3
             and account_binding = $4",
     )
@@ -601,28 +775,22 @@ async fn fail_breaker(
     .bind(key.harness.as_str())
     .bind(key.provider)
     .bind(key.account_binding)
-    .bind(streak)
-    .bind(now)
-    .bind(paused_until)
+    .bind(&breaker.recent_failures)
+    .bind(breaker.paused_until)
+    .bind(breaker.last_seq)
     .execute(&mut *conn)
     .await?;
     Ok(())
 }
 
-async fn reset_breaker(conn: &mut PgConnection, key: &BreakerKey<'_>) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "update suggestion_attempt_breakers
-            set failure_streak = 0, last_failure_at = null, paused_until = null
-          where owner_id = $1 and harness = $2 and provider = $3
-            and account_binding = $4",
-    )
-    .bind(key.owner_id)
-    .bind(key.harness.as_str())
-    .bind(key.provider)
-    .bind(key.account_binding)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
+async fn reset_breaker(
+    conn: &mut PgConnection,
+    key: &BreakerKey<'_>,
+    breaker: &mut Breaker,
+) -> Result<(), sqlx::Error> {
+    breaker.recent_failures.clear();
+    breaker.paused_until = None;
+    save_breaker(conn, key, breaker).await
 }
 
 async fn lock_attempt(
@@ -658,27 +826,30 @@ async fn refuse_row(
     map_attempt(row)
 }
 
-async fn update_state_and_usage(
+async fn finish_attempt(
     conn: &mut PgConnection,
     id: Uuid,
     outcome: Outcome,
     usage: Usage,
-    now: DateTime<Utc>,
+    settled_at: DateTime<Utc>,
+    seq: Option<i64>,
 ) -> Result<Row, sqlx::Error> {
     sqlx::query_as(
         "update suggestion_attempts
-            set state = $2, settled_at = $3, input_tokens = $4, output_tokens = $5,
+            set state = $2, settled_at = $3, settled_seq = coalesce($8, settled_seq),
+                input_tokens = $4, output_tokens = $5,
                 cache_read_tokens = $6, cache_write_tokens = $7
           where id = $1
           returning *",
     )
     .bind(id)
     .bind(outcome.state().as_str())
-    .bind(now)
+    .bind(settled_at)
     .bind(usage.input_tokens)
     .bind(usage.output_tokens)
     .bind(usage.cache_read_tokens)
     .bind(usage.cache_write_tokens)
+    .bind(seq)
     .fetch_one(&mut *conn)
     .await
 }
@@ -689,6 +860,8 @@ async fn update_state_and_usage(
 /// предохранитель, затем проверяется отсутствие живой попытки у той же пары, и только
 /// потом вставляется строка с серверным `id`. Проигравшая гонку сторона получает
 /// [`ReserveError::AlreadyAttempted`] или [`ReserveError::Busy`] и не пишет ничего.
+/// Пока в счёте есть истёкшая выдача, возвращается [`ReserveError::StaleGrant`]: сначала
+/// отдельно закоммиченная [`reconcile_in_tx`], затем повторная бронь.
 /// Выдавать разрешение отсюда нельзя: для этого нужен отдельный [`grant_in_tx`].
 pub async fn reserve_in_tx(
     conn: &mut PgConnection,
@@ -697,6 +870,9 @@ pub async fn reserve_in_tx(
 ) -> Result<Attempt, ReserveError> {
     if request.execution_generation <= 0 {
         return Err(ReserveError::InvalidGeneration);
+    }
+    if request.dispatch_attempt <= 0 {
+        return Err(ReserveError::InvalidDispatch);
     }
     if request.consent_revision <= 0 {
         return Err(ReserveError::ConsentChanged);
@@ -721,7 +897,7 @@ pub async fn reserve_in_tx(
     }
 
     let command: Option<CommandRow> = sqlx::query_as(
-        "select conversation_id, kind, execution_id, execution_generation
+        "select conversation_id, kind, execution_id, execution_generation, dispatch_attempt
            from commands where id = $1",
     )
     .bind(request.input_command_id)
@@ -740,6 +916,9 @@ pub async fn reserve_in_tx(
         || command.execution_generation != Some(request.execution_generation)
     {
         return Err(ReserveError::ExecutionMismatch);
+    }
+    if command.dispatch_attempt != request.dispatch_attempt {
+        return Err(ReserveError::DispatchMismatch);
     }
 
     let execution: Option<(Uuid, i64)> =
@@ -775,27 +954,31 @@ pub async fn reserve_in_tx(
         return Err(ReserveError::ConsentChanged);
     }
 
-    // Замок на пару провайдера и аккаунта: одна живая попытка на все CLI и устройства.
-    sqlx::query(
-        "insert into suggestion_attempt_accounts (owner_id, provider, account_binding)
-         values ($1, $2, $3)
-         on conflict do nothing",
+    lock_account(
+        conn,
+        request.owner_id,
+        &request.provider,
+        &request.account_binding,
     )
-    .bind(request.owner_id)
-    .bind(&request.provider)
-    .bind(&request.account_binding)
-    .execute(&mut *conn)
     .await?;
-    sqlx::query(
-        "select 1 from suggestion_attempt_accounts
-          where owner_id = $1 and provider = $2 and account_binding = $3
-            for update",
+
+    // Брошенная выдача обязана стать `unknown` до нового разрешения: иначе серия
+    // таймаутов после перезапуска обходила бы паузу. Сверка идёт отдельной
+    // закоммиченной транзакцией вызывающего; здесь только отказ.
+    let stale: bool = sqlx::query_scalar(
+        "select exists(select 1 from suggestion_attempts
+                        where owner_id = $1 and provider = $2 and account_binding = $3
+                          and state = 'granted' and expires_at <= $4)",
     )
     .bind(request.owner_id)
     .bind(&request.provider)
     .bind(&request.account_binding)
+    .bind(now)
     .fetch_one(&mut *conn)
     .await?;
+    if stale {
+        return Err(ReserveError::StaleGrant);
+    }
 
     let key = BreakerKey {
         owner_id: request.owner_id,
@@ -803,8 +986,8 @@ pub async fn reserve_in_tx(
         provider: &request.provider,
         account_binding: &request.account_binding,
     };
-    let (_, _, paused_until) = lock_breaker(conn, &key).await?;
-    if paused_until.is_some_and(|until| until > now) {
+    let breaker = lock_breaker(conn, &key).await?;
+    if breaker.paused_until.is_some_and(|until| until > now) {
         return Err(ReserveError::Paused);
     }
 
@@ -841,9 +1024,9 @@ pub async fn reserve_in_tx(
     let row: Option<Row> = sqlx::query_as(
         "insert into suggestion_attempts
              (id, owner_id, conversation_id, harness, input_command_id, execution_id,
-              execution_generation, consent_revision, provider, account_binding, model,
-              state, reserved_at, expires_at)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'reserved', $12, $13)
+              execution_generation, dispatch_attempt, consent_revision, provider,
+              account_binding, model, state, reserved_at, expires_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'reserved', $13, $14)
          on conflict (conversation_id, input_command_id) do nothing
          returning *",
     )
@@ -854,6 +1037,7 @@ pub async fn reserve_in_tx(
     .bind(request.input_command_id)
     .bind(request.execution_id)
     .bind(request.execution_generation)
+    .bind(request.dispatch_attempt)
     .bind(request.consent_revision)
     .bind(&request.provider)
     .bind(&request.account_binding)
@@ -916,13 +1100,14 @@ pub async fn grant_in_tx(
     .bind(harness.as_str())
     .fetch_optional(&mut *conn)
     .await?;
+    lock_account(conn, owner_id, &provider, &account_binding).await?;
     let key = BreakerKey {
         owner_id,
         harness,
         provider: &provider,
         account_binding: &account_binding,
     };
-    let (_, _, paused_until) = lock_breaker(conn, &key).await?;
+    let breaker = lock_breaker(conn, &key).await?;
 
     let Some(row) = lock_attempt(conn, locator_of(identity)).await? else {
         return Err(GrantError::NotFound);
@@ -946,8 +1131,47 @@ pub async fn grant_in_tx(
         let refused = refuse_row(conn, row.id, RefusalReason::ConsentChanged).await?;
         return Ok(GrantOutcome::Refused(refused));
     }
-    if paused_until.is_some_and(|until| until > now) {
+    if breaker.paused_until.is_some_and(|until| until > now) {
         let refused = refuse_row(conn, row.id, RefusalReason::Paused).await?;
+        return Ok(GrantOutcome::Refused(refused));
+    }
+    // Замок аккаунта уже взят, но живая попытка могла появиться в другой CLI до него:
+    // выдавать вторую нельзя, даже если часы вызывающего ещё не перешли границу брони.
+    let other_live: bool = sqlx::query_scalar(
+        "select exists(select 1 from suggestion_attempts
+                        where owner_id = $1 and provider = $2 and account_binding = $3
+                          and state in ('reserved', 'granted')
+                          and expires_at > $4 and id <> $5)",
+    )
+    .bind(owner_id)
+    .bind(&provider)
+    .bind(&account_binding)
+    .bind(now)
+    .bind(row.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if other_live {
+        let refused = refuse_row(conn, row.id, RefusalReason::Busy).await?;
+        return Ok(GrantOutcome::Refused(refused));
+    }
+    // Исходная команда могла быть отправлена заново: поколение исполнения не заменяет
+    // номер отправки, поэтому перед расходом сверяется вся неизменяемая связка.
+    let proof: Option<CommandRow> = sqlx::query_as(
+        "select conversation_id, kind, execution_id, execution_generation, dispatch_attempt
+           from commands where id = $1",
+    )
+    .bind(row.input_command_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let command_ok = proof.is_some_and(|command| {
+        command.conversation_id == Some(row.conversation_id)
+            && command.kind == "deliver_input"
+            && command.execution_id == Some(row.execution_id)
+            && command.execution_generation == Some(row.execution_generation)
+            && command.dispatch_attempt == row.dispatch_attempt
+    });
+    if !command_ok {
+        let refused = refuse_row(conn, row.id, RefusalReason::DispatchChanged).await?;
         return Ok(GrantOutcome::Refused(refused));
     }
 
@@ -1009,7 +1233,7 @@ pub async fn settle_in_tx(
         provider: &provider,
         account_binding: &account_binding,
     };
-    let (streak, last_failure_at, _) = lock_breaker(conn, &key).await?;
+    let mut breaker = lock_breaker(conn, &key).await?;
 
     let Some(attempt) = lock_attempt(conn, locator_of(identity)).await? else {
         return Err(SettleError::NotFound);
@@ -1025,44 +1249,50 @@ pub async fn settle_in_tx(
             if outcome == Outcome::Unknown {
                 return Ok(attempt);
             }
-            // Поздняя квитанция уточняет неизвестный расход один раз.
-            let row = update_state_and_usage(conn, attempt.id, outcome, usage, now).await?;
-            if outcome == Outcome::Success {
-                reset_breaker(conn, &key).await?;
+            // Поздняя квитанция уточняет расход, но не отменяет более новые неудачи.
+            // Снимать серию может только расчёт, который сам остаётся последним.
+            let latest = attempt.settled_seq == Some(breaker.last_seq);
+            if latest && outcome == Outcome::Success {
+                reset_breaker(conn, &key, &mut breaker).await?;
             }
+            let row = finish_attempt(conn, attempt.id, outcome, usage, now, None).await?;
             map_attempt(row).map_err(SettleError::Db)
         }
         State::Granted => {
+            breaker.last_seq += 1;
+            let seq = breaker.last_seq;
             if now >= attempt.expires_at {
                 // Истёкшая выдача сначала становится неизвестной и считается отказом,
-                // затем та же квитанция может один раз её уточнить.
-                let row: Row = sqlx::query_as(
-                    "update suggestion_attempts
-                        set state = 'unknown', settled_at = $2
-                      where id = $1
-                      returning *",
+                // затем та же квитанция может один раз её уточнить. Временем неудачи
+                // служит срок выдачи, а не момент, когда о нём узнали.
+                with_failure(&mut breaker, attempt.expires_at, now);
+                save_breaker(conn, &key, &breaker).await?;
+                let row = finish_attempt(
+                    conn,
+                    attempt.id,
+                    Outcome::Unknown,
+                    Usage::UNKNOWN,
+                    attempt.expires_at,
+                    Some(seq),
                 )
-                .bind(attempt.id)
-                .bind(now)
-                .fetch_one(&mut *conn)
                 .await?;
-                fail_breaker(conn, &key, streak, last_failure_at, now).await?;
                 if outcome == Outcome::Unknown {
                     return map_attempt(row).map_err(SettleError::Db);
                 }
-                let row = update_state_and_usage(conn, attempt.id, outcome, usage, now).await?;
                 if outcome == Outcome::Success {
-                    reset_breaker(conn, &key).await?;
+                    reset_breaker(conn, &key, &mut breaker).await?;
                 }
+                let row = finish_attempt(conn, attempt.id, outcome, usage, now, None).await?;
                 return map_attempt(row).map_err(SettleError::Db);
             }
-            let row = update_state_and_usage(conn, attempt.id, outcome, usage, now).await?;
             match outcome {
-                Outcome::Success => reset_breaker(conn, &key).await?,
+                Outcome::Success => reset_breaker(conn, &key, &mut breaker).await?,
                 Outcome::Error | Outcome::Unknown => {
-                    fail_breaker(conn, &key, streak, last_failure_at, now).await?;
+                    with_failure(&mut breaker, now, now);
+                    save_breaker(conn, &key, &breaker).await?;
                 }
             }
+            let row = finish_attempt(conn, attempt.id, outcome, usage, now, Some(seq)).await?;
             map_attempt(row).map_err(SettleError::Db)
         }
     }
@@ -1171,24 +1401,128 @@ pub async fn expire_in_tx(
             // Строка могла стать выданной уже после чтения без блокировки: тогда
             // предохранитель не взят, и менять расход здесь нельзя — следующий вызов
             // увидит состояние целиком.
-            let Some((key, (streak, last_failure_at, _))) = breaker else {
+            let Some((key, mut breaker)) = breaker else {
                 return Ok(attempt);
             };
-            let row: Row = sqlx::query_as(
-                "update suggestion_attempts
-                    set state = 'unknown', settled_at = $2
-                  where id = $1
-                  returning *",
+            breaker.last_seq += 1;
+            let seq = breaker.last_seq;
+            with_failure(&mut breaker, attempt.expires_at, now);
+            save_breaker(conn, &key, &breaker).await?;
+            let row = finish_attempt(
+                conn,
+                attempt.id,
+                Outcome::Unknown,
+                Usage::UNKNOWN,
+                attempt.expires_at,
+                Some(seq),
             )
-            .bind(attempt.id)
-            .bind(now)
-            .fetch_one(&mut *conn)
             .await?;
-            fail_breaker(conn, &key, streak, last_failure_at, now).await?;
             map_attempt(row).map_err(AttemptError::Db)
         }
         _ => Ok(attempt),
     }
+}
+
+/// Сводит брошенные выдачи счёта: каждая истёкшая выдача один раз становится `unknown`
+/// и добавляет одну неудачу предохранителю. Новое разрешение после этого не выдаётся,
+/// пока не будет отдельной закоммиченной сверки: иначе серия потерянных выдач после
+/// перезапуска обходила бы паузу.
+///
+/// Вызывающий обязан закоммитить транзакцию сверки **отдельно** от брони: третья потеря
+/// должна оставить паузу даже тогда, когда следующая бронь будет отклонена.
+pub async fn reconcile_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    provider: &str,
+    account_binding: &str,
+    now: DateTime<Utc>,
+) -> Result<Reconciled, ReconcileError> {
+    if !identifier(provider) || !identifier(account_binding) {
+        return Err(ReconcileError::InvalidBinding);
+    }
+    lock_account(conn, owner_id, provider, account_binding).await?;
+
+    let expired: Vec<(Uuid, String, DateTime<Utc>)> = sqlx::query_as(
+        "select id, harness, expires_at
+           from suggestion_attempts
+          where owner_id = $1 and provider = $2 and account_binding = $3
+            and state = 'granted' and expires_at <= $4
+          order by expires_at, id",
+    )
+    .bind(owner_id)
+    .bind(provider)
+    .bind(account_binding)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut expired_count = 0_u64;
+    if !expired.is_empty() {
+        // Предохранители блокируются до строк попыток и в устойчивом порядке.
+        let mut harnesses: Vec<String> = expired
+            .iter()
+            .map(|(_, harness, _)| harness.clone())
+            .collect();
+        harnesses.sort();
+        harnesses.dedup();
+        let mut breakers = BTreeMap::new();
+        for harness_name in &harnesses {
+            let harness: Harness = harness_name
+                .parse()
+                .map_err(|_| sqlx::Error::Protocol("unknown suggestion attempt harness".into()))?;
+            let key = BreakerKey {
+                owner_id,
+                harness,
+                provider,
+                account_binding,
+            };
+            let state = lock_breaker(conn, &key).await?;
+            breakers.insert(harness_name.clone(), (key, state));
+        }
+
+        for (id, harness_name, expires_at) in expired {
+            let Some((key, breaker)) = breakers.get_mut(&harness_name) else {
+                continue;
+            };
+            let seq = breaker.last_seq + 1;
+            // Условие под блокировкой предохранителя: параллельный расчёт мог уже
+            // перевести строку в `unknown` до нашей сверки.
+            let row: Option<Row> = sqlx::query_as(
+                "update suggestion_attempts
+                    set state = 'unknown', settled_at = $2, settled_seq = $3
+                  where id = $1 and state = 'granted' and expires_at <= $4
+                  returning *",
+            )
+            .bind(id)
+            .bind(expires_at)
+            .bind(seq)
+            .bind(now)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if row.is_none() {
+                // Номер не потрачен: строка уже рассчитана другим путём.
+                continue;
+            }
+            breaker.last_seq = seq;
+            with_failure(breaker, expires_at, now);
+            save_breaker(conn, key, breaker).await?;
+            expired_count += 1;
+        }
+    }
+
+    let paused_until: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "select max(paused_until) from suggestion_attempt_breakers
+          where owner_id = $1 and provider = $2 and account_binding = $3",
+    )
+    .bind(owner_id)
+    .bind(provider)
+    .bind(account_binding)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(Reconciled {
+        expired: expired_count,
+        paused_until,
+    })
 }
 
 /// Читает строку владельца и разговора без блокировки.
@@ -1272,8 +1606,8 @@ mod tests {
         sqlx::query(
             "insert into commands
                  (id, machine_id, conversation_id, execution_id, execution_generation,
-                  kind, payload, delivery_state)
-             values ($1, $2, $3, $4, 1, 'deliver_input', '{}', 'completed')",
+                  dispatch_attempt, kind, payload, delivery_state)
+             values ($1, $2, $3, $4, 1, 1, 'deliver_input', '{}', 'completed')",
         )
         .bind(command)
         .bind(machine)
@@ -1317,6 +1651,7 @@ mod tests {
                 input_command_id: command,
                 execution_id: self.execution,
                 execution_generation: 1,
+                dispatch_attempt: 1,
                 consent_revision: 1,
                 provider: "openai".into(),
                 account_binding: "account-a".into(),
@@ -1330,8 +1665,8 @@ mod tests {
             sqlx::query(
                 "insert into commands
                      (id, machine_id, conversation_id, execution_id, execution_generation,
-                      kind, payload, delivery_state)
-                 values ($1, $2, $3, $4, 1, 'deliver_input', '{}', 'completed')",
+                      dispatch_attempt, kind, payload, delivery_state)
+                 values ($1, $2, $3, $4, 1, 1, 'deliver_input', '{}', 'completed')",
             )
             .bind(command)
             .bind(self.machine)
@@ -1383,8 +1718,8 @@ mod tests {
             sqlx::query(
                 "insert into commands
                      (id, machine_id, conversation_id, execution_id, execution_generation,
-                      kind, payload, delivery_state)
-                 values ($1, $2, $3, $4, 1, 'deliver_input', '{}', 'completed')",
+                      dispatch_attempt, kind, payload, delivery_state)
+                 values ($1, $2, $3, $4, 1, 1, 'deliver_input', '{}', 'completed')",
             )
             .bind(command)
             .bind(self.machine)
@@ -1400,6 +1735,7 @@ mod tests {
                 input_command_id: command,
                 execution_id: execution,
                 execution_generation: 1,
+                dispatch_attempt: 1,
                 consent_revision: 1,
                 provider: "openai".into(),
                 account_binding: "account-a".into(),
@@ -1443,6 +1779,32 @@ mod tests {
                 Box::pin(async move { settle_in_tx(conn, &identity, outcome, usage, now).await })
             })
             .await
+        }
+
+        async fn reconcile(&self, now: DateTime<Utc>) -> Result<Reconciled, ReconcileError> {
+            let owner = self.owner;
+            let provider = "openai".to_string();
+            let account = "account-a".to_string();
+            crate::db::in_tx(&self.pool, move |conn| {
+                Box::pin(
+                    async move { reconcile_in_tx(conn, owner, &provider, &account, now).await },
+                )
+            })
+            .await
+        }
+
+        /// Один ход, доведённый до выдачи; возвращает и запрос, и сохранённую строку.
+        async fn granted_turn(&self, now: DateTime<Utc>) -> (Reservation, Attempt) {
+            let request = self.reservation_for(self.next_command().await);
+            let attempt = self.reserve(&request, now).await.unwrap();
+            let granted = self
+                .grant(&request.identity(attempt.id), now)
+                .await
+                .unwrap();
+            let GrantOutcome::Granted(attempt) = granted else {
+                panic!("the turn must be granted: {granted:?}")
+            };
+            (request, attempt)
         }
 
         async fn cancel(&self, locator: Locator) -> Result<CancelOutcome, AttemptError> {
@@ -1503,9 +1865,9 @@ mod tests {
         }
     }
 
-    async fn breaker(f: &Fixture) -> (i32, Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+    async fn breaker(f: &Fixture) -> (i32, Vec<DateTime<Utc>>, Option<DateTime<Utc>>, i64) {
         sqlx::query_as(
-            "select failure_streak, last_failure_at, paused_until
+            "select cardinality(recent_failures), recent_failures, paused_until, last_seq
                from suggestion_attempt_breakers
               where owner_id = $1 and harness = $2 and provider = 'openai'
                 and account_binding = 'account-a'",
@@ -1515,7 +1877,7 @@ mod tests {
         .fetch_optional(&f.pool)
         .await
         .unwrap()
-        .unwrap_or((0, None, None))
+        .unwrap_or((0, Vec::new(), None, 0))
     }
 
     async fn rows(f: &Fixture) -> i64 {
@@ -1524,6 +1886,19 @@ mod tests {
             .fetch_one(&f.pool)
             .await
             .unwrap()
+    }
+
+    async fn live_attempts(f: &Fixture, now: DateTime<Utc>) -> i64 {
+        sqlx::query_scalar(
+            "select count(*) from suggestion_attempts
+              where owner_id = $1 and provider = 'openai' and account_binding = 'account-a'
+                and state in ('reserved', 'granted') and expires_at > $2",
+        )
+        .bind(f.owner)
+        .bind(now)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
     }
 
     async fn set_consent(
@@ -1655,8 +2030,8 @@ mod tests {
         sqlx::query(
             "insert into commands
                  (id, machine_id, conversation_id, execution_id, execution_generation,
-                  kind, payload, delivery_state)
-             values ($1, $2, $3, $4, 1, 'interrupt', '{}', 'completed')",
+                  dispatch_attempt, kind, payload, delivery_state)
+             values ($1, $2, $3, $4, 1, 1, 'interrupt', '{}', 'completed')",
         )
         .bind(interrupt)
         .bind(f.machine)
@@ -1691,6 +2066,20 @@ mod tests {
         assert!(matches!(
             f.reserve(&wrong, now).await,
             Err(ReserveError::InvalidGeneration)
+        ));
+
+        let mut wrong = request.clone();
+        wrong.dispatch_attempt = 2;
+        assert!(matches!(
+            f.reserve(&wrong, now).await,
+            Err(ReserveError::DispatchMismatch)
+        ));
+
+        let mut wrong = request.clone();
+        wrong.dispatch_attempt = 0;
+        assert!(matches!(
+            f.reserve(&wrong, now).await,
+            Err(ReserveError::InvalidDispatch)
         ));
 
         let mut wrong = request.clone();
@@ -1771,11 +2160,13 @@ mod tests {
         assert_eq!(first.input_command_id, f.command);
         assert_eq!(first.execution_id, f.execution);
         assert_eq!(first.execution_generation, 1);
+        assert_eq!(first.dispatch_attempt, 1);
         assert_eq!(first.consent_revision, 1);
         assert_eq!(first.expires_at, at(0) + RESERVATION_TTL);
         assert_eq!(first.reserved_at, at(0));
         assert_eq!(first.granted_at, None);
         assert_eq!(first.settled_at, None);
+        assert_eq!(first.settled_seq, None);
         assert_eq!(first.refusal_reason, None);
         assert!(first.usage.is_unknown());
 
@@ -1864,6 +2255,10 @@ mod tests {
                 ..identity.clone()
             },
             Identity {
+                dispatch_attempt: identity.dispatch_attempt + 1,
+                ..identity.clone()
+            },
+            Identity {
                 owner_id: Uuid::now_v7(),
                 ..identity.clone()
             },
@@ -1899,6 +2294,13 @@ mod tests {
         assert!(matches!(
             f.grant(&identity, at(2)).await,
             Err(GrantError::NotReserved)
+        ));
+        let mut wrong_receipt = identity.clone();
+        wrong_receipt.dispatch_attempt += 1;
+        assert!(matches!(
+            f.settle(&wrong_receipt, Outcome::Success, Usage::UNKNOWN, at(2))
+                .await,
+            Err(SettleError::IdentityMismatch)
         ));
     }
 
@@ -2403,9 +2805,13 @@ mod tests {
         f.failed_turn(at(0)).await;
         f.failed_turn(at(10)).await;
         f.failed_turn(at(20)).await;
-        let (streak, last, paused) = breaker(&f).await;
-        assert_eq!((streak, last), (BREAKER_FAILURES, Some(at(20))));
+        let (streak, recent, paused, seq) = breaker(&f).await;
+        assert_eq!(
+            (streak, recent),
+            (BREAKER_FAILURES, vec![at(0), at(10), at(20)])
+        );
         assert_eq!(paused, Some(at(20) + BREAKER_PAUSE));
+        assert_eq!(seq, 3);
 
         let blocked = f.reservation_for(f.next_command().await);
         assert!(matches!(
@@ -2426,10 +2832,10 @@ mod tests {
         f.failed_turn(at(0)).await;
         f.failed_turn(at(31)).await;
         f.failed_turn(at(62)).await;
-        let (streak, last, paused) = breaker(&f).await;
+        let (streak, recent, paused, seq) = breaker(&f).await;
         assert_eq!(
-            (streak, last, paused),
-            (1, Some(at(62)), None),
+            (streak, recent, paused, seq),
+            (1, vec![at(62)], None, 3),
             "failures more than 30 minutes apart start a new series"
         );
 
@@ -2467,14 +2873,14 @@ mod tests {
         }
         assert_eq!(
             breaker(&f).await,
-            (0, None, None),
+            (0, Vec::new(), None, 0),
             "owner cancel and local refusal are not generation failures"
         );
 
         for minute in 10..13 {
             f.timed_out_turn(at(minute)).await;
         }
-        let (streak, _, paused) = breaker(&f).await;
+        let (streak, _, paused, _) = breaker(&f).await;
         assert_eq!(streak, BREAKER_FAILURES);
         assert!(paused.is_some(), "a timed-out granted attempt counts");
     }
@@ -2492,6 +2898,300 @@ mod tests {
             f.reserve(&other, at(3)).await.is_ok(),
             "a pause on one account must not pause another"
         );
+    }
+
+    #[tokio::test]
+    async fn breaker_needs_three_failures_inside_the_window() {
+        let pool = crate::testkit::db().await;
+        let spread = fixture(&pool, Harness::Pi).await;
+        spread.failed_turn(at(0)).await;
+        spread.failed_turn(at(29)).await;
+        spread.failed_turn(at(58)).await;
+        let (streak, recent, paused, _) = breaker(&spread).await;
+        assert_eq!((streak, recent), (2, vec![at(29), at(58)]));
+        assert_eq!(
+            paused, None,
+            "0, 29 and 58 are not three failures within 30 minutes"
+        );
+
+        let tight = fixture(&pool, Harness::Pi).await;
+        tight.failed_turn(at(29)).await;
+        tight.failed_turn(at(58)).await;
+        tight.failed_turn(at(59)).await;
+        let (streak, recent, paused, seq) = breaker(&tight).await;
+        assert_eq!((streak, recent), (3, vec![at(29), at(58), at(59)]));
+        assert_eq!(paused, Some(at(59) + BREAKER_PAUSE));
+        assert_eq!(seq, 3);
+    }
+
+    #[tokio::test]
+    async fn late_success_keeps_newer_failures_and_pause() {
+        let pool = crate::testkit::db().await;
+        let f = fixture(&pool, Harness::Pi).await;
+        let (older_request, older_attempt) = f.granted_turn(at(0)).await;
+        let older_identity = older_request.identity(older_attempt.id);
+        let unknown = f
+            .settle(&older_identity, Outcome::Unknown, Usage::UNKNOWN, at(1))
+            .await
+            .unwrap();
+        assert_eq!(unknown.state, State::Unknown);
+        assert_eq!(unknown.settled_seq, Some(1));
+
+        f.failed_turn(at(3)).await;
+        f.failed_turn(at(5)).await;
+        let (streak, _, paused, seq) = breaker(&f).await;
+        assert_eq!((streak, seq), (3, 3));
+        let pause = paused.unwrap();
+
+        let usage = Usage {
+            input_tokens: Some(4),
+            ..Usage::UNKNOWN
+        };
+        let upgraded = f
+            .settle(&older_identity, Outcome::Success, usage, at(6))
+            .await
+            .unwrap();
+        assert_eq!(upgraded.state, State::Success);
+        assert_eq!(upgraded.usage, usage);
+        assert_eq!(
+            upgraded.settled_seq,
+            Some(1),
+            "the late upgrade keeps its original order"
+        );
+        let (streak, _, paused, seq) = breaker(&f).await;
+        assert_eq!(
+            (streak, seq),
+            (3, 3),
+            "a stale success must not clear newer failures"
+        );
+        assert_eq!(
+            paused,
+            Some(pause),
+            "a stale success must not lift the pause"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_error_is_not_counted_twice() {
+        let pool = crate::testkit::db().await;
+        let f = fixture(&pool, Harness::Pi).await;
+        let (older_request, older_attempt) = f.granted_turn(at(0)).await;
+        let identity = older_request.identity(older_attempt.id);
+        f.settle(&identity, Outcome::Unknown, Usage::UNKNOWN, at(1))
+            .await
+            .unwrap();
+        f.failed_turn(at(2)).await;
+        assert_eq!((breaker(&f).await).0, 2);
+
+        let usage = Usage {
+            output_tokens: Some(3),
+            ..Usage::UNKNOWN
+        };
+        let upgraded = f
+            .settle(&identity, Outcome::Error, usage, at(3))
+            .await
+            .unwrap();
+        assert_eq!(upgraded.state, State::Error);
+        assert_eq!(upgraded.usage, usage);
+        let (streak, _, paused, _) = breaker(&f).await;
+        assert_eq!(streak, 2, "the unknown was already counted as a failure");
+        assert_eq!(paused, None);
+    }
+
+    #[tokio::test]
+    async fn expired_grant_blocks_reservations_until_reconciled() {
+        let pool = crate::testkit::db().await;
+        let f = fixture(&pool, Harness::Pi).await;
+        let (_, granted) = f.granted_turn(at(0)).await;
+        let next = f.reservation_for(f.next_command().await);
+
+        assert!(matches!(
+            f.reserve(&next, at(3)).await,
+            Err(ReserveError::StaleGrant)
+        ));
+        let reconciled = f.reconcile(at(3)).await.unwrap();
+        assert_eq!(reconciled.expired, 1);
+        assert_eq!(reconciled.paused_until, None);
+
+        let stored = f.read(granted.locator()).await.unwrap();
+        assert_eq!(stored.state, State::Unknown);
+        assert_eq!(stored.settled_at, Some(at(2)));
+        assert_eq!(stored.settled_seq, Some(1));
+        assert!(stored.usage.is_unknown());
+
+        assert_eq!(
+            f.reconcile(at(3)).await.unwrap().expired,
+            0,
+            "a timeout is accounted exactly once"
+        );
+        assert!(f.reserve(&next, at(3)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn three_expired_grants_persist_the_pause() {
+        let pool = crate::testkit::db().await;
+        let f = fixture(&pool, Harness::Pi).await;
+        f.granted_turn(at(0)).await;
+        assert_eq!(f.reconcile(at(2)).await.unwrap().expired, 1);
+        f.granted_turn(at(2)).await;
+        assert_eq!(f.reconcile(at(4)).await.unwrap().expired, 1);
+        f.granted_turn(at(4)).await;
+        let third = f.reconcile(at(6)).await.unwrap();
+        assert_eq!(third.expired, 1);
+        assert_eq!(third.paused_until, Some(at(36)));
+
+        let (streak, recent, paused, seq) = breaker(&f).await;
+        assert_eq!(
+            (streak, recent, paused, seq),
+            (3, vec![at(2), at(4), at(6)], Some(at(36)), 3)
+        );
+        let blocked = f.reservation_for(f.next_command().await);
+        assert!(matches!(
+            f.reserve(&blocked, at(7)).await,
+            Err(ReserveError::Paused)
+        ));
+        assert_eq!(
+            breaker(&f).await.2,
+            Some(at(36)),
+            "the pause survives the rejected reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_and_reserve_across_cli_keep_one_live_attempt() {
+        let pool = crate::testkit::db().await;
+
+        // Бронь Pi пережила свой срок, а резерв Codex успел раньше выдачи.
+        let f = fixture(&pool, Harness::Pi).await;
+        let pi = f.reserve(&f.reservation(), at(0)).await.unwrap();
+        let codex = f.turn(Harness::Codex).await;
+        let codex_attempt = f.reserve(&codex, at(3)).await.unwrap();
+        let late = f
+            .grant(&f.reservation().identity(pi.id), at(1))
+            .await
+            .unwrap();
+        let GrantOutcome::Refused(refused) = late else {
+            panic!("a second live attempt must refuse the late grant: {late:?}")
+        };
+        assert_eq!(refused.refusal_reason, Some(RefusalReason::Busy));
+        assert_eq!(
+            live_attempts(&f, at(2)).await,
+            1,
+            "two CLI must not hold two live attempts"
+        );
+        assert_eq!(
+            f.read(codex_attempt.locator()).await.unwrap().state,
+            State::Reserved
+        );
+
+        // Обратный порядок: выдача продлила срок, и резерв другой CLI получил отказ.
+        let g = fixture(&pool, Harness::Pi).await;
+        let first = g.reserve(&g.reservation(), at(0)).await.unwrap();
+        let granted = g
+            .grant(&g.reservation().identity(first.id), at(1))
+            .await
+            .unwrap();
+        assert!(matches!(granted, GrantOutcome::Granted(_)));
+        let second = g.turn(Harness::Codex).await;
+        assert!(matches!(
+            g.reserve(&second, at(2)).await,
+            Err(ReserveError::Busy)
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_grant_and_reserve_across_cli_keep_one_live_attempt() {
+        let pool = crate::testkit::db().await;
+        let f = fixture(&pool, Harness::Pi).await;
+        let pi = f.reserve(&f.reservation(), at(0)).await.unwrap();
+        let identity = f.reservation().identity(pi.id);
+        let codex = f.turn(Harness::Codex).await;
+        let barrier = Arc::new(Barrier::new(2));
+
+        let grant_task = {
+            let pool = f.pool.clone();
+            let barrier = Arc::clone(&barrier);
+            let identity = identity.clone();
+            tokio::spawn(async move {
+                let mut tx = crate::db::begin(&pool).await.unwrap();
+                barrier.wait().await;
+                let outcome = grant_in_tx(&mut tx, &identity, at(1)).await;
+                match outcome {
+                    Ok(outcome) => {
+                        tx.commit().await.unwrap();
+                        Ok(outcome)
+                    }
+                    Err(error) => {
+                        tx.rollback().await.unwrap();
+                        Err(error)
+                    }
+                }
+            })
+        };
+        let reserve_task = {
+            let pool = f.pool.clone();
+            let barrier = Arc::clone(&barrier);
+            let request = codex.clone();
+            tokio::spawn(async move {
+                let mut tx = crate::db::begin(&pool).await.unwrap();
+                barrier.wait().await;
+                match reserve_in_tx(&mut tx, &request, at(3)).await {
+                    Ok(attempt) => {
+                        tx.commit().await.unwrap();
+                        Ok(attempt)
+                    }
+                    Err(error) => {
+                        tx.rollback().await.unwrap();
+                        Err(error)
+                    }
+                }
+            })
+        };
+        let (grant_join, reserve_join) = tokio::join!(grant_task, reserve_task);
+        let grant_result = grant_join.unwrap();
+        let reserve_result = reserve_join.unwrap();
+        match (&grant_result, &reserve_result) {
+            (Ok(GrantOutcome::Granted(_)), Err(ReserveError::StaleGrant))
+            | (Ok(GrantOutcome::Granted(_)), Err(ReserveError::Busy))
+            | (Ok(GrantOutcome::Refused(_)), Ok(_))
+            | (Err(GrantError::NotReserved), Ok(_)) => {}
+            other => panic!("inconsistent cross-CLI contention: {other:?}"),
+        }
+        assert_eq!(
+            live_attempts(&f, at(2)).await,
+            1,
+            "contention must leave one live attempt: {grant_result:?} {reserve_result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_refuses_when_the_source_dispatch_changed() {
+        let pool = crate::testkit::db().await;
+        let f = fixture(&pool, Harness::Pi).await;
+        let request = f.reservation();
+        let attempt = f.reserve(&request, at(0)).await.unwrap();
+        sqlx::query("update commands set dispatch_attempt = 2 where id = $1")
+            .bind(f.command)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let refused = f.grant(&request.identity(attempt.id), at(1)).await.unwrap();
+        let GrantOutcome::Refused(row) = refused else {
+            panic!("a redispatched command must refuse the grant: {refused:?}")
+        };
+        assert_eq!(row.refusal_reason, Some(RefusalReason::DispatchChanged));
+    }
+
+    #[tokio::test]
+    async fn debug_redacts_the_account_binding() {
+        let pool = crate::testkit::db().await;
+        let f = fixture(&pool, Harness::Pi).await;
+        let request = f.reservation();
+        let attempt = f.reserve(&request, at(0)).await.unwrap();
+        let identity = request.identity(attempt.id);
+        assert!(!format!("{request:?}").contains("account-a"));
+        assert!(!format!("{identity:?}").contains("account-a"));
+        assert!(!format!("{attempt:?}").contains("account-a"));
     }
 
     #[tokio::test]

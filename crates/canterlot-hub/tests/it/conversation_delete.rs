@@ -233,9 +233,9 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
         pool,
         "insert into suggestion_attempts
              (id,owner_id,conversation_id,harness,input_command_id,execution_id,
-              execution_generation,consent_revision,provider,account_binding,model,
-              state,reserved_at,expires_at,granted_at)
-         values($1,$2,$3,'pi',$4,$5,1,1,'synthetic-provider','synthetic-account',
+              execution_generation,dispatch_attempt,consent_revision,provider,
+              account_binding,model,state,reserved_at,expires_at,granted_at)
+         values($1,$2,$3,'pi',$4,$5,1,1,1,'synthetic-provider','synthetic-account',
                 'synthetic-model','granted',now(),now()+interval '1 minute',now())",
         &[Uuid::now_v7(), owner, conversation, command, execution],
     )

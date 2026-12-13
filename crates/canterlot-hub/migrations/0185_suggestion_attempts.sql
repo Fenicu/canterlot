@@ -12,6 +12,7 @@ create table suggestion_attempts (
   input_command_id uuid not null,
   execution_id uuid not null,
   execution_generation bigint not null check (execution_generation > 0),
+  dispatch_attempt integer not null check (dispatch_attempt > 0),
   consent_revision bigint not null check (consent_revision > 0),
   provider text not null check (char_length(provider) between 1 and 200),
   account_binding text not null check (char_length(account_binding) between 1 and 200),
@@ -20,11 +21,12 @@ create table suggestion_attempts (
     ('reserved', 'granted', 'refused', 'cancelled', 'success', 'error', 'unknown')),
   refusal_reason text check (refusal_reason in
     ('expired', 'consent_changed', 'busy', 'paused', 'ineligible',
-     'draft_changed', 'limits_changed', 'process_lost')),
+     'draft_changed', 'limits_changed', 'process_lost', 'dispatch_changed')),
   reserved_at timestamptz not null,
   expires_at timestamptz not null,
   granted_at timestamptz,
   settled_at timestamptz,
+  settled_seq bigint,
   input_tokens bigint check (input_tokens between 0 and 1000000000000),
   output_tokens bigint check (output_tokens between 0 and 1000000000000),
   cache_read_tokens bigint check (cache_read_tokens between 0 and 1000000000000),
@@ -39,6 +41,9 @@ create table suggestion_attempts (
     ((granted_at is not null) = (state in ('granted', 'success', 'error', 'unknown'))),
   constraint suggestion_attempts_settled check
     ((settled_at is not null) = (state in ('success', 'error', 'unknown'))),
+  constraint suggestion_attempts_settled_seq check
+    ((settled_seq is null) = (settled_at is null)
+     and (settled_seq is null or settled_seq > 0)),
   constraint suggestion_attempts_order check
     (granted_at is null or granted_at >= reserved_at),
   constraint suggestion_attempts_settlement_order check
@@ -65,19 +70,19 @@ create table suggestion_attempt_accounts (
   primary key (owner_id, provider, account_binding)
 );
 
--- Предохранитель: три последовательных отказа в пределах 30 минут держат паузу 30 минут.
+-- Предохранитель: последние неудачи хранятся временами, чтобы пауза считалась по трём
+-- попыткам в пределах 30 минут, а не по расстоянию между соседними. Номер последней
+-- записи упорядочивает поздние квитанции: успех старой попытки не снимает новую неудачу.
 -- Строка переживает удаление разговоров, иначе перезапуск сбрасывал бы паузу.
 create table suggestion_attempt_breakers (
   owner_id uuid not null references owners(id),
   harness text not null check (harness in ('pi', 'codex', 'opencode')),
   provider text not null check (char_length(provider) between 1 and 200),
   account_binding text not null check (char_length(account_binding) between 1 and 200),
-  failure_streak integer not null default 0 check (failure_streak between 0 and 3),
-  last_failure_at timestamptz,
+  recent_failures timestamptz[] not null default '{}',
   paused_until timestamptz,
+  last_seq bigint not null default 0 check (last_seq >= 0),
   primary key (owner_id, harness, provider, account_binding),
-  constraint suggestion_attempt_breakers_streak check
-    ((failure_streak = 0) = (last_failure_at is null)),
-  constraint suggestion_attempt_breakers_pause check
-    (paused_until is null or (failure_streak = 3 and paused_until > last_failure_at))
+  constraint suggestion_attempt_breakers_failures check
+    (cardinality(recent_failures) <= 3)
 );
