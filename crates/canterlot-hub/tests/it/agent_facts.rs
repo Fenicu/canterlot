@@ -425,6 +425,71 @@ async fn claude_progress_after_a_proven_switch_drops_the_window() -> TestResult 
     Ok(())
 }
 
+// Смена модели гасит прежний расход целиком: нулевой образец после неё не становится
+// доказательством старого окна, и следующий живой образец его не воскрешает.
+#[tokio::test]
+async fn claude_progress_after_switch_and_clear_does_not_reuse_the_old_window() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut r = Run::new(&pool).await;
+    set_harness(&pool, &r, "claude_code").await;
+    let i = r.input(&pool).await;
+    let ms = Utc::now().timestamp_millis();
+    r.send(vec![accepted(i.command_id, ms)]).await;
+    r.send(vec![main_block("claude-opus-4-1")]).await;
+    let Body::RunFinished(mut first) = finished(&r, i.command_id, ms + 1000) else {
+        unreachable!()
+    };
+    first.context_tokens = 180_000;
+    first.context_window_tokens = 1_000_000;
+    r.send(vec![Body::RunFinished(first)]).await;
+    r.send(vec![progress(&r, 190_000, 0)]).await;
+    assert_eq!(
+        live_context(&pool, &r).await,
+        (Some(190_000), Some(1_000_000))
+    );
+    r.send(vec![main_block("claude-sonnet-4-5")]).await;
+    assert_eq!(
+        live_context(&pool, &r).await,
+        (None, None),
+        "a proven switch invalidates the previous context at once"
+    );
+    r.send(vec![progress(&r, 0, 0)]).await;
+    assert_eq!(live_context(&pool, &r).await, (None, None));
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "select payload from events where kind='context_changed' and conversation_id=$1 \
+         order by scope_seq desc limit 1",
+    )
+    .bind(r.seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(payload, json!({"tokens": null, "window_tokens": null}));
+    r.send(vec![progress(&r, 50_000, 0)]).await;
+    assert_eq!(
+        live_context(&pool, &r).await,
+        (Some(50_000), None),
+        "the clear after a switch is no evidence for the old window"
+    );
+    Ok(())
+}
+
+// Смена модели без известного расхода лишних событий не порождает.
+#[tokio::test]
+async fn model_switch_without_known_context_emits_no_context_event() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut r = Run::new(&pool).await;
+    set_harness(&pool, &r, "claude_code").await;
+    r.send(vec![main_block("claude-opus-4-1")]).await;
+    r.send(vec![main_block("claude-sonnet-4-5")]).await;
+    let events: i64 = sqlx::query_scalar(
+        "select count(*) from events where kind='context_changed' and conversation_id=$1",
+    )
+    .bind(r.seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(events, 0);
+    Ok(())
+}
+
 // Финальное измерение — не прогресс: даже у Claude токены без окна гасят прежнее окно.
 #[tokio::test]
 async fn claude_final_without_window_drops_the_previous_window() -> TestResult {
