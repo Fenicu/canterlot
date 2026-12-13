@@ -27,7 +27,7 @@ pub(crate) fn eligible(spec: &StartSpec) -> bool {
 /// подсказка не положена или текст её уже содержит (ровно один раз на старт,
 /// перезапуск, возобновление и ветку).
 pub(crate) fn framed_for(text: &str, eligible: bool) -> &'static str {
-    if eligible && !text.contains(OPEN) {
+    if eligible && !text.contains(OPEN) && !text.contains(CLOSE) {
         DIL_GUIDANCE.trim_end_matches('\n')
     } else {
         ""

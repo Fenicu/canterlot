@@ -235,7 +235,7 @@ pub fn prepare(
             problems: Vec::new(),
         });
     }
-    let (text, mut problems) = if instructions.mode == InstructionMode::Owner {
+    let (text, problems) = if instructions.mode == InstructionMode::Owner {
         // Подсказка одна: контекстные файлы Pi читает сам, дублировать их нельзя.
         (
             crate::adapter::dil_guidance::append_to("", dil_hint),
