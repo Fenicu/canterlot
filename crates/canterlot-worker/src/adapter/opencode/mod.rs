@@ -408,24 +408,35 @@ async fn probe_models(
         let models = models_reply(&http, "/api/model", DISCOVER_WAIT)
             .await
             .map_err(drop)?;
-        let models = if lazy_models && models["data"].as_array().is_none_or(Vec::is_empty) {
+        let empty = models["data"].as_array().is_none_or(Vec::is_empty);
+        // Непустой первый ответ без ожидаемого Go — та же первая волна, только список уже
+        // поднят: волну Go ждём опросом, временная сессия для этого не нужна.
+        let go_missing = expect_go
+            && !kept_models(&models, &cfg.providers)
+                .iter()
+                .any(|(provider, _)| provider == catalog::GO_PROVIDER);
+        let models = if lazy_models && (empty || go_missing) {
             // 2.4.1 поднимает локацию, модели и поставщиков лениво: до первой сессии
             // `/api/model` пуст, а после неё список наполняется волнами — сперва
             // встроенные провайдеры, затем настроенные. При входе аккаунтом первая волна —
             // одни `opencode`, даже модели Go в ней под этим провайдером, а Go приходит
             // следующей. Заводим временную сессию и ждём модели Go и всех перечисленных
             // провайдеров либо затишья списка (`models_settled`), затем убираем её за собой.
-            let session = http
-                .post("/api/session", &json!({}), DISCOVER_WAIT)
-                .await
-                .ok();
-            let id = session
-                .as_ref()
-                .and_then(|reply| reply.pointer("/data/id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let id = if empty {
+                let session = http
+                    .post("/api/session", &json!({}), DISCOVER_WAIT)
+                    .await
+                    .ok();
+                session
+                    .as_ref()
+                    .and_then(|reply| reply.pointer("/data/id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            };
             let mut models = models;
-            if let Some(id) = id {
+            if !empty || id.is_some() {
                 let settle = if expect_go { GO_SETTLE } else { MODEL_SETTLE };
                 let deadline = Instant::now() + settle;
                 let mut seen = kept_models(&models, &cfg.providers);
@@ -443,9 +454,11 @@ async fn probe_models(
                         changed = Instant::now();
                     }
                 }
-                let _ = http
-                    .delete(&format!("/api/session/{id}"), &[], REQUEST_WAIT)
-                    .await;
+                if let Some(id) = &id {
+                    let _ = http
+                        .delete(&format!("/api/session/{id}"), &[], REQUEST_WAIT)
+                        .await;
+                }
             }
             models
         } else {
