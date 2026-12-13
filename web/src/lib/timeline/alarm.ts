@@ -17,6 +17,12 @@ function moment(value: string | null | undefined, now: number): string {
   return Number.isFinite(ts) ? fmt.whenTime(ts, now) : '';
 }
 
+/** Хвост «· до 18:00»: без срока его нет, иначе в строке повисает пустое «до». */
+function until(value: string | null | undefined, now: number): string {
+  const time = moment(value, now);
+  return time ? ` · до ${time}` : '';
+}
+
 function target(id: string): string {
   return id.slice(0, 8);
 }
@@ -89,7 +95,7 @@ export function alarmChip(alarm: AlarmView, now: number = Date.now()): string {
     const watched = alarm.session_ids.length
       ? targets(alarm.session_ids)
       : condition || alarm.condition || 'условие';
-    return `Сторож · ${watched} · до ${moment(alarm.deadline_at, now)}`;
+    return `Сторож · ${watched}${until(alarm.deadline_at, now)}`;
   }
   if (alarm.kind === 'at') {
     const at = moment(alarm.fires_at, now);
@@ -98,13 +104,13 @@ export function alarmChip(alarm: AlarmView, now: number = Date.now()): string {
   const name = alarm.key ? `«${alarm.key}» · ` : '';
   // Условия лимита, машины и файла собираются из полей, чтобы не показывать английский текст хаба.
   if (alarm.path != null) {
-    return `Будильник · ${name}${condition} · до ${moment(alarm.deadline_at, now)}`;
+    return `Будильник · ${name}${condition}${until(alarm.deadline_at, now)}`;
   }
   if (condition) return `Будильник · ${name}${condition}`;
   if (!alarm.session_ids.length && alarm.condition) {
     return `Будильник · ${name}${alarm.condition}`;
   }
-  return `Будильник · ${name}когда ${targets(alarm.session_ids)} ${verbs(alarm.states)} · до ${moment(alarm.deadline_at, now)}`;
+  return `Будильник · ${name}когда ${targets(alarm.session_ids)} ${verbs(alarm.states)}${until(alarm.deadline_at, now)}`;
 }
 
 /** Что показывает раскрытая плашка: условие, заметку и причину сбоя. */

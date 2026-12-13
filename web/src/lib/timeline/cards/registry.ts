@@ -219,7 +219,7 @@ const REGISTRY: Record<string, AnyCard> = {
   'canterlot.opencode_catalog': card(opencodeCatalog),
   'canterlot.settings_propose_opencode': card(settingsProposal),
 
-  'canterlot.alarm_set': card({ ...alarmSet, icon: family.alarms, word: (call, data) => (data.satisfied ? { word: 'уже выполнено', tone: 'success' } : defaultWord(call)) }),
+  'canterlot.alarm_set': card({ ...alarmSet, icon: family.alarms, word: (call, data) => (data.fired ? { word: 'уже сработал', tone: 'success' } : data.satisfied ? { word: 'уже выполнено', tone: 'success' } : defaultWord(call)) }),
   'canterlot.alarm_cancel': card(marked(family.alarms, alarmCancel)),
   'canterlot.alarm_list': card(marked(family.alarms, alarmList), AlarmListCard),
   'canterlot.share_file': card(marked(family.share, share), ShareCard),

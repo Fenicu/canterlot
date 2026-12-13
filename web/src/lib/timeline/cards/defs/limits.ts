@@ -1,5 +1,6 @@
 // Ответ canterlot_limits: строка на провайдера, окна в процентах расхода и время сброса.
 import { remainingPct, remainingText, meterTone, type MeterTone } from '#lib/stores/limits.js';
+import { hubError } from '../copy';
 import type { CardLogic } from '../types';
 
 export interface LimitMeter {
@@ -23,6 +24,8 @@ export interface LimitRow {
 
 export interface LimitsData {
   rows: LimitRow[];
+  /** Причина, по которой отчёт не пришёл; пусто у прочитанного. */
+  error: string;
 }
 
 // Строка отчёта хаба: «<имя из реестра> API budget», у нескольких учётных записей — с меткой,
@@ -68,12 +71,14 @@ export function meterTag(window: LimitMeter['window']): string {
 export const limits: CardLogic<LimitsData> = {
   label: 'Лимиты',
   parse(call) {
-    if (call.state === 'running') return { rows: [] };
-    if (/no limit data yet/i.test(call.output) && !/window/.test(call.output)) return { rows: [] };
+    if (call.state === 'error') return { rows: [], error: hubError(call.output) || 'ошибка' };
+    if (call.state === 'running') return { rows: [], error: '' };
+    if (/no limit data yet/i.test(call.output) && !/window/.test(call.output)) return { rows: [], error: '' };
     const rows = parseLimits(call.output);
-    return rows.length > 0 ? { rows } : null;
+    return rows.length > 0 ? { rows, error: '' } : null;
   },
   summary(_call, data) {
+    if (data.error) return `Лимиты не прочитаны: ${data.error}`;
     if (data.rows.length === 0) return 'Лимиты: данных пока нет';
     const parts = data.rows.map((row) =>
       row.empty ? `${row.label} нет данных` : `${row.label} ${row.meters.map((meter) => `${SHORT[meter.window]} ${meter.text}`).join(', ')}`

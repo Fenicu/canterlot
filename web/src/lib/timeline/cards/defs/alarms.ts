@@ -83,8 +83,10 @@ function titleOf(call: CardCall): (id: string) => string {
 
 export interface AlarmSetData {
   alarm: AlarmView;
-  /** Условие уже выполнено: хаб ничего не взвёл. */
+  /** Условие уже выполнено: хаб ничего не взвёл, сторож ждать не будет. */
   satisfied: boolean;
+  /** Условие файла уже выполнено: будильник сработал сразу, ждать нечего. */
+  fired: boolean;
   error: string;
 }
 
@@ -94,10 +96,15 @@ export const alarmSet: CardLogic<AlarmSetData> = {
     if (!call.hasInput && !call.answer && call.state !== 'error') return null;
     const now = call.block.createdAt || Date.now();
     const alarm = alarmFromCall(call.input, call.answer, now);
-    return { alarm, satisfied: alarm.state === 'satisfied', error: call.state === 'error' ? hubError(call.output) : '' };
+    return { alarm, satisfied: alarm.state === 'satisfied', fired: alarm.state === 'fired', error: call.state === 'error' ? hubError(call.output) : '' };
   },
   summary(call, data, now) {
     if (data.error) return `Будильник не взведён: ${data.error}`;
+    const name = data.alarm.key ? ` «${data.alarm.key}»` : '';
+    // Сработавший сразу будильник и сторож с уже выполненным условием ждать не будут:
+    // будущее время здесь было бы выдумкой.
+    if (data.fired) return data.alarm.path ? `Будильник${name}: появился ${data.alarm.path}` : `Будильник${name}: условие уже выполнено`;
+    if (data.satisfied) return `Будильник${name}: условие уже выполнено`;
     return alarmLine(data.alarm, titleOf(call), now);
   }
 };
@@ -118,9 +125,10 @@ export const alarmCancel: CardLogic<AlarmCancelData> = {
       error: call.state === 'error' ? hubError(call.output) : ''
     };
   },
-  summary(_call, data) {
+  summary(call, data) {
     const name = data.key ? ` «${data.key}»` : '';
     if (data.error) return `Будильник${name} не отменён: ${data.error}`;
+    if (call.state === 'running') return `Отмена будильника${name}`;
     if (data.result === 'already_fired') return `Будильник${name} уже сработал`;
     if (data.result === 'already_cancelled') return `Будильник${name} уже отменён`;
     return `Будильник${name} отменён`;
@@ -131,20 +139,25 @@ export interface AlarmListData {
   alarms: AlarmView[];
   /** Ближайшее время срабатывания или срока среди взведённых. */
   next: number | null;
+  /** Причина, по которой список не прочитан; пусто у прочитанного. */
+  error: string;
 }
 
 export const alarmList: CardLogic<AlarmListData> = {
   label: 'Будильники',
   parse(call) {
-    if (!call.answer) return call.state === 'running' ? { alarms: [], next: null } : null;
+    if (call.state === 'error') return { alarms: [], next: null, error: hubError(call.output) || 'ошибка' };
+    if (!call.answer) return call.state === 'running' ? { alarms: [], next: null, error: '' } : null;
     const alarms = list(call.answer.alarms).filter(isObject).map((row) => ({ ...row, session_ids: strings(row.session_ids), states: strings(row.states) }) as unknown as AlarmView);
     const times = alarms
       .filter((alarm) => alarm.state === 'armed')
       .map((alarm) => Date.parse(alarm.fires_at ?? alarm.deadline_at ?? ''))
       .filter(Number.isFinite);
-    return { alarms, next: times.length > 0 ? Math.min(...times) : null };
+    return { alarms, next: times.length > 0 ? Math.min(...times) : null, error: '' };
   },
-  summary(_call, data, now) {
+  summary(call, data, now) {
+    if (data.error) return `Будильники не прочитаны: ${data.error}`;
+    if (call.state === 'running') return 'Чтение будильников';
     const armed = data.alarms.filter((alarm) => alarm.state === 'armed').length;
     if (data.alarms.length === 0) return 'Будильники: ни одного';
     const next = data.next !== null ? ` · ближайший ${fmt.whenAt(data.next, now)}` : '';
