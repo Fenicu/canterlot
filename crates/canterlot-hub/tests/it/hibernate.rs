@@ -7,9 +7,9 @@ use std::{
 
 use canterlot_hub::{
     delivery::{
-        control::request_stop_execution,
+        control::{SendNowOutcome, continue_queue, request_send_now, request_stop_execution},
         dispatch::{DispatchOutcome, GateInputs, dispatch_next},
-        receipts::{InputReceipt, apply_input_receipt},
+        receipts::{InputReceipt, apply_input_receipt, apply_run_finished},
         submit::{ContentBlock, SubmitInput, submit_input},
     },
     executions::{self, StartedExecution},
@@ -586,6 +586,483 @@ async fn undetermined_acceptance_blocks_hibernation() -> TestResult {
             .fetch_one(&pool)
             .await?;
     assert!(!requested);
+    Ok(())
+}
+
+/// Исполняемое поколение, в котором случилось неподтверждение, уже может быть
+/// остановлено и сменено новым с той же родной сессией.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoricMode {
+    Complete,
+    NoLater,
+    CurrentGeneration,
+    ActiveSteer,
+}
+
+#[derive(Debug)]
+struct HistoricShape {
+    seed: Seed,
+    uncertain_id: Uuid,
+    uncertain_deliver_command: Uuid,
+    uncertain_command: Uuid,
+    later_id: Option<Uuid>,
+    old_execution_id: Uuid,
+    live_run: Option<StartedExecution>,
+}
+
+async fn command_of(pool: &PgPool, input_id: Uuid) -> Uuid {
+    sqlx::query_scalar("select command_id from inputs where id=$1")
+        .bind(input_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn finish_turn(pool: &PgPool, execution_id: Uuid, input_id: Uuid) {
+    let command_id = command_of(pool, input_id).await;
+    apply_run_finished(pool, execution_id, command_id, Uuid::now_v7())
+        .await
+        .unwrap();
+}
+
+/// Собирает вымышленную прежнюю форму: принятый ход, неподтверждённая передача
+/// вливания (или прямой выдачи), явное продолжение владельцем, обычный принятый
+/// и завершённый ход позже, остановка старого исполнения и живое следующее
+/// поколение с тем же нативным id. Переходы вводов — обычными квитанциями.
+async fn historic_shape(pool: &PgPool, steer: bool, mode: HistoricMode) -> HistoricShape {
+    let seed = testkit::seed(pool).await;
+    let old_run = start_running(pool, &seed).await;
+    let native = format!("native-{}", old_run.execution_id);
+    sqlx::query("update conversations set harness='codex' where id=$1")
+        .bind(seed.conversation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let first = owner_input(pool, seed.conversation_id, "первый").await.unwrap();
+    let first_id = dispatch_with_receipts(
+        pool,
+        &seed,
+        vec![
+            InputReceipt::Stored,
+            InputReceipt::TransmissionStarted,
+            InputReceipt::Accepted,
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_id, first.input_id);
+
+    let uncertain = owner_input(pool, seed.conversation_id, "неподтверждённый")
+        .await
+        .unwrap();
+    let uncertain_id = uncertain.input_id;
+    let uncertain_deliver_command = uncertain.command_id;
+    let uncertain_command = if steer {
+        let caps = vec!["send_now_v1".to_string()];
+        let outcome = request_send_now(
+            pool,
+            seed.owner_id,
+            seed.conversation_id,
+            uncertain_id,
+            "historic-steer",
+            Uuid::now_v7(),
+            &caps,
+        )
+        .await
+        .unwrap();
+        let SendNowOutcome::Requested { steer_command_id } = outcome else {
+            panic!("steer must be requested, got {outcome:?}");
+        };
+        apply_input_receipt(
+            pool,
+            steer_command_id,
+            0,
+            InputReceipt::AcceptanceUndetermined,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        finish_turn(pool, old_run.execution_id, first_id).await;
+        steer_command_id
+    } else {
+        finish_turn(pool, old_run.execution_id, first_id).await;
+        let dispatched = dispatch_with_receipts(
+            pool,
+            &seed,
+            vec![
+                InputReceipt::Stored,
+                InputReceipt::TransmissionStarted,
+                InputReceipt::AcceptanceUndetermined,
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(dispatched, uncertain_id);
+        uncertain_deliver_command
+    };
+
+    // Владелец явно продолжил очередь: пауза снята, состояние ввода правдиво осталось.
+    let resumed = continue_queue(
+        pool,
+        seed.owner_id,
+        seed.conversation_id,
+        &format!("resume-{}", Uuid::now_v7()),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        resumed.removed.iter().any(|reason| matches!(
+            reason,
+            canterlot_hub::model::PauseReason::UnconfirmedDelivery { input_id }
+                if *input_id == uncertain_id
+        )),
+        "owner resume removes the pause: {:?}",
+        resumed.removed
+    );
+    // Детерминированное вымышленное время неподтверждения — три часа назад.
+    sqlx::query("update commands set completed_at=clock_timestamp()-interval '3 hours' where id=$1")
+        .bind(uncertain_command)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let mut later_id = None;
+    if mode != HistoricMode::NoLater {
+        let later = owner_input(pool, seed.conversation_id, "позже обычный")
+            .await
+            .unwrap();
+        let dispatched = dispatch_with_receipts(
+            pool,
+            &seed,
+            vec![
+                InputReceipt::Stored,
+                InputReceipt::TransmissionStarted,
+                InputReceipt::Accepted,
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(dispatched, later.input_id);
+        later_id = Some(later.input_id);
+        sqlx::query(
+            "update inputs set agent_confirmed_at=clock_timestamp()-interval '2 hours' where id=$1",
+        )
+        .bind(later.input_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into runs(input_command_id,execution_id,conversation_id,provider,started_at,finished_at,duration_ms,outcome)
+             values($1,$2,$3,'codex',clock_timestamp()-interval '2 hours',clock_timestamp()-interval '1 hour',3600000,'completed')",
+        )
+        .bind(later.command_id)
+        .bind(old_run.execution_id)
+        .bind(seed.conversation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        finish_turn(pool, old_run.execution_id, later.input_id).await;
+    }
+
+    let mut live_run = None;
+    if mode != HistoricMode::CurrentGeneration {
+        for (state, outcome) in [
+            (ExecutionState::Stopping, None),
+            (ExecutionState::Stopped, Some("user_stop")),
+        ] {
+            executions::set_state(pool, old_run.execution_id, state, outcome, Uuid::now_v7())
+                .await
+                .unwrap();
+        }
+        let started = executions::start(
+            pool,
+            seed.owner_id,
+            seed.conversation_id,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        for next in [ExecutionState::Starting, ExecutionState::Running] {
+            executions::set_state(pool, started.execution_id, next, None, Uuid::now_v7())
+                .await
+                .unwrap();
+        }
+        sqlx::query("update executions set native_conversation_id=$2 where id=$1")
+            .bind(started.execution_id)
+            .bind(&native)
+            .execute(pool)
+            .await
+            .unwrap();
+        live_run = Some(started);
+    }
+    idle_since(pool, seed.conversation_id, Duration::from_secs(61 * 60)).await;
+    if mode == HistoricMode::ActiveSteer {
+        let live = live_run.as_ref().unwrap();
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,
+                                   kind,payload,target_command_id,delivery_state,dispatch_attempt,
+                                   dispatch_claimed_at)
+             values($1,$2,$3,$4,$5,'steer_input',
+                    jsonb_build_object('input_id',$6::text),$7,'pending',0,clock_timestamp())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(seed.machine_id)
+        .bind(seed.conversation_id)
+        .bind(live.execution_id)
+        .bind(live.generation)
+        .bind(uncertain_id.to_string())
+        .bind(uncertain_deliver_command)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    HistoricShape {
+        seed,
+        uncertain_id,
+        uncertain_deliver_command,
+        uncertain_command,
+        later_id,
+        old_execution_id: old_run.execution_id,
+        live_run,
+    }
+}
+
+async fn hibernated_stop_count(pool: &PgPool, conversation: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "select count(*) from commands where conversation_id=$1 and kind='stop_execution'
+           and payload->>'reason'='hibernated'",
+    )
+    .bind(conversation)
+    .fetch_one(pool)
+    .await
+}
+
+/// Историческое неподтверждение вливания: своя команда завершена, удержанная
+/// выдача так и не уходила, а позже обычный ход на той же родной сессии
+/// доказанно завершился. Такая сессия усыпляется ровно один раз и будится
+/// следующим сообщением без повторной передачи старого ввода.
+#[tokio::test]
+async fn historic_steer_uncertainty_with_a_later_completed_turn_hibernates_once_and_wakes_once(
+) -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let shape = historic_shape(&pool, true, HistoricMode::Complete).await;
+    assert_eq!(
+        input_state(&pool, shape.uncertain_id).await?,
+        "acceptance_unconfirmed"
+    );
+    let (delivery, last_status): (String, Option<String>) = sqlx::query_as(
+        "select delivery_state,last_status from commands where id=$1",
+    )
+    .bind(shape.uncertain_command)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        (delivery.as_str(), last_status.as_deref()),
+        ("completed", Some("acceptance_undetermined"))
+    );
+    let (held_delivery, attempt, execution_null): (String, i32, bool) = sqlx::query_as(
+        "select delivery_state,dispatch_attempt,execution_id is null from commands where id=$1",
+    )
+    .bind(shape.uncertain_deliver_command)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((held_delivery.as_str(), attempt, execution_null), ("held", 0, true));
+    assert_eq!(queued_pauses(&pool, shape.seed.conversation_id).await?, json!([]));
+    let later_id = shape.later_id.unwrap();
+    let (later_state, later_confirmed): (String, bool) = sqlx::query_as(
+        "select state,agent_confirmed_at is not null from inputs where id=$1",
+    )
+    .bind(later_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((later_state.as_str(), later_confirmed), ("accepted", true));
+
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 1);
+    assert_eq!(
+        hibernated_stop_count(&pool, shape.seed.conversation_id).await?,
+        1
+    );
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
+    assert_eq!(
+        hibernated_stop_count(&pool, shape.seed.conversation_id).await?,
+        1,
+        "exactly one ordinary hibernation command"
+    );
+
+    // Wake without replay: a new owner message resumes the same native session
+    // and is delivered once; the historic input is not touched.
+    let live = shape.live_run.as_ref().unwrap();
+    Ingest::new(pool.clone())
+        .apply_batch(
+            shape.seed.machine_id,
+            &shape.seed.credential_digest(),
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![
+                    execution_fact(live, "stopping", ""),
+                    execution_fact(live, "stopped", "user_stop"),
+                ],
+            ),
+        )
+        .await?;
+    let wake = owner_input(&pool, shape.seed.conversation_id, "проснись").await?;
+    let (new_id, new_generation, new_native): (Uuid, i64, String) = sqlx::query_as(
+        "select id,generation,native_conversation_id from executions
+          where conversation_id=$1 and state not in ('stopped','failed')
+          order by generation desc limit 1",
+    )
+    .bind(shape.seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(new_generation, live.generation + 1);
+    assert_eq!(new_native, format!("native-{}", shape.old_execution_id));
+    for next in [ExecutionState::Starting, ExecutionState::Running] {
+        executions::set_state(&pool, new_id, next, None, Uuid::now_v7()).await?;
+    }
+    let dispatched = dispatch_next(&pool, shape.seed.conversation_id, gate(), Uuid::now_v7()).await?;
+    assert!(
+        matches!(dispatched, DispatchOutcome::Dispatched { input_id: id, .. } if id == wake.input_id),
+        "the wake message reaches the resumed execution: {dispatched:?}"
+    );
+    let again = dispatch_next(&pool, shape.seed.conversation_id, gate(), Uuid::now_v7()).await?;
+    assert!(
+        !matches!(again, DispatchOutcome::Dispatched { input_id: id, .. } if id == wake.input_id),
+        "the wake message is delivered once, not again: {again:?}"
+    );
+    let deliveries: i64 = sqlx::query_scalar(
+        "select count(*) from commands where execution_id=$1 and kind='deliver_input'",
+    )
+    .bind(new_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(deliveries, 1, "exactly one delivery after the wake");
+    assert_eq!(
+        input_state(&pool, shape.uncertain_id).await?,
+        "acceptance_unconfirmed",
+        "the historic input keeps its truthful state and is not replayed"
+    );
+    Ok(())
+}
+
+/// Та же доказанная форма, но неподтверждение было прямой выдачей, а не вливанием.
+#[tokio::test]
+async fn historic_direct_uncertainty_with_a_later_completed_turn_hibernates() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let shape = historic_shape(&pool, false, HistoricMode::Complete).await;
+    assert_eq!(
+        input_state(&pool, shape.uncertain_id).await?,
+        "acceptance_unconfirmed"
+    );
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 1);
+    assert_eq!(
+        hibernated_stop_count(&pool, shape.seed.conversation_id).await?,
+        1
+    );
+    assert_eq!(
+        input_state(&pool, shape.uncertain_id).await?,
+        "acceptance_unconfirmed"
+    );
+    Ok(())
+}
+
+/// Историческое неподтверждение не ослабляет безопасность: без более позднего
+/// доказанного хода, на том же живом поколении, с активным нынешним вливанием
+/// или с возвращённой перед перепроверкой паузой усыпления нет ни в выборке,
+/// ни под замком очереди.
+#[tokio::test]
+async fn historic_uncertainty_is_not_relaxed_for_incomplete_or_active_shapes() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let no_later = historic_shape(&pool, true, HistoricMode::NoLater).await;
+    let current = historic_shape(&pool, true, HistoricMode::CurrentGeneration).await;
+    let active = historic_shape(&pool, true, HistoricMode::ActiveSteer).await;
+    let paused = historic_shape(&pool, true, HistoricMode::Complete).await;
+    sqlx::query(
+        "update queue_state set pause_reasons = pause_reasons ||
+           jsonb_build_array(jsonb_build_object('reason','unconfirmed_delivery','input_id',$2::text))
+          where conversation_id=$1",
+    )
+    .bind(paused.seed.conversation_id)
+    .bind(paused.uncertain_id.to_string())
+    .execute(&pool)
+    .await?;
+
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
+    for shape in [&no_later, &current, &active, &paused] {
+        let mut conn = pool.acquire().await?;
+        assert!(
+            !hibernate::hibernate_in_tx(&mut conn, shape.seed.conversation_id).await?,
+            "locked recheck refuses conversation {}",
+            shape.seed.conversation_id
+        );
+        drop(conn);
+        assert_eq!(
+            hibernated_stop_count(&pool, shape.seed.conversation_id).await?,
+            0
+        );
+    }
+    Ok(())
+}
+
+/// Первый и единственный ввод не разрешён: завершённый ход для него самого и
+/// живое исполнение ребёнка доказательством более позднего хода не являются.
+#[tokio::test]
+async fn unresolved_first_input_stays_blocked_even_with_a_finished_run_and_a_live_child(
+) -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let (seed, run) = setup(&pool).await;
+    let first = owner_input(&pool, seed.conversation_id, "работай").await?;
+    let input = dispatch_with_receipts(
+        &pool,
+        &seed,
+        vec![
+            InputReceipt::Stored,
+            InputReceipt::TransmissionStarted,
+            InputReceipt::AcceptanceUndetermined,
+        ],
+    )
+    .await?;
+    assert_eq!(input, first.input_id);
+    continue_queue(
+        &pool,
+        seed.owner_id,
+        seed.conversation_id,
+        &format!("resume-{}", Uuid::now_v7()),
+        Uuid::now_v7(),
+    )
+    .await?;
+    sqlx::query(
+        "insert into runs(input_command_id,execution_id,conversation_id,provider,started_at,finished_at,duration_ms,outcome)
+         values($1,$2,$3,'synthetic',clock_timestamp()-interval '2 hours',clock_timestamp()-interval '1 hour',3600000,'completed')",
+    )
+    .bind(first.command_id)
+    .bind(run.execution_id)
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await?;
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
+    let mut conn = pool.acquire().await?;
+    assert!(!hibernate::hibernate_in_tx(&mut conn, seed.conversation_id).await?);
+    drop(conn);
+
+    let child = testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await;
+    sqlx::query("update conversations set parent_conversation_id=$2 where id=$1")
+        .bind(child)
+        .bind(seed.conversation_id)
+        .execute(&pool)
+        .await?;
+    let child_seed = Seed {
+        owner_id: seed.owner_id,
+        machine_id: seed.machine_id,
+        conversation_id: child,
+    };
+    let _child_run = start_running(&pool, &child_seed).await;
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
+    assert_eq!(
+        hibernated_stop_count(&pool, seed.conversation_id).await?,
+        0
+    );
     Ok(())
 }
 
