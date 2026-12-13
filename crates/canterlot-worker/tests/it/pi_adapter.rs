@@ -2998,8 +2998,8 @@ async fn side_restart_resumes_the_side_file_and_a_missing_one_is_reforked() {
     refork.close().await;
 }
 
-/// Pi не умеет резать нативную ветку: рецепт с точкой разреза обязан упереться в
-/// типизированный отказ до запуска CLI, а не молча скопировать всю историю.
+/// Неподдержанную границу ветки отвергаем до запуска CLI и любых побочных действий,
+/// а не подменяем её полной копией истории.
 async fn assert_pi_cut_is_rejected(cut: Option<String>, resumed: bool, side_mcp: bool) {
     let mut bench = Bench::fixture("turn");
     let parent = bench.data.join("parent-session.jsonl");

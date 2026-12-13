@@ -549,7 +549,7 @@ fn valid_session_id(id: &str) -> bool {
 /// Нативные id проверяются до первого действия с ними: уборка журнали сирот и запрос
 /// форка идут по id, поэтому битый или родительский id нельзя даже трогать.
 fn validate_start_ids(spec: &StartSpec) -> Result<(), AdapterError> {
-    // OpenCode не умеет резать нативную ветку: такой рецепт не полный форк.
+    // Пока адаптер не проверяет границу ветки, нельзя подменять её полной копией истории.
     if spec.fork.as_ref().is_some_and(|fork| fork.is_branch()) {
         return Err(AdapterError::ForkFailed);
     }

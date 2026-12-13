@@ -7909,8 +7909,8 @@ async fn side_start_resumes_the_live_session_without_forking() {
     bench.close(CloseMode::Graceful).await;
 }
 
-/// OpenCode не умеет резать нативную ветку: рецепт с точкой разреза обязан упереться
-/// в типизированный отказ до запуска сервера, а не скопировать всю историю.
+/// Неподдержанную границу ветки отвергаем до запуска сервера и любых побочных действий,
+/// а не подменяем её полной копией истории.
 async fn assert_opencode_cut_is_rejected(cut: Option<String>, resumed: bool, side_mcp: bool) {
     let parent = "ses_11112222333344445555666677778888";
     let child = "ses_99990000111122223333444455556666";
