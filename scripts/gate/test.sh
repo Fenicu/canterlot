@@ -1517,18 +1517,34 @@ done
 # gate-remote.sh --local: рабочая копия — связанный worktree этого репозитория, и
 # контейнеру нужен общий каталог git по его собственному пути (иначе in-container.sh не
 # сверит HEAD). Docker подменён, рабочая копия убирается скриптом сама.
-# В контейнерном быстром прогоне общий каталог git рабочей копии смонтирован
-# только на чтение (linked worktree задачи), и worktree туда не создать:
-# раздел честно пропускается, а не падает на записи в ro-каталог.
-gate_common_dir=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
-if [[ -w "$gate_common_dir" ]]; then
+# Случай гоняется всегда, в том числе в быстром контейнере, где общий каталог
+# настоящей копии смонтирован только на чтение: вместо записи в него — своя
+# синтетическая копия репозитория под временным каталогом теста с настоящим
+# gate-remote.sh и его входами, а общий каталог берётся из неё.
+gr_repo="$tmp/gr-fixture"
+mkdir -p "$gr_repo/scripts/gate" "$gr_repo/docker/gate"
+cp scripts/gate-remote.sh "$gr_repo/scripts/gate-remote.sh"
+cp scripts/gate/in-container.sh "$gr_repo/scripts/gate/in-container.sh"
+cp docker/gate/Dockerfile "$gr_repo/docker/gate/Dockerfile"
+cp rust-toolchain.toml "$gr_repo/rust-toolchain.toml"
+printf 'fixture\n' >"$gr_repo/tracked"
+(
+    cd "$gr_repo"
+    git init -q
+    git config user.email gate@example.invalid
+    git config user.name gate
+    git config commit.gpgsign false
+    git add .
+    git commit -qm fixture
+)
+gr_common=$(git -C "$gr_repo" rev-parse --path-format=absolute --git-common-dir)
 : >"$FAKE_DOCKER_CALLS"
 export FAKE_DOCKER_WRITE=1
 run 0 env CANTERLOT_DOCKER="$fake_docker" CANTERLOT_GATE_OUT="$tmp/gr-out" CANTERLOT_GATE_CACHE="$tmp/gr-cache" \
-    bash "$gate" HEAD --local
+    bash "$gr_repo/scripts/gate-remote.sh" HEAD --local
 unset FAKE_DOCKER_WRITE
 run_line=$(grep '^run ' "$FAKE_DOCKER_CALLS") || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'gate-remote --local: нет docker run'; }
-common=$gate_common_dir
+common=$gr_common
 src_host=$(sed -n 's/.* -v \([^ ]*\):\/src .*/\1/p' <<<"$run_line")
 [[ "$src_host" == "$common"/canterlot-gate/src-* ]] || fail "gate-remote --local: рабочая копия не там: $src_host"
 grep -qF -- " -v $common:$common:ro " <<<"$run_line" || fail "gate-remote --local: общий каталог git не смонтирован только на чтение: $run_line"
@@ -1536,9 +1552,7 @@ grep -qF -- ' -e CANTERLOT_GATE_CONTAINER=1 ' <<<"$run_line" || fail "gate-remot
 grep -qE '^tmpfs /tmp:exec,size=[0-9]+[kmg]$' "$FAKE_DOCKER_CALLS" \
     || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'gate-remote --local: /tmp не tmpfs с exec и размером'; }
 if grep -q '^tmp ' "$FAKE_DOCKER_CALLS"; then fail 'gate-remote --local: на /tmp смонтирован каталог хоста'; fi
-else
-    printf 'пропуск: общий каталог git %s только на чтение, gate-remote --local не проверен\n' "$gate_common_dir"
-fi
+[[ ! -e "$src_host" ]] || fail 'gate-remote --local: рабочая копия после прогона не убрана'
 
 # Каждый локальный гейт этого файла убрал свой каталог в памяти.
 [[ -z "$(ls -A "$shm")" ]] || { ls -la "$shm" >&2; fail "в корне каталогов в памяти остались каталоги гейтов"; }

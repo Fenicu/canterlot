@@ -104,9 +104,6 @@ fi
 # следующий scripts/check-web.sh.
 ((no_web)) && want_web=0
 printf 'режим: %s, Rust: %s, web: %s, canterlot-speech: %s\n' "$mode" "$((want_rust))" "$((want_web))" "$((want_speech))"
-# Diff по путям с проверками настоящего Docker отклоняет только быстрый
-# маршрутный слой (scripts/gate/fast-job.sh, runner-fast.sh, in-container.sh
-# --fast): прямой локальный --fast сохраняет прежнюю семантику с честным skip.
 
 # Храповик считает паттерны по правилу и файлу за секунды и не зависит от выбранных путей.
 stage "храповик флейковых паттернов"
