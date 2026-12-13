@@ -29,11 +29,11 @@
 </script>
 
 <section data-prompt-suggestions>
-  <h2>Подсказки следующего сообщения</h2>
+  <h2>Подсказки следующего сообщения в Claude Code</h2>
   {#if error}<p class="error" role="alert">{error}</p>{#if enabled === null}<button type="button" onclick={load}>Повторить</button>{/if}{/if}
   {#if enabled !== null}
-    <Segmented name="prompt-suggestions" label="Подсказки следующего сообщения" options={[{ value: 'on', label: 'Включены' }, { value: 'off', label: 'Выключены' }]} bind:value={() => (enabled ? 'on' : 'off'), (value) => void save(value === 'on')} />
-    <p class="note">Claude Code предлагает следующее сообщение серым в пустом поле ввода: Tab на компьютере или кнопка «Подставить» на телефоне вставляют его. Только в своих сессиях Claude Code; подсказка расходует немного лимита Claude</p>
+    <Segmented name="prompt-suggestions" label="Подсказки следующего сообщения в Claude Code" options={[{ value: 'on', label: 'Включены' }, { value: 'off', label: 'Выключены' }]} bind:value={() => (enabled ? 'on' : 'off'), (value) => void save(value === 'on')} />
+    <p class="note">Claude Code предлагает следующее сообщение серым в пустом поле ввода: Tab на компьютере или кнопка «Подставить» на телефоне вставляют его. Только в своих сессиях Claude Code; подсказка расходует немного лимита Claude. Для Pi, Codex и OpenCode ниже отдельные разрешения</p>
   {:else if !error}
     <p>Загружаю настройку подсказок…</p>
   {/if}
