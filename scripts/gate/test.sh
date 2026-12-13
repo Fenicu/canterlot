@@ -1955,10 +1955,15 @@ git -C "$fresh_proj" commit -qm B
 touch -d "@$fresh_old" "$fresh_proj/Cargo.toml" "$fresh_proj/build.rs" "$fresh_proj/tool.sh" \
     "$fresh_proj/src/main.rs" "$fresh_proj/probe/value.txt" \
     "$fresh_proj/src" "$fresh_proj/probe" "$fresh_proj"
+touch -a -d "@$fresh_old" "$fresh_proj/tool.sh"
 got=$(fresh_run) || fail 'синтетическая тёплая сборка B упала'
 [[ "$got" == 'mainA-A' ]] \
     || fail "тёплая сборка без освежения не устарела ($got вместо mainA-A): репродуктор не детерминирован"
 run 0 refresh_tracked_mtimes "$fresh_proj"
+# Проверка atime — до любого чтения файла: git status ниже сам может обновить
+# время доступа при relatime. Меняется только mtime.
+[[ "$(stat -c %X "$fresh_proj/tool.sh")" == "$fresh_old" ]] \
+    || fail 'освежение изменило время доступа'
 [[ -z "$(git -C "$fresh_proj" status --porcelain)" ]] \
     || fail 'освежение испортило чистоту рабочей копии'
 grep -qx 'B' "$fresh_proj/probe/value.txt" || fail 'освежение изменило содержимое файла'
@@ -2009,7 +2014,7 @@ git -C "$fg" add .
 git -C "$fg" commit -qm base
 printf 'y\n' >"$fresh_root/outside-dir/file.txt"
 touch -d "@$fresh_old" "$fresh_root/outside-dir/file.txt" "$fresh_root/outside-dir"
-rm -rf "$fg/dir"
+mv "$fg/dir" "$fresh_root/fresh-linkdir-orig"
 ln -s "$fresh_root/outside-dir" "$fg/dir"
 run 1 refresh_tracked_mtimes "$fg"
 grep -q 'ссылка' "$out" || fail 'нет отказа для ссылки-каталога в пути'
@@ -2033,7 +2038,7 @@ new_fresh_repo "$fg"
 printf 'x\n' >"$fg/file.txt"
 git -C "$fg" add .
 git -C "$fg" commit -qm base
-rm -f "$fg/file.txt"
+mv "$fg/file.txt" "$fresh_root/fresh-missing-out.txt"
 run 1 refresh_tracked_mtimes "$fg"
 grep -q 'отсутствует' "$out" || fail 'нет отказа для отсутствующего файла'
 [[ ! -e "$fg/file.txt" ]] || fail 'освежение создало отсутствующий файл'
@@ -2053,6 +2058,30 @@ grep -q 'запретным' "$out" || fail 'нет отказа для отсл
 mkdir -p "$fresh_root/notgit"
 run 1 refresh_tracked_mtimes "$fresh_root/notgit"
 grep -q 'FATAL' "$out" || fail 'нет отказа для каталога без git'
+# Перечисление упало после одного валидного имени: отказ до касания файлов,
+# частичный вывод не засчитывается. Подмена git делегирует остальное настоящему.
+fg="$tmp/fresh-fakegit"
+new_fresh_repo "$fg"
+printf 'x\n' >"$fg/real.txt"
+git -C "$fg" add .
+git -C "$fg" commit -qm base
+touch -d "@$fresh_old" "$fg/real.txt"
+mkdir -p "$fresh_root/fakebin"
+cat >"$fresh_root/fakebin/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *" ls-files "* ]]; then
+    printf 'real.txt\\0'
+    exit 3
+fi
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$fresh_root/fakebin/git"
+fake_rc=0
+( export PATH="$fresh_root/fakebin:$PATH"; refresh_tracked_mtimes "$fg" ) >"$out" 2>&1 || fake_rc=$?
+[[ "$fake_rc" == 1 ]] || fail "упавшее перечисление не отказало: код $fake_rc"
+grep -q 'ls-files' "$out" || fail 'нет отказа для упавшего перечисления git'
+[[ "$(stat -c %Y "$fg/real.txt")" == "$fresh_old" ]] \
+    || fail 'частичный вывод упавшего git всё же тронул файл'
 
 if command -v shellcheck >/dev/null 2>&1; then
     shellcheck scripts/gate.sh scripts/gate-coverage.sh scripts/gate-remote.sh \

@@ -45,9 +45,12 @@ set -euo pipefail
 # небезопасный путь — отказ: тихий пропуск оставил бы устаревший артефакт.
 # Ссылку-лист касаются саму по себе (-h), а не по ней; жёсткие связи,
 # отсутствующие файлы и пути под .git/target/каталогами результата отказывают.
+# Меняется только время модификации (touch -m), время доступа не трогается;
+# касания идут пакетами по 500 файлов, а не процессом на файл.
 refresh_tracked_mtimes() {
-    local dir=$1 root top rel full cur rest part parent base links count=0
+    local dir=$1 root top rel full cur rest part parent base links tmp_list enum_rc=0
     local -A dirs=()
+    local -a rels=() pending=() link_pending=()
     root=$(realpath -e -- "$dir") \
         || { printf 'FATAL: каталог рабочей копии не разрешить: %s\n' "$dir" >&2; return 1; }
     [[ -d "$root" && ! -L "$root" ]] \
@@ -58,14 +61,31 @@ refresh_tracked_mtimes() {
         || { printf 'FATAL: корень рабочей копии git не разрешить: %s\n' "$top" >&2; return 1; }
     [[ "$top" == "$root" ]] \
         || { printf 'FATAL: %s не корень рабочей копии git (корень %s)\n' "$root" "$top" >&2; return 1; }
-    # Вывод по NUL в переменную не соберёшь, а ошибка git в подстановке процесса
-    # потеряется: сначала проверяем команду до цикла, при аренде деревья никто
-    # не меняет, поэтому второе чтение даст то же.
-    git -C "$root" ls-files -z >/dev/null 2>/dev/null \
-        || { printf 'FATAL: git ls-files в %s не работает\n' "$root" >&2; return 1; }
+    # Перечисление пишется в файл с NUL-разделителями в своём /tmp контейнера:
+    # код именно этого запуска git проверяется до касания файлов, и частичный
+    # вывод упавшего git касаний не вызывает. Временный файл убирается по
+    # литеральному префиксу шаблона mktemp ещё до цикла по массиву.
+    tmp_list=$(mktemp /tmp/canterlot-freshness.XXXXXX) \
+        || { printf 'FATAL: не создать временный файл перечисления\n' >&2; return 1; }
+    git -C "$root" ls-files -z >"$tmp_list" || enum_rc=$?
+    if ((enum_rc == 0)); then
+        while IFS= read -r -d '' rel; do
+            rels+=("$rel")
+        done <"$tmp_list"
+    fi
+    if [[ "$tmp_list" == /tmp/canterlot-freshness.* && -f "$tmp_list" && ! -L "$tmp_list" ]]; then
+        rm -f -- "$tmp_list" \
+            || { printf 'FATAL: не убрать временный файл перечисления\n' >&2; return 1; }
+    else
+        printf 'FATAL: временный файл перечисления небезопасен: %s\n' "$tmp_list" >&2
+        return 1
+    fi
+    ((enum_rc == 0)) \
+        || { printf 'FATAL: git ls-files в %s не работает (код %s)\n' "$root" "$enum_rc" >&2; return 1; }
+    ((${#rels[@]} > 0)) \
+        || { printf 'FATAL: в %s нет отслеживаемых файлов\n' "$root" >&2; return 1; }
     dirs["$root"]=1
-    while IFS= read -r -d '' rel; do
-        count=$((count + 1))
+    for rel in "${rels[@]}"; do
         base=${rel##*/}
         [[ -n "$rel" && "$rel" != /* && "$base" != . && "$base" != .. ]] \
             || { printf 'FATAL: небезопасный отслеживаемый путь: %s\n' "$rel" >&2; return 1; }
@@ -90,30 +110,39 @@ refresh_tracked_mtimes() {
         done
         full="$root/$rel"
         if [[ -L "$full" ]]; then
-            touch -h -c -- "$full" \
-                || { printf 'FATAL: не удалось обновить время ссылки: %s\n' "$rel" >&2; return 1; }
+            # Сама ссылка, не цель: касания пакетом в конце, -h по ней не идёт.
+            link_pending+=("$full")
         elif [[ -d "$full" ]]; then
-            # Запись подмодуля: касаемся только каталога, внутрь чужого дерева не идём.
-            touch -c -- "$full" \
-                || { printf 'FATAL: не удалось обновить время каталога: %s\n' "$rel" >&2; return 1; }
+            # Запись подмодуля: только каталог в общий список, внутрь чужого дерева не идём.
+            dirs["$full"]=1
         elif [[ -f "$full" ]]; then
             links=$(stat -c %h -- "$full") \
                 || { printf 'FATAL: не удалось проверить файл: %s\n' "$rel" >&2; return 1; }
             [[ "$links" == 1 ]] \
                 || { printf 'FATAL: отслеживаемый файл имеет жёсткие связи, касание задело бы чужой путь: %s\n' "$rel" >&2; return 1; }
-            touch -c -- "$full" \
-                || { printf 'FATAL: не удалось обновить время файла: %s\n' "$rel" >&2; return 1; }
+            pending+=("$full")
+            if (( ${#pending[@]} >= 500 )); then
+                touch -m -c -- "${pending[@]}" \
+                    || { printf 'FATAL: не удалось обновить время файлов\n' >&2; return 1; }
+                pending=()
+            fi
         else
             printf 'FATAL: отслеживаемый путь отсутствует или не обычный файл: %s\n' "$rel" >&2
             return 1
         fi
-    done < <(git -C "$root" ls-files -z)
-    ((count > 0)) \
-        || { printf 'FATAL: в %s нет отслеживаемых файлов\n' "$root" >&2; return 1; }
+    done
+    if (( ${#pending[@]} > 0 )); then
+        touch -m -c -- "${pending[@]}" \
+            || { printf 'FATAL: не удалось обновить время файлов\n' >&2; return 1; }
+    fi
+    if (( ${#link_pending[@]} > 0 )); then
+        touch -h -m -c -- "${link_pending[@]}" \
+            || { printf 'FATAL: не удалось обновить время ссылок\n' >&2; return 1; }
+    fi
     for cur in "${!dirs[@]}"; do
         [[ -d "$cur" && ! -L "$cur" ]] \
             || { printf 'FATAL: каталог рабочей копии изменился или ссылка: %s\n' "$cur" >&2; return 1; }
-        touch -c -- "$cur" \
+        touch -m -c -- "$cur" \
             || { printf 'FATAL: не удалось обновить время каталога: %s\n' "$cur" >&2; return 1; }
     done
 }
