@@ -158,9 +158,8 @@ function staticReplacement(
   for (const part of doc.parts) {
     if (part.kind === "markdown") {
       const div = document.createElement("div");
-      // HTML здесь — только результат разбора сохранённого источника тем же
-      // санитайзером, что у живой ленты; живого DOM в нём нет. Переносим
-      // узлы через DOMParser, как highlight.ts: innerHTML в экспорте запрещён.
+      // Разбираем очищенный Markdown из сохранённого ответа, чтобы не перенести
+      // в экспорт значения полей из открытой формы.
       const parsed = new DOMParser().parseFromString(part.html, "text/html");
       for (const node of Array.from(parsed.body.childNodes)) {
         div.appendChild(document.importNode(node, true));
