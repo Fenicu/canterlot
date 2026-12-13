@@ -16,9 +16,10 @@ use std::path::Path;
 use uuid::Uuid;
 
 use super::checkpoint::{
-    AppendCursor, MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_ENTRIES, PrefixCut, SettledSnapshot,
-    SnapshotExpectation, UserAnchor, UserInputFingerprint, resolve_anchor_at_settle,
-    validate_settled_snapshot,
+    AppendCursor, CheckpointError, MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_ENTRIES, PrefixCut,
+    SettledSnapshot, SnapshotExpectation, UserAnchor, UserInputFingerprint,
+    resolve_anchor_at_settle, validate_settled_snapshot, verify_prefix_again,
+    verify_snapshot_again,
 };
 use super::session_id_from_path;
 use crate::machine::nofollow;
@@ -33,6 +34,181 @@ pub enum PreviousCursor<'a> {
         byte_len: usize,
         sha256: [u8; 32],
     },
+}
+
+/// Доверенные ожидания вызывающего для прямого чтения закреплённого файла:
+/// канонический корень исполнителя, прямой файл в нём, точный нативный id
+/// сессии и фактический рабочий каталог запуска процесса. Пути из ответов
+/// Pi селектором не становятся.
+#[derive(Clone, Copy)]
+pub struct PinnedSessionExpectation<'a> {
+    pub session_root: &'a Path,
+    pub pinned_session_path: &'a Path,
+    pub session_id: &'a str,
+    pub cwd: &'a str,
+}
+
+/// Факты запуска свежего процесса Pi в записи вызывающего: процесс создан
+/// заново, без продолжения (`resume`/`--continue`), без форка от чужого
+/// файла и без уже отправленного ввода. Положительное доказательство
+/// первого хода — конъюнкция всех фактов, а не само отсутствие файла.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreshSpawnFacts {
+    pub fresh_process: bool,
+    pub resumed: bool,
+    pub forked: bool,
+    pub earlier_input_sent: bool,
+}
+
+/// Привязка свежего процесса к точному нативному id. Вызывающий заполняет
+/// её из собственной записи запуска; отсутствующий или неположительный
+/// факт первый ход не доказывает.
+#[derive(Clone)]
+pub struct FreshProcessProof {
+    session_id: String,
+    facts: FreshSpawnFacts,
+}
+
+impl FreshProcessProof {
+    pub fn new(session_id: &str, facts: FreshSpawnFacts) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            facts,
+        }
+    }
+
+    fn proves_fresh_for(&self, session_id: &str) -> bool {
+        self.session_id == session_id
+            && valid_id(&self.session_id)
+            && self.facts.fresh_process
+            && !self.facts.resumed
+            && !self.facts.forked
+            && !self.facts.earlier_input_sent
+    }
+}
+
+impl fmt::Debug for FreshProcessProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FreshProcessProof")
+            .field("session_id", &"[REDACTED]")
+            .field("fresh_process", &self.facts.fresh_process)
+            .field("resumed", &self.facts.resumed)
+            .field("forked", &self.facts.forked)
+            .field("earlier_input_sent", &self.facts.earlier_input_sent)
+            .finish()
+    }
+}
+
+/// Стабильная часть идентичности файла и корня: устройство, inode и владелец.
+/// Размер и времена для продолжающегося файла меняются обычным дописыванием,
+/// поэтому в межходовую привязку они не входят.
+type StatIdentity = (u64, u64, u32);
+
+/// Курсор перед ходом: непрозрачное доказательство состояния закреплённого
+/// файла в момент передачи. Для существующего файла — хвост проверенной
+/// цепочки покоя с полной длиной и SHA-256 байтов и закреплённой
+/// идентичностью; для отсутствующего — явная первая граница, допустимая
+/// только при положительном доказательстве свежего процесса и проверенном
+/// `ENOENT` финальной записи под дескриптором корня. Сам файл покой
+/// живого процесса не доказывает: неподвижность и отсутствие хода до и
+/// после чтения обязан доказать вызывающий.
+pub struct PreTurnCursor {
+    first_input: bool,
+    file_name: String,
+    session_id: String,
+    cwd: String,
+    root_identity: StatIdentity,
+    pinned_identity: Option<StatIdentity>,
+    leaf_id: Option<String>,
+    byte_len: usize,
+    sha256: [u8; 32],
+}
+
+impl PreTurnCursor {
+    pub fn is_first_input(&self) -> bool {
+        self.first_input
+    }
+
+    /// Предыдущий курсор для захвата снимка: первая граница либо хвост
+    /// базовой цепочки с длиной и дайджестом полных байтов.
+    pub fn previous_cursor(&self) -> PreviousCursor<'_> {
+        match &self.leaf_id {
+            Some(leaf_id) => PreviousCursor::After {
+                entry_id: leaf_id,
+                byte_len: self.byte_len,
+                sha256: self.sha256,
+            },
+            None => PreviousCursor::FirstInput,
+        }
+    }
+
+    /// Идентификатор последней записи базовой цепочки, если она была.
+    pub fn leaf_id(&self) -> Option<&str> {
+        self.leaf_id.as_deref()
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+}
+
+impl fmt::Debug for PreTurnCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Пути, идентификаторы сессии и записей в отладку не попадают.
+        f.debug_struct("PreTurnCursor")
+            .field("first_input", &self.first_input)
+            .field("byte_len", &self.byte_len)
+            .field("has_leaf", &self.leaf_id.is_some())
+            .field("has_pinned_identity", &self.pinned_identity.is_some())
+            .finish()
+    }
+}
+
+/// Проверенное состояние файла после хода: байты снимка, полная статическая
+/// идентичность прочитанного файла, проверенная цепочка и срез префикса до
+/// единственного ожидаемого пользователя после курсора. Непрозрачна для
+/// отладки: пути, текст и идентификаторы записей наружу не выходят.
+pub struct SettledFileEvidence {
+    bytes: Vec<u8>,
+    settled: SettledSnapshot,
+    cut: PrefixCut,
+    fingerprint: UserInputFingerprint,
+    first_input: bool,
+    cursor_leaf_id: Option<String>,
+    file_name: String,
+    session_id: String,
+    cwd: String,
+    root_identity: StatIdentity,
+    pinned_identity: StatIdentity,
+    full_identity: FileIdentity,
+}
+
+impl SettledFileEvidence {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn settled(&self) -> &SettledSnapshot {
+        &self.settled
+    }
+
+    pub fn prefix_cut(&self) -> &PrefixCut {
+        &self.cut
+    }
+}
+
+impl fmt::Debug for SettledFileEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettledFileEvidence")
+            .field("byte_len", &self.settled.byte_len)
+            .field("entry_count", &self.settled.entry_count)
+            .field("pair_count", &self.settled.pair_count)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Вход захвата: доверенные ожидания вызывающего и разобранные ответы Pi
@@ -116,7 +292,10 @@ pub enum CaptureError {
     UnsafeFile,
     ChangedDuringRead,
     Unreadable,
-    Checkpoint(super::checkpoint::CheckpointError),
+    UnprovenFreshProcess,
+    FileIdentityChanged,
+    EvidenceMismatch,
+    Checkpoint(CheckpointError),
 }
 
 impl fmt::Display for CaptureError {
@@ -134,6 +313,9 @@ impl fmt::Display for CaptureError {
             Self::UnsafeFile => "pi capture session file is unsafe",
             Self::ChangedDuringRead => "pi capture session file changed during the read",
             Self::Unreadable => "pi capture session file is unreadable",
+            Self::UnprovenFreshProcess => "pi capture fresh process is not proven",
+            Self::FileIdentityChanged => "pi capture session file identity changed",
+            Self::EvidenceMismatch => "pi capture settled file changed since the evidence",
             Self::Checkpoint(error) => return error.fmt(f),
         })
     }
@@ -209,25 +391,17 @@ fn lexical_canonical_absolute(text: &str) -> bool {
             .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
-/// Лексические ожидания вызывающего: корень уже раскрыт, файл — прямой
-/// ребёнок корня и назван той же сессией, попытка и команда не пустые.
-/// Содержимое RPC здесь не смотрится: пути из него селектором не становятся.
-fn validate_scalar_inputs(request: &CaptureRequest<'_>) -> Result<String, CaptureError> {
-    if request.attempt == 0
-        || request.attempt > i32::MAX as u32
-        || request.command_id == Uuid::nil()
-        || request.prompt_fingerprint.0 == [0u8; 32]
-        || !valid_id(request.session_id)
-        || !lexical_canonical_absolute(request.cwd)
-    {
+/// Лексические ожидания прямого закреплённого файла: точный нативный id,
+/// канонический физический cwd, корень уже раскрыт и существует, файл —
+/// прямой ребёнок корня и назван той же сессией. Содержимое файла и RPC
+/// здесь не смотрится: пути из них селектором не становятся.
+fn validate_pinned_expectation(
+    expectation: &PinnedSessionExpectation<'_>,
+) -> Result<String, CaptureError> {
+    if !valid_id(expectation.session_id) || !lexical_canonical_absolute(expectation.cwd) {
         return Err(CaptureError::InvalidInput);
     }
-    if let PreviousCursor::After { entry_id, .. } = request.previous
-        && !valid_id(entry_id)
-    {
-        return Err(CaptureError::InvalidInput);
-    }
-    let root = request.session_root;
+    let root = expectation.session_root;
     let root_text = root
         .to_str()
         .filter(|text| lexical_canonical_absolute(text))
@@ -240,7 +414,7 @@ fn validate_scalar_inputs(request: &CaptureRequest<'_>) -> Result<String, Captur
     {
         return Err(CaptureError::InvalidInput);
     }
-    let pinned = request.pinned_session_path;
+    let pinned = expectation.pinned_session_path;
     let pinned_text = pinned.to_str().ok_or(CaptureError::InvalidInput)?;
     let name = pinned
         .file_name()
@@ -262,11 +436,34 @@ fn validate_scalar_inputs(request: &CaptureRequest<'_>) -> Result<String, Captur
     let prefix = stem.rsplit_once('_').map(|(prefix, _)| prefix);
     if name.len() > MAX_FILE_NAME_BYTES
         || prefix.is_none_or(|prefix| prefix.is_empty())
-        || session_id_from_path(pinned).as_deref() != Some(request.session_id)
+        || session_id_from_path(pinned).as_deref() != Some(expectation.session_id)
     {
         return Err(CaptureError::InvalidInput);
     }
     Ok(name.to_owned())
+}
+
+/// Лексические ожидания вызывающего захвата: попытка и команда не пустые
+/// поверх общих ожиданий закреплённого файла.
+fn validate_scalar_inputs(request: &CaptureRequest<'_>) -> Result<String, CaptureError> {
+    if request.attempt == 0
+        || request.attempt > i32::MAX as u32
+        || request.command_id == Uuid::nil()
+        || request.prompt_fingerprint.0 == [0u8; 32]
+    {
+        return Err(CaptureError::InvalidInput);
+    }
+    if let PreviousCursor::After { entry_id, .. } = request.previous
+        && !valid_id(entry_id)
+    {
+        return Err(CaptureError::InvalidInput);
+    }
+    validate_pinned_expectation(&PinnedSessionExpectation {
+        session_root: request.session_root,
+        pinned_session_path: request.pinned_session_path,
+        session_id: request.session_id,
+        cwd: request.cwd,
+    })
 }
 
 /// Состояние живого процесса обязано быть покоем и называть закреплённый
@@ -386,9 +583,52 @@ fn stat_entry_error(error: rustix::io::Errno) -> CaptureError {
     }
 }
 
+struct PinnedRead {
+    bytes: Vec<u8>,
+    root_identity: StatIdentity,
+    pinned_identity: StatIdentity,
+    full_identity: FileIdentity,
+}
+
+enum PinnedProbe {
+    Present(PinnedRead),
+    Absent { root_identity: StatIdentity },
+}
+
+fn root_identity_of(stat: &rustix::fs::Stat) -> StatIdentity {
+    (stat.st_dev, stat.st_ino, stat.st_uid)
+}
+
+/// Проверка финальной записи под уже открытым дескриптором корня. Только
+/// повторное `ENOENT` при неизменной идентичности корня даёт отсутствие:
+/// ошибка открытия корня, ссылка или иной путь сюда не доходят.
+fn probe_absent_entry(
+    root_fd: &std::os::fd::OwnedFd,
+    name: &str,
+) -> Result<PinnedProbe, CaptureError> {
+    let root_identity =
+        root_identity_of(&rustix::fs::fstat(root_fd).map_err(|_| CaptureError::Unreadable)?);
+    match rustix::fs::statat(root_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => {}
+        Ok(_) => return Err(CaptureError::ChangedDuringRead),
+        Err(error) => return Err(stat_entry_error(error)),
+    }
+    let root_after = rustix::fs::fstat(root_fd).map_err(|_| CaptureError::Unreadable)?;
+    if root_identity_of(&root_after) != root_identity {
+        return Err(CaptureError::ChangedDuringRead);
+    }
+    match rustix::fs::statat(root_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => Ok(PinnedProbe::Absent { root_identity }),
+        Ok(_) => Err(CaptureError::ChangedDuringRead),
+        Err(error) => Err(stat_entry_error(error)),
+    }
+}
+
 /// Чтение только под дескриптором корня: запись каталога и открытый файл
-/// сверяются до и после чтения, размер ограничен до чтения.
-fn read_pinned_file(root: &Path, name: &str) -> Result<Vec<u8>, CaptureError> {
+/// сверяются до и после чтения, размер ограничен до чтения. Отсутствие
+/// возвращается отдельным исходом и нигде автоматически не становится
+/// первым ходом вызывающего кода.
+fn probe_pinned_file(root: &Path, name: &str) -> Result<PinnedProbe, CaptureError> {
     let root_fd = nofollow::open_dir(root).map_err(stat_entry_error)?;
     let root_stat = rustix::fs::fstat(&root_fd).map_err(|_| CaptureError::Unreadable)?;
     if rustix::fs::FileType::from_raw_mode(root_stat.st_mode) != rustix::fs::FileType::Directory
@@ -396,8 +636,13 @@ fn read_pinned_file(root: &Path, name: &str) -> Result<Vec<u8>, CaptureError> {
     {
         return Err(CaptureError::UnsafeFile);
     }
-    let pre_entry = rustix::fs::statat(&root_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(stat_entry_error)?;
+    let root_identity = root_identity_of(&root_stat);
+    let pre_entry = match rustix::fs::statat(&root_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+    {
+        Ok(entry) => entry,
+        Err(rustix::io::Errno::NOENT) => return probe_absent_entry(&root_fd, name),
+        Err(error) => return Err(stat_entry_error(error)),
+    };
     if !regular_owned(&pre_entry) {
         return Err(CaptureError::UnsafeFile);
     }
@@ -408,6 +653,7 @@ fn read_pinned_file(root: &Path, name: &str) -> Result<Vec<u8>, CaptureError> {
         return Err(CaptureError::OversizedInput);
     }
     let pre_identity = identity_of_stat(&pre_entry);
+    let pinned_identity = (pre_entry.st_dev, pre_entry.st_ino, pre_entry.st_uid);
     let file = nofollow::open_file(&root_fd, name).map_err(stat_entry_error)?;
     let pre_meta = file.metadata().map_err(|_| CaptureError::Unreadable)?;
     if !pre_meta.is_file()
@@ -442,7 +688,21 @@ fn read_pinned_file(root: &Path, name: &str) -> Result<Vec<u8>, CaptureError> {
     if !regular_owned(&post_entry) || identity_of_stat(&post_entry) != pre_identity {
         return Err(CaptureError::ChangedDuringRead);
     }
-    Ok(bytes)
+    Ok(PinnedProbe::Present(PinnedRead {
+        bytes,
+        root_identity,
+        pinned_identity,
+        full_identity: pre_identity,
+    }))
+}
+
+/// Байты существующего закреплённого файла: отсутствующий файл — ошибка,
+/// а не пустой снимок.
+fn read_pinned_file(root: &Path, name: &str) -> Result<Vec<u8>, CaptureError> {
+    match probe_pinned_file(root, name)? {
+        PinnedProbe::Present(read) => Ok(read.bytes),
+        PinnedProbe::Absent { .. } => Err(CaptureError::MissingFile),
+    }
 }
 
 struct FileEntry {
@@ -591,6 +851,307 @@ pub fn capture_settled_checkpoint(
         command_id: request.command_id,
         attempt: request.attempt,
     })
+}
+
+/// Идентичности строк с предварительным ограничением числа строк: журнал
+/// в пределах байтового лимита не должен превращаться в неограниченный
+/// список записей до проверки валидатором снимка.
+fn bounded_file_entries(bytes: &[u8]) -> Result<Vec<FileEntry>, CaptureError> {
+    if bytes.len() > MAX_CHECKPOINT_BYTES {
+        return Err(CaptureError::OversizedInput);
+    }
+    let line_count = bytes.iter().filter(|byte| **byte == b'\n').count();
+    if line_count > MAX_CHECKPOINT_ENTRIES + 1 {
+        return Err(CaptureError::Checkpoint(CheckpointError::TooManyEntries));
+    }
+    file_entries(bytes)
+}
+
+/// Проверенная базовая цепочка покоя: валидатор снимка требует точный
+/// заголовок сессии и каталога, одну цепочку, завершённые пары и хвост
+/// в виде листа; неоднозначный или незавершённый хвост сюда не проходит.
+fn validate_settled_baseline(
+    bytes: &[u8],
+    session_id: &str,
+    cwd: &str,
+) -> Result<SettledSnapshot, CaptureError> {
+    let entries = bounded_file_entries(bytes)?;
+    let leaf_id = entries
+        .last()
+        .map(|entry| entry.id.clone())
+        .ok_or(CaptureError::Checkpoint(CheckpointError::IncompletePair))?;
+    let expectation = SnapshotExpectation {
+        session_id,
+        cwd,
+        leaf_id: &leaf_id,
+    };
+    validate_settled_snapshot(bytes, &expectation).map_err(CaptureError::Checkpoint)
+}
+
+/// Захватить курсор перед ходом под дескриптором доверенного корня.
+///
+/// Существующий файл обязан быть проверенной цепочкой покоя: курсор —
+/// её хвост с полной длиной и SHA-256 и закреплённой идентичностью файла
+/// и корня. Отсутствующий файл становится первой границей только при
+/// положительном доказательстве свежего процесса без продолжения, форка
+/// и более раннего ввода, связанном с точным нативным id, и повторном
+/// `ENOENT` финальной записи под открытым корнем; отсутствующий корень,
+/// ссылки, ошибки пути и потерянный файл продолжения первым ходом не
+/// становятся. Вызывающий обязан отдельно доказать неподвижность живого
+/// процесса: байты покоя сами по себе не доказывают.
+pub fn capture_pre_turn_cursor(
+    expectation: &PinnedSessionExpectation<'_>,
+    fresh_proof: Option<&FreshProcessProof>,
+) -> Result<PreTurnCursor, CaptureError> {
+    let name = validate_pinned_expectation(expectation)?;
+    match probe_pinned_file(expectation.session_root, &name)? {
+        PinnedProbe::Absent { root_identity } => {
+            let proven =
+                fresh_proof.is_some_and(|proof| proof.proves_fresh_for(expectation.session_id));
+            if !proven {
+                return Err(CaptureError::UnprovenFreshProcess);
+            }
+            Ok(PreTurnCursor {
+                first_input: true,
+                file_name: name,
+                session_id: expectation.session_id.to_owned(),
+                cwd: expectation.cwd.to_owned(),
+                root_identity,
+                pinned_identity: None,
+                leaf_id: None,
+                byte_len: 0,
+                sha256: digest_of(&[]),
+            })
+        }
+        PinnedProbe::Present(read) => {
+            let settled =
+                validate_settled_baseline(&read.bytes, expectation.session_id, expectation.cwd)?;
+            Ok(PreTurnCursor {
+                first_input: false,
+                file_name: name,
+                session_id: expectation.session_id.to_owned(),
+                cwd: expectation.cwd.to_owned(),
+                root_identity: read.root_identity,
+                pinned_identity: Some(read.pinned_identity),
+                leaf_id: Some(settled.leaf_id.clone()),
+                byte_len: settled.byte_len,
+                sha256: settled.sha256,
+            })
+        }
+    }
+}
+
+/// Пользователи после индекса базовой записи в уже проверенных байтах:
+/// разбирается по одной строке, значения строк не накапливаются.
+fn users_after_cursor(
+    bytes: &[u8],
+    start_index: usize,
+) -> Result<Vec<(String, Option<String>)>, CaptureError> {
+    let malformed = || CaptureError::Checkpoint(CheckpointError::MalformedLine);
+    let mut users = Vec::new();
+    for (index, chunk) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        if index == 0 || index - 1 < start_index {
+            continue;
+        }
+        let line = std::str::from_utf8(line_without_eol(chunk)).map_err(|_| malformed())?;
+        let value: Value = serde_json::from_str(line).map_err(|_| malformed())?;
+        if value.get("type").and_then(Value::as_str) != Some("message")
+            || value
+                .get("message")
+                .and_then(|message| message.get("role"))
+                .and_then(Value::as_str)
+                != Some("user")
+        {
+            continue;
+        }
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| valid_id(id))
+            .ok_or_else(malformed)?
+            .to_owned();
+        let parent_id = match value.get("parentId") {
+            Some(Value::Null) => None,
+            Some(Value::String(text)) if valid_id(text) => Some(text.clone()),
+            _ => return Err(malformed()),
+        };
+        users.push((id, parent_id));
+    }
+    Ok(users)
+}
+
+fn expectation_matches(
+    expectation: &PinnedSessionExpectation<'_>,
+    name: &str,
+    session_id: &str,
+    cwd: &str,
+) -> Result<(), CaptureError> {
+    let checked_name = validate_pinned_expectation(expectation)?;
+    if checked_name != name || expectation.session_id != session_id || expectation.cwd != cwd {
+        return Err(CaptureError::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Проверить файл после хода против курсора перед ходом и вернуть
+/// непрозрачное доказательство стабильного состояния.
+///
+/// Для продолжающегося хода идентичность файла (устройство, inode,
+/// владелец) обязана остаться прежней при допустимом обычном росте от
+/// дописывания, а старый префикс — совпасть по длине, границе строки,
+/// длине и SHA-256; для первого хода появление файла — ожидаемый переход
+/// от проверенного отсутствия. Новая цепочка ограничена теми же
+/// 4 МиБ / 4096 записей, проверяется валидатором снимка по точному
+/// нативному id и фактическому каталогу запуска, и после курсора обязан
+/// быть ровно один пользователь с ожидаемым отпечатком. Файл при этом
+/// покой живого процесса, его лист в памяти и простаивание не доказывает:
+/// вызывающий подтверждает их своим ходом между этой проверкой и
+/// [`confirm_settled_file`].
+pub fn verify_settled_after_turn(
+    cursor: &PreTurnCursor,
+    expectation: &PinnedSessionExpectation<'_>,
+    prompt_fingerprint: UserInputFingerprint,
+) -> Result<SettledFileEvidence, CaptureError> {
+    if prompt_fingerprint.0 == [0u8; 32] {
+        return Err(CaptureError::InvalidInput);
+    }
+    let name = validate_pinned_expectation(expectation)?;
+    if name != cursor.file_name
+        || expectation.session_id != cursor.session_id
+        || expectation.cwd != cursor.cwd
+    {
+        return Err(CaptureError::InvalidInput);
+    }
+    let read = match probe_pinned_file(expectation.session_root, &name)? {
+        PinnedProbe::Present(read) => read,
+        PinnedProbe::Absent { .. } => return Err(CaptureError::MissingFile),
+    };
+    if read.root_identity != cursor.root_identity {
+        return Err(CaptureError::FileIdentityChanged);
+    }
+    if let Some(pinned_identity) = cursor.pinned_identity
+        && read.pinned_identity != pinned_identity
+    {
+        return Err(CaptureError::FileIdentityChanged);
+    }
+    let settled = validate_settled_baseline(&read.bytes, &cursor.session_id, &cursor.cwd)?;
+    let entries = bounded_file_entries(&read.bytes)?;
+    let start_index = match &cursor.leaf_id {
+        None => 0,
+        Some(leaf_id) => {
+            if cursor.byte_len == 0
+                || cursor.byte_len > read.bytes.len()
+                || digest_of(&read.bytes[..cursor.byte_len]) != cursor.sha256
+            {
+                return Err(CaptureError::PreviousPrefixMismatch);
+            }
+            let cursor_index = entries
+                .iter()
+                .position(|entry| &entry.id == leaf_id)
+                .ok_or(CaptureError::PreviousPrefixMismatch)?;
+            if entries[cursor_index].end != cursor.byte_len {
+                return Err(CaptureError::PreviousPrefixMismatch);
+            }
+            cursor_index + 1
+        }
+    };
+    let users = users_after_cursor(&read.bytes, start_index)?;
+    let (anchor_id, anchor_parent) = match users.as_slice() {
+        [] => {
+            return Err(CaptureError::Checkpoint(CheckpointError::AnchorNotFound));
+        }
+        [user] => user.clone(),
+        _ => {
+            return Err(CaptureError::Checkpoint(
+                CheckpointError::DoubleCandidateAfterCursor,
+            ));
+        }
+    };
+    let snapshot_expectation = SnapshotExpectation {
+        session_id: &cursor.session_id,
+        cwd: &cursor.cwd,
+        leaf_id: &settled.leaf_id,
+    };
+    let append_cursor = match &cursor.leaf_id {
+        None => AppendCursor::FirstInput,
+        Some(leaf_id) => AppendCursor::After(leaf_id),
+    };
+    let anchor = UserAnchor {
+        entry_id: &anchor_id,
+        parent_id: anchor_parent.as_deref(),
+        fingerprint: prompt_fingerprint,
+    };
+    let cut = resolve_anchor_at_settle(&read.bytes, &snapshot_expectation, append_cursor, &anchor)
+        .map_err(CaptureError::Checkpoint)?;
+    Ok(SettledFileEvidence {
+        bytes: read.bytes,
+        settled,
+        cut,
+        fingerprint: prompt_fingerprint,
+        first_input: cursor.first_input,
+        cursor_leaf_id: cursor.leaf_id.clone(),
+        file_name: name,
+        session_id: cursor.session_id.clone(),
+        cwd: cursor.cwd.clone(),
+        root_identity: read.root_identity,
+        pinned_identity: read.pinned_identity,
+        full_identity: read.full_identity,
+    })
+}
+
+/// Повторно прочитать файл и подтвердить, что он остался тем же самым, что
+/// в доказательстве после хода: корень и файл — по идентичности, байты —
+/// целиком, метаданные — полным статическим совпадением, снимок и срез —
+/// повторной проверкой валидаторов. Замена с тем же содержимым, изменённый
+/// префикс и дописывание между чтениями подтверждение не проходят.
+pub fn confirm_settled_file(
+    evidence: &SettledFileEvidence,
+    expectation: &PinnedSessionExpectation<'_>,
+) -> Result<(), CaptureError> {
+    expectation_matches(
+        expectation,
+        &evidence.file_name,
+        &evidence.session_id,
+        &evidence.cwd,
+    )?;
+    let read = match probe_pinned_file(expectation.session_root, &evidence.file_name)? {
+        PinnedProbe::Present(read) => read,
+        PinnedProbe::Absent { .. } => return Err(CaptureError::EvidenceMismatch),
+    };
+    if read.root_identity != evidence.root_identity
+        || read.pinned_identity != evidence.pinned_identity
+    {
+        return Err(CaptureError::FileIdentityChanged);
+    }
+    if read.full_identity != evidence.full_identity || read.bytes != evidence.bytes {
+        return Err(CaptureError::EvidenceMismatch);
+    }
+    verify_snapshot_again(&read.bytes, &evidence.settled).map_err(CaptureError::Checkpoint)?;
+    let snapshot_expectation = SnapshotExpectation {
+        session_id: &evidence.session_id,
+        cwd: &evidence.cwd,
+        leaf_id: &evidence.settled.leaf_id,
+    };
+    let append_cursor = match &evidence.cursor_leaf_id {
+        None => AppendCursor::FirstInput,
+        Some(leaf_id) => AppendCursor::After(leaf_id),
+    };
+    let anchor = UserAnchor {
+        entry_id: &evidence.cut.anchor_entry_id,
+        parent_id: evidence.cut.anchor_parent_id.as_deref(),
+        fingerprint: evidence.fingerprint,
+    };
+    if evidence.first_input && evidence.cursor_leaf_id.is_some() {
+        return Err(CaptureError::EvidenceMismatch);
+    }
+    verify_prefix_again(
+        &read.bytes,
+        &snapshot_expectation,
+        append_cursor,
+        &anchor,
+        &evidence.cut,
+    )
+    .map_err(CaptureError::Checkpoint)
 }
 
 #[cfg(test)]
@@ -1455,6 +2016,543 @@ mod tests {
                 Some(CaptureError::InvalidState)
             );
         }
+    }
+
+    impl Fixture {
+        fn expectation(&self) -> PinnedSessionExpectation<'_> {
+            PinnedSessionExpectation {
+                session_root: &self.root,
+                pinned_session_path: &self.pinned,
+                session_id: SID,
+                cwd: CWD,
+            }
+        }
+
+        fn fresh_facts() -> FreshSpawnFacts {
+            FreshSpawnFacts {
+                fresh_process: true,
+                resumed: false,
+                forked: false,
+                earlier_input_sent: false,
+            }
+        }
+
+        fn fresh_proof(&self) -> FreshProcessProof {
+            FreshProcessProof::new(SID, Self::fresh_facts())
+        }
+
+        /// Заменить закреплённый файл новым inode с теми же байтами: второй
+        /// файл существует одновременно с первым, поэтому inode заведомо
+        /// другой, а rename ставит его на место без промежуточного отсутствия.
+        fn replace_same_content(&self, bytes: &[u8]) {
+            let swap = self.root.join("replacement-swap.jsonl");
+            fs::write(&swap, bytes).unwrap();
+            fs::rename(&swap, &self.pinned).unwrap();
+        }
+
+        /// Базовый курсор после a1 и доказательство хода beta на нём же.
+        fn beta_evidence(&self) -> (PreTurnCursor, SettledFileEvidence) {
+            fs::write(&self.pinned, bytes_of(&self.lines[..6])).unwrap();
+            let expectation = self.expectation();
+            let cursor = capture_pre_turn_cursor(&expectation, None).unwrap();
+            fs::write(&self.pinned, &self.bytes).unwrap();
+            let evidence = verify_settled_after_turn(
+                &cursor,
+                &expectation,
+                user_input_fingerprint("beta-secret-text"),
+            )
+            .unwrap();
+            (cursor, evidence)
+        }
+    }
+
+    #[test]
+    fn fresh_absent_file_becomes_first_input_only_with_positive_proof() {
+        let fx = Fixture::new(alpha_beta_lines());
+        fs::remove_file(&fx.pinned).unwrap();
+        let expectation = fx.expectation();
+        let proof = fx.fresh_proof();
+        let cursor = capture_pre_turn_cursor(&expectation, Some(&proof)).unwrap();
+        assert!(cursor.is_first_input());
+        assert_eq!(cursor.leaf_id(), None);
+        assert_eq!(cursor.byte_len(), 0);
+        assert_eq!(cursor.previous_cursor(), PreviousCursor::FirstInput);
+
+        // Pi создаёт файл только на первом ходу; отсутствие до него —
+        // проверенное отсутствие, а не доказательство само по себе.
+        let first = fx.bytes_of_first();
+        fs::write(&fx.pinned, &first).unwrap();
+        let evidence = verify_settled_after_turn(
+            &cursor,
+            &expectation,
+            user_input_fingerprint("alpha-secret-text"),
+        )
+        .unwrap();
+        assert_eq!(evidence.bytes(), first.as_slice());
+        assert_eq!(evidence.settled().leaf_id, "a1");
+        assert_eq!(evidence.settled().pair_count, 1);
+        assert_eq!(evidence.prefix_cut().anchor_entry_id, "u1");
+        assert_eq!(evidence.prefix_cut().prefix_pair_count, 0);
+        assert_eq!(confirm_settled_file(&evidence, &expectation), Ok(()));
+
+        // Повторная проверка без изменений даёт то же доказательство.
+        let again = verify_settled_after_turn(
+            &cursor,
+            &expectation,
+            user_input_fingerprint("alpha-secret-text"),
+        )
+        .unwrap();
+        assert_eq!(again.settled(), evidence.settled());
+        assert_eq!(again.bytes(), evidence.bytes());
+    }
+
+    #[test]
+    fn fresh_absent_file_without_positive_proof_never_becomes_first_input() {
+        let fx = Fixture::new(alpha_beta_lines());
+        fs::remove_file(&fx.pinned).unwrap();
+        let expectation = fx.expectation();
+
+        assert_eq!(
+            capture_pre_turn_cursor(&expectation, None).err(),
+            Some(CaptureError::UnprovenFreshProcess)
+        );
+        let positive = Fixture::fresh_facts();
+        let bad_facts = [
+            FreshSpawnFacts {
+                fresh_process: false,
+                ..positive
+            },
+            FreshSpawnFacts {
+                resumed: true,
+                ..positive
+            },
+            FreshSpawnFacts {
+                forked: true,
+                ..positive
+            },
+            FreshSpawnFacts {
+                earlier_input_sent: true,
+                ..positive
+            },
+        ];
+        for facts in bad_facts {
+            let proof = FreshProcessProof::new(SID, facts);
+            assert_eq!(
+                capture_pre_turn_cursor(&expectation, Some(&proof)).err(),
+                Some(CaptureError::UnprovenFreshProcess)
+            );
+        }
+        // Доказательство чужой сессии первый ход этой сессии не открывает.
+        let foreign = FreshProcessProof::new(
+            "00000000-0000-0000-0000-000000000002",
+            Fixture::fresh_facts(),
+        );
+        assert_eq!(
+            capture_pre_turn_cursor(&expectation, Some(&foreign)).err(),
+            Some(CaptureError::UnprovenFreshProcess)
+        );
+
+        // Ссылка на месте финала: путь не разыменовывается.
+        let target = fx.root.join("real-target.jsonl");
+        fs::write(&target, &fx.bytes).unwrap();
+        std::os::unix::fs::symlink(&target, &fx.pinned).unwrap();
+        let proof = fx.fresh_proof();
+        assert_eq!(
+            capture_pre_turn_cursor(&expectation, Some(&proof)).err(),
+            Some(CaptureError::UnsafeFile)
+        );
+        fs::remove_file(&fx.pinned).unwrap();
+
+        // Каталог вместо файла первого хода не создаёт.
+        fs::create_dir(&fx.pinned).unwrap();
+        assert_eq!(
+            capture_pre_turn_cursor(&expectation, Some(&proof)).err(),
+            Some(CaptureError::UnsafeFile)
+        );
+        fs::remove_dir(&fx.pinned).unwrap();
+
+        // Отсутствующий корень — ошибка пути, а не ENOENT финальной записи.
+        let missing_root = fx.root.join("missing-root");
+        let missing_pinned = missing_root.join(NAME);
+        let missing_expectation = PinnedSessionExpectation {
+            session_root: &missing_root,
+            pinned_session_path: &missing_pinned,
+            session_id: SID,
+            cwd: CWD,
+        };
+        assert_eq!(
+            capture_pre_turn_cursor(&missing_expectation, Some(&proof)).err(),
+            Some(CaptureError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn continuing_turn_cursor_pins_settled_baseline_then_verifies_append() {
+        let fx = Fixture::new(alpha_beta_lines());
+        let baseline = bytes_of(&fx.lines[..6]);
+        fs::write(&fx.pinned, &baseline).unwrap();
+        let expectation = fx.expectation();
+        let cursor = capture_pre_turn_cursor(&expectation, None).unwrap();
+        assert!(!cursor.is_first_input());
+        assert_eq!(cursor.leaf_id(), Some("a1"));
+        assert_eq!(cursor.byte_len(), baseline.len());
+        assert_eq!(cursor.sha256(), digest_of(&baseline));
+        assert_eq!(
+            cursor.previous_cursor(),
+            PreviousCursor::After {
+                entry_id: "a1",
+                byte_len: baseline.len(),
+                sha256: digest_of(&baseline),
+            }
+        );
+
+        // Обычный ход дописывает пару в тот же файл: размер вправе вырасти.
+        fs::write(&fx.pinned, &fx.bytes).unwrap();
+        let evidence = verify_settled_after_turn(
+            &cursor,
+            &expectation,
+            user_input_fingerprint("beta-secret-text"),
+        )
+        .unwrap();
+        assert_eq!(evidence.settled().leaf_id, "a2");
+        assert_eq!(evidence.settled().entry_count, 7);
+        assert_eq!(evidence.settled().pair_count, 2);
+        assert_eq!(evidence.prefix_cut().anchor_entry_id, "u2");
+        assert_eq!(evidence.prefix_cut().prefix_pair_count, 1);
+        assert_eq!(confirm_settled_file(&evidence, &expectation), Ok(()));
+    }
+
+    #[test]
+    fn settled_baseline_rejects_incomplete_wrong_session_and_wrong_cwd() {
+        let fx = Fixture::new(alpha_beta_lines());
+        let expectation = fx.expectation();
+
+        // Незавершённая пара (пользователь без ассистента) курсором не становится.
+        fs::write(&fx.pinned, bytes_of(&fx.lines[..7])).unwrap();
+        assert_eq!(
+            capture_pre_turn_cursor(&expectation, None).err(),
+            Some(CaptureError::Checkpoint(CheckpointError::IncompletePair))
+        );
+
+        // Заголовок называет другую сессию при имени файла этой сессии.
+        let mut wrong_session = fx.lines.clone();
+        wrong_session[0] = header("00000000-0000-0000-0000-000000000002", CWD);
+        fs::write(&fx.pinned, bytes_of(&wrong_session)).unwrap();
+        assert_eq!(
+            capture_pre_turn_cursor(&expectation, None).err(),
+            Some(CaptureError::Checkpoint(CheckpointError::SessionMismatch))
+        );
+
+        // Фактический каталог запуска не равен каталогу заголовка.
+        fs::write(&fx.pinned, &fx.bytes).unwrap();
+        let wrong_cwd = PinnedSessionExpectation {
+            cwd: "/srv/pi-test/other",
+            ..expectation
+        };
+        assert_eq!(
+            capture_pre_turn_cursor(&wrong_cwd, None).err(),
+            Some(CaptureError::Checkpoint(CheckpointError::CwdMismatch))
+        );
+
+        // Имя файла называет другую сессию, а нативный id ожидания — чужой.
+        let wrong_name = fx
+            .root
+            .join("2026-12-02T05-47-05-674Z_00000000-0000-0000-0000-000000000002.jsonl");
+        fs::write(&wrong_name, &fx.bytes).unwrap();
+        let wrong_file = PinnedSessionExpectation {
+            pinned_session_path: &wrong_name,
+            ..expectation
+        };
+        assert_eq!(
+            capture_pre_turn_cursor(&wrong_file, None).err(),
+            Some(CaptureError::InvalidInput)
+        );
+        let wrong_id = PinnedSessionExpectation {
+            session_id: "00000000-0000-0000-0000-000000000002",
+            ..expectation
+        };
+        assert_eq!(
+            capture_pre_turn_cursor(&wrong_id, None).err(),
+            Some(CaptureError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn post_turn_rejects_changed_prefix_wrong_fingerprint_and_extra_user() {
+        let fx = Fixture::new(alpha_beta_lines());
+        fs::write(&fx.pinned, bytes_of(&fx.lines[..6])).unwrap();
+        let expectation = fx.expectation();
+        let cursor = capture_pre_turn_cursor(&expectation, None).unwrap();
+
+        // Чужой ожидаемый текст при годной цепочке.
+        fs::write(&fx.pinned, &fx.bytes).unwrap();
+        assert_eq!(
+            verify_settled_after_turn(
+                &cursor,
+                &expectation,
+                user_input_fingerprint("alpha-secret-text"),
+            )
+            .err(),
+            Some(CaptureError::Checkpoint(
+                CheckpointError::AnchorFingerprintMismatch
+            ))
+        );
+
+        // Префикс той же длины подменён до курсора при валидной паре после.
+        let mut tampered = fx.lines.clone();
+        tampered[1] = tampered[1].replace("fake-model", "fake-modeX");
+        fs::write(&fx.pinned, bytes_of(&tampered)).unwrap();
+        assert_eq!(
+            verify_settled_after_turn(
+                &cursor,
+                &expectation,
+                user_input_fingerprint("beta-secret-text"),
+            )
+            .err(),
+            Some(CaptureError::PreviousPrefixMismatch)
+        );
+
+        // Файл потерян после хода: доказательства нет.
+        fs::write(&fx.pinned, bytes_of(&fx.lines[..6])).unwrap();
+        let fresh_cursor = capture_pre_turn_cursor(&expectation, None).unwrap();
+        fs::remove_file(&fx.pinned).unwrap();
+        assert_eq!(
+            verify_settled_after_turn(
+                &fresh_cursor,
+                &expectation,
+                user_input_fingerprint("beta-secret-text"),
+            )
+            .err(),
+            Some(CaptureError::MissingFile)
+        );
+
+        // Два пользователя после курсора при том же тексте: неоднозначно.
+        let fx2 = Fixture::new(aba_lines());
+        fs::write(&fx2.pinned, bytes_of(&fx2.lines[..6])).unwrap();
+        let expectation2 = fx2.expectation();
+        let cursor2 = capture_pre_turn_cursor(&expectation2, None).unwrap();
+        fs::write(&fx2.pinned, &fx2.bytes).unwrap();
+        assert_eq!(
+            verify_settled_after_turn(
+                &cursor2,
+                &expectation2,
+                user_input_fingerprint("same-text"),
+            )
+            .err(),
+            Some(CaptureError::Checkpoint(
+                CheckpointError::DoubleCandidateAfterCursor
+            ))
+        );
+    }
+
+    #[test]
+    fn same_content_replacement_after_cursor_is_refused_by_identity() {
+        let fx = Fixture::new(alpha_beta_lines());
+        fs::write(&fx.pinned, bytes_of(&fx.lines[..6])).unwrap();
+        let expectation = fx.expectation();
+        let cursor = capture_pre_turn_cursor(&expectation, None).unwrap();
+
+        // Байты хода верны, но файл — новый inode: закрепление нарушено.
+        fx.replace_same_content(&fx.bytes);
+        assert_eq!(
+            verify_settled_after_turn(
+                &cursor,
+                &expectation,
+                user_input_fingerprint("beta-secret-text"),
+            )
+            .err(),
+            Some(CaptureError::FileIdentityChanged)
+        );
+    }
+
+    #[test]
+    fn confirm_refuses_same_content_replacement_prefix_change_append_and_loss() {
+        use std::io::Write as _;
+
+        // Контроль: неизменённый файл подтверждается.
+        let fx = Fixture::new(alpha_beta_lines());
+        let (_, evidence) = fx.beta_evidence();
+        assert_eq!(confirm_settled_file(&evidence, &fx.expectation()), Ok(()));
+
+        // Замена новым inode с теми же байтами между чтениями.
+        let fx = Fixture::new(alpha_beta_lines());
+        let (_, evidence) = fx.beta_evidence();
+        fx.replace_same_content(&fx.bytes);
+        assert_eq!(
+            confirm_settled_file(&evidence, &fx.expectation()),
+            Err(CaptureError::FileIdentityChanged)
+        );
+
+        // Подменённый префикс при том же inode (перезапись на месте).
+        let fx = Fixture::new(alpha_beta_lines());
+        let (_, evidence) = fx.beta_evidence();
+        let mut tampered = fx.lines.clone();
+        tampered[1] = tampered[1].replace("fake-model", "fake-modeX");
+        fs::write(&fx.pinned, bytes_of(&tampered)).unwrap();
+        assert_eq!(
+            confirm_settled_file(&evidence, &fx.expectation()),
+            Err(CaptureError::EvidenceMismatch)
+        );
+
+        // Дописывание между чтениями меняет размер и метаданные.
+        let fx = Fixture::new(alpha_beta_lines());
+        let (_, evidence) = fx.beta_evidence();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&fx.pinned)
+            .unwrap();
+        writeln!(file, "{}", model_change("x9", Some("a2"))).unwrap();
+        drop(file);
+        assert_eq!(
+            confirm_settled_file(&evidence, &fx.expectation()),
+            Err(CaptureError::EvidenceMismatch)
+        );
+
+        // Файл исчез между чтениями.
+        let fx = Fixture::new(alpha_beta_lines());
+        let (_, evidence) = fx.beta_evidence();
+        fs::remove_file(&fx.pinned).unwrap();
+        assert_eq!(
+            confirm_settled_file(&evidence, &fx.expectation()),
+            Err(CaptureError::EvidenceMismatch)
+        );
+    }
+
+    #[test]
+    fn post_turn_and_confirm_require_the_same_root_session_and_cwd() {
+        let fx = Fixture::new(alpha_beta_lines());
+        let (cursor, evidence) = fx.beta_evidence();
+        let expectation = fx.expectation();
+
+        let wrong_id = PinnedSessionExpectation {
+            session_id: "00000000-0000-0000-0000-000000000002",
+            ..expectation
+        };
+        assert_eq!(
+            verify_settled_after_turn(
+                &cursor,
+                &wrong_id,
+                user_input_fingerprint("beta-secret-text"),
+            )
+            .err(),
+            Some(CaptureError::InvalidInput)
+        );
+        assert_eq!(
+            confirm_settled_file(&evidence, &wrong_id),
+            Err(CaptureError::InvalidInput)
+        );
+
+        let wrong_cwd = PinnedSessionExpectation {
+            cwd: "/srv/pi-test/other",
+            ..expectation
+        };
+        assert_eq!(
+            verify_settled_after_turn(
+                &cursor,
+                &wrong_cwd,
+                user_input_fingerprint("beta-secret-text"),
+            )
+            .err(),
+            Some(CaptureError::InvalidInput)
+        );
+        assert_eq!(
+            confirm_settled_file(&evidence, &wrong_cwd),
+            Err(CaptureError::InvalidInput)
+        );
+
+        // Другой корень с дословной копией файла: идентичность корня чужая.
+        let other_dir = TempDir::new().unwrap();
+        let other_root = fs::canonicalize(other_dir.path()).unwrap();
+        let other_pinned = other_root.join(NAME);
+        fs::write(&other_pinned, &fx.bytes).unwrap();
+        let other_root_expectation = PinnedSessionExpectation {
+            session_root: &other_root,
+            pinned_session_path: &other_pinned,
+            ..expectation
+        };
+        assert_eq!(
+            verify_settled_after_turn(
+                &cursor,
+                &other_root_expectation,
+                user_input_fingerprint("beta-secret-text"),
+            )
+            .err(),
+            Some(CaptureError::FileIdentityChanged)
+        );
+        assert_eq!(
+            confirm_settled_file(&evidence, &other_root_expectation),
+            Err(CaptureError::FileIdentityChanged)
+        );
+    }
+
+    #[test]
+    fn pre_turn_and_post_turn_respect_the_4mib_and_4096_limits() {
+        let fx = Fixture::new(alpha_beta_lines());
+        let expectation = fx.expectation();
+        let mut huge = vec![b'x'; MAX_CHECKPOINT_BYTES + 1];
+        huge[0] = b'{';
+        fs::write(&fx.pinned, &huge).unwrap();
+        assert_eq!(
+            capture_pre_turn_cursor(&expectation, None).err(),
+            Some(CaptureError::OversizedInput)
+        );
+
+        // 4097 доброкачественных записей одной цепочкой — сверх предела.
+        let mut many_lines = vec![header(SID, CWD)];
+        for index in 0..=MAX_CHECKPOINT_ENTRIES {
+            let id = format!("e{index}");
+            let parent = (index > 0).then(|| format!("e{}", index - 1));
+            many_lines.push(model_change(&id, parent.as_deref()));
+        }
+        fs::write(&fx.pinned, bytes_of(&many_lines)).unwrap();
+        assert_eq!(
+            capture_pre_turn_cursor(&expectation, None).err(),
+            Some(CaptureError::Checkpoint(CheckpointError::TooManyEntries))
+        );
+
+        // После годного курсора выросший сверх предела файл не проходит.
+        fs::write(&fx.pinned, bytes_of(&fx.lines[..6])).unwrap();
+        let cursor = capture_pre_turn_cursor(&expectation, None).unwrap();
+        fs::write(&fx.pinned, &huge).unwrap();
+        assert_eq!(
+            verify_settled_after_turn(
+                &cursor,
+                &expectation,
+                user_input_fingerprint("beta-secret-text"),
+            )
+            .err(),
+            Some(CaptureError::OversizedInput)
+        );
+    }
+
+    #[test]
+    fn new_cursor_evidence_and_proof_debug_never_show_paths_or_text() {
+        let fx = Fixture::new(alpha_beta_lines());
+        let (cursor, evidence) = fx.beta_evidence();
+        let canary_proof = FreshProcessProof::new("/srv/canary/secret-session-id", {
+            FreshSpawnFacts {
+                fresh_process: true,
+                resumed: false,
+                forked: false,
+                earlier_input_sent: false,
+            }
+        });
+        let root_text = fx.root.to_string_lossy().into_owned();
+        for shown in [
+            format!("{:?}", cursor),
+            format!("{:?}", evidence),
+            format!("{:?}", canary_proof),
+        ] {
+            assert!(!shown.contains("canary"), "{shown}");
+            assert!(!shown.contains(CWD), "{shown}");
+            assert!(!shown.contains(&root_text), "{shown}");
+            assert!(!shown.contains(SID), "{shown}");
+            assert!(!shown.contains("alpha-secret-text"), "{shown}");
+            assert!(!shown.contains("beta-secret-text"), "{shown}");
+        }
+        let error = CaptureError::UnprovenFreshProcess;
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("canary"), "{shown}");
     }
 
     #[test]
