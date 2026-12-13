@@ -6,10 +6,15 @@
 //! по включённым возможностям крейта и падать, если в дереве окажутся и `ring`,
 //! и `aws-lc-rs`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::sync::Once;
 
 static INSTALL: Once = Once::new();
+
+/// Маркер управляемого установщиком хаба. Новый режим включает только точное
+/// значение `public-v1`: неизвестное значение маркера разрешением не считается.
+const INSTALLER_ROOTS_ENV: &str = "CANTERLOT_INSTALLER_TLS_ROOTS";
+const INSTALLER_ROOTS_PUBLIC_V1: &str = "public-v1";
 
 /// Ставит `aws-lc-rs` провайдером процесса. Вызов безопасен и идемпотентен:
 /// поздний вызов не меняет уже выбранный провайдер.
@@ -21,6 +26,9 @@ pub fn install_crypto_provider() {
 
 /// Клиент `reqwest` с провайдером TLS процесса: без возможности `*-no-provider`
 /// у reqwest нет своего провайдера, и без установленного он паникует.
+///
+/// С маркером `CANTERLOT_INSTALLER_TLS_ROOTS=public-v1` клиент доверяет только
+/// встроенному набору публичных корней; в остальных случаях поведение прежнее.
 pub fn client_builder() -> reqwest::ClientBuilder {
     client_builder_with_env(&|name| std::env::var_os(name))
 }
@@ -38,8 +46,21 @@ fn client_builder_with_env(env: &impl Fn(&str) -> Option<OsString>) -> reqwest::
 
 /// Корни доверия исходящих клиентов по окружению: `None` — прежнее системное
 /// хранилище со своими `SSL_CERT_FILE` и `SSL_CERT_DIR`.
-fn trust_roots_from_env(_env: &impl Fn(&str) -> Option<OsString>) -> Option<rustls::RootCertStore> {
-    None
+fn trust_roots_from_env(env: &impl Fn(&str) -> Option<OsString>) -> Option<rustls::RootCertStore> {
+    let marker = env(INSTALLER_ROOTS_ENV).as_deref() == Some(OsStr::new(INSTALLER_ROOTS_PUBLIC_V1));
+    // Явное ограничение доверия сильнее маркера: даже пустые `SSL_CERT_FILE` или
+    // `SSL_CERT_DIR` означают осознанно заданное хранилище, и публичные корни поверх
+    // него не добавляются. Непригодное хранилище не заменяется — запрос не пройдёт.
+    let constrained = env("SSL_CERT_FILE").is_some() || env("SSL_CERT_DIR").is_some();
+    (marker && !constrained).then(public_bundle_roots)
+}
+
+/// Встроенный набор публичных корней Mozilla из прямой зависимости `webpki-roots`.
+///
+/// Возможности reqwest не меняются, поэтому в релизной сборке и под `cargo test`
+/// набор один и тот же и не смешивается с системным хранилищем.
+fn public_bundle_roots() -> rustls::RootCertStore {
+    rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
 }
 
 /// Клиентская конфигурация rustls с заданным набором корней.
@@ -77,10 +98,6 @@ mod tests {
             .map(|(name, value)| ((*name).to_owned(), OsString::from(*value)))
             .collect();
         move |name| vars.get(name).cloned()
-    }
-
-    fn public_bundle_for_test() -> rustls::RootCertStore {
-        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
     }
 
     fn client_trusting(roots: rustls::RootCertStore) -> reqwest::Client {
@@ -256,12 +273,15 @@ mod tests {
     async fn public_bundle_refuses_synthetic_ca() {
         let pki = TestPki::new("127.0.0.1");
         let server = TlsServer::start(&pki).await;
-        let roots = public_bundle_for_test();
-        client_trusting(roots.clone())
+        let marker = env(&[("CANTERLOT_INSTALLER_TLS_ROOTS", "public-v1")]);
+        client_builder_with_env(&marker)
+            .build()
+            .expect("reqwest client with public bundle")
             .get(server.url())
             .send()
             .await
             .expect_err("unknown CA must be refused");
+        let roots = trust_roots_from_env(&marker).expect("public bundle roots");
         let error = handshake_error(tls_config_with_roots(roots), server.addr).await;
         assert!(
             matches!(
