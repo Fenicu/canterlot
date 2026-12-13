@@ -2663,11 +2663,11 @@ impl Job<'_> {
                 state.hub_gid
             )));
         }
-        let compose = render::render_compose(&state, &target);
-        rec.details.compose_digest = Some(install::render_digest(&compose));
+        let compose_text = render::render_compose(&state, &target);
+        rec.details.compose_digest = Some(install::render_digest(&compose_text));
         fsx::write_atomic_mode(
             &self.layout.compose_dir().join("compose.yaml"),
-            compose.as_bytes(),
+            compose_text.as_bytes(),
             0o600,
         )?;
         for (label, command) in [
