@@ -70,6 +70,11 @@ export function isDocked(request: Pick<RequestItem, 'state'>): boolean {
   return request.state === 'open' || request.state === 'sending';
 }
 
+/** Состояния после `request_closed`: поздний HTTP-ответ их не откатывает. */
+function closedByHub(item: RequestItem): boolean {
+  return item.state === 'applied' || item.state === 'unconfirmed' || item.state === 'not_applied' || item.state === 'closed';
+}
+
 /** Секретный вопрос: ответ живёт только в памяти, на устройство не пишется. */
 export function hasSecretQuestion(payload: unknown): boolean {
   const record = asRecord(payload);
@@ -362,11 +367,13 @@ export class RequestsModel {
       return;
     }
 
-    if (item) item.opKey = op.key;
+    if (item && item.state === 'sending') item.opKey = op.key;
 
     // Пока операция повторяется после неудачи, карточка называет причину и не теряет ответ.
     const progress = (current: Op): void => {
       if (!item) return;
+      // Закрытие по WS уже сняло маркеры повтора; поздний progress их не возвращает.
+      if (item.state !== 'sending' || item.opKey !== current.key) return;
       item.retry = unconfirmed(current) ? current.lastFailure : undefined;
     };
 
@@ -387,17 +394,22 @@ export class RequestsModel {
       if (err instanceof ApiError) {
         if (err.code === 'decision_conflict') {
           if (item) {
-            item.state = 'saved';
-            item.error = 'decision_conflict';
             const details = err.details as Record<string, unknown> | undefined;
-            if (details?.winner_decision) {
+            // WS-закрытие авторитетнее позднего HTTP: статус не откатываем,
+            // но победителя из ответа не теряем, если WS его ещё не дал.
+            const closed = closedByHub(item);
+            if (!closed) {
+              item.state = 'saved';
+              item.error = 'decision_conflict';
+            }
+            if (details?.winner_decision && (!closed || item.winnerDecision === undefined)) {
               item.winnerDecision = details.winner_decision;
             }
           }
           return;
         }
         if (err.code === 'request_not_open') {
-          if (item) {
+          if (item && !closedByHub(item)) {
             item.state = 'closed';
             const details = err.details as Record<string, unknown> | undefined;
             if (typeof details?.reason === 'string') {
@@ -416,7 +428,8 @@ export class RequestsModel {
       }
     } finally {
       // Решение доставлено или отклонено: строка журнала с ответом больше не нужна.
-      if (item) {
+      // Чужую операцию не трогаем: её opKey мог прийти после этой.
+      if (item && item.opKey === op.key) {
         item.retry = undefined;
         item.opKey = undefined;
       }
