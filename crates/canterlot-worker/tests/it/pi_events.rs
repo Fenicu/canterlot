@@ -1465,3 +1465,152 @@ fn a_reasoning_end_before_a_call_leaves_the_call_lifecycle_intact() {
     assert_eq!(calls[0].summary, "bash, completed");
     assert_eq!(calls[0].result_text, "hi");
 }
+
+#[test]
+fn an_empty_or_whitespace_reasoning_end_defers_to_the_message_summary() {
+    for content in [json!(""), json!(" \n\t")] {
+        let frames = vec![
+            json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+            reasoning_frame("thinking_start", 0),
+            json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":content}}),
+            json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Real summary."}],"stopReason":"stop"}}),
+        ];
+        let steps = translate_by_frame(frames);
+        let id = reasoning_id(&steps, 1);
+        assert!(
+            final_texts(&steps[..3], id).is_empty(),
+            "пустой конец не закрывает блок: {:?}",
+            steps[2]
+        );
+        assert_eq!(
+            final_texts(&steps, id),
+            ["Real summary."],
+            "итог сообщения не теряется"
+        );
+    }
+}
+
+#[test]
+fn a_reasoning_end_does_not_close_a_text_block_at_the_same_index() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        reasoning_frame("text_start", 0),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Answer."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"Bogus."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Answer."}],"stopReason":"stop"}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let id = steps[1]
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                block_id,
+                kind: BlockKind::Text,
+                ..
+            } => Some(*block_id),
+            _ => None,
+        })
+        .expect("text block");
+    assert!(
+        steps[..4].iter().flatten().all(|event| !matches!(
+            event,
+            AdapterEvent::BlockFinal { block_id, .. } if *block_id == id
+        )),
+        "чужой конец не закрывает текст: {:?}",
+        steps[3]
+    );
+    assert_eq!(final_texts(&steps, id), ["Answer."]);
+    assert!(
+        steps.iter().flatten().all(|event| !matches!(
+            event,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::Reasoning,
+                ..
+            }
+        )),
+        "блок размышления не появляется"
+    );
+}
+
+#[test]
+fn a_reasoning_end_does_not_close_a_tool_call_at_the_same_index() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"call_1","toolName":"bash"}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_delta","contentIndex":0,"delta":"{\"command\":\"printf hi\"}"}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":0,"toolCall":{"id":"call_1","name":"bash","arguments":{"command":"printf hi"}}}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"Bogus."}}),
+        call_start("call_1"),
+        json!({"type":"tool_execution_end","toolCallId":"call_1","toolName":"bash","result":{"content":[{"type":"text","text":"hi"}]},"isError":false,"durationMs":1}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_1","name":"bash","arguments":{"command":"printf hi"}}],"stopReason":"toolUse"}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let events: Vec<AdapterEvent> = steps.iter().flatten().cloned().collect();
+    assert!(
+        events.iter().all(|event| !matches!(
+            event,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::Reasoning,
+                ..
+            }
+        )),
+        "чужой конец не начинает размышление"
+    );
+    let calls = tool_calls(&events);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].args, json!({"command": "printf hi"}));
+    assert_eq!(calls[0].summary, "bash, completed");
+    assert_eq!(calls[0].result_text, "hi");
+}
+
+#[test]
+fn a_reasoning_end_without_an_index_defers_to_the_message() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        reasoning_frame("thinking_start", 0),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Real."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","content":"Wrong."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Real."}],"stopReason":"stop"}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let id = reasoning_id(&steps, 1);
+    assert!(
+        final_texts(&steps[..4], id).is_empty(),
+        "конец без номера не закрывает блок: {:?}",
+        steps[3]
+    );
+    assert_eq!(final_texts(&steps, id), ["Real."]);
+}
+
+#[test]
+fn trailing_whitespace_mismatch_is_reported_for_ordinary_text() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        reasoning_frame("text_start", 0),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Answer.\n\n"}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Answer."}],"stopReason":"stop"}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let id = steps[1]
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                block_id,
+                kind: BlockKind::Text,
+                ..
+            } => Some(*block_id),
+            _ => None,
+        })
+        .expect("text block");
+    assert_eq!(final_texts(&steps, id), ["Answer."]);
+    assert!(
+        steps.iter().flatten().any(|event| matches!(
+            event,
+            AdapterEvent::Diagnostic {
+                kind: "final_mismatch",
+                ..
+            }
+        )),
+        "для обычного текста хвостовые пробелы — расхождение: {steps:?}"
+    );
+}

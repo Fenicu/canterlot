@@ -639,11 +639,18 @@ impl Translator {
             return;
         };
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
-        let index = event
+        // Номер части обязателен для конца размышления: без него нельзя доказать,
+        // что кадр относится к блоку размышления, а не к тексту или вызову по тому
+        // же индексу. Такой кадр не создаёт и не закрывает ничего — ждём message_end.
+        let index = match event
             .get("contentIndex")
             .and_then(Value::as_u64)
             .and_then(|index| u32::try_from(index).ok())
-            .unwrap_or(0);
+        {
+            Some(index) => index,
+            None if kind == "thinking_end" => return,
+            None => 0,
+        };
         let (kind_name, block_kind) = match kind {
             "text_start" | "text_delta" | "text_end" => ("text", BlockKind::Text),
             "thinking_start" | "thinking_delta" | "thinking_end" => {
@@ -717,7 +724,7 @@ impl Translator {
                     return;
                 };
                 if self.reasoning_end_is_complete(message, index, content) {
-                    self.finish_text_block(message, index, content, out);
+                    self.finish_text_block(message, index, content, true, out);
                 }
             }
             "toolcall_end" => {
@@ -731,13 +738,15 @@ impl Translator {
 
     /// `thinking_end.content` — авторитетный видимый текст блока (так его называет
     /// контракт Pi): он может отличаться от дельт хвостовыми разделителями частей
-    /// сводки. Пустой или обрезанный кадр не закрываем: `message_end` ещё может
-    /// принести полный текст, и неполный не должен заменить его навсегда.
+    /// сводки. Ключ блоков — только сообщение и номер, поэтому сначала доказываем,
+    /// что по этому номеру лежит именно размышление. Пустой, обрезанный или чужой
+    /// кадр не закрываем: `message_end` ещё может принести полный текст, и неполный
+    /// не должен заменить его навсегда.
     fn reasoning_end_is_complete(&self, message: u64, index: u32, content: &str) -> bool {
         let Some(block) = self.blocks.get(&(message, index)) else {
             return false;
         };
-        if content.trim().is_empty() && !block.text.trim().is_empty() {
+        if block.id != self.block_id(message, "reasoning", index) || content.trim().is_empty() {
             return false;
         }
         !block
@@ -836,6 +845,7 @@ impl Translator {
                     _ => continue,
                 };
             seen.insert((index, position));
+            let reasoning = block_kind == BlockKind::Reasoning;
             let tool_name = if block_kind == BlockKind::ToolCall {
                 part.get("name").and_then(Value::as_str).map(str::to_owned)
             } else {
@@ -858,7 +868,7 @@ impl Translator {
             let Some(final_text) = final_text else {
                 continue;
             };
-            self.finish_text_block(index, position, final_text, out);
+            self.finish_text_block(index, position, final_text, reasoning, out);
         }
         // Части, которых не было в живых дельтах, закрываем накопленным текстом.
         let leftovers: Vec<(u64, u32)> = self
@@ -882,6 +892,7 @@ impl Translator {
         message: u64,
         index: u32,
         final_text: &str,
+        reasoning: bool,
         out: &mut VecDeque<AdapterEvent>,
     ) {
         let Some(block) = self.blocks.get_mut(&(message, index)) else {
@@ -906,12 +917,14 @@ impl Translator {
                     },
                 );
             } else if !seen.is_empty()
-                && !seen
-                    .strip_prefix(final_text)
-                    .is_some_and(|rest| rest.trim().is_empty())
+                && !(reasoning
+                    && seen
+                        .strip_prefix(final_text)
+                        .is_some_and(|rest| rest.trim().is_empty()))
             {
-                // Только хвостовые разделители частей сводки — не расхождение:
-                // итог кадра конца всё равно авторитетнее накопленных дельт.
+                // У размышления только хвостовые разделители частей сводки — не
+                // расхождение: итог кадра конца авторитетнее накопленных дельт.
+                // Для обычного текста это по-прежнему расхождение.
                 out.push_back(self.diagnostic(
                     "final_mismatch",
                     "message_end",
