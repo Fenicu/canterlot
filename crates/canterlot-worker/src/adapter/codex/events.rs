@@ -765,7 +765,7 @@ impl Translator {
             .map(|child| (child.agent.clone(), child.model.clone(), child.parent))
         {
             // Детские ходы главный не завершают; их блоки без привязки к команде.
-            return self.start_item(item, item_id, item_type, &agent, model, parent, None);
+            return self.start_item(item, item_id, item_type, &agent, model, parent, None, false);
         }
         vec![Translated::Ignored]
     }
@@ -794,6 +794,7 @@ impl Translator {
             self.model.clone(),
             None,
             command_id,
+            true,
         )
     }
 
@@ -807,6 +808,7 @@ impl Translator {
         model: String,
         parent: Option<Uuid>,
         command_id: Option<Uuid>,
+        main_lane: bool,
     ) -> Vec<Translated> {
         // Пустой reasoning ничего не даёт: блок откроется на первой дельте.
         if item_type == "reasoning" {
@@ -842,7 +844,11 @@ impl Translator {
         let mut out = Vec::new();
         match item_type {
             "agentMessage" => {
-                out.push(self.started(
+                // Только финальный текст настоящего главного треда: комментарий,
+                // реплика потомка и кадр без явной фазы остаются обычным Markdown.
+                let main_text =
+                    main_lane && item.get("phase").and_then(Value::as_str) == Some("final_answer");
+                let mut event = self.started(
                     block_id,
                     BlockKind::Text,
                     agent,
@@ -851,7 +857,16 @@ impl Translator {
                     command_id,
                     None,
                     None,
-                ));
+                );
+                if main_text
+                    && let Translated::Event(AdapterEvent::BlockStarted {
+                        main_assistant_text,
+                        ..
+                    }) = &mut event
+                {
+                    *main_assistant_text = true;
+                }
+                out.push(event);
             }
             "commandExecution" => {
                 let summary = command_summary(item);

@@ -2556,3 +2556,193 @@ fn turn_usage_splits_cached_input_and_leaves_reasoning_inside_output() {
         "Codex names no price: the hub prices it"
     );
 }
+
+// Происхождение основного ответа: одинаковый текст доказывается точным главным
+// тредом и настоящим финальным agentMessage, а не именем агента или отсутствием родителя.
+
+fn text_flags(events: &[&AdapterEvent]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::Text,
+                main_assistant_text,
+                ..
+            } => Some(*main_assistant_text),
+            _ => None,
+        })
+        .collect()
+}
+
+const MAIN_THREAD: &str = "thread-main";
+const MAIN_TURN: &str = "turn-1";
+
+fn main_translator() -> Translator {
+    let mut translator = Translator::new(MAIN_THREAD, "gpt-6-luna");
+    translator.begin_turn(MAIN_TURN, command_id());
+    translator
+}
+
+fn main_item(id: &str, phase: Option<&str>) -> Value {
+    let mut item = json!({"id": id, "type": "agentMessage", "text": ""});
+    if let Some(phase) = phase {
+        item["phase"] = json!(phase);
+    }
+    json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN, "item": item})
+}
+
+#[test]
+fn streamed_main_final_answer_is_proven() {
+    let mut translator = main_translator();
+    let mut out = translator.feed("item/started", &main_item("m1", Some("final_answer")));
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN, "itemId": "m1", "delta": "Same answer."}),
+    ));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "agentMessage", "phase": "final_answer", "text": "Same answer."}}),
+    ));
+    let events = events_of(&out);
+    assert_eq!(text_flags(&events), [true], "{events:?}");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { text, .. } if text == "Same answer."
+    )));
+}
+
+#[test]
+fn final_only_main_final_answer_is_proven() {
+    let mut translator = main_translator();
+    let mut out = translator.feed("item/started", &main_item("m1", Some("final_answer")));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "agentMessage", "phase": "final_answer", "text": "Same answer."}}),
+    ));
+    assert_eq!(text_flags(&events_of(&out)), [true], "{out:?}");
+}
+
+#[test]
+fn recorded_resume_main_answer_is_proven() {
+    let frames = codex::replay("resume");
+    let mut translator = Translator::new("01a171c3-4681-7b81-bd8b-be81cac722c8", "gpt-6-luna");
+    translator.begin_turn("01a171c3-4a71-7491-811f-9ab1ef4436a5", command_id());
+    let out = feed_frames(&mut translator, &frames);
+    assert_eq!(text_flags(&events_of(&out)), [true], "{out:?}");
+}
+
+#[test]
+fn child_thread_named_main_is_not_proven() {
+    let mut translator = main_translator();
+    translator.feed(
+        "thread/started",
+        &json!({"thread": {"id": "thread-child", "parentThreadId": MAIN_THREAD,
+            "agentNickname": "main", "model": "gpt-6-luna"}}),
+    );
+    let out = translator.feed(
+        "item/started",
+        &json!({"threadId": "thread-child", "turnId": "turn-child",
+            "item": {"id": "m1", "type": "agentMessage", "phase": "final_answer", "text": ""}}),
+    );
+    let events = events_of(&out);
+    assert_eq!(text_flags(&events), [false], "{events:?}");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockStarted { agent, parent: None, .. } if agent == "main"
+    )));
+}
+
+#[test]
+fn commentary_reasoning_command_and_warning_are_not_proven_main_text() {
+    let mut translator = main_translator();
+    let mut out = translator.feed("item/started", &main_item("m1", Some("commentary")));
+    out.extend(translator.feed(
+        "item/started",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "cmd1", "type": "commandExecution", "command": "true"}}),
+    ));
+    out.extend(translator.feed(
+        "item/started",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "r1", "type": "reasoning"}}),
+    ));
+    out.extend(translator.feed(
+        "item/reasoning/summaryTextDelta",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN, "itemId": "r1", "delta": "Same answer."}),
+    ));
+    out.extend(translator.feed("warning", &json!({"message": "Same answer."})));
+    let events = events_of(&out);
+    assert!(text_flags(&events).iter().all(|flag| !flag), "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::ToolCall,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::Warning,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn missing_phase_and_sub_agent_activity_are_not_proven_main_text() {
+    let mut translator = main_translator();
+    let mut out = translator.feed("item/started", &main_item("m1", None));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "agentMessage", "text": "Same answer."}}),
+    ));
+    out.extend(translator.feed(
+        "item/started",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "act1", "type": "subAgentActivity", "agentThreadId": "thread-child", "kind": "started"}}),
+    ));
+    let events = events_of(&out);
+    assert_eq!(text_flags(&events), [false], "{events:?}");
+}
+
+#[test]
+fn wrong_or_missing_thread_and_misordered_item_do_not_prove_text() {
+    let mut translator = main_translator();
+    let mut out = translator.feed(
+        "item/started",
+        &json!({"threadId": "thread-other", "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "agentMessage", "phase": "final_answer", "text": ""}}),
+    );
+    out.extend(translator.feed(
+        "item/started",
+        &json!({"turnId": MAIN_TURN,
+            "item": {"id": "m2", "type": "agentMessage", "phase": "final_answer", "text": ""}}),
+    ));
+    assert!(text_flags(&events_of(&out)).is_empty(), "{out:?}");
+
+    // Элемент до начала хода не открывается и позже не доказывается задним числом.
+    let mut cold = Translator::new(MAIN_THREAD, "gpt-6-luna");
+    let out = cold.feed(
+        "item/started",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "early", "type": "agentMessage", "phase": "final_answer", "text": ""}}),
+    );
+    assert!(text_flags(&events_of(&out)).is_empty(), "{out:?}");
+    cold.begin_turn(MAIN_TURN, command_id());
+    let out = cold.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "early", "type": "agentMessage", "phase": "final_answer", "text": "Same answer."}}),
+    );
+    assert!(text_flags(&events_of(&out)).is_empty(), "{out:?}");
+}
