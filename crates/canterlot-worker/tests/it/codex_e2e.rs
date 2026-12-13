@@ -32,8 +32,10 @@ const WAIT: Duration = Duration::from_secs(15);
 // err → stderr, неизвестный метод → `{}` (или фикстура), `@exit` → выход,
 // `__raw__` → сырая строка, `dir: sleep` → пауза на `data` мс.
 // Ответ может взять правку из запроса (`__echo__: "thread"`) и поверх неё
-// `__override__`; форк с `beforeTurnId` разыгрывает историю источника из
-// `source-history.json` и кладёт в рабочий каталог ветки ходы до разреза.
+// `__override__`; `await` ждёт входящую строку по частичному совпадению
+// (тип id значим) и только затем отдаёт накопленное дальше; форк с
+// `beforeTurnId` разыгрывает историю источника из `source-history.json`
+// и кладёт в рабочий каталог ветки ходы до разреза.
 pub(crate) const REPLAY: &str = r#"#!/usr/bin/env python3
 import json, sys, pathlib, time, hashlib, os
 d = pathlib.Path(__file__).parent
@@ -54,6 +56,7 @@ def is_in_method(w):
 def omitted(dd):
     return isinstance(dd,dict) and isinstance(dd.get('result'),str) and dd['result'].startswith('<omitted')
 idmap = {}; clients = {}; cur = ''; pos = 0
+pending_await = None
 request_params = {}
 def sandbox_obj(mode):
     return {'read-only': {'type':'readOnly','networkAccess':False},
@@ -106,8 +109,15 @@ def branch_replay(params):
     (d/'fork-policy.json').write_text(json.dumps({'approvalPolicy': params.get('approvalPolicy'), 'sandbox': params.get('sandbox')}))
     if cwd and pathlib.Path(cwd).is_dir():
         (pathlib.Path(cwd)/'branch-history.json').write_text(json.dumps({'forkedFrom': params.get('threadId'), 'cwd': cwd, 'turns': kept}))
+def subset(spec, value):
+    if isinstance(spec,dict):
+        return isinstance(value,dict) and all(k in value and subset(v,value[k]) for k,v in spec.items())
+    return type(spec) is type(value) and spec==value
 def out(w):
+    global pending_await
     dd = data(w)
+    if w.get('dir')=='await':
+        pending_await = dd; return
     if w.get('dir')=='sleep':
         time.sleep(dd/1000); return
     if isinstance(dd,str):
@@ -136,14 +146,20 @@ def out(w):
     print(json.dumps(dd),flush=True)
 def flush():
     global pos
-    while pos < len(lines) and not is_in_method(lines[pos]):
+    while pos < len(lines) and pending_await is None and not is_in_method(lines[pos]):
         w = lines[pos]
         if w.get('dir') != 'in': out(w)
         pos += 1
-for raw in sys.stdin:
+while True:
+    raw = sys.stdin.readline()
+    if not raw: break
     log.write(raw); log.flush()
     try: msg = json.loads(raw)
     except: continue
+    if pending_await is not None:
+        if isinstance(msg,dict) and subset(pending_await,msg):
+            pending_await = None; flush()
+        continue
     m = msg.get('method') if isinstance(msg,dict) else None
     if not isinstance(m,str):
         flush(); continue
@@ -320,6 +336,10 @@ fn w_in_notification(method: &str) -> String {
 
 fn w_out(data: Value) -> String {
     w("out", data)
+}
+
+fn w_await(spec: Value) -> String {
+    w("await", spec)
 }
 
 fn thread_result(thread: &str, model: &str) -> Value {
@@ -2094,9 +2114,38 @@ async fn undetermined_interrupt_refuses_every_open_request() {
     fake.close().await;
 }
 
+// Строки-ответы из stdin-журнала по типизированному id: 0 и "0" — разные адресаты.
+// Негативный контроль ниже: фильтр обязан видеть чужой ответ на запрещённом id,
+// иначе пустые выдачи коллизионных тестов ничего не доказывают.
+fn replies_with_id(log: &str, id: &Value) -> Vec<Value> {
+    log.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value.get("method").is_none() && value.get("id") == Some(id))
+        .collect()
+}
+
+#[test]
+fn reply_filter_catches_a_wrong_reply_on_the_prohibited_id() {
+    let drained = "{\"id\":0,\"result\":{\"decision\":\"accept\"}}\n\
+        {\"id\":7,\"result\":{\"decision\":\"accept\"}}\n";
+    assert_eq!(replies_with_id(drained, &json!(0)).len(), 1);
+    assert!(replies_with_id(drained, &json!("0")).is_empty());
+    let wrong = format!(
+        "{drained}{{\"id\":\"0\",\"error\":{{\"code\":-32601,\"message\":\"x\"}}}}\n\
+         {{\"id\":0,\"result\":{{\"decision\":\"accept\"}}}}\n"
+    );
+    assert_eq!(
+        replies_with_id(&wrong, &json!("0")).len(),
+        1,
+        "a wrong reply on the blocked string id must be caught"
+    );
+    assert_eq!(replies_with_id(&wrong, &json!(0)).len(), 2);
+}
+
 /// Неподдержанный запрос с тем же RPC id, что ждёт разрешение, наблюдён
 /// до ответа владельца: на занятый id не уходит ни ошибка, ни решение,
-/// карточка закрывается по коллизии.
+/// карточка закрывается по коллизии. Барьерное разрешение на id 7 скрипт
+/// наблюдает до `resolved`, а журнал читается только после graceful EOF.
 #[tokio::test]
 async fn unsupported_request_on_pending_rpc_id_does_not_answer_the_permission() {
     let mut lines = handshake("thread-mini");
@@ -2109,35 +2158,51 @@ async fn unsupported_request_on_pending_rpc_id_does_not_answer_the_permission() 
     lines.push(w_out(json!({"id": 0, "method": "item/tool/call",
         "params": {"threadId": "thread-mini", "turnId": "turn-1", "itemId": "dyn-1",
             "tool": "fancy", "marker": "MARKER-ARG"}})));
+    // Барьер на другом id: скрипт отпускает ход, лишь прочитав этот ответ,
+    // поэтому всё записанное адаптером раньше уже лежит в журнале.
+    lines.push(w_out(
+        json!({"id": 7, "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread-mini", "turnId": "turn-1", "itemId": "exec-barrier",
+            "command": "cargo test --release", "cwd": "/tmp"}}),
+    ));
+    lines.push(w_await(json!({"id": 7, "result": {"decision": "accept"}})));
     lines.push(note(
         "serverRequest/resolved",
-        json!({"threadId": "thread-mini", "requestId": 0}),
+        json!({"threadId": "thread-mini", "requestId": 7}),
     ));
     lines.push(turn_end("thread-mini", "turn-1", "completed"));
     let mut fake = Fake::new(lines);
     fake.start().await;
     let id = fake.start_turn("run it").await;
     let mut opened = None;
-    loop {
+    let barrier_id = loop {
         match fake.event().await {
-            AdapterEvent::RequestOpened { request_id, .. } => opened = Some(request_id),
-            AdapterEvent::RequestClosed { reason, .. } if reason == "rpc_id_collision" => {
-                break;
+            AdapterEvent::RequestOpened { request_id, .. } if opened.is_none() => {
+                opened = Some(request_id);
             }
-            AdapterEvent::RunFinished { .. } => panic!("card closed without a collision"),
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RequestClosed { reason, .. } if reason == "rpc_id_collision" => {}
+            AdapterEvent::RunFinished { .. } => panic!("barrier card never opened"),
             _ => {}
         }
-    }
-    let _ = opened;
+    };
+    assert!(opened.is_some(), "the permission card opened");
+    fake.decide(&barrier_id, &allow()).await;
     fake.finish(id).await;
+    fake.close().await;
     let log = fake.stdin_log();
-    let replies: Vec<&str> = log
-        .lines()
-        .filter(|line| {
-            serde_json::from_str::<Value>(line)
-                .is_ok_and(|value| value["id"] == 0 && value.get("method").is_none())
-        })
-        .collect();
+    let barrier_replies = replies_with_id(&log, &json!(7));
+    assert_eq!(
+        barrier_replies.len(),
+        1,
+        "the barrier reply was observed before the log was read: {barrier_replies:?}"
+    );
+    assert_eq!(
+        barrier_replies[0]["result"],
+        json!({"decision": "accept"}),
+        "{barrier_replies:?}"
+    );
+    let replies = replies_with_id(&log, &json!(0));
     assert!(
         replies.is_empty(),
         "no reply on the ambiguous id 0: {replies:?}"
@@ -2146,7 +2211,6 @@ async fn unsupported_request_on_pending_rpc_id_does_not_answer_the_permission() 
         !log.contains("MARKER-ARG"),
         "raw args never reach the wire log as a reply: {log}"
     );
-    fake.close().await;
 }
 
 /// Тот же конфликт, но решение владельца уже записано до того, как кадр
@@ -2162,6 +2226,10 @@ async fn collision_after_the_decision_is_written_is_undetermined_not_applied() {
         "params": {"threadId": "thread-mini", "turnId": "turn-1", "itemId": "exec-main",
             "command": "cargo test", "cwd": "/tmp"}}),
     ));
+    // Скрипт отпускает коллизию и resolved только после того, как сам
+    // прочитал и записал в журнал точный ответ владельца: порядок «запись
+    // раньше коллизии» задан протоколом, а не планировщиком.
+    lines.push(w_await(json!({"id": 0, "result": {"decision": "accept"}})));
     lines.push(w_out(json!({"id": 0, "method": "item/tool/call",
         "params": {"threadId": "thread-mini", "turnId": "turn-1", "itemId": "dyn-1",
             "tool": "fancy"}})));
@@ -2188,25 +2256,19 @@ async fn collision_after_the_decision_is_written_is_undetermined_not_applied() {
         other => panic!("ambiguous resolved must not prove the decision: {other:?}"),
     }
     fake.finish(id).await;
+    fake.close().await;
     let log = fake.stdin_log();
-    let replies: Vec<&str> = log
-        .lines()
-        .filter(|line| {
-            serde_json::from_str::<Value>(line)
-                .is_ok_and(|value| value["id"] == 0 && value.get("method").is_none())
-        })
-        .collect();
+    let replies = replies_with_id(&log, &json!(0));
     assert_eq!(
         replies.len(),
         1,
         "the written decision stands alone: {replies:?}"
     );
-    assert!(
-        replies[0].contains("\"decision\":\"accept\""),
-        "written before the collision was observed: {}",
-        replies[0]
+    assert_eq!(
+        replies[0]["result"],
+        json!({"decision": "accept"}),
+        "written before the collision was observed: {replies:?}"
     );
-    fake.close().await;
 }
 
 /// Числовое разрешение открыто; разрешение со строковым id и тем же ключом
@@ -2230,6 +2292,9 @@ async fn render_blocked_string_id_gets_no_reply_and_the_first_stays_answerable()
     lines.push(w_out(json!({"id": "0", "method": "item/tool/call",
         "params": {"threadId": "thread-mini", "turnId": "turn-1", "itemId": "dyn-1",
             "tool": "fancy"}})));
+    // Resolved отпускается только после того, как скрипт прочитал и записал
+    // в журнал точный числовой ответ: журнал к проверке уже полон.
+    lines.push(w_await(json!({"id": 0, "result": {"decision": "accept"}})));
     lines.push(note(
         "serverRequest/resolved",
         json!({"threadId": "thread-mini", "requestId": 0}),
@@ -2247,29 +2312,24 @@ async fn render_blocked_string_id_gets_no_reply_and_the_first_stays_answerable()
     };
     fake.decide(&request_id, &allow()).await;
     fake.finish(id).await;
+    fake.close().await;
     let log = fake.stdin_log();
-    let replies: Vec<Value> = log
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|value| value.get("method").is_none() && value.get("id").is_some())
-        .collect();
-    let numeric: Vec<&Value> = replies.iter().filter(|value| value["id"] == 0).collect();
-    let stringy: Vec<&Value> = replies.iter().filter(|value| value["id"] == "0").collect();
+    let numeric = replies_with_id(&log, &json!(0));
+    let stringy = replies_with_id(&log, &json!("0"));
     assert_eq!(
         numeric.len(),
         1,
-        "the numeric permission is answered: {replies:?}"
+        "the numeric permission is answered: {numeric:?}"
     );
     assert_eq!(
         numeric[0]["result"],
         json!({"decision": "accept"}),
-        "{replies:?}"
+        "{numeric:?}"
     );
     assert!(
         stringy.is_empty(),
-        "no reply on the render-blocked string id: {replies:?}"
+        "no reply on the render-blocked string id: {stringy:?}"
     );
-    fake.close().await;
 }
 
 #[tokio::test]
