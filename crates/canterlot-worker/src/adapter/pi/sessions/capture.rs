@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Component, Path};
+use std::path::Path;
 use uuid::Uuid;
 
 use super::checkpoint::{
@@ -52,8 +52,9 @@ pub struct CaptureRequest<'a> {
 
 impl fmt::Debug for CaptureRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Идентификаторы и пути в отладку не попадают: недостоверный вход
+        // мог бы пронести туда путь-подобие.
         f.debug_struct("CaptureRequest")
-            .field("session_id", &self.session_id)
             .field("command_id", &self.command_id)
             .field("attempt", &self.attempt)
             .finish_non_exhaustive()
@@ -93,13 +94,12 @@ impl CapturedSettledCheckpoint {
 
 impl fmt::Debug for CapturedSettledCheckpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Байты, пути и идентификаторы записей в отладку не попадают.
         f.debug_struct("CapturedSettledCheckpoint")
             .field("command_id", &self.command_id)
             .field("attempt", &self.attempt)
             .field("byte_len", &self.settled.byte_len)
             .field("entry_count", &self.settled.entry_count)
-            .field("leaf_id", &self.settled.leaf_id)
-            .field("anchor_entry_id", &self.cut.anchor_entry_id)
             .finish_non_exhaustive()
     }
 }
@@ -195,22 +195,30 @@ fn regular_owned(stat: &rustix::fs::Stat) -> bool {
         && stat.st_uid == rustix::process::getuid().as_raw()
 }
 
+/// Каноническая лексическая форма абсолютного пути: сравнение компонентов
+/// `Path` нормализует повторы слэшей, точки и завершающий слэш, поэтому
+/// сырая строка сверяется по сегментам отдельно.
+fn lexical_canonical_absolute(text: &str) -> bool {
+    if text == "/" {
+        return true;
+    }
+    text.starts_with('/')
+        && !text.ends_with('/')
+        && text[1..]
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
 /// Лексические ожидания вызывающего: корень уже раскрыт, файл — прямой
 /// ребёнок корня и назван той же сессией, попытка и команда не пустые.
 /// Содержимое RPC здесь не смотрится: пути из него селектором не становятся.
 fn validate_scalar_inputs(request: &CaptureRequest<'_>) -> Result<String, CaptureError> {
     if request.attempt == 0
+        || request.attempt > i32::MAX as u32
         || request.command_id == Uuid::nil()
         || request.prompt_fingerprint.0 == [0u8; 32]
         || !valid_id(request.session_id)
-    {
-        return Err(CaptureError::InvalidInput);
-    }
-    let cwd = Path::new(request.cwd);
-    if !cwd.is_absolute()
-        || cwd
-            .components()
-            .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
+        || !lexical_canonical_absolute(request.cwd)
     {
         return Err(CaptureError::InvalidInput);
     }
@@ -220,13 +228,10 @@ fn validate_scalar_inputs(request: &CaptureRequest<'_>) -> Result<String, Captur
         return Err(CaptureError::InvalidInput);
     }
     let root = request.session_root;
-    if !root.is_absolute()
-        || root
-            .components()
-            .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
-    {
-        return Err(CaptureError::InvalidInput);
-    }
+    let root_text = root
+        .to_str()
+        .filter(|text| lexical_canonical_absolute(text))
+        .ok_or(CaptureError::InvalidInput)?;
     let canonical = std::fs::canonicalize(root).map_err(|_| CaptureError::InvalidInput)?;
     if canonical != root
         || !std::fs::metadata(root)
@@ -236,13 +241,21 @@ fn validate_scalar_inputs(request: &CaptureRequest<'_>) -> Result<String, Captur
         return Err(CaptureError::InvalidInput);
     }
     let pinned = request.pinned_session_path;
-    if !pinned.is_absolute() || pinned.parent() != Some(root) {
-        return Err(CaptureError::InvalidInput);
-    }
+    let pinned_text = pinned.to_str().ok_or(CaptureError::InvalidInput)?;
     let name = pinned
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or(CaptureError::InvalidInput)?;
+    // Закреплённый путь обязан дословно собираться из корня и имени файла:
+    // компонентное равенство `Path` пропустило бы алиасы вида `/./` и `//`.
+    let expected = if root_text == "/" {
+        format!("/{name}")
+    } else {
+        format!("{root_text}/{name}")
+    };
+    if pinned_text != expected {
+        return Err(CaptureError::InvalidInput);
+    }
     let stem = name
         .strip_suffix(".jsonl")
         .ok_or(CaptureError::InvalidInput)?;
@@ -267,15 +280,17 @@ fn validate_state(request: &CaptureRequest<'_>) -> Result<(), CaptureError> {
         .get("sessionFile")
         .and_then(Value::as_str)
         .ok_or(CaptureError::InvalidState)?;
-    if Path::new(session_file) != request.pinned_session_path
+    let pinned_text = request
+        .pinned_session_path
+        .to_str()
+        .ok_or(CaptureError::InvalidState)?;
+    // Поле RPC обязано совпадать с закреплённым путём побайтово: сравнение
+    // компонентов нормализовало бы алиасы, а путь из RPC селектором не бывает.
+    if session_file != pinned_text
         || state.get("sessionId").and_then(Value::as_str) != Some(request.session_id)
         || state.get("isStreaming").and_then(Value::as_bool) != Some(false)
         || state.get("isCompacting").and_then(Value::as_bool) != Some(false)
-    {
-        return Err(CaptureError::InvalidState);
-    }
-    if let Some(pending) = state.get("pendingMessageCount")
-        && pending.as_u64() != Some(0)
+        || state.get("pendingMessageCount").and_then(Value::as_u64) != Some(0)
     {
         return Err(CaptureError::InvalidState);
     }
@@ -285,11 +300,12 @@ fn validate_state(request: &CaptureRequest<'_>) -> Result<(), CaptureError> {
 struct RpcSuffix<'a> {
     leaf_id: &'a str,
     entries: Vec<(&'a str, Option<&'a str>)>,
+    values: Vec<&'a Value>,
     anchor_index: usize,
 }
 
-/// Суффикс RPC сводится к парам (id, родитель) по ссылкам на вход: большие
-/// значения записей не копируются и байты из них не пересобираются.
+/// Суффикс RPC: пары (id, родитель) и ссылки на исходные значения записей
+/// без копирования и пересборки байтов — полное равенство с файлом позже.
 fn parse_rpc_entries<'a>(request: &CaptureRequest<'a>) -> Result<RpcSuffix<'a>, CaptureError> {
     let data = request
         .entries
@@ -308,6 +324,7 @@ fn parse_rpc_entries<'a>(request: &CaptureRequest<'a>) -> Result<RpcSuffix<'a>, 
         .filter(|leaf| valid_id(leaf))
         .ok_or(CaptureError::InvalidEntries)?;
     let mut entries = Vec::with_capacity(raw.len());
+    let mut values = Vec::with_capacity(raw.len());
     let mut seen: HashSet<&str> = HashSet::with_capacity(raw.len());
     let mut anchor_index = None;
     for value in raw {
@@ -347,6 +364,7 @@ fn parse_rpc_entries<'a>(request: &CaptureRequest<'a>) -> Result<RpcSuffix<'a>, 
             }
         }
         entries.push((id, parent_id));
+        values.push(value);
     }
     let anchor_index = anchor_index.ok_or(CaptureError::InvalidEntries)?;
     if entries.last().map(|(id, _)| *id) != Some(leaf_id) {
@@ -355,6 +373,7 @@ fn parse_rpc_entries<'a>(request: &CaptureRequest<'a>) -> Result<RpcSuffix<'a>, 
     Ok(RpcSuffix {
         leaf_id,
         entries,
+        values,
         anchor_index,
     })
 }
@@ -439,6 +458,17 @@ struct LineIdentity<'a> {
     parent_id: Option<&'a str>,
 }
 
+fn line_without_eol(chunk: &[u8]) -> &[u8] {
+    let mut line = chunk;
+    if let Some(stripped) = line.strip_suffix(b"\n") {
+        line = stripped;
+    }
+    if let Some(stripped) = line.strip_suffix(b"\r") {
+        line = stripped;
+    }
+    line
+}
+
 /// Идентичности строк уже проверенных байтов: только id и родитель, без
 /// копирования содержимого записей.
 fn file_entries(bytes: &[u8]) -> Result<Vec<FileEntry>, CaptureError> {
@@ -449,14 +479,8 @@ fn file_entries(bytes: &[u8]) -> Result<Vec<FileEntry>, CaptureError> {
         if index == 0 {
             continue;
         }
-        let mut line = chunk;
-        if let Some(stripped) = line.strip_suffix(b"\n") {
-            line = stripped;
-        }
-        if let Some(stripped) = line.strip_suffix(b"\r") {
-            line = stripped;
-        }
-        let line = std::str::from_utf8(line).map_err(|_| CaptureError::SuffixMismatch)?;
+        let line = std::str::from_utf8(line_without_eol(chunk))
+            .map_err(|_| CaptureError::SuffixMismatch)?;
         let identity: LineIdentity<'_> =
             serde_json::from_str(line).map_err(|_| CaptureError::SuffixMismatch)?;
         entries.push(FileEntry {
@@ -466,6 +490,35 @@ fn file_entries(bytes: &[u8]) -> Result<Vec<FileEntry>, CaptureError> {
         });
     }
     Ok(entries)
+}
+
+/// Полное семантическое равенство суффикса: каждая строка файла разбирается
+/// по одной в готовое значение и сравнивается по ссылке с записью RPC.
+/// Байты в сериализацию не превращаются, а значения строк не накапливаются.
+fn verify_rpc_values(
+    bytes: &[u8],
+    start_index: usize,
+    rpc_values: &[&Value],
+) -> Result<(), CaptureError> {
+    let mut entry_index = 0usize;
+    for (index, chunk) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        if index == 0 {
+            continue;
+        }
+        if entry_index >= start_index {
+            let slot = entry_index - start_index;
+            let expected = rpc_values.get(slot).ok_or(CaptureError::SuffixMismatch)?;
+            let line = std::str::from_utf8(line_without_eol(chunk))
+                .map_err(|_| CaptureError::SuffixMismatch)?;
+            let value: Value =
+                serde_json::from_str(line).map_err(|_| CaptureError::SuffixMismatch)?;
+            if &value != *expected {
+                return Err(CaptureError::SuffixMismatch);
+            }
+        }
+        entry_index += 1;
+    }
+    Ok(())
 }
 
 /// Захватить байты только что завершённого обычного принятого хода.
@@ -530,6 +583,7 @@ pub fn capture_settled_checkpoint(
             return Err(CaptureError::SuffixMismatch);
         }
     }
+    verify_rpc_values(&bytes, start_index, &rpc.values)?;
     Ok(CapturedSettledCheckpoint {
         bytes,
         settled,
@@ -1003,6 +1057,12 @@ mod tests {
             Box::new(|s: &mut Value| s["isCompacting"] = json!(true)),
             Box::new(|s: &mut Value| s["pendingMessageCount"] = json!(1)),
             Box::new(|s: &mut Value| {
+                s.as_object_mut().unwrap().remove("pendingMessageCount");
+            }),
+            Box::new(|s: &mut Value| s["pendingMessageCount"] = Value::Null),
+            Box::new(|s: &mut Value| s["pendingMessageCount"] = json!(-1)),
+            Box::new(|s: &mut Value| s["pendingMessageCount"] = json!("0")),
+            Box::new(|s: &mut Value| {
                 s.as_object_mut().unwrap().remove("isStreaming");
             }),
             Box::new(|s: &mut Value| {
@@ -1067,6 +1127,13 @@ mod tests {
         zero_attempt.attempt = 0;
         assert_eq!(
             capture_settled_checkpoint(&zero_attempt).err(),
+            Some(CaptureError::InvalidInput)
+        );
+
+        let mut huge_attempt = base();
+        huge_attempt.attempt = u32::try_from(i32::MAX).unwrap() + 1;
+        assert_eq!(
+            capture_settled_checkpoint(&huge_attempt).err(),
             Some(CaptureError::InvalidInput)
         );
 
@@ -1228,5 +1295,189 @@ mod tests {
             capture_settled_checkpoint(&many_req).err(),
             Some(CaptureError::InvalidEntries)
         );
+    }
+
+    #[test]
+    fn rpc_content_changes_with_same_ids_are_refused() {
+        let fx = Fixture::new(alpha_beta_lines());
+        let state = fx.state();
+        let (len, sha) = fx.through(6);
+        let previous = PreviousCursor::After {
+            entry_id: "a1",
+            byte_len: len,
+            sha256: sha,
+        };
+        let base = fx.entries_data(5, "a2");
+        macro_rules! attempt {
+            ($entries:expr) => {
+                fx.request(&state, $entries, previous, "beta-secret-text")
+            };
+        }
+
+        // Только RPC-текст пользователя отличается при тех же id.
+        let mut changed_user = base.clone();
+        changed_user["entries"][0]["message"]["content"][0]["text"] = json!("beta-changed-text");
+        assert_eq!(
+            capture_settled_checkpoint(&attempt!(&changed_user)).err(),
+            Some(CaptureError::SuffixMismatch)
+        );
+
+        // Роль ассистента в RPC подменена на системную при тех же id.
+        let mut changed_role = base.clone();
+        changed_role["entries"][1]["message"]["role"] = json!("system");
+        assert_eq!(
+            capture_settled_checkpoint(&attempt!(&changed_role)).err(),
+            Some(CaptureError::SuffixMismatch)
+        );
+
+        // Итоговый текст и подпись ассистента в RPC не совпадают с файлом.
+        let mut changed_text = base.clone();
+        changed_text["entries"][1]["message"]["content"][0]["text"] = json!("answer forged");
+        assert_eq!(
+            capture_settled_checkpoint(&attempt!(&changed_text)).err(),
+            Some(CaptureError::SuffixMismatch)
+        );
+        let mut changed_signature = base.clone();
+        changed_signature["entries"][1]["message"]["content"][0]["textSignature"] =
+            json!("{\"v\":1,\"id\":\"msg_other\"}");
+        assert_eq!(
+            capture_settled_checkpoint(&attempt!(&changed_signature)).err(),
+            Some(CaptureError::SuffixMismatch)
+        );
+
+        // Ошибка остановки и инструмент только в RPC при неизменном файле.
+        let mut changed_stop = base.clone();
+        changed_stop["entries"][1]["message"]["stopReason"] = json!("error");
+        changed_stop["entries"][1]["message"]["errorMessage"] = json!("boom");
+        assert_eq!(
+            capture_settled_checkpoint(&attempt!(&changed_stop)).err(),
+            Some(CaptureError::SuffixMismatch)
+        );
+        let mut changed_tool = base.clone();
+        changed_tool["entries"][1]["message"]["content"] = json!([
+            {"type": "toolCall", "id": "call1", "name": "fake", "arguments": {}}
+        ]);
+        assert_eq!(
+            capture_settled_checkpoint(&attempt!(&changed_tool)).err(),
+            Some(CaptureError::SuffixMismatch)
+        );
+
+        // Другой порядок ключей объекта записи — то же значение: захват успешен.
+        let mut reordered_keys = base.clone();
+        let original = reordered_keys["entries"][0].as_object().unwrap().clone();
+        let mut reversed = serde_json::Map::new();
+        for (key, value) in original.iter().rev() {
+            reversed.insert(key.clone(), value.clone());
+        }
+        reordered_keys["entries"][0] = Value::Object(reversed);
+        assert!(capture_settled_checkpoint(&attempt!(&reordered_keys)).is_ok());
+
+        // Несовпадающая метаданная преамбулы первого хода в RPC первого покоя.
+        let first_entries = fx.entries_range(0..5, "a1");
+        let mut changed_model = first_entries.clone();
+        changed_model["entries"][0]["modelId"] = json!("other-model");
+        let first_req = fx.request(
+            &state,
+            &changed_model,
+            PreviousCursor::FirstInput,
+            "alpha-secret-text",
+        );
+        let first_bytes = fx.bytes_of_first();
+        fs::write(&fx.pinned, &first_bytes).unwrap();
+        assert_eq!(
+            capture_settled_checkpoint(&first_req).err(),
+            Some(CaptureError::SuffixMismatch)
+        );
+    }
+
+    #[test]
+    fn lexical_path_aliases_and_exact_state_file_are_refused() {
+        let fx = Fixture::new(alpha_beta_lines());
+        let state = fx.state();
+        let entries = fx.entries_data(5, "a2");
+        let (len, sha) = fx.through(6);
+        let previous = PreviousCursor::After {
+            entry_id: "a1",
+            byte_len: len,
+            sha256: sha,
+        };
+        let root_text = fx.root.to_string_lossy().into_owned();
+
+        // Корень с завершающим слэшем, точкой и двойным слэшем.
+        for bad_root in [
+            PathBuf::from(format!("{root_text}/")),
+            fx.root.join("."),
+            PathBuf::from(format!("//{}", root_text.trim_start_matches('/'))),
+        ] {
+            let mut req = fx.request(&state, &entries, previous, "beta-secret-text");
+            req.session_root = &bad_root;
+            assert_eq!(
+                capture_settled_checkpoint(&req).err(),
+                Some(CaptureError::InvalidInput)
+            );
+        }
+
+        // Закреплённый путь с точкой, двойным слэшем и завершающим слэшем.
+        for bad_pinned in [
+            fx.root.join(".").join(NAME),
+            PathBuf::from(format!("{root_text}//{NAME}")),
+            PathBuf::from(format!("{root_text}/{NAME}/")),
+        ] {
+            let mut req = fx.request(&state, &entries, previous, "beta-secret-text");
+            req.pinned_session_path = &bad_pinned;
+            assert_eq!(
+                capture_settled_checkpoint(&req).err(),
+                Some(CaptureError::InvalidInput)
+            );
+        }
+
+        // Физический cwd не в канонической лексической форме.
+        for bad_cwd in ["/srv/pi-test/project/", "/srv/pi-test/./project"] {
+            let mut req = fx.request(&state, &entries, previous, "beta-secret-text");
+            req.cwd = bad_cwd;
+            assert_eq!(
+                capture_settled_checkpoint(&req).err(),
+                Some(CaptureError::InvalidInput)
+            );
+        }
+
+        // sessionFile в RPC обязан совпадать с закреплённым путём побайтово.
+        for aliased in [
+            format!("{root_text}/./{NAME}"),
+            format!("{root_text}//{NAME}"),
+            format!("{root_text}/{NAME}/"),
+        ] {
+            let mut aliased_state = fx.state();
+            aliased_state["sessionFile"] = json!(aliased);
+            let req = fx.request(&aliased_state, &entries, previous, "beta-secret-text");
+            assert_eq!(
+                capture_settled_checkpoint(&req).err(),
+                Some(CaptureError::InvalidState)
+            );
+        }
+    }
+
+    #[test]
+    fn debug_never_shows_path_like_id_canaries() {
+        let fx = Fixture::new(alpha_beta_lines());
+        let state = fx.state();
+        let entries = fx.entries_data(5, "a2");
+        let (len, sha) = fx.through(6);
+        let mut req = fx.request(
+            &state,
+            &entries,
+            PreviousCursor::After {
+                entry_id: "a1",
+                byte_len: len,
+                sha256: sha,
+            },
+            "beta-secret-text",
+        );
+        req.session_id = "/srv/canary/secret-session-id";
+        let shown = format!("{:?}", req);
+        assert!(!shown.contains("canary"), "{shown}");
+        let error = capture_settled_checkpoint(&req).unwrap_err();
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("canary"), "{shown}");
     }
 }
