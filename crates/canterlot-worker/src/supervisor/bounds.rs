@@ -101,10 +101,8 @@ pub(super) fn bounded_record(execution_id: Uuid, mut body: Body) -> Body {
         Body::RunFinished(f) => f.resolved_fork_cut.take().is_some(),
         _ => false,
     };
-    if dropped {
-        if body.encoded_len() <= MAX_RECORD_BYTES {
-            return body;
-        }
+    if dropped && body.encoded_len() <= MAX_RECORD_BYTES {
+        return body;
     }
     tracing::warn!(kind = "record_too_large", "oversized record replaced");
     Body::AdapterDiagnostic(AdapterDiagnostic {
