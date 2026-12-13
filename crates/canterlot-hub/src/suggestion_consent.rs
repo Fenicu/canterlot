@@ -136,9 +136,10 @@ pub async fn read(
 /// Строка берётся под `for update`, поэтому одновременные записи с одной ревизией
 /// выстраиваются в очередь: запись проходит ровно у одного, остальные получают
 /// [`ConsentError::Stale`]. Включение требует подтверждения действующего предупреждения;
-/// выключение строку не удаляет и подтверждённую версию не сбрасывает. Каждое успешное
-/// изменение, даже с тем же значением, увеличивает ревизию — будущая выдача разрешения
-/// сравнивает именно её и не может опереться на устаревшее согласие.
+/// выключение строку не удаляет, прежнюю подтверждённую версию сохраняет, а новую не
+/// записывает. Каждое успешное изменение, даже с тем же значением, увеличивает ревизию —
+/// будущая выдача разрешения сравнивает именно её и не может опереться на устаревшее
+/// согласие.
 pub async fn put_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -148,21 +149,15 @@ pub async fn put_in_tx(
     if put.expected_revision < 0 {
         return Err(ConsentError::InvalidExpectedRevision);
     }
-    let notice_version = match (put.enabled, put.notice_version) {
+    // Выключение подтверждение не записывает: `None` и в `coalesce` ниже сохраняет
+    // прежнюю версию, если она была, а у никогда не включённой строки её не появляется.
+    let acknowledged = match (put.enabled, put.notice_version) {
         (true, None) => return Err(ConsentError::NoticeRequired),
-        (true, Some(version)) => {
-            if version != SUPPORTED_NOTICE_VERSION {
-                return Err(ConsentError::UnknownNoticeVersion);
-            }
-            Some(SUPPORTED_NOTICE_VERSION)
+        (true, Some(version)) | (false, Some(version)) if version != SUPPORTED_NOTICE_VERSION => {
+            return Err(ConsentError::UnknownNoticeVersion);
         }
-        (false, None) => None,
-        (false, Some(version)) => {
-            if version != SUPPORTED_NOTICE_VERSION {
-                return Err(ConsentError::UnknownNoticeVersion);
-            }
-            Some(SUPPORTED_NOTICE_VERSION)
-        }
+        (true, Some(_)) => Some(SUPPORTED_NOTICE_VERSION),
+        (false, _) => None,
     };
     let revision: Option<i64> = sqlx::query_scalar(
         "select revision from suggestion_consent
@@ -186,7 +181,7 @@ pub async fn put_in_tx(
         .bind(owner_id)
         .bind(harness.as_str())
         .bind(put.enabled)
-        .bind(notice_version)
+        .bind(acknowledged)
         .fetch_optional(&mut *conn)
         .await?;
         // Проигравший одновременную вставку не трогает чужую строку.
@@ -216,7 +211,7 @@ pub async fn put_in_tx(
     .bind(owner_id)
     .bind(harness.as_str())
     .bind(put.enabled)
-    .bind(notice_version)
+    .bind(acknowledged)
     .bind(put.expected_revision)
     .fetch_optional(&mut *conn)
     .await?;

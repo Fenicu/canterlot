@@ -12,5 +12,6 @@ create table suggestion_consent (
   constraint suggestion_consent_harness check (harness in ('pi', 'codex', 'opencode')),
   constraint suggestion_consent_revision check (revision > 0),
   constraint suggestion_consent_notice check (notice_version is null or notice_version = 1),
-  constraint suggestion_consent_enable_notice check (not enabled or notice_version = 1)
+  constraint suggestion_consent_enable_notice check
+    (not enabled or (notice_version is not null and notice_version = 1))
 );
