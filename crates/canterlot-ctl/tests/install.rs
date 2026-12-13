@@ -559,7 +559,8 @@ async fn a_reinstall_accepts_an_exact_fenced_leftover_without_base() {
     );
 }
 
-/// Неудавшаяся попытка, которая compose не писала, не скрывает настоящего автора файла.
+/// Неудавшаяся попытка, которая compose не писала, не скрывает настоящего автора файла:
+/// повторная установка новой версии принимает прежний рендер, а не отказывает.
 #[tokio::test]
 async fn a_failed_attempt_without_a_compose_write_does_not_hide_the_previous_writer() {
     let release = tempfile::tempdir().unwrap();
@@ -578,12 +579,21 @@ async fn a_failed_attempt_without_a_compose_write_does_not_hide_the_previous_wri
     )
     .unwrap();
 
-    install_at(&fx, release.path(), true).await;
-    let compose = std::fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    let next = tempfile::tempdir().unwrap();
+    release_dir(next.path(), "1.77.0");
+    let mut args = args();
+    args.from_dir = Some(next.path().to_path_buf());
+    args.hub_only = true;
+    let err = install(args, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap_err();
     assert!(
-        compose.contains("      CANTERLOT_INSTALLER_TLS_ROOTS: \"public-v1\"\n"),
-        "{compose}"
+        !err.to_string().contains("compose_trust_unverified"),
+        "the previous writer must be accepted: {err}"
     );
+    assert!(err.to_string().contains("not_ready"), "{err}");
+    let compose = std::fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    assert!(compose.contains("/releases/1.77.0:"), "{compose}");
 }
 
 /// Рендер неудавшейся цели тоже не доказательство: автор файла — предыдущая установка.

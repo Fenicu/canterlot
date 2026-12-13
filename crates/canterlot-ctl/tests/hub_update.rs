@@ -1010,13 +1010,13 @@ async fn a_record_without_previous_does_not_bypass_the_phase_check() {
     let fx = Fixture::new();
     let dir = fx.release("1.76.0");
     let mut rec = OpRecord::new(OpKind::Update, Some(v("1.76.0")));
-    ops::advance(&fx.layout.ops_dir(), &mut rec, "dump").unwrap();
+    ops::advance(&fx.layout.ops_dir(), &mut rec, "fence").unwrap();
 
     let err = fx.update_from(&dir).await.unwrap_err();
     let CtlError::Ambiguous(rec) = err else {
         panic!("expected an ambiguous record, got {err}");
     };
-    assert_eq!(rec.phase, "dump");
+    assert_eq!(rec.phase, "fence");
     assert!(rec.result.is_none());
     assert!(fx.events().is_empty(), "{:#?}", fx.events());
 }
