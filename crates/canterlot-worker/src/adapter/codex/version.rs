@@ -63,7 +63,7 @@ pub async fn check_with_cache(
     first: Duration,
     cache: Option<&Path>,
 ) -> Result<CliVersion, VersionError> {
-    cached_check(executable, first, cache, |limit| {
+    cached_check(executable, first, cache, &POLICY, |limit| {
         check_within(executable, limit)
     })
     .await
