@@ -60,6 +60,8 @@
 			case 'disconnected':
 			case 'stopped':
 				return 'Отключён';
+			case 'tools_visible':
+				return 'Видны инструменты';
 			default:
 				return 'Неизвестно';
 		}

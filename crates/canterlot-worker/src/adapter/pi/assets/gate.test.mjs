@@ -780,6 +780,117 @@ function mcpStatuses(ctx) {
   return ctx.statuses.filter(([key]) => key === "canterlot-mcp");
 }
 
+function toolsStatuses(ctx) {
+  return ctx.statuses.filter(([key]) => key === "canterlot-mcp-tools");
+}
+
+function toolsNotice(ctx) {
+  const status = toolsStatuses(ctx).at(-1);
+  assert.ok(status, "a tools status must be reported");
+  const text = status[1];
+  const prefix = "tools-visible:";
+  assert.equal(text.startsWith(prefix), true, text);
+  const rest = text.slice(prefix.length);
+  const runtimeEnd = rest.indexOf(":");
+  const nonceEnd = rest.indexOf(":", runtimeEnd + 1);
+  assert.ok(runtimeEnd > 0, text);
+  assert.ok(nonceEnd > runtimeEnd + 1, text);
+  return {
+    runtime: rest.slice(0, runtimeEnd),
+    nonce: rest.slice(runtimeEnd + 1, nonceEnd),
+    namespaces: JSON.parse(rest.slice(nonceEnd + 1)),
+  };
+}
+
+async function refreshTools(instance, ctx) {
+  for (const handler of instance.handlers.turn_end ?? []) {
+    await handler({ turnIndex: 0 }, ctx);
+  }
+}
+
+test("startup_reports_tools_visible_for_the_active_runtime_and_nonce", async () => {
+  writeControl(control());
+  const { last } = rigWith([MCP_TOOL]);
+  const ctx = context();
+  await startSession(last, ctx);
+  const notice = toolsNotice(ctx);
+  assert.equal(typeof notice.runtime, "string");
+  assert.ok(notice.runtime.length > 0);
+  assert.equal(notice.nonce, "nonce-1");
+  assert.deepEqual(notice.namespaces, ["mcp__canterlot"]);
+});
+
+test("startup_without_mcp_tools_reports_an_empty_observation", async () => {
+  writeControl(control());
+  const { last } = rigWith([]);
+  const ctx = context();
+  await startSession(last, ctx);
+  assert.deepEqual(toolsNotice(ctx).namespaces, []);
+});
+
+test("turn_end_refreshes_tools_after_a_delayed_namespace", async () => {
+  writeControl(control());
+  const { last } = rigWith([]);
+  const ctx = context();
+  await startSession(last, ctx);
+  assert.deepEqual(toolsNotice(ctx).namespaces, []);
+  last.getAllTools().push(MCP_TOOL);
+  await refreshTools(last, ctx);
+  assert.deepEqual(toolsNotice(ctx).namespaces, ["mcp__canterlot"]);
+});
+
+test("a_repeated_tools_snapshot_is_not_reported_twice", async () => {
+  writeControl(control());
+  const { last } = rigWith([MCP_TOOL]);
+  const ctx = context();
+  await startSession(last, ctx);
+  assert.equal(toolsStatuses(ctx).length, 1);
+  await refreshTools(last, ctx);
+  assert.equal(toolsStatuses(ctx).length, 1, "the same observation is suppressed");
+  last.getAllTools().push({
+    name: "mcp__context7__search",
+    namespace: { name: "mcp__context7" },
+    sourceInfo: { path: "builtin:mcp" },
+  });
+  await refreshTools(last, ctx);
+  assert.equal(toolsStatuses(ctx).length, 2);
+  assert.deepEqual(toolsNotice(ctx).namespaces, ["mcp__canterlot", "mcp__context7"]);
+});
+
+test("tools_refresh_after_shutdown_and_replacement_is_inert", async () => {
+  writeControl(control());
+  const old = rigWith([MCP_TOOL]);
+  const oldCtx = context();
+  await startSession(old.last, oldCtx);
+  const oldNotice = toolsNotice(oldCtx);
+  await stopSession(old.last, oldCtx);
+  const before = toolsStatuses(oldCtx).length;
+  await refreshTools(old.last, oldCtx);
+  assert.equal(toolsStatuses(oldCtx).length, before, "shutdown cancels the refresh");
+
+  const next = rigWith([]);
+  const nextCtx = context();
+  await startSession(next.last, nextCtx);
+  assert.notEqual(toolsNotice(nextCtx).runtime, oldNotice.runtime);
+  await refreshTools(old.last, oldCtx);
+  assert.equal(toolsStatuses(oldCtx).length, before, "the old runtime stays inert");
+  assert.deepEqual(toolsNotice(nextCtx).namespaces, []);
+});
+
+test("a_side_without_canterlot_tools_still_reports_its_visible_namespace", async () => {
+  writeControl(control());
+  const foreign = {
+    name: "mcp__context7__search",
+    namespace: { name: "mcp__context7" },
+    sourceInfo: { path: "builtin:mcp" },
+  };
+  const { last } = rigWith([foreign]);
+  const ctx = context();
+  await startSession(last, ctx);
+  assert.deepEqual(toolsNotice(ctx).namespaces, ["mcp__context7"]);
+  assert.deepEqual(mcpStatuses(ctx), [], "an observation is not a readiness report");
+});
+
 test("runtime_status_carries_a_monotonic_instance_number", async () => {
   writeControl(control());
   const first = fakePi([]);

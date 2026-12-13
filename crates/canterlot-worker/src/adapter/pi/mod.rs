@@ -45,7 +45,7 @@ use crate::containment::Containment;
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs, io,
     os::unix::fs::PermissionsExt as _,
@@ -140,6 +140,14 @@ pub struct PiAdapter {
     isolated: bool,
     /// Разрешённые MCP namespace этого исполнения.
     mcp_allowed: Vec<String>,
+    /// Серверы отчёта этого исполнения с однозначным namespace: только их имена
+    /// можно показывать по наблюдению расширения.
+    mcp_known: Vec<mcp::KnownServer>,
+    /// Экземпляр рантайма, к которому привязано наблюдение. После привязки
+    /// кадры без runtime или от прежнего экземпляра отбрасываются.
+    mcp_runtime: Option<String>,
+    /// Последний отправленный снимок наблюдаемых MCP: одинаковый повтор не шлётся.
+    mcp_published: Option<Vec<canterlot_proto::worker::v1::McpServerStatus>>,
     /// Что гейт увидел в `pi.getAllTools()`: доказательство готовности canterlot.
     mcp_namespaces: Option<Vec<String>>,
     /// Номер последнего принятого экземпляра расширения в этом процессе.
@@ -192,6 +200,9 @@ impl PiAdapter {
             mcp_wait: MCP_READY_WAIT,
             isolated: false,
             mcp_allowed: Vec::new(),
+            mcp_known: Vec::new(),
+            mcp_runtime: None,
+            mcp_published: None,
             mcp_namespaces: None,
             runtime_seq: 0,
             limits_calls: HashMap::new(),
@@ -425,6 +436,10 @@ impl PiAdapter {
                     }
                     continue;
                 }
+                if let Some(notice) = mcp::parse_tools_status(&frame, nonce) {
+                    self.observe_mcp_tools(notice);
+                    continue;
+                }
                 if let Some(namespaces) = Self::parse_mcp_status(&frame, nonce) {
                     self.mcp_namespaces = Some(namespaces);
                     continue;
@@ -540,11 +555,68 @@ impl PiAdapter {
             return;
         }
         self.runtime_seq = seq;
+        if self
+            .mcp_runtime
+            .as_deref()
+            .is_some_and(|bound| bound != runtime)
+        {
+            self.reset_mcp_observation();
+        }
         for request_id in self.gate.observe_runtime(runtime) {
             self.events.push_back(AdapterEvent::RequestClosed {
                 request_id,
                 reason: "session_replaced".into(),
             });
+        }
+    }
+
+    /// Принять наблюдение расширения только от действующего экземпляра. Имена
+    /// берутся из отчёта этого исполнения: чужие namespace не называются, а
+    /// одинаковый полный снимок не повторяется.
+    fn observe_mcp_tools(&mut self, notice: mcp::ToolsNotice) {
+        if notice.runtime.is_empty() || self.gate.runtime() != notice.runtime {
+            return;
+        }
+        if self.mcp_runtime.as_deref() != Some(notice.runtime.as_str()) {
+            if self.mcp_published.is_some() {
+                self.publish_mcp_tools(Vec::new());
+            }
+            self.mcp_runtime = Some(notice.runtime);
+        }
+        let seen: HashSet<&str> = notice.namespaces.iter().map(String::as_str).collect();
+        let servers = self
+            .mcp_known
+            .iter()
+            .filter(|server| seen.contains(server.namespace.as_str()))
+            .map(|server| canterlot_proto::worker::v1::McpServerStatus {
+                name: server.name.clone(),
+                status: mcp::TOOLS_VISIBLE.to_owned(),
+            })
+            .collect();
+        self.publish_mcp_tools(servers);
+    }
+
+    fn publish_mcp_tools(&mut self, servers: Vec<canterlot_proto::worker::v1::McpServerStatus>) {
+        let same = self.mcp_published.as_ref().is_some_and(|published| {
+            published.len() == servers.len()
+                && published
+                    .iter()
+                    .zip(&servers)
+                    .all(|(left, right)| left.name == right.name && left.status == right.status)
+        });
+        if same {
+            return;
+        }
+        self.mcp_published = Some(servers.clone());
+        self.events.push_back(AdapterEvent::McpServers { servers });
+    }
+
+    /// Забыть наблюдение прежнего процесса; хабу уходит пустой снимок, чтобы
+    /// старые имена не выглядели текущими.
+    fn reset_mcp_observation(&mut self) {
+        self.mcp_runtime = None;
+        if self.mcp_published.is_some() {
+            self.publish_mcp_tools(Vec::new());
         }
     }
 
@@ -620,6 +692,10 @@ impl PiAdapter {
             };
             if let Some((runtime, seq)) = Self::runtime_status(&frame) {
                 self.observe_runtime(runtime, seq);
+                continue;
+            }
+            if let Some(notice) = mcp::parse_tools_status(&frame, nonce) {
+                self.observe_mcp_tools(notice);
                 continue;
             }
             if let Some(namespaces) = Self::parse_mcp_status(&frame, nonce) {
@@ -803,6 +879,8 @@ impl PiAdapter {
             .iter()
             .map(|name| mcp::namespace(name))
             .collect();
+        self.mcp_known = mcp::known_servers(&report.servers);
+        self.mcp_runtime = None;
         self.mcp_namespaces = None;
         self.free_tools = Self::free_tools(isolated);
         // Каталоги уже существуют: realpath защищённых путей совпадёт с тем, что
@@ -973,6 +1051,7 @@ impl PiAdapter {
         self.translator = None;
         self.pending_frames.clear();
         self.runtime_seq = 0;
+        self.reset_mcp_observation();
         self.exited = false;
     }
 
@@ -1429,6 +1508,10 @@ impl PiAdapter {
                 return;
             }
             let nonce = self.gate.nonce().to_owned();
+            if let Some(notice) = mcp::parse_tools_status(&frame, &nonce) {
+                self.observe_mcp_tools(notice);
+                return;
+            }
             match gate::classify(&frame, &nonce) {
                 UiFrame::Notice(notice) => {
                     if !self.gate.belongs(&notice.runtime) {
@@ -1805,6 +1888,10 @@ impl PiAdapter {
             return true;
         }
         let nonce = self.gate.nonce().to_owned();
+        if let Some(notice) = mcp::parse_tools_status(frame, &nonce) {
+            self.observe_mcp_tools(notice);
+            return true;
+        }
         let ui_id = match gate::classify(frame, &nonce) {
             UiFrame::ForeignDialog { ui_id, .. } => {
                 self.foreign_seen.store(true, Ordering::Relaxed);
@@ -2596,5 +2683,156 @@ mod tests {
         for text in ["runtime-1", "runtime-1:", ":7", "runtime-1:no", ""] {
             assert_eq!(PiAdapter::runtime_status(&frame(text)), None, "{text}");
         }
+    }
+
+    fn adapter_with_known(known: &[(&str, &str)]) -> PiAdapter {
+        let mut adapter = PiAdapter::new(
+            PiConfig::default(),
+            PathBuf::from("/tmp/pi-108"),
+            Duration::from_secs(1),
+        );
+        adapter.gate = Gate::new("nonce-1", RunMode::Owner, 1);
+        adapter.observe_runtime("runtime-1", 1);
+        adapter.mcp_known = known
+            .iter()
+            .map(|(name, namespace)| mcp::KnownServer {
+                name: (*name).into(),
+                namespace: (*namespace).into(),
+            })
+            .collect();
+        adapter
+    }
+
+    fn observe(adapter: &mut PiAdapter, runtime: &str, namespaces: &[&str]) {
+        adapter.observe_mcp_tools(mcp::ToolsNotice {
+            runtime: runtime.into(),
+            namespaces: namespaces
+                .iter()
+                .map(|namespace| (*namespace).into())
+                .collect(),
+        });
+    }
+
+    fn mcp_events(adapter: &mut PiAdapter) -> Vec<Vec<(String, String)>> {
+        let mut rows = Vec::new();
+        while let Some(event) = adapter.events.pop_front() {
+            if let AdapterEvent::McpServers { servers } = event {
+                rows.push(
+                    servers
+                        .into_iter()
+                        .map(|server| (server.name, server.status))
+                        .collect(),
+                );
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn a_tools_report_lists_only_known_namespaces_under_their_safe_names() {
+        let mut adapter = adapter_with_known(&[
+            ("canterlot", "mcp__canterlot"),
+            ("context7", "mcp__context7"),
+        ]);
+        observe(
+            &mut adapter,
+            "runtime-1",
+            &["mcp__canterlot", "mcp__unknown", "mcp__canterlot"],
+        );
+        assert_eq!(
+            mcp_events(&mut adapter),
+            vec![vec![("canterlot".to_owned(), "tools_visible".to_owned()),]]
+        );
+    }
+
+    #[test]
+    fn a_repeated_tools_report_is_not_sent_twice() {
+        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        observe(&mut adapter, "runtime-1", &["mcp__canterlot"]);
+        observe(&mut adapter, "runtime-1", &["mcp__canterlot"]);
+        assert_eq!(mcp_events(&mut adapter).len(), 1);
+    }
+
+    #[test]
+    fn an_empty_tools_report_clears_previous_names() {
+        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        observe(&mut adapter, "runtime-1", &["mcp__canterlot"]);
+        observe(&mut adapter, "runtime-1", &[]);
+        let rows = mcp_events(&mut adapter);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 1);
+        assert!(rows[1].is_empty());
+    }
+
+    #[test]
+    fn a_runtime_replacement_clears_names_and_ignores_the_old_runtime() {
+        let mut adapter = adapter_with_known(&[
+            ("canterlot", "mcp__canterlot"),
+            ("context7", "mcp__context7"),
+        ]);
+        observe(&mut adapter, "runtime-1", &["mcp__canterlot"]);
+        adapter.observe_runtime("runtime-2", 2);
+        observe(&mut adapter, "runtime-1", &["mcp__context7"]);
+        observe(&mut adapter, "runtime-2", &["mcp__context7"]);
+        let rows = mcp_events(&mut adapter);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0],
+            vec![("canterlot".to_owned(), "tools_visible".to_owned())]
+        );
+        assert!(rows[1].is_empty(), "the replaced runtime clears old names");
+        assert_eq!(
+            rows[2],
+            vec![("context7".to_owned(), "tools_visible".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_tools_report_needs_the_exact_active_runtime() {
+        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        observe(&mut adapter, "", &["mcp__canterlot"]);
+        observe(&mut adapter, "runtime-2", &["mcp__canterlot"]);
+        assert!(mcp_events(&mut adapter).is_empty());
+
+        let mut idle = PiAdapter::new(
+            PiConfig::default(),
+            PathBuf::from("/tmp/pi-108"),
+            Duration::from_secs(1),
+        );
+        idle.mcp_known = vec![mcp::KnownServer {
+            name: "canterlot".into(),
+            namespace: "mcp__canterlot".into(),
+        }];
+        observe(&mut idle, "runtime-1", &["mcp__canterlot"]);
+        assert!(mcp_events(&mut idle).is_empty(), "no runtime is bound yet");
+    }
+
+    #[test]
+    fn a_tools_report_does_not_name_disallowed_namespaces() {
+        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        observe(&mut adapter, "runtime-1", &["mcp__context7"]);
+        assert_eq!(mcp_events(&mut adapter), vec![Vec::new()]);
+    }
+
+    #[test]
+    fn a_malformed_tools_status_leaves_no_user_event() {
+        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        adapter.handle_frame(json!({
+            "type": "extension_ui_request",
+            "method": "setStatus",
+            "statusKey": mcp::TOOLS_STATUS_KEY,
+            "statusText": r#"tools-visible:runtime-1:nonce-1:{"secret":"SECRET"}"#,
+        }));
+        assert!(mcp_events(&mut adapter).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_normal_restart_clears_the_previous_snapshot() {
+        let mut adapter = adapter_with_known(&[("canterlot", "mcp__canterlot")]);
+        observe(&mut adapter, "runtime-1", &["mcp__canterlot"]);
+        adapter.stop_for_restart().await;
+        let rows = mcp_events(&mut adapter);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].is_empty());
     }
 }
