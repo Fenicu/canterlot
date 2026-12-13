@@ -235,10 +235,10 @@ fn parse_time(value: Option<&Value>, allowed: &[&str]) -> Result<(Value, u64), P
         .and_then(Value::as_u64)
         .ok_or(PrefixError::UnsupportedRecord)?;
     for key in allowed.iter().skip(1) {
-        if let Some(field) = map.get(*key) {
-            if field.as_u64().is_none() {
-                return Err(PrefixError::UnsupportedRecord);
-            }
+        if let Some(field) = map.get(*key)
+            && field.as_u64().is_none()
+        {
+            return Err(PrefixError::UnsupportedRecord);
         }
     }
     Ok((value.cloned().unwrap_or(Value::Null), created))
@@ -358,10 +358,10 @@ fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixErr
             check_keys(model_map, &["id", "providerID", "variant"])?;
             required_string(model_map, "id")?;
             required_string(model_map, "providerID")?;
-            if let Some(variant) = model_map.get("variant") {
-                if !(variant.is_string() || variant.is_null()) {
-                    return Err(PrefixError::UnsupportedRecord);
-                }
+            if let Some(variant) = model_map.get("variant")
+                && !(variant.is_string() || variant.is_null())
+            {
+                return Err(PrefixError::UnsupportedRecord);
             }
             let Some(tokens) = map.get("tokens") else {
                 return Err(PrefixError::UnsupportedRecord);
@@ -375,10 +375,10 @@ fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixErr
                     return Err(PrefixError::UnsupportedRecord);
                 }
             }
-            if let Some(reasoning) = tokens_map.get("reasoning") {
-                if reasoning.as_u64().is_none() {
-                    return Err(PrefixError::UnsupportedRecord);
-                }
+            if let Some(reasoning) = tokens_map.get("reasoning")
+                && reasoning.as_u64().is_none()
+            {
+                return Err(PrefixError::UnsupportedRecord);
             }
             if let Some(cache) = tokens_map.get("cache") {
                 let Some(cache_map) = cache.as_object() else {
@@ -386,10 +386,10 @@ fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixErr
                 };
                 check_keys(cache_map, &["read", "write"])?;
                 for key in ["read", "write"] {
-                    if let Some(field) = cache_map.get(key) {
-                        if field.as_u64().is_none() {
-                            return Err(PrefixError::UnsupportedRecord);
-                        }
+                    if let Some(field) = cache_map.get(key)
+                        && field.as_u64().is_none()
+                    {
+                        return Err(PrefixError::UnsupportedRecord);
                     }
                 }
             }
@@ -678,20 +678,20 @@ fn resolve_index(history: &FullHistory, trusted: &TrustedCut) -> Result<usize, P
         })
         .map(|(index, _)| index)
         .collect();
-    if let Some(hint) = &trusted.message_id {
-        if let Some(index) = history.records.iter().position(|record| &record.id == hint) {
-            let record = &history.records[index];
-            if record.kind != RecordKind::User {
-                return Err(PrefixError::WrongCut);
-            }
-            if record.command_id.as_deref() != Some(trusted.command_id.as_str()) {
-                return Err(PrefixError::TamperedBinding);
-            }
-            if metadata_matches != [index] {
-                return Err(PrefixError::TamperedBinding);
-            }
-            return Ok(index);
+    if let Some(hint) = &trusted.message_id
+        && let Some(index) = history.records.iter().position(|record| &record.id == hint)
+    {
+        let record = &history.records[index];
+        if record.kind != RecordKind::User {
+            return Err(PrefixError::WrongCut);
         }
+        if record.command_id.as_deref() != Some(trusted.command_id.as_str()) {
+            return Err(PrefixError::TamperedBinding);
+        }
+        if metadata_matches != [index] {
+            return Err(PrefixError::TamperedBinding);
+        }
+        return Ok(index);
     }
     match metadata_matches.as_slice() {
         [] => Err(PrefixError::CutNotFound),
@@ -849,10 +849,10 @@ pub fn verify_child_prefix(
         if child_record.id == cut.cut_id {
             return Err(PrefixError::NonInjectiveRename);
         }
-        if let Some(position) = source_positions.get(child_record.id.as_str()) {
-            if *position != index {
-                return Err(PrefixError::NonInjectiveRename);
-            }
+        if let Some(position) = source_positions.get(child_record.id.as_str())
+            && *position != index
+        {
+            return Err(PrefixError::NonInjectiveRename);
         }
         push_field(&mut hasher, source_record.id.as_bytes());
         push_field(&mut hasher, child_record.id.as_bytes());
