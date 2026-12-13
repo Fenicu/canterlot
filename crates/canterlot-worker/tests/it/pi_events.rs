@@ -1892,3 +1892,30 @@ fn mismatched_part_type_does_not_edit_a_proven_text_block() {
         "{events:?}"
     );
 }
+
+#[test]
+fn indexless_delta_does_not_edit_a_trusted_zero_block() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&json!({
+        "type": "message_start",
+        "message": {"role": "assistant", "content": []},
+    }));
+    for frame in [
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":0}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Main."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Child."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Main."}],"stopReason":"stop"}}),
+    ] {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert_eq!(text_flags(&events), [true], "{events:?}");
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockDelta { append, .. } if append == "Child."
+        )),
+        "{events:?}"
+    );
+    assert!(finals(&events).iter().any(|(_, text)| text == "Main."));
+}

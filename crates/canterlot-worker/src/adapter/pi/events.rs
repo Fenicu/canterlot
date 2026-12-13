@@ -129,6 +129,8 @@ struct BlockState {
     id: Uuid,
     text: String,
     finished: bool,
+    /// Блок доказан как основной видимый текст при открытии.
+    trusted: bool,
 }
 
 /// Вливание, ждущее пользовательского сообщения на границе шага.
@@ -478,6 +480,9 @@ impl Translator {
             self.message_index += 1;
             return;
         }
+        // Чужой старт обрывает привязку: запоздавшее приращение прежнего
+        // ассистента не должно доказать текст основного ответа.
+        self.current = None;
         if role != "user" {
             return;
         }
@@ -598,6 +603,7 @@ impl Translator {
                 id,
                 text: String::new(),
                 finished: false,
+                trusted: main_assistant_text,
             },
         );
         if kind == BlockKind::ToolCall
@@ -645,11 +651,11 @@ impl Translator {
         // Номер части обязателен для конца размышления: без него нельзя доказать,
         // что кадр относится к блоку размышления, а не к тексту или вызову по тому
         // же индексу. Такой кадр не создаёт и не закрывает ничего — ждём message_end.
-        let index = match event
+        let content_index = event
             .get("contentIndex")
             .and_then(Value::as_u64)
-            .and_then(|index| u32::try_from(index).ok())
-        {
+            .and_then(|index| u32::try_from(index).ok());
+        let index = match content_index {
             Some(index) => index,
             None if kind == "thinking_end" => return,
             None => 0,
@@ -673,8 +679,9 @@ impl Translator {
             .map(str::to_owned);
         let call_id = event.get("id").and_then(Value::as_str).map(str::to_owned);
         // Привязка к текущему сообщению ассистента доказана выше; текстом ответа
-        // считается только текстовая часть, не размышление и не вызов.
-        let main_assistant_text = block_kind == BlockKind::Text;
+        // считается только текстовая часть с доказанным номером, не размышление
+        // и не вызов. Кадр без номера остаётся обычным Markdown.
+        let main_assistant_text = content_index.is_some() && block_kind == BlockKind::Text;
         if kind.ends_with("_start") {
             self.ensure_block(
                 message,
@@ -711,9 +718,10 @@ impl Translator {
                 let Some(block) = self.blocks.get_mut(&(message, index)) else {
                     return;
                 };
-                // Закрытый блок не принимает запоздавшие приращения: иначе они
-                // дописали бы текст после итога или повторили его.
-                if block.finished {
+                // Номер части общий для видов: приращение чужого вида не имеет
+                // права дописывать текст доказанного блока. Кадр без номера не
+                // правит уже доказанный текст по умолчанию нулевого индекса.
+                if block.id != id || block.finished || (content_index.is_none() && block.trusted) {
                     return;
                 }
                 block.text.push_str(&delta);
@@ -782,6 +790,7 @@ impl Translator {
         };
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         if role != "assistant" {
+            self.current = None;
             return;
         }
         // Без `message_start` номер взят из счётчика, а не из текущего сообщения:
@@ -917,10 +926,12 @@ impl Translator {
         reasoning: bool,
         out: &mut VecDeque<AdapterEvent>,
     ) {
+        let kind_name = if reasoning { "reasoning" } else { "text" };
+        let expected = self.block_id(message, kind_name, index);
         let Some(block) = self.blocks.get_mut(&(message, index)) else {
             return;
         };
-        if block.finished {
+        if block.id != expected || block.finished {
             return;
         }
         let id = block.id;

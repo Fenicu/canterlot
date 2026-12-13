@@ -57,6 +57,22 @@ struct OpenBlock {
     text: String,
     tool_use_id: Option<String>,
     tool_name: Option<String>,
+    /// Ветка, открывшая блок: чужая не дописывает и не закрывает его.
+    parent_tool_use_id: Option<String>,
+    /// Блок открыт в доказанном потоке основного агента.
+    main_lane: bool,
+    /// Блок доказан как основной видимый текст ответа.
+    trusted_text: bool,
+}
+
+/// Строгий родитель кадра: `None` — главный агент, `Some` — ветка потомка.
+/// Поле, которое есть, но не строка и не null, доказательством не считается.
+fn frame_parent(value: &serde_json::Value) -> Result<Option<&str>, ()> {
+    match value.get("parent_tool_use_id") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(id)) if !id.is_empty() => Ok(Some(id.as_str())),
+        _ => Err(()),
+    }
 }
 
 /// Buffered `input_json_delta` fragments of one tool call.
@@ -497,6 +513,8 @@ pub struct Parser {
     assistant_error_reported: bool,
     /// Открытый поток принадлежит основному агенту: его текст можно считать ответом.
     stream_main_text: bool,
+    /// Сообщение доказанного потока: чужое сообщение не наследует доказательство.
+    stream_main_message: Option<String>,
     /// Категория последней ошибки API этого хода: итоговый `result` часто несёт только
     /// текст, а хаб решает о продолжении по категории.
     last_error_category: Option<&'static str>,
@@ -541,6 +559,7 @@ impl Parser {
             background_sent: (Vec::new(), false),
             assistant_error_reported: false,
             stream_main_text: false,
+            stream_main_message: None,
             last_error_category: None,
         }
     }
@@ -779,6 +798,7 @@ impl Parser {
         self.background_sent = (Vec::new(), false);
         self.assistant_error_reported = false;
         self.stream_main_text = false;
+        self.stream_main_message = None;
         self.prev_usage.clear();
         self.cost_base.clear();
         self.tool_blocks.clear();
@@ -894,6 +914,33 @@ impl Parser {
         }
     }
 
+    /// Текущий поток остаётся доказанным, пока не кончился и пока кадр называет
+    /// то же сообщение; явно чужое сообщение доказательство снимает.
+    fn stream_main_matches(&self, value: &serde_json::Value) -> bool {
+        if !self.stream_main_text {
+            return false;
+        }
+        match (
+            self.stream_main_message.as_deref(),
+            value
+                .get("api_message_id")
+                .and_then(serde_json::Value::as_str),
+        ) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => true,
+        }
+    }
+
+    /// Обновление блока принимается только из его ветки. Доказанный текст
+    /// дополнительно требует всё ещё доказанного основного потока; обычные
+    /// вызовы и потомки сохраняют прежнее поведение.
+    fn block_accepts_update(&self, index: u64, parent: Option<&str>, current_main: bool) -> bool {
+        self.blocks.get(&index).is_some_and(|block| {
+            block.parent_tool_use_id.as_deref() == parent
+                && (!block.trusted_text || (block.main_lane && current_main))
+        })
+    }
+
     fn start_text_block(
         &mut self,
         out: &mut Vec<Parsed>,
@@ -902,6 +949,14 @@ impl Parser {
         parent_tool_use_id: Option<&str>,
         proven_main: bool,
     ) {
+        // Чужая ветка не заменяет уже доказанный главный блок по тому же номеру.
+        if self
+            .blocks
+            .get(&index)
+            .is_some_and(|block| block.trusted_text && !proven_main)
+        {
+            return;
+        }
         let (agent, parent) = self.agent_of(parent_tool_use_id);
         let main_assistant_text = proven_main && matches!(kind, BlockKind::Text);
         let block_id = Uuid::now_v7();
@@ -913,6 +968,9 @@ impl Parser {
                 text: String::new(),
                 tool_use_id: None,
                 tool_name: None,
+                parent_tool_use_id: parent_tool_use_id.map(str::to_owned),
+                main_lane: proven_main,
+                trusted_text: main_assistant_text,
             },
         );
         out.push(Parsed::Event(AdapterEvent::BlockStarted {
@@ -1096,6 +1154,9 @@ impl Parser {
                         tool_name: None,
                         summary: None,
                     }));
+                    // Сжатие снимает доказательство потока: его текст — не ответ.
+                    self.stream_main_text = false;
+                    self.stream_main_message = None;
                     // Повторный статус одного сжатия эпизод не дублирует.
                     if !self.compact_active {
                         self.compact_active = true;
@@ -1133,6 +1194,8 @@ impl Parser {
                     .unwrap_or(0);
                 self.compact_active = false;
                 self.compact_manual = false;
+                self.stream_main_text = false;
+                self.stream_main_message = None;
                 // Автоматическая граница итог хода не трогает: он остаётся ходу.
                 if self.compact_command.is_some() {
                     self.compact_boundary_seen = true;
@@ -1204,9 +1267,13 @@ impl Parser {
     }
 
     fn feed_stream(&mut self, value: &serde_json::Value, out: &mut Vec<Parsed>, now: Instant) {
-        let parent = value
-            .get("parent_tool_use_id")
-            .and_then(serde_json::Value::as_str);
+        let parent = match frame_parent(value) {
+            Ok(parent) => parent,
+            Err(()) => {
+                out.push(Parsed::Ignored);
+                return;
+            }
+        };
         let event = value.get("event");
         let event_type = event
             .and_then(|event| event.get("type"))
@@ -1218,13 +1285,31 @@ impl Parser {
                     self.adopt_wake_turn(out);
                 }
                 let message = event.and_then(|event| event.get("message"));
-                // Поток доказан как ответ основного агента, только если это не
-                // служебный поток сжатия и не синтетическое сообщение CLI.
-                self.stream_main_text = parent.is_none()
-                    && message.is_some()
-                    && !Self::synthetic_message(message)
-                    && !self.compact_active
-                    && self.compact_command.is_none();
+                // Поток доказан как ответ основного агента только настоящим
+                // сообщением ассистента; чужой старт не трогает это состояние.
+                if parent.is_none() {
+                    let proven = message
+                        .and_then(|message| message.get("role"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("assistant")
+                        && !Self::synthetic_message(message)
+                        && !self.compact_active
+                        && self.compact_command.is_none()
+                        && value.get("local_command_source").is_none()
+                        && value.get("local_command_run").is_none()
+                        && value.get("local_command").is_none()
+                        && value.get("error").is_none()
+                        && value.get("is_api_error_message").is_none();
+                    self.stream_main_text = proven;
+                    self.stream_main_message = if proven {
+                        message
+                            .and_then(|message| message.get("id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    };
+                }
                 // Целый кадр `assistant` этой же модели лишь повторяет поток: его блоки
                 // уже отданы дельтами. Сообщение, которого поток не видел (нестриминговая
                 // повторная попытка), узнаём по отсутствию здесь его id.
@@ -1258,25 +1343,27 @@ impl Parser {
                     .and_then(|event| event.get("index"))
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
+                let main_frame = parent.is_none() && self.stream_main_matches(value);
                 match block
                     .and_then(|block| block.get("type"))
                     .and_then(serde_json::Value::as_str)
                 {
-                    Some("text") => self.start_text_block(
-                        out,
-                        index,
-                        BlockKind::Text,
-                        parent,
-                        self.stream_main_text,
-                    ),
-                    Some("thinking") => self.start_text_block(
-                        out,
-                        index,
-                        BlockKind::Reasoning,
-                        parent,
-                        self.stream_main_text,
-                    ),
+                    Some("text") => {
+                        self.start_text_block(out, index, BlockKind::Text, parent, main_frame)
+                    }
+                    Some("thinking") => {
+                        self.start_text_block(out, index, BlockKind::Reasoning, parent, main_frame)
+                    }
                     Some("tool_use") => {
+                        if parent.is_some()
+                            && self
+                                .blocks
+                                .get(&index)
+                                .is_some_and(|block| block.trusted_text)
+                        {
+                            out.push(Parsed::Ignored);
+                            return;
+                        }
                         let id = block
                             .and_then(|block| block.get("id"))
                             .and_then(serde_json::Value::as_str)
@@ -1285,6 +1372,7 @@ impl Parser {
                             .and_then(|block| block.get("name"))
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_default();
+                        let tool_parent = parent.map(str::to_owned);
                         let (agent, parent) = self.agent_of(parent);
                         let block_id = Uuid::now_v7();
                         self.blocks.insert(
@@ -1295,6 +1383,9 @@ impl Parser {
                                 text: String::new(),
                                 tool_use_id: Some(id.to_owned()),
                                 tool_name: Some(name.to_owned()),
+                                parent_tool_use_id: tool_parent,
+                                main_lane: main_frame,
+                                trusted_text: false,
                             },
                         );
                         self.tool_blocks.insert(id.to_owned(), block_id);
@@ -1335,6 +1426,7 @@ impl Parser {
                     .and_then(|event| event.get("index"))
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
+                let current_main = parent.is_none() && self.stream_main_matches(value);
                 match delta
                     .and_then(|delta| delta.get("type"))
                     .and_then(serde_json::Value::as_str)
@@ -1343,6 +1435,7 @@ impl Parser {
                         if let Some(text) = delta
                             .and_then(|delta| delta.get("text"))
                             .and_then(serde_json::Value::as_str)
+                            && self.block_accepts_update(index, parent, current_main)
                             && let Some(block) = self.blocks.get_mut(&index)
                             && matches!(block.kind, BlockKind::Text | BlockKind::Reasoning)
                         {
@@ -1364,6 +1457,7 @@ impl Parser {
                         } else if let Some(text) = delta
                             .and_then(|delta| delta.get("thinking"))
                             .and_then(serde_json::Value::as_str)
+                            && self.block_accepts_update(index, parent, current_main)
                             && let Some(block) = self.blocks.get_mut(&index)
                             && matches!(block.kind, BlockKind::Reasoning)
                         {
@@ -1391,6 +1485,10 @@ impl Parser {
                     .and_then(|event| event.get("index"))
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
+                let current_main = parent.is_none() && self.stream_main_matches(value);
+                if !self.block_accepts_update(index, parent, current_main) {
+                    return;
+                }
                 let Some(block) = self.blocks.remove(&index) else {
                     return;
                 };
@@ -1452,7 +1550,12 @@ impl Parser {
                     self.note_usage(usage, parent, out);
                 }
             }
-            Some("message_stop") => self.stream_main_text = false,
+            Some("message_stop") => {
+                if parent.is_none() && self.stream_main_matches(value) {
+                    self.stream_main_text = false;
+                    self.stream_main_message = None;
+                }
+            }
             Some(kind) if IGNORED_STREAM_EVENTS.contains(&kind) => {}
             other => self.note_unknown(out, "stream_event", other, event),
         }
@@ -1605,9 +1708,13 @@ impl Parser {
     }
 
     fn feed_assistant(&mut self, value: &serde_json::Value, out: &mut Vec<Parsed>) {
-        let parent = value
-            .get("parent_tool_use_id")
-            .and_then(serde_json::Value::as_str);
+        let parent = match frame_parent(value) {
+            Ok(parent) => parent,
+            Err(()) => {
+                out.push(Parsed::Ignored);
+                return;
+            }
+        };
         let message = value.get("message");
         self.note_model(
             message
@@ -1659,19 +1766,31 @@ impl Parser {
         if let Some(lane) = parent {
             self.feed_whole_message(Some(lane), message, false, out);
         } else if value.get("local_command_source").is_none()
+            && value.get("local_command_run").is_none()
+            && value.get("local_command").is_none()
             && value.get("error").is_none()
             && value.get("is_api_error_message").is_none()
             && !Self::synthetic_message(message)
         {
             // Нестриминговая повторная попытка основного агента: кадры потока для неё
             // не приходят вовсе, и без этого её вызовы терялись, а результаты оставались
-            // без родителя. Сводку сжатия ответом не считаем.
-            let proven_main = !self.compact_active && self.compact_command.is_none();
+            // без родителя. Старая форма без роли остаётся обычным Markdown без доверия;
+            // сводку сжатия ответом не считаем.
+            let proven_main = !self.compact_active
+                && self.compact_command.is_none()
+                && message
+                    .and_then(|message| message.get("role"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("assistant");
             self.feed_whole_message(None, message, proven_main, out);
         }
         // Вывод локальной команды (`/context`, `/cost`) приходит одним кадром
         // `assistant` с `local_command_source` и без потоковых кадров (CLI 2.1.311).
-        if value.get("local_command_source").is_some() {
+        // `local_command_run`/`local_command` несут ту же служебную форму.
+        if value.get("local_command_source").is_some()
+            || value.get("local_command_run").is_some()
+            || value.get("local_command").is_some()
+        {
             let texts = message
                 .and_then(|message| message.get("content"))
                 .and_then(serde_json::Value::as_array)
@@ -1903,6 +2022,9 @@ impl Parser {
     }
 
     fn feed_result(&mut self, value: &serde_json::Value, out: &mut Vec<Parsed>) {
+        // Итог закрывает поток: поздний текст не наследует прежнее доказательство.
+        self.stream_main_text = false;
+        self.stream_main_message = None;
         let reported_assistant_error = std::mem::take(&mut self.assistant_error_reported);
         let is_error = value.get("is_error").and_then(serde_json::Value::as_bool) == Some(true);
         // Дата конца входа не зависит от исхода кадра: её несёт и успешный, и ошибочный итог.

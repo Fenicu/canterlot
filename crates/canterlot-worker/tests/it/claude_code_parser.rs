@@ -3362,3 +3362,21 @@ fn whole_command_run_and_command_frames_are_not_proven_main_text() {
         );
     }
 }
+
+#[test]
+fn whole_assistant_without_role_keeps_unproven_markdown() {
+    let mut parser = Parser::new();
+    let parsed = parser.feed(
+        &json!({"type": "assistant",
+            "message": {"content": [{"type": "text", "text": "Same answer."}]}})
+        .to_string(),
+    );
+    assert_eq!(text_flags(&parsed), [false], "{parsed:?}");
+    assert!(
+        parsed.iter().any(|parsed| matches!(
+            parsed,
+            Parsed::Event(AdapterEvent::BlockFinal { text, .. }) if text == "Same answer."
+        )),
+        "{parsed:?}"
+    );
+}

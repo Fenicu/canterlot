@@ -2922,3 +2922,32 @@ fn missing_item_id_does_not_create_or_close_trusted_text() {
     assert_eq!(joined_deltas(&events, starts[0].0), "Main", "{events:?}");
     assert_eq!(finals_of(&events, starts[0].0), ["Main"], "{events:?}");
 }
+
+#[test]
+fn untrusted_child_completion_without_turn_still_finalizes() {
+    let mut translator = main_translator();
+    translator.feed(
+        "thread/started",
+        &json!({"thread": {"id": "thread-child", "parentThreadId": MAIN_THREAD,
+            "agentNickname": "helper", "model": "gpt-6-luna"}}),
+    );
+    let mut out = translator.feed(
+        "item/started",
+        &json!({"threadId": "thread-child", "turnId": "turn-child",
+            "item": {"id": "c1", "type": "commandExecution", "command": "true",
+                "status": "inProgress"}}),
+    );
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": "thread-child",
+            "item": {"id": "c1", "type": "commandExecution", "command": "true",
+                "status": "completed", "exitCode": 0, "aggregatedOutput": "ok"}}),
+    ));
+    let events = events_of(&out);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::BlockFinal { text, .. } if text == "ok")),
+        "{events:?}"
+    );
+}

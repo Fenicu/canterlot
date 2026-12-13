@@ -213,6 +213,11 @@ struct OpenBlock {
     result_block: Option<Uuid>,
     reasoning: Option<ReasoningState>,
     pending_diff: String,
+    /// Тред и ход, открывшие элемент: чужой кадр не дописывает и не закрывает блок.
+    thread_id: String,
+    turn_id: String,
+    /// Блок доказан как финальный текст основного ответа при открытии.
+    trusted_text: bool,
 }
 
 struct ReasoningState {
@@ -726,6 +731,19 @@ impl Translator {
             .get("turnId")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        // Пустой id и повтор старта доказанного блока не начинают второй блок:
+        // иначе повтор заменил бы доверенный текст новым блоком. Обычные
+        // элементы сохраняют прежний путь.
+        if item_id.is_empty() {
+            return vec![Translated::Ignored];
+        }
+        if self
+            .open
+            .get(item_id)
+            .is_some_and(|block| block.trusted_text)
+        {
+            return vec![Translated::Ignored];
+        }
         if thread_id == self.main_thread_id {
             // Ручное сжатие стартует между ходами: активного хода и открытого
             // элемента нет, допуск ему не нужен.
@@ -765,7 +783,9 @@ impl Translator {
             .map(|child| (child.agent.clone(), child.model.clone(), child.parent))
         {
             // Детские ходы главный не завершают; их блоки без привязки к команде.
-            return self.start_item(item, item_id, item_type, &agent, model, parent, None, false);
+            return self.start_item(
+                item, item_id, item_type, &agent, model, parent, None, false, thread_id, turn_id,
+            );
         }
         vec![Translated::Ignored]
     }
@@ -795,6 +815,8 @@ impl Translator {
             None,
             command_id,
             true,
+            Self::thread_of(params).unwrap_or_default(),
+            turn_id,
         )
     }
 
@@ -809,7 +831,14 @@ impl Translator {
         parent: Option<Uuid>,
         command_id: Option<Uuid>,
         main_lane: bool,
+        thread_id: &str,
+        turn_id: &str,
     ) -> Vec<Translated> {
+        // Только финальный текст настоящего главного треда: комментарий,
+        // реплика потомка и кадр без явной фазы остаются обычным Markdown.
+        let trusted_text = main_lane
+            && item_type == "agentMessage"
+            && item.get("phase").and_then(Value::as_str) == Some("final_answer");
         // Пустой reasoning ничего не даёт: блок откроется на первой дельте.
         if item_type == "reasoning" {
             self.open.insert(
@@ -828,6 +857,9 @@ impl Translator {
                         opened: false,
                     }),
                     pending_diff: String::new(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    trusted_text,
                 },
             );
             // Блок откроется на первой дельте, но ход уже думает: это признак жизни.
@@ -844,10 +876,6 @@ impl Translator {
         let mut out = Vec::new();
         match item_type {
             "agentMessage" => {
-                // Только финальный текст настоящего главного треда: комментарий,
-                // реплика потомка и кадр без явной фазы остаются обычным Markdown.
-                let main_text =
-                    main_lane && item.get("phase").and_then(Value::as_str) == Some("final_answer");
                 let mut event = self.started(
                     block_id,
                     BlockKind::Text,
@@ -858,7 +886,7 @@ impl Translator {
                     None,
                     None,
                 );
-                if main_text
+                if trusted_text
                     && let Translated::Event(AdapterEvent::BlockStarted {
                         main_assistant_text,
                         ..
@@ -897,6 +925,9 @@ impl Translator {
                         result_block: None,
                         reasoning: None,
                         pending_diff: diff,
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        trusted_text,
                     },
                 );
                 out.push(self.started(
@@ -957,6 +988,9 @@ impl Translator {
                         result_block: None,
                         reasoning: None,
                         pending_diff: String::new(),
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        trusted_text,
                     },
                 );
                 return out;
@@ -1013,6 +1047,9 @@ impl Translator {
                         result_block: None,
                         reasoning: None,
                         pending_diff: String::new(),
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        trusted_text,
                     },
                 );
                 return out;
@@ -1114,6 +1151,9 @@ impl Translator {
                 result_block: None,
                 reasoning: None,
                 pending_diff: String::new(),
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                trusted_text,
             },
         );
         out
@@ -1217,6 +1257,20 @@ impl Translator {
                     post_tokens: 0,
                 }),
             ];
+        }
+        let thread_id = Self::thread_of(params).unwrap_or_default();
+        let turn_id = params
+            .get("turnId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let owned = self.open.get(item_id).is_some_and(|block| {
+            !block.trusted_text
+                || (block.thread_id == thread_id
+                    && block.turn_id == turn_id
+                    && block.item_type == item_type)
+        });
+        if !owned {
+            return vec![Translated::Ignored];
         }
         let Some(mut block) = self.open.remove(item_id) else {
             return vec![Translated::Ignored];
@@ -1531,10 +1585,21 @@ impl Translator {
             .get("delta")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if item_id.is_empty() {
+            return vec![Translated::Ignored];
+        }
+        let thread_id = Self::thread_of(params).unwrap_or_default();
+        let turn_id = params
+            .get("turnId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let Some(block) = self.open.get(item_id) else {
             return vec![Translated::Ignored];
         };
         if block.reasoning.is_some() || block.item_type != "agentMessage" {
+            return vec![Translated::Ignored];
+        }
+        if block.trusted_text && (block.thread_id != thread_id || block.turn_id != turn_id) {
             return vec![Translated::Ignored];
         }
         vec![Translated::Event(AdapterEvent::BlockDelta {

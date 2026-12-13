@@ -248,6 +248,8 @@ struct OpenText {
     /// Часть дельт потеряна в разрыве: новые не помогут, остаток даст конец блока.
     gapped: bool,
     child: bool,
+    /// Сессия, открывшая блок: чужая не дописывает и не закрывает его.
+    session: String,
 }
 
 /// Сессия субагента. Связь с вызовом приходит `session.tool.progress`, сервер публикует её
@@ -344,6 +346,16 @@ const ORPHANED: &str = "Инструмент прерван: сервер ост
 
 fn string_field<'a>(data: &'a Value, key: &str) -> &'a str {
     data.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Явная сессия строки или части: `None` — поля нет, `Some(None)` — поле есть,
+/// но идентификатор пустой или не строка. Отсутствие нельзя путать с порчей.
+fn explicit_session(value: &Value) -> Option<Option<&str>> {
+    match value.get("sessionID") {
+        None => None,
+        Some(Value::String(id)) if !id.is_empty() => Some(Some(id.as_str())),
+        Some(_) => Some(None),
+    }
 }
 
 fn parts_of(message: &Value) -> impl Iterator<Item = &Value> {
@@ -693,9 +705,17 @@ impl Translator {
                 if text.is_empty() || !part_finished(message, part, last) {
                     continue;
                 }
-                // Проекция — снимок корневой сессии; сессия в ней не названа, поэтому
-                // доказательство задаётся явно, а не умолчанием `lane_of`.
-                let data = json!({"sessionID": self.root, "assistantMessageID": id,
+                // Проекция — снимок корневой сессии, но явная чужая сессия в строке
+                // или части важнее умолчания. Конфликт двух явных сессий и порча
+                // идентификатора не доказывают корень.
+                let session = match (explicit_session(message), explicit_session(part)) {
+                    (Some(None), _) | (_, Some(None)) => String::new(),
+                    (Some(Some(outer)), Some(Some(part))) if outer == part => outer.to_owned(),
+                    (Some(Some(_)), Some(Some(_))) => String::new(),
+                    (Some(Some(session)), _) | (_, Some(Some(session))) => session.to_owned(),
+                    (None, None) => self.root.clone(),
+                };
+                let data = json!({"sessionID": session, "assistantMessageID": id,
                     "ordinal": ordinal, "text": text});
                 match kind {
                     "text" => out.extend(self.on_ended(TextKind::Text, &data)),
@@ -1679,6 +1699,7 @@ impl Translator {
                 block_id,
                 OpenText {
                     child,
+                    session: string_field(data, "sessionID").to_owned(),
                     ..OpenText::default()
                 },
             );
@@ -1714,6 +1735,13 @@ impl Translator {
         if self.finished.contains(&id) {
             return out;
         }
+        if self
+            .open
+            .get(&id)
+            .is_some_and(|block| block.session.as_str() != string_field(data, "sessionID"))
+        {
+            return out;
+        }
         let unseen = self.gap && !self.open.contains_key(&id);
         let block_id = self.ensure_open(kind, data, &mut out);
         let delta = string_field(data, "delta");
@@ -1733,7 +1761,15 @@ impl Translator {
 
     fn on_ended(&mut self, kind: TextKind, data: &Value) -> Vec<Translated> {
         let mut out = Vec::new();
-        if self.finished.contains(&self.id_of(kind, data)) {
+        let id = self.id_of(kind, data);
+        if self.finished.contains(&id) {
+            return out;
+        }
+        if self
+            .open
+            .get(&id)
+            .is_some_and(|block| block.session.as_str() != string_field(data, "sessionID"))
+        {
             return out;
         }
         let block_id = self.ensure_open(kind, data, &mut out);

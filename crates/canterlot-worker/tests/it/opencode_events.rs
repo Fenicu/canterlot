@@ -2594,3 +2594,37 @@ fn replay_respects_an_explicit_foreign_session_identity() {
     let out = flat_events(translator.replay(std::slice::from_ref(&message), false, true));
     assert_eq!(text_flags(&out), [false], "{out:?}");
 }
+
+#[test]
+fn replay_conflicting_or_malformed_identity_stays_unproven() {
+    let message = |outer: Value, part_session: Value| {
+        let mut part = json!({"type": "text", "text": "Same answer."});
+        if !part_session.is_null() {
+            part["sessionID"] = part_session;
+        }
+        let mut message = json!({
+            "id": "msg_1", "type": "assistant",
+            "time": {"created": 1, "streamed": 2, "completed": 3},
+            "content": [part],
+        });
+        if !outer.is_null() {
+            message["sessionID"] = outer;
+        }
+        message
+    };
+
+    for (outer, part) in [
+        (json!("ses_child"), json!("ses_root")),
+        (json!("ses_root"), json!("ses_child")),
+        (json!(42), json!(null)),
+        (json!("ses_root"), json!(42)),
+    ] {
+        let mut translator = Translator::new("ses_root", HashMap::new());
+        let out = flat_events(translator.replay(
+            std::slice::from_ref(&message(outer, part)),
+            false,
+            true,
+        ));
+        assert_eq!(text_flags(&out), [false], "{out:?}");
+    }
+}
