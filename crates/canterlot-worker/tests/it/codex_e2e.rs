@@ -2174,19 +2174,67 @@ async fn unsupported_request_on_pending_rpc_id_does_not_answer_the_permission() 
     let mut fake = Fake::new(lines);
     fake.start().await;
     let id = fake.start_turn("run it").await;
-    let mut opened = None;
+    // Порядок карточек проверяем по фазам: сначала точная первая карточка,
+    // затем ровно одно её закрытие по коллизии, и только потом барьерная.
+    let opened = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RequestClosed { .. } => {
+                panic!("the permission card closed before it opened")
+            }
+            AdapterEvent::RunFinished { .. } => panic!("the permission card never opened"),
+            _ => {}
+        }
+    };
+    assert_eq!(
+        opened, "exec-main/0",
+        "the first opened card is the numeric permission on id 0: {opened}"
+    );
+    let mut collisions = 0usize;
     let barrier_id = loop {
         match fake.event().await {
-            AdapterEvent::RequestOpened { request_id, .. } if opened.is_none() => {
-                opened = Some(request_id);
+            AdapterEvent::RequestClosed {
+                request_id: closed_id,
+                reason,
+            } if closed_id == opened => {
+                assert_eq!(
+                    reason, "rpc_id_collision",
+                    "the main card closes only on the collision: {closed_id}"
+                );
+                collisions += 1;
+                assert_eq!(
+                    collisions, 1,
+                    "exactly one collision close for the main card"
+                );
             }
-            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
-            AdapterEvent::RequestClosed { reason, .. } if reason == "rpc_id_collision" => {}
+            AdapterEvent::RequestOpened {
+                request_id,
+                payload,
+                ..
+            } => {
+                assert_eq!(
+                    collisions, 1,
+                    "the collision close precedes the barrier card"
+                );
+                assert_eq!(
+                    request_id, "exec-barrier/7",
+                    "the second opened card is the id 7 barrier, not a blocked approval: {request_id}"
+                );
+                assert_eq!(payload["tool_use_id"], json!("exec-barrier"), "{payload}");
+                assert_eq!(
+                    payload["command"],
+                    json!("cargo test --release"),
+                    "{payload}"
+                );
+                break request_id;
+            }
+            AdapterEvent::RequestClosed { .. } => {
+                panic!("an unexpected card closed before the barrier opened")
+            }
             AdapterEvent::RunFinished { .. } => panic!("barrier card never opened"),
             _ => {}
         }
     };
-    assert!(opened.is_some(), "the permission card opened");
     fake.decide(&barrier_id, &allow()).await;
     fake.finish(id).await;
     fake.close().await;
