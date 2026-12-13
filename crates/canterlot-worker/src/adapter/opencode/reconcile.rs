@@ -17,7 +17,7 @@ const PAGE_SIZE: usize = 100;
 /// Сверх этого хвост длинной сессии не читается: потерян может быть только её конец.
 const MAX_PAGES: usize = 20;
 /// Картинки лежат в сообщениях прямо в base64, поэтому страницы считаются ещё и по байтам.
-const MAX_TAIL_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const MAX_TAIL_BYTES: usize = 256 * 1024 * 1024;
 
 /// Что известно о сессии после подписки.
 pub struct Snapshot {
