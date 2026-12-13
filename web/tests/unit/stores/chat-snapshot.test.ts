@@ -463,6 +463,90 @@ describe("финал блока за окном снимка", () => {
   });
 });
 
+describe("происхождение основного текста", () => {
+  const TXT = "00000000-0000-4000-8000-0000000000d1";
+  const started = (id: string, main?: boolean) =>
+    ev(
+      "block_started",
+      {
+        block_id: id,
+        rev: 0,
+        kind: "text",
+        input_command_id: null,
+        parent_block_id: null,
+        agent: "main",
+        model: "m",
+        tool_name: null,
+        summary: null,
+        approved_by: null,
+        ...(main === undefined ? {} : { main_assistant_text: main }),
+      },
+      "1",
+    );
+  const history = (id: string, main?: boolean): HistoryItem => ({
+    kind: "block",
+    id,
+    block_kind: "text",
+    content: "ответ",
+    content_bytes: 10,
+    content_truncated: false,
+    created_seq: "2",
+    created_at: "2026-10-28T12:00:00.000Z",
+    rev: 1,
+    state: "final",
+    ...(main === undefined ? {} : { main_assistant_text: main }),
+  });
+
+  it("событие выставляет признак только из явного true", () => {
+    const chat = chatOf();
+    apply(chat, started(TXT, true));
+    expect(chat.blocks.get(TXT)!.mainAssistantText).toBe(true);
+    const other = "00000000-0000-4000-8000-0000000000d2";
+    apply(chat, started(other, false));
+    expect(chat.blocks.get(other)!.mainAssistantText).toBe(false);
+  });
+
+  it("старое событие без поля не подтверждает текст", () => {
+    const chat = chatOf();
+    apply(chat, started(TXT));
+    expect(chat.blocks.get(TXT)!.mainAssistantText).toBe(false);
+  });
+
+  it("история выставляет признак только из явного true", async () => {
+    const chat = chatOf({
+      history: async () => ({ items: [history(TXT, true), history("00000000-0000-4000-8000-0000000000d3")] }),
+    });
+    await chat.reloadTail();
+    expect(chat.blocks.get(TXT)!.mainAssistantText).toBe(true);
+    expect(chat.blocks.get("00000000-0000-4000-8000-0000000000d3")!.mainAssistantText).toBe(false);
+  });
+
+  it("снимок заменяет признак значением из истории", () => {
+    const chat = chatOf();
+    apply(chat, started(TXT, true));
+    snapshot(chat, { history: { items: [history(TXT, false)], next_before: null } });
+    expect(chat.blocks.get(TXT)!.mainAssistantText).toBe(false);
+    snapshot(chat, { history: { items: [history(TXT, true)], next_before: null } });
+    expect(chat.blocks.get(TXT)!.mainAssistantText).toBe(true);
+  });
+
+  it("временный блок без начала не доверяет тексту до истории", async () => {
+    const chat = chatOf({ history: async () => ({ items: [history(TXT, true)] }) });
+    apply(
+      chat,
+      ev(
+        "block_final",
+        { block_id: TXT, rev: 1, text: "ответ", text_omitted: false, checksum: "x", summary: null },
+        "2",
+      ),
+    );
+    expect(chat.blocks.get(TXT)!.provisional).toBe(true);
+    expect(chat.blocks.get(TXT)!.mainAssistantText).toBe(false);
+    await chat.reloadTail();
+    expect(chat.blocks.get(TXT)!.mainAssistantText).toBe(true);
+  });
+});
+
 describe("отметка прочтения", () => {
   it("последняя отметка внутри паузы уходит, когда пауза кончится", () => {
     const reads: string[] = [];

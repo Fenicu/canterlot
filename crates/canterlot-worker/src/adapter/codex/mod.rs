@@ -439,6 +439,7 @@ impl CodexAdapter {
             .map(|effective| effective.model.clone())
             .unwrap_or_default();
         self.events.push_back(AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id,
             kind: BlockKind::Error,
             input_command_id: command_id,

@@ -116,6 +116,8 @@ pub struct BlockView {
     /// Set to `"cli_policy"` when the tool ran without an `approve` prompt
     /// while the effective mode was not `bypassPermissions`.
     pub approved_by: Option<String>,
+    /// Подтверждённое происхождение основного видимого текста ответа; у старых строк false.
+    pub main_assistant_text: bool,
     pub state: String,
     pub created_seq: String,
     pub created_at: String,
@@ -283,7 +285,7 @@ const TOOL_PREVIEW_BYTES: usize = 4096;
 /// Текст блока читается на стороне базы: у вывода инструмента наружу уходит только начало
 /// (символов не меньше, чем байт в пределе), а размер и число строк считаются там же.
 const BLOCK_VIEWS_SQL: &str = "select b.block_id,b.kind,b.agent,b.model,b.parent_block_id,b.input_command_id,
- b.tool_name,b.summary,b.approved_by,b.state,b.created_seq,b.created_at,b.finished_at,b.rev,b.revision_gap,b.incomplete_reason,
+ b.tool_name,b.summary,b.approved_by,b.main_assistant_text,b.state,b.created_seq,b.created_at,b.finished_at,b.rev,b.revision_gap,b.incomplete_reason,
  case when exists(select 1 from conversation_rewinds r where r.conversation_id=b.conversation_id and r.state<>'undone')
   then canterlot_rewound_block(b.block_id) end rewound_by,
  case when b.state='streaming' then octet_length(t.text)::bigint
@@ -332,6 +334,7 @@ async fn block_views(
                 tool_name: r.try_get("tool_name")?,
                 summary: r.try_get("summary")?,
                 approved_by: r.try_get("approved_by")?,
+                main_assistant_text: r.try_get("main_assistant_text")?,
                 state: r.try_get("state")?,
                 created_seq: r.try_get::<i64, _>("created_seq")?.to_string(),
                 created_at: at.clone(),

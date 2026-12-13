@@ -1217,6 +1217,7 @@ impl PiAdapter {
     fn warning(&mut self, text: String) {
         let block_id = Uuid::now_v7();
         self.events.push_back(AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id,
             kind: BlockKind::Warning,
             input_command_id: None,

@@ -102,6 +102,7 @@ fn decode(value: Value, blocks: &mut HashMap<Uuid, Uuid>) -> Result<Frame, Adapt
             let block_id = Uuid::now_v7();
             blocks.insert(local_id, block_id);
             AdapterEvent::BlockStarted {
+                main_assistant_text: false,
                 block_id,
                 kind: serde_json::from_value(value["kind"].clone())
                     .map_err(|_| AdapterError::Protocol)?,
@@ -748,6 +749,7 @@ impl Adapter for SyntheticAdapter {
         let block_id = Uuid::now_v7();
         let model = self.settings.model.clone().unwrap_or_default();
         self.pending.push_back(AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id,
             kind: BlockKind::ToolResult,
             input_command_id: None,

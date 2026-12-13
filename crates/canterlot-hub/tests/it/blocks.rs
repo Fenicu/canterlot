@@ -130,6 +130,53 @@ async fn events(pool: &PgPool, id: Uuid) -> Vec<(String, i64, Value)> {
     sqlx::query_as("select kind, scope_seq, payload from events where payload->>'block_id' = $1 order by scope_seq").bind(id.to_string()).fetch_all(pool).await.unwrap()
 }
 
+fn start_main_text(id: Uuid, main_assistant_text: bool) -> Body {
+    Body::BlockStarted(BlockStarted {
+        block_id: id.to_string(),
+        rev: 0,
+        kind: "text".into(),
+        agent: "main".into(),
+        model: "demo".into(),
+        main_assistant_text,
+        ..Default::default()
+    })
+}
+
+async fn stored_provenance(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar("select main_assistant_text from blocks where block_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn history_provenance(pool: &PgPool, run: &Run, ids: &[Uuid]) -> Vec<bool> {
+    let mut conn = pool.acquire().await.unwrap();
+    let page = canterlot_hub::history::page(
+        &mut conn,
+        run.seed.owner_id,
+        run.seed.conversation_id,
+        canterlot_hub::history::HistoryCursor::Tail,
+        50,
+    )
+    .await
+    .unwrap()
+    .expect("history page");
+    ids.iter()
+        .map(|id| {
+            page.items
+                .iter()
+                .find_map(|item| match item {
+                    canterlot_hub::history::TimelineItem::Block(view) if view.id == *id => {
+                        Some(view.main_assistant_text)
+                    }
+                    _ => None,
+                })
+                .expect("block in history")
+        })
+        .collect()
+}
+
 async fn block_lifecycle_materializes_text(pool: PgPool) -> TestResult {
     let mut run = Run::new(&pool).await;
     let id = Uuid::now_v7();
@@ -956,6 +1003,103 @@ async fn unknown_approved_by_mark_is_not_stored_or_broadcast(pool: PgPool) -> Te
     Ok(())
 }
 
+// Происхождение основного текста приходит только положительным признаком: событие,
+// строка блока и история согласованы, повтор и невозможные сочетания доверие не повышают.
+async fn confirmed_main_text_is_true_in_event_and_history(pool: PgPool) -> TestResult {
+    let mut run = Run::new(&pool).await;
+    let id = Uuid::now_v7();
+    run.send(vec![
+        start_main_text(id, true),
+        delta(id, 0, 1, "answer"),
+        final_fact(id, 2, "answer"),
+    ])
+    .await;
+    assert!(stored_provenance(&pool, id).await);
+    let ev = events(&pool, id).await;
+    assert_eq!(ev[0].2["main_assistant_text"], true, "{}", ev[0].2);
+    assert_eq!(history_provenance(&pool, &run, &[id]).await, [true]);
+    Ok(())
+}
+
+async fn unprovenanced_text_stays_false_and_a_repeat_cannot_raise_it(pool: PgPool) -> TestResult {
+    let mut run = Run::new(&pool).await;
+    let id = Uuid::now_v7();
+    run.send(vec![start_main_text(id, false), final_fact(id, 1, "old")])
+        .await;
+    assert!(!stored_provenance(&pool, id).await);
+    let ev = events(&pool, id).await;
+    assert_eq!(ev[0].2["main_assistant_text"], false, "{}", ev[0].2);
+    // Повтор того же блока с подтверждением — дубль: начало уже записано.
+    run.send(vec![start_main_text(id, true)]).await;
+    assert!(!stored_provenance(&pool, id).await);
+    let ev = events(&pool, id).await;
+    assert_eq!(
+        ev.iter().filter(|event| event.0 == "block_started").count(),
+        1
+    );
+    assert_eq!(history_provenance(&pool, &run, &[id]).await, [false]);
+    Ok(())
+}
+
+async fn impossible_provenance_combinations_stay_false(pool: PgPool) -> TestResult {
+    let mut run = Run::new(&pool).await;
+    let root = Uuid::now_v7();
+    let reasoning = Uuid::now_v7();
+    let child = Uuid::now_v7();
+    let foreign = Uuid::now_v7();
+    let empty_agent = Uuid::now_v7();
+    run.send(vec![
+        start(root),
+        Body::BlockStarted(BlockStarted {
+            block_id: reasoning.to_string(),
+            rev: 0,
+            kind: "reasoning".into(),
+            agent: "main".into(),
+            main_assistant_text: true,
+            ..Default::default()
+        }),
+        Body::BlockStarted(BlockStarted {
+            block_id: child.to_string(),
+            rev: 0,
+            kind: "text".into(),
+            parent_block_id: root.to_string(),
+            agent: "main".into(),
+            main_assistant_text: true,
+            ..Default::default()
+        }),
+        Body::BlockStarted(BlockStarted {
+            block_id: foreign.to_string(),
+            rev: 0,
+            kind: "text".into(),
+            agent: "Explore".into(),
+            main_assistant_text: true,
+            ..Default::default()
+        }),
+        // Пустое имя агента — основной агент старых адаптеров.
+        Body::BlockStarted(BlockStarted {
+            block_id: empty_agent.to_string(),
+            rev: 0,
+            kind: "text".into(),
+            agent: String::new(),
+            main_assistant_text: true,
+            ..Default::default()
+        }),
+    ])
+    .await;
+    let ids = [root, reasoning, child, foreign, empty_agent];
+    assert_eq!(
+        history_provenance(&pool, &run, &ids).await,
+        [false, false, false, false, true]
+    );
+    for id in [reasoning, child, foreign] {
+        assert!(!stored_provenance(&pool, id).await);
+        let ev = events(&pool, id).await;
+        assert_eq!(ev[0].2["main_assistant_text"], false, "{}", ev[0].2);
+    }
+    assert!(stored_provenance(&pool, empty_agent).await);
+    Ok(())
+}
+
 // После падения новое исполнение читает хвост истории и шлёт те же идентификаторы. Хаб их не
 // задваивает, а результат инструмента садится под вызов прежнего исполнения: разговор один.
 async fn resumed_execution_repeats_nothing_and_closes_the_old_call(pool: PgPool) -> TestResult {
@@ -1251,6 +1395,9 @@ async fn block_text_cases() {
         inline_final_after_a_supervisor_start_raises_no_checksum_mismatch,
         oversized_final_uses_checksum_only_and_hub_verifies,
         nul_in_deltas_and_final_is_replaced_and_keeps_the_checksum_valid,
+        confirmed_main_text_is_true_in_event_and_history,
+        unprovenanced_text_stays_false_and_a_repeat_cannot_raise_it,
+        impossible_provenance_combinations_stay_false,
     );
 }
 

@@ -85,6 +85,7 @@ mod tests {
 
     fn started(block_id: Uuid) -> AdapterEvent {
         AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id,
             kind: BlockKind::ToolCall,
             input_command_id: None,

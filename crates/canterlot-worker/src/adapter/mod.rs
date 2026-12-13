@@ -575,6 +575,9 @@ pub enum AdapterEvent {
         /// Set to `"cli_policy"` when the tool ran without an `approve` prompt
         /// while the effective mode was not `bypassPermissions`.
         approved_by: Option<String>,
+        /// Подтверждённое происхождение основного видимого ответа. Адаптер ставит true,
+        /// только опознав текст ответа основного потока; по умолчанию false.
+        main_assistant_text: bool,
     },
     BlockDelta {
         block_id: Uuid,

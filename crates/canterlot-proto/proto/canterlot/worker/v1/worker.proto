@@ -1316,6 +1316,9 @@ message BlockStarted {
   string tool_name = 8;
   string summary = 9;
   string approved_by = 10;
+  // Подтверждённое происхождение основного видимого ответа: адаптер ставит true, только
+  // когда сам опознал текст ответа основного потока. Старое сообщение без поля — false.
+  bool main_assistant_text = 11;
 }
 
 message BlockDelta {

@@ -560,6 +560,7 @@ impl Translator {
         parent: Option<Uuid>,
     ) -> AdapterEvent {
         AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id,
             kind,
             input_command_id: self.command(),
@@ -1068,6 +1069,7 @@ impl Translator {
         let command = self.command();
         let model = self.model.clone();
         out.push_back(AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id: block,
             kind: BlockKind::ToolResult,
             input_command_id: command,

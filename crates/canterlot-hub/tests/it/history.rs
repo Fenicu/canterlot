@@ -822,6 +822,35 @@ async fn run_speed_excludes_tool_time_in_the_middle_of_the_turn(pool: PgPool) {
     assert_eq!(f.get(&p).await["speed"], json!([]));
 }
 
+/// Происхождение основного текста хранится при блоке: старая строка без признака
+/// остаётся неподтверждённой, а история отдаёт только сохранённое значение.
+async fn text_provenance_is_read_from_the_stored_flag(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    let e = f.execution().await;
+    let old = f.block(e, 1, "text", "старый ответ").await;
+    let proven = Uuid::now_v7();
+    sqlx::query("insert into blocks(block_id,execution_id,conversation_id,kind,state,rev,created_seq,content,agent,model,main_assistant_text) values($1,$2,$3,'text','final',1,2,$4,'main','small',true)")
+        .bind(proven)
+        .bind(e)
+        .bind(f.seed.conversation_id)
+        .bind("подтверждённый ответ")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let p = f.get(&f.path("/history")).await;
+    let flag = |id: Uuid| {
+        p["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id.to_string())
+            .and_then(|item| item["main_assistant_text"].as_bool())
+            .unwrap_or_else(|| panic!("block {id} in history"))
+    };
+    assert!(!flag(old));
+    assert!(flag(proven));
+}
+
 /// Страницы истории без дыр и дублей, ввод посреди хода, длинный вывод инструмента,
 /// смещения UTF-8, время элементов, чужой разговор, идентификатор хода.
 /// Перед каждым случаем база возвращается к снимку пустой базы.
@@ -839,6 +868,7 @@ async fn timeline_cases() {
         timeline_items_carry_created_at_and_tool_blocks_started_and_finished_at,
         foreign_conversation_reads_are_not_found,
         run_id_equals_input_command_id,
+        text_provenance_is_read_from_the_stored_flag,
     );
 }
 

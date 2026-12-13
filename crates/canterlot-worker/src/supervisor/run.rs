@@ -2990,6 +2990,7 @@ impl Supervisor {
                 tool_name,
                 summary,
                 approved_by,
+                main_assistant_text,
             } => {
                 self.open_blocks.insert(block_id, OpenBlock::new());
                 self.record(Body::BlockStarted(BlockStarted {
@@ -3005,6 +3006,7 @@ impl Supervisor {
                     tool_name: tool_name.unwrap_or_default(),
                     summary: summary.unwrap_or_default(),
                     approved_by: approved_by.unwrap_or_default(),
+                    main_assistant_text,
                 }))?;
             }
             AdapterEvent::BlockDelta { block_id, append } => {
@@ -4320,6 +4322,7 @@ mod tests {
         let block_id = Uuid::now_v7();
         supervisor
             .on_adapter_event(AdapterEvent::BlockStarted {
+                main_assistant_text: false,
                 block_id,
                 kind: crate::adapter::BlockKind::Text,
                 input_command_id: None,
@@ -4400,6 +4403,44 @@ mod tests {
             .next_back()
             .expect("empty snapshot recorded");
         assert!(empty.servers.is_empty());
+    }
+
+    /// Признак происхождения основного текста доходит до журнала как есть, а начало без
+    /// подтверждения остаётся false.
+    #[tokio::test]
+    async fn block_started_carries_main_text_provenance_to_the_journal() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        let block_id = Uuid::now_v7();
+        supervisor
+            .on_adapter_event(AdapterEvent::BlockStarted {
+                block_id,
+                kind: crate::adapter::BlockKind::Text,
+                input_command_id: None,
+                parent: None,
+                agent: String::new(),
+                model: String::new(),
+                tool_name: None,
+                summary: None,
+                approved_by: None,
+                main_assistant_text: true,
+            })
+            .await
+            .unwrap();
+        let plain = start_text_block(&mut supervisor).await;
+        let bodies = shipped_bodies(&mut supervisor);
+        let started = |id: Uuid| {
+            bodies
+                .iter()
+                .find_map(|body| match body {
+                    Body::BlockStarted(started) if started.block_id == id.to_string() => {
+                        Some(started)
+                    }
+                    _ => None,
+                })
+                .expect("block start recorded")
+        };
+        assert!(started(block_id).main_assistant_text);
+        assert!(!started(plain).main_assistant_text);
     }
 
     /// Мелкие дельты копятся в памяти блока и уходят одной записью только по сбросу.

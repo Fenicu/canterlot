@@ -291,6 +291,7 @@ impl ClaudeCodeAdapter {
     fn notice(&mut self, kind: BlockKind, text: String) {
         let block_id = Uuid::now_v7();
         self.events.push_back(AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id,
             kind,
             input_command_id: self
