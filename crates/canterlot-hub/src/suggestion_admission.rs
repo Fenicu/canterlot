@@ -313,7 +313,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// Устойчивыйsnake_case код отказа для последующей проводки.
+    /// Устойчивый snake_case код отказа для последующей проводки.
     pub fn code(&self) -> &'static str {
         match self {
             Refusal::MissingMachine => "missing_machine",
@@ -365,9 +365,253 @@ pub enum AdmissionError {
     Db(#[from] sqlx::Error),
 }
 
+fn fresh_window(fresh_for: std::time::Duration) -> chrono::TimeDelta {
+    chrono::TimeDelta::from_std(fresh_for).unwrap_or(chrono::TimeDelta::MAX)
+}
+
+fn check_reading(
+    reading: &WindowReading,
+    window: Window,
+    quota: &QuotaState,
+    settings: AdmissionSettings,
+    now: DateTime<Utc>,
+    fresh_for: std::time::Duration,
+) -> Result<(), Refusal> {
+    if reading.used_permille > 1000 {
+        return Err(Refusal::ContradictoryWindow { window });
+    }
+    if quota.data_confidence == DataConfidence::Estimated {
+        return Err(Refusal::EstimatedWindow { window });
+    }
+    if reading.observed_at > now {
+        return Err(Refusal::FutureWindow { window });
+    }
+    if now - reading.observed_at > fresh_window(fresh_for) {
+        return Err(Refusal::StaleWindow { window });
+    }
+    let Some(resets_at) = reading.resets_at else {
+        return Err(Refusal::MissingWindowExpiry { window });
+    };
+    if resets_at <= now {
+        return Err(Refusal::ExpiredWindow { window });
+    }
+    if resets_at <= reading.observed_at {
+        return Err(Refusal::ContradictoryWindow { window });
+    }
+    // Остаток в промилле детерминированно: равенство порогу — отказ, ниже только 5% минимум.
+    let remaining = 1000 - i32::from(reading.used_permille);
+    let threshold = (i32::from(settings.danger_remaining_pct) * 10).max(50);
+    if remaining <= threshold {
+        return Err(Refusal::BelowThreshold { window });
+    }
+    if window == Window::Weekly
+        && settings.reserve_remaining_pct > 0
+        && remaining <= i32::from(settings.reserve_remaining_pct) * 10
+    {
+        return Err(Refusal::WeeklyOwnerReserve);
+    }
+    Ok(())
+}
+
+fn check_charge_tier(value: Option<i64>, tier: ChargeTier) -> Result<(), Refusal> {
+    match value {
+        None => Err(Refusal::MissingChargeTier { tier }),
+        Some(0) => Ok(()),
+        Some(v) if v > 0 => Err(Refusal::NonZeroChargeTier { tier }),
+        Some(_) => Err(Refusal::InvalidChargeTier { tier }),
+    }
+}
+
 /// Чистый предикат: детерминированная проверка доказательства и квоты.
-pub fn evaluate(_input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
-    Err(Refusal::MissingProof)
+pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
+    if input.machine_id == Uuid::nil() {
+        return Err(Refusal::MissingMachine);
+    }
+    if !canterlot_proto::limits::valid_account(input.effective_account) {
+        return Err(Refusal::MissingAccountIdentity);
+    }
+    let Some(proof) = input.proof else {
+        return Err(Refusal::MissingProof);
+    };
+    if !canterlot_proto::limits::valid_account(&proof.account) {
+        return Err(Refusal::MissingAccountIdentity);
+    }
+    if proof.account != input.effective_account {
+        return Err(Refusal::CrossAccount);
+    }
+    if proof.endpoint == EndpointKind::Unknown {
+        return Err(Refusal::UnknownEndpoint);
+    }
+    if proof.paid_api != PaidRisk::Excluded {
+        return Err(Refusal::PaidApiNotExcluded);
+    }
+    if proof.paid_overage != PaidOverageRisk::Excluded {
+        return Err(Refusal::PaidOverageNotExcluded);
+    }
+    let now = input.now;
+    if proof.observed_at > now {
+        return Err(Refusal::FutureProof);
+    }
+    if now - proof.observed_at > fresh_window(input.fresh_for) {
+        return Err(Refusal::StaleProof);
+    }
+    let Some(proof_expires) = proof.expires_at else {
+        return Err(Refusal::MissingProofExpiry);
+    };
+    if proof_expires <= now {
+        return Err(Refusal::ExpiredProof);
+    }
+    if proof_expires <= proof.observed_at {
+        return Err(Refusal::ContradictoryProof);
+    }
+    if input.model.is_empty() {
+        return Err(Refusal::WrongModel);
+    }
+    match &proof.basis {
+        BillingBasis::Subscription { provider } => {
+            if proof.endpoint != EndpointKind::Subscription {
+                return Err(Refusal::EndpointBasisMismatch);
+            }
+            let Some(subscription) = crate::subscription_registry::by_id(provider) else {
+                return Err(Refusal::UnsupportedProvider);
+            };
+            if *provider != "codex" && *provider != "opencode" {
+                return Err(Refusal::UnsupportedProvider);
+            }
+            match *provider {
+                "codex" => match input.harness {
+                    SuggestionHarness::Codex => {}
+                    SuggestionHarness::Pi => {
+                        let rest = input
+                            .model
+                            .strip_prefix("openai-codex/")
+                            .filter(|rest| !rest.is_empty())
+                            .ok_or(Refusal::WrongModel)?;
+                        let _ = rest;
+                    }
+                    SuggestionHarness::Opencode => return Err(Refusal::UnsupportedPath),
+                },
+                _ => match input.harness {
+                    SuggestionHarness::Opencode => {
+                        let rest = input
+                            .model
+                            .strip_prefix("opencode-go/")
+                            .filter(|rest| !rest.is_empty())
+                            .ok_or(Refusal::WrongModel)?;
+                        let _ = rest;
+                    }
+                    _ => return Err(Refusal::UnsupportedPath),
+                },
+            }
+            let Some(quota) = input.quota else {
+                return Err(Refusal::MissingQuotaRow);
+            };
+            if quota.provider != *provider {
+                return Err(Refusal::ProviderMismatch);
+            }
+            if !canterlot_proto::limits::valid_account(&quota.account) {
+                return Err(Refusal::MissingAccountIdentity);
+            }
+            if quota.account != input.effective_account {
+                return Err(Refusal::CrossAccount);
+            }
+            if quota.weekly_reserve_active {
+                return Err(Refusal::WeeklyReserveActive);
+            }
+            if input.free_tier_exhausted {
+                return Err(Refusal::FreeTierExhausted);
+            }
+            for window in subscription.windows.iter().copied() {
+                let reading = match window {
+                    Window::FiveHour => quota.five_hour.as_ref(),
+                    Window::Weekly => quota.weekly.as_ref(),
+                    Window::Monthly => quota.monthly.as_ref(),
+                    Window::WeeklyFable => None,
+                };
+                let reading = if window == Window::FiveHour {
+                    match (reading, quota.five_hour_absent_at) {
+                        (Some(_), Some(_)) => {
+                            return Err(Refusal::ContradictoryWindow { window });
+                        }
+                        (None, Some(absent_at)) => {
+                            // Подтверждённое отсутствие пятичасового окна разрешено только Codex.
+                            if *provider != "codex" {
+                                return Err(Refusal::MissingWindow { window });
+                            }
+                            if quota.data_confidence == DataConfidence::Estimated {
+                                return Err(Refusal::EstimatedWindow { window });
+                            }
+                            if absent_at > now {
+                                return Err(Refusal::FutureWindow { window });
+                            }
+                            if now - absent_at > fresh_window(input.fresh_for) {
+                                return Err(Refusal::StaleWindow { window });
+                            }
+                            continue;
+                        }
+                        (None, None) => return Err(Refusal::MissingWindow { window }),
+                        (Some(reading), None) => reading,
+                    }
+                } else {
+                    let Some(reading) = reading else {
+                        return Err(Refusal::MissingWindow { window });
+                    };
+                    reading
+                };
+                check_reading(reading, window, quota, input.settings, now, input.fresh_for)?;
+            }
+            Ok(Admission {
+                basis: AdmittedBasis::Subscription { provider },
+                account: input.effective_account.to_owned(),
+            })
+        }
+        BillingBasis::ZeroPriced(evidence) => {
+            if proof.endpoint != EndpointKind::ZeroPriced {
+                return Err(Refusal::EndpointBasisMismatch);
+            }
+            if input.free_tier_exhausted {
+                return Err(Refusal::FreeTierExhausted);
+            }
+            if evidence.verified_at > now {
+                return Err(Refusal::FutureZeroCharge);
+            }
+            if now - evidence.verified_at > fresh_window(input.fresh_for) {
+                return Err(Refusal::StaleZeroCharge);
+            }
+            if evidence.expires_at <= now {
+                return Err(Refusal::ExpiredZeroCharge);
+            }
+            if evidence.expires_at <= evidence.verified_at {
+                return Err(Refusal::ContradictoryProof);
+            }
+            check_charge_tier(evidence.input_per_million, ChargeTier::Input)?;
+            check_charge_tier(evidence.output_per_million, ChargeTier::Output)?;
+            check_charge_tier(evidence.cache_read_per_million, ChargeTier::CacheRead)?;
+            check_charge_tier(evidence.cache_write_per_million, ChargeTier::CacheWrite)?;
+            if evidence.fallback != FallbackKind::ConfirmedNone {
+                return Err(Refusal::ZeroFallbackUnproven);
+            }
+            Ok(Admission {
+                basis: AdmittedBasis::ZeroPriced,
+                account: input.effective_account.to_owned(),
+            })
+        }
+    }
+}
+
+fn stored_reading(
+    used: Option<i32>,
+    observed_at: Option<DateTime<Utc>>,
+    resets_at: Option<DateTime<Utc>>,
+) -> Option<WindowReading> {
+    let observed_at = observed_at?;
+    let used = used?;
+    Some(WindowReading {
+        // Вне диапазона базы — заведомо противоречивое значение, предикат откажет.
+        used_permille: u16::try_from(used).unwrap_or(u16::MAX),
+        observed_at,
+        resets_at,
+    })
 }
 
 /// Минимальный помощник чтения на соединении вызывающего.
@@ -378,12 +622,93 @@ pub fn evaluate(_input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
 /// отказ, а не повод подставить другую учётную запись или умолчание конфигурации.
 /// Замки учётной записи и очереди держит вызывающий.
 pub async fn admit_in_tx(
-    _conn: &mut PgConnection,
-    _owner_id: Uuid,
-    _config: &LimitsConfig,
-    _request: TxRequest<'_>,
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    config: &LimitsConfig,
+    request: TxRequest<'_>,
 ) -> Result<Admission, AdmissionError> {
-    Err(Refusal::MissingProof.into())
+    let settings: AdmissionSettings = crate::limit_settings::effective(conn, owner_id, config)
+        .await?
+        .into();
+    let exhausted = crate::free_tier::active_in_tx(conn, request.machine_id, request.now).await?;
+    let free_tier_exhausted = exhausted
+        .iter()
+        .any(|row| row.covers(request.harness.as_str(), request.model, None));
+    let quota_state: Option<QuotaState> = match request.proof.map(|proof| &proof.basis) {
+        Some(BillingBasis::Subscription { provider }) => {
+            type StoredRow = (
+                String,
+                String,
+                Option<i32>,
+                Option<DateTime<Utc>>,
+                Option<DateTime<Utc>>,
+                Option<i32>,
+                Option<DateTime<Utc>>,
+                Option<DateTime<Utc>>,
+                Option<i32>,
+                Option<DateTime<Utc>>,
+                Option<DateTime<Utc>>,
+                Option<DateTime<Utc>>,
+                bool,
+                Option<String>,
+            );
+            let row: Option<StoredRow> = sqlx::query_as(
+                "select provider, account,
+                        five_hour_used_permille, five_hour_resets_at, five_hour_observed_at,
+                        weekly_used_permille, weekly_resets_at, weekly_observed_at,
+                        monthly_used_permille, monthly_resets_at, monthly_observed_at,
+                        five_hour_absent_at, weekly_reserve_active, data_confidence
+                   from provider_limits where provider = $1 and account = $2",
+            )
+            .bind(*provider)
+            .bind(request.effective_account)
+            .fetch_optional(&mut *conn)
+            .await?;
+            row.map(
+                |(
+                    provider,
+                    account,
+                    fh_used,
+                    fh_resets,
+                    fh_observed,
+                    wk_used,
+                    wk_resets,
+                    wk_observed,
+                    mo_used,
+                    mo_resets,
+                    mo_observed,
+                    five_hour_absent_at,
+                    weekly_reserve_active,
+                    confidence,
+                )| QuotaState {
+                    provider,
+                    account,
+                    data_confidence: DataConfidence::from_stored(
+                        confidence.as_deref().unwrap_or("exact"),
+                    ),
+                    five_hour: stored_reading(fh_used, fh_observed, fh_resets),
+                    weekly: stored_reading(wk_used, wk_observed, wk_resets),
+                    monthly: stored_reading(mo_used, mo_observed, mo_resets),
+                    five_hour_absent_at,
+                    weekly_reserve_active,
+                },
+            )
+        }
+        _ => None,
+    };
+    let input = AdmissionInput {
+        harness: request.harness,
+        model: request.model,
+        machine_id: request.machine_id,
+        effective_account: request.effective_account,
+        proof: request.proof,
+        quota: quota_state.as_ref(),
+        settings,
+        free_tier_exhausted,
+        now: request.now,
+        fresh_for: config.stale_after,
+    };
+    Ok(evaluate(&input)?)
 }
 
 #[cfg(test)]
