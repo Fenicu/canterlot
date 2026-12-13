@@ -25,9 +25,12 @@ async function bootChat(page: Page, viewport: { width: number; height: number })
     { status: 'pending', text: 'Отправить' }
   ]);
   hub.flush();
-  const strip = page.locator('section.todo button.slim').first();
+  // На телефоне строку задач заменяет зона «Задачи» в общем нижнем ряде: пункты открываются листом (#232).
+  const strip = page.locator('section.todo button.slim, [data-dock="todo"]').first();
   await expect(strip).toBeVisible({ timeout: 15_000 });
-  await expect(strip).toHaveAttribute('aria-expanded', 'false');
+  if (await page.locator('section.todo button.slim').count()) {
+    await expect(strip).toHaveAttribute('aria-expanded', 'false');
+  }
   return strip;
 }
 
@@ -53,6 +56,18 @@ for (const [name, viewport] of [
 ] as const) {
   test(`стрелка строки задач раскрывает и свёртывает список: ${name}`, async ({ page }) => {
     const strip = await bootChat(page, viewport);
+    if (name === 'телефон') {
+      // Зона задач в нижнем ряде открывает лист со списком; закрытие возвращает ряд на место.
+      const sheet = page.getByRole('dialog').filter({ hasText: 'Задачи' });
+      await strip.click();
+      await expect(sheet).toBeVisible({ timeout: 15_000 });
+      await expect(sheet.getByText('Проверить отчёт').first()).toBeVisible();
+      await sheet.getByRole('button', { name: 'Закрыть' }).click();
+      await expect(sheet).toBeHidden({ timeout: 15_000 });
+      await strip.click();
+      await expect(sheet).toBeVisible({ timeout: 15_000 });
+      return;
+    }
     expect(await pressChevron(page, strip), 'зажатие уводит строку из-под указателя').toBe(true);
     await expect(strip).toHaveAttribute('aria-expanded', 'true');
     expect(await pressChevron(page, strip), 'зажатие уводит строку из-под указателя').toBe(true);
