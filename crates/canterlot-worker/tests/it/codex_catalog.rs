@@ -60,9 +60,15 @@ for raw in sys.stdin:
         if (d/'skills-changed-before').exists():
             (d/'skills-changed-before').unlink()
             emit({'method':'skills/changed','params':{}})
+        if (d/'skills-collision').exists():
+            emit({'id': rid, 'method': 'item/commandExecution/requestApproval',
+                  'params': {'threadId': 'thread-1', 'turnId': 'turn-x', 'itemId': 'exec-1',
+                             'command': 'synthetic', 'cwd': '/synthetic'}})
         delay = d/'skills-delay-ms'
         if delay.exists():
             time.sleep(int(delay.read_text().strip() or 0)/1000)
+        if (d/'skills-exit').exists():
+            sys.exit(0)
         if (d/'skills-error').exists():
             if rid is not None:
                 emit({'id': rid, 'error': {'code': -32000, 'message': 'synthetic failure text'}})
@@ -75,6 +81,9 @@ for raw in sys.stdin:
         cwd = (p.get('cwds') or [''])[0]
         result = json.loads(template.replace('__CWD__', cwd))
         if rid is not None: emit({'id': rid, 'result': result})
+        if (d/'skills-changed-after').exists():
+            (d/'skills-changed-after').unlink()
+            emit({'method':'skills/changed','params':{}})
         continue
     if method == 'initialize': result = {'codexHome': str(d/'home')}
     elif method == 'account/read': result = {'account': {'type': 'chatgpt'}, 'requiresOpenaiAuth': True}
@@ -118,7 +127,7 @@ impl CatFake {
         let spec = StartSpec {
             execution_id: Uuid::now_v7(),
             generation: 3,
-            workdir: dir.path().into(),
+            workdir: dir.path().canonicalize().unwrap(),
             native_conversation_id: None,
             profile: "codex".into(),
             model: "gpt-6-luna".into(),
@@ -417,7 +426,7 @@ async fn catalog_unavailable_when_thread_result_has_no_cwd() {
 }
 
 #[tokio::test]
-async fn catalog_uses_cwd_confirmed_by_thread_result() {
+async fn catalog_rejects_thread_cwd_from_another_project_without_any_request() {
     let mut fake = CatFake::new();
     let other = TempDir::new().unwrap();
     fake.write_skill(other.path(), "elsewhere-skill");
@@ -429,22 +438,31 @@ async fn catalog_uses_cwd_confirmed_by_thread_result() {
 
     let request = fake.catalog_request();
     let mut handle = fake.adapter.request_session_catalog(request.clone());
-    let reply = fake.drive(&mut handle).await;
-    assert_eq!(status(&reply), SessionCatalogStatus::Ready as i32);
-    let names: Vec<&str> = reply
-        .entries
-        .iter()
-        .map(|entry| entry.name.as_str())
-        .collect();
-    assert_eq!(names, ["elsewhere-skill"]);
-
-    let sent = fake.skills_requests();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(
-        sent[0]["params"],
-        json!({"cwds": [other_canonical.to_string_lossy()], "forceReload": true})
+    let reply = handle.try_take().expect("immediate refusal");
+    assert_refusal(&reply, &request, SessionCatalogStatus::Unavailable as i32);
+    assert!(
+        fake.skills_requests().is_empty(),
+        "another project's directory must never be probed"
     );
     fake.close().await;
+
+    // Псевдоним доверенного каталога (`/.`) — тот же отказ без запроса:
+    // сырая строка обязана совпасть с каноническим доверенным точно.
+    let mut aliased = CatFake::new();
+    let aliased_value = format!(
+        "{}/.",
+        aliased.dir.path().canonicalize().unwrap().to_string_lossy()
+    );
+    aliased.write_file("thread-cwd-mode", "fixed");
+    aliased.write_file("thread-cwd-value", &aliased_value);
+    aliased.reply_with(vec![]);
+    aliased.start().await;
+    let request = aliased.catalog_request();
+    let mut handle = aliased.adapter.request_session_catalog(request.clone());
+    let reply = handle.try_take().expect("immediate refusal");
+    assert_refusal(&reply, &request, SessionCatalogStatus::Unavailable as i32);
+    assert!(aliased.skills_requests().is_empty());
+    aliased.close().await;
 }
 
 #[tokio::test]
@@ -735,4 +753,149 @@ fn default_catalog_hook_of_other_harnesses_is_inert() {
     let reply = handle.try_take().expect("immediate refusal");
     assert_refusal(&reply, &request, SessionCatalogStatus::Unavailable as i32);
     assert!(handle.try_take().is_none());
+}
+
+#[tokio::test]
+async fn catalog_dropped_before_first_pump_sends_nothing() {
+    let mut fake = CatFake::new();
+    fake.write_skill(fake.dir.path(), "review");
+    fake.reply_with(vec![repo_skill("review", json!({}))]);
+    fake.start().await;
+
+    let handle = fake.adapter.request_session_catalog(fake.catalog_request());
+    drop(handle);
+    fake.pump_briefly().await;
+    assert!(
+        fake.skills_requests().is_empty(),
+        "cancelled before the first pump: the query must never be written"
+    );
+
+    let request = fake.catalog_request();
+    let mut second = fake.adapter.request_session_catalog(request.clone());
+    let reply = fake.drive(&mut second).await;
+    assert_eq!(reply.request.as_ref(), Some(&request));
+    assert_eq!(status(&reply), SessionCatalogStatus::Ready as i32);
+    assert_eq!(fake.skills_requests().len(), 1);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn catalog_transmit_invalidates_pending_query_before_sending_it() {
+    let mut fake = CatFake::new();
+    fake.reply_with(vec![]);
+    fake.start().await;
+
+    let request = fake.catalog_request();
+    let mut handle = fake.adapter.request_session_catalog(request.clone());
+    let turn = Transmission {
+        command_id: Uuid::now_v7(),
+        attempt: 1,
+        text: "say it".into(),
+        files: vec![],
+        settings: None,
+    };
+    let outcome = tokio::time::timeout(WAIT, fake.adapter.transmit(&turn, &fake.group))
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, TransmitOutcome::Accepted(_)),
+        "{outcome:?}"
+    );
+    let reply = handle
+        .try_take()
+        .expect("transmit aborted the pending catalog");
+    assert_refusal(&reply, &request, SessionCatalogStatus::Busy as i32);
+    assert!(fake.skills_requests().is_empty());
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn catalog_ready_prefetched_then_revoked_by_compaction_is_busy() {
+    let mut fake = CatFake::new();
+    fake.write_skill(fake.dir.path(), "review");
+    fake.reply_with(vec![repo_skill("review", json!({}))]);
+    fake.start().await;
+
+    let request = fake.catalog_request();
+    let mut handle = fake.adapter.request_session_catalog(request.clone());
+    for _ in 0..600 {
+        if handle.is_finished() {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(25), fake.adapter.next_event()).await;
+    }
+    assert!(handle.is_finished(), "ready reply was prefetched");
+
+    let outcome = tokio::time::timeout(WAIT, fake.adapter.compact(Uuid::now_v7()))
+        .await
+        .expect("compaction blocked");
+    assert!(matches!(
+        outcome,
+        canterlot_worker::adapter::CompactOutcome::Accepted
+    ));
+    let reply = handle.try_take().expect("revoked reply");
+    assert_refusal(&reply, &request, SessionCatalogStatus::Busy as i32);
+    assert_eq!(fake.adapter.session_catalog_selection("anything"), None);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn catalog_changed_after_reply_revokes_the_ready_snapshot() {
+    let mut fake = CatFake::new();
+    fake.write_skill(fake.dir.path(), "review");
+    fake.reply_with(vec![repo_skill("review", json!({}))]);
+    fake.write_file("skills-changed-after", "");
+    fake.start().await;
+
+    let request = fake.catalog_request();
+    let mut handle = fake.adapter.request_session_catalog(request.clone());
+    let reply = fake.drive(&mut handle).await;
+    assert_refusal(&reply, &request, SessionCatalogStatus::Busy as i32);
+    assert_eq!(fake.adapter.session_catalog_selection("anything"), None);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn catalog_eof_aborts_pending_as_unavailable() {
+    let mut fake = CatFake::new();
+    fake.write_file("skills-exit", "");
+    fake.reply_with(vec![]);
+    fake.start().await;
+
+    let request = fake.catalog_request();
+    let mut handle = fake.adapter.request_session_catalog(request.clone());
+    let mut reply = None;
+    for _ in 0..600 {
+        if let Some(answer) = handle.try_take() {
+            reply = Some(answer);
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(25), fake.adapter.next_event()).await;
+    }
+    let reply = reply.expect("EOF aborted the pending catalog");
+    assert_refusal(&reply, &request, SessionCatalogStatus::Unavailable as i32);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn catalog_server_request_on_same_numeric_id_does_not_take_the_query() {
+    let mut fake = CatFake::new();
+    fake.write_skill(fake.dir.path(), "review");
+    fake.reply_with(vec![repo_skill("review", json!({}))]);
+    fake.write_file("skills-collision", "");
+    fake.start().await;
+
+    let request = fake.catalog_request();
+    let mut handle = fake.adapter.request_session_catalog(request.clone());
+    let reply = fake.drive(&mut handle).await;
+    assert_eq!(reply.request.as_ref(), Some(&request));
+    assert_eq!(status(&reply), SessionCatalogStatus::Ready as i32);
+    let names: Vec<&str> = reply
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["review"]);
+    assert_eq!(fake.skills_requests().len(), 1);
+    fake.close().await;
 }
