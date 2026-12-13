@@ -14,7 +14,11 @@ function isRelativeUrl(url: string): boolean {
   return !/^[a-z][a-z0-9+.-]*:/i.test(trimmed);
 }
 
-export function createMarkdown(): MdRenderer {
+/**
+ * Настроенный разборщик без общего экземпляра: DIL добавляет к своей копии
+ * блочное правило, а обычный ответ продолжает пользоваться `sharedMarkdown`.
+ */
+export function createMarkdownIt(): InstanceType<typeof MarkdownIt> {
   const md = new MarkdownIt({
     html: false,
     linkify: true,
@@ -113,6 +117,12 @@ export function createMarkdown(): MdRenderer {
     if (tokens[idx]?.meta?.plain) return '';
     return defaultLinkClose(tokens, idx, opt, env, self);
   };
+
+  return md;
+}
+
+export function createMarkdown(): MdRenderer {
+  const md = createMarkdownIt();
 
   return {
     render(text: string): string {
