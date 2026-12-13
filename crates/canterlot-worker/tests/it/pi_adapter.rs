@@ -1566,7 +1566,7 @@ async fn preset_start_appends_its_text_after_the_computed_context() {
 }
 
 #[tokio::test]
-async fn owner_start_keeps_pis_own_discovery_and_no_append_prompt() {
+async fn owner_start_keeps_pis_own_discovery_and_appends_only_the_hint() {
     let mut bench = Bench::fixture("turn");
     let owner = bench.cfg.agent_dir.clone().unwrap();
     fs::write(owner.join("AGENTS.md"), "OWNER_CANARY").unwrap();
@@ -1577,10 +1577,24 @@ async fn owner_start_keeps_pis_own_discovery_and_no_append_prompt() {
     assert!(
         !args
             .iter()
-            .any(|arg| arg.as_str() == Some("--no-context-files"))
+            .any(|arg| arg.as_str() == Some("--no-context-files")),
+        "owner discovery stays on: {args:?}"
     );
-    assert!(arg_value(&args, "--append-system-prompt").is_none());
-    assert!(!bench.exec.join("canterlot-instructions.md").exists());
+    let path = arg_value(&args, "--append-system-prompt").expect("hint file");
+    assert_eq!(
+        PathBuf::from(&path),
+        bench.exec.join("canterlot-instructions.md")
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        text.matches("<<<CANTERLOT-DIL-GUIDANCE>>>").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        !text.contains("OWNER_CANARY"),
+        "owner context files are not duplicated into the hint file: {text}"
+    );
     let context = bench.exec.join("pi-agent/AGENTS.md");
     assert!(context.is_symlink(), "{}", context.display());
     assert_eq!(fs::read_to_string(&context).unwrap(), "OWNER_CANARY");
@@ -3077,6 +3091,10 @@ async fn side_chat_start_is_read_only_isolated_and_no_approve() {
     assert!(arg_value(&args, "--no-approve").is_some());
     let instructions = fs::read_to_string(bench.exec.join("canterlot-instructions.md")).unwrap();
     assert!(instructions.contains("SIDE_CANARY"), "{instructions}");
+    assert!(
+        !instructions.contains("CANTERLOT-DIL-GUIDANCE"),
+        "a side chat never gets the DIL hint: {instructions}"
+    );
     assert!(!bench.exec.join("pi-agent/AGENTS.md").exists());
     let control: Value =
         serde_json::from_slice(&fs::read(bench.exec.join("pi-control.json")).unwrap()).unwrap();

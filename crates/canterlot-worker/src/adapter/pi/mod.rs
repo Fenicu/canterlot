@@ -831,8 +831,15 @@ impl PiAdapter {
         }
         // «Без инструкций» и пресет: Pi не ищет контекстные файлы сам, а получает
         // разрешённые от корня репозитория и текст пресета одним дополнением.
-        let prepared = context::prepare(&self.exec_dir, &layout.workdir, &home, &spec.instructions)
-            .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
+        let dil_hint = crate::adapter::dil_guidance::eligible(spec);
+        let prepared = context::prepare(
+            &self.exec_dir,
+            &layout.workdir,
+            &home,
+            &spec.instructions,
+            dil_hint,
+        )
+        .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
         for problem in prepared.problems {
             tracing::info!(
                 kind = problem.kind,
@@ -926,6 +933,13 @@ impl PiAdapter {
         }
         if spec.instructions.mode != crate::adapter::InstructionMode::Owner {
             args.push(OsString::from("--no-context-files"));
+            if let Some(path) = prepared.path {
+                args.push(OsString::from("--append-system-prompt"));
+                args.push(path.into_os_string());
+            }
+        } else if dil_hint {
+            // Владелец: поиск контекстных файлов Pi не отключаем, подсказка
+            // едет отдельным --append-system-prompt с файлом одной подсказки.
             if let Some(path) = prepared.path {
                 args.push(OsString::from("--append-system-prompt"));
                 args.push(path.into_os_string());

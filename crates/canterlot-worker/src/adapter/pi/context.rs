@@ -213,14 +213,18 @@ fn bounded(files: Vec<ContextFile>, preset: Option<&str>) -> (String, Vec<Proble
 
 /// Записать `<exec_dir>/canterlot-instructions.md` (0600) для режимов без
 /// инструкций владельца; в режиме владельца устаревший файл удаляется.
+/// Подсказка DIL дописывается один раз после собранного текста; в режиме
+/// владельца с подсказкой файл несёт только её, а поиск контекстных файлов
+/// Pi при этом не отключается (вызывающий не ставит `--no-context-files`).
 pub fn prepare(
     exec_dir: &Path,
     workdir: &Path,
     home: &Path,
     instructions: &InstructionSpec,
+    dil_hint: bool,
 ) -> io::Result<Prepared> {
     let path = exec_dir.join("canterlot-instructions.md");
-    if instructions.mode == InstructionMode::Owner {
+    if instructions.mode == InstructionMode::Owner && !dil_hint {
         match fs::symlink_metadata(&path) {
             Ok(_) => fs::remove_file(&path)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -231,11 +235,23 @@ pub fn prepare(
             problems: Vec::new(),
         });
     }
-    let selection = select(workdir, home);
-    let preset =
-        (instructions.mode == InstructionMode::Preset).then_some(instructions.text.as_str());
-    let (text, mut problems) = bounded(selection.files, preset);
-    problems.extend(selection.problems);
+    let (text, mut problems) = if instructions.mode == InstructionMode::Owner {
+        // Подсказка одна: контекстные файлы Pi читает сам, дублировать их нельзя.
+        (
+            crate::adapter::dil_guidance::append_to("", dil_hint),
+            Vec::new(),
+        )
+    } else {
+        let selection = select(workdir, home);
+        let preset =
+            (instructions.mode == InstructionMode::Preset).then_some(instructions.text.as_str());
+        let (text, mut problems) = bounded(selection.files, preset);
+        problems.extend(selection.problems);
+        (
+            crate::adapter::dil_guidance::append_to(&text, dil_hint),
+            problems,
+        )
+    };
     fs::create_dir_all(exec_dir)?;
     let temporary = exec_dir.join(format!(
         ".canterlot-instructions.md.tmp-{}",
@@ -501,7 +517,7 @@ mod tests {
             title: String::new(),
         };
 
-        let prepared = prepare(&exec, &repo, &home, &spec).unwrap();
+        let prepared = prepare(&exec, &repo, &home, &spec, false).unwrap();
 
         let path = prepared.path.expect("instructions file");
         let text = fs::read_to_string(&path).unwrap();
@@ -526,7 +542,7 @@ mod tests {
             title: String::new(),
         };
 
-        let prepared = prepare(&exec, &repo, &home, &spec).unwrap();
+        let prepared = prepare(&exec, &repo, &home, &spec, true).unwrap();
         let text = fs::read_to_string(prepared.path.expect("instructions file")).unwrap();
 
         assert!(text.contains("ROOT_CANARY"), "{text}");
@@ -556,7 +572,7 @@ mod tests {
             revision: 1,
             title: String::new(),
         };
-        let path = prepare(&exec, &workdir, &workdir, &preset)
+        let path = prepare(&exec, &workdir, &workdir, &preset, false)
             .unwrap()
             .path
             .unwrap();
@@ -569,8 +585,43 @@ mod tests {
             revision: 0,
             title: String::new(),
         };
-        let prepared = prepare(&exec, &workdir, &workdir, &owner).unwrap();
+        let prepared = prepare(&exec, &workdir, &workdir, &owner, false).unwrap();
         assert!(prepared.path.is_none());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn prepare_in_owner_mode_with_the_hint_writes_only_the_hint() {
+        let td = TempDir::new().unwrap();
+        let home = td.path().join("home");
+        let repo = repo(&home);
+        write(&repo.join("AGENTS.md"), "ROOT_CANARY");
+        let exec = td.path().join("exec");
+        let owner = InstructionSpec {
+            mode: InstructionMode::Owner,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        };
+
+        let prepared = prepare(&exec, &repo, &home, &owner, true).unwrap();
+        let text = fs::read_to_string(prepared.path.expect("hint file")).unwrap();
+
+        assert_eq!(
+            text.matches("<<<CANTERLOT-DIL-GUIDANCE>>>").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            !text.contains("ROOT_CANARY"),
+            "owner context files stay Pi's own business, not duplicated: {text}"
+        );
+        let mode = fs::metadata(exec.join("canterlot-instructions.md"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
