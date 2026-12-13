@@ -1,0 +1,970 @@
+{
+ "label": "parent",
+ "session_id": "ses_synth_parent",
+ "scans": {
+  "limit9_desc": {
+   "limit": 9,
+   "order": "desc",
+   "pages": [
+    {
+     "data": [
+      {
+       "id": "msg_synth0009",
+       "time": {
+        "created": 1700000017000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0008",
+       "time": {
+        "created": 1700000013000,
+        "firstToken": 1700000014000,
+        "streamed": 1700000015000,
+        "completed": 1700000016000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-THIRD"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000003",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000003"
+       },
+       "time": {
+        "created": 1700000012000
+       },
+       "text": "msg-THIRD",
+       "type": "user"
+      },
+      {
+       "id": "msg_synth0006",
+       "time": {
+        "created": 1700000011000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0005",
+       "time": {
+        "created": 1700000007000,
+        "firstToken": 1700000008000,
+        "streamed": 1700000009000,
+        "completed": 1700000010000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-SAME"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000002",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000002"
+       },
+       "time": {
+        "created": 1700000006000
+       },
+       "text": "msg-SAME",
+       "type": "user"
+      },
+      {
+       "id": "msg_synth0003",
+       "time": {
+        "created": 1700000005000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0002",
+       "time": {
+        "created": 1700000001000,
+        "firstToken": 1700000002000,
+        "streamed": 1700000003000,
+        "completed": 1700000004000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-SAME"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000001",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000001"
+       },
+       "time": {
+        "created": 1700000000000
+       },
+       "text": "msg-SAME",
+       "type": "user"
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ19zeW50aDAwMDkiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9",
+      "next": "eyJpZCI6Im1zZ18wMTkwMDAwMDIyMTA3MDAwODAwMDAwMDAwMDAwMDAwMSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+     }
+    },
+    {
+     "data": [],
+     "cursor": {
+      "previous": null,
+      "next": null
+     }
+    }
+   ]
+  },
+  "limit3_desc": {
+   "limit": 3,
+   "order": "desc",
+   "pages": [
+    {
+     "data": [
+      {
+       "id": "msg_synth0009",
+       "time": {
+        "created": 1700000017000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0008",
+       "time": {
+        "created": 1700000013000,
+        "firstToken": 1700000014000,
+        "streamed": 1700000015000,
+        "completed": 1700000016000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-THIRD"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000003",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000003"
+       },
+       "time": {
+        "created": 1700000012000
+       },
+       "text": "msg-THIRD",
+       "type": "user"
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ19zeW50aDAwMDkiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9",
+      "next": "eyJpZCI6Im1zZ18wMTkwMDAwMDIyMTA3MDAwODAwMDAwMDAwMDAwMDAwMyIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+     }
+    },
+    {
+     "data": [
+      {
+       "id": "msg_synth0006",
+       "time": {
+        "created": 1700000011000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0005",
+       "time": {
+        "created": 1700000007000,
+        "firstToken": 1700000008000,
+        "streamed": 1700000009000,
+        "completed": 1700000010000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-SAME"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000002",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000002"
+       },
+       "time": {
+        "created": 1700000006000
+       },
+       "text": "msg-SAME",
+       "type": "user"
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ19zeW50aDAwMDYiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9",
+      "next": "eyJpZCI6Im1zZ18wMTkwMDAwMDIyMTA3MDAwODAwMDAwMDAwMDAwMDAwMiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+     }
+    },
+    {
+     "data": [
+      {
+       "id": "msg_synth0003",
+       "time": {
+        "created": 1700000005000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0002",
+       "time": {
+        "created": 1700000001000,
+        "firstToken": 1700000002000,
+        "streamed": 1700000003000,
+        "completed": 1700000004000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-SAME"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000001",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000001"
+       },
+       "time": {
+        "created": 1700000000000
+       },
+       "text": "msg-SAME",
+       "type": "user"
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ19zeW50aDAwMDMiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9",
+      "next": "eyJpZCI6Im1zZ18wMTkwMDAwMDIyMTA3MDAwODAwMDAwMDAwMDAwMDAwMSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+     }
+    },
+    {
+     "data": [],
+     "cursor": {
+      "previous": null,
+      "next": null
+     }
+    }
+   ]
+  },
+  "limit20_desc": {
+   "limit": 20,
+   "order": "desc",
+   "pages": [
+    {
+     "data": [
+      {
+       "id": "msg_synth0009",
+       "time": {
+        "created": 1700000017000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0008",
+       "time": {
+        "created": 1700000013000,
+        "firstToken": 1700000014000,
+        "streamed": 1700000015000,
+        "completed": 1700000016000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-THIRD"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000003",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000003"
+       },
+       "time": {
+        "created": 1700000012000
+       },
+       "text": "msg-THIRD",
+       "type": "user"
+      },
+      {
+       "id": "msg_synth0006",
+       "time": {
+        "created": 1700000011000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0005",
+       "time": {
+        "created": 1700000007000,
+        "firstToken": 1700000008000,
+        "streamed": 1700000009000,
+        "completed": 1700000010000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-SAME"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000002",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000002"
+       },
+       "time": {
+        "created": 1700000006000
+       },
+       "text": "msg-SAME",
+       "type": "user"
+      },
+      {
+       "id": "msg_synth0003",
+       "time": {
+        "created": 1700000005000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0002",
+       "time": {
+        "created": 1700000001000,
+        "firstToken": 1700000002000,
+        "streamed": 1700000003000,
+        "completed": 1700000004000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-SAME"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000001",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000001"
+       },
+       "time": {
+        "created": 1700000000000
+       },
+       "text": "msg-SAME",
+       "type": "user"
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ19zeW50aDAwMDkiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9",
+      "next": "eyJpZCI6Im1zZ18wMTkwMDAwMDIyMTA3MDAwODAwMDAwMDAwMDAwMDAwMSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+     }
+    },
+    {
+     "data": [],
+     "cursor": {
+      "previous": null,
+      "next": null
+     }
+    }
+   ]
+  },
+  "limit4_desc": {
+   "limit": 4,
+   "order": "desc",
+   "pages": [
+    {
+     "data": [
+      {
+       "id": "msg_synth0009",
+       "time": {
+        "created": 1700000017000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0008",
+       "time": {
+        "created": 1700000013000,
+        "firstToken": 1700000014000,
+        "streamed": 1700000015000,
+        "completed": 1700000016000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-THIRD"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000003",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000003"
+       },
+       "time": {
+        "created": 1700000012000
+       },
+       "text": "msg-THIRD",
+       "type": "user"
+      },
+      {
+       "id": "msg_synth0006",
+       "time": {
+        "created": 1700000011000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ19zeW50aDAwMDkiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9",
+      "next": "eyJpZCI6Im1zZ19zeW50aDAwMDYiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJuZXh0In0"
+     }
+    },
+    {
+     "data": [
+      {
+       "id": "msg_synth0005",
+       "time": {
+        "created": 1700000007000,
+        "firstToken": 1700000008000,
+        "streamed": 1700000009000,
+        "completed": 1700000010000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-SAME"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000002",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000002"
+       },
+       "time": {
+        "created": 1700000006000
+       },
+       "text": "msg-SAME",
+       "type": "user"
+      },
+      {
+       "id": "msg_synth0003",
+       "time": {
+        "created": 1700000005000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0002",
+       "time": {
+        "created": 1700000001000,
+        "firstToken": 1700000002000,
+        "streamed": 1700000003000,
+        "completed": 1700000004000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-SAME"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ19zeW50aDAwMDUiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9",
+      "next": "eyJpZCI6Im1zZ19zeW50aDAwMDIiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJuZXh0In0"
+     }
+    },
+    {
+     "data": [
+      {
+       "id": "msg_01900000221070008000000000000001",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000001"
+       },
+       "time": {
+        "created": 1700000000000
+       },
+       "text": "msg-SAME",
+       "type": "user"
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ18wMTkwMDAwMDIyMTA3MDAwODAwMDAwMDAwMDAwMDAwMSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+      "next": "eyJpZCI6Im1zZ18wMTkwMDAwMDIyMTA3MDAwODAwMDAwMDAwMDAwMDAwMSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+     }
+    },
+    {
+     "data": [],
+     "cursor": {
+      "previous": null,
+      "next": null
+     }
+    }
+   ]
+  },
+  "limit2_desc": {
+   "limit": 2,
+   "order": "desc",
+   "pages": [
+    {
+     "data": [
+      {
+       "id": "msg_synth0009",
+       "time": {
+        "created": 1700000017000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0008",
+       "time": {
+        "created": 1700000013000,
+        "firstToken": 1700000014000,
+        "streamed": 1700000015000,
+        "completed": 1700000016000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-THIRD"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ19zeW50aDAwMDkiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9",
+      "next": "eyJpZCI6Im1zZ19zeW50aDAwMDgiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJuZXh0In0"
+     }
+    },
+    {
+     "data": [
+      {
+       "id": "msg_01900000221070008000000000000003",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000003"
+       },
+       "time": {
+        "created": 1700000012000
+       },
+       "text": "msg-THIRD",
+       "type": "user"
+      },
+      {
+       "id": "msg_synth0006",
+       "time": {
+        "created": 1700000011000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ18wMTkwMDAwMDIyMTA3MDAwODAwMDAwMDAwMDAwMDAwMyIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+      "next": "eyJpZCI6Im1zZ19zeW50aDAwMDYiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJuZXh0In0"
+     }
+    },
+    {
+     "data": [
+      {
+       "id": "msg_synth0005",
+       "time": {
+        "created": 1700000007000,
+        "firstToken": 1700000008000,
+        "streamed": 1700000009000,
+        "completed": 1700000010000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-SAME"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      },
+      {
+       "id": "msg_01900000221070008000000000000002",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000002"
+       },
+       "time": {
+        "created": 1700000006000
+       },
+       "text": "msg-SAME",
+       "type": "user"
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ19zeW50aDAwMDUiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9",
+      "next": "eyJpZCI6Im1zZ18wMTkwMDAwMDIyMTA3MDAwODAwMDAwMDAwMDAwMDAwMiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+     }
+    },
+    {
+     "data": [
+      {
+       "id": "msg_synth0003",
+       "time": {
+        "created": 1700000005000
+       },
+       "type": "idle",
+       "outcome": "succeeded"
+      },
+      {
+       "id": "msg_synth0002",
+       "time": {
+        "created": 1700000001000,
+        "firstToken": 1700000002000,
+        "streamed": 1700000003000,
+        "completed": 1700000004000
+       },
+       "type": "assistant",
+       "agent": "build",
+       "model": {
+        "id": "fake-1",
+        "providerID": "fake",
+        "variant": "default"
+       },
+       "content": [
+        {
+         "type": "text",
+         "text": "ANSWER-SAME"
+        }
+       ],
+       "finish": "stop",
+       "rawFinish": "stop",
+       "cost": 0.000266,
+       "tokens": {
+        "input": 111,
+        "output": 11,
+        "reasoning": 0,
+        "cache": {
+         "read": 0,
+         "write": 0
+        }
+       }
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ19zeW50aDAwMDMiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9",
+      "next": "eyJpZCI6Im1zZ19zeW50aDAwMDIiLCJvcmRlciI6ImRlc2MiLCJkaXJlY3Rpb24iOiJuZXh0In0"
+     }
+    },
+    {
+     "data": [
+      {
+       "id": "msg_01900000221070008000000000000001",
+       "metadata": {
+        "canterlot_command": "01900000-2210-7000-8000-000000000001"
+       },
+       "time": {
+        "created": 1700000000000
+       },
+       "text": "msg-SAME",
+       "type": "user"
+      }
+     ],
+     "cursor": {
+      "previous": "eyJpZCI6Im1zZ18wMTkwMDAwMDIyMTA3MDAwODAwMDAwMDAwMDAwMDAwMSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+      "next": "eyJpZCI6Im1zZ18wMTkwMDAwMDIyMTA3MDAwODAwMDAwMDAwMDAwMDAwMSIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+     }
+    },
+    {
+     "data": [],
+     "cursor": {
+      "previous": null,
+      "next": null
+     }
+    }
+   ]
+  }
+ }
+}
