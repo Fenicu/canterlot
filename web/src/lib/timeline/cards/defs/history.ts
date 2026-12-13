@@ -1,6 +1,6 @@
 // Поиск по истории сессий: запрос, находки и переход в сессию. Ответ хаба: `session_tools/search.rs`.
 import { fmt } from '#lib/format/ru.js';
-import { bool, isObject, jsonSequence, list, num, str, type Json, type JsonObject } from '../json';
+import { bool, isObject, list, num, parseJson, str, type Json, type JsonObject } from '../json';
 import { hubError, say } from '../copy';
 import type { CardCall, CardLogic, StateWord } from '../types';
 
@@ -42,19 +42,28 @@ function hitOf(value: unknown, call: CardCall): HistoryHit | null {
   };
 }
 
+/** Конверт поиска: список находок и счётчики хаба; случайный JSON из текста им не притворится. */
+function searchAnswer(value: Json | undefined): JsonObject | null {
+  return isObject(value) && Array.isArray(value.hits) && 'total_capped' in value ? value : null;
+}
+
 /**
- * Ответ хаба: сначала подсказка с совпадениями, за ней — компактный JSON. В самих совпадениях
- * бывают фигурные скобки из текста сессии, поэтому первый `{` ничего не значит: берём последний
- * объект со списком находок. Текст пользователя разбором не доверяем — только типизированный ответ.
+ * Ответ хаба: подсказка с совпадениями, пустая строка и компактный JSON последним. Границу задаёт
+ * последняя пустая строка, поэтому скобки и поддельные находки из текста сессии не могут стать
+ * ответом. Оборванный, неполный или чужой хвост — не ответ: ранние совпадения не восстанавливаем.
+ * Целый JSON без подсказки — старая запись или другой харнесс: его читаем как прежде.
  */
 function answerOf(call: CardCall): JsonObject | null {
-  if (call.answer && Array.isArray(call.answer.hits)) return call.answer;
-  const values = jsonSequence(call.output);
-  for (let index = values.length - 1; index >= 0; index -= 1) {
-    const value = values[index];
-    if (isObject(value) && Array.isArray(value.hits)) return value;
-  }
-  return null;
+  const raw = call.output.trim();
+  if (!raw) return null;
+  if (raw.startsWith('{')) return searchAnswer(call.answer);
+  const boundary = raw.lastIndexOf('\n\n');
+  if (boundary < 0) return null;
+  const tail = raw.slice(boundary + 2).trim();
+  if (!tail.startsWith('{')) return null;
+  const parsed = parseJson(tail);
+  if (parsed.partial || parsed.value === undefined) return null;
+  return searchAnswer(parsed.value);
 }
 
 export const historySearch: CardLogic<HistoryData> = {
