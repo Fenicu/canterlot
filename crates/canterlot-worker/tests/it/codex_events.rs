@@ -1121,10 +1121,11 @@ fn image_generation_duplicate_completion_does_not_repeat_the_failure() {
     translator.begin_turn("turn-main", command_id());
     let item = json!({"id": "img-gen", "type": "imageGeneration", "status": "failed",
         "revisedPrompt": "кот"});
-    translator.feed(
+    let started = translator.feed(
         "item/started",
         &json!({"threadId": "thread-main", "turnId": "turn-main", "item": item}),
     );
+    let (block, _) = image_generation_block(&events_of(&started));
     let completed = json!({"threadId": "thread-main", "turnId": "turn-main",
         "completedAtMs": 2, "item": item});
     let first = translator.feed("item/completed", &completed);
@@ -1134,7 +1135,6 @@ fn image_generation_duplicate_completion_does_not_repeat_the_failure() {
         "duplicate completion: {second:?}"
     );
     let events = events_of(&first);
-    let (block, _) = image_generation_block(&events);
     assert_eq!(
         events
             .iter()
