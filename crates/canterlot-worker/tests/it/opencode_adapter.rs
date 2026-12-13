@@ -7984,9 +7984,81 @@ async fn side_start_reforks_when_the_side_session_is_gone() {
         cut: None,
         side_mcp: true,
     });
+    // Непустой унаследованный хвост нового форка: сервер отдаёт его в desc-порядке,
+    // а чтение хвоста разворачивает в хронологию. Перефорк обязан только молча
+    // отметить родительский текст и инструмент виденными: блоками до первого
+    // ввода они выходить не должны.
+    let mut inherited = fork_snapshot();
+    inherited["data"][1]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type": "tool", "id": "call_fork_inherited", "name": "read",
+            "state": {"status": "completed", "input": {"path": "notes.txt"},
+                "content": [{"type": "text", "text": "содержимое родителя"}],
+                "metadata": {"truncated": false}},
+            "time": {"created": 1793423557200_i64, "ran": 1793423557210_i64,
+                "completed": 1793423557250_i64},
+        }));
+    bench
+        .fake
+        .set_override("GET", &format!("/api/session/{forked}/message"), &inherited);
     let started = bench.start_ok().await;
     assert!(started.fresh_fork);
     assert_eq!(started.native_conversation_id, forked);
+    let mut events = Vec::new();
+    while let Ok(event) =
+        tokio::time::timeout(Duration::from_millis(300), bench.adapter.next_event()).await
+    {
+        events.push(event);
+    }
+    assert!(
+        ledger(&events).is_empty(),
+        "inherited tail emitted as fresh blocks: {events:?}"
+    );
+    assert_eq!(prompts(&bench), 0, "no prompt is sent on a re-fork start");
+    assert_eq!(
+        fork_message_reads(&bench),
+        1,
+        "the inherited tail is read once to seed the fork"
+    );
+    let requests = bench.fake.requests();
+    let forks: Vec<&Value> = requests
+        .iter()
+        .filter(|request| request["method"] == "POST" && path_of(request).ends_with("/fork"))
+        .collect();
+    assert_eq!(forks.len(), 1, "exactly one re-fork: {requests:?}");
+    assert!(
+        requests.iter().all(|request| {
+            let path = path_of(request);
+            !path.contains(parent) || path.ends_with("/fork")
+        }),
+        "parent untouched apart from the fork: {requests:?}"
+    );
+    // Политика нового форка применена и прочитана обратно до старта.
+    let patch = find_exact(&requests, "PATCH", &format!("/api/session/{forked}")).unwrap();
+    let permissions = &patch["body"]["permissions"];
+    assert_eq!(side_effect(permissions, "*").as_deref(), Some("deny"));
+    assert_eq!(
+        side_effect(permissions, "subagent").as_deref(),
+        Some("deny")
+    );
+    assert_eq!(side_effect(permissions, "task").as_deref(), Some("deny"));
+    assert_eq!(side_effect(permissions, "read").as_deref(), Some("allow"));
+    let model = find(&requests, "POST", "/model").unwrap();
+    assert_eq!(
+        model["body"]["model"],
+        json!({"id": "fake-1", "providerID": "fake", "variant": "high"})
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["method"] == "GET"
+                && path_of(request) == format!("/api/session/{forked}"))
+            .count(),
+        1,
+        "policy readback of the new fork: {requests:?}"
+    );
     bench.close(CloseMode::Graceful).await;
 }
 
