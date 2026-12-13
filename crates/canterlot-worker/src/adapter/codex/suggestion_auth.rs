@@ -446,7 +446,7 @@ mod tests {
         thread: Value,
     }
 
-    fn fixture() -> Fixture {
+    fn base_fixture() -> Fixture {
         Fixture {
             trusted_cli_version: SUPPORTED_CLI_VERSION,
             limits_observed_at_ms: OBSERVED,
@@ -476,7 +476,7 @@ mod tests {
 
     #[test]
     fn a_documented_chatgpt_fixture_is_eligible() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         // `cliVersion` треда не доказательство: чужая запись в thread не мешает,
         // а отсутствие `model_provider` в слоях конфига — штатный путь
         // (встроенный поставщик применяется при загрузке).
@@ -501,17 +501,17 @@ mod tests {
 
     #[test]
     fn a_wrong_trusted_version_is_rejected_even_when_the_thread_claims_the_right_one() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.trusted_cli_version = "0.177.3";
         rejected(&fixture, Rejection::WrongCliVersion);
     }
 
     #[test]
     fn stale_or_future_limits_are_rejected() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.checked_at_ms = OBSERVED + MAX_LIMITS_AGE_MS + 1;
         rejected(&fixture, Rejection::StaleLimits);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.limits_observed_at_ms = OBSERVED + 1;
         fixture.checked_at_ms = OBSERVED;
         rejected(&fixture, Rejection::StaleLimits);
@@ -520,14 +520,14 @@ mod tests {
     #[test]
     fn non_chatgpt_accounts_are_rejected() {
         for account_type in ["apiKey", "amazonBedrock", "gcp"] {
-            let mut fixture = fixture();
+            let mut fixture = base_fixture();
             fixture.account_read["account"] = json!({"type": account_type});
             rejected(&fixture, Rejection::NonChatgptAccount);
         }
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.account_read["account"] = json!(null);
         rejected(&fixture, Rejection::MissingAccount);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.account_read["account"] = json!({"type": "chatgpt-official"});
         rejected(&fixture, Rejection::UnknownAccount);
     }
@@ -541,11 +541,11 @@ mod tests {
             ("enterprise_cbp_usage_based", Rejection::UsageBasedPlan),
             ("hc_consumption", Rejection::UsageBasedPlan),
         ] {
-            let mut fixture = fixture();
+            let mut fixture = base_fixture();
             fixture.account_read["account"]["planType"] = json!(plan);
             rejected(&fixture, expected);
         }
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.account_read["account"]
             .as_object_mut()
             .unwrap()
@@ -555,49 +555,49 @@ mod tests {
 
     #[test]
     fn a_plan_that_disagrees_with_the_limits_snapshot_is_a_stale_profile() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.rate_limits_read["rateLimits"]["planType"] = json!("team");
         fixture.rate_limits_read["rateLimitsByLimitId"]["codex"]["planType"] = json!("team");
         rejected(&fixture, Rejection::PlanMismatch);
         // Тоже противоречие: по идентификаторам лимита нет снимка codex.
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.rate_limits_read["rateLimitsByLimitId"] = json!({"other": {}});
         rejected(&fixture, Rejection::NonCodexLimit);
     }
 
     #[test]
     fn missing_user_or_openai_auth_requirement_is_rejected() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.account_read["userId"] = json!(null);
         rejected(&fixture, Rejection::MissingUserId);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.account_read["requiresOpenaiAuth"] = json!(false);
         rejected(&fixture, Rejection::OpenAiAuthNotRequired);
     }
 
     #[test]
     fn unbound_or_foreign_workspace_routing_is_rejected() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.account_read["workspaceRouting"] = json!(null);
         rejected(&fixture, Rejection::MissingWorkspaceRouting);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.account_read["workspaceRouting"]["backendOrigin"] =
             json!("https://proxy.example.com");
         rejected(&fixture, Rejection::NonOfficialBackendOrigin);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.rate_limits_read["accountId"] = json!("another-account");
         rejected(&fixture, Rejection::AccountBindingMismatch);
     }
 
     #[test]
     fn blocked_or_unknown_ordinary_usage_is_rejected() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.rate_limits_read["ordinaryUsageAllowed"] = json!(false);
         rejected(&fixture, Rejection::OrdinaryUsageBlocked);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.rate_limits_read["ordinaryUsageAllowed"] = json!(null);
         rejected(&fixture, Rejection::OrdinaryUsageUnknown);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture
             .rate_limits_read
             .as_object_mut()
@@ -608,31 +608,31 @@ mod tests {
 
     #[test]
     fn credit_and_spend_control_states_are_rejected() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.rate_limits_read["rateLimits"]["rateLimitReachedType"] =
             json!("workspace_owner_credits_depleted");
         rejected(&fixture, Rejection::CreditsDepleted);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.rate_limits_read["rateLimits"]["spendControlReached"] = json!(true);
         rejected(&fixture, Rejection::SpendControlReached);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.rate_limits_read["rateLimits"]["limitId"] = json!("other");
         rejected(&fixture, Rejection::NonCodexLimit);
     }
 
     #[test]
     fn a_provider_named_like_the_official_one_is_still_not_the_builtin() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.config_read["config"]["model_provider"] = json!("openai-custom");
         fixture.config_read["config"]["model_providers"] =
             json!({"openai-custom": {"name": "OpenAI"}});
         fixture.thread["modelProvider"] = json!("openai-custom");
         rejected(&fixture, Rejection::WrongProvider);
         // Конфиг обещает встроенный, а thread фактически на другом поставщике.
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.thread["modelProvider"] = json!("custom");
         rejected(&fixture, Rejection::WrongProvider);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture
             .thread
             .as_object_mut()
@@ -643,10 +643,10 @@ mod tests {
 
     #[test]
     fn endpoint_overrides_away_from_chatgpt_are_rejected() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.config_read["config"]["openai_base_url"] = json!("https://api.openai.com/v1");
         rejected(&fixture, Rejection::ProxyEndpoint);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.config_read["config"]["chatgpt_base_url"] =
             json!("https://proxy.example.com/backend-api/");
         rejected(&fixture, Rejection::ProxyEndpoint);
@@ -654,24 +654,24 @@ mod tests {
 
     #[test]
     fn a_forced_api_login_contradicts_a_chatgpt_account() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.config_read["config"]["forced_login_method"] = json!("api");
         rejected(&fixture, Rejection::ForcedLoginMethod);
     }
 
     #[test]
     fn missing_snapshot_or_malformed_types_are_rejected() {
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture
             .rate_limits_read
             .as_object_mut()
             .unwrap()
             .remove("rateLimits");
         rejected(&fixture, Rejection::MissingRateLimits);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.account_read["account"]["planType"] = json!(42);
         rejected(&fixture, Rejection::MalformedMetadata);
-        let mut fixture = fixture();
+        let mut fixture = base_fixture();
         fixture.config_read["config"]["openai_base_url"] = json!(42);
         rejected(&fixture, Rejection::MalformedMetadata);
     }
