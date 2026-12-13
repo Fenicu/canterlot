@@ -793,13 +793,18 @@ impl Translator {
             self.current = None;
             return;
         }
-        // Без `message_start` номер взят из счётчика, а не из текущего сообщения:
-        // такой текст не доказан и остаётся обычным Markdown.
+        // Без `message_start` номер выделяется заново, а не берётся у прежнего
+        // сообщения: такой текст не доказан, остаётся обычным Markdown и не
+        // закрывает уже открытый доверенный блок.
         let bound = self.current.is_some();
-        let index = self
-            .current
-            .take()
-            .unwrap_or_else(|| self.message_index.saturating_sub(1));
+        let index = match self.current.take() {
+            Some(index) => index,
+            None => {
+                let index = self.message_index;
+                self.message_index += 1;
+                index
+            }
+        };
         if let Some(usage) = message.get("usage") {
             let model = format!(
                 "{}/{}",
