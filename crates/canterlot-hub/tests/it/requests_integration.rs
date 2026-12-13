@@ -14,7 +14,8 @@ use canterlot_hub::{
 };
 use canterlot_proto::worker::v1::{
     BlockStarted, DecisionApplied, DecisionNotApplied, DecisionTransmissionStarted, JournalOpened,
-    JournalRecord, JournalRecords, RecordBody, RequestClosed, RequestOpened, record_body,
+    JournalRecord, JournalRecords, PhaseChanged, RecordBody, RequestClosed, RequestOpened,
+    record_body,
 };
 use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
@@ -1472,6 +1473,131 @@ async fn unconfirmed_decision_leaves_transmitting_and_late_proof_applies_it(pool
     assert_eq!(reasons().await, ["unconfirmed", "applied"]);
 }
 
+/// Неподтверждённое решение снимает удержание запросом, но опубликованная фаза
+/// `awaiting_permission` сама не сбрасывается: следующий проход диспетчеризации
+/// возвращает удержание по фазе, и «Отправить сейчас» остаётся закрытым молчащим
+/// CLI. Сброс приходит отдельным фактом фазы от воркера (`unknown` — точная фаза
+/// адаптера неизвестна, открытого запроса нет), и тогда удержание не возвращается.
+async fn unconfirmed_decision_keeps_awaiting_phase_until_worker_clears_it(pool: PgPool) {
+    let (seed, execution) = setup_running_execution(&pool).await;
+    let ingest = Ingest::new(pool.clone());
+    let journal = Uuid::now_v7();
+    let request =
+        open_native_request(&pool, &ingest, &seed, &execution, journal, 1, "toolu_w").await;
+    let phase = |name: &str| {
+        record_body::Body::PhaseChanged(PhaseChanged {
+            execution_id: execution.execution_id.to_string(),
+            phase: name.into(),
+            ..Default::default()
+        })
+    };
+    let mut seq = 2;
+    sj(
+        &ingest,
+        &seed,
+        journal,
+        &mut seq,
+        vec![phase("awaiting_permission")],
+    )
+    .await;
+    assert_eq!(
+        execution_phase(&pool, execution.execution_id)
+            .await
+            .as_deref(),
+        Some("awaiting_permission")
+    );
+    let (winner, _) = decide(&pool, &seed, request, execution.generation).await;
+    sj(
+        &ingest,
+        &seed,
+        journal,
+        &mut seq,
+        vec![
+            record_body::Body::DecisionTransmissionStarted(DecisionTransmissionStarted {
+                request_id: "toolu_w".into(),
+                decision_id: winner.to_string(),
+                machine_time_ms: 1,
+            }),
+            record_body::Body::DecisionUnconfirmed(
+                canterlot_proto::worker::v1::DecisionUnconfirmed {
+                    request_id: "toolu_w".into(),
+                    decision_id: winner.to_string(),
+                    reason: "undetermined".into(),
+                },
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(request_state(&pool, request).await, "decision_unconfirmed");
+    assert!(
+        !holds(&pool, seed.conversation_id)
+            .await
+            .contains(&HoldReason::AwaitingUserRequest),
+        "closing by the unconfirmed fact releases the request hold"
+    );
+    // Фаза ожидания в БД жива: диспетчеризация возвращает удержание по ней.
+    assert_eq!(
+        execution_phase(&pool, execution.execution_id)
+            .await
+            .as_deref(),
+        Some("awaiting_permission")
+    );
+    let dispatched = |gate_capabilities: Vec<String>| GateInputs {
+        machine_available: true,
+        machine_reconciled: true,
+        session_capabilities: gate_capabilities,
+    };
+    dispatch::dispatch_next(
+        &pool,
+        seed.conversation_id,
+        dispatched(vec!["pilot_v1".into()]),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        holds(&pool, seed.conversation_id)
+            .await
+            .contains(&HoldReason::AwaitingUserRequest),
+        "the stale awaiting phase re-arms the hold on the next dispatch pass"
+    );
+    // Воркер публикует сброс фазы: открытого запроса нет, фаза больше не ожидание.
+    sj(&ingest, &seed, journal, &mut seq, vec![phase("unknown")]).await;
+    assert_eq!(
+        execution_phase(&pool, execution.execution_id)
+            .await
+            .as_deref(),
+        Some("unknown")
+    );
+    let snapshot = snapshot::conversation(&pool, seed.owner_id, seed.conversation_id, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(snapshot.data.open_requests.is_empty());
+    dispatch::dispatch_next(
+        &pool,
+        seed.conversation_id,
+        dispatched(vec!["pilot_v1".into()]),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !holds(&pool, seed.conversation_id)
+            .await
+            .contains(&HoldReason::AwaitingUserRequest),
+        "the cleared phase does not re-arm the hold"
+    );
+}
+
+async fn execution_phase(pool: &PgPool, execution_id: Uuid) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>("select phase from executions where id = $1")
+        .bind(execution_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 async fn holds(pool: &PgPool, conversation: Uuid) -> Vec<HoldReason> {
     sqlx::query_scalar::<_, sqlx::types::Json<Vec<HoldReason>>>(
         "select hold_reasons from queue_state where conversation_id = $1",
@@ -2011,6 +2137,7 @@ async fn decision_transmit_cases() {
         decision_outcome_completes_only_the_command_of_its_request,
         decision_facts_respect_request_state_and_winner,
         unconfirmed_decision_leaves_transmitting_and_late_proof_applies_it,
+        unconfirmed_decision_keeps_awaiting_phase_until_worker_clears_it,
         ended_execution_closes_its_requests_and_releases_the_queue,
     );
 }
