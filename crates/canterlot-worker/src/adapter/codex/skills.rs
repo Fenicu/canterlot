@@ -358,7 +358,6 @@ mod tests {
             "path": cwd.join(".agents/skills").join(name).join("SKILL.md"),
             "scope": "repo",
             "enabled": true,
-            "pluginId": "",
         })
     }
 
@@ -369,7 +368,6 @@ mod tests {
             "path": format!("/synthetic/codex-home/skills/{name}/SKILL.md"),
             "scope": "user",
             "enabled": true,
-            "pluginId": "",
         })
     }
 
@@ -456,7 +454,6 @@ mod tests {
             "path": dir.path().join(".agents/skills/off/SKILL.md"),
             "scope": "repo",
             "enabled": false,
-            "pluginId": "",
         });
         let system_row = json!({
             "name": "bundled",
@@ -473,12 +470,98 @@ mod tests {
     fn plugin_and_dependency_rows_are_nonofferable() {
         let dir = tempfile::tempdir().unwrap();
         write_skill(dir.path(), "plain");
+        write_skill(dir.path(), "null-fields");
         let mut plugin = repo_row(dir.path(), "plug");
         plugin["pluginId"] = json!("example@example");
+        let mut empty_plugin = repo_row(dir.path(), "empty-plug");
+        empty_plugin["pluginId"] = json!("");
         let mut dependent = repo_row(dir.path(), "needs-dep");
-        dependent["dependencies"] = json!([{"type": "mcp", "value": "synthetic"}]);
-        let got = project(&dir, vec![plugin, dependent, repo_row(dir.path(), "plain")]);
-        assert_eq!(got, SkillsProjection::Names(vec!["plain".into()]));
+        dependent["dependencies"] = json!({"tools": [{"type": "mcp", "value": "synthetic"}]});
+        let mut null_fields = repo_row(dir.path(), "null-fields");
+        null_fields["pluginId"] = Value::Null;
+        null_fields["dependencies"] = Value::Null;
+        let got = project(
+            &dir,
+            vec![
+                plugin,
+                empty_plugin,
+                dependent,
+                repo_row(dir.path(), "plain"),
+                null_fields,
+            ],
+        );
+        assert_eq!(
+            got,
+            SkillsProjection::Names(vec!["plain".into(), "null-fields".into()])
+        );
+        // Пустая строка pluginId не равна отсутствию плагина.
+        let mut only_empty = repo_row(dir.path(), "plain");
+        only_empty["pluginId"] = json!("");
+        assert_eq!(project(&dir, vec![only_empty]), SkillsProjection::Empty);
+    }
+
+    #[test]
+    fn invalid_dependency_shapes_are_unavailable_even_when_filterable() {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(dir.path(), "good");
+        for dependencies in [
+            json!([]),
+            json!([{"type": "mcp", "value": "synthetic"}]),
+            json!({}),
+            json!({"tools": "synthetic"}),
+            json!({"tools": [{}]}),
+            json!({"tools": [{"type": "mcp"}]}),
+            json!({"tools": [{"value": "synthetic"}]}),
+            json!({"tools": [{"type": 1, "value": "synthetic"}]}),
+            json!({"tools": [{"type": "mcp", "value": 2}]}),
+            json!({"tools": [{"type": "mcp", "value": "synthetic", "command": 3}]}),
+            json!({"tools": [{"type": "mcp", "value": "synthetic", "url": true}]}),
+            json!("synthetic"),
+            json!(42),
+        ] {
+            let mut bad = user_row("personal");
+            bad["dependencies"] = dependencies;
+            assert_eq!(
+                project(&dir, vec![repo_row(dir.path(), "good"), bad]),
+                SkillsProjection::Unavailable
+            );
+        }
+        // Неверный тип pluginId — та же неполная запись до фильтрации.
+        let mut bad_plugin = user_row("personal");
+        bad_plugin["pluginId"] = json!(3);
+        assert_eq!(
+            project(&dir, vec![repo_row(dir.path(), "good"), bad_plugin]),
+            SkillsProjection::Unavailable
+        );
+    }
+
+    #[test]
+    fn path_aliases_are_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(dir.path(), "aliased");
+        let base = cwd_string(dir.path());
+        for alias in [
+            format!("{base}/./.agents/skills/aliased/SKILL.md"),
+            format!("{base}/.agents/skills/aliased/SKILL.md/"),
+            format!("{base}//.agents/skills/aliased/SKILL.md"),
+            format!("{base}/.agents/skills/../skills/aliased/SKILL.md"),
+            format!("{base}/.agents/./skills/aliased/SKILL.md"),
+        ] {
+            let mut row = repo_row(dir.path(), "aliased");
+            row["path"] = json!(alias);
+            assert_eq!(project(&dir, vec![row]), SkillsProjection::Unavailable);
+        }
+        // Псевдоним в самом cwd группы не принимается как точное совпадение.
+        let aliased_cwd = format!("{base}/.");
+        let aliased_group = json!({"data": [{
+            "cwd": aliased_cwd,
+            "skills": [repo_row(dir.path(), "aliased")],
+            "errors": [],
+        }]});
+        assert_eq!(
+            project_skills_list(dir.path(), &aliased_group),
+            SkillsProjection::Unavailable
+        );
     }
 
     #[test]
@@ -573,7 +656,6 @@ mod tests {
             "path": legacy_dir.join("SKILL.md"),
             "scope": "repo",
             "enabled": true,
-            "pluginId": "",
         });
         assert_eq!(
             project(&dir, vec![repo_row(dir.path(), "good"), legacy]),
@@ -589,7 +671,6 @@ mod tests {
             "path": mismatched_dir.join("SKILL.md"),
             "scope": "repo",
             "enabled": true,
-            "pluginId": "",
         });
         assert_eq!(
             project(&dir, vec![repo_row(dir.path(), "good"), mismatched]),
