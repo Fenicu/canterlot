@@ -32,6 +32,8 @@ pub enum HttpError {
 #[derive(Clone)]
 pub struct Http {
     client: Client,
+    /// Отдельный клиент доказательства: без следования перенаправлениям, собирается один раз.
+    proof_client: Client,
     base: String,
     password: String,
 }
@@ -125,25 +127,38 @@ async fn bounded_body(response: &mut reqwest::Response, cap: usize) -> Result<Ve
 impl Http {
     /// Сборка клиента читает системные сертификаты: не на цикле супервизора.
     pub async fn new(base: String, password: String) -> Result<Self, HttpError> {
-        let client = tokio::task::spawn_blocking(|| {
-            crate::tls::client_builder()
-                .no_proxy()
-                .connect_timeout(CONNECT)
-                .pool_idle_timeout(POOL_IDLE)
-                .build()
-        })
-        .await
-        .map_err(|_| HttpError::Lost)?
-        .map_err(|_| HttpError::Lost)?;
+        let (client, proof_client) =
+            tokio::task::spawn_blocking(|| -> Result<(Client, Client), reqwest::Error> {
+                let client = crate::tls::client_builder()
+                    .no_proxy()
+                    .connect_timeout(CONNECT)
+                    .pool_idle_timeout(POOL_IDLE)
+                    .build()?;
+                let proof_client = crate::tls::client_builder()
+                    .no_proxy()
+                    .connect_timeout(CONNECT)
+                    .pool_idle_timeout(POOL_IDLE)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?;
+                Ok((client, proof_client))
+            })
+            .await
+            .map_err(|_| HttpError::Lost)?
+            .map_err(|_| HttpError::Lost)?;
         Ok(Self {
             client,
+            proof_client,
             base,
             password,
         })
     }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        self.client
+        self.request_on(&self.client, method, path)
+    }
+
+    fn request_on(&self, client: &Client, method: Method, path: &str) -> reqwest::RequestBuilder {
+        client
             .request(method, format!("{}{path}", self.base))
             .basic_auth("opencode", Some(&self.password))
     }
@@ -187,11 +202,66 @@ impl Http {
         builder: reqwest::RequestBuilder,
         limit: Duration,
     ) -> Result<(Value, usize), HttpError> {
-        let body = self.send(builder, limit, MAX_BODY_BYTES).await?;
+        self.json_capped(builder, limit, MAX_BODY_BYTES).await
+    }
+
+    async fn json_capped(
+        &self,
+        builder: reqwest::RequestBuilder,
+        limit: Duration,
+        cap: usize,
+    ) -> Result<(Value, usize), HttpError> {
+        let body = self.send(builder, limit, cap).await?;
         if body.is_empty() {
             return Ok((Value::Null, 0));
         }
         let value = decode_json(&body).map_err(|_| HttpError::Decode)?;
+        Ok((value, body.len()))
+    }
+
+    // Обмен доказательства: только прямой 200 без частичного диапазона, тело отказа не читается.
+    async fn send_proof(
+        &self,
+        builder: reqwest::RequestBuilder,
+        limit: Duration,
+        cap: usize,
+    ) -> Result<Vec<u8>, HttpError> {
+        let exchange = async {
+            let mut response = builder.send().await.map_err(|_| HttpError::Lost)?;
+            let status = response.status();
+            if status != reqwest::StatusCode::OK
+                || response
+                    .headers()
+                    .contains_key(reqwest::header::CONTENT_RANGE)
+            {
+                return Err(HttpError::Status {
+                    status: status.as_u16(),
+                    tag: "UnknownError".to_owned(),
+                    locked: false,
+                });
+            }
+            if response
+                .content_length()
+                .is_some_and(|length| length > cap as u64)
+            {
+                return Err(HttpError::TooLarge);
+            }
+            bounded_body(&mut response, cap).await
+        };
+        tokio::time::timeout(limit, exchange)
+            .await
+            .map_err(|_| HttpError::Lost)?
+    }
+
+    // Строгий разбор доказательства: ремонт суррогатов здесь изменил бы сравниваемые байты.
+    async fn json_proof(
+        &self,
+        builder: reqwest::RequestBuilder,
+        limit: Duration,
+        cap: usize,
+    ) -> Result<(Value, usize), HttpError> {
+        let body = self.send_proof(builder, limit, cap).await?;
+        let value = serde_json::from_slice(&body).map_err(|_| HttpError::Decode)?;
         Ok((value, body.len()))
     }
 
@@ -206,6 +276,22 @@ impl Http {
         limit: Duration,
     ) -> Result<(Value, usize), HttpError> {
         self.json(self.request(Method::GET, path), limit).await
+    }
+
+    /// GET доказательства с жёстким потолком тела: превышение отсекается при чтении,
+    /// до разбора; ответ — только прямой 200 без перенаправления и частичного диапазона.
+    pub async fn get_bounded(
+        &self,
+        path: &str,
+        limit: Duration,
+        cap: usize,
+    ) -> Result<(Value, usize), HttpError> {
+        self.json_proof(
+            self.request_on(&self.proof_client, Method::GET, path),
+            limit,
+            cap,
+        )
+        .await
     }
 
     pub async fn post(

@@ -519,10 +519,22 @@ export const taiga: CardLogic<TaigaData> = {
 
 /* ------------------------------------------------------------------ Context7 */
 
+export type DocsAction = 'resolve' | 'docs' | 'read' | 'grep' | 'glob' | 'find' | 'upgrade' | 'feedback';
+
 export interface DocsData {
   library: string;
   topic: string;
   resolving: boolean;
+  action: DocsAction;
+  repo: string;
+  file: string;
+  offset: number | null;
+  pattern: string;
+  path: string;
+  operation: string;
+  symbol: string;
+  fromVersion: string;
+  toVersion: string;
 }
 
 function libraryName(id: string): string {
@@ -530,21 +542,157 @@ function libraryName(id: string): string {
   return parts.at(-1) ?? id;
 }
 
+/**
+ * Строку ленты не должны уносить переводы строк, query-строки URL и явные секреты из входа.
+ * Чистим только ограниченное начало: в обрезанный вывод всё равно попадает оно одно,
+ * а общий поиск `?key=` по длинному входу без пробелов квадратично буксует на телефоне.
+ * `?` в glob и regex запроса за URL не считаем — query срезаем лишь после схемы URL.
+ */
+function cleanSubject(raw: string): string {
+  let text = raw.replace(/\s+/g, ' ').trim().slice(0, 256);
+  // Userinfo (`https://user:pass@host/…`) в строке ленты не нужен.
+  text = text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+(?::[^\s/@]*)?@/gi, '$1');
+  text = text.replace(/([a-z][a-z0-9+.-]*:\/\/[^\s?#]*)(?:[?#][^\s]*)?/gi, '$1');
+  // Значение явного секрета и всё, что идёт за ним, не показываем: у Authorization
+  // после `Bearer` идёт ещё сам токен, одним словом тут не обойтись.
+  const credentials = /\b(password|passwd|secret|token|api[_-]?key|authorization)\b\s*[:=]/i.exec(text);
+  if (credentials) text = `${text.slice(0, credentials.index)}${credentials[1]}: …`;
+  return text;
+}
+
+function subject(raw: string, max = 60): string {
+  return clip(cleanSubject(raw), max);
+}
+
+function baseName(raw: string): string {
+  const clean = cleanSubject(raw).split(/[?#]/)[0] ?? '';
+  const parts = clean.split(/[\\/]+/).filter(Boolean);
+  return parts.at(-1) ?? '';
+}
+
+const emptyDocs: DocsData = {
+  library: '',
+  topic: '',
+  resolving: false,
+  action: 'docs',
+  repo: '',
+  file: '',
+  offset: null,
+  pattern: '',
+  path: '',
+  operation: '',
+  symbol: '',
+  fromVersion: '',
+  toVersion: ''
+};
+
 export const context7: CardLogic<DocsData> = {
   noise: true,
   label: 'Документация',
   parse(call) {
     const input = call.input;
-    const resolving = /resolve/.test(call.id);
+    // Имена инструментов приходят то через `_`, то через `-` — действие одно.
+    const op = call.id.slice('context7.'.length).replace(/_/g, '-').toLowerCase();
     const id = str(input.context7CompatibleLibraryID) || str(input.libraryId) || str(input.library_id);
-    const library = resolving ? str(input.libraryName) || str(input.query) : libraryName(id) || str(input.libraryName);
-    const topic = str(input.topic) || (resolving ? '' : str(input.query));
-    if (!library && !topic) return null;
-    return { library, topic, resolving };
+    const library = libraryName(id) || str(input.libraryName);
+    const repo = str(input.repo).trim();
+
+    if (op === 'resolve-library-id') {
+      const name = str(input.libraryName) || str(input.query);
+      if (!name) return null;
+      return { ...emptyDocs, action: 'resolve', resolving: true, library: name };
+    }
+    if (op === 'query-docs' || op === 'get-library-docs') {
+      const topic = str(input.topic) || str(input.query);
+      if (!library && !topic) return null;
+      return { ...emptyDocs, library, topic };
+    }
+    if (op === 'read-code') {
+      const file = baseName(str(input.file_path) || str(input.filePath));
+      if (!repo || !file) return null;
+      const rawOffset = num(input.offset);
+      const offset = rawOffset !== null && rawOffset >= 1 ? Math.trunc(rawOffset) : null;
+      return { ...emptyDocs, action: 'read', library: baseName(repo), repo, file, offset };
+    }
+    if (op === 'grep-code') {
+      const pattern = str(input.pattern).trim();
+      if (!repo || !pattern) return null;
+      return { ...emptyDocs, action: 'grep', library: baseName(repo), repo, pattern, path: str(input.path).trim() };
+    }
+    if (op === 'glob-code') {
+      if (!repo) return null;
+      return {
+        ...emptyDocs,
+        action: 'glob',
+        library: baseName(repo),
+        repo,
+        pattern: str(input.pattern).trim(),
+        path: str(input.path).trim()
+      };
+    }
+    if (op === 'find-symbol') {
+      const operation = str(input.operation).trim().toLowerCase().replace(/_/g, '-') || 'definition';
+      if (operation !== 'definition' && operation !== 'references' && operation !== 'outline') return null;
+      const symbol = str(input.symbol).trim();
+      // Для структуры файла символ не нужен, для определения и ссылок — обязателен.
+      if (!repo || (operation !== 'outline' && !symbol)) return null;
+      return {
+        ...emptyDocs,
+        action: 'find',
+        library: baseName(repo),
+        repo,
+        operation,
+        symbol,
+        path: str(input.path).trim()
+      };
+    }
+    if (op === 'get-upgrade-guide') {
+      const fromVersion = str(input.fromVersion) || str(input.from_version);
+      if (!library || !fromVersion) return null;
+      return {
+        ...emptyDocs,
+        action: 'upgrade',
+        library,
+        fromVersion,
+        toVersion: str(input.toVersion) || str(input.to_version)
+      };
+    }
+    if (op === 'submit-docs-feedback') {
+      const score = num(input.score);
+      if (!library || score === null || score < 0 || score > 5 || !str(input.comment).trim()) return null;
+      return { ...emptyDocs, action: 'feedback', library };
+    }
+    return null;
   },
   summary(_call, data) {
-    if (data.resolving) return `Документация: поиск библиотеки ${data.library}`;
-    return `Документация: ${data.library}${data.topic ? ` — ${clip(data.topic, 60)}` : ''}`;
+    switch (data.action) {
+      case 'resolve':
+        return `Документация: поиск библиотеки ${subject(data.library)}`;
+      case 'read':
+        return `Чтение: ${subject(data.file)}${data.offset !== null ? ` · с ${data.offset}-й строки` : ''}`;
+      case 'grep':
+        return `Поиск кода: ${subject(data.pattern)}`;
+      case 'glob': {
+        const what = data.pattern || data.path || baseName(data.repo);
+        const where = data.pattern && data.path && data.path !== data.pattern ? ` · ${subject(data.path, 40)}` : '';
+        return `Файлы: ${subject(what)}${where}`;
+      }
+      case 'find': {
+        if (data.operation === 'outline') {
+          const what = data.path ? baseName(data.path) : data.symbol || baseName(data.repo);
+          return `Структура: ${subject(what)}`;
+        }
+        const head = data.operation === 'references' ? 'Ссылки' : 'Определение';
+        return `${head}: ${subject(data.symbol)}${data.path ? ` · ${subject(baseName(data.path), 40)}` : ''}`;
+      }
+      case 'upgrade':
+        return `Обновление: ${subject(data.library)} · с ${subject(data.fromVersion, 40)}${data.toVersion ? ` на ${subject(data.toVersion, 40)}` : ''}`;
+      case 'feedback':
+        return `Отзыв о документации: ${subject(data.library)}`;
+      default:
+        if (data.library && data.topic) return `Документация: ${subject(data.library)} — ${subject(data.topic)}`;
+        return `Документация: ${subject(data.library || data.topic)}`;
+    }
   }
 };
 

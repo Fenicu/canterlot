@@ -1,18 +1,10 @@
 import { modelLabel, modelProviderLabel } from '#lib/format/labels.js';
+import type { components } from '#lib/api/generated/openapi.js';
 
-/** Контракт ответа хаба (спека 1.75.0): счётчики — десятичные строки, точны за пределами 2^53. */
-export interface ModelUsageRow {
-  model: string;
-  input_tokens: string;
-  output_tokens: string;
-  cache_read_tokens: string;
-  cache_write_tokens: string;
-}
+/** Контракт ответа хаба из сгенерированного OpenAPI: счётчики — десятичные строки, точны за пределами 2^53. */
+export type ModelUsageRow = components['schemas']['ModelUsageRow'];
 
-export interface ModelUsageReport {
-  models: ModelUsageRow[];
-  has_undated_usage: boolean;
-}
+export type ModelUsageReport = components['schemas']['ModelUsageReport'];
 
 export type ModelUsagePeriod = 'today' | '7d' | '30d' | 'all';
 export type ModelUsageSort = 'total' | 'input' | 'output';
@@ -139,17 +131,34 @@ export interface ModelUsageView {
   hasUndated: boolean;
 }
 
+/** Фирменный регистр брендов, который обычная капитализация ломает («DeepSeek», не «Deepseek»). */
+function brandCasing(label: string): string {
+  return label.replace(/\bdeepseek\b/gi, 'DeepSeek');
+}
+
 /** Человеческая подпись: известные семейства — через `modelLabel`, остальные слаги — словами с заглавных. */
 function friendlyLabel(model: string): string {
   const bare = model.slice(model.indexOf('/') + 1);
   const known = modelLabel(bare);
-  if (known !== bare) return known;
-  return bare
+  if (known !== bare) return brandCasing(known);
+  return brandCasing(bare
     .replace(/[-_]+/g, ' ')
     .split(' ')
     .filter(Boolean)
     .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-    .join(' ') || bare;
+    .join(' ')) || bare;
+}
+
+/** Префикс провайдера сырого id (часть до первого `/`); без слеша провайдера нет. */
+function providerPrefix(model: string): string {
+  const slash = model.indexOf('/');
+  return slash >= 0 ? model.slice(0, slash) : '';
+}
+
+/** Подпись провайдера для строки рейтинга: фирменный регистр DeepSeek сохраняется. */
+function providerHintLabel(model: string): string {
+  const prefix = providerPrefix(model);
+  return prefix.toLowerCase() === 'deepseek' ? 'DeepSeek' : modelProviderLabel(model);
 }
 
 function shareOf(value: bigint, leader: bigint): number {
@@ -189,6 +198,12 @@ export function buildUsageView(
 
   const labelCounts = new Map<string, number>();
   for (const row of parsed) labelCounts.set(row.label, (labelCounts.get(row.label) ?? 0) + 1);
+  // Одинаковая подпись под одним провайдером подсказкой не различается: там нужен полный id.
+  const sameProviderCounts = new Map<string, number>();
+  for (const row of parsed) {
+    const key = `${row.label}\u0000${providerPrefix(row.model)}`;
+    sameProviderCounts.set(key, (sameProviderCounts.get(key) ?? 0) + 1);
+  }
 
   const totals = parsed.reduce(
     (sum, row) => ({ input: sum.input + row.input, output: sum.output + row.output, total: sum.total + row.total }),
@@ -213,11 +228,17 @@ export function buildUsageView(
       if (byTotal !== 0n) return byTotal < 0n ? -1 : 1;
       return a.model < b.model ? -1 : a.model > b.model ? 1 : 0;
     })
-    .map((row) => ({
+    .map((row) => {
+      const sameProvider =
+        row.model !== '' &&
+        (sameProviderCounts.get(`${row.label}\u0000${providerPrefix(row.model)}`) ?? 0) > 1;
+      return {
       ...row,
+      // Полный id вместо подписи, когда краткая подпись совпала у того же провайдера.
+      label: sameProvider ? row.model : row.label,
       providerHint:
-        row.model !== '' && (labelCounts.get(row.label) ?? 0) > 1 && row.model.includes('/')
-          ? modelProviderLabel(row.model)
+        !sameProvider && row.model !== '' && (labelCounts.get(row.label) ?? 0) > 1 && row.model.includes('/')
+          ? providerHintLabel(row.model)
           : '',
       exact: {
         input: exactTokens(row.input),
@@ -228,7 +249,8 @@ export function buildUsageView(
       },
       compact: { input: compactTokens(row.input), output: compactTokens(row.output) },
       share: shareOf(measure(row), leader),
-    }));
+      };
+    });
 
   // Пара сводки — целиком точная или целиком компактная: смешанная запись читается хуже обеих.
   const exactPair = totals.input < 100_000_000n && totals.output < 100_000_000n;

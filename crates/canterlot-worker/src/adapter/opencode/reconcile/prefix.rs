@@ -368,6 +368,7 @@ fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixErr
                     "content",
                     "cost",
                     "finish",
+                    "rawFinish",
                     "model",
                     "time",
                     "tokens",
@@ -379,6 +380,13 @@ fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixErr
             if finish != "stop" {
                 return Err(PrefixError::UnsupportedRecord);
             }
+            // В снятом потоке единственное безопасное значение — stop. null, пустая
+            // строка и любое другое значение завершение не доказывают.
+            let raw_finish = match map.get("rawFinish") {
+                None => None,
+                Some(Value::String(text)) if text == "stop" => Some((*text).clone()),
+                Some(_) => return Err(PrefixError::UnsupportedRecord),
+            };
             map.get("cost")
                 .and_then(Value::as_f64)
                 .filter(|value| value.is_finite() && *value >= 0.0)
@@ -453,11 +461,16 @@ fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixErr
                     }
                 }
             }
-            let normalized = serde_json::json!({
+            let mut normalized = serde_json::json!({
                 "kind": "assistant", "agent": agent, "content": map["content"],
                 "cost": map["cost"], "finish": finish, "model": model,
                 "time": time, "tokens": tokens,
             });
+            // Присутствие поля входит в отпечаток: запись без rawFinish не равна
+            // записи с ним, иначе подмена поля не ломает сверку префикса.
+            if let Some(raw_finish) = raw_finish {
+                normalized["rawFinish"] = Value::String(raw_finish);
+            }
             Ok(ParsedRecord {
                 record: HistoryRecord {
                     id,
@@ -623,34 +636,52 @@ impl HistoryAccumulator {
             return Err(PrefixError::BudgetExceeded);
         }
         let next: Option<String> = match reply_map.get("cursor") {
-            None | Some(Value::Null) => None,
+            None | Some(Value::Null) => {
+                // Явная пара null — единственный признанный конец. Без неё страница
+                // исчерпание истории не доказывает, даже если она пуста.
+                if data.is_empty() {
+                    return Err(PrefixError::MalformedPage);
+                }
+                return Err(PrefixError::MissingCursor);
+            }
             Some(cursor) => {
                 let Some(cursor_map) = cursor.as_object() else {
                     return Err(PrefixError::MalformedPage);
                 };
-                check_keys(cursor_map, &["next"])?;
-                let next = cursor_map
-                    .get("next")
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.is_empty())
-                    .ok_or(PrefixError::MissingCursor)?;
-                Some(next.to_owned())
+                check_keys(cursor_map, &["previous", "next"])?;
+                if data.is_empty() {
+                    // Конец истории — только пустая страница с обоими null. Прочее
+                    // (в том числе next) терминатором не считается.
+                    let terminal = cursor_map.get("previous").is_some_and(Value::is_null)
+                        && cursor_map.get("next").is_some_and(Value::is_null);
+                    if !terminal {
+                        return Err(PrefixError::MalformedPage);
+                    }
+                    None
+                } else {
+                    // 2.4.6 даёт оба курсора на любой непустой странице, включая
+                    // короткую; длина страницы о полноте ничего не говорит.
+                    // previous непрозрачен: он проверяется на форму и не читается.
+                    cursor_map
+                        .get("previous")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .ok_or(PrefixError::MalformedPage)?;
+                    Some(
+                        cursor_map
+                            .get("next")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                            .ok_or(PrefixError::MissingCursor)?
+                            .to_owned(),
+                    )
+                }
             }
         };
-        match &next {
-            Some(next) => {
-                if data.len() < page.requested {
-                    return Err(PrefixError::IncompletePagination);
-                }
-                if page.using_cursor == Some(next.as_str()) || self.seen_next.contains(next) {
-                    return Err(PrefixError::LoopingCursor);
-                }
-            }
-            None => {
-                if data.len() == page.requested {
-                    return Err(PrefixError::MissingCursor);
-                }
-            }
+        if let Some(next) = &next
+            && (page.using_cursor == Some(next.as_str()) || self.seen_next.contains(next))
+        {
+            return Err(PrefixError::LoopingCursor);
         }
         // Страница принимается целиком или никак: сначала разбор и проверка дублей без мутации.
         let mut staged: Vec<ParsedRecord> = Vec::with_capacity(data.len());
@@ -1013,7 +1044,7 @@ mod tests {
         json!({
             "id": id, "type": "assistant", "agent": "synthetic-agent",
             "content": [{"type": "text", "text": text}],
-            "cost": 0.001, "finish": "stop",
+            "cost": 0.001, "finish": "stop", "rawFinish": "stop",
             "model": {"id": "synthetic-model", "providerID": "synthetic-provider", "variant": "default"},
             "time": time,
             "tokens": {"input": 11, "output": 7, "reasoning": 0, "cache": {"read": 0, "write": 0}},
@@ -1045,9 +1076,12 @@ mod tests {
     }
 
     fn page(data: Vec<Value>, next: Option<&str>) -> Value {
-        match next {
-            Some(next) => json!({"data": data, "cursor": {"next": next}}),
-            None => json!({"data": data}),
+        if data.is_empty() {
+            // Терминатор по протоколу 2.4.6: пустая страница и оба значения null.
+            json!({"data": [], "cursor": {"previous": null, "next": null}})
+        } else {
+            let next = next.expect("nonempty page must carry next");
+            json!({"data": data, "cursor": {"previous": "opaque-previous", "next": next}})
         }
     }
 
@@ -1072,9 +1106,8 @@ mod tests {
             PageOrder::Descending => records.iter().rev().cloned().collect(),
         };
         let mut chunks: Vec<Vec<Value>> = wire.chunks(size).map(<[Value]>::to_vec).collect();
-        if chunks.is_empty() || chunks.last().is_some_and(|chunk| chunk.len() == size) {
-            chunks.push(Vec::new());
-        }
+        // Настоящий сервер всегда отдаёт завершающую пустую страницу.
+        chunks.push(Vec::new());
         let last = chunks.len() - 1;
         let mut acc = HistoryAccumulator::new(session, budgets, order);
         let mut using: Option<String> = None;
@@ -1192,7 +1225,7 @@ mod tests {
             PageOrder::Descending,
         );
         let wire: Vec<Value> = records.iter().rev().take(2).cloned().collect();
-        let reply = page(wire, None);
+        let reply = json!({"data": wire, "cursor": {"previous": "opaque-previous"}});
         let bytes = reply.to_string().len();
         let error = acc
             .push_page(PageInput {
@@ -1852,6 +1885,224 @@ mod tests {
                 .unwrap_err()
                 .code(),
             "unsupported_record"
+        );
+    }
+
+    fn push_dec(
+        acc: &mut HistoryAccumulator,
+        reply: &Value,
+        requested: usize,
+        using: Option<&str>,
+    ) -> Result<(), PrefixError> {
+        acc.push_page(PageInput {
+            reply,
+            bytes: reply.to_string().len(),
+            requested,
+            using_cursor: using,
+            order: PageOrder::Descending,
+        })
+    }
+
+    #[test]
+    fn nonempty_page_without_next_is_not_complete_even_when_short() {
+        let records = three_turns();
+        let wire: Vec<Value> = records.iter().rev().cloned().collect();
+        for data in [wire[..2].to_vec(), wire[..1].to_vec()] {
+            for cursor in [
+                json!({"previous": "opaque-previous"}),
+                json!({"previous": "opaque-previous", "next": null}),
+                json!({"previous": "opaque-previous", "next": ""}),
+            ] {
+                let mut acc = HistoryAccumulator::new(
+                    "ses-parent",
+                    HistoryBudgets::default(),
+                    PageOrder::Descending,
+                );
+                let reply = json!({"data": data.clone(), "cursor": cursor});
+                assert_eq!(
+                    push_dec(&mut acc, &reply, 2, None).unwrap_err().code(),
+                    "missing_cursor"
+                );
+            }
+        }
+        // Объекта cursor нет вовсе: конец всё равно не доказан.
+        let mut acc = HistoryAccumulator::new(
+            "ses-parent",
+            HistoryBudgets::default(),
+            PageOrder::Descending,
+        );
+        let reply = json!({"data": wire[..1].to_vec()});
+        assert_eq!(
+            push_dec(&mut acc, &reply, 2, None).unwrap_err().code(),
+            "missing_cursor"
+        );
+    }
+
+    #[test]
+    fn nonempty_page_without_previous_cursor_is_malformed() {
+        let records = three_turns();
+        let wire: Vec<Value> = records.iter().rev().cloned().collect();
+        for cursor in [
+            json!({"next": "cursor-0"}),
+            json!({"previous": null, "next": "cursor-0"}),
+            json!({"previous": "", "next": "cursor-0"}),
+        ] {
+            let mut acc = HistoryAccumulator::new(
+                "ses-parent",
+                HistoryBudgets::default(),
+                PageOrder::Descending,
+            );
+            let reply = json!({"data": wire[..2].to_vec(), "cursor": cursor});
+            assert_eq!(
+                push_dec(&mut acc, &reply, 2, None).unwrap_err().code(),
+                "malformed_page"
+            );
+        }
+        // Лишний ключ в объекте курсора протокол не допускает.
+        let mut acc = HistoryAccumulator::new(
+            "ses-parent",
+            HistoryBudgets::default(),
+            PageOrder::Descending,
+        );
+        let reply = json!({
+            "data": wire[..2].to_vec(),
+            "cursor": {"previous": "opaque-previous", "next": "cursor-0", "order": "desc"},
+        });
+        assert_eq!(
+            push_dec(&mut acc, &reply, 2, None).unwrap_err().code(),
+            "unknown_field"
+        );
+    }
+
+    #[test]
+    fn empty_page_proves_completion_only_with_both_null_cursors() {
+        let cases = [
+            (
+                json!({"data": [], "cursor": {"previous": null, "next": null}}),
+                None,
+            ),
+            (
+                json!({"data": [], "cursor": {"previous": "opaque-previous", "next": null}}),
+                Some("malformed_page"),
+            ),
+            (
+                json!({"data": [], "cursor": {"previous": null, "next": "cursor-0"}}),
+                Some("malformed_page"),
+            ),
+            (
+                json!({"data": [], "cursor": {"previous": "opaque-previous", "next": "cursor-0"}}),
+                Some("malformed_page"),
+            ),
+            (json!({"data": []}), Some("malformed_page")),
+            (json!({"data": [], "cursor": null}), Some("malformed_page")),
+        ];
+        for (reply, expected) in cases {
+            let mut acc = HistoryAccumulator::new(
+                "ses-parent",
+                HistoryBudgets::default(),
+                PageOrder::Descending,
+            );
+            match expected {
+                None => {
+                    push_dec(&mut acc, &reply, 2, None).unwrap();
+                    assert!(acc.is_complete());
+                    assert!(acc.finish().unwrap().records().is_empty());
+                }
+                Some(code) => {
+                    assert_eq!(
+                        push_dec(&mut acc, &reply, 2, None).unwrap_err().code(),
+                        code
+                    );
+                    assert_eq!(acc.finish().unwrap_err().code(), "poisoned_accumulator");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_empty_page_counts_toward_page_budget() {
+        let records = three_turns();
+        let exact = HistoryBudgets {
+            max_pages: 4,
+            ..HistoryBudgets::default()
+        };
+        assert_eq!(
+            accumulate_budgets(&records, PageOrder::Descending, 3, "ses-parent", exact)
+                .unwrap()
+                .records()
+                .len(),
+            9
+        );
+        let short = HistoryBudgets {
+            max_pages: 3,
+            ..HistoryBudgets::default()
+        };
+        assert_eq!(
+            accumulate_budgets(&records, PageOrder::Descending, 3, "ses-parent", short)
+                .unwrap_err()
+                .code(),
+            "budget_exceeded"
+        );
+    }
+
+    #[test]
+    fn raw_finish_must_be_captured_stop_when_present() {
+        let records = three_turns();
+        for raw in [json!(null), json!(""), json!("length"), json!(7)] {
+            let mut changed = records.clone();
+            changed[1]["rawFinish"] = raw;
+            assert_eq!(
+                accumulate(&changed, PageOrder::Ascending, 100, "ses-parent")
+                    .unwrap_err()
+                    .code(),
+                "unsupported_record"
+            );
+        }
+        // finish по-прежнему обязан быть stop: rawFinish его не заменяет.
+        let mut changed = records.clone();
+        changed[1]["finish"] = json!("length");
+        assert_eq!(
+            accumulate(&changed, PageOrder::Ascending, 100, "ses-parent")
+                .unwrap_err()
+                .code(),
+            "unsupported_record"
+        );
+    }
+
+    #[test]
+    fn raw_finish_presence_and_value_are_bound_in_the_digest() {
+        let records = three_turns();
+        let with = accumulate(&records, PageOrder::Descending, 2, "ses-parent").unwrap();
+        let mut without_records = records.clone();
+        let _ = without_records[1]
+            .as_object_mut()
+            .unwrap()
+            .remove("rawFinish");
+        let without = accumulate(&without_records, PageOrder::Descending, 2, "ses-parent").unwrap();
+        assert_ne!(with.digest(), without.digest());
+
+        let cut = resolve_settled_cut(
+            &with,
+            &trusted("ses-parent", "cmd-0003", "m3-user", "third text"),
+        )
+        .unwrap();
+        let child = accumulate(
+            &renamed(&without_records[..6], "child"),
+            PageOrder::Ascending,
+            100,
+            "ses-child",
+        )
+        .unwrap();
+        let evidence = ForkEvidence {
+            source_session_id: "ses-parent".into(),
+            child_session_id: "ses-child".into(),
+            before_id: "m3-user".into(),
+        };
+        assert_eq!(
+            verify_child_prefix(&with, &cut, &child, &evidence)
+                .unwrap_err()
+                .code(),
+            "child_mismatch"
         );
     }
 }
