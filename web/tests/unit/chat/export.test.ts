@@ -1,8 +1,194 @@
-import { describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { answerToMarkdown } from "#lib/export/markdown.js";
 import { deliverImage, type Delivery } from "#lib/export/deliver.js";
 import { renderAnswerPages } from "#lib/export/image.js";
 import { BlockModel } from "#lib/stores/blocks.js";
+
+// Снимок каждого узла, ушедшего в html-to-image: текст, атрибуты и живые
+// свойства полей ввода — ни один канал не должен донести несохранённое.
+const imageCapture = vi.hoisted(() => ({
+  snapshots: [] as string[],
+  onCall: null as (() => void) | null,
+}));
+
+vi.mock("html-to-image", () => ({
+  toBlob: vi.fn(async (node: HTMLElement) => {
+    const parts: string[] = [];
+    const walk = (current: Node): void => {
+      if (current.nodeType === Node.TEXT_NODE) {
+        parts.push(current.textContent ?? "");
+        return;
+      }
+      if (current.nodeType === Node.ELEMENT_NODE) {
+        const element = current as HTMLElement;
+        parts.push(`<${element.tagName.toLowerCase()}`);
+        for (const attr of Array.from(element.attributes)) {
+          parts.push(`${attr.name}=${attr.value}`);
+        }
+        if (
+          element instanceof HTMLInputElement ||
+          element instanceof HTMLTextAreaElement ||
+          element instanceof HTMLSelectElement
+        ) {
+          parts.push(`value=${element.value} checked=${String((element as HTMLInputElement).checked)}`);
+        }
+        parts.push(">");
+      }
+      current.childNodes.forEach(walk);
+    };
+    walk(node);
+    imageCapture.snapshots.push(parts.join(" "));
+    imageCapture.onCall?.();
+    return new Blob(["png"], { type: "image/png" });
+  }),
+}));
+
+const SENTINEL = "НЕОТПРАВЛЕННЫЙ-СЕНТИНЕЛ-115";
+const SENTINEL_LATE = "ПОЗДНЯЯ-МУТАЦИЯ-СЕНТИНЕЛ-115";
+
+const DIL_SOURCE = [
+  "Обычный текст до карточки.",
+  "",
+  '{@body const [choice, setChoice] = DIL.useState("a", { key: "choice" })}',
+  '{@body const [note, setNote] = DIL.useState("исходная заметка", { key: "note" })}',
+  "<box gap={2}>",
+  "  <title>Сравнение</title>",
+  "  <radio-group value={choice} onChange={setChoice}>",
+  '    <radio value="a">Локально</radio>',
+  '    <radio value="b">На сервере</radio>',
+  "  </radio-group>",
+  '  {#if choice === "a"}',
+  "    <text>Данные остаются на устройстве.</text>",
+  "  {:else}",
+  "    <text>Данные уходят на сервер.</text>",
+  "  {/if}",
+  '  <textarea value={note} placeholder="Заметка" rows={3} />',
+  '  <button onClick={() => GenUI.issueNewTurn(`Выбрано: ${choice}`)}>В черновик</button>',
+  "</box>",
+  "",
+  "Текст между карточками.",
+  "",
+  "<box><title>Вторая карточка</title><text>Вторая часть ответа</text></box>",
+  "",
+  "Обычный текст после карточки.",
+].join("\n");
+
+function dilBlock(id: string, source: string): BlockModel {
+  const block = new BlockModel(id, "text");
+  block.body = source;
+  block.text = source;
+  block.parentId = null;
+  block.state = "final";
+  block.mainAssistantText = true;
+  return block;
+}
+
+// Живой DOM в точности как будущая форма #97: несохранённые правки лежат в
+// свойствах полей, атрибутах, выбранной ветке условия и открытом исходнике.
+function liveDilAnswer(blockId: string): HTMLDivElement {
+  const root = document.createElement("div");
+  root.className = "text prose dil-answer";
+  root.dataset.block = blockId;
+  root.dataset.dilDocument = "final";
+
+  const before = document.createElement("p");
+  before.textContent = "Обычный текст до карточки.";
+  root.appendChild(before);
+
+  const part = document.createElement("div");
+  part.className = "dil-part";
+  part.dataset.draft = SENTINEL;
+
+  const figure = document.createElement("figure");
+  figure.className = "dil-card";
+  figure.dataset.dil = "card";
+  figure.dataset.note = SENTINEL;
+
+  const title = document.createElement("h3");
+  title.textContent = "Сравнение";
+  figure.appendChild(title);
+
+  const group = document.createElement("div");
+  group.className = "radio-group";
+  for (const [label, picked] of [
+    ["Локально", false],
+    ["На сервере", true],
+  ] as const) {
+    const radioLabel = document.createElement("label");
+    radioLabel.className = "radio";
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.disabled = true;
+    input.checked = picked;
+    const span = document.createElement("span");
+    span.textContent = label;
+    radioLabel.append(input, span);
+    group.appendChild(radioLabel);
+  }
+  figure.appendChild(group);
+
+  // Живая форма уже выбрала ветку «b»: в экспорте ей делать нечего.
+  const branch = document.createElement("span");
+  branch.className = "text";
+  branch.textContent = "Данные уходят на сервер.";
+  figure.appendChild(branch);
+
+  const area = document.createElement("textarea");
+  area.className = "preview-area";
+  area.value = SENTINEL;
+  area.setAttribute("placeholder", SENTINEL);
+  area.dataset.value = SENTINEL;
+  area.textContent = SENTINEL;
+  figure.appendChild(area);
+
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = `В черновик ${SENTINEL}`;
+  figure.appendChild(button);
+
+  part.appendChild(figure);
+
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "dil-source-toggle";
+  toggle.textContent = "Исходник";
+  part.appendChild(toggle);
+
+  const sourcePre = document.createElement("pre");
+  sourcePre.className = "dil-source";
+  sourcePre.dataset.dil = "source";
+  sourcePre.textContent = DIL_SOURCE;
+  part.appendChild(sourcePre);
+
+  const secondPart = document.createElement("div");
+  secondPart.className = "dil-part";
+  const secondFigure = document.createElement("figure");
+  secondFigure.className = "dil-card";
+  const secondTitle = document.createElement("h3");
+  secondTitle.textContent = "Вторая карточка";
+  const secondText = document.createElement("span");
+  secondText.textContent = "Вторая часть ответа";
+  secondFigure.append(secondTitle, secondText);
+  secondPart.appendChild(secondFigure);
+
+  const between = document.createElement("p");
+  between.textContent = "Текст между карточками.";
+  const after = document.createElement("p");
+  after.textContent = "Обычный текст после карточки.";
+
+  root.append(part, between, secondPart, after);
+  return root;
+}
+
+function exportedText(): string {
+  return imageCapture.snapshots.join("\n---PAGE---\n");
+}
+
+beforeEach(() => {
+  imageCapture.snapshots.length = 0;
+  imageCapture.onCall = null;
+  document.body.replaceChildren();
+});
 
 describe("export", () => {
   test("answer_to_markdown_exports_main_text_blocks_and_one_line_tool_summaries_in_order", () => {
@@ -118,5 +304,195 @@ describe("export", () => {
     const pages = await renderAnswerPages(container, { pageMaxPx: 150 });
     expect(pages.length).toBeGreaterThan(1);
     document.body.removeChild(container);
+  });
+
+  test("image_export_rebuilds_dil_from_original_source_without_unsent_form_data", async () => {
+    const block = dilBlock("dil-1", DIL_SOURCE);
+    const article = document.createElement("article");
+    article.className = "card";
+
+    const plain = document.createElement("div");
+    plain.dataset.block = "plain-1";
+    plain.style.height = "100px";
+    plain.textContent = "Обычный блок ответа";
+    article.appendChild(plain);
+
+    const live = liveDilAnswer("dil-1");
+    live.style.height = "100px";
+    article.appendChild(live);
+    document.body.appendChild(article);
+
+    const submissions: string[] = [];
+    article.addEventListener("submit", () => submissions.push("submit"));
+
+    await renderAnswerPages(article, { pageMaxPx: 150, blocks: [block] });
+
+    const exported = exportedText();
+    // Ни текста полей, ни атрибутов, ни живой ветки условия, ни открытого исходника.
+    expect(exported).not.toContain(SENTINEL);
+    expect(exported).not.toContain("Данные уходят на сервер.");
+    expect(exported).not.toContain("dil-source");
+    // Исходные данные сохранены: проза вокруг, значения по умолчанию обеих карточек.
+    expect(exported).toContain("Обычный блок ответа");
+    expect(exported).toContain("Обычный текст до карточки.");
+    expect(exported).toContain("Сравнение");
+    expect(exported).toContain("Локально");
+    expect(exported).toContain("На сервере");
+    expect(exported).toContain("Данные остаются на устройстве.");
+    expect(exported).toContain("исходная заметка");
+    expect(exported).toContain("Текст между карточками.");
+    expect(exported).toContain("Вторая карточка");
+    expect(exported).toContain("Вторая часть ответа");
+    expect(exported).toContain("Обычный текст после карточки.");
+    expect(exported).toContain('data-block=dil-1');
+    // Экспорт ничего не отправлял и живую форму не тронул.
+    expect(submissions).toEqual([]);
+    const liveArea = live.querySelector("textarea");
+    expect(liveArea?.value).toBe(SENTINEL);
+    expect(live.textContent).toContain("Данные уходят на сервер.");
+
+    // Markdown и раньше брался из исходного текста блока: сентинела там нет.
+    const markdown = answerToMarkdown([block]);
+    expect(markdown).not.toContain(SENTINEL);
+    expect(markdown).toContain("Данные остаются на устройстве.");
+    expect(markdown).toContain("Данные уходят на сервер.");
+  });
+
+  test("image_export_snapshots_all_pages_before_later_live_mutations", async () => {
+    const block = dilBlock("dil-1", DIL_SOURCE);
+    const article = document.createElement("article");
+    article.className = "card";
+    const live = liveDilAnswer("dil-1");
+    // Две страницы: каждая дочерняя часть — на своей.
+    for (const label of ["Первая страница", "Вторая страница"]) {
+      const section = document.createElement("div");
+      section.style.height = "100px";
+      section.textContent = label;
+      article.appendChild(section);
+    }
+    const liveSection = document.createElement("div");
+    liveSection.style.height = "100px";
+    liveSection.appendChild(live);
+    article.appendChild(liveSection);
+    document.body.appendChild(article);
+
+    // Пока печатается первая страница, живая форма успевает измениться.
+    imageCapture.onCall = () => {
+      const area = live.querySelector("textarea");
+      if (area) area.value = SENTINEL_LATE;
+      const branch = live.querySelector(".dil-part .text");
+      if (branch) branch.textContent = SENTINEL_LATE;
+    };
+
+    await renderAnswerPages(article, { pageMaxPx: 150, blocks: [block] });
+
+    expect(imageCapture.snapshots.length).toBeGreaterThan(1);
+    const exported = exportedText();
+    expect(exported).not.toContain(SENTINEL);
+    expect(exported).not.toContain(SENTINEL_LATE);
+    expect(exported).toContain("Данные остаются на устройстве.");
+  });
+
+  test("image_export_fails_closed_when_no_matching_original_source", async () => {
+    const article = document.createElement("article");
+    article.className = "card";
+    const live = liveDilAnswer("ghost-1");
+    live.style.height = "100px";
+    article.appendChild(live);
+    document.body.appendChild(article);
+
+    // Источника блока нет среди переданных: живой DOM целиком использовать нельзя.
+    await renderAnswerPages(article, { blocks: [] });
+
+    const exported = exportedText();
+    expect(exported).not.toContain(SENTINEL);
+    expect(exported).not.toContain("Данные уходят на сервер.");
+    expect(exported).not.toContain("Сравнение");
+    expect(exported).toContain("data-block=ghost-1");
+    expect(exported).toContain("недоступна в экспорте");
+  });
+
+  test("image_export_fails_closed_when_stored_source_is_not_the_live_dil_block", async () => {
+    const block = dilBlock("dil-1", "Совсем другой сохранённый текст без карточки.");
+    const article = document.createElement("article");
+    article.className = "card";
+    const live = liveDilAnswer("dil-1");
+    live.style.height = "100px";
+    article.appendChild(live);
+    document.body.appendChild(article);
+
+    await renderAnswerPages(article, { blocks: [block] });
+
+    const exported = exportedText();
+    expect(exported).not.toContain(SENTINEL);
+    expect(exported).not.toContain("Данные уходят на сервер.");
+    expect(exported).toContain("data-block=dil-1");
+    expect(exported).toContain("недоступна в экспорте");
+  });
+
+  test("image_export_keeps_rejected_dil_source_as_static_text", async () => {
+    const source = "<box><text>Буквально</text><script>alert(1)</script></box>";
+    const block = dilBlock("dil-literal", source);
+    const article = document.createElement("article");
+    article.className = "card";
+    const live = document.createElement("div");
+    live.className = "text prose dil-answer";
+    live.dataset.block = "dil-literal";
+    live.dataset.dilDocument = "final";
+    live.style.height = "100px";
+    const pre = document.createElement("pre");
+    pre.className = "dil-literal";
+    pre.dataset.dil = "literal";
+    pre.textContent = `${source} ${SENTINEL}`;
+    live.appendChild(pre);
+    article.appendChild(live);
+    document.body.appendChild(article);
+
+    await renderAnswerPages(article, { blocks: [block] });
+
+    const exported = exportedText();
+    expect(exported).not.toContain(SENTINEL);
+    expect(exported).toContain("Буквально");
+    expect(exported).toContain("data-block=dil-literal");
+  });
+
+  test("image_export_protects_dil_document_passed_as_root_itself", async () => {
+    const block = dilBlock("dil-1", DIL_SOURCE);
+    const live = liveDilAnswer("dil-1");
+    for (const child of Array.from(live.children)) {
+      (child as HTMLElement).style.height = "100px";
+    }
+    document.body.appendChild(live);
+
+    await renderAnswerPages(live, { blocks: [block] });
+
+    const exported = exportedText();
+    expect(exported).not.toContain(SENTINEL);
+    expect(exported).not.toContain("Данные уходят на сервер.");
+    expect(exported).toContain("data-block=dil-1");
+    expect(exported).toContain("Данные остаются на устройстве.");
+  });
+
+  test("image_export_from_virtualized_fallback_uses_only_stored_text", async () => {
+    const block = dilBlock("dil-1", DIL_SOURCE);
+    // Путь виртуализированной ленты: карточки в DOM нет, ExportActions
+    // собирает временный узел из сохранённого текста блоков.
+    const target = document.createElement("div");
+    for (const item of [block]) {
+      const div = document.createElement("div");
+      div.className = "export-block";
+      div.style.height = "100px";
+      div.dataset.block = item.id;
+      div.textContent = item.text || item.summary || "";
+      target.appendChild(div);
+    }
+    document.body.appendChild(target);
+
+    await renderAnswerPages(target, { blocks: [block] });
+
+    const exported = exportedText();
+    expect(exported).not.toContain(SENTINEL);
+    expect(exported).toContain("Данные остаются на устройстве.");
+    expect(exported).toContain("Вторая карточка");
   });
 });

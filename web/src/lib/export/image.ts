@@ -1,14 +1,20 @@
+import type { BlockModel } from '#lib/stores/blocks.js';
+import { sanitizeDilExportClone } from '#lib/export/dil.js';
+
 export async function renderAnswerPages(
 	root: HTMLElement,
-	opts?: { pageMaxPx?: number }
+	opts?: { pageMaxPx?: number; blocks?: readonly BlockModel[] }
 ): Promise<Blob[]> {
+	const sourceBlocks = opts?.blocks ?? [];
 	const pageMaxPx = opts?.pageMaxPx ?? 8192;
 	const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
 	const pixelRatio = Math.min(2, dpr);
 	const maxCssPx = Math.floor(pageMaxPx / pixelRatio);
 
 	const children = Array.from(root.children) as HTMLElement[];
-	const blocks = children.length > 0 ? children : [root];
+	// Корень сам является документом DIL: резать его по детям нельзя — клон
+	// ребёнка (.dil-part) потерял бы связь с сохранённым источником блока.
+	const blocks = root.hasAttribute('data-dil-document') ? [root] : children.length > 0 ? children : [root];
 
 	const pagesBlocks: HTMLElement[][] = [];
 	let currentPage: HTMLElement[] = [];
@@ -40,9 +46,11 @@ export async function renderAnswerPages(
 		backgroundColor = style.getPropertyValue('--surface').trim() || backgroundColor;
 	}
 
-	const blobs: Blob[] = [];
-
-	for (const pageItems of pagesBlocks) {
+	// Все страницы материализуются до первого ожидания: клон снимается с
+	// живого DOM один раз, а DIL внутри заменяется статичной проекцией из
+	// сохранённого источника ещё до присоединения к экспортному дереву.
+	// Дальнейшие правки живой формы не просочатся в последующие страницы.
+	const containers = pagesBlocks.map((pageItems) => {
 		const container = document.createElement('div');
 		container.className = 'answer-card export-card';
 		container.style.position = 'fixed';
@@ -57,13 +65,19 @@ export async function renderAnswerPages(
 
 		for (const item of pageItems) {
 			const clone = item.cloneNode(true) as HTMLElement;
-			const details = clone.querySelectorAll('details');
+			const sanitized = sanitizeDilExportClone(clone, sourceBlocks);
+			const details = sanitized.querySelectorAll('details');
 			details.forEach((d) => d.removeAttribute('open'));
-			const buttons = clone.querySelectorAll('button, [data-theme-toggle]');
+			const buttons = sanitized.querySelectorAll('button, [data-theme-toggle]');
 			buttons.forEach((b) => b.remove());
-			container.appendChild(clone);
+			container.appendChild(sanitized);
 		}
+		return container;
+	});
 
+	const blobs: Blob[] = [];
+
+	for (const container of containers) {
 		document.body.appendChild(container);
 
 		try {

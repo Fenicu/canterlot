@@ -100,7 +100,9 @@
 				document.body.appendChild(target);
 			}
 
-			const pages = await renderAnswerPages(target);
+			// Блоки нужны экспорту картинки как источник статичной проекции DIL:
+			// живой DOM с несохранённой формой в файл попадать не должен.
+			const pages = await renderAnswerPages(target, { blocks });
 			if (createdTemp && target.parentNode) {
 				target.parentNode.removeChild(target);
 			}
