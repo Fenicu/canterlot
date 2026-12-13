@@ -130,7 +130,7 @@ pub fn subscription_eligibility(input: &Metadata<'_>) -> Eligibility {
     }
 }
 
-fn object<'a>(value: &'a Value) -> Result<&'a serde_json::Map<String, Value>, Rejection> {
+fn object(value: &Value) -> Result<&serde_json::Map<String, Value>, Rejection> {
     value.as_object().ok_or(Rejection::MalformedMetadata)
 }
 
@@ -311,13 +311,13 @@ fn check_rate_limits(
         Some(snapshot) => object(snapshot)?,
     };
     check_snapshot(snapshot, plan)?;
-    if let Some(by_id) = read.get("rateLimitsByLimitId") {
-        if !by_id.is_null() {
-            let by_id = object(by_id)?;
-            match by_id.get("codex") {
-                None | Some(Value::Null) => return Err(Rejection::NonCodexLimit),
-                Some(snapshot) => check_snapshot(object(snapshot)?, plan)?,
-            }
+    if let Some(by_id) = read.get("rateLimitsByLimitId")
+        && !by_id.is_null()
+    {
+        let by_id = object(by_id)?;
+        match by_id.get("codex") {
+            None | Some(Value::Null) => return Err(Rejection::NonCodexLimit),
+            Some(snapshot) => check_snapshot(object(snapshot)?, plan)?,
         }
     }
     Ok(())
