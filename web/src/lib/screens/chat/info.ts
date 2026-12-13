@@ -10,7 +10,8 @@ export interface InfoModel {
   /** Деньги по моделям хода; источник — «по данным CLI» или «по таблице цен». */
   costs: { model: string; money: string; source: string | null }[];
   duration: string | null;
-  context: { used: number; window: number } | null;
+  /** Окно неизвестно — только занятые токены, без выдуманного знаменателя. */
+  context: { used: number; window: number | null } | null;
   limit: { text: string; note: string | null } | null;
   /** Строки скорости по моделям; модель называется, только если их несколько. */
   speed: string[];
@@ -53,12 +54,17 @@ export function summarizeRun(
   const duration =
     info.duration_ms != null ? formatDuration(info.duration_ms) : null;
 
-  const context = info.context
-    ? {
-        used: info.context.tokens,
-        window: info.context.window_tokens ?? 200000,
-      }
-    : null;
+  // Старые ходы приходят с нулевыми счётчиками: расход не показан вовсе, а не «0 из 0».
+  const used = info.context?.tokens;
+  const windowTokens = info.context?.window_tokens;
+  const context =
+    typeof used === "number" && used > 0
+      ? {
+          used,
+          window:
+            typeof windowTokens === "number" && windowTokens > 0 ? windowTokens : null,
+        }
+      : null;
 
   let limit: { text: string; note: string | null } | null = null;
   if (info.limit) {

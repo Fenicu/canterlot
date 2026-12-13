@@ -438,6 +438,10 @@ export class ChatStore {
   jobs = $state<SessionJobs | null>(null);
   /** Последний известный расход контекста; `null` — данных нет, индикатор скрыт. */
   context = $state<{ tokens: number; window: number | null } | null>(null);
+  /** Исполнение, которому принадлежит контекст (или для которого он уже очищен); чужой замер его не воскрешает. */
+  #contextExecution: string | null = null;
+  /** Контекст пришёл снимком без живого исполнения (остановленный разговор): чьё исполнение — неизвестно. */
+  #contextUnattributed = false;
   settings = $state<{
     effective: unknown;
     pending: unknown;
@@ -740,6 +744,8 @@ export class ChatStore {
     this.execution = null;
     this.activity = null;
     this.context = null;
+    this.#contextExecution = null;
+    this.#contextUnattributed = false;
     this.scheduled = [];
     this.alarms = [];
     this.nudge = null;
@@ -1301,17 +1307,27 @@ export class ChatStore {
         return;
       case "context_changed":
         if (event.kind === "context_changed") {
-          const tokens = event.payload.tokens;
-          this.context =
-            typeof tokens === "number"
-              ? {
-                  tokens,
-                  window:
-                    typeof event.payload.window_tokens === "number"
-                      ? event.payload.window_tokens
-                      : null,
-                }
-              : null;
+          const owner = typeof event.execution_id === "string" ? event.execution_id : null;
+          const current =
+            typeof this.execution?.execution_id === "string"
+              ? this.execution.execution_id
+              : this.#contextExecution;
+          // Поздний замер прежнего исполнения не воскрешает его контекст под новым.
+          if (owner === null || current === null || owner === current) {
+            const tokens = event.payload.tokens;
+            this.context =
+              typeof tokens === "number"
+                ? {
+                    tokens,
+                    window:
+                      typeof event.payload.window_tokens === "number"
+                        ? event.payload.window_tokens
+                        : null,
+                  }
+                : null;
+            this.#contextExecution = owner ?? current;
+            if (this.#contextExecution !== null) this.#contextUnattributed = false;
+          }
         }
         return;
       case "compaction_finished":
@@ -1388,16 +1404,33 @@ export class ChatStore {
         return;
       case "execution_state_changed":
         if (event.kind === "execution_state_changed") {
-          this.execution = {
-            ...this.execution,
-            ...event.payload,
-            execution_id: event.execution_id ?? this.execution?.execution_id,
-          };
-          // Исполнение кончилось: просьба о сжатии уже не исполнится.
-          if (!executionLive(this.execution)) this.#settleCompactRequest();
-          // Исход «Стоп» и «Продолжить» виден в потоке: потерянный ответ повторять незачем.
-          intents.forget(`stop:${this.id}:`);
-          intents.forget(`resume:${this.id}:`);
+          const incoming = typeof event.execution_id === "string" ? event.execution_id : null;
+          const incomingGeneration = typeof event.payload.generation === "number" ? event.payload.generation : null;
+          const currentGeneration = typeof this.execution?.generation === "number" ? this.execution.generation : null;
+          // Запоздавшая смена состояния старого исполнения не откатывает новое.
+          if (incomingGeneration === null || currentGeneration === null || incomingGeneration >= currentGeneration) {
+            if (incoming !== null) {
+              // Контекст прежнего исполнения под новым не показываем; тот же номер — прежний замер жив.
+              const belongs =
+                this.#contextExecution ??
+                (typeof this.execution?.execution_id === "string" ? this.execution.execution_id : null);
+              // Безымянный контекст снимка остановленного разговора новому исполнению не принадлежит.
+              if ((belongs !== null && belongs !== incoming) || (this.#contextUnattributed && this.#contextExecution !== incoming))
+                this.context = null;
+              this.#contextExecution = incoming;
+              this.#contextUnattributed = false;
+            }
+            this.execution = {
+              ...this.execution,
+              ...event.payload,
+              execution_id: event.execution_id ?? this.execution?.execution_id,
+            };
+            // Исполнение кончилось: просьба о сжатии уже не исполнится.
+            if (!executionLive(this.execution)) this.#settleCompactRequest();
+            // Исход «Стоп» и «Продолжить» виден в потоке: потерянный ответ повторять незачем.
+            intents.forget(`stop:${this.id}:`);
+            intents.forget(`resume:${this.id}:`);
+          }
         }
         return;
       case "conversation_settings_changed":
@@ -2030,6 +2063,11 @@ export class ChatStore {
     this.#epoch += 1;
     this.#held = [];
     this.#lost = false;
+    const prevExecution = this.execution;
+    const prevExecutionId = typeof prevExecution?.execution_id === "string" ? prevExecution.execution_id : null;
+    const prevGeneration = typeof prevExecution?.generation === "number" ? prevExecution.generation : null;
+    const prevContextExecution = this.#contextExecution;
+    const prevContextUnattributed = this.#contextUnattributed;
     if (data.detail) {
       this.detail = data.detail;
       this.turnRecorded = data.detail.turn_recorded === true;
@@ -2095,10 +2133,41 @@ export class ChatStore {
     if (data.background) this.background.ingestSnapshot(data.background);
     if (data.jobs !== undefined) this.jobs = data.jobs ?? null;
     if (data.routine_reports) this.routineReports.ingestSnapshot(data.routine_reports);
-    if (data.context !== undefined)
-      this.context = data.context
-        ? { tokens: data.context.tokens, window: data.context.window_tokens ?? null }
-        : null;
+    {
+      const snapExecution = data.detail?.execution as ChatExecution | null | undefined;
+      const snapId = typeof snapExecution?.execution_id === "string" ? snapExecution.execution_id : null;
+      const snapGeneration = typeof snapExecution?.generation === "number" ? snapExecution.generation : null;
+      // Снимок старше уже известного исполнения (гонка загрузки): свежий контекст он не затирает.
+      const stale =
+        snapId !== null &&
+        prevExecutionId !== null &&
+        snapId !== prevExecutionId &&
+        snapGeneration !== null &&
+        prevGeneration !== null &&
+        snapGeneration < prevGeneration;
+      if (stale) {
+        this.execution = prevExecution;
+      } else if (data.context !== undefined) {
+        this.context = data.context
+          ? { tokens: data.context.tokens, window: data.context.window_tokens ?? null }
+          : null;
+        if (snapId !== null) {
+          this.#contextExecution = snapId;
+          this.#contextUnattributed = false;
+        } else if (data.detail) {
+          // Живого исполнения нет: замер принадлежит законченному, какому именно — снимок не говорит.
+          this.#contextExecution = null;
+          this.#contextUnattributed = this.context !== null;
+        }
+      } else if (data.detail && snapId !== null) {
+        // Поля контекста нет, а исполнение в снимке уже новое: прежний замер не его.
+        const belongs = prevContextExecution ?? prevExecutionId;
+        if ((belongs !== null && belongs !== snapId) || (prevContextUnattributed && this.context !== null))
+          this.context = null;
+        this.#contextExecution = snapId;
+        this.#contextUnattributed = false;
+      }
+    }
     if (data.history)
       this.timeline.hasOlder = Boolean(data.history.next_before);
     this.#takeRunCosts(data.history?.runs);

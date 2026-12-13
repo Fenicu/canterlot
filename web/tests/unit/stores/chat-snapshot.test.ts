@@ -152,6 +152,115 @@ describe("снимок тёплого чата", () => {
   });
 });
 
+describe("контекст и смена исполнения", () => {
+  const exec = (id: string, generation: number, state = "running") => ({ execution: { execution_id: id, generation, state } });
+  const stateChanged = (id: string, generation: number, seq: string, state = "running") =>
+    ev("execution_state_changed", { state, generation, outcome: null }, seq, id);
+  const contextChanged = (id: string | null, tokens: number | null, seq: string) =>
+    ev("context_changed", { tokens, window_tokens: 1000 }, seq, id);
+  const snap = (chat: ChatStore, id: string, generation: number, tokens: number | null) =>
+    snapshot(chat, {
+      detail: exec(id, generation),
+      context: tokens === null ? null : { tokens, window_tokens: 1000 },
+    });
+
+  it("смена состояния того же исполнения сохраняет последний контекст", () => {
+    const chat = chatOf();
+    snap(chat, "e1", 1, 100);
+    apply(chat, stateChanged("e1", 1, "2", "stopping"));
+    expect(chat.context).toEqual({ tokens: 100, window: 1000 });
+    apply(chat, contextChanged("e1", 200, "3"));
+    apply(chat, stateChanged("e1", 1, "4", "running"));
+    expect(chat.context).toEqual({ tokens: 200, window: 1000 });
+  });
+
+  it("новое исполнение убирает контекст прежнего, свежий замер остаётся, поздний чужой его не воскрешает", () => {
+    const chat = chatOf();
+    snap(chat, "e1", 1, 100);
+    apply(chat, stateChanged("e2", 2, "2", "created"));
+    expect(chat.context).toBeNull();
+    apply(chat, contextChanged("e2", 50, "3"));
+    expect(chat.context).toEqual({ tokens: 50, window: 1000 });
+    // Поздний факт прежнего исполнения и его запоздавшая смена состояния.
+    apply(chat, contextChanged("e1", 999, "4"));
+    expect(chat.context).toEqual({ tokens: 50, window: 1000 });
+    apply(chat, stateChanged("e1", 1, "5", "stopped"));
+    expect(chat.context).toEqual({ tokens: 50, window: 1000 });
+    expect(chat.execution?.execution_id).toBe("e2");
+  });
+
+  it("снимок нового исполнения без поля контекста убирает контекст прежнего", () => {
+    const chat = chatOf();
+    snap(chat, "e1", 1, 100);
+    snapshot(chat, { detail: exec("e2", 2, "created") });
+    expect(chat.context).toBeNull();
+    apply(chat, contextChanged("e1", 999, "2"));
+    expect(chat.context).toBeNull();
+    apply(chat, contextChanged("e2", 40, "3"));
+    expect(chat.context).toEqual({ tokens: 40, window: 1000 });
+  });
+
+  it("снимок нового исполнения с пустым контекстом убирает прежний и не даёт позднему ожить", () => {
+    const chat = chatOf();
+    snap(chat, "e1", 1, 100);
+    snap(chat, "e2", 2, null);
+    expect(chat.context).toBeNull();
+    apply(chat, contextChanged("e1", 999, "2"));
+    expect(chat.context).toBeNull();
+  });
+
+  it("устаревший снимок прежнего исполнения не затирает свежий контекст нового", () => {
+    const chat = chatOf();
+    snap(chat, "e1", 1, 100);
+    apply(chat, stateChanged("e2", 2, "2", "created"), contextChanged("e2", 50, "3"));
+    snap(chat, "e1", 1, 999);
+    expect(chat.context).toEqual({ tokens: 50, window: 1000 });
+  });
+
+  it("загруженный остановленный разговор: контекст без живого исполнения убирает следующий запуск", () => {
+    const chat = chatOf();
+    // Хаб не кладёт остановленное исполнение в detail.execution, а его контекст отдаёт снимок.
+    snapshot(chat, { detail: { execution: null }, context: { tokens: 100, window_tokens: 1000 } });
+    expect(chat.context).toEqual({ tokens: 100, window: 1000 });
+    apply(chat, stateChanged("e2", 2, "2", "created"));
+    expect(chat.context).toBeNull();
+    apply(chat, contextChanged("e2", 50, "3"), stateChanged("e2", 2, "4", "stopping"));
+    expect(chat.context).toEqual({ tokens: 50, window: 1000 });
+  });
+
+  it("свежий замер нового исполнения до события состояния не сносится им", () => {
+    const chat = chatOf();
+    snapshot(chat, { detail: { execution: null }, context: { tokens: 100, window_tokens: 1000 } });
+    apply(chat, contextChanged("e2", 50, "2"));
+    apply(chat, stateChanged("e2", 2, "3", "running"));
+    expect(chat.context).toEqual({ tokens: 50, window: 1000 });
+  });
+
+  it("снимок нового исполнения без поля контекста убирает контекст остановленного", () => {
+    const chat = chatOf();
+    snapshot(chat, { detail: { execution: null }, context: { tokens: 100, window_tokens: 1000 } });
+    snapshot(chat, { detail: exec("e2", 2, "created") });
+    expect(chat.context).toBeNull();
+    apply(chat, contextChanged("e1", 999, "2"));
+    expect(chat.context).toBeNull();
+  });
+
+  it("смена модели сама по себе контекст не убирает: это может быть только разрешение псевдонима", () => {
+    const chat = chatOf();
+    snap(chat, "e1", 1, 100);
+    apply(
+      chat,
+      ev(
+        "session_model_changed",
+        { id: "m1", previous: "claude-opus-5-5", resolved: "claude-opus-5-6", direction: "unknown" },
+        "2",
+        "e1",
+      ),
+    );
+    expect(chat.context).toEqual({ tokens: 100, window: 1000 });
+  });
+});
+
 describe("прерывание хода и открытые запросы", () => {
   const request = (id: string, kind: string) => ({ id, conversation_id: CONV, kind, state: "open", request_payload: {} });
   const states = (chat: ChatStore): Record<string, string> =>
