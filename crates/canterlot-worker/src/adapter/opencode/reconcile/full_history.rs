@@ -375,19 +375,21 @@ mod tests {
     }
 
     fn page_body(data: &[Value], next: Option<&str>) -> String {
-        match next {
-            Some(next) => json!({"data": data, "cursor": {"next": next}}).to_string(),
-            None => json!({"data": data}).to_string(),
+        if data.is_empty() {
+            // Терминатор по протоколу 2.4.6: пустая страница и оба значения null.
+            json!({"data": [], "cursor": {"previous": null, "next": null}}).to_string()
+        } else {
+            let next = next.expect("nonempty page must carry next");
+            json!({"data": data, "cursor": {"previous": "opaque-previous", "next": next}})
+                .to_string()
         }
     }
 
-    /// Страницы сверху вниз; после полной последней страницы — пустая завершающая.
+    /// Страницы сверху вниз и обязательная завершающая пустая страница.
     fn desc_scripts(records: &[Value], size: usize, cursors: &[&str]) -> Vec<Script> {
         let wire: Vec<Value> = records.iter().rev().cloned().collect();
         let mut chunks: Vec<Vec<Value>> = wire.chunks(size).map(<[Value]>::to_vec).collect();
-        if chunks.is_empty() || chunks.last().is_some_and(|chunk| chunk.len() == size) {
-            chunks.push(Vec::new());
-        }
+        chunks.push(Vec::new());
         assert_eq!(chunks.len(), cursors.len() + 1);
         chunks
             .iter()
@@ -431,7 +433,13 @@ mod tests {
     #[tokio::test]
     async fn desc_pages_beyond_second_idle_with_escaped_cursors_resolve_exact_cut_and_child() {
         let records = three_turns(PARENT);
-        let cursors = ["cu rsor+0/=&?#%one", "cursor-1:~", "cursor-2", "cursor-3"];
+        let cursors = [
+            "cu rsor+0/=&?#%one",
+            "cursor-1:~",
+            "cursor-2",
+            "cursor-3",
+            "cursor-4",
+        ];
         let mock = start_mock(desc_scripts(&records, 2, &cursors)).await;
         // Детская копия пишется вторым сервером ниже; здесь только родитель.
         let http = Http::new(mock.base.clone(), "password".into())
@@ -453,7 +461,7 @@ mod tests {
 
         let requests = mock.requests();
         mock.stop();
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 6);
         for request in &requests {
             assert!(
                 request.starts_with("GET /api/session/ses_parent/message?"),
@@ -495,7 +503,7 @@ mod tests {
             record["id"] = json!(format!("child-{index}"));
             record["sessionID"] = json!(CHILD);
         }
-        let child_mock = start_mock(desc_scripts(&child_records, 100, &[])).await;
+        let child_mock = start_mock(desc_scripts(&child_records, 100, &["c0"])).await;
         let child_http = Http::new(child_mock.base.clone(), "password".into())
             .await
             .unwrap();
@@ -522,8 +530,8 @@ mod tests {
     #[tokio::test]
     async fn stable_read_succeeds_on_identical_scans_and_rejects_changed_second_scan() {
         let records = three_turns(PARENT);
-        let mut scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3"]);
-        scripts.extend(desc_scripts(&records, 2, &["c0", "c1", "c2", "c3"]));
+        let mut scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3", "c4"]);
+        scripts.extend(desc_scripts(&records, 2, &["c0", "c1", "c2", "c3", "c4"]));
         let mock = start_mock(scripts).await;
         let http = Http::new(mock.base.clone(), "password".into())
             .await
@@ -538,13 +546,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(history.records().len(), 9);
-        assert_eq!(mock.requests().len(), 10);
+        assert_eq!(mock.requests().len(), 12);
         mock.stop();
 
         let mut changed = records.clone();
         changed[1]["content"][0]["text"] = json!("changed answer");
-        let mut scripts = desc_scripts(&records, 100, &[]);
-        scripts.extend(desc_scripts(&changed, 100, &[]));
+        let mut scripts = desc_scripts(&records, 100, &["c0"]);
+        scripts.extend(desc_scripts(&changed, 100, &["c0"]));
         let mock = start_mock(scripts).await;
         let http = Http::new(mock.base.clone(), "password".into())
             .await
@@ -588,8 +596,12 @@ mod tests {
         assert_eq!(mock.requests().len(), 2);
         mock.stop();
 
-        // Полная страница без курсора: конец не доказан, частичная история не принимается.
-        let terminal = page_body(&wire[..2], None);
+        // Полная страница без next: конец не доказан, частичная история не принимается.
+        let terminal = json!({
+            "data": wire[..2].to_vec(),
+            "cursor": {"previous": "opaque-previous"},
+        })
+        .to_string();
         let mock = start_mock(vec![Script::Reply(terminal)]).await;
         let http = Http::new(mock.base.clone(), "password".into())
             .await
@@ -684,7 +696,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_and_truncated_bodies_fail_without_partial_history() {
         let records = three_turns(PARENT);
-        let scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3"]);
+        let scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3", "c4"]);
         let mock = start_mock(scripts).await;
         let http = Http::new(mock.base.clone(), "password".into())
             .await
@@ -728,7 +740,7 @@ mod tests {
     #[tokio::test]
     async fn max_pages_one_never_dispatches_second_page() {
         let records = three_turns(PARENT);
-        let scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3"]);
+        let scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3", "c4"]);
         let mock = start_mock(scripts).await;
         let http = Http::new(mock.base.clone(), "password".into())
             .await
@@ -819,7 +831,7 @@ mod tests {
 
     #[tokio::test]
     async fn strict_json_rejects_unpaired_surrogate_but_tail_decode_repairs_it() {
-        let valid = page_body(&three_turns(PARENT), None);
+        let valid = page_body(&three_turns(PARENT), Some("c0"));
         let broken = valid.replacen("\"same text\"", "\"bad \\ud83d text\"", 1);
         assert_ne!(broken, valid);
         // Обычный путь хвоста по-прежнему ремонтирует суррогат; доказательство — нет.
@@ -846,7 +858,7 @@ mod tests {
 
     #[tokio::test]
     async fn redirect_partial_and_content_range_never_prove_history() {
-        let valid = page_body(&three_turns(PARENT), None);
+        let valid = page_body(&three_turns(PARENT), Some("c0"));
         let cases: Vec<(Script, u16)> = vec![
             (
                 Script::Status(
@@ -902,6 +914,243 @@ mod tests {
             assert_eq!(mock.requests().len(), 1, "status {status}");
             mock.stop();
         }
+    }
+
+    /// Снимки `fixtures/opencode-2.4.6`: настоящая проволочная форма 2.4.6.
+    const PARENT_CAPTURE: &str = include_str!("fixtures/opencode-2.4.6/parent.json");
+    const CHILD_CAPTURE: &str = include_str!("fixtures/opencode-2.4.6/child.json");
+
+    struct Scan {
+        name: String,
+        limit: usize,
+        pages: Vec<String>,
+    }
+
+    fn capture_scans(raw: &str) -> (String, Vec<Scan>) {
+        let document: Value = serde_json::from_str(raw).unwrap();
+        let session = document["session_id"].as_str().unwrap().to_owned();
+        let mut scans: Vec<Scan> = document["scans"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, scan)| {
+                assert_eq!(
+                    scan.get("order").and_then(Value::as_str),
+                    Some("desc"),
+                    "{name}"
+                );
+                let pages = scan
+                    .get("pages")
+                    .and_then(Value::as_array)
+                    .unwrap()
+                    .iter()
+                    .map(Value::to_string)
+                    .collect();
+                Scan {
+                    name: name.clone(),
+                    limit: scan.get("limit").and_then(Value::as_u64).unwrap() as usize,
+                    pages,
+                }
+            })
+            .collect();
+        scans.sort_by_key(|scan| scan.limit);
+        (session, scans)
+    }
+
+    fn capture_record_count(scan: &Scan) -> usize {
+        scan.pages
+            .iter()
+            .map(|page| {
+                let page: Value = serde_json::from_str(page).unwrap();
+                page["data"].as_array().unwrap().len()
+            })
+            .sum()
+    }
+
+    /// Запросы обязаны идти ровно по выданным `next`: размер страницы не меняется,
+    /// курсор передаётся непрозрачно и без лишнего кодирования.
+    fn assert_capture_requests(requests: &[String], session: &str, scan: &Scan) {
+        assert_eq!(requests.len(), scan.pages.len(), "{}", scan.name);
+        assert_eq!(
+            requests[0],
+            format!(
+                "GET /api/session/{session}/message?limit={}&order=desc HTTP/1.1",
+                scan.limit
+            ),
+            "{}",
+            scan.name
+        );
+        for (index, page) in scan.pages.iter().enumerate().skip(1) {
+            let earlier: Value = serde_json::from_str(&scan.pages[index - 1]).unwrap();
+            let cursor = earlier["cursor"]["next"].as_str().unwrap();
+            assert!(!cursor.is_empty(), "{} page {index}", scan.name);
+            assert_eq!(
+                requests[index],
+                format!(
+                    "GET /api/session/{session}/message?limit={}&cursor={cursor} HTTP/1.1",
+                    scan.limit
+                ),
+                "{} page {index}",
+                scan.name
+            );
+            assert!(page.contains("\"data\""), "{} page {index}", scan.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn real_v246_capture_reads_same_history_at_every_page_size() {
+        for (label, raw) in [("parent", PARENT_CAPTURE), ("child", CHILD_CAPTURE)] {
+            let (session, scans) = capture_scans(raw);
+            assert_eq!(scans.len(), if label == "parent" { 5 } else { 4 });
+            let mut digests = Vec::new();
+            for scan in &scans {
+                let scripts: Vec<Script> = scan.pages.iter().cloned().map(Script::Reply).collect();
+                let mock = start_mock(scripts).await;
+                let http = Http::new(mock.base.clone(), "password".into())
+                    .await
+                    .unwrap();
+                let history = read_full_history(
+                    &http,
+                    &session,
+                    deadline_from_now(Duration::from_secs(30)),
+                    HistoryBudgets::default(),
+                    scan.limit,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{label} {}: {error}", scan.name));
+                let requests = mock.requests();
+                mock.stop();
+                assert_capture_requests(&requests, &session, scan);
+                assert!(history.settled(), "{label} {}", scan.name);
+                assert_eq!(
+                    history.records().len(),
+                    capture_record_count(scan),
+                    "{label} {}",
+                    scan.name
+                );
+                digests.push(history.digest());
+            }
+            assert!(
+                digests.windows(2).all(|pair| pair[0] == pair[1]),
+                "{label}: {digests:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn real_v246_capture_is_stable_double_read_at_every_page_size() {
+        for (label, raw) in [("parent", PARENT_CAPTURE), ("child", CHILD_CAPTURE)] {
+            let (session, scans) = capture_scans(raw);
+            for scan in &scans {
+                let mut scripts: Vec<Script> =
+                    scan.pages.iter().cloned().map(Script::Reply).collect();
+                scripts.extend(scan.pages.iter().cloned().map(Script::Reply));
+                let mock = start_mock(scripts).await;
+                let http = Http::new(mock.base.clone(), "password".into())
+                    .await
+                    .unwrap();
+                let history = read_stable_full_history(
+                    &http,
+                    &session,
+                    deadline_from_now(Duration::from_secs(30)),
+                    HistoryBudgets::default(),
+                    scan.limit,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{label} {}: {error}", scan.name));
+                let requests = mock.requests();
+                mock.stop();
+                assert_eq!(
+                    requests.len(),
+                    scan.pages.len() * 2,
+                    "{label} {}",
+                    scan.name
+                );
+                assert_eq!(
+                    history.records().len(),
+                    capture_record_count(scan),
+                    "{label} {}",
+                    scan.name
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn real_v246_capture_proves_child_prefix_before_second_identical_turn() {
+        let (parent_session, parent_scans) = capture_scans(PARENT_CAPTURE);
+        let parent_scan = parent_scans.iter().find(|scan| scan.limit == 3).unwrap();
+        let scripts: Vec<Script> = parent_scan
+            .pages
+            .iter()
+            .cloned()
+            .map(Script::Reply)
+            .collect();
+        let mock = start_mock(scripts).await;
+        let http = Http::new(mock.base.clone(), "password".into())
+            .await
+            .unwrap();
+        let parent = read_full_history(
+            &http,
+            &parent_session,
+            deadline_from_now(Duration::from_secs(30)),
+            HistoryBudgets::default(),
+            3,
+        )
+        .await
+        .unwrap();
+        mock.stop();
+
+        // Второй ход повторяет текст первого; границу задаёт команда и точный id.
+        let trusted = TrustedCut {
+            session_id: parent_session.clone(),
+            command_id: "01900000-2210-7000-8000-000000000002".into(),
+            message_id: "msg_01900000221070008000000000000002".into(),
+            user_text_digest: user_text_digest("msg-SAME"),
+        };
+        let cut = super::super::prefix::resolve_settled_cut(&parent, &trusted).unwrap();
+        assert_eq!(cut.prefix_len(), 3);
+
+        let (child_session, child_scans) = capture_scans(CHILD_CAPTURE);
+        let child_scan = child_scans.iter().find(|scan| scan.limit == 2).unwrap();
+        let scripts: Vec<Script> = child_scan
+            .pages
+            .iter()
+            .cloned()
+            .map(Script::Reply)
+            .collect();
+        let mock = start_mock(scripts).await;
+        let http = Http::new(mock.base.clone(), "password".into())
+            .await
+            .unwrap();
+        let child = read_full_history(
+            &http,
+            &child_session,
+            deadline_from_now(Duration::from_secs(30)),
+            HistoryBudgets::default(),
+            2,
+        )
+        .await
+        .unwrap();
+        mock.stop();
+
+        let evidence = ForkEvidence {
+            source_session_id: parent_session,
+            child_session_id: child_session,
+            before_id: cut.cut_id().to_owned(),
+        };
+        let verified = verify_child_prefix(&parent, &cut, &child, &evidence).unwrap();
+        assert_eq!(
+            verified.mapping,
+            vec![
+                (
+                    "msg_01900000221070008000000000000001".to_owned(),
+                    "msg_synth0010".to_owned()
+                ),
+                ("msg_synth0002".to_owned(), "msg_synth0011".to_owned()),
+                ("msg_synth0003".to_owned(), "msg_synth0012".to_owned()),
+            ]
+        );
     }
 
     #[tokio::test]
