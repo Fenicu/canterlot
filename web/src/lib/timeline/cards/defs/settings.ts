@@ -73,10 +73,20 @@ export const settingsRead: CardLogic<SettingsLineData> = {
     if (Array.isArray(answer.settings)) return line(`Настройки: ${kinds(list(answer.settings).length)}`);
     const setting = str(answer.setting);
     if (!setting) return null;
+    // Настройки хаба нет вовсе: ревизия 0 и `null` — не значение, а его отсутствие.
+    if (answer.configured === false) return line(`Настройка ${setting}: не настроена на этом хабе`);
     const revision = num(answer.revision);
     return line(`Настройка ${setting}${revision !== null ? ` · ревизия ${revision}` : ''}`);
   },
   summary: (_call, data) => data.text
+};
+
+/** Почему воркер не рассказал о каталоге: те же причины, что на карточке машины. */
+const CATALOG_REASON: Record<string, string> = {
+  machine_unavailable: 'машина не на связи',
+  capability_missing: 'воркер не умеет настройку',
+  not_configured: 'OpenCode не настроен',
+  catalog_unavailable: 'каталог недоступен'
 };
 
 export const opencodeCatalog: CardLogic<SettingsLineData> = {
@@ -86,9 +96,12 @@ export const opencodeCatalog: CardLogic<SettingsLineData> = {
     if (call.state === 'running' || !call.output) return line('Модели OpenCode');
     const answer = call.answer;
     if (!answer || !str(answer.machine_name)) return null;
+    const machine = str(answer.machine_name);
+    const reason = str(answer.unavailable_reason);
+    if (reason) return line(`Модели OpenCode на ${machine}: ${CATALOG_REASON[reason] ?? CATALOG_REASON.catalog_unavailable}`);
     const count = num(answer.models);
     const models = count === null ? '' : `: ${count} ${fmt.plural(count, ['модель', 'модели', 'моделей'])}`;
-    return line(`Модели OpenCode на ${str(answer.machine_name)}${models}`);
+    return line(`Модели OpenCode на ${machine}${models}`);
   },
   summary: (_call, data) => data.text
 };

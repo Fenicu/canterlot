@@ -168,7 +168,7 @@ describe('send and look-ups', () => {
   });
 
   it('control_tools_say_one_fact', () => {
-    expect(resolveCard(made('mcp__canterlot__session_stop', { session_id: CHILD }, hub({ session_id: CHILD, status: 'stopping', worktree_kept: true }), { session }), NOW)!.line).toBe('Остановила «Карточки ленты»');
+    expect(resolveCard(made('mcp__canterlot__session_stop', { session_id: CHILD }, hub({ session_id: CHILD, status: 'stopping', worktree_kept: true }), { session }), NOW)!.line).toBe('Попросила остановить «Карточки ленты» · копия сохранена');
     expect(resolveCard(made('mcp__canterlot__session_interrupt', { session_id: CHILD }, hub({ status: 'interrupted' }), { session, root: false }), NOW)!.line).toBe('Прерывание хода «Карточки ленты»');
     expect(resolveCard(made('mcp__canterlot__nudge_set', { session_id: CHILD, max_nudges: 2, idle_minutes: 5 }, hub({ rule: {}, state: 'watching' }), { session }), NOW)!.line).toBe('Подталкивание «Карточки ленты» · до 2 раз подряд, после 5 мин тишины');
     expect(resolveCard(made('mcp__canterlot__spawn_cancel', { queue_id: 'q' }, hub({ queue_id: 'q', status: 'cancelled' })), NOW)!.line).toBe('Отменила запуск из очереди');

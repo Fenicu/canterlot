@@ -60,6 +60,30 @@ describe('settings reads', () => {
     expect(unknown.line).toBe('Модели OpenCode на workstation');
   });
 
+  it('an_unavailable_catalog_names_the_reason_instead_of_a_plain_machine_line', () => {
+    const answer = { machine_id: 'm1', machine_name: 'machine-b', revision: 0, providers: [], local: null, models: null };
+    const reasons: [string, string][] = [
+      ['machine_unavailable', 'Модели OpenCode на machine-b: машина не на связи'],
+      ['capability_missing', 'Модели OpenCode на machine-b: воркер не умеет настройку'],
+      ['not_configured', 'Модели OpenCode на machine-b: OpenCode не настроен'],
+      ['catalog_unavailable', 'Модели OpenCode на machine-b: каталог недоступен']
+    ];
+    for (const [reason, line] of reasons) {
+      const resolved = card(made('mcp__canterlot__canterlot_opencode_catalog', {}, hub({ ...answer, unavailable_reason: reason })))!;
+      expect(resolved.line, reason).toBe(line);
+    }
+    const unknown = card(made('canterlot_opencode_catalog', {}, hub({ ...answer, unavailable_reason: 'worker_hung_up' })))!;
+    expect(unknown.line).toBe('Модели OpenCode на machine-b: каталог недоступен');
+  });
+
+  it('a_setting_the_hub_does_not_have_is_not_named_with_a_zero_revision', () => {
+    const answer = { configured: false, hint: 'the cloud is not configured on this hub', revision: 0, setting: 'cloud_budget', value: null };
+    const resolved = card(made('canterlot_settings', { setting: 'cloud_budget' }, hub(answer)))!;
+    expect(resolved.line).toBe('Настройка cloud_budget: не настроена на этом хабе');
+    expect(resolved.line).not.toContain('ревизия');
+    expect(resolved.line).not.toContain('null');
+  });
+
   it('an_unreadable_answer_falls_back', () => {
     expect(card(made('mcp__canterlot__canterlot_routing_policy', {}, 'not json'))).toBeNull();
   });
