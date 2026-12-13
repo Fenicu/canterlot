@@ -4,6 +4,7 @@ import { utf8Length } from "#lib/stores/blocks.js";
 import type { BackgroundFact } from "#lib/stores/background.svelte.js";
 import type { BlockModel } from "#lib/stores/blocks.js";
 import { subagentVerb } from "#lib/stores/delegation.js";
+import { isObject, parseJson, str } from "#lib/timeline/cards/json.js";
 import type { InputUiState } from "#lib/stores/inputs.js";
 
 export const TOOL_PAGE_BYTES = 256 * 1024;
@@ -365,18 +366,55 @@ function mcpServer(raw: string): string {
   return plugin?.[1] ?? raw.replace(/^plugin_/, "");
 }
 
+/**
+ * Служебный статус в сводке вызова: OpenCode при завершении дописывает `, {status}` к готовой
+ * сводке, Pi пишет только `{name}, {status}` и голое `interrupted` у незакрытого вызова.
+ * Набор слов — те, что адаптеры реально дописывают; неизвестный хвост не статус, а текст.
+ */
+const SUMMARY_STATUS = /^(?:completed|failed|declined|interrupted|exit -?\d+)$/;
+const SUMMARY_STATUS_TAIL = /, (?:completed|failed|declined|interrupted|exit -?\d+)$/;
+
 /** Сводка воркера начинается с имени инструмента, а имя MCP несёт служебный префикс: в строке всё это по одному разу. */
-export function toolTitle(block: Pick<BlockModel, "toolName" | "summary">): ToolTitle {
+export function toolTitle(
+  block: Pick<BlockModel, "toolName" | "summary"> & { state?: BlockModel["state"]; text?: string },
+): ToolTitle {
   const raw = block.toolName ?? "";
   const mcp = /^mcp__(.+?)__(.+)$/.exec(raw);
   const name = mcp?.[2] ?? TOOL_NAMES[raw] ?? raw;
   const server = mcp ? mcpServer(mcp[1] ?? "") : "";
   let argument = block.summary ?? "";
   if (raw && argument === raw) argument = "";
-  for (const joint of [": ", ", "])
-    if (raw && argument.startsWith(raw + joint))
-      argument = argument.slice(raw.length + joint.length);
+  else if (raw && argument.startsWith(raw + ": ")) {
+    argument = argument.slice(raw.length + 2);
+    // Идущий вызов статус ещё не получил: хвост вида `, completed` — часть настоящего аргумента.
+    if (block.state !== "streaming") argument = argument.replace(SUMMARY_STATUS_TAIL, "");
+  } else if (raw && argument.startsWith(raw + ", ")) {
+    argument = argument.slice(raw.length + 2);
+    // Pi аргумент в сводку не кладёт: после запятой остаётся только статус, аргумента нет.
+    if (SUMMARY_STATUS.test(argument)) argument = "";
+  } else if (SUMMARY_STATUS.test(argument)) {
+    // Голый статус без имени пишет только Pi; настоящий текст без префикса (Codex) — не JSON и не пуст.
+    const text = block.text?.trim();
+    if (text === "" || text?.startsWith("{")) argument = "";
+  }
   return { name, server: name.includes(server) ? "" : server, argument };
+}
+
+/**
+ * Задача субагента из структурированного входа, когда он завершён и разобран; иначе аргумент
+ * сводки уже без служебного статуса. Описание, само заканчивающееся словом статуса, при этом цело.
+ */
+export function subagentTask(block: BlockModel): string {
+  if (block.state === "final" || block.state === "incomplete") {
+    const parsed = parseJson(block.text);
+    if (isObject(parsed.value)) {
+      const description = str(parsed.value.description).trim();
+      if (description) return description;
+      const prompt = str(parsed.value.prompt).trim();
+      if (prompt) return prompt.split("\n")[0]?.trim() ?? "";
+    }
+  }
+  return toolTitle(block).argument;
 }
 
 /** Отчёт субагента без служебной рамки CLI: она адресована модели, а не владельцу. */
@@ -473,7 +511,7 @@ export function subagentCopy(
           : "stopped";
   const doing = action ? toolTitle(action) : null;
   const object = doing?.argument || doing?.name || "";
-  const task = toolTitle(call).argument;
+  const task = subagentTask(call);
   const verb = subagentVerb(action?.toolName ?? (lead || end.background ? null : call.toolName));
   const line =
     state === "running"
