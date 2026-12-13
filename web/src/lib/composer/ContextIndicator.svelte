@@ -136,6 +136,20 @@
 		min-width: 0;
 		font-size: var(--fs-sm);
 	}
+	/* В покое одна строка: у контейнерной ячейки нет собственной ширины, и колонка `auto`
+	   сжималась в ноль — остаток контекста становился кнопкой в 8 px. Резерв в полторы цели
+	   касания (~5.5 em при `--target` к `--fs-sm` ~3.7 em) даёт «ост. 100%» целиком без лишних
+	   пикселей после текста, а высота кнопки — уже `--target`. */
+	:global(.composer[data-compact-phone]) .cell {
+		min-width: calc(var(--target) * 1.5);
+	}
+	/* На очень узком окне (масштаб 125% от 360 px) «ост.» уже не влезает вместе с полем:
+	   ячейка уступает ширину полю и подпись честно показывает только процент. */
+	@media (max-width: 22rem) {
+		:global(.composer[data-compact-phone]) .cell {
+			min-width: calc(var(--target) * 1.25);
+		}
+	}
 	.ctx {
 		max-width: 100%;
 		display: inline-flex;
@@ -175,7 +189,8 @@
 		text-overflow: ellipsis;
 	}
 	.head, .mid { display: none; }
-	@container (min-width: 6.5em) { .mid { display: inline; } }
+	/* Порог «ост.» меряется по фактической ширине подписи: «ост. 100%» с отступами кнопки — около 5.1 em. */
+	@container (min-width: 5.4em) { .mid { display: inline; } }
 	@container (min-width: 10em) { .head { display: inline; } }
 	@container (min-width: 14.5em) { .track { display: flex; } }
 	/* Пока идёт сжатие, заполнение шкалы сжимается к началу и возвращается в такт строке ленты. */

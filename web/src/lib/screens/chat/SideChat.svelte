@@ -179,7 +179,7 @@
 					}}
 				/>
 			{/each}
-			<Composer {chat} hint="Вопрос в стороне…" />
+			<Composer {chat} hint="Вопрос в стороне…" compactPhone={false} />
 		{/if}
 	</div>
 {/snippet}
