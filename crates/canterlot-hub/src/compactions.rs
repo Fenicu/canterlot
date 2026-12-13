@@ -296,10 +296,10 @@ pub async fn apply_progress(
     Ok(false)
 }
 
-/// Живой образец Claude без окна сохраняет известное окно лишь до доказанной смены
-/// модели самого исполнения. Смена доказана строкой `model_changes` этого исполнения
-/// позже последнего события расхода с окном; разрешение псевдонима само по себе
-/// (событие между исполнениями) окно не трогает — там строка исполнения пуста.
+/// Окно в строке исполнения всегда принадлежит её нынешней модели: доказанная смена
+/// модели гасит расход сразу в `model_resolution::observe`, поэтому сохранению здесь
+/// мешает только чужой харнесс. Историю по событиям не читаем: журнал прорежаем, а
+/// гашение нулевым образцом выглядело бы там старым окном.
 async fn claude_keeps_window(
     conn: &mut PgConnection,
     run: &ExecutionRef,
@@ -309,20 +309,50 @@ async fn claude_keeps_window(
             .bind(run.conversation_id)
             .fetch_optional(&mut *conn)
             .await?;
-    if harness.as_deref() != Some("claude_code") {
-        return Ok(false);
-    }
-    let switched: bool = sqlx::query_scalar(
-        "select exists(select 1 from model_changes where execution_id = $1 \
-         and created_seq > coalesce((select scope_seq from events \
-           where kind = 'context_changed' and execution_id = $1 \
-           and payload->>'window_tokens' is not null \
-           order by scope_seq desc limit 1), -1))",
+    Ok(harness.as_deref() == Some("claude_code"))
+}
+
+/// Доказанная смена модели гасит расход прежней модели целиком. Известного расхода
+/// нет — события тоже нет: клиенту нечего показывать и нечего гасить.
+pub(crate) async fn invalidate_context(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let known: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+        "select context_tokens, context_window_tokens from executions where id = $1",
     )
     .bind(run.execution_id)
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(!switched)
+    let Some((tokens, window)) = known else {
+        return Ok(());
+    };
+    if tokens.is_none() && window.is_none() {
+        return Ok(());
+    }
+    sqlx::query(
+        "update executions set context_tokens = null, \
+         context_window_tokens = null, updated_at = now() where id = $1",
+    )
+    .bind(run.execution_id)
+    .execute(&mut *conn)
+    .await?;
+    events::append(
+        conn,
+        NewEvent {
+            scope: Scope::Conversation {
+                id: run.conversation_id,
+            },
+            kind: "context_changed",
+            conversation_id: Some(run.conversation_id),
+            execution_id: Some(run.execution_id),
+            payload: serde_json::json!({"tokens": null, "window_tokens": null}),
+            correlation_id,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 /// Итог хода — авторитетный расход: зеркалит `runs` в исполнение и сообщает ленте.
