@@ -196,6 +196,16 @@ async fn a_login_pends_completes_and_writes_the_stamp() {
     // Метка входа лежит в раскладке воркера: по ней каталог пойдёт в пробу заново.
     let stamp = root.path().join("opencode").join(auth_cli::STAMP);
     assert!(stamp.exists(), "stamp at {}", stamp.display());
+    let content: Value = serde_json::from_str(
+        fake.boot()["env"]["OPENCODE_CONFIG_CONTENT"]
+            .as_str()
+            .expect("login server carries the suppression layer"),
+    )
+    .unwrap();
+    assert_eq!(
+        content,
+        json!({"plugins": ["-opencode.fork-notice", "-opencode.goal"]})
+    );
 
     let requests = fake.requests();
     let connect =

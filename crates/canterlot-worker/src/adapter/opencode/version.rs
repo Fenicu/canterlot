@@ -28,6 +28,12 @@ pub fn parse_version(output: &str) -> Result<Triple, VersionError> {
     POLICY.parse(output)
 }
 
+/// Плагины, от которых исходят побочные ходы на общей базе, появились в 2.4.1.
+/// На более старых версиях слой `plugins` не добавляется: там проверено другое поведение.
+pub fn suppresses_side_effect_plugins(version: &CliVersion) -> bool {
+    parse_version(version.label()).is_ok_and(|number| number >= (2, 4, 1))
+}
+
 pub async fn check(
     executable: &Path,
     env: &[(OsString, OsString)],

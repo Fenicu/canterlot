@@ -304,11 +304,14 @@ async fn discover_inner(
     )
     .await
     .map_err(DiscoverError::Version)?;
+    let lazy_models =
+        version::parse_version(version.label()).is_ok_and(|number| number >= (2, 4, 1));
     let available = probe_models(
         cfg,
         env,
         &layout.tmp(),
-        version::parse_version(version.label()).is_ok_and(|number| number >= (2, 4, 1)),
+        lazy_models,
+        version::suppresses_side_effect_plugins(&version),
         expect_go,
     )
     .await
@@ -383,10 +386,19 @@ async fn probe_models(
     mut env: Vec<(OsString, OsString)>,
     workdir: &Path,
     lazy_models: bool,
+    suppress_side_effects: bool,
     expect_go: bool,
 ) -> Result<(Vec<catalog::ModelEntry>, Vec<auth::AuthMark>), ()> {
     let password = random_password();
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
+    if suppress_side_effects {
+        // Проба заводит временную сессию и активирует плагины на общей базе: без слоя
+        // `opencode.goal` поставил бы на паузу цель живого сервера владельца.
+        env.push((
+            "OPENCODE_CONFIG_CONTENT".into(),
+            mcp::probe_config_content().into(),
+        ));
+    }
     let mut proc = ServerProcess::spawn_probe(&cfg.executable, workdir, &env)
         .await
         .map_err(drop)?;
@@ -467,11 +479,20 @@ async fn probe_models(
 pub async fn catalog_probe(
     cfg: &OpenCodeConfig,
     data_dir: &Path,
+    version: &str,
 ) -> Option<Vec<crate::machine::slash_catalog::CatalogEntry>> {
     let layout = DataLayout::for_worker(cfg, data_dir);
     let mut env = prepared_env(cfg, &layout, layout.tmp()).await.ok()?;
     let password = format!("opencode-catalog-{}", uuid::Uuid::now_v7());
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
+    if version::parse_version(version).is_ok_and(|number| number >= (2, 4, 1)) {
+        // Проба поднимает сервер на общей базе и активирует плагины: без слоя цель
+        // владельца в живом процессе была бы поставлена на паузу.
+        env.push((
+            "OPENCODE_CONFIG_CONTENT".into(),
+            mcp::probe_config_content().into(),
+        ));
+    }
     let mut proc = ServerProcess::spawn_probe(&cfg.executable, &layout.tmp(), &env)
         .await
         .ok()?;
@@ -512,6 +533,38 @@ fn version_label(version: &CliVersion) -> &str {
     match version {
         CliVersion::Verified(label) | CliVersion::UntestedNewer(label) => label,
     }
+}
+
+/// Нативный id сессии: только он попадает в путь HTTP без экранирования.
+fn valid_session_id(id: &str) -> bool {
+    id.strip_prefix("ses_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.len() <= 200
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    })
+}
+
+/// Нативные id проверяются до первого действия с ними: уборка журнали сирот и запрос
+/// форка идут по id, поэтому битый или родительский id нельзя даже трогать.
+fn validate_start_ids(spec: &StartSpec) -> Result<(), AdapterError> {
+    if let Some(native) = spec.native_conversation_id.as_deref() {
+        if !valid_session_id(native) {
+            return Err(AdapterError::StartFailed("resume_failed"));
+        }
+        if let Some(fork) = spec.fork.as_ref()
+            && (!valid_session_id(&fork.parent_native_id) || native == fork.parent_native_id)
+        {
+            // Управляемая копия не может быть родителем: иначе журнал и PATCH задели бы его.
+            return Err(AdapterError::StartFailed("resume_failed"));
+        }
+    } else if let Some(fork) = spec.fork.as_ref()
+        && !valid_session_id(&fork.parent_native_id)
+    {
+        return Err(AdapterError::ForkFailed);
+    }
+    Ok(())
 }
 
 /// `provider/model` каталога в `Model.Ref`; усилие OpenCode называет вариантом.
@@ -585,6 +638,19 @@ impl Drop for Lookup {
     }
 }
 
+/// Повторное чтение списка MCP после `mcp.status.changed`. Задача отдельная, чтобы
+/// ожидание HTTP не держало ход и подтверждения; пачка событий даёт одно чтение.
+struct McpRefresh {
+    seq: u64,
+    task: tokio::task::JoinHandle<Result<Value, HttpError>>,
+}
+
+impl Drop for McpRefresh {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Список фоновых команд после прерывания; отдельная задача по той же причине.
 struct ShellList {
     command: Uuid,
@@ -607,6 +673,19 @@ async fn shells_done(list: &mut Option<ShellList>) -> Option<Value> {
 async fn lookup_done(lookup: &mut Option<Lookup>) -> bool {
     match lookup {
         Some(pending) => (&mut pending.task).await.unwrap_or(false),
+        None => std::future::pending().await,
+    }
+}
+
+async fn mcp_refresh_done(
+    refresh: &mut Option<McpRefresh>,
+) -> Option<(u64, Result<Value, HttpError>)> {
+    match refresh {
+        Some(pending) => {
+            let seq = pending.seq;
+            let result = (&mut pending.task).await.unwrap_or(Err(HttpError::Lost));
+            Some((seq, result))
+        }
         None => std::future::pending().await,
     }
 }
@@ -782,6 +861,13 @@ pub struct OpenCodeAdapter {
     delegate_mcp_kept: Vec<String>,
     /// Пропущенные разрешённые серверы, о которых уже сообщено.
     delegate_mcp_reported: Vec<String>,
+    /// Последний опубликованный снимок MCP: одинаковый повтор не шлём.
+    mcp_snapshot: Vec<canterlot_proto::worker::v1::McpServerStatus>,
+    /// Номер наблюдённой смены и номер, уже учтённый чтением списка.
+    mcp_change_seq: u64,
+    mcp_refreshed_seq: u64,
+    /// Перечитывание `GET /api/mcp` после `mcp.status.changed`: одна задача на пачку.
+    mcp_refresh: Option<McpRefresh>,
     proc: Option<ServerProcess>,
     http: Option<Http>,
     stream: Option<EventStream>,
@@ -919,6 +1005,10 @@ impl OpenCodeAdapter {
             delegate_mcp: Vec::new(),
             delegate_mcp_kept: Vec::new(),
             delegate_mcp_reported: Vec::new(),
+            mcp_snapshot: Vec::new(),
+            mcp_change_seq: 0,
+            mcp_refreshed_seq: 0,
+            mcp_refresh: None,
             spec: None,
             overflowed: false,
             stuck: failure::StuckWatch::default(),
@@ -974,6 +1064,70 @@ impl OpenCodeAdapter {
             required,
             field_names: Vec::new(),
         });
+    }
+
+    /// Полный снимок MCP из списка CLI. Одинаковый повтор не шлём: смена статуса,
+    /// ничего не изменившая, не должна давать новую запись в журнал.
+    fn publish_mcp_snapshot(&mut self, servers: Vec<canterlot_proto::worker::v1::McpServerStatus>) {
+        if servers == self.mcp_snapshot {
+            return;
+        }
+        self.mcp_snapshot = servers;
+        self.events.push_back(AdapterEvent::McpServers {
+            servers: self.mcp_snapshot.clone(),
+        });
+    }
+
+    /// Прежний процесс заменяется или уходит: его строки больше не текущие.
+    fn reset_mcp_snapshot(&mut self) {
+        self.mcp_refresh = None;
+        self.mcp_change_seq = 0;
+        self.mcp_refreshed_seq = 0;
+        if !self.mcp_snapshot.is_empty() {
+            self.mcp_snapshot.clear();
+            self.events.push_back(AdapterEvent::McpServers {
+                servers: Vec::new(),
+            });
+        }
+    }
+
+    /// `mcp.status.changed` несёт только имя сервера, поэтому смена статуса — повод
+    /// перечитать полный список. Событие другого каталога не наше.
+    fn note_mcp_status_change(&mut self, event: &Value) {
+        let Some(workdir) = self.spec.as_ref().map(|spec| spec.workdir.as_path()) else {
+            return;
+        };
+        if mcp::is_our_status_change(event, workdir) {
+            self.mcp_change_seq = self.mcp_change_seq.wrapping_add(1);
+        }
+    }
+
+    /// Одно чтение на пачку смен: пока оно идёт, новые события только помечают хвост.
+    fn start_mcp_refresh(&mut self) {
+        if self.mcp_refresh.is_some() || self.mcp_change_seq == self.mcp_refreshed_seq {
+            return;
+        }
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let seq = self.mcp_change_seq;
+        let task = tokio::spawn(async move { http.get("/api/mcp", REQUEST_WAIT).await });
+        self.mcp_refresh = Some(McpRefresh { seq, task });
+    }
+
+    fn on_mcp_refreshed(&mut self, done: Option<(u64, Result<Value, HttpError>)>) {
+        self.mcp_refresh = None;
+        let Some((seq, result)) = done else {
+            return;
+        };
+        // Неудача учтена: следующая смена снова попробует, а цикл без смен не крутится.
+        self.mcp_refreshed_seq = self.mcp_refreshed_seq.max(seq);
+        let Ok(list) = result else {
+            return;
+        };
+        if let Some(servers) = mcp::snapshot(&list, self.isolate_mcp, &self.delegate_mcp_kept) {
+            self.publish_mcp_snapshot(servers);
+        }
     }
 
     fn http(&self) -> Result<&Http, AdapterError> {
@@ -1096,18 +1250,31 @@ impl OpenCodeAdapter {
     }
 
     // Повторное создание не меняет сессию, поэтому правила и модель ставятся отдельно.
+    // `None` — сессии нет (только 404): лишь тогда управляемая копия перефоркается.
     async fn resume_session(
         &mut self,
         spec: &StartSpec,
         native: &str,
-    ) -> Result<String, AdapterError> {
-        let failed = |_| AdapterError::StartFailed("resume_failed");
+    ) -> Result<Option<String>, AdapterError> {
+        let failed = || AdapterError::StartFailed("resume_failed");
+        // Чужой или родительский id нельзя ни читать, ни править: это не возобновление.
+        if !valid_session_id(native)
+            || spec
+                .fork
+                .as_ref()
+                .is_some_and(|fork| fork.parent_native_id == native)
+        {
+            return Err(failed());
+        }
         let path = format!("/api/session/{native}");
-        let stored = self
-            .http()?
-            .get(&path, REQUEST_WAIT)
-            .await
-            .map_err(failed)?;
+        let stored = match self.http()?.get(&path, REQUEST_WAIT).await {
+            Ok(stored) => stored,
+            Err(HttpError::Status { status: 404, .. }) => return Ok(None),
+            Err(_) => return Err(failed()),
+        };
+        if stored.pointer("/data/id").and_then(Value::as_str) != Some(native) {
+            return Err(failed());
+        }
         // Режим мог смениться, пока исполнение стояло: модель увидит тот же `<system-update>`.
         if self.mode != PermissionMode::ReadOnly
             && stored.pointer("/data/permissions")
@@ -1115,19 +1282,25 @@ impl OpenCodeAdapter {
         {
             self.exit_note = true;
         }
-        let body = json!({"permissions": self.session_rules()});
+        let rules = self.session_rules();
+        let body = json!({"permissions": rules});
         self.http()?
             .patch(&path, &body, REQUEST_WAIT)
             .await
-            .map_err(failed)?;
+            .map_err(|_| failed())?;
         if let Some(model) = model_ref(&spec.model, &spec.effort) {
             let body = json!({"model": model});
             self.http()?
                 .post(&format!("{path}/model"), &body, REQUEST_WAIT)
                 .await
-                .map_err(failed)?;
+                .map_err(|_| failed())?;
         }
-        Ok(native.to_owned())
+        // Управляемая копия форка наследует права родителя: до первого ввода проверяем,
+        // что сервер действительно применил правила, а не только ответил 204.
+        if spec.fork.is_some() && !self.session_has_policy(native, &rules).await {
+            return Err(failed());
+        }
+        Ok(Some(native.to_owned()))
     }
 
     // Форк родительской сессии своим сервером: проверено вживую на 2.2.6, запись
@@ -1138,7 +1311,10 @@ impl OpenCodeAdapter {
         spec: &StartSpec,
         parent: &str,
     ) -> Result<String, AdapterError> {
-        let failed = |_| AdapterError::ForkFailed;
+        let failed = || AdapterError::ForkFailed;
+        if !valid_session_id(parent) {
+            return Err(failed());
+        }
         let created = self
             .http()?
             .post(
@@ -1147,25 +1323,44 @@ impl OpenCodeAdapter {
                 REQUEST_WAIT,
             )
             .await
-            .map_err(failed)?;
+            .map_err(|_| failed())?;
         let id = created
             .pointer("/data/id")
             .and_then(Value::as_str)
-            .ok_or(AdapterError::ForkFailed)?;
+            .filter(|id| valid_session_id(id) && *id != parent)
+            .ok_or(AdapterError::ForkFailed)?
+            .to_owned();
         let path = format!("/api/session/{id}");
-        let body = json!({"permissions": self.session_rules()});
+        let rules = self.session_rules();
+        let body = json!({"permissions": rules});
         self.http()?
             .patch(&path, &body, REQUEST_WAIT)
             .await
-            .map_err(failed)?;
+            .map_err(|_| failed())?;
         if let Some(model) = model_ref(&spec.model, &spec.effort) {
             let body = json!({"model": model});
             self.http()?
                 .post(&format!("{path}/model"), &body, REQUEST_WAIT)
                 .await
-                .map_err(failed)?;
+                .map_err(|_| failed())?;
         }
-        Ok(id.to_owned())
+        if !self.session_has_policy(&id, &rules).await {
+            return Err(AdapterError::ForkFailed);
+        }
+        Ok(id)
+    }
+
+    // Правила считаются применёнными, только когда их видно в самой сессии: 204 на PATCH
+    // ничего не доказывает, а первый ввод не должен уйти при старом режиме.
+    async fn session_has_policy(&mut self, id: &str, rules: &Value) -> bool {
+        let Ok(http) = self.http() else {
+            return false;
+        };
+        let Ok(stored) = http.get(&format!("/api/session/{id}"), REQUEST_WAIT).await else {
+            return false;
+        };
+        stored.pointer("/data/id").and_then(Value::as_str) == Some(id)
+            && stored.pointer("/data/permissions") == Some(rules)
     }
 
     /// Ждём список MCP: он должен доказать изоляцию и показать наш сервер.
@@ -1179,8 +1374,8 @@ impl OpenCodeAdapter {
             } else {
                 self.warmup_wait
             };
-        let (state, proven) = loop {
-            let (state, proven, foreign_pending) =
+        let (state, proven, list) = loop {
+            let (state, proven, foreign_pending, list) =
                 match self.http()?.get("/api/mcp", REQUEST_WAIT).await {
                     Ok(list)
                         if self.isolate_mcp
@@ -1191,12 +1386,17 @@ impl OpenCodeAdapter {
                     Ok(list) => {
                         let foreign = !self.isolate_mcp
                             && mcp::has_pending_foreign(&list, &self.delegate_mcp_kept);
-                        (mcp::state_of(&list), mcp::lists_own_server(&list), foreign)
+                        (
+                            mcp::state_of(&list),
+                            mcp::lists_own_server(&list),
+                            foreign,
+                            Some(list),
+                        )
                     }
                     Err(HttpError::Lost) => {
                         return Err(AdapterError::StartFailed("server_unreachable"));
                     }
-                    Err(_) => (McpState::Pending, false, false),
+                    Err(_) => (McpState::Pending, false, false, None),
                 };
             // Наш сервер сообщил об отказе: дальнейшее ожидание ничего не изменит.
             if self.isolate_mcp && state == McpState::Failed {
@@ -1205,7 +1405,7 @@ impl OpenCodeAdapter {
             // Чужой сервер ещё запускается (с 2.4.1 секундами): первый ход без
             // ожидания не увидел бы его инструменты. Срок общий, отказ не держит.
             if (state != McpState::Pending && !foreign_pending) || Instant::now() >= limit {
-                break (state, proven);
+                break (state, proven, list);
             }
             tokio::time::sleep(POLL_EVERY).await;
         };
@@ -1213,6 +1413,14 @@ impl OpenCodeAdapter {
         // Причина отделена от нарушения изоляции: список не успел собраться, а не чужой.
         if self.isolate_mcp && !proven {
             return Err(AdapterError::StartFailed("mcp_not_ready"));
+        }
+        // Список уже после рукопожатия и проверки изоляции: это первый trustworthy снимок,
+        // а не догадка по конфигурации машины.
+        if proven
+            && let Some(list) = list
+            && let Some(servers) = mcp::snapshot(&list, self.isolate_mcp, &self.delegate_mcp_kept)
+        {
+            self.publish_mcp_snapshot(servers);
         }
         if state == McpState::Connected {
             tokio::time::sleep(MCP_SETTLE).await;
@@ -1304,12 +1512,17 @@ impl OpenCodeAdapter {
         };
         let password = random_password();
         env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
+        let suppress_side_effects = self
+            .version
+            .as_ref()
+            .is_some_and(version::suppresses_side_effect_plugins);
         env.push((
             "OPENCODE_CONFIG_CONTENT".into(),
             mcp::config_content(
                 &relay,
                 &self.exec_dir,
                 self.broker.as_ref().map(Broker::relay_secret),
+                suppress_side_effects,
             )
             .into(),
         ));
@@ -1324,6 +1537,7 @@ impl OpenCodeAdapter {
         password: String,
         group: &dyn Containment,
     ) -> Result<bool, AdapterError> {
+        validate_start_ids(spec)?;
         let base = self.spawn_server(spec, env, group).await?;
         let http = Http::new(base, password)
             .await
@@ -1335,12 +1549,16 @@ impl OpenCodeAdapter {
             self.check_schema().await?;
         }
         let (session, fresh_fork) = match (&spec.native_conversation_id, spec.fork.as_ref()) {
-            // Своя запись пропала, а родитель известен: перефорк вместо отказа.
-            (Some(native), Some(fork)) => match self.resume_session(spec, native).await {
-                Ok(id) => (id, false),
-                Err(_) => (self.fork_session(spec, &fork.parent_native_id).await?, true),
+            // Своя запись пропала, а родитель известен: перефорк вместо отказа. Любой
+            // другой отказ (связь, вход, тело, правила) перефорк не разрешает.
+            (Some(native), Some(fork)) => match self.resume_session(spec, native).await? {
+                Some(id) => (id, false),
+                None => (self.fork_session(spec, &fork.parent_native_id).await?, true),
             },
-            (Some(native), None) => (self.resume_session(spec, native).await?, false),
+            (Some(native), None) => match self.resume_session(spec, native).await? {
+                Some(id) => (id, false),
+                None => return Err(AdapterError::StartFailed("resume_failed")),
+            },
             (None, Some(fork)) => (self.fork_session(spec, &fork.parent_native_id).await?, true),
             (None, None) => (self.create_session(spec).await?, false),
         };
@@ -1356,6 +1574,7 @@ impl OpenCodeAdapter {
         spec: &StartSpec,
         group: &dyn Containment,
     ) -> Result<Started, AdapterError> {
+        validate_start_ids(spec)?;
         self.mode = PermissionMode::parse(&spec.permission_mode)
             .ok_or(AdapterError::StartFailed("unknown_permission_mode"))?;
         self.isolate_mcp = spec.isolate_mcp;
@@ -1479,6 +1698,9 @@ impl OpenCodeAdapter {
         spec.native_conversation_id = Some(self.session.clone());
         spec.model = self.model.clone();
         spec.effort = self.effort.clone();
+        if validate_start_ids(&spec).is_err() {
+            return Err(INSTRUCTIONS_FAILED);
+        }
         // Каталог готовится раньше остановки: отказ здесь не трогает работающий сервер.
         let (env, password) = self
             .launch_env(next)
@@ -1486,6 +1708,7 @@ impl OpenCodeAdapter {
             .map_err(|_| INSTRUCTIONS_FAILED)?;
         // Сверка старого сервера новому не поможет: у него свой поток и своё чтение на старте.
         self.resync = None;
+        self.reset_mcp_snapshot();
         let _ = self.stop_server(true).await;
         if self.launch(&spec, &env, password, group).await.is_ok() {
             self.report_restart();
@@ -1537,6 +1760,7 @@ impl OpenCodeAdapter {
         }
         self.proc = None;
         self.exited = true;
+        self.reset_mcp_snapshot();
     }
 
     fn on_broker(&mut self, event: BrokerEvent) {
@@ -2634,6 +2858,7 @@ impl OpenCodeAdapter {
     fn on_stream(&mut self, item: Option<StreamItem>) {
         match item {
             Some(StreamItem::Event(event)) => {
+                self.note_mcp_status_change(&event);
                 let items = self
                     .translator
                     .as_mut()
@@ -2683,6 +2908,7 @@ impl OpenCodeAdapter {
         use std::os::unix::process::ExitStatusExt as _;
         self.exited = true;
         self.db_retry = None;
+        self.reset_mcp_snapshot();
         self.events.push_back(AdapterEvent::ProcessExited {
             code: status.and_then(|status| status.code()),
             signal: status.and_then(|status| status.signal()),
@@ -2722,8 +2948,8 @@ impl OpenCodeAdapter {
         if self.exited {
             return std::future::pending().await;
         }
-        let stream = self.stream.as_mut();
         if let Some((status, until)) = self.exit {
+            let stream = self.stream.as_mut();
             let item = async {
                 match stream {
                     Some(stream) => stream.items.recv().await,
@@ -2739,6 +2965,9 @@ impl OpenCodeAdapter {
             }
             return;
         }
+        // Смену статуса MCP читаем сразу, не дожидаясь ввода; HTTP идёт отдельной задачей.
+        self.start_mcp_refresh();
+        let stream = self.stream.as_mut();
         let (Some(proc), Some(broker)) = (self.proc.as_mut(), self.broker.as_mut()) else {
             return std::future::pending().await;
         };
@@ -2755,6 +2984,7 @@ impl OpenCodeAdapter {
         let shells = &mut self.shells;
         let resync = &mut self.resync;
         let db_retry = &mut self.db_retry;
+        let mcp_refresh = &mut self.mcp_refresh;
         let kill_at = self.kill_at;
         let http = self.http.clone();
         let auth_check = async {
@@ -2772,6 +3002,7 @@ impl OpenCodeAdapter {
         tokio::select! {
             biased;
             item = item => self.on_stream(item),
+            refreshed = mcp_refresh_done(mcp_refresh) => self.on_mcp_refreshed(refreshed),
             event = broker.next() => self.on_broker(event),
             found = lookup_done(lookup) => self.on_lookup(found),
             found = steers_done(steer_lookups) => self.on_steer_lookup(found),

@@ -641,6 +641,12 @@ async fn attempt(
     let password = format!("opencode-login-{}", uuid::Uuid::now_v7());
     let mut env = env;
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
+    // Вход открыт только на проверенных 2.4.1 и 2.4.6: сервер на общей базе не должен
+    // ставить на паузу активную цель владельца из живого процесса.
+    env.push((
+        "OPENCODE_CONFIG_CONTENT".into(),
+        crate::adapter::opencode::mcp::probe_config_content().into(),
+    ));
     let mut proc = match ServerProcess::spawn_probe(&cfg.executable, &layout.tmp(), &env).await {
         Ok(proc) => proc,
         Err(_) => return LoginState::terminal("failed", "server_error"),

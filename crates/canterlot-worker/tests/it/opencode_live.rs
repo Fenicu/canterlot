@@ -12,10 +12,12 @@ use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior
 use canterlot_worker::{
     adapter::{
         Adapter, AdapterEvent, AgentCallResult, BlockKind, CloseMode, CompactOutcome,
-        DecisionOutcome, InstructionMode, InstructionSpec, InterruptOutcome, LimitFact,
+        DecisionOutcome, ForkSpec, InstructionMode, InstructionSpec, InterruptOutcome, LimitFact,
         LimitWindow, LocalFile, MediaSource, ModelUsage, Phase, SettingsChange, StartSpec,
         TodoItem, TodoStatus, Transmission, TransmitOutcome,
-        opencode::{OpenCodeAdapter, VERIFIED_OPENAPI_SHA256, discover},
+        opencode::{
+            OpenCodeAdapter, VERIFIED_OPENAPI_SHA256, discover, http::Http, process::ServerProcess,
+        },
     },
     config::OpenCodeConfig,
     containment::TreeContainment,
@@ -117,6 +119,32 @@ impl Live {
             disable_claude_auto_memory: false,
             fork: None,
         }
+    }
+
+    /// Окружение отдельного сервера владельца на той же базе: без слоя canterlot.
+    fn external_env(&self, password: &str) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        let data = self.root.path().join("data/opencode");
+        for dir in ["data", "state", "cache", "tmp"] {
+            fs::create_dir_all(data.join(dir)).unwrap();
+        }
+        [
+            ("PATH", std::env::var_os("PATH").unwrap_or_default()),
+            ("HOME", self.root.path().join("home").into_os_string()),
+            (
+                "XDG_CONFIG_HOME",
+                self.root.path().join("config").into_os_string(),
+            ),
+            ("XDG_DATA_HOME", data.join("data").into_os_string()),
+            ("XDG_STATE_HOME", data.join("state").into_os_string()),
+            ("XDG_CACHE_HOME", data.join("cache").into_os_string()),
+            ("TMPDIR", data.join("tmp").into_os_string()),
+            ("LANG", "C.UTF-8".into()),
+            ("OPENCODE_PASSWORD", password.into()),
+            ("OPENCODE_DISABLE_AUTOUPDATE", "1".into()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value))
+        .collect()
     }
 
     fn database(&self) -> PathBuf {
@@ -2360,4 +2388,143 @@ async fn delegated_session_never_starts_owner_or_project_servers() {
         adapter.close(CloseMode::Graceful, &group).await.unwrap();
         live.wait_gone().await;
     }
+}
+
+async fn finished(adapter: &mut OpenCodeAdapter, command: Uuid) -> Vec<AdapterEvent> {
+    let mut events = Vec::new();
+    loop {
+        let event = tokio::time::timeout(WAIT, adapter.next_event())
+            .await
+            .expect("adapter event");
+        let done = matches!(
+            &event,
+            AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == command
+        );
+        events.push(event);
+        if done {
+            return events;
+        }
+    }
+}
+
+// Форк не должен тратить ход на собственное уведомление: первый запрос — вопрос.
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_fork_sends_the_question_as_the_first_request() {
+    let stub = Stub::start(vec![Reply::text("parent"), Reply::text("child")]).await;
+    let live = Live::new(&stub.config());
+    let group = TreeContainment::new().unwrap();
+    let mut parent = live.adapter();
+    let parent_spec = live.spec("fake/fake-1", "bypass");
+    let parent_started = tokio::time::timeout(WAIT, parent.start(&parent_spec, &group))
+        .await
+        .expect("parent start must finish")
+        .expect("parent start");
+    let question = input("parent question");
+    match parent.transmit(&question, &group).await {
+        TransmitOutcome::Accepted(proof) => assert_eq!(proof.kind, "opencode_inbox_admitted"),
+        other => panic!("{other:?}"),
+    }
+    finished(&mut parent, question.command_id).await;
+    parent.close(CloseMode::Graceful, &group).await.unwrap();
+    live.wait_gone().await;
+
+    let mut fork = live.adapter();
+    let mut fork_spec = live.spec("fake/fake-1", "read_only");
+    fork_spec.fork = Some(ForkSpec {
+        parent_native_id: parent_started.native_conversation_id,
+        cut: None,
+        side_mcp: true,
+    });
+    // Считаем запросы до старта: ход, отправленный во время запуска, тоже виден.
+    let before = stub.requests().len();
+    tokio::time::timeout(WAIT, fork.start(&fork_spec, &group))
+        .await
+        .expect("fork start must finish")
+        .expect("fork start");
+    let first = input("first question");
+    match fork.transmit(&first, &group).await {
+        TransmitOutcome::Accepted(proof) => assert_eq!(proof.kind, "opencode_inbox_admitted"),
+        other => panic!("{other:?}"),
+    }
+    finished(&mut fork, first.command_id).await;
+    let requests = stub.requests();
+    let after = &requests[before..];
+    assert_eq!(after.len(), 1, "no turn for the fork notice: {after:?}");
+    assert!(after[0].to_string().contains("first question"), "{after:?}");
+    assert!(!after[0].to_string().contains("<fork-notice>"), "{after:?}");
+    fork.close(CloseMode::Graceful, &group).await.unwrap();
+    live.wait_gone().await;
+}
+
+async fn owner_goal(http: &Http, session: &str) -> Value {
+    let reply = http
+        .post(
+            "/api/rpc/opencode.goal/get",
+            &json!({"input": {"sessionID": session}}),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("goal rpc");
+    reply["output"].clone()
+}
+
+// Старт сервера canterlot на общей базе не должен считать чужую живую цель брошенной.
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_canterlot_start_leaves_an_owner_goal_running() {
+    let stub = Stub::start(vec![Reply::Paced {
+        chunks: vec!["working".into()],
+        pause_ms: 15_000,
+    }])
+    .await;
+    let live = Live::new(&stub.config());
+    let password = "owner-goal";
+    let env = live.external_env(password);
+    let mut owner = ServerProcess::spawn_probe(&live.wrapper, &live.workdir, &env)
+        .await
+        .expect("owner server");
+    let url = owner
+        .ready_url(Duration::from_secs(20))
+        .await
+        .expect("owner ready");
+    let http = Http::new(url, password.into()).await.expect("owner http");
+    let session = "ses_00000000000000000000000000000001";
+    http.post(
+        "/api/session",
+        &json!({
+            "id": session,
+            "title": "owner",
+            "location": {"directory": live.workdir},
+            "model": {"id": "fake-1", "providerID": "fake"},
+        }),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("owner session");
+    http.post(
+        &format!("/api/session/{session}/command"),
+        &json!({"name": "goal", "text": "SLOW owner goal"}),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("owner goal");
+    assert_eq!(owner_goal(&http, session).await["status"], "active");
+
+    let group = TreeContainment::new().unwrap();
+    let mut canterlot = live.adapter();
+    let spec = live.spec("fake/fake-1", "bypass");
+    tokio::time::timeout(WAIT, canterlot.start(&spec, &group))
+        .await
+        .expect("canterlot start must finish")
+        .expect("canterlot start");
+    let goal = owner_goal(&http, session).await;
+    assert_eq!(
+        goal["status"], "active",
+        "canterlot start must not pause the owner goal: {goal}"
+    );
+    canterlot.close(CloseMode::Graceful, &group).await.unwrap();
+    owner.close_stdin();
+    let _ = tokio::time::timeout(Duration::from_secs(5), owner.wait()).await;
+    live.wait_gone().await;
 }

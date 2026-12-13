@@ -13,7 +13,7 @@ use canterlot_worker::{
         opencode::{
             DiscoverError, OpenCodeAdapter,
             catalog::ModelEntry,
-            discover, discover_with_cache, discover_within,
+            catalog_probe, discover, discover_with_cache, discover_within,
             permissions::PermissionMode,
             remember_go,
             replay::{Gather, Reply, Script, Step, evidence_path},
@@ -119,10 +119,21 @@ impl Bench {
         }
     }
 
-    async fn event(&mut self) -> AdapterEvent {
+    async fn raw_event(&mut self) -> AdapterEvent {
         tokio::time::timeout(WAIT, self.adapter.next_event())
             .await
             .expect("adapter event")
+    }
+
+    /// Снимок MCP приходит сам при старте и после смены статуса: сценарии ниже,
+    /// которым он не нужен, его пропускают.
+    async fn event(&mut self) -> AdapterEvent {
+        loop {
+            let event = self.raw_event().await;
+            if !matches!(event, AdapterEvent::McpServers { .. }) {
+                return event;
+            }
+        }
     }
 
     async fn close(&mut self, mode: CloseMode) {
@@ -639,6 +650,31 @@ async fn server_gets_its_own_data_and_the_canterlot_layer() {
             bench.exec_dir.join("mcp.sock").to_str().unwrap()
         ])
     );
+    bench.close(CloseMode::Graceful).await;
+}
+
+// С 2.4.1 слой выключает плагины, которые дают лишний ход в форке и паузу цели.
+#[tokio::test]
+async fn execution_layer_suppresses_side_effect_plugins_on_verified_versions() {
+    let mut script = ready();
+    script.version = "opencode v2.4.6".into();
+    script.set_route(
+        "GET",
+        "/api/info",
+        vec![Reply {
+            body: Some(json!({"version": "2.4.6", "pid": "$PID"})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = Bench::new(script);
+    bench.start_ok().await;
+    let content: Value =
+        serde_json::from_str(&bench.env("OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+    assert_eq!(
+        content["plugins"],
+        json!(["-opencode.fork-notice", "-opencode.goal"])
+    );
+    assert_eq!(content["mcp"]["servers"]["canterlot"]["codemode"], false);
     bench.close(CloseMode::Graceful).await;
 }
 
@@ -1347,6 +1383,151 @@ fn mcp_reply(body: Value) -> Reply {
     }
 }
 
+fn mcp_rows(event: &AdapterEvent) -> Vec<(String, String)> {
+    match event {
+        AdapterEvent::McpServers { servers } => servers
+            .iter()
+            .map(|server| (server.name.clone(), server.status.clone()))
+            .collect(),
+        other => panic!("MCP snapshot expected: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn startup_mcp_snapshot_reaches_the_adapter() {
+    let mut bench = Bench::new(session_only());
+    bench.start_ok().await;
+    assert_eq!(
+        mcp_rows(&bench.raw_event().await),
+        [("canterlot".to_owned(), "connected".to_owned())]
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn mcp_status_change_replaces_the_snapshot_without_error_text() {
+    let mut bench = Bench::new(session_only());
+    let marker = bench.exec_dir.join("mcp-refresh");
+    let location = bench.spec.workdir.to_string_lossy().into_owned();
+    let mut script = session_only();
+    let pending = script.route("GET", "/api/mcp").unwrap().replies[0].clone();
+    let connected = mcp_reply(json!({"data": [
+        {"name": "canterlot", "status": {"status": "connected"}},
+    ]}));
+    let changed = mcp_reply(json!({"data": [
+        {"name": "canterlot", "status": {"status": "connected"}},
+        {"name": "context7", "status": {"status": "failed", "error": "/srv/private/secret"}},
+    ]}));
+    script.set_route(
+        "GET",
+        "/api/mcp",
+        vec![pending, connected, changed.clone(), changed],
+    );
+    script.steps.push(Step::WaitFile {
+        path: marker.clone(),
+    });
+    script.steps.push(Step::Emit {
+        events: vec![json!({
+            "type": "mcp.status.changed",
+            "location": {"directory": location},
+            "data": {"server": "context7"},
+        })],
+    });
+    bench.fake.rewrite(script);
+
+    bench.start_ok().await;
+    assert_eq!(
+        mcp_rows(&bench.raw_event().await),
+        [("canterlot".to_owned(), "connected".to_owned())]
+    );
+
+    std::fs::write(&marker, b"go").unwrap();
+    let rows = mcp_rows(&bench.raw_event().await);
+    assert_eq!(
+        rows,
+        [
+            ("canterlot".to_owned(), "connected".to_owned()),
+            ("context7".to_owned(), "failed".to_owned()),
+        ]
+    );
+    assert!(!format!("{rows:?}").contains("secret"));
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn process_exit_clears_the_mcp_snapshot_before_the_exit_event() {
+    let mut bench = Bench::new(session_only());
+    let marker = bench.exec_dir.join("mcp-exit");
+    let mut script = session_only();
+    script.steps.push(Step::WaitFile {
+        path: marker.clone(),
+    });
+    script.steps.push(Step::Die {
+        code: 7,
+        kill: false,
+    });
+    bench.fake.rewrite(script);
+
+    bench.start_ok().await;
+    assert!(!mcp_rows(&bench.raw_event().await).is_empty());
+    std::fs::write(&marker, b"go").unwrap();
+
+    assert!(mcp_rows(&bench.raw_event().await).is_empty());
+    assert!(matches!(
+        bench.raw_event().await,
+        AdapterEvent::ProcessExited { code: Some(7), .. }
+    ));
+}
+
+#[tokio::test]
+async fn isolated_snapshot_hides_disabled_foreign_rows() {
+    let mut bench = delegated(
+        vec![mcp_reply(json!({"data": [
+            {"name": "canterlot", "status": {"status": "connected"}},
+            {"name": "context7", "status": {"status": "disabled"}},
+            {"name": "nanokvm", "status": {"status": "disabled"}},
+        ]}))],
+        true,
+    );
+    bench.start_ok().await;
+    assert_eq!(
+        mcp_rows(&bench.raw_event().await),
+        [("canterlot".to_owned(), "connected".to_owned())]
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn restart_replaces_the_mcp_snapshot_with_the_new_process() {
+    let (script, session) = resumable(two_turns());
+    let mut bench = Bench::new(script);
+    bench.spec.native_conversation_id = Some(session);
+    bench.spec.instructions = instructions(InstructionMode::Owner, "");
+    bench.start_ok().await;
+    assert!(!mcp_rows(&bench.raw_event().await).is_empty());
+
+    let mut input = bench.input("x");
+    input.settings = Some(instructions_change(preset("Текст", 1)));
+    assert!(!matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Undetermined
+    ));
+
+    // Старый снимок не должен остаться текущим: сначала пустой, затем снимок нового процесса.
+    let mut cleared = false;
+    loop {
+        match bench.raw_event().await {
+            AdapterEvent::McpServers { servers } if servers.is_empty() => cleared = true,
+            AdapterEvent::McpServers { .. } => {
+                assert!(cleared, "the old snapshot was not cleared first");
+                break;
+            }
+            _ => {}
+        }
+    }
+    bench.close(CloseMode::Graceful).await;
+}
+
 #[tokio::test]
 async fn unproven_server_list_fails_with_a_timeout_reason() {
     let refused = Reply {
@@ -1557,7 +1738,7 @@ async fn owner_session_still_starts_when_the_server_list_is_refused() {
     bench.adapter.set_warmup_wait(Duration::from_millis(300));
     bench.start_ok().await;
     assert!(matches!(
-        bench.event().await,
+        bench.raw_event().await,
         AdapterEvent::Diagnostic {
             kind: "mcp_unavailable",
             required: false,
@@ -3093,6 +3274,100 @@ async fn discover_keeps_the_probe_inside_canterlot_data() {
         fake.requests()
             .iter()
             .all(|request| request["authorized"] == true)
+    );
+}
+
+// Каталог команд и навыков тоже поднимает сервер на общей базе.
+#[tokio::test]
+async fn slash_catalog_probe_suppresses_side_effect_plugins_on_verified_versions() {
+    let mut script = Script {
+        version: "opencode v2.4.6".into(),
+        ..Default::default()
+    };
+    script.set_route(
+        "GET",
+        "/api/command",
+        vec![Reply {
+            body: Some(json!({"data": []})),
+            ..Default::default()
+        }],
+    );
+    script.set_route(
+        "GET",
+        "/api/skill",
+        vec![Reply {
+            body: Some(json!({"data": []})),
+            ..Default::default()
+        }],
+    );
+    let fake = Fake::new(script);
+    let data = fake.dir.path().join("data");
+    let cfg = OpenCodeConfig {
+        executable: fake.exe.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        catalog_probe(&cfg, &data, "opencode v2.4.6").await,
+        Some(Vec::new())
+    );
+    fake.wait_gone().await;
+    let content: Value = serde_json::from_str(
+        fake.boot()["env"]["OPENCODE_CONFIG_CONTENT"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        content,
+        json!({"plugins": ["-opencode.fork-notice", "-opencode.goal"]})
+    );
+}
+
+// Проба каталога тоже поднимает сервер на общей базе: с 2.4.1 она обязана нести слой.
+#[tokio::test]
+async fn discover_suppresses_side_effect_plugins_on_verified_versions() {
+    let mut script = Script {
+        version: "opencode v2.4.6".into(),
+        ..Default::default()
+    };
+    script.set_route("GET", "/api/model", vec![catalog_reply(json!([]))]);
+    let fake = Fake::new(script);
+    let data = fake.dir.path().join("data");
+    let cfg = OpenCodeConfig {
+        executable: fake.exe.clone(),
+        ..Default::default()
+    };
+    discover(&cfg, &data).await.unwrap();
+    fake.wait_gone().await;
+    let content: Value = serde_json::from_str(
+        fake.boot()["env"]["OPENCODE_CONFIG_CONTENT"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        content,
+        json!({"plugins": ["-opencode.fork-notice", "-opencode.goal"]})
+    );
+}
+
+// До 2.4.1 таких плагинов нет, и лишний ключ в слое не появляется.
+#[tokio::test]
+async fn discover_leaves_older_versions_without_the_plugin_layer() {
+    let mut script = verified_cli();
+    script.set_route("GET", "/api/model", vec![catalog_reply(json!([]))]);
+    let fake = Fake::new(script);
+    let data = fake.dir.path().join("data");
+    let cfg = OpenCodeConfig {
+        executable: fake.exe.clone(),
+        ..Default::default()
+    };
+    discover(&cfg, &data).await.unwrap();
+    fake.wait_gone().await;
+    assert!(
+        fake.boot()["env"].get("OPENCODE_CONFIG_CONTENT").is_none(),
+        "{}",
+        fake.boot()["env"]
     );
 }
 
@@ -7519,21 +7794,20 @@ async fn steer_without_a_turn_sends_nothing() {
 fn fork_script(parent: &str, forked: &str, resumed: Option<bool>) -> Script {
     let mut script = ready();
     script.steps.clear();
-    if let Some(found) = resumed {
-        let session = if found {
-            Reply {
-                body: Some(json!({"data": {"id": forked, "title": "canterlot"}})),
-                ..Default::default()
-            }
-        } else {
-            Reply {
-                status: 404,
-                body: Some(json!({"_tag": "SessionNotFoundError", "sessionID": forked})),
-                ..Default::default()
-            }
-        };
-        script.set_route("GET", &format!("/api/session/{forked}"), vec![session]);
-    }
+    let found = Reply {
+        body: Some(json!({"data": {
+            "id": forked,
+            "title": "canterlot",
+            "permissions": PermissionMode::ReadOnly.session_rules_side(),
+        }})),
+        ..Default::default()
+    };
+    let path = format!("/api/session/{forked}");
+    let replies = match resumed {
+        Some(true) => vec![found.clone(), found],
+        Some(false) | None => vec![found],
+    };
+    script.set_route("GET", &path, replies);
     script.set_route(
         "POST",
         &format!("/api/session/{parent}/fork"),
@@ -7639,8 +7913,19 @@ async fn side_start_resumes_the_live_session_without_forking() {
 async fn side_start_reforks_when_the_side_session_is_gone() {
     let parent = "ses_11112222333344445555666677778888";
     let forked = "ses_99990000111122223333444455556666";
-    let mut bench = Bench::new(fork_script(parent, forked, Some(false)));
-    bench.spec.native_conversation_id = Some("ses_deaddeaddeaddeaddeaddeaddeaddead".into());
+    let native = "ses_deaddeaddeaddeaddeaddeaddeaddead";
+    let mut script = fork_script(parent, forked, Some(false));
+    script.set_route(
+        "GET",
+        &format!("/api/session/{native}"),
+        vec![Reply {
+            status: 404,
+            body: Some(json!({"_tag": "SessionNotFoundError", "sessionID": native})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = Bench::new(script);
+    bench.spec.native_conversation_id = Some(native.into());
     bench.spec.permission_mode = "read_only".into();
     bench.spec.fork = Some(ForkSpec {
         parent_native_id: parent.into(),
@@ -7722,4 +8007,380 @@ async fn a_sign_in_change_relaunches_the_process_once_before_the_next_turn() {
         }
         bench.close(CloseMode::Graceful).await;
     }
+}
+
+// Ответ форка с родительским id нельзя применять: правило родителя осталось бы allow.
+#[tokio::test]
+async fn fork_refuses_the_parent_id_as_its_child_and_never_patches_the_parent() {
+    let parent = "ses_11112222333344445555666677778888";
+    let mut script = ready();
+    script.steps.clear();
+    script.set_route(
+        "POST",
+        &format!("/api/session/{parent}/fork"),
+        vec![Reply {
+            body: Some(json!({"data": {"id": parent}})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = Bench::new(script);
+    bench.spec.native_conversation_id = None;
+    bench.spec.permission_mode = "read_only".into();
+    bench.spec.fork = Some(ForkSpec {
+        parent_native_id: parent.into(),
+        cut: None,
+        side_mcp: true,
+    });
+    assert!(matches!(bench.start().await, Err(AdapterError::ForkFailed)));
+    let requests = bench.fake.requests();
+    assert!(
+        find_exact(&requests, "PATCH", &format!("/api/session/{parent}")).is_none(),
+        "{requests:?}"
+    );
+    assert!(
+        find_exact(&requests, "POST", &format!("/api/session/{parent}/model")).is_none(),
+        "{requests:?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| path_of(request).ends_with("/prompt")),
+        "{requests:?}"
+    );
+    bench.fake.wait_gone().await;
+}
+
+// 204 на PATCH не доказывает режим: перед первым вводом правила должны быть видны в сессии.
+#[tokio::test]
+async fn fork_fails_when_the_child_keeps_allow_rules_instead_of_read_only() {
+    let parent = "ses_11112222333344445555666677778888";
+    let forked = "ses_99990000111122223333444455556666";
+    let mut script = fork_script(parent, forked, None);
+    script.set_route(
+        "GET",
+        &format!("/api/session/{forked}"),
+        vec![Reply {
+            body: Some(json!({"data": {
+                "id": forked,
+                "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
+            }})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = Bench::new(script);
+    bench.spec.native_conversation_id = None;
+    bench.spec.permission_mode = "read_only".into();
+    bench.spec.fork = Some(ForkSpec {
+        parent_native_id: parent.into(),
+        cut: None,
+        side_mcp: true,
+    });
+    assert!(matches!(bench.start().await, Err(AdapterError::ForkFailed)));
+    let requests = bench.fake.requests();
+    assert!(
+        find_exact(&requests, "PATCH", &format!("/api/session/{parent}")).is_none(),
+        "{requests:?}"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| path_of(request).ends_with("/fork"))
+            .count(),
+        1,
+        "no duplicate fork after a failed policy check: {requests:?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| path_of(request).ends_with("/prompt")),
+        "{requests:?}"
+    );
+    bench.fake.wait_gone().await;
+}
+
+// Только 404 доказывает пропажу управляемой копии; прочие отказы перефорк не разрешают.
+#[tokio::test]
+async fn side_resume_refuses_to_refork_after_an_uncertain_lookup() {
+    for (label, reply) in [
+        (
+            "auth",
+            Reply {
+                status: 401,
+                body: Some(json!({"_tag": "UnauthorizedError"})),
+                ..Default::default()
+            },
+        ),
+        (
+            "server",
+            Reply {
+                status: 500,
+                body: Some(json!({"_tag": "UnknownError"})),
+                ..Default::default()
+            },
+        ),
+        (
+            "bad body",
+            Reply {
+                body: Some(json!({"data": {}})),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let parent = "ses_11112222333344445555666677778888";
+        let native = "ses_deaddeaddeaddeaddeaddeaddeaddead";
+        let forked = "ses_99990000111122223333444455556666";
+        let mut script = ready();
+        script.steps.clear();
+        script.set_route("GET", &format!("/api/session/{native}"), vec![reply]);
+        script.set_route(
+            "POST",
+            &format!("/api/session/{parent}/fork"),
+            vec![Reply {
+                body: Some(json!({"data": {"id": forked}})),
+                ..Default::default()
+            }],
+        );
+        let mut bench = Bench::new(script);
+        bench.spec.native_conversation_id = Some(native.into());
+        bench.spec.permission_mode = "read_only".into();
+        bench.spec.fork = Some(ForkSpec {
+            parent_native_id: parent.into(),
+            cut: None,
+            side_mcp: true,
+        });
+        assert_eq!(bench.fail_reason().await, "resume_failed", "{label}");
+        let requests = bench.fake.requests();
+        assert!(
+            find_exact(&requests, "POST", &format!("/api/session/{parent}/fork")).is_none(),
+            "{label}: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|request| path_of(request).ends_with("/prompt")),
+            "{label}: {requests:?}"
+        );
+        bench.fake.wait_gone().await;
+    }
+}
+
+// Сбой PATCH или модели после успешного чтения — тоже не повод заводить ещё одну копию.
+#[tokio::test]
+async fn side_resume_refuses_to_refork_after_a_failed_patch_or_model() {
+    for (label, method, tail) in [("patch", "PATCH", ""), ("model", "POST", "/model")] {
+        let parent = "ses_11112222333344445555666677778888";
+        let native = "ses_22223333444455556666777788889999";
+        let forked = "ses_99990000111122223333444455556666";
+        let mut script = ready();
+        script.steps.clear();
+        script.set_route(
+            "GET",
+            &format!("/api/session/{native}"),
+            vec![Reply {
+                body: Some(json!({"data": {
+                    "id": native,
+                    "permissions": PermissionMode::ReadOnly.session_rules_side(),
+                }})),
+                ..Default::default()
+            }],
+        );
+        script.set_route(
+            method,
+            &format!("/api/session/{native}{tail}"),
+            vec![Reply {
+                status: 500,
+                body: Some(json!({"_tag": "UnknownError"})),
+                ..Default::default()
+            }],
+        );
+        script.set_route(
+            "POST",
+            &format!("/api/session/{parent}/fork"),
+            vec![Reply {
+                body: Some(json!({"data": {"id": forked}})),
+                ..Default::default()
+            }],
+        );
+        let mut bench = Bench::new(script);
+        bench.spec.native_conversation_id = Some(native.into());
+        bench.spec.permission_mode = "read_only".into();
+        bench.spec.fork = Some(ForkSpec {
+            parent_native_id: parent.into(),
+            cut: None,
+            side_mcp: true,
+        });
+        assert_eq!(bench.fail_reason().await, "resume_failed", "{label}");
+        let requests = bench.fake.requests();
+        assert!(
+            find_exact(&requests, "POST", &format!("/api/session/{parent}/fork")).is_none(),
+            "{label}: {requests:?}"
+        );
+        bench.fake.wait_gone().await;
+    }
+}
+
+// Возобновлённая копия с allow-правилами не должна принять первый ввод в read_only.
+#[tokio::test]
+async fn side_resume_fails_before_input_when_the_child_policy_is_not_applied() {
+    let parent = "ses_11112222333344445555666677778888";
+    let native = "ses_22223333444455556666777788889999";
+    let mut script = ready();
+    script.steps.clear();
+    script.set_route(
+        "GET",
+        &format!("/api/session/{native}"),
+        vec![Reply {
+            body: Some(json!({"data": {
+                "id": native,
+                "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
+            }})),
+            ..Default::default()
+        }],
+    );
+    script.set_route(
+        "PATCH",
+        &format!("/api/session/{native}"),
+        vec![reply_204()],
+    );
+    script.set_route(
+        "POST",
+        &format!("/api/session/{native}/model"),
+        vec![reply_204()],
+    );
+    let mut bench = Bench::new(script);
+    bench.spec.native_conversation_id = Some(native.into());
+    bench.spec.permission_mode = "read_only".into();
+    bench.spec.fork = Some(ForkSpec {
+        parent_native_id: parent.into(),
+        cut: None,
+        side_mcp: true,
+    });
+    assert_eq!(bench.fail_reason().await, "resume_failed");
+    let requests = bench.fake.requests();
+    assert!(
+        find_exact(&requests, "POST", &format!("/api/session/{parent}/fork")).is_none(),
+        "{requests:?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| path_of(request).ends_with("/prompt")),
+        "{requests:?}"
+    );
+    bench.fake.wait_gone().await;
+}
+
+// Возобновляемая запись не может быть родителем: иначе PATCH изменил бы живой источник.
+#[tokio::test]
+async fn side_resume_refuses_the_parent_as_the_stored_child_before_any_request() {
+    let parent = "ses_11112222333344445555666677778888";
+    let mut script = ready();
+    script.steps.clear();
+    let mut bench = Bench::new(script);
+    // Инертный журнал родителя: уборка не должна дойти до него даже при пустом списке.
+    let journal = bench
+        .fake
+        .dir
+        .path()
+        .join("data/opencode/shells")
+        .join(format!("{parent}.json"));
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    std::fs::write(&journal, "[]").unwrap();
+    bench.spec.native_conversation_id = Some(parent.into());
+    bench.spec.permission_mode = "read_only".into();
+    bench.spec.fork = Some(ForkSpec {
+        parent_native_id: parent.into(),
+        cut: None,
+        side_mcp: true,
+    });
+    assert_eq!(bench.fail_reason().await, "resume_failed");
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        "[]",
+        "the parent's orphan journal must stay untouched"
+    );
+    let requests = bench.fake.requests();
+    let path = format!("/api/session/{parent}");
+    assert!(
+        find_exact(&requests, "GET", &path).is_none(),
+        "{requests:?}"
+    );
+    assert!(
+        find_exact(&requests, "PATCH", &path).is_none(),
+        "{requests:?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| path_of(request).ends_with("/fork")),
+        "{requests:?}"
+    );
+    bench.fake.wait_gone().await;
+}
+
+// Битый родительский id не должен попасть в путь POST /fork.
+#[tokio::test]
+async fn fork_refuses_an_invalid_parent_before_the_post() {
+    for parent in ["parent", "ses_bad/escape", "ses_"] {
+        let mut script = ready();
+        script.steps.clear();
+        let mut bench = Bench::new(script);
+        bench.spec.native_conversation_id = None;
+        bench.spec.permission_mode = "read_only".into();
+        bench.spec.fork = Some(ForkSpec {
+            parent_native_id: parent.into(),
+            cut: None,
+            side_mcp: true,
+        });
+        assert!(matches!(bench.start().await, Err(AdapterError::ForkFailed)));
+        let requests = bench.fake.requests();
+        assert!(
+            !requests.iter().any(|request| {
+                path_of(request).contains("/api/session/") && path_of(request).ends_with("/fork")
+            }),
+            "{parent}: {requests:?}"
+        );
+        bench.fake.wait_gone().await;
+    }
+}
+
+// Ответ форка без id — ошибка формы, а не повод править родителя или форкать ещё раз.
+#[tokio::test]
+async fn fork_fails_without_mutating_anything_when_the_child_id_is_missing() {
+    let parent = "ses_11112222333344445555666677778888";
+    let mut script = ready();
+    script.steps.clear();
+    script.set_route(
+        "POST",
+        &format!("/api/session/{parent}/fork"),
+        vec![Reply {
+            body: Some(json!({"data": {"title": "p (fork #1)"}})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = Bench::new(script);
+    bench.spec.native_conversation_id = None;
+    bench.spec.permission_mode = "read_only".into();
+    bench.spec.fork = Some(ForkSpec {
+        parent_native_id: parent.into(),
+        cut: None,
+        side_mcp: true,
+    });
+    assert!(matches!(bench.start().await, Err(AdapterError::ForkFailed)));
+    let requests = bench.fake.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| path_of(request).ends_with("/fork"))
+            .count(),
+        1,
+        "{requests:?}"
+    );
+    assert!(
+        !requests.iter().any(|request| {
+            request["method"] == "PATCH" || path_of(request).ends_with("/model")
+        }),
+        "{requests:?}"
+    );
+    bench.fake.wait_gone().await;
 }

@@ -1,19 +1,54 @@
 //! MCP canterlot для OpenCode: слой конфигурации и ожидание готовности.
 
 use crate::adapter::canterlot_mcp;
+use crate::machine::mcp_config;
+use canterlot_proto::worker::v1::McpServerStatus;
 use serde_json::{Value, json};
 use std::path::Path;
 
 pub const SERVER_NAME: &str = canterlot_mcp::SERVER_NAME;
 
+/// Потолки снимка: те же, что у сопровождения и хаба.
+pub const MAX_STATUS_SERVERS: usize = 64;
+pub const MAX_STATUS_NAME_CHARS: usize = 128;
+
+/// Встроенные плагины OpenCode, которые нельзя запускать на общей базе canterlot.
+///
+/// `opencode.fork-notice` на 2.4.6 сам заводит ход в форке: первый обычный ввод даёт
+/// два запроса к модели, и в первом нет вопроса владельца. `opencode.goal` при старте
+/// процесса считает активные цели прошлого процесса брошенными и ставит их на паузу,
+/// хотя та же база обслуживает живой сервер владельца. Оба выключаются штатной
+/// директивой `plugins` в слое конфигурации; проверено на 2.4.1 и 2.4.6.
+pub const SIDE_EFFECT_PLUGINS: [&str; 2] = ["opencode.fork-notice", "opencode.goal"];
+
+fn plugin_removals() -> Vec<String> {
+    SIDE_EFFECT_PLUGINS
+        .iter()
+        .map(|id| format!("-{id}"))
+        .collect()
+}
+
+/// Слой конфигурации без MCP: он нужен пробам, которые запускают сервер на той же
+/// базе, но не обслуживают исполнение.
+pub fn probe_config_content() -> String {
+    json!({"plugins": plugin_removals()}).to_string()
+}
+
 /// Значение `OPENCODE_CONFIG_CONTENT`. `codemode: false` обязателен: иначе инструмент
 /// доступен только изнутри `execute`. `relay_secret` уходит relay в окружении.
-pub fn config_content(relay_exe: &Path, exec_dir: &Path, relay_secret: Option<&str>) -> String {
+/// `suppress_side_effects` добавляет выключение [`SIDE_EFFECT_PLUGINS`], не трогая
+/// остальные поля слоя.
+pub fn config_content(
+    relay_exe: &Path,
+    exec_dir: &Path,
+    relay_secret: Option<&str>,
+    suppress_side_effects: bool,
+) -> String {
     let environment: serde_json::Map<String, Value> = relay_secret
         .map(|secret| (canterlot_mcp::RELAY_SECRET_ENV.to_owned(), secret.into()))
         .into_iter()
         .collect();
-    json!({
+    let mut content = json!({
         "update": "disable",
         "share": "disabled",
         "snapshots": false,
@@ -29,8 +64,11 @@ pub fn config_content(relay_exe: &Path, exec_dir: &Path, relay_secret: Option<&s
             "environment": environment,
             "codemode": false,
         }}},
-    })
-    .to_string()
+    });
+    if suppress_side_effects {
+        content["plugins"] = plugin_removals().into();
+    }
+    content.to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,9 +140,137 @@ pub fn has_pending_foreign(list: &Value, allowed: &[String]) -> bool {
         })
 }
 
+/// Полный снимок наблюдаемых серверов из `GET /api/mcp`. `None` — форма ответа
+/// неизвестна: старый снимок нельзя выдать за новый.
+///
+/// Имя проверяется до потолка и без обрезки: иначе два длинных имени с общим
+/// префиксом слились бы в чужую строку. В изолированной сессии чужие и выключенные
+/// строки отбрасываются до потолка, чтобы в карточку не попали чужие подробности.
+pub fn snapshot(list: &Value, isolate: bool, allowed: &[String]) -> Option<Vec<McpServerStatus>> {
+    let data = list.get("data")?.as_array()?;
+    let mut rows = Vec::new();
+    for server in data {
+        let Some(raw) = server.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = status_name(raw) else {
+            continue;
+        };
+        let status = status_of(server);
+        if isolate {
+            if name != SERVER_NAME && !allowed.iter().any(|allowed| allowed == &name) {
+                continue;
+            }
+            if server.pointer("/status/status").and_then(Value::as_str) == Some("disabled") {
+                continue;
+            }
+        }
+        if rows.iter().any(|row: &McpServerStatus| row.name == name) {
+            continue;
+        }
+        if rows.len() == MAX_STATUS_SERVERS {
+            break;
+        }
+        rows.push(McpServerStatus {
+            name,
+            status: status.into(),
+        });
+    }
+    Some(rows)
+}
+
+/// `mcp.status.changed` этой локации для поддерживаемого имени сервера. Событие
+/// другого процесса или каталога не повод перечитывать наш список.
+pub fn is_our_status_change(event: &Value, workdir: &Path) -> bool {
+    if event.get("type").and_then(Value::as_str) != Some("mcp.status.changed") {
+        return false;
+    }
+    let Some(directory) = event.pointer("/location/directory").and_then(Value::as_str) else {
+        return false;
+    };
+    if Path::new(directory) != workdir {
+        return false;
+    }
+    event
+        .pointer("/data/server")
+        .and_then(Value::as_str)
+        .is_some_and(status_name_supported)
+}
+
+/// Имя, которое может быть строкой снимка: имя CLI или зарезервированный canterlot.
+fn status_name(raw: &str) -> Option<String> {
+    status_name_supported(raw).then(|| raw.to_owned())
+}
+
+fn status_name_supported(raw: &str) -> bool {
+    raw == SERVER_NAME
+        || raw.len() <= MAX_STATUS_NAME_CHARS
+            && mcp_config::valid_name(raw)
+            && !raw.chars().any(char::is_control)
+}
+
+/// Только известные короткие слова. Незнакомое — `unknown`, а не успех; `error`
+/// и текст отказа остаются у CLI.
+fn status_of(server: &Value) -> &'static str {
+    let Some(raw) = server.pointer("/status/status").and_then(Value::as_str) else {
+        return "unknown";
+    };
+    match raw {
+        "connected" | "ready" | "ok" => "connected",
+        "starting" | "pending" => "starting",
+        "failed" | "error" => "failed",
+        "needs_auth" | "login" | "unauthorized" => "needs_auth",
+        "disconnected" | "stopped" | "disabled" => "disconnected",
+        _ => "unknown",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn execution_layer_suppresses_side_effect_plugins_and_keeps_the_relay_secret() {
+        let content: Value = serde_json::from_str(&config_content(
+            Path::new("/opt/relay"),
+            Path::new("/srv/execution"),
+            Some("secret"),
+            true,
+        ))
+        .unwrap();
+        assert_eq!(
+            content["plugins"],
+            json!(["-opencode.fork-notice", "-opencode.goal"])
+        );
+        assert_eq!(
+            content["mcp"]["servers"][SERVER_NAME]["environment"][canterlot_mcp::RELAY_SECRET_ENV],
+            "secret"
+        );
+        assert_eq!(content["mcp"]["servers"][SERVER_NAME]["codemode"], false);
+    }
+
+    #[test]
+    fn execution_layer_leaves_old_versions_without_the_plugin_key() {
+        let content: Value = serde_json::from_str(&config_content(
+            Path::new("/opt/relay"),
+            Path::new("/srv/execution"),
+            None,
+            false,
+        ))
+        .unwrap();
+        assert!(content.get("plugins").is_none());
+        assert!(content.get("mcp").is_some());
+    }
+
+    #[test]
+    fn probe_layer_has_only_the_plugin_removals() {
+        let content: Value = serde_json::from_str(&probe_config_content()).unwrap();
+        assert_eq!(
+            content,
+            json!({"plugins": ["-opencode.fork-notice", "-opencode.goal"]})
+        );
+    }
 
     #[test]
     fn status_of_canterlot_is_found_by_name() {
@@ -175,6 +341,133 @@ mod tests {
 
     fn has_pending_foreign_none(list: &Value) -> bool {
         has_pending_foreign(list, &[])
+    }
+
+    fn server(name: &str, status: &str) -> Value {
+        json!({"name": name, "status": {"status": status}})
+    }
+
+    fn rows(servers: &[McpServerStatus]) -> Vec<(&str, &str)> {
+        servers
+            .iter()
+            .map(|server| (server.name.as_str(), server.status.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_keeps_supported_names_and_drops_duplicates() {
+        let long = "x".repeat(MAX_STATUS_NAME_CHARS + 1);
+        let list = json!({"data": [
+            server("canterlot", "connected"),
+            server("context7", "pending"),
+            server("bad name", "connected"),
+            server("bad:name", "connected"),
+            server(&long, "connected"),
+            server("", "connected"),
+            server("-bad", "connected"),
+            server("canterlot", "failed"),
+        ]});
+        let servers = snapshot(&list, false, &[]).unwrap();
+        assert_eq!(
+            rows(&servers),
+            [("canterlot", "connected"), ("context7", "starting")]
+        );
+    }
+
+    #[test]
+    fn snapshot_caps_after_filtering_valid_rows() {
+        let mut data = vec![server("canterlot", "connected")];
+        for index in 0..70 {
+            data.push(server(&format!("srv-{index}"), "connected"));
+        }
+        let servers = snapshot(&json!({"data": data}), false, &[]).unwrap();
+        assert_eq!(servers.len(), MAX_STATUS_SERVERS);
+        assert_eq!(servers[0].name, "canterlot");
+        assert_eq!(servers[MAX_STATUS_SERVERS - 1].name, "srv-62");
+    }
+
+    #[test]
+    fn isolated_snapshot_hides_foreign_and_disabled_rows() {
+        let list = json!({"data": [
+            server("canterlot", "connected"),
+            server("context7", "pending"),
+            server("nanokvm", "connected"),
+            server("context7", "disabled"),
+        ]});
+        let allowed = ["context7".to_owned()];
+        let servers = snapshot(&list, true, &allowed).unwrap();
+        assert_eq!(
+            rows(&servers),
+            [("canterlot", "connected"), ("context7", "starting")]
+        );
+    }
+
+    #[test]
+    fn unknown_status_is_not_success_and_error_text_stays_out() {
+        let list = json!({"data": [
+            {"name": "canterlot", "status": {"status": "failed", "error": "secret"}},
+            {"name": "odd", "status": {"status": "weird"}},
+            {"name": "missing", "status": {}},
+            {"name": "legacy", "status": "connected"},
+        ]});
+        let servers = snapshot(&list, false, &[]).unwrap();
+        assert_eq!(
+            rows(&servers),
+            [
+                ("canterlot", "failed"),
+                ("odd", "unknown"),
+                ("missing", "unknown"),
+                ("legacy", "unknown"),
+            ]
+        );
+        assert!(!format!("{servers:?}").contains("secret"));
+    }
+
+    #[test]
+    fn unknown_response_shape_is_not_a_snapshot() {
+        assert!(snapshot(&json!({"servers": []}), false, &[]).is_none());
+        assert!(snapshot(&json!({"data": {}}), false, &[]).is_none());
+        assert!(snapshot(&json!([]), false, &[]).is_none());
+        assert_eq!(
+            snapshot(&json!({"data": []}), false, &[]).unwrap(),
+            Vec::<McpServerStatus>::new()
+        );
+    }
+
+    #[test]
+    fn a_status_change_counts_only_for_our_location_and_supported_name() {
+        let workdir = Path::new("/srv/execution");
+        let event = |directory: &str, server: &str| {
+            json!({"type": "mcp.status.changed",
+                "location": {"directory": directory},
+                "data": {"server": server}})
+        };
+        assert!(is_our_status_change(
+            &event("/srv/execution", "canterlot"),
+            workdir
+        ));
+        assert!(is_our_status_change(
+            &event("/srv/execution", "context7"),
+            workdir
+        ));
+        assert!(!is_our_status_change(
+            &event("/srv/other", "canterlot"),
+            workdir
+        ));
+        assert!(!is_our_status_change(
+            &json!({"type": "mcp.status.changed", "data": {"server": "canterlot"}}),
+            workdir
+        ));
+        assert!(!is_our_status_change(
+            &event("/srv/execution", "bad name"),
+            workdir
+        ));
+        assert!(!is_our_status_change(
+            &json!({"type": "mcp.tools.changed",
+                "location": {"directory": "/srv/execution"},
+                "data": {"server": "canterlot"}}),
+            workdir
+        ));
     }
 
     #[test]
