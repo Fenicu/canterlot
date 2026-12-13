@@ -9,13 +9,16 @@ use std::{
 };
 
 use canterlot_proto::{
-    limits::{MAX_CLAUDE_HISTORIES, MAX_WORKDIR_SUGGESTIONS},
+    limits::{
+        MAX_CLAUDE_HISTORIES, MAX_SESSION_CATALOG_ENTRIES, MAX_SESSION_CATALOG_REPLY_BYTES,
+        MAX_WORKDIR_SUGGESTIONS, valid_session_catalog_name,
+    },
     worker::v1::{
         CancelOpenCodeLogin, ClaudeHistories, ClaudeHistory, ControlDown, ListClaudeHistories,
         McpConfigRequest, McpConfigResult, McpServersOverview, OpenCodeCatalogOverview,
         OpenCodeModelFilter, ProbePath, ReadOwnerInstructions, RequestMcpServers,
-        RequestOpenCodeCatalog, RequestOpenCodeLogin, SuggestWorkdirs, WorkdirSuggestions,
-        control_down,
+        RequestOpenCodeCatalog, RequestOpenCodeLogin, RequestSessionCatalog, SessionCatalogReply,
+        SessionCatalogStatus, SuggestWorkdirs, WorkdirSuggestions, control_down,
     },
 };
 use chrono::{DateTime, Utc};
@@ -76,6 +79,10 @@ pub const CAPABILITY_NUDGE_V1: &str = "nudge_v1";
 pub const CAPABILITY_RESOURCE_LEASE_V1: &str = "resource_lease_v1";
 pub const CAPABILITY_SECRET_REQUESTS_V2: &str = "secret_requests_v2";
 pub const CAPABILITY_SCHEDULE_PRECHECK_V1: &str = "schedule_precheck_v1";
+/// Воркер отвечает на `RequestSessionCatalog` каталогом активного исполнения.
+/// Возможность пока нигде не объявляется и не согласовывается: канал строится
+/// и проверяется здесь, активация — отдельная задача.
+pub const CAPABILITY_SESSION_CATALOG_CODEX_V1: &str = "session_catalog_codex_v1";
 /// Воркер умеет быть несущей раннеров: получает `RunnersAssigned`, просит токены раннеров и
 /// шлёт наблюдения. Хаб принимает эти сообщения только на соединении с этой возможностью и
 /// только от машины `worker` с флагом `is_carrier`.
@@ -127,6 +134,11 @@ pub const MAX_OWNER_READS_PER_MACHINE: usize = 4;
 pub const MAX_HISTORY_REQUESTS_PER_MACHINE: usize = 4;
 /// Проб пути на машину одновременно: взвод, опрос будильника, автопинок.
 pub const MAX_PATH_PROBES_PER_MACHINE: usize = 4;
+/// Ожиданий каталога исполнения на машину одновременно.
+pub const MAX_SESSION_CATALOGS_PER_MACHINE: usize = 4;
+/// Верхняя граница ожидания каталога исполнения: вызывающий задаёт срок
+/// короче, длиннее ждать каталог нельзя.
+pub const MAX_SESSION_CATALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Availability {
@@ -168,6 +180,68 @@ type PrecheckWaiters = Waiters<(
     Uuid,
     oneshot::Sender<canterlot_proto::worker::v1::PrecheckResult>,
 )>;
+
+/// Ожидание каталога исполнения: соединение, запрос как отправлен и отправитель.
+/// Запрос хранится целиком, чтобы ответ сверялся с ним до освобождения слота.
+struct SessionCatalogPending {
+    connection_id: Uuid,
+    request: RequestSessionCatalog,
+    sender: oneshot::Sender<SessionCatalogReply>,
+}
+type SessionCatalogWaiters = Waiters<SessionCatalogPending>;
+
+/// Отказ запроса каталога исполнения до ответа живого воркера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCatalogFailure {
+    NoSession,
+    CapabilityMissing,
+    Busy,
+    NoAnswer,
+    Invalid,
+    Unsupported,
+}
+
+/// Канонический непустой UUID: строка ровно та, что печатает `Uuid::to_string`.
+fn canonical_uuid(text: &str) -> Option<Uuid> {
+    let parsed = Uuid::parse_str(text).ok()?;
+    (parsed != Uuid::nil() && parsed.to_string() == text).then_some(parsed)
+}
+
+/// Полная проверка ответа каталога до любого освобождения ожидания: статус,
+/// снимок, строки и размер. Привязку здесь не проверяют — её сверяет
+/// `finish_session_catalog` с сохранённым запросом.
+fn valid_session_catalog_reply(reply: &SessionCatalogReply) -> bool {
+    use prost::Message as _;
+    if reply.encoded_len() > MAX_SESSION_CATALOG_REPLY_BYTES {
+        return false;
+    }
+    match reply.status {
+        x if x == SessionCatalogStatus::Ready as i32 => {
+            if canonical_uuid(&reply.snapshot_id).is_none()
+                || reply.entries.len() > MAX_SESSION_CATALOG_ENTRIES
+            {
+                return false;
+            }
+            let mut selections = std::collections::HashSet::new();
+            let mut names = std::collections::HashSet::new();
+            reply.entries.iter().all(|entry| {
+                canonical_uuid(&entry.selection_id).is_some()
+                    && entry.kind
+                        == canterlot_proto::worker::v1::SessionCatalogEntryKind::CodexProjectSkill
+                            as i32
+                    && valid_session_catalog_name(&entry.name)
+                    && selections.insert(entry.selection_id.clone())
+                    && names.insert(entry.name.to_lowercase())
+            })
+        }
+        x if x == SessionCatalogStatus::Unavailable as i32
+            || x == SessionCatalogStatus::Busy as i32 =>
+        {
+            reply.snapshot_id.is_empty() && reply.entries.is_empty()
+        }
+        _ => false,
+    }
+}
 
 /// Прикладная проба живости после просроченной квитанции команды.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +305,7 @@ pub struct Registry {
     histories: ClaudeHistoryWaiters,
     probes: PathProbeWaiters,
     prechecks: PrecheckWaiters,
+    session_catalogs: SessionCatalogWaiters,
     app_probes: Arc<Mutex<HashMap<Uuid, AppProbeState>>>,
     owner_overview: OwnerOverviewWaiters,
     owner_files: OwnerFileWaiters,
@@ -313,6 +388,7 @@ impl Registry {
             histories: Arc::default(),
             probes: Arc::default(),
             prechecks: Arc::default(),
+            session_catalogs: Arc::default(),
             app_probes: Arc::default(),
             owner_overview: Arc::default(),
             owner_files: Arc::default(),
@@ -615,6 +691,45 @@ impl Registry {
             .retain(|(id, _), (stored, _)| *id != machine_id || *stored != connection_id);
     }
 
+    /// Снимает ожидания каталога ровно того соединения, что закончилось:
+    /// ожидание замены не трогается даже при гонке замены.
+    fn cancel_session_catalogs_for_connection(&self, machine_id: Uuid, connection_id: Uuid) {
+        self.session_catalogs
+            .lock()
+            .expect("session catalog waiters lock")
+            .retain(|(id, _), pending| *id != machine_id || pending.connection_id != connection_id);
+    }
+
+    /// Управляющий канал, аренда и сверка каталога исполнения одним снимком,
+    /// как у предпроверки: замена потока между снимками невозможна.
+    fn session_catalog_channel(
+        &self,
+        machine_id: Uuid,
+    ) -> Option<(
+        mpsc::Sender<ControlDown>,
+        Uuid,
+        bool,
+        bool,
+        CancellationToken,
+    )> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine_id)?;
+        if self.refresh(entry) == Availability::Unavailable {
+            return None;
+        }
+        let has_capability = entry
+            .capabilities
+            .iter()
+            .any(|capability| capability == CAPABILITY_SESSION_CATALOG_CODEX_V1);
+        Some((
+            entry.commands.clone(),
+            entry.info.connection_id,
+            has_capability,
+            entry.reconciled,
+            entry.cancel.clone(),
+        ))
+    }
+
     /// Подсказка рабочей папки от живого воркера. Нет сеанса с возможностью, занято или
     /// вышел срок: пустой список, форма остаётся со свободным вводом.
     pub async fn suggest_workdirs(
@@ -874,6 +989,7 @@ impl Registry {
             // Замена уже зарегистрировалась: чужое ожидание не трогаем,
             // своё будим, чтобы не висеть до таймера.
             self.cancel_prechecks_for_connection(machine_id, connection_id);
+            self.cancel_session_catalogs_for_connection(machine_id, connection_id);
             return false;
         };
         entry.cancel.cancel();
@@ -882,6 +998,7 @@ impl Registry {
         // отправитель бросается, `ask_precheck` сразу получает `NoAnswer`.
         // Зачистка строго по соединению: ожидание замены переживает отбой старого.
         self.cancel_prechecks_for_connection(machine_id, connection_id);
+        self.cancel_session_catalogs_for_connection(machine_id, connection_id);
         true
     }
 
@@ -972,6 +1089,145 @@ impl Registry {
                 .is_some_and(|(stored, _)| *stored == connection_id && live == Some(connection_id));
             if matches {
                 waiters.remove(&key).map(|(_, waiter)| waiter)
+            } else {
+                None
+            }
+        };
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(reply);
+        }
+    }
+
+    /// Запрос каталога активного исполнения у живого воркера. Идентификатор
+    /// запроса чеканит хаб; привязка (разговор, исполнение, поколение, харнесс)
+    /// приходит от будущего вызывающего с хаба и сверяется с ответом целиком.
+    /// Путь и имя навыка с клиента не принимаются никогда. Пока поддержан
+    /// только Codex; прочие харнессы — `Unsupported` без запроса воркеру.
+    pub async fn request_session_catalog(
+        &self,
+        machine_id: Uuid,
+        conversation_id: Uuid,
+        execution_id: Uuid,
+        execution_generation: u64,
+        harness: &str,
+        wait: std::time::Duration,
+    ) -> Result<SessionCatalogReply, SessionCatalogFailure> {
+        if conversation_id == Uuid::nil()
+            || execution_id == Uuid::nil()
+            || execution_generation == 0
+            || harness.is_empty()
+            || wait.is_zero()
+        {
+            return Err(SessionCatalogFailure::Invalid);
+        }
+        if harness != "codex" {
+            return Err(SessionCatalogFailure::Unsupported);
+        }
+        let Some((sender, connection_id, has_capability, reconciled, lease)) =
+            self.session_catalog_channel(machine_id)
+        else {
+            return Err(SessionCatalogFailure::NoSession);
+        };
+        if !has_capability {
+            return Err(SessionCatalogFailure::CapabilityMissing);
+        }
+        if !reconciled {
+            return Err(SessionCatalogFailure::NoSession);
+        }
+        if lease.is_cancelled() {
+            return Err(SessionCatalogFailure::NoAnswer);
+        }
+        let request = RequestSessionCatalog {
+            request_id: Uuid::now_v7().to_string(),
+            conversation_id: conversation_id.to_string(),
+            execution_id: execution_id.to_string(),
+            execution_generation,
+            harness: harness.to_owned(),
+        };
+        let request_id =
+            canonical_uuid(&request.request_id).expect("server-minted request id is canonical");
+        let key = (machine_id, request_id);
+        let (answer, answered) = oneshot::channel();
+        {
+            let mut waiters = self
+                .session_catalogs
+                .lock()
+                .expect("session catalog waiters lock");
+            let mut busy = 0usize;
+            let mut duplicate = false;
+            for ((id, _), pending) in waiters.iter() {
+                if *id == machine_id {
+                    busy += 1;
+                    duplicate = duplicate || pending.request.execution_id == request.execution_id;
+                }
+            }
+            if busy >= MAX_SESSION_CATALOGS_PER_MACHINE || duplicate {
+                return Err(SessionCatalogFailure::Busy);
+            }
+            waiters.insert(
+                key,
+                SessionCatalogPending {
+                    connection_id,
+                    request: request.clone(),
+                    sender: answer,
+                },
+            );
+        }
+        let _slot = waiter_slot(
+            self.session_catalogs.clone(),
+            key,
+            "session catalog waiters lock",
+        );
+        let message = ControlDown {
+            msg: Some(control_down::Msg::RequestSessionCatalog(request)),
+        };
+        if sender.try_send(message).is_err() {
+            return Err(SessionCatalogFailure::Busy);
+        }
+        // Ожидание привязано к захваченной аренде: обрыв или замена будят его
+        // сразу, а срок вызывающего ограничен сверху.
+        tokio::select! {
+            reply = tokio::time::timeout(wait.min(MAX_SESSION_CATALOG_WAIT), answered) => {
+                reply.ok().and_then(Result::ok).ok_or(SessionCatalogFailure::NoAnswer)
+            }
+            () = lease.cancelled() => Err(SessionCatalogFailure::NoAnswer),
+        }
+    }
+
+    /// Ответ каталога принимается только от спрошенной машины, только с живого
+    /// соединения, которому ушёл запрос, и только при полном совпадении
+    /// повторённой привязки с сохранённым запросом. Чужая или битая копия
+    /// ожидание не освобождает и не завершает: верный ответ ещё может прийти.
+    pub fn finish_session_catalog(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        reply: SessionCatalogReply,
+    ) {
+        let Some(request) = reply.request.as_ref() else {
+            return;
+        };
+        let Some(request_id) = canonical_uuid(&request.request_id) else {
+            return;
+        };
+        if !valid_session_catalog_reply(&reply) {
+            return;
+        }
+        let live = self.session_info(machine_id).map(|info| info.connection_id);
+        if live != Some(connection_id) || !self.is_reconciled(machine_id) {
+            return;
+        }
+        let waiter = {
+            let mut waiters = self
+                .session_catalogs
+                .lock()
+                .expect("session catalog waiters lock");
+            let key = (machine_id, request_id);
+            let matches = waiters.get(&key).is_some_and(|pending| {
+                pending.connection_id == connection_id && &pending.request == request
+            });
+            if matches {
+                waiters.remove(&key).map(|pending| pending.sender)
             } else {
                 None
             }
@@ -1576,6 +1832,7 @@ impl Registry {
             // Замена уже зарегистрировалась: чужое ожидание не трогаем,
             // своё будим, чтобы не висеть до таймера.
             self.cancel_prechecks_for_connection(machine_id, connection_id);
+            self.cancel_session_catalogs_for_connection(machine_id, connection_id);
             return;
         }
         let entry = entries.remove(&machine_id).expect("current session");
@@ -1588,6 +1845,7 @@ impl Registry {
         let _ = self.changes.send((machine_id, Availability::Unavailable));
         drop(entries);
         self.cancel_prechecks_for_connection(machine_id, connection_id);
+        self.cancel_session_catalogs_for_connection(machine_id, connection_id);
     }
 
     fn refresh(&self, entry: &mut SessionEntry) -> Availability {
@@ -1794,6 +2052,8 @@ impl Drop for ControlLease {
         // Обрыв потока будит ровно своё ожидание: чужое соединение не трогаем.
         self.registry
             .cancel_prechecks_for_connection(self.machine_id, self.connection_id);
+        self.registry
+            .cancel_session_catalogs_for_connection(self.machine_id, self.connection_id);
     }
 }
 
@@ -2320,5 +2580,711 @@ mod tests {
                 .await,
             Err(PrecheckFailure::NoSession)
         );
+    }
+
+    use canterlot_proto::worker::v1::{
+        RequestSessionCatalog, SessionCatalogEntry, SessionCatalogEntryKind, SessionCatalogReply,
+        SessionCatalogStatus,
+    };
+
+    fn catalog_entry(selection: &str, name: &str) -> SessionCatalogEntry {
+        SessionCatalogEntry {
+            selection_id: selection.to_owned(),
+            kind: SessionCatalogEntryKind::CodexProjectSkill as i32,
+            name: name.to_owned(),
+        }
+    }
+
+    fn catalog_reply(
+        request: RequestSessionCatalog,
+        status: i32,
+        snapshot_id: &str,
+        entries: Vec<SessionCatalogEntry>,
+    ) -> SessionCatalogReply {
+        SessionCatalogReply {
+            request: Some(request),
+            status,
+            snapshot_id: snapshot_id.to_owned(),
+            entries,
+        }
+    }
+
+    fn ready_reply(request: RequestSessionCatalog, names: &[&str]) -> SessionCatalogReply {
+        let entries = names
+            .iter()
+            .map(|name| catalog_entry(&Uuid::now_v7().to_string(), name))
+            .collect();
+        catalog_reply(
+            request,
+            SessionCatalogStatus::Ready as i32,
+            &Uuid::now_v7().to_string(),
+            entries,
+        )
+    }
+
+    /// Живое соединение с согласованной возможностью каталога и сверкой.
+    fn catalog_registry() -> (
+        Registry,
+        Uuid,
+        Uuid,
+        ControlLease,
+        mpsc::Receiver<ControlDown>,
+    ) {
+        let registry = Registry::new(HubTimers::default());
+        let machine = Uuid::now_v7();
+        let connection = Uuid::now_v7();
+        let (lease, commands) = registry.register(machine, connection, vec![]).unwrap();
+        registry.mark_accepted(
+            machine,
+            connection,
+            &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()],
+        );
+        registry.mark_reconciled(machine, connection);
+        (registry, machine, connection, lease, commands)
+    }
+
+    async fn recv_catalog_request(
+        commands: &mut mpsc::Receiver<ControlDown>,
+    ) -> RequestSessionCatalog {
+        let down = tokio::time::timeout(std::time::Duration::from_secs(5), commands.recv())
+            .await
+            .expect("catalog request sent")
+            .expect("command channel open");
+        match down.msg {
+            Some(canterlot_proto::worker::v1::control_down::Msg::RequestSessionCatalog(
+                request,
+            )) => request,
+            other => panic!("expected catalog request, got {other:?}"),
+        }
+    }
+
+    fn spawn_catalog(
+        registry: &Registry,
+        machine: Uuid,
+        conversation: Uuid,
+        execution: Uuid,
+        generation: u64,
+        harness: &'static str,
+        wait: std::time::Duration,
+    ) -> tokio::task::JoinHandle<Result<SessionCatalogReply, SessionCatalogFailure>> {
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            registry
+                .request_session_catalog(
+                    machine,
+                    conversation,
+                    execution,
+                    generation,
+                    harness,
+                    wait,
+                )
+                .await
+        })
+    }
+
+    #[tokio::test]
+    async fn session_catalog_ready_empty_and_unavailable_replies_reach_the_caller() {
+        let (registry, machine, connection, _lease, mut commands) = catalog_registry();
+        let conversation = Uuid::now_v7();
+        let execution = Uuid::now_v7();
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            conversation,
+            execution,
+            3,
+            "codex",
+            std::time::Duration::from_secs(5),
+        );
+        let request = recv_catalog_request(&mut commands).await;
+        // Сервер чеканит запрос и повторяет привязку как есть.
+        assert_eq!(
+            Uuid::parse_str(&request.request_id).unwrap().to_string(),
+            request.request_id
+        );
+        assert_ne!(Uuid::parse_str(&request.request_id).unwrap(), Uuid::nil());
+        assert_eq!(request.conversation_id, conversation.to_string());
+        assert_eq!(request.execution_id, execution.to_string());
+        assert_eq!(request.execution_generation, 3);
+        assert_eq!(request.harness, "codex");
+        registry.finish_session_catalog(
+            machine,
+            connection,
+            ready_reply(request.clone(), &["review", "проверка-1", "a_b.c-d"]),
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("catalog answer arrives")
+            .expect("catalog task runs")
+            .expect("ready reply accepted");
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.entries.len(), 3);
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
+
+        // Готовый пустой каталог отличен от недоступности: снимок обязателен.
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            conversation,
+            Uuid::now_v7(),
+            1,
+            "codex",
+            std::time::Duration::from_secs(5),
+        );
+        let request = recv_catalog_request(&mut commands).await;
+        registry.finish_session_catalog(machine, connection, ready_reply(request, &[]));
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("empty answer arrives")
+            .expect("catalog task runs")
+            .expect("empty ready reply accepted");
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert!(!reply.snapshot_id.is_empty());
+        assert!(reply.entries.is_empty());
+
+        // Явная недоступность воркера — тоже ответ, а не отказ хаба.
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            conversation,
+            Uuid::now_v7(),
+            1,
+            "codex",
+            std::time::Duration::from_secs(5),
+        );
+        let request = recv_catalog_request(&mut commands).await;
+        registry.finish_session_catalog(
+            machine,
+            connection,
+            catalog_reply(
+                request,
+                SessionCatalogStatus::Unavailable as i32,
+                "",
+                vec![],
+            ),
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("unavailable answer arrives")
+            .expect("catalog task runs")
+            .expect("unavailable reply accepted");
+        assert_eq!(reply.status, SessionCatalogStatus::Unavailable as i32);
+    }
+
+    #[tokio::test]
+    async fn session_catalog_malformed_binding_and_unsupported_harness_fail_fast() {
+        let (registry, machine, _connection, _lease, mut commands) = catalog_registry();
+        let conversation = Uuid::now_v7();
+        let execution = Uuid::now_v7();
+        let wait = std::time::Duration::from_secs(1);
+        for (conversation_id, execution_id, generation, harness) in [
+            (Uuid::nil(), execution, 1, "codex"),
+            (conversation, Uuid::nil(), 1, "codex"),
+            (conversation, execution, 0, "codex"),
+            (conversation, execution, 1, ""),
+        ] {
+            assert_eq!(
+                registry
+                    .request_session_catalog(
+                        machine,
+                        conversation_id,
+                        execution_id,
+                        generation,
+                        harness,
+                        wait
+                    )
+                    .await,
+                Err(SessionCatalogFailure::Invalid),
+                "binding {conversation_id} {execution_id} {generation} {harness:?}"
+            );
+        }
+        assert_eq!(
+            registry
+                .request_session_catalog(
+                    machine,
+                    conversation,
+                    execution,
+                    1,
+                    "codex",
+                    std::time::Duration::ZERO
+                )
+                .await,
+            Err(SessionCatalogFailure::Invalid)
+        );
+        for harness in ["claude_code", "opencode", "pi"] {
+            assert_eq!(
+                registry
+                    .request_session_catalog(machine, conversation, execution, 1, harness, wait)
+                    .await,
+                Err(SessionCatalogFailure::Unsupported),
+                "harness {harness}"
+            );
+        }
+        assert_eq!(
+            registry
+                .request_session_catalog(Uuid::now_v7(), conversation, execution, 1, "codex", wait)
+                .await,
+            Err(SessionCatalogFailure::NoSession)
+        );
+        // Ничего из отклонённого не ушло воркеру.
+        assert!(commands.try_recv().is_err());
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_catalog_requires_capability_and_reconciliation() {
+        let registry = Registry::new(HubTimers::default());
+        let machine = Uuid::now_v7();
+        let connection = Uuid::now_v7();
+        let (_lease, mut commands) = registry.register(machine, connection, vec![]).unwrap();
+        let conversation = Uuid::now_v7();
+        let execution = Uuid::now_v7();
+        let wait = std::time::Duration::from_secs(1);
+        registry.mark_accepted(machine, connection, &["exec_v1".to_owned()]);
+        assert_eq!(
+            registry
+                .request_session_catalog(machine, conversation, execution, 1, "codex", wait)
+                .await,
+            Err(SessionCatalogFailure::CapabilityMissing)
+        );
+        // Возможность есть, сверки ещё нет: запрос не уходит.
+        registry.mark_accepted(
+            machine,
+            connection,
+            &[
+                "exec_v1".to_owned(),
+                CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned(),
+            ],
+        );
+        assert!(!registry.is_reconciled(machine));
+        assert_eq!(
+            registry
+                .request_session_catalog(machine, conversation, execution, 1, "codex", wait)
+                .await,
+            Err(SessionCatalogFailure::NoSession)
+        );
+        assert!(commands.try_recv().is_err());
+        registry.mark_reconciled(machine, connection);
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            conversation,
+            execution,
+            1,
+            "codex",
+            std::time::Duration::from_secs(5),
+        );
+        let request = recv_catalog_request(&mut commands).await;
+        registry.finish_session_catalog(machine, connection, ready_reply(request, &[]));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+                .await
+                .expect("answer arrives")
+                .expect("task runs")
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_catalog_wrong_or_malformed_replies_cannot_consume_the_waiter() {
+        let (registry, machine, connection, _lease, mut commands) = catalog_registry();
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            2,
+            "codex",
+            std::time::Duration::from_secs(30),
+        );
+        let request = recv_catalog_request(&mut commands).await;
+        let snapshot = Uuid::now_v7().to_string();
+        let selection = Uuid::now_v7().to_string();
+        let mut wrong_execution = request.clone();
+        wrong_execution.execution_id = Uuid::now_v7().to_string();
+        let mut wrong_generation = request.clone();
+        wrong_generation.execution_generation = 99;
+        let mut wrong_harness = request.clone();
+        wrong_harness.harness = "claude_code".into();
+        let mut wrong_conversation = request.clone();
+        wrong_conversation.conversation_id = Uuid::now_v7().to_string();
+        // 257 строк: больше предела — ответ не принимается целиком.
+        let many: Vec<SessionCatalogEntry> = (0..257)
+            .map(|index| catalog_entry(&Uuid::now_v7().to_string(), &format!("skill{index}")))
+            .collect();
+        let malformed: Vec<SessionCatalogReply> = vec![
+            catalog_reply(request.clone(), 0, &snapshot, vec![]),
+            catalog_reply(request.clone(), 99, &snapshot, vec![]),
+            catalog_reply(request.clone(), -1, &snapshot, vec![]),
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Ready as i32,
+                "",
+                vec![],
+            ),
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Ready as i32,
+                &Uuid::nil().to_string(),
+                vec![],
+            ),
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Ready as i32,
+                "not-a-uuid",
+                vec![],
+            ),
+            catalog_reply(
+                wrong_execution,
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                vec![],
+            ),
+            catalog_reply(
+                wrong_generation,
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                vec![],
+            ),
+            catalog_reply(
+                wrong_harness,
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                vec![],
+            ),
+            catalog_reply(
+                wrong_conversation,
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                vec![],
+            ),
+            SessionCatalogReply {
+                request: None,
+                status: SessionCatalogStatus::Ready as i32,
+                snapshot_id: snapshot.clone(),
+                entries: vec![],
+            },
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                vec![
+                    catalog_entry(&selection, "review"),
+                    catalog_entry(&selection, "other"),
+                ],
+            ),
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                vec![
+                    catalog_entry(&Uuid::now_v7().to_string(), "Review"),
+                    catalog_entry(&Uuid::now_v7().to_string(), "review"),
+                ],
+            ),
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                vec![catalog_entry(&Uuid::nil().to_string(), "review")],
+            ),
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                vec![SessionCatalogEntry {
+                    selection_id: selection.clone(),
+                    kind: 0,
+                    name: "review".into(),
+                }],
+            ),
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                vec![SessionCatalogEntry {
+                    selection_id: selection.clone(),
+                    kind: 42,
+                    name: "review".into(),
+                }],
+            ),
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Unavailable as i32,
+                &snapshot,
+                vec![],
+            ),
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Busy as i32,
+                "",
+                vec![catalog_entry(&selection, "review")],
+            ),
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                many,
+            ),
+        ];
+        for name in [
+            "",
+            "has space",
+            "has/slash",
+            "has\\backslash",
+            "..",
+            "double..dot",
+            "-leading",
+            "trailing-",
+            "\u{202e}reversed",
+            "invis\u{200b}ible",
+            "a\u{00ad}soft",
+        ] {
+            let mut entries = vec![catalog_entry(&selection, "good")];
+            entries.push(catalog_entry(&Uuid::now_v7().to_string(), name));
+            let bad = catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                entries,
+            );
+            registry.finish_session_catalog(machine, connection, bad);
+            assert_eq!(
+                registry.session_catalogs.lock().unwrap().len(),
+                1,
+                "name {name:?}"
+            );
+            assert!(!waiting.is_finished(), "name {name:?}");
+        }
+        let long_name = "a".repeat(65);
+        registry.finish_session_catalog(
+            machine,
+            connection,
+            catalog_reply(
+                request.clone(),
+                SessionCatalogStatus::Ready as i32,
+                &snapshot,
+                vec![catalog_entry(&selection, &long_name)],
+            ),
+        );
+        assert_eq!(registry.session_catalogs.lock().unwrap().len(), 1);
+        for bad in malformed {
+            registry.finish_session_catalog(machine, connection, bad);
+            assert_eq!(registry.session_catalogs.lock().unwrap().len(), 1);
+            assert!(!waiting.is_finished());
+        }
+        // Чужое соединение тоже не завершает ожидание.
+        registry.finish_session_catalog(
+            machine,
+            Uuid::now_v7(),
+            ready_reply(request.clone(), &["review"]),
+        );
+        assert!(!waiting.is_finished());
+        assert_eq!(registry.session_catalogs.lock().unwrap().len(), 1);
+        // Верный ответ после всех чужих попыток ожидания не потерял.
+        registry.finish_session_catalog(machine, connection, ready_reply(request, &["review"]));
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("good answer arrives")
+            .expect("task runs")
+            .expect("good reply accepted");
+        assert_eq!(reply.entries[0].name, "review");
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_catalog_capacity_duplicate_execution_and_full_channel_are_busy() {
+        let (registry, machine, connection, _lease, mut commands) = catalog_registry();
+        let conversation = Uuid::now_v7();
+        let mut waiting = Vec::new();
+        let mut executions = Vec::new();
+        for _ in 0..MAX_SESSION_CATALOGS_PER_MACHINE {
+            let execution = Uuid::now_v7();
+            executions.push(execution);
+            waiting.push(spawn_catalog(
+                &registry,
+                machine,
+                conversation,
+                execution,
+                1,
+                "codex",
+                std::time::Duration::from_secs(30),
+            ));
+            let _request = recv_catalog_request(&mut commands).await;
+        }
+        // Пятое ожидание на машину не ставится.
+        assert_eq!(
+            registry
+                .request_session_catalog(
+                    machine,
+                    conversation,
+                    Uuid::now_v7(),
+                    1,
+                    "codex",
+                    std::time::Duration::from_secs(1)
+                )
+                .await,
+            Err(SessionCatalogFailure::Busy)
+        );
+        // Дубликат активного исполнения на той же машине — тоже занято.
+        assert_eq!(
+            registry
+                .request_session_catalog(
+                    machine,
+                    conversation,
+                    executions[0],
+                    1,
+                    "codex",
+                    std::time::Duration::from_secs(1)
+                )
+                .await,
+            Err(SessionCatalogFailure::Busy)
+        );
+        for task in &waiting {
+            task.abort();
+        }
+        for task in waiting {
+            let _ = task.await;
+        }
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
+
+        // Полный канал команд воркера: запрос не ставится в ожидание.
+        let (registry, machine, _connection, _lease, _commands) = catalog_registry();
+        let sender = registry.command_sender(machine).expect("live sender");
+        for _ in 0..64 {
+            sender
+                .try_send(ControlDown { msg: None })
+                .expect("channel fills");
+        }
+        assert_eq!(
+            registry
+                .request_session_catalog(
+                    machine,
+                    conversation,
+                    Uuid::now_v7(),
+                    1,
+                    "codex",
+                    std::time::Duration::from_secs(1)
+                )
+                .await,
+            Err(SessionCatalogFailure::Busy)
+        );
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
+        let _ = connection;
+    }
+
+    #[tokio::test]
+    async fn session_catalog_timeout_and_caller_drop_release_the_slot() {
+        let (registry, machine, connection, _lease, mut commands) = catalog_registry();
+        let conversation = Uuid::now_v7();
+        let execution = Uuid::now_v7();
+        // Молчащий воркер: срок вышел, слот ушёл, поздний ответ никого не будит.
+        assert_eq!(
+            registry
+                .request_session_catalog(
+                    machine,
+                    conversation,
+                    execution,
+                    1,
+                    "codex",
+                    std::time::Duration::from_millis(20)
+                )
+                .await,
+            Err(SessionCatalogFailure::NoAnswer)
+        );
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
+        let late = recv_catalog_request(&mut commands).await;
+        registry.finish_session_catalog(machine, connection, ready_reply(late, &["review"]));
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
+
+        // Брошенный вызывающий: будущее ожидания умерло вместе с задачей.
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            conversation,
+            Uuid::now_v7(),
+            1,
+            "codex",
+            std::time::Duration::from_secs(30),
+        );
+        let _request = recv_catalog_request(&mut commands).await;
+        assert_eq!(registry.session_catalogs.lock().unwrap().len(), 1);
+        waiting.abort();
+        let _ = waiting.await;
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_catalog_disconnect_and_replacement_do_not_leak_waiters() {
+        let (registry, machine, connection, lease, mut commands) = catalog_registry();
+        let conversation = Uuid::now_v7();
+        let execution = Uuid::now_v7();
+        // Обрыв соединения будит ожидание сразу.
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            conversation,
+            execution,
+            1,
+            "codex",
+            std::time::Duration::from_secs(30),
+        );
+        let old_request = recv_catalog_request(&mut commands).await;
+        assert!(registry.disconnect_control(machine, connection));
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("waiter wakes on disconnect")
+            .expect("task runs");
+        assert_eq!(outcome, Err(SessionCatalogFailure::NoAnswer));
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
+        drop(lease);
+
+        // Замена соединения: поздний ответ старого не завершает новое ожидание.
+        let (registry, machine, connection, _lease, mut commands) = catalog_registry();
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            conversation,
+            execution,
+            1,
+            "codex",
+            std::time::Duration::from_secs(30),
+        );
+        let request = recv_catalog_request(&mut commands).await;
+        registry.finish_session_catalog(machine, connection, ready_reply(old_request, &["stale"]));
+        assert!(!waiting.is_finished());
+        registry.finish_session_catalog(
+            machine,
+            connection,
+            ready_reply(request.clone(), &["fresh"]),
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("fresh answer arrives")
+            .expect("task runs")
+            .expect("fresh reply accepted");
+        assert_eq!(reply.entries[0].name, "fresh");
+    }
+
+    #[tokio::test]
+    async fn session_catalog_lease_drop_wakes_the_waiter() {
+        let (registry, machine, _connection, lease, mut commands) = catalog_registry();
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            1,
+            "codex",
+            std::time::Duration::from_secs(30),
+        );
+        let _request = recv_catalog_request(&mut commands).await;
+        drop(lease);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("waiter wakes on lease drop")
+            .expect("task runs");
+        assert_eq!(outcome, Err(SessionCatalogFailure::NoAnswer));
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
     }
 }
