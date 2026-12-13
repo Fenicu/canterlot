@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { onMount, untrack } from 'svelte';
+	import { onDestroy, onMount, untrack } from 'svelte';
 	import { browserRuntime } from '#lib/app/browser.js';
 	import { getRuntime, type Runtime } from '#lib/app/runtime.js';
 	import { loadConfig } from '#lib/api/config.js';
@@ -15,6 +15,8 @@
 	import { sessionBookmarks, type ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
 	import type { BookmarkView } from '#lib/bookmarks/model.js';
 	import Timeline from '#lib/timeline/Timeline.svelte';
+	import { setDilSession } from '#lib/timeline/dilContext.js';
+	import { DilSession } from '#lib/timeline/dilSession.svelte.js';
 	import ChatHeader from './ChatHeader.svelte';
 	import PauseCards from './PauseCards.svelte';
 	import SpawnQueueStrip from './SpawnQueueStrip.svelte';
@@ -89,6 +91,14 @@
 
 	// Прервать ход можно из живой строки хода и из меню сессии: у них одно состояние.
 	const interrupt = untrack(() => new InterruptControl({ conversationId: chat.id }));
+
+	// Локальное состояние карточек DIL живёт вместе с открытым разговором:
+	// экран ставит сеанс в контекст ленты, закрытие экрана его очищает.
+	const dilChatSession = untrack(() => new DilSession(chat.id));
+	setDilSession(dilChatSession);
+	onDestroy(() => {
+		dilChatSession.clear();
+	});
 	const turn = $derived(turnIsLive(chat.activity, chat.queue.run_slot));
 	let armReset = false;
 	$effect(() => {

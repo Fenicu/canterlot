@@ -13,6 +13,7 @@ import { utf8Length } from "#lib/stores/blocks.js";
 import { attachmentKind } from "#lib/timeline/attachments.js";
 import { UploadLimitError } from "#lib/uploads/uploader.js";
 import { validateScheduleTime } from "#lib/composer/schedule.js";
+import { appendDilDraft } from "#lib/composer/dilDraft.js";
 import { sendNow } from "#lib/timeline/QueueActions.js";
 import { setGoal } from "#lib/api/client.js";
 import { errorText } from "#lib/api/errors.js";
@@ -160,6 +161,26 @@ export class ComposerModel {
 
   typed(): void {
     this.#draft?.typed();
+  }
+
+  /**
+   * Явное присоединение текста карточки DIL к черновику этого редактора.
+   * Допустимо только при завершённой гидратации черновика, без ожидающей
+   * чужой правки и без идущей записи: иначе ревизия между проверкой и
+   * вставкой сменится. Текст проходит повторную проверку помощника
+   * (команды, лимиты в UTF-8, управляющие символы), вложения не трогаются,
+   * отправки нет — дальше работает обычная синхронизация черновика.
+   */
+  appendDilSuggestion(preview: string): boolean {
+    const draft = this.#draft;
+    if (!draft || !draft.hydrated || draft.hasPendingRemote || draft.saving) return false;
+    if (this.sending || this.#attachmentsInFlight > 0) return false;
+    if (this.deps.chat.rewinding || this.deps.chat.deleted) return false;
+    const result = appendDilDraft(this.text, preview);
+    if (!result.ok) return false;
+    this.text = result.text;
+    this.typed();
+    return true;
   }
 
   remoteDraft(record: DraftRecord | null): void {
