@@ -151,6 +151,91 @@ struct Candidate {
     harness: String,
 }
 
+/// Ввод с неподтверждённым приёмом перестаёт держать усыпление только как
+/// завершённая история: сама неподтверждённая команда (вливание по
+/// `target_command_id` или прямая выдача) завершена с этим исходом на старом
+/// конечном исполнении того же разговора, поколения команд совпадают с
+/// поколениями их исполнений, а у вливания исходная выдача осталась
+/// нетронутой удержанной командой без назначения и захвата. Никакой
+/// нынешней выдачи или вливания по этому вводу в пути нет, другого
+/// неподтверждения по этому вводу нет вовсе, а позже обычный ввод того же
+/// разговора с большим номером на том же или более позднем поколении был
+/// принят агентом и его ход доказанно завершился обычным концом.
+/// Живущее исполнение обязано быть новым поколением той же родной сессии.
+/// Состояние ввода при этом не меняется: правдивое `acceptance_unconfirmed`
+/// остаётся в истории, а пауза `unconfirmed_delivery` по-прежнему ветирует
+/// усыпление в перепроверке под замком очереди.
+const HISTORIC_UNCERTAINTY_SQL: &str = r#"exists(
+             select 1 from commands uc
+             join executions old_e on old_e.id = uc.execution_id
+             join executions live_e on live_e.conversation_id = i.conversation_id
+               and live_e.state in ('created','starting','running','stopping')
+               and live_e.generation > old_e.generation
+               and live_e.native_conversation_id = old_e.native_conversation_id
+             join inputs later_i on later_i.conversation_id = i.conversation_id
+               and later_i.input_seq > i.input_seq
+               and later_i.state = 'accepted'
+               and later_i.agent_confirmed_at is not null
+               and later_i.agent_confirmed_at > uc.completed_at
+             join commands later_c on later_c.id = later_i.command_id
+               and later_c.kind = 'deliver_input'
+               and later_c.conversation_id = i.conversation_id
+               and later_c.delivery_state = 'completed'
+               and later_c.last_status = 'accepted'
+             join executions later_e on later_e.id = later_c.execution_id
+               and later_e.conversation_id = i.conversation_id
+               and later_e.generation >= old_e.generation
+               and later_c.execution_generation = later_e.generation
+               and later_e.native_conversation_id = old_e.native_conversation_id
+             join runs r on r.input_command_id = later_c.id
+               and r.execution_id = later_c.execution_id
+               and r.conversation_id = i.conversation_id
+               and r.finished_at is not null
+               and r.outcome = 'completed'
+               and not r.forced_close
+             where uc.conversation_id = i.conversation_id
+               and uc.kind in ('deliver_input','steer_input')
+               and uc.delivery_state = 'completed'
+               and uc.last_status = 'acceptance_undetermined'
+               and uc.completed_at is not null
+               and uc.execution_id is not null
+               and uc.execution_generation = old_e.generation
+               and old_e.conversation_id = i.conversation_id
+               and old_e.state in ('stopped','failed')
+               and old_e.native_conversation_id is not null
+               and case when uc.kind = 'steer_input' then uc.target_command_id else uc.id end = i.command_id
+               and (uc.kind <> 'steer_input'
+                    or exists(select 1 from commands held_d
+                              where held_d.id = i.command_id
+                                and held_d.conversation_id = i.conversation_id
+                                and held_d.kind = 'deliver_input'
+                                and held_d.delivery_state = 'held'
+                                and held_d.dispatch_attempt = 0
+                                and held_d.execution_id is null
+                                and held_d.dispatch_claimed_at is null))
+               and not exists(select 1 from commands infl
+                              where infl.conversation_id = i.conversation_id
+                                and infl.delivery_state <> 'completed'
+                                and ((infl.kind = 'steer_input'
+                                      and infl.target_command_id = i.command_id
+                                      and infl.id <> uc.id
+                                      and (infl.dispatch_claimed_at is not null
+                                           or infl.delivery_state = 'stored_on_machine'
+                                           or infl.execution_id = live_e.id))
+                                     or (infl.kind = 'deliver_input'
+                                         and infl.id = i.command_id
+                                         and infl.id <> uc.id
+                                         and (infl.dispatch_attempt > 0
+                                              or infl.dispatch_claimed_at is not null
+                                              or infl.execution_id is not null))))
+               and not exists(select 1 from commands other_uc
+                              where other_uc.id <> uc.id
+                                and other_uc.conversation_id = i.conversation_id
+                                and other_uc.kind in ('deliver_input','steer_input')
+                                and case when other_uc.kind = 'steer_input'
+                                         then other_uc.target_command_id else other_uc.id end = i.command_id
+                                and other_uc.last_status = 'acceptance_undetermined'))"#;
+
 /// Все сессии, которые по данным хаба достаточно долго доказательно простаивают.
 /// Простой отсчитывается от последнего признака работы: начала состояния `idle` и конца
 /// последней фоновой задачи. `activity_since` не сдвигается, когда фон кончается, а CLI
@@ -159,7 +244,7 @@ struct Candidate {
 /// умершего процесса остаётся `running` без `ended_at` навсегда.
 /// Проверки, которые живут только в памяти процесса (присутствие в PWA), делает `sweep`.
 async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Error> {
-    sqlx::query_as(
+    let sql = format!(
         r#"select c.id,c.harness from conversations c
          join conversation_derived d on d.conversation_id=c.id
          left join hibernate_settings hs on hs.owner_id=c.owner_id
@@ -193,8 +278,10 @@ async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Error> {
            and not exists(select 1 from plan_tasks p where p.executor_conversation_id=c.id
                           and p.state='in_progress')
            and not exists(select 1 from inputs i where i.conversation_id=c.id
-                          and i.state in ('queued','dispatched','on_machine','transmitting',
-                                          'acceptance_unconfirmed'))
+                          and i.state in ('queued','dispatched','on_machine','transmitting'))
+           and not exists(select 1 from inputs i where i.conversation_id=c.id
+                          and i.state='acceptance_unconfirmed'
+                          and not {})
            and not exists(select 1 from requests r where r.conversation_id=c.id
                           and r.state='open')
            and not exists(select 1 from secret_requests sr where sr.conversation_id=c.id
@@ -202,14 +289,16 @@ async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Error> {
            and not exists(select 1 from queue_state q where q.conversation_id=c.id
                           and (q.run_slot<>'free'
                                or jsonb_array_length(q.hold_reasons)>0
-                               or q.pause_reasons @> '[{"reason":"limit_reached"}]'::jsonb
-                               or q.pause_reasons @> '[{"reason":"session_stuck"}]'::jsonb
-                               or q.pause_reasons @> '[{"reason":"repeated_failure"}]'::jsonb
-                               or q.pause_reasons @> '[{"reason":"unconfirmed_delivery"}]'::jsonb))"#,
-    )
-    .bind(DEFAULT_IDLE_MINUTES)
-    .fetch_all(pool)
-    .await
+                               or q.pause_reasons @> '[{{"reason":"limit_reached"}}]'::jsonb
+                               or q.pause_reasons @> '[{{"reason":"session_stuck"}}]'::jsonb
+                               or q.pause_reasons @> '[{{"reason":"repeated_failure"}}]'::jsonb
+                               or q.pause_reasons @> '[{{"reason":"unconfirmed_delivery"}}]'::jsonb))"#,
+        HISTORIC_UNCERTAINTY_SQL
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(DEFAULT_IDLE_MINUTES)
+        .fetch_all(pool)
+        .await
 }
 
 /// Один обход без окна после старта. Возвращает число усыплённых сессий.
@@ -281,7 +370,9 @@ pub async fn hibernate_in_tx(
     // ход проверяется по первичным данным — слоту очереди и фазе исполнения.
     //
     // Неопределённый исход передачи (`AcceptanceUndetermined`) освобождает слот, хотя CLI
-    // мог ввод получить и работать; до прояснения исхода сессию не усыпляем.
+    // мог ввод получить и работать; до прояснения исхода сессию не усыпляем. Пауза
+    // ветирует безусловно, а историческое неподтверждение без паузы отсекает тот же
+    // предикат, что и в выборке кандидатов, в запросе ниже.
     if queue.slot()? != RunSlot::Free
         || queue
             .pause_reasons
@@ -292,7 +383,7 @@ pub async fn hibernate_in_tx(
     {
         return Ok(false);
     }
-    let eligible: bool = sqlx::query_scalar(
+    let eligible_sql = format!(
         "select d.activity_state='idle'
             and d.activity_evidence->>'kind'='idle'
             and coalesce((d.activity_evidence->>'process_alive')::bool,false)=true
@@ -305,19 +396,23 @@ pub async fn hibernate_in_tx(
                                     and exists(select 1 from executions e where e.id=bt.execution_id
                                                and e.state in ('created','starting','running','stopping')))))
             and not exists(select 1 from inputs i where i.conversation_id=d.conversation_id
-                           and i.state in ('queued','dispatched','on_machine','transmitting',
-                                           'acceptance_unconfirmed'))
+                           and i.state in ('queued','dispatched','on_machine','transmitting'))
+            and not exists(select 1 from inputs i where i.conversation_id=d.conversation_id
+                           and i.state='acceptance_unconfirmed'
+                           and not {})
             and not exists(select 1 from requests r where r.conversation_id=d.conversation_id
                            and r.state='open')
             and not exists(select 1 from secret_requests sr where sr.conversation_id=d.conversation_id
                            and sr.state in ('open','lost'))
          from conversation_derived d where d.conversation_id=$1",
-    )
-    .bind(conversation_id)
-    .bind(idle_minutes)
-    .fetch_optional(&mut *conn)
-    .await?
-    .unwrap_or(false);
+        HISTORIC_UNCERTAINTY_SQL
+    );
+    let eligible: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(eligible_sql))
+        .bind(conversation_id)
+        .bind(idle_minutes)
+        .fetch_optional(&mut *conn)
+        .await?
+        .unwrap_or(false);
     if !eligible {
         return Ok(false);
     }
