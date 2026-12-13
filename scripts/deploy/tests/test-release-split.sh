@@ -115,11 +115,11 @@ case "${cmd}" in
                 cat "${session}/stable.facts"
                 printf 'stable_sha256=%s\ncompat_sha256=%s\n' "${stable}" "${compat}"
                 printf 'payload_files=12\npayload_manifest_sha256=%064d\npayload_outer_sha256=%064d\npayload_inventory_sha256=%064d\n' 2 3 4
-                printf 'stage_dir=/var/lib/canterlot/staging/installer-%s\n' "${sha12}"
+                printf 'stage_dir=%s/stubbed-stage/installer-%s\n' "${FAKE_ROOT}" "${sha12}"
             } >"${session}/preflight.facts"
         fi
-        printf 'preflight_sha256=%s\npreflight_facts=%s\nstable_sha256=%s\ncompat_sha256=%s\npayload_files=12\nstage_dir=/var/lib/canterlot/staging/installer-%s\n' \
-            "$(sha256sum "${session}/preflight.facts" | cut -d' ' -f1)" "${session}/preflight.facts" "${stable}" "${compat}" "${sha12}"
+        printf 'preflight_sha256=%s\npreflight_facts=%s\nstable_sha256=%s\ncompat_sha256=%s\npayload_files=12\nstage_dir=%s/stubbed-stage/installer-%s\n' \
+            "$(sha256sum "${session}/preflight.facts" | cut -d' ' -f1)" "${session}/preflight.facts" "${stable}" "${compat}" "${FAKE_ROOT}" "${sha12}"
         ;;
     stage)
         [[ -f "${session}/preflight.facts" ]] || exit 2
@@ -136,16 +136,27 @@ case "${cmd}" in
         [[ "$(sed -n 's/^stable_sha256=//p' "${session}/preflight.facts")" == "${stable}" ]] || exit 2
         printf 'pinned\n' >>"${FAKE_ROOT}/state/compat-runs"
         if [[ ! -f "${session}/window.facts" ]]; then
-            printf 'format=1\nstable_sha256=%s\nbaseline=%064d\n' "${stable}" 5 >"${session}/window.facts"
-            printf '%064d  worker-executions.json\n' 5 >"${session}/window.manifest"
+            : >"${session}/window.manifest"
+            for name in stable.facts preflight.facts spec-compat.facts identity.facts hub-baseline.json worker-baseline.json worker-executions.json; do
+                [[ -f "${session}/${name}" ]] || printf 'fixture\n' >"${session}/${name}"
+                printf '%s  %s\n' "$(sha256sum "${session}/${name}" | cut -d' ' -f1)" "${name}" >>"${session}/window.manifest"
+            done
+            printf 'format=1\nstable_sha256=%s\npreflight_sha256=%s\nbaseline_sha256=%s\n' \
+                "${stable}" "$(sha256sum "${session}/preflight.facts" | cut -d' ' -f1)" \
+                "$(sha256sum "${session}/window.manifest" | cut -d' ' -f1)" >"${session}/window.facts"
         fi
-        printf 'window_sha256=%s\nbaseline_sha256=%s\npreflight_sha256=%s\ncompat_sha256=%s\nstable_sha256=%s\n' \
-            "$(sha256sum "${session}/window.facts" | cut -d' ' -f1)" \
-            "$(sha256sum "${session}/window.manifest" | cut -d' ' -f1)" \
+        printf 'window_sha256=%s\nwindow_facts=%s\nbaseline_sha256=%s\nwindow_manifest=%s\npreflight_sha256=%s\ncompat_sha256=%s\nstable_sha256=%s\n' \
+            "$(sha256sum "${session}/window.facts" | cut -d' ' -f1)" "${session}/window.facts" \
+            "$(sha256sum "${session}/window.manifest" | cut -d' ' -f1)" "${session}/window.manifest" \
             "$(sha256sum "${session}/preflight.facts" | cut -d' ' -f1)" "${compat}" "${stable}"
         ;;
     hub | worker)
-        [[ "${cmd}" != worker ]] || [[ -n "${updater:-}${1:-}" || "${4:-}" == "" ]] || true
+        if [ "${cmd}" = worker ] && [ -e "${FAKE_ROOT}/state/worker-refuse" ]; then exit 2; fi
+        if [ -d "${CANTERLOT_RELEASE_SECRET_DIR:-/nonexistent}" ]; then
+            printf '%s %s\n' "${cmd}" "$(find "${CANTERLOT_RELEASE_SECRET_DIR}" -mindepth 1 | wc -l)" >>"${FAKE_ROOT}/state/secrets-at-dispatch"
+        else
+            printf '%s 0\n' "${cmd}" >>"${FAKE_ROOT}/state/secrets-at-dispatch"
+        fi
         echo 'dispatched=yes'
         if [[ -e "${FAKE_ROOT}/state/hub-lost" && "${cmd}" = hub ]]; then exit 3; fi
         if [[ -e "${FAKE_ROOT}/state/${cmd}-fail" ]]; then exit 1; fi
@@ -371,7 +382,7 @@ assert_eq "$(calls_count 'regctl image copy ')" "5" "five manifests are mirrored
 stage="$(sed -n 's/^stage_dir=//p' "${RDIR}/split-${RVER}/stage.facts" | head -1)"
 assert_eq "$(find "${stage}" -maxdepth 1 -type f | wc -l)" "12" "exactly 12 payload files are staged on the hub"
 assert_eq "$(calls_count 'publish-release')$(calls_count 'gh release create')$(calls_count 'installer hub ')$(calls_count 'installer window ')" "0000" "no release, no latest, no update, no window"
-assert_contains "$(journal)" "no publication, no update" "the journal says prepared only"
+assert_contains "$(journal)" "Release, latest and activation are not changed" "the journal says prepared only"
 assert_contains "$(journal)" "release.sh stage" "the journal names the stage command"
 teardown_case
 case_end
@@ -478,6 +489,20 @@ rm -f "${FAKE_ROOT}/state/worker-fail"
 run_split activate "${RVER}" --continue
 assert_eq "${RREL_RC}" "1" "a definite worker failure is never retried"
 assert_eq "$(calls_count 'installer worker ')" "1" "the worker was dispatched once"
+assert_eq "$(calls_count 'publish-release')" "0" "nothing is published"
+teardown_case
+case_end
+
+case_begin "a worker pre-dispatch refusal after a successful hub is not reported as nothing changed"
+setup_split worker-refuse
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+: >"${FAKE_ROOT}/state/worker-refuse"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "1" "activate stops"
+assert_eq "$(rres status)/$(rres published)" "activate_failed/no" "the result is activate_failed, not refused"
+assert_contains "${RDIR}/release-${RVER}.result" "hub is already updated" "the reason says the hub was updated"
 assert_eq "$(calls_count 'publish-release')" "0" "nothing is published"
 teardown_case
 case_end
@@ -630,6 +655,443 @@ assert_contains "${FAKE_ROOT}/release.out" "pinned evidence compose_input change
 run_split stage "${RVER}" --from-job "${JOB}"
 assert_eq "${RREL_RC}" "1" "stage refuses the changed input before the tag"
 assert_eq "$(calls_count 'git tag')" "0" "no tag is created"
+teardown_case
+case_end
+
+
+run_split_env() {
+    local envs=$1
+    shift
+    RREL_RC=0
+    # shellcheck disable=SC2086 # одна пара KEY=VALUE без пробелов
+    (cd "${RREPO}" && env ${envs} bash scripts/release.sh "$@") >"${FAKE_ROOT}/release.out" 2>&1 || RREL_RC=$?
+}
+
+prepare_to_stage() {
+    run_split prebuild "${RVER}"
+    run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+}
+
+case_begin "a foreign local or remote tag at the same commit is refused before signing"
+setup_split foreign-tag
+prepare_to_stage
+git -C "${RREPO}" tag -a "v${RVER}" -m "Чужой тег"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "a local foreign tag stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "foreign tag" "the refusal names the foreign tag"
+assert_eq "$(calls_count 'git push')" "0" "nothing is pushed"
+teardown_case
+
+setup_split foreign-tag-remote
+prepare_to_stage
+git -C "${RREPO}" tag -a "v${RVER}" -m "Чужой тег"
+git -C "${RREPO}" push -q origin "refs/tags/v${RVER}"
+git -C "${RREPO}" tag -d "v${RVER}" >/dev/null
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "a remote foreign tag stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "foreign tag" "the refusal names the remote tag"
+assert_eq "$(calls_count 'docker local push')" "0" "no image is published"
+teardown_case
+case_end
+
+case_begin "stage refuses a dirty checkout, a moved origin or a concurrent main advance"
+setup_split stage-pins
+prepare_to_stage
+printf 'dirty\n' >"${RREPO}/untracked-dirty"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "2" "an untracked file stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "worktree is dirty" "the refusal names the dirty tree"
+rm -f "${RREPO}/untracked-dirty"
+teardown_case
+
+setup_split stage-origin
+prepare_to_stage
+git -C "${RREPO}" remote set-url origin "${FAKE_ROOT}/other-origin.git"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "2" "a changed origin stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "fetch destination changed" "the refusal names the origin pin"
+teardown_case
+
+setup_split stage-main-race
+prepare_to_stage
+head="$(git -C "${RREPO}" rev-parse HEAD)"
+tree="$(git -C "${RREPO}" rev-parse "${head}^{tree}")"
+other="$(git -C "${RREPO}" commit-tree "${tree}" -p "${head}" -m "чужой коммит")"
+git -C "${RREPO}" push -q origin "${other}:refs/heads/main"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "a concurrent main advance stops the push"
+assert_eq "$(git --git-dir="${FAKE_ROOT}/origin.git" rev-parse refs/heads/main)" "${other}" "main was not overwritten"
+assert_eq "$(git --git-dir="${FAKE_ROOT}/origin.git" rev-parse -q --verify "refs/tags/v${RVER}" || true)" "" "the tag was not pushed atomically"
+teardown_case
+case_end
+
+case_begin "stage refuses a changed DIST_ROOT and an unverified pre-existing dist"
+setup_split stage-distroot
+prepare_to_stage
+run_split_env "CANTERLOT_DIST_ROOT=${FAKE_ROOT}/other-dist" stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "2" "a changed dist root stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "CANTERLOT_DIST_ROOT" "the refusal names the dist root"
+teardown_case
+
+setup_split unverified-dist
+sha12="$(git -C "${RREPO}" rev-parse --short=12 HEAD)"
+mkdir -p "${RDIR}/dist/${sha12}/publish"
+printf 'self-consistent but unverified\n' >"${RDIR}/dist/${sha12}/RELEASE"
+printf 'format=1\n' >"${RDIR}/dist/${sha12}/EXPECT"
+(cd "${RDIR}/dist/${sha12}" && sha256sum RELEASE EXPECT >SHA256SUMS)
+run_split prebuild "${RVER}"
+assert_eq "${RREL_RC}" "1" "prebuild refuses a dist without a build receipt"
+assert_contains "${FAKE_ROOT}/release.out" "without a build receipt" "the reason names the missing receipt"
+teardown_case
+case_end
+
+case_begin "the verified Compose report survives job retention, is bound to the job pair and cannot be replaced"
+setup_split proof-retention
+prepare_to_stage
+verifies="$(calls_count 'runner verify')"
+: >"${FAKE_ROOT}/state/verify-fail"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "0" "stage uses the pinned report without job outputs"
+assert_eq "$(calls_count 'runner verify')" "${verifies}" "the runner is not called again"
+assert_eq "$(rres status)" "prepared" "the preparation reaches prepared"
+teardown_case
+
+setup_split proof-other-jobs
+prepare_to_stage
+run_split stage "${RVER}" --from-job "01900000-0000-7000-8000-0000000000cc" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "another job pair is refused"
+assert_contains "${FAKE_ROOT}/release.out" "job pair" "the refusal names the job pair"
+assert_eq "$(calls_count 'git tag')" "0" "no tag is created"
+teardown_case
+
+setup_split proof-after-stage
+prepare_to_stage
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "2" "validate refuses after stage"
+assert_contains "${FAKE_ROOT}/release.out" "validate only runs before stage" "the reason names the transition"
+teardown_case
+case_end
+
+case_begin "activate refuses a changed installer preflight fact before the hub"
+setup_split preflight-tamper
+prepare_to_stage
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+printf 'tampered=yes\n' >>"${RDIR}/installer-${RVER}/preflight.facts"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "1" "activate stops"
+assert_eq "$(rres status)/$(rres published)" "activate_failed/no" "nothing is published"
+assert_eq "$(calls_count 'installer hub ')" "0" "the hub is not dispatched"
+assert_contains "${FAKE_ROOT}/release.out" "preflight facts differ" "the refusal names the preflight facts"
+teardown_case
+case_end
+
+case_begin "a missing image evidence is a loud refusal, never an empty image loop"
+setup_split missing-image-evidence
+prepare_to_stage
+rm -f "${RDIR}/split-${RVER}/images.ids.json"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "the stage stops"
+assert_contains "${FAKE_ROOT}/release.out" "pinned evidence images_ids" "the refusal names the missing evidence"
+assert_eq "$(calls_count 'git tag')" "0" "no tag is created"
+teardown_case
+case_end
+
+case_begin "registry credentials are gone before hub and worker dispatch, including interruption"
+setup_split registry-guard
+prepare_to_stage
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "0" "activate exits 0"
+if grep -qE ' (1|[2-9][0-9]*)' "${FAKE_ROOT}/state/secrets-at-dispatch"; then
+    case_fail "registry credentials were on disk at dispatch: $(cat "${FAKE_ROOT}/state/secrets-at-dispatch")"
+else
+    case_ok "no registry credentials at hub or worker dispatch"
+fi
+teardown_case
+
+setup_split registry-interrupt
+prepare_to_stage
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+: >"${FAKE_ROOT}/state/hub-lost"
+run_split activate "${RVER}"
+assert_eq "$(rres status)" "installer_unknown" "the hub interruption is ambiguous"
+if grep -qE ' (1|[2-9][0-9]*)' "${FAKE_ROOT}/state/secrets-at-dispatch"; then
+    case_fail "registry credentials were on disk at the interrupted dispatch"
+else
+    case_ok "no registry credentials at the interrupted dispatch"
+fi
+teardown_case
+case_end
+
+case_begin "publication destinations are pinned, previous release is re-evaluated and duplicate gate fields refuse"
+setup_split publication-empty
+prepare_to_stage
+run_split_env "CANTERLOT_GITHUB_REPO=" stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "2" "an empty GitHub repository stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "publication destinations" "the refusal names publication"
+assert_eq "$(calls_count 'git tag')" "0" "no tag is created"
+teardown_case
+
+setup_split previous-moved
+prepare_to_stage
+gh_releases "v1.0.5:compose" "v1.0.9:compose"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "a newer previous release stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "previous published compose release moved" "the refusal names the move"
+teardown_case
+
+setup_split gate-duplicate
+attestation="${RREPO}/.superpowers/gate/$(git -C "${RREPO}" rev-parse HEAD).ok"
+printf 'sha=%s\n' "$(git -C "${RREPO}" rev-parse HEAD)" >>"${attestation}"
+run_split prebuild "${RVER}"
+assert_eq "${RREL_RC}" "2" "a duplicate gate sha refuses the preparation"
+assert_contains "${FAKE_ROOT}/release.out" "repeats the key sha" "the refusal names the duplicate"
+teardown_case
+case_end
+
+case_begin "a completed activation with --continue only reports and never publishes again"
+setup_split activate-repeat
+prepare_to_stage
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "0" "the first activation passes"
+: >"${FAKE_ROOT}/state/calls.log"
+run_split activate "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "the completed activation reports success"
+assert_eq "$(calls_count 'installer window ')$(calls_count 'installer hub ')$(calls_count 'installer worker ')$(calls_count 'publish-release')$(calls_count 'canterlot-hub:latest')" "00000" "nothing is repeated"
+assert_eq "$(rres status)/$(rres published)" "done/yes" "the result stays done and published"
+teardown_case
+case_end
+
+case_begin "a journal write failure is reported as code 4, not as success"
+setup_split journal-fail
+mkdir -p "${RDIR}/pilot-deploy-log.md"
+run_split prebuild "${RVER}"
+assert_eq "${RREL_RC}" "4" "the run reports the journal failure"
+assert_eq "$(rres status)" "reporting_failed" "the result does not claim awaiting_compose"
+assert_not_contains "${FAKE_ROOT}/release.out" "release AWAITING_COMPOSE" "no success line is printed"
+teardown_case
+case_end
+
+case_begin "a legacy phase_push-images mark does not replace the split enriched evidence"
+setup_split legacy-push-phase
+prepare_to_stage
+printf 'phase_push-images=done 2026-01-01T00:00:00Z\n' >>"${RDIR}/release-${RVER}.state"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "0" "the stage still pushes the versioned images"
+assert_eq "$(calls_count 'docker local push git.fenicu.com/fenicu/canterlot-')" "5" "all five images are pushed by the split phase"
+assert_eq "$(rres status)" "prepared" "the split evidence is written"
+teardown_case
+case_end
+
+case_begin "an interrupted stage-assets exchange restores the pinned original when only the backup remains"
+setup_split assets-restore
+prepare_to_stage
+: >"${FAKE_ROOT}/state/payload-drift"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "$(rstate split_phase_stage-assets)" "done" "stage-assets completed"
+rm -f "${FAKE_ROOT}/state/payload-drift"
+sha12="$(git -C "${RREPO}" rev-parse --short=12 HEAD)"
+backup="${RDIR}/split-${RVER}/dist-before-assets"
+[ -d "${backup}" ] && case_ok "the private backup exists" || case_fail "no private backup"
+python3 - "${RDIR}/release-${RVER}.state" <<'STATE_EOF'
+import sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines()
+open(path, "w", encoding="utf-8").write("\n".join(
+    "" if line.startswith("split_phase_stage-assets=") else line for line in lines) + "\n")
+STATE_EOF
+rm -rf "${RDIR}/dist/${sha12}"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}" --continue
+assert_eq "${RREL_RC}" "0" "the resume restores the original and finishes"
+assert_eq "$(rres status)" "prepared" "the preparation reaches prepared"
+[ -f "${RDIR}/dist/${sha12}/assets.inventory" ] && case_ok "the final dist is present" || case_fail "no final dist"
+[ -d "${backup}" ] && case_ok "the restored original is kept as the private backup" || case_fail "the backup was lost"
+teardown_case
+case_end
+
+case_begin "an interrupted stage-assets exchange stops on an ambiguous destination without deleting either copy"
+setup_split assets-ambiguous
+prepare_to_stage
+: >"${FAKE_ROOT}/state/payload-drift"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "the stage stops at the payload"
+assert_eq "$(rstate split_phase_stage-assets)" "done" "stage-assets itself completed"
+rm -f "${FAKE_ROOT}/state/payload-drift"
+sha12="$(git -C "${RREPO}" rev-parse --short=12 HEAD)"
+backup="${RDIR}/split-${RVER}/dist-before-assets"
+[ -d "${backup}" ] && case_ok "the private backup exists" || case_fail "no private backup"
+python3 - "${RDIR}/release-${RVER}.state" <<'STATE_EOF'
+import sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines()
+open(path, "w", encoding="utf-8").write("\n".join(
+    "" if line.startswith("split_phase_stage-assets=") else line for line in lines) + "\n")
+STATE_EOF
+rm -rf "${RDIR}/dist/${sha12}"
+mkdir -p "${RDIR}/dist/${sha12}/publish"
+printf 'sentinel\n' >"${RDIR}/dist/${sha12}/SENTINEL"
+printf 'published copy\n' >"${RDIR}/dist/${sha12}/publish/UNEXPECTED"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}" --continue
+assert_eq "${RREL_RC}" "1" "the ambiguous layout stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "stage-assets changed an unexpected path" "the refusal names the unexpected change"
+[ -f "${RDIR}/dist/${sha12}/SENTINEL" ] && case_ok "the destination sentinel was not deleted" || case_fail "the destination was deleted"
+[ -d "${backup}" ] && case_ok "the private backup was not deleted" || case_fail "the backup was deleted"
+teardown_case
+case_end
+
+case_begin "stage-assets refuses an extra file and never replaces the original dist"
+setup_split assets-allowlist
+cp "${REPO_ROOT}/scripts/compose/release-assets.sh" "${RREPO}/scripts/compose/release-assets.real"
+cat >"${RREPO}/scripts/compose/release-assets.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+bash "$(dirname "$0")/release-assets.real" "${args[@]}"
+for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" != --dist ] || printf 'extra\n' >"${args[i + 1]}/publish/UNEXPECTED"; done
+EOF
+chmod +x "${RREPO}/scripts/compose/release-assets.sh"
+git -C "${RREPO}" add -A
+git -C "${RREPO}" commit -qm "Подмена release-assets"
+attest_head
+prepare_to_stage
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "an unexpected stage-assets file stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "unexpected path ./publish/UNEXPECTED" "the refusal names the extra path"
+sha12="$(git -C "${RREPO}" rev-parse --short=12 HEAD)"
+[ ! -e "${RDIR}/dist/${sha12}/publish/UNEXPECTED" ] && case_ok "the original dist was not replaced" || case_fail "the extra file reached the dist"
+teardown_case
+case_end
+
+case_begin "the real gate format with repeated summary, runner, source, job and flaky lines is accepted"
+setup_split gate-repeatable
+attestation="${RREPO}/.superpowers/gate/$(git -C "${RREPO}" rev-parse HEAD).ok"
+{
+    printf 'summary=first summary line\n'
+    printf 'summary=second summary line\n'
+    printf 'summary=third summary line\n'
+    printf 'runner=runner-a\n'
+    printf 'source=job\n'
+    printf 'job=%s\n' "${JOB}"
+    printf 'flaky=test_one\n'
+    printf 'flaky=test_two\n'
+} >>"${attestation}"
+run_split prebuild "${RVER}"
+assert_eq "${RREL_RC}" "0" "the repeated non-authoritative gate keys are accepted"
+assert_eq "$(rres status)" "awaiting_compose" "the preparation completes"
+teardown_case
+case_end
+
+case_begin "an interrupted enriched images file resumes only when it exactly matches the checked ids and digests"
+setup_split images-resume
+prepare_to_stage
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "0" "the first stage completes"
+python3 - "${RDIR}/release-${RVER}.state" <<'STATE_EOF'
+import sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines()
+open(path, "w", encoding="utf-8").write("\n".join(
+    "" if line.startswith("split_phase_push-images=") else line for line in lines) + "\n")
+STATE_EOF
+: >"${FAKE_ROOT}/state/calls.log"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}" --continue
+assert_eq "${RREL_RC}" "0" "an equivalent leftover is resumed"
+assert_eq "$(rres status)" "prepared" "the preparation stays prepared"
+assert_eq "$(calls_count 'docker local push git.fenicu.com/fenicu/canterlot-')" "0" "already pushed images are not re-pushed"
+teardown_case
+
+setup_split images-mismatch
+prepare_to_stage
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+python3 - "${RDIR}/release-${RVER}.state" <<'STATE_EOF'
+import sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines()
+open(path, "w", encoding="utf-8").write("\n".join(
+    "" if line.startswith("split_phase_push-images=") else line for line in lines) + "\n")
+STATE_EOF
+final="${RDIR}/split-${RVER}/images.final.json"
+python3 - "${final}" <<'STATE_EOF'
+import json, sys
+path = sys.argv[1]
+doc = json.load(open(path, encoding="utf-8"))
+doc["hub"]["id"] = "sha256:" + "0" * 64
+open(path, "w", encoding="utf-8").write(json.dumps(doc) + "\n")
+STATE_EOF
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}" --continue
+assert_eq "${RREL_RC}" "1" "a mismatched leftover is refused"
+assert_contains "${FAKE_ROOT}/release.out" "differs from the checked images" "the refusal names the mismatch"
+teardown_case
+case_end
+
+case_begin "the scan receipt and log are re-verified on stage before the tag"
+setup_split scan-stage
+prepare_to_stage
+printf 'tampered\n' >>"${RDIR}/split-${RVER}/scan.receipt"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "a changed scan receipt stops the stage"
+assert_eq "$(calls_count 'git tag')" "0" "no tag is created"
+assert_contains "${FAKE_ROOT}/release.out" "pinned evidence scan changed" "the refusal names the scan evidence"
+teardown_case
+case_end
+
+case_begin "a stray dist backup cannot bypass the original inventory before the first public step"
+setup_split stray-backup
+prepare_to_stage
+sha12="$(git -C "${RREPO}" rev-parse --short=12 HEAD)"
+cp -a "${RDIR}/dist/${sha12}" "${RDIR}/split-${RVER}/dist-before-assets"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "the duplicate original backup stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "both exist" "the refusal names the ambiguous layout"
+assert_eq "$(calls_count 'git tag')" "0" "no tag is created"
+teardown_case
+case_end
+
+case_begin "a tag that appeared after the intent without a pinned object requires manual review"
+setup_split tag-unpinned
+prepare_to_stage
+intent="${RDIR}/split-${RVER}/tag-intent"
+sha="$(git -C "${RREPO}" rev-parse HEAD)"
+printf 'format=1\ntag=v%s\nsha=%s\nversion=%s\npreparation_id=%s\n' "${RVER}" "${sha}" "${RVER}" "$(rstate preparation_id)" >"${intent}"
+printf 'evidence_tag_intent=%s\nevidence_tag_intent_sha256=%s\n' "${intent}" "$(sha256sum "${intent}" | cut -d' ' -f1)" >>"${RDIR}/release-${RVER}.state"
+git -C "${RREPO}" tag -a "v${RVER}" "${sha}" -m "Версия ${RVER}"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "1" "an unpinned tag object stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "never pinned" "the refusal asks for manual review"
+teardown_case
+case_end
+
+case_begin "origin push destination is pinned by fingerprint and never echoed raw"
+setup_split origin-push
+prepare_to_stage
+origin_url="$(git -C "${RREPO}" remote get-url origin)"
+git -C "${RREPO}" remote set-url --push origin "${FAKE_ROOT}/other-push.git"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "2" "a changed push destination stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "push destination changed" "the refusal names the push pin"
+if grep -RqsF "${origin_url}" "${RDIR}/release-${RVER}.state" "${RDIR}/release-${RVER}.log"; then
+    case_fail "the raw origin URL was written to state or log"
+else
+    case_ok "the raw origin URL is not written to state or log"
+fi
+teardown_case
+case_end
+
+case_begin "missing publication pins on resume are a loud refusal"
+setup_split missing-publication-pin
+prepare_to_stage
+python3 - "${RDIR}/release-${RVER}.state" <<'STATE_EOF'
+import sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines()
+open(path, "w", encoding="utf-8").write("\n".join(
+    "" if line.startswith("github_repo=") else line for line in lines) + "\n")
+STATE_EOF
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+assert_eq "${RREL_RC}" "2" "a missing publication pin stops the stage"
+assert_contains "${FAKE_ROOT}/release.out" "split state is incomplete" "the reason names the pin"
 teardown_case
 case_end
 
