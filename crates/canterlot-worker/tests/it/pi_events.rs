@@ -1919,3 +1919,92 @@ fn indexless_delta_does_not_edit_a_trusted_zero_block() {
     );
     assert!(finals(&events).iter().any(|(_, text)| text == "Main."));
 }
+
+#[test]
+fn unbound_end_after_a_foreign_start_does_not_finish_the_trusted_block() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&json!({
+        "type": "message_start",
+        "message": {"role": "assistant", "content": []},
+    }));
+    for frame in [
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":0}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Main."}}),
+        json!({"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"Prompt"}]}}),
+    ] {
+        events.extend(translator.on_frame(&frame));
+    }
+    let trusted = blocks(&events)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    assert_eq!(trusted.len(), 1, "{events:?}");
+
+    // Непривязанный конец: обычный Markdown с новым номером, не финал доверенного блока.
+    events.extend(translator.on_frame(&json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "provider": "mock",
+            "model": "m",
+            "usage": {"input": 11, "output": 7, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0}},
+            "content": [{"type": "text", "text": "Child."}],
+            "stopReason": "stop",
+        },
+    })));
+    assert_eq!(text_flags(&events), [true, false], "{events:?}");
+    let ids = blocks(&events)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 2, "{events:?}");
+    assert_ne!(ids[1], ids[0], "{events:?}");
+    assert!(
+        finals(&events).iter().all(|(id, _)| *id != ids[0]),
+        "{events:?}"
+    );
+    assert_eq!(
+        finals(&events)
+            .iter()
+            .filter(|(id, _)| *id == ids[1])
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["Child."],
+        "{events:?}"
+    );
+
+    // Следующее сообщение ассистента не наследует номер непривязанного конца.
+    for frame in [
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":0}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Next."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Next."}],"stopReason":"stop"}}),
+    ] {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert_eq!(text_flags(&events), [true, false, true], "{events:?}");
+    let ids = blocks(&events)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 3, "{events:?}");
+    assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), 3, "{events:?}");
+    assert!(
+        finals(&events).iter().all(|(id, _)| *id != ids[0]),
+        "{events:?}"
+    );
+    assert!(
+        finals(&events)
+            .iter()
+            .any(|(id, text)| *id == ids[2] && text == "Next."),
+        "{events:?}"
+    );
+
+    // Расход непривязанного конца не теряется.
+    events.extend(translator.on_frame(&json!({"type": "agent_settled"})));
+    let (_, usage) = run_end(&events);
+    assert_eq!(usage.len(), 1, "{usage:?}");
+    assert_eq!(usage[0].input_tokens, 11, "{usage:?}");
+    assert_eq!(usage[0].output_tokens, 7, "{usage:?}");
+}
