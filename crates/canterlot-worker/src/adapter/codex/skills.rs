@@ -11,11 +11,7 @@
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use serde_json::{Map, Value};
-use std::{
-    collections::HashSet,
-    os::fd::OwnedFd,
-    path::{Component, Path},
-};
+use std::{collections::HashSet, os::fd::OwnedFd, path::Path};
 
 /// Итог проекции: недоступно, достоверно пусто или имена для показа.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +29,10 @@ const MAX_PATH_BYTES: usize = 2048;
 const MAX_DESCRIPTION_BYTES: usize = 4096;
 const MAX_SCOPE_BYTES: usize = 32;
 const MAX_PLUGIN_BYTES: usize = 256;
-const MAX_DEPENDENCIES: usize = 16;
+const MAX_DEPENDENCY_TOOLS: usize = 16;
+const MAX_TOOL_TYPE_BYTES: usize = 128;
+const MAX_TOOL_VALUE_BYTES: usize = 1024;
+const MAX_TOOL_TEXT_BYTES: usize = 1024;
 
 /// Одна запись ответа после полной структурной проверки. Описание не хранится:
 /// оно нужно только как признак целостной записи и наружу не идёт.
@@ -69,7 +68,7 @@ pub fn project_skills_list(cwd: &Path, reply: &Value) -> SkillsProjection {
 
 fn project(cwd: &Path, reply: &Value) -> Option<Vec<String>> {
     let cwd_text = cwd.to_str()?;
-    if cwd_text.is_empty() || cwd_text.len() > MAX_PATH_BYTES {
+    if cwd_text.is_empty() || cwd_text.len() > MAX_PATH_BYTES || !clean_absolute(cwd_text) {
         return None;
     }
     // Доверенный cwd обязан быть физическим каталогом уже на входе: ссылка в
@@ -147,7 +146,9 @@ fn project(cwd: &Path, reply: &Value) -> Option<Vec<String>> {
             .join("skills")
             .join(&row.name)
             .join("SKILL.md");
-        if Path::new(&row.path) != expected.as_path() {
+        // Сравнение по строке, а не по компонентам `Path`: нормализация
+        // компонентов скрыла бы псевдонимы вида `/./` и завершающий слэш.
+        if expected.to_str() != Some(row.path.as_str()) {
             return None;
         }
         verify_skill_file(&skills_dir, &row.name)?;
@@ -194,28 +195,19 @@ fn parse_row(value: &Value) -> Option<Row> {
         _ => return None,
     }
     let enabled = fields.get("enabled")?.as_bool()?;
+    // Предлагаемым считается только отсутствующий или null `pluginId`:
+    // любая строка, включая пустую, означает плагинную запись.
     let plugin = match fields.get("pluginId") {
         None | Some(Value::Null) => false,
         Some(Value::String(plugin)) => {
             if plugin.len() > MAX_PLUGIN_BYTES || plugin.chars().any(char::is_control) {
                 return None;
             }
-            !plugin.is_empty()
+            true
         }
         Some(_) => return None,
     };
-    let has_dependencies = match fields.get("dependencies") {
-        None | Some(Value::Null) => false,
-        Some(Value::Array(dependencies)) => {
-            if dependencies.len() > MAX_DEPENDENCIES
-                || dependencies.iter().any(|item| !item.is_object())
-            {
-                return None;
-            }
-            !dependencies.is_empty()
-        }
-        Some(_) => return None,
-    };
+    let has_dependencies = parse_dependencies(fields.get("dependencies"))?;
     Some(Row {
         name: name.to_owned(),
         path: path.to_owned(),
@@ -224,6 +216,45 @@ fn parse_row(value: &Value) -> Option<Row> {
         plugin,
         has_dependencies,
     })
+}
+
+/// Точная форма `dependencies` из протокола 0.177.4: поле отсутствует, null
+/// или объект с обязательным массивом `tools`; массив верхнего уровня протоколом не предусмотрен и запрещён целиком.
+fn parse_dependencies(value: Option<&Value>) -> Option<bool> {
+    let dependencies = match value {
+        None | Some(Value::Null) => return Some(false),
+        Some(Value::Object(dependencies)) => dependencies,
+        Some(_) => return None,
+    };
+    let tools = dependencies.get("tools")?.as_array()?;
+    if tools.len() > MAX_DEPENDENCY_TOOLS {
+        return None;
+    }
+    for tool in tools {
+        let tool = tool.as_object()?;
+        required_tool_str(tool, "type", MAX_TOOL_TYPE_BYTES)?;
+        required_tool_str(tool, "value", MAX_TOOL_VALUE_BYTES)?;
+        for optional in ["command", "description", "transport", "url"] {
+            match tool.get(optional) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(text)) => {
+                    if text.len() > MAX_TOOL_TEXT_BYTES || text.chars().any(char::is_control) {
+                        return None;
+                    }
+                }
+                Some(_) => return None,
+            }
+        }
+    }
+    Some(!tools.is_empty())
+}
+
+fn required_tool_str(fields: &Map<String, Value>, key: &str, max_bytes: usize) -> Option<()> {
+    let text = fields.get(key)?.as_str()?;
+    if text.is_empty() || text.len() > max_bytes || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(())
 }
 
 fn required_str<'a>(
@@ -235,16 +266,22 @@ fn required_str<'a>(
     (text.len() <= max_bytes).then_some(text)
 }
 
-/// Чистый абсолютный путь: без управляющих символов, двойных слэшей,
-/// обратных слэшей и компонентов `.`/`..`.
+/// Чистый абсолютный путь по сырым сегментам строки: без управляющих
+/// символов, обратных слэшей, пустых сегментов, `.`/`..` и завершающего
+/// слэша (кроме корня). Нормализация `Path` здесь не применяется: она
+/// скрывает псевдонимы вида `/./`.
 fn clean_absolute(text: &str) -> bool {
-    text.starts_with('/')
-        && !text.contains("//")
-        && !text.contains('\\')
-        && !text.chars().any(char::is_control)
-        && Path::new(text)
-            .components()
-            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+    if !text.starts_with('/') || text.contains('\\') || text.chars().any(char::is_control) {
+        return false;
+    }
+    if text == "/" {
+        return true;
+    }
+    !text.ends_with('/')
+        && text
+            .split('/')
+            .skip(1)
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 /// Базовая пригодность имени для любой записи, включая отфильтровываемые.
@@ -328,7 +365,10 @@ fn verify_skill_file(skills_dir: &OwnedFd, name: &str) -> Option<()> {
         return None;
     }
     let after = rustix::fs::statat(&dir, "SKILL.md", AtFlags::SYMLINK_NOFOLLOW).ok()?;
-    if identity(&before) != identity(&opened) || identity(&after) != identity(&opened) {
+    if !regular_single_link(&after)
+        || identity(&before) != identity(&opened)
+        || identity(&after) != identity(&opened)
+    {
         return None;
     }
     Some(())
