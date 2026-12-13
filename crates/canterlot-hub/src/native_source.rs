@@ -1,0 +1,1331 @@
+//! Строгий выбор источника для будущей родной ветки/копии Pi и OpenCode: только чтение
+//! внутри транзакции вызывающего, ничего не пишется и ничего не разрешается.
+//!
+//! Выбор — не разрешение копировать. База хранит лишь точку `input_fork_cuts` и факты
+//! доставки; она не доказывает ни запечатанный воркером префикс, ни живого владельца,
+//! ни фактическое переданное представление, ни цепочку нативного дерева. Поэтому
+//! успешный выбор всегда возвращает [`GRANT_EVIDENCE_REQUIRED`]: поздняя выдача обязана
+//! получить ровно эти доказательства от воркера и заморозить снимок, а отсутствие
+//! любого из них — отказ, а не повод довериться базе.
+//!
+//! Цель только две: ветка строго перед выбранным вводом `N` при доказанном простое, либо
+//! read-only боковая копия сквозь последний завершённый ввод `A`, за которым сразу идёт
+//! активный обычный ход `B`. Источник — только первичный обычный чат владельца на
+//! Pi/OpenCode: не боковая копия, не делегат и не сама ветка. Тексты в выбор не попадают:
+//! возвращаются минимальные идентификаторы, попытки и непрозрачный токен привязки
+//! `c2:<64 строчных hex>`, считаемый от тех же идентификаторов, поколения, родной сессии,
+//! хранимой точки и активного `B`. Родная сессия и точка в результат не копируются.
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, Row, types::Json};
+use uuid::Uuid;
+
+/// Доказательства, которых у базы нет и которые обязана предъявить поздняя выдача.
+/// Выбор источника их не заменяет и не имитирует.
+pub const GRANT_EVIDENCE_REQUIRED: &[&str] = &[
+    "worker_sealed_prefix_manifest",
+    "online_owner_and_creator_execution_proof",
+    "harness_build_and_native_store_identity",
+    "transmitted_representation_fingerprint",
+    "native_chain_through_boundary_proof",
+    "snapshot_fresh_proof_at_freeze",
+];
+
+/// Зачем нужен источник.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSourcePurposeKind {
+    /// Родная ветка строго перед выбранным вводом.
+    Branch,
+    /// Read-only боковая копия сквозь завершённый `A` при активном `B`.
+    Side,
+}
+
+/// Цель запроса внутри модуля: ветка называет выбранный ввод, боковая копия —
+/// фактический активный ввод `B` и его попытку. Функция не ищет «какой-нибудь» ход
+/// и никогда не откатывается к более старому `A`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PurposeInternal {
+    kind: NativeSourcePurposeKind,
+    input_id: Uuid,
+    active_dispatch_attempt: i32,
+}
+
+/// Запрос выбора. `owner_id`, ожидаемое текущее исполнение и поколение приходят от
+/// доверенного вызывающего; функция всё равно сверяет их с базой и ничему не верит
+/// по одному слову.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeSourceRequest {
+    pub owner_id: Uuid,
+    pub source_conversation_id: Uuid,
+    pub expected_execution_id: Uuid,
+    pub expected_generation: i64,
+    purpose: PurposeInternal,
+}
+
+impl NativeSourceRequest {
+    /// Ветка перед выбранным вводом.
+    pub fn branch(
+        owner_id: Uuid,
+        source_conversation_id: Uuid,
+        expected_execution_id: Uuid,
+        expected_generation: i64,
+        selected_input_id: Uuid,
+    ) -> Self {
+        Self {
+            owner_id,
+            source_conversation_id,
+            expected_execution_id,
+            expected_generation,
+            purpose: PurposeInternal {
+                kind: NativeSourcePurposeKind::Branch,
+                input_id: selected_input_id,
+                active_dispatch_attempt: 0,
+            },
+        }
+    }
+
+    /// Боковая копия при активном ходе `active_input_id` с попыткой `active_dispatch_attempt`.
+    pub fn side(
+        owner_id: Uuid,
+        source_conversation_id: Uuid,
+        expected_execution_id: Uuid,
+        expected_generation: i64,
+        active_input_id: Uuid,
+        active_dispatch_attempt: i32,
+    ) -> Self {
+        Self {
+            owner_id,
+            source_conversation_id,
+            expected_execution_id,
+            expected_generation,
+            purpose: PurposeInternal {
+                kind: NativeSourcePurposeKind::Side,
+                input_id: active_input_id,
+                active_dispatch_attempt,
+            },
+        }
+    }
+}
+
+/// Неизменяемый результат выбора: минимальные идентификаторы границы и токен привязки.
+/// Ни текста, ни префикса, ни родной сессии, ни хранимой точки здесь нет и быть не может.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeSourceSelection {
+    pub purpose: NativeSourcePurposeKind,
+    pub owner_id: Uuid,
+    pub machine_id: Uuid,
+    pub source_conversation_id: Uuid,
+    pub harness: String,
+    pub expected_execution_id: Uuid,
+    pub expected_generation: i64,
+    pub accepting_execution_id: Uuid,
+    pub accepting_generation: i64,
+    /// Граница: выбранный ввод `N` у ветки, завершённый `A` у боковой копии.
+    pub boundary_input_id: Uuid,
+    pub boundary_command_id: Uuid,
+    pub boundary_dispatch_attempt: i32,
+    pub boundary_input_seq: i64,
+    pub boundary_feed_seq: i64,
+    /// Сколько видимых обычных вводов лежит строго до границы ветки либо до `A`
+    /// включительно у боковой копии.
+    pub prefix_input_count: i64,
+    /// Активный ход `B`; только у боковой копии.
+    pub active: Option<NativeSourceActiveTurn>,
+    /// `c2:` плюс 64 строчных hex: отпечаток привязки, не разрешение и не доказательство
+    /// само по себе.
+    pub token: String,
+    /// Доказательства, оставшиеся за поздней выдачей (см. [`GRANT_EVIDENCE_REQUIRED`]).
+    pub grant_evidence_required: &'static [&'static str],
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum NativeSourceError {
+    #[error("invalid native source request")]
+    InvalidRequest,
+    #[error("source not found for this owner")]
+    NotFound,
+    #[error("source is not a primary ordinary owner chat on pi or opencode")]
+    UnsupportedSource,
+    #[error("expected execution is stale")]
+    StaleExecution,
+    #[error("execution is fenced by a rewind")]
+    RewindFenced,
+    #[error("a rewind of the source is unresolved")]
+    RewindUnresolved,
+    #[error("trusted evidence is missing in the database: {0}")]
+    MissingEvidence(&'static str),
+    #[error("source is not idle")]
+    NotIdle,
+    #[error("side purpose requires a proven active ordinary turn")]
+    SideNotActive,
+    #[error("source has uncertain work")]
+    UncertainWork,
+    #[error("source queue is paused or held")]
+    PausedOrHeldWork,
+    #[error("source has an open decision")]
+    OpenDecision,
+    #[error("source has background work")]
+    BackgroundWork,
+    #[error("source has a compaction")]
+    CompactionPresent,
+    #[error("selected input not found in the source")]
+    InputNotFound,
+    #[error("input is rewound")]
+    InputRewound,
+    #[error("input has no place in the feed")]
+    NotDelivered,
+    #[error("boundary would be the empty prefix before the first input")]
+    EmptyBoundary,
+    #[error("input is not an ordinary plain owner turn")]
+    UnsupportedInput,
+    #[error("turn is ambiguous")]
+    AmbiguousTurn,
+    #[error("turn is not a settled successful accepted turn")]
+    TurnNotSettled,
+    #[error("no fork cut is stored for the turn")]
+    MissingCut,
+    #[error("stored fork cut is conflicted")]
+    ConflictedCut,
+    #[error("stored fork cut does not match the turn lineage")]
+    CutMismatch,
+    #[error("no settled predecessor for the active turn")]
+    NoSettledPredecessor,
+    #[error("turns are not immediately adjacent")]
+    GapBetweenTurns,
+    #[error("a later turn exists after the bound active turn")]
+    LaterTurnExists,
+    #[error("active turn does not match the bound input, command or attempt")]
+    ActiveTurnMismatch,
+    #[error("database error")]
+    Db(#[from] sqlx::Error),
+}
+
+/// Обычный ход без преобразований: ровно один непустой текстовый блок, а переданное в
+/// команде содержание совпадает с хранимым вводом и не несёт вложений, настроек, отката,
+/// заметок префикса или чужих указаний. Выражение — только по алиасам `i` и `c`.
+const PLAIN_TURN: &str = "jsonb_typeof(i.content)='array' and jsonb_array_length(i.content)=1 \
+    and coalesce(i.content->0->>'type','')='text' \
+    and btrim(coalesce(i.content->0->>'text',''))<>'' \
+    and coalesce(c.payload->'content','null'::jsonb)=i.content \
+    and (case when jsonb_typeof(coalesce(c.payload->'attachment_ids','[]'::jsonb))='array' \
+              then jsonb_array_length(coalesce(c.payload->'attachment_ids','[]'::jsonb)) \
+              else 1 end)=0 \
+    and (case when jsonb_typeof(coalesce(c.payload->'merge_branches','[]'::jsonb))='array' \
+              then jsonb_array_length(coalesce(c.payload->'merge_branches','[]'::jsonb)) \
+              else 1 end)=0 \
+    and (c.payload->'settings' is null or c.payload->'settings'='{}'::jsonb) \
+    and not (c.payload ? 'rewind_id') and not (c.payload ? 'rewind_preface') \
+    and not (c.payload ? 'rewind_excerpt') and not (c.payload ? 'side_preface') \
+    and not (c.payload ? 'fork_recipe') \
+    and not (c.payload ? 'expected_running_command_id') \
+    and not (c.payload ? 'expected_turn_id')";
+
+const VISIBLE_INPUT: &str = "i.conversation_id=$1 and i.feed_seq is not null \
+    and i.state not in ('cancelled','rejected') \
+    and canterlot_rewound_input(i.conversation_id,i.feed_seq) is null";
+
+struct BoundaryTurn {
+    input_id: Uuid,
+    command_id: Uuid,
+    dispatch_attempt: i32,
+    input_seq: i64,
+    feed_seq: i64,
+    accepting_execution_id: Uuid,
+    accepting_generation: i64,
+    native_session_id: String,
+    cut: String,
+}
+
+/// Проверка завершённого граничного хода (`N` у ветки, `A` у боковой копии) вместе с
+/// сохранённой точкой. Возвращает ход и значения точки только для токена: наружу они
+/// не уходят.
+async fn settled_boundary(
+    conn: &mut PgConnection,
+    request: &NativeSourceRequest,
+    machine_id: Uuid,
+    harness: &str,
+    input_id: Uuid,
+) -> Result<BoundaryTurn, NativeSourceError> {
+    let row = sqlx::query(&format!(
+        "select i.id input_id,i.command_id,i.state,i.origin is not null has_origin,
+                i.service_note,i.owner_authored,i.retry_of is not null has_retry,
+                i.input_seq,i.feed_seq,
+                c.kind,c.machine_id,c.conversation_id cmd_conversation,
+                c.execution_id,c.execution_generation,c.dispatch_attempt,
+                c.delivery_state,c.last_status,coalesce(c.result->>'superseded','') superseded,
+                e.conversation_id exec_conversation,e.generation,e.native_conversation_id,
+                e.retired_reason is not null retired,
+                canterlot_rewound_input(i.conversation_id,i.feed_seq) is not null rewound,
+                ({PLAIN_TURN}) plain,
+                exists(select 1 from commands s where s.kind='steer_input' \
+                        and s.target_command_id=c.id) steered,
+                f.cut,f.harness cut_harness,f.native_session_id cut_native,
+                f.command_id cut_command,f.execution_id cut_execution,
+                coalesce(f.conflicted,false) cut_conflicted, f.input_id is not null has_cut,
+                r.finished_at is not null run_finished,r.outcome run_outcome,
+                coalesce(r.forced_close,false) run_forced,
+                r.execution_id run_execution,r.conversation_id run_conversation
+           from inputs i
+           join commands c on c.id=i.command_id
+           join executions e on e.id=c.execution_id
+           left join input_fork_cuts f on f.input_id=i.id
+           left join runs r on r.input_command_id=c.id
+          where i.id=$1 and i.conversation_id=$2 and i.owner_id=$3"
+    ))
+    .bind(input_id)
+    .bind(request.source_conversation_id)
+    .bind(request.owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Err(NativeSourceError::InputNotFound);
+    };
+    if row.try_get::<bool, _>("rewound")? {
+        return Err(NativeSourceError::InputRewound);
+    }
+    let feed_seq: Option<i64> = row.try_get("feed_seq")?;
+    let Some(feed_seq) = feed_seq else {
+        return Err(NativeSourceError::NotDelivered);
+    };
+    if row.try_get::<String, _>("state")? != "accepted"
+        || row.try_get::<String, _>("delivery_state")? != "completed"
+        || row.try_get::<Option<String>, _>("last_status")? != Some("accepted".to_owned())
+        || row.try_get::<String, _>("superseded")? != ""
+    {
+        return Err(NativeSourceError::TurnNotSettled);
+    }
+    if row.try_get::<bool, _>("has_origin")?
+        || row.try_get::<bool, _>("service_note")?
+        || !row.try_get::<bool, _>("owner_authored")?
+        || row.try_get::<bool, _>("has_retry")?
+    {
+        return Err(NativeSourceError::UnsupportedInput);
+    }
+    let plain: bool = row.try_get("plain")?;
+    let command_id: Uuid = row.try_get("command_id")?;
+    let accepting_execution_id: Uuid = row.try_get("execution_id")?;
+    let accepting_generation: i64 = row.try_get("generation")?;
+    if row.try_get::<String, _>("kind")? != "deliver_input"
+        || row.try_get::<Uuid, _>("machine_id")? != machine_id
+        || row.try_get::<Option<Uuid>, _>("cmd_conversation")?
+            != Some(request.source_conversation_id)
+        || row.try_get::<Uuid, _>("exec_conversation")? != request.source_conversation_id
+        || row.try_get::<Option<i64>, _>("execution_generation")? != Some(accepting_generation)
+    {
+        return Err(NativeSourceError::AmbiguousTurn);
+    }
+    if !plain {
+        return Err(NativeSourceError::UnsupportedInput);
+    }
+    if row.try_get::<bool, _>("steered")? {
+        return Err(NativeSourceError::AmbiguousTurn);
+    }
+    if row.try_get::<bool, _>("retired")? {
+        return Err(NativeSourceError::RewindFenced);
+    }
+    if crate::rewinds::fenced(&mut *conn, accepting_execution_id).await? {
+        return Err(NativeSourceError::RewindFenced);
+    }
+    let run_finished: bool = row.try_get("run_finished")?;
+    if !run_finished
+        || row.try_get::<Option<String>, _>("run_outcome")? != Some("completed".to_owned())
+        || row.try_get::<bool, _>("run_forced")?
+    {
+        return Err(NativeSourceError::TurnNotSettled);
+    }
+    if row.try_get::<Option<Uuid>, _>("run_execution")? != Some(accepting_execution_id)
+        || row.try_get::<Option<Uuid>, _>("run_conversation")?
+            != Some(request.source_conversation_id)
+    {
+        return Err(NativeSourceError::AmbiguousTurn);
+    }
+    if !row.try_get::<bool, _>("has_cut")? {
+        return Err(NativeSourceError::MissingCut);
+    }
+    if row.try_get::<bool, _>("cut_conflicted")? {
+        return Err(NativeSourceError::ConflictedCut);
+    }
+    let native_session_id: Option<String> = row.try_get("native_conversation_id")?;
+    let cut_native: String = row.try_get("cut_native")?;
+    let cut: String = row.try_get("cut")?;
+    let valid = |value: &str| !value.is_empty() && value.len() <= 1024 && !value.contains('\0');
+    if row.try_get::<String, _>("cut_harness")? != harness
+        || row.try_get::<Uuid, _>("cut_command")? != command_id
+        || row.try_get::<Uuid, _>("cut_execution")? != accepting_execution_id
+        || native_session_id.as_deref() != Some(cut_native.as_str())
+        || !valid(&cut_native)
+        || !valid(&cut)
+    {
+        return Err(NativeSourceError::CutMismatch);
+    }
+    Ok(BoundaryTurn {
+        input_id,
+        command_id,
+        dispatch_attempt: row.try_get("dispatch_attempt")?,
+        input_seq: row.try_get("input_seq")?,
+        feed_seq,
+        accepting_execution_id,
+        accepting_generation,
+        native_session_id: cut_native,
+        cut,
+    })
+}
+
+/// Все видимые вводы из диапазона префикса обязаны быть завершёнными обычными ходами
+/// владельца без преобразований: влитый, служебный, вложенный или неоднозначный ввод
+/// делает префикс недоказанным целиком — заменять его нельзя.
+async fn prefix_inputs(
+    conn: &mut PgConnection,
+    request: &NativeSourceRequest,
+    machine_id: Uuid,
+    before_feed_seq: Option<i64>,
+    through_feed_seq: Option<i64>,
+) -> Result<i64, NativeSourceError> {
+    let sql = format!(
+        "select count(*)::bigint total,
+                count(*) filter(where i.state<>'accepted' or i.origin is not null
+                    or i.service_note or not i.owner_authored or i.retry_of is not null
+                    or c.kind<>'deliver_input' or c.machine_id<>$2
+                    or c.conversation_id is distinct from $1
+                    or not ({PLAIN_TURN})
+                    or exists(select 1 from commands s where s.kind='steer_input'
+                               and s.target_command_id=c.id))::bigint bad
+           from inputs i join commands c on c.id=i.command_id
+          where {VISIBLE_INPUT}
+            and ($3::bigint is null or i.feed_seq<$3)
+            and ($4::bigint is null or i.feed_seq<=$4)"
+    );
+    let row = sqlx::query(&sql)
+        .bind(request.source_conversation_id)
+        .bind(machine_id)
+        .bind(before_feed_seq)
+        .bind(through_feed_seq)
+        .fetch_one(&mut *conn)
+        .await?;
+    if row.try_get::<i64, _>("bad")? > 0 {
+        return Err(NativeSourceError::UnsupportedInput);
+    }
+    Ok(row.try_get("total")?)
+}
+
+fn token_of(parts: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"canterlot-native-source-v1");
+    for part in parts {
+        hasher.update([0u8]);
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(3 + 64);
+    hex.push_str("c2:");
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// Строгий read-only выбор источника внутри транзакции вызывающего. Ничего не пишет,
+/// ничего не раздаёт и не меняет унаследованный путь веток/копий. Успех означает лишь,
+/// что записи базы согласованно называют границу при точном ожидаемом исполнении;
+/// копию по этому выбору всё ещё должен доказать и заморозить поздний воркерный путь.
+pub async fn select_native_source_in_tx(
+    conn: &mut PgConnection,
+    request: &NativeSourceRequest,
+) -> Result<NativeSourceSelection, NativeSourceError> {
+    if request.owner_id == Uuid::nil()
+        || request.source_conversation_id == Uuid::nil()
+        || request.expected_execution_id == Uuid::nil()
+        || request.expected_generation <= 0
+        || request.purpose.input_id == Uuid::nil()
+        || (request.purpose.kind == NativeSourcePurposeKind::Side
+            && request.purpose.active_dispatch_attempt <= 0)
+    {
+        return Err(NativeSourceError::InvalidRequest);
+    }
+    // Очередь берётся первой, как в общем порядке блокировок хаба: её строка держит
+    // выдачу и паузы. Отсутствие очереди при живом разговоре — отсутствие доказательства.
+    let queue: Option<(String, Option<Uuid>, Option<i32>, Json<Value>, Json<Value>)> =
+        sqlx::query_as(
+            "select run_slot,run_slot_input_id,run_slot_attempt,pause_reasons,hold_reasons
+               from queue_state where conversation_id=$1 for share",
+        )
+        .bind(request.source_conversation_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let source = sqlx::query(
+        "select c.machine_id,c.harness,c.side_of,c.parent_conversation_id,
+                m.owner_id machine_owner,
+                exists(select 1 from conversation_branches b
+                         where b.conversation_id=c.id) is_branch_child
+           from conversations c join machines m on m.id=c.machine_id
+          where c.id=$1 and c.owner_id=$2 and c.trashed_at is null for share of c",
+    )
+    .bind(request.source_conversation_id)
+    .bind(request.owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(source) = source else {
+        return Err(NativeSourceError::NotFound);
+    };
+    let Some((run_slot, run_slot_input_id, run_slot_attempt, pause_reasons, hold_reasons)) = queue
+    else {
+        return Err(NativeSourceError::MissingEvidence("queue_state"));
+    };
+    let machine_id: Uuid = source.try_get("machine_id")?;
+    let harness: String = source.try_get("harness")?;
+    if !matches!(harness.as_str(), "pi" | "opencode")
+        || source.try_get::<Uuid, _>("machine_owner")? != request.owner_id
+        || source.try_get::<Option<Uuid>, _>("side_of")?.is_some()
+        || source
+            .try_get::<Option<Uuid>, _>("parent_conversation_id")?
+            .is_some()
+        || source.try_get::<bool, _>("is_branch_child")?
+    {
+        return Err(NativeSourceError::UnsupportedSource);
+    }
+    let expected = sqlx::query(
+        "select state,generation,native_conversation_id,retired_reason is not null retired
+           from executions where id=$1 and conversation_id=$2 for share",
+    )
+    .bind(request.expected_execution_id)
+    .bind(request.source_conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(expected) = expected else {
+        return Err(NativeSourceError::StaleExecution);
+    };
+    if expected.try_get::<i64, _>("generation")? != request.expected_generation
+        || expected.try_get::<bool, _>("retired")?
+    {
+        return Err(NativeSourceError::StaleExecution);
+    }
+    if crate::rewinds::fenced(&mut *conn, request.expected_execution_id).await? {
+        return Err(NativeSourceError::RewindFenced);
+    }
+    if crate::rewinds::unresolved(&mut *conn, request.source_conversation_id).await? {
+        return Err(NativeSourceError::RewindUnresolved);
+    }
+    let derived: Option<(String, Json<Value>)> = sqlx::query_as(
+        "select activity_state,activity_evidence from conversation_derived
+          where conversation_id=$1 for share",
+    )
+    .bind(request.source_conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((activity_state, evidence)) = derived.map(|(state, evidence)| (state, evidence.0))
+    else {
+        return Err(NativeSourceError::MissingEvidence("activity_state"));
+    };
+    match evidence.get("background_work") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(number)) if number.as_i64().is_some_and(|count| count <= 0) => {}
+        _ => return Err(NativeSourceError::BackgroundWork),
+    }
+    let background_running: bool = sqlx::query_scalar(
+        "select exists(select 1 from background_tasks
+                         where conversation_id=$1 and state='running')",
+    )
+    .bind(request.source_conversation_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if background_running {
+        return Err(NativeSourceError::BackgroundWork);
+    }
+    // Паузы запрещены всегда. Удержания — только те, что ровно соответствуют цели:
+    // простое без живого хода либо идущий ход; прочие означают работу неопределённой судьбы.
+    let paused = pause_reasons
+        .0
+        .as_array()
+        .is_some_and(|items| !items.is_empty());
+    let held_reasons: Vec<String> = hold_reasons
+        .0
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("reason").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let allowed_holds: &[&str] = match request.purpose.kind {
+        NativeSourcePurposeKind::Branch => &["no_live_execution"],
+        NativeSourcePurposeKind::Side => &["run_in_progress"],
+    };
+    // Само по себе расхождение удержаний с целью ещё не решает: сначала цель должна
+    // доказать свой режим (простой у ветки, активный ход у копии), и лишь потом
+    // очередь обязана выглядеть ровно как этот режим.
+    let queue_bad = paused
+        || hold_reasons.0.as_array().is_none()
+        || held_reasons.len() != hold_reasons.0.as_array().map_or(0, Vec::len)
+        || held_reasons
+            .iter()
+            .any(|reason| !allowed_holds.contains(&reason.as_str()));
+    let open_decision: bool = sqlx::query_scalar(
+        "select exists(select 1 from requests where conversation_id=$1 \
+                          and state in ('open','decision_saved','decision_transmitting',\
+                                        'decision_unconfirmed')) \
+         or exists(select 1 from secret_requests where conversation_id=$1 \
+                          and state in ('open','sending','delivered','lost'))",
+    )
+    .bind(request.source_conversation_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if open_decision {
+        return Err(NativeSourceError::OpenDecision);
+    }
+    let compacted: bool =
+        sqlx::query_scalar("select exists(select 1 from compactions where conversation_id=$1)")
+            .bind(request.source_conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if compacted {
+        return Err(NativeSourceError::CompactionPresent);
+    }
+
+    let expected_state: String = expected.try_get("state")?;
+    let expected_native: Option<String> = expected.try_get("native_conversation_id")?;
+
+    match request.purpose.kind {
+        NativeSourcePurposeKind::Branch => {
+            if activity_state != "idle" || run_slot != "free" || run_slot_input_id.is_some() {
+                return Err(NativeSourceError::NotIdle);
+            }
+            if matches!(expected_state.as_str(), "starting" | "stopping") {
+                return Err(NativeSourceError::NotIdle);
+            }
+            if queue_bad {
+                return Err(NativeSourceError::PausedOrHeldWork);
+            }
+            let newer_execution: bool = sqlx::query_scalar(
+                "select exists(select 1 from executions where conversation_id=$1 \
+                                  and generation>$2)",
+            )
+            .bind(request.source_conversation_id)
+            .bind(request.expected_generation)
+            .fetch_one(&mut *conn)
+            .await?;
+            if newer_execution {
+                return Err(NativeSourceError::StaleExecution);
+            }
+            let uncertain: bool = sqlx::query_scalar(
+                "select exists(select 1 from runs where conversation_id=$1 \
+                                  and finished_at is null) \
+                 or exists(select 1 from inputs where conversation_id=$1 \
+                                  and state not in ('accepted','cancelled','rejected'))",
+            )
+            .bind(request.source_conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if uncertain {
+                return Err(NativeSourceError::UncertainWork);
+            }
+            let boundary = settled_boundary(
+                conn,
+                request,
+                machine_id,
+                &harness,
+                request.purpose.input_id,
+            )
+            .await?;
+            if boundary.accepting_execution_id != request.expected_execution_id {
+                // Другой, более поздний процесс той же родной сессии допустим только
+                // при доказанном совпадении родной идентичности обеих строк.
+                if boundary.accepting_generation >= request.expected_generation
+                    || expected_native.as_deref() != Some(boundary.native_session_id.as_str())
+                {
+                    return Err(NativeSourceError::CutMismatch);
+                }
+            }
+            let prefix =
+                prefix_inputs(conn, request, machine_id, Some(boundary.feed_seq), None).await?;
+            if prefix == 0 {
+                return Err(NativeSourceError::EmptyBoundary);
+            }
+            let token = token_of(&[
+                "branch".to_owned(),
+                request.owner_id.to_string(),
+                machine_id.to_string(),
+                request.source_conversation_id.to_string(),
+                harness.clone(),
+                boundary.native_session_id.clone(),
+                boundary.cut.clone(),
+                boundary.accepting_execution_id.to_string(),
+                boundary.accepting_generation.to_string(),
+                request.expected_execution_id.to_string(),
+                request.expected_generation.to_string(),
+                boundary.input_id.to_string(),
+                boundary.command_id.to_string(),
+                boundary.dispatch_attempt.to_string(),
+                boundary.input_seq.to_string(),
+                boundary.feed_seq.to_string(),
+                prefix.to_string(),
+            ]);
+            Ok(NativeSourceSelection {
+                purpose: NativeSourcePurposeKind::Branch,
+                owner_id: request.owner_id,
+                machine_id,
+                source_conversation_id: request.source_conversation_id,
+                harness,
+                expected_execution_id: request.expected_execution_id,
+                expected_generation: request.expected_generation,
+                accepting_execution_id: boundary.accepting_execution_id,
+                accepting_generation: boundary.accepting_generation,
+                boundary_input_id: boundary.input_id,
+                boundary_command_id: boundary.command_id,
+                boundary_dispatch_attempt: boundary.dispatch_attempt,
+                boundary_input_seq: boundary.input_seq,
+                boundary_feed_seq: boundary.feed_seq,
+                prefix_input_count: prefix,
+                active: None,
+                token,
+                grant_evidence_required: GRANT_EVIDENCE_REQUIRED,
+            })
+        }
+        NativeSourcePurposeKind::Side => {
+            if activity_state != "working" || expected_state != "running" || run_slot != "running" {
+                return Err(NativeSourceError::SideNotActive);
+            }
+            if queue_bad {
+                return Err(NativeSourceError::PausedOrHeldWork);
+            }
+            let active_input_id = request.purpose.input_id;
+            let active_attempt = request.purpose.active_dispatch_attempt;
+            if run_slot_input_id != Some(active_input_id)
+                || run_slot_attempt != Some(active_attempt)
+            {
+                return Err(NativeSourceError::ActiveTurnMismatch);
+            }
+            // Активный `B`: принятый обычным путём именно ожидаемым исполнением и
+            // попыткой, без точки (её у активного хода ещё нет) и без влитого соседа.
+            let active_row = sqlx::query(&format!(
+                "select i.command_id,i.state,i.origin is not null has_origin,
+                        i.service_note,i.owner_authored,i.retry_of is not null has_retry,
+                        i.input_seq,i.feed_seq,c.kind,c.machine_id,c.conversation_id cmd_conversation,
+                        c.execution_id,c.execution_generation,c.dispatch_attempt,
+                        c.delivery_state,c.last_status,coalesce(c.result->>'superseded','') superseded,
+                        canterlot_rewound_input(i.conversation_id,i.feed_seq) is not null rewound,
+                        ({PLAIN_TURN}) plain,
+                        exists(select 1 from commands s where s.kind='steer_input' \
+                                and s.target_command_id=c.id) steered,
+                        r.finished_at is not null run_finished,
+                        r.execution_id run_execution,r.conversation_id run_conversation
+                   from inputs i
+                   join commands c on c.id=i.command_id
+                   left join runs r on r.input_command_id=c.id
+                  where i.id=$1 and i.conversation_id=$2 and i.owner_id=$3"
+            ))
+            .bind(active_input_id)
+            .bind(request.source_conversation_id)
+            .bind(request.owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some(active_row) = active_row else {
+                return Err(NativeSourceError::ActiveTurnMismatch);
+            };
+            if active_row.try_get::<bool, _>("rewound")? {
+                return Err(NativeSourceError::InputRewound);
+            }
+            let active_feed_seq: Option<i64> = active_row.try_get("feed_seq")?;
+            let Some(active_feed_seq) = active_feed_seq else {
+                return Err(NativeSourceError::ActiveTurnMismatch);
+            };
+            let active_command_id: Uuid = active_row.try_get("command_id")?;
+            let active_input_seq: i64 = active_row.try_get("input_seq")?;
+            if active_row.try_get::<String, _>("state")? != "accepted"
+                || active_row.try_get::<String, _>("kind")? != "deliver_input"
+                || active_row.try_get::<Uuid, _>("machine_id")? != machine_id
+                || active_row.try_get::<Option<Uuid>, _>("cmd_conversation")?
+                    != Some(request.source_conversation_id)
+                || active_row.try_get::<Uuid, _>("execution_id")? != request.expected_execution_id
+                || active_row.try_get::<Option<i64>, _>("execution_generation")?
+                    != Some(request.expected_generation)
+                || active_row.try_get::<i32, _>("dispatch_attempt")? != active_attempt
+                || active_row.try_get::<String, _>("delivery_state")? != "completed"
+                || active_row.try_get::<Option<String>, _>("last_status")?
+                    != Some("accepted".to_owned())
+                || active_row.try_get::<String, _>("superseded")? != ""
+            {
+                return Err(NativeSourceError::ActiveTurnMismatch);
+            }
+            if active_row.try_get::<bool, _>("has_origin")?
+                || active_row.try_get::<bool, _>("service_note")?
+                || !active_row.try_get::<bool, _>("owner_authored")?
+                || active_row.try_get::<bool, _>("has_retry")?
+                || !active_row.try_get::<bool, _>("plain")?
+            {
+                return Err(NativeSourceError::UnsupportedInput);
+            }
+            if active_row.try_get::<bool, _>("steered")? {
+                return Err(NativeSourceError::AmbiguousTurn);
+            }
+            if active_row.try_get::<bool, _>("run_finished")?
+                || active_row.try_get::<Option<Uuid>, _>("run_execution")?
+                    != Some(request.expected_execution_id)
+                || active_row.try_get::<Option<Uuid>, _>("run_conversation")?
+                    != Some(request.source_conversation_id)
+            {
+                return Err(NativeSourceError::ActiveTurnMismatch);
+            }
+            // Более поздний ввод после `B` и любой второй незавершённый ход делают
+            // границу недоказанной: сюда же попадают поставленные и влитые соседи.
+            let later: bool = sqlx::query_scalar(
+                "select exists(select 1 from inputs where conversation_id=$1 \
+                                  and state not in ('cancelled','rejected') and input_seq>$2) \
+                 or exists(select 1 from runs r where r.conversation_id=$1 \
+                                  and r.finished_at is null \
+                                  and r.input_command_id is distinct from $3) \
+                 or exists(select 1 from inputs where conversation_id=$1 \
+                                  and state not in ('accepted','cancelled','rejected') \
+                                  and id is distinct from $4)",
+            )
+            .bind(request.source_conversation_id)
+            .bind(active_input_seq)
+            .bind(active_command_id)
+            .bind(active_input_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if later {
+                return Err(NativeSourceError::LaterTurnExists);
+            }
+            let predecessor: Option<(Uuid, i64, i64)> = sqlx::query_as(
+                "select i.id,i.input_seq,i.feed_seq from inputs i
+                  where i.conversation_id=$1 and i.feed_seq is not null and i.feed_seq<$2
+                    and i.state not in ('cancelled','rejected')
+                    and canterlot_rewound_input(i.conversation_id,i.feed_seq) is null
+                  order by i.feed_seq desc limit 1",
+            )
+            .bind(request.source_conversation_id)
+            .bind(active_feed_seq)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((predecessor_id, predecessor_seq, _predecessor_feed)) = predecessor else {
+                return Err(NativeSourceError::NoSettledPredecessor);
+            };
+            let boundary =
+                settled_boundary(conn, request, machine_id, &harness, predecessor_id).await?;
+            if boundary.accepting_execution_id != request.expected_execution_id
+                || boundary.accepting_generation != request.expected_generation
+            {
+                return Err(NativeSourceError::CutMismatch);
+            }
+            // Между `A` и `B` не должно быть ничего, включая ввод ещё без места в ленте.
+            let gap_after: bool = sqlx::query_scalar(
+                "select exists(select 1 from inputs where conversation_id=$1 \
+                                  and state not in ('cancelled','rejected') \
+                                  and input_seq>$2 and input_seq<$3)",
+            )
+            .bind(request.source_conversation_id)
+            .bind(boundary.input_seq)
+            .bind(active_input_seq)
+            .fetch_one(&mut *conn)
+            .await?;
+            if gap_after {
+                return Err(NativeSourceError::GapBetweenTurns);
+            }
+            let prefix =
+                prefix_inputs(conn, request, machine_id, None, Some(boundary.feed_seq)).await?;
+            let active = NativeSourceActiveTurn {
+                input_id: active_input_id,
+                command_id: active_command_id,
+                dispatch_attempt: active_attempt,
+                input_seq: active_input_seq,
+                feed_seq: active_feed_seq,
+            };
+            let token = token_of(&[
+                "side".to_owned(),
+                request.owner_id.to_string(),
+                machine_id.to_string(),
+                request.source_conversation_id.to_string(),
+                harness.clone(),
+                boundary.native_session_id.clone(),
+                boundary.cut.clone(),
+                boundary.accepting_execution_id.to_string(),
+                boundary.accepting_generation.to_string(),
+                request.expected_execution_id.to_string(),
+                request.expected_generation.to_string(),
+                boundary.input_id.to_string(),
+                boundary.command_id.to_string(),
+                boundary.dispatch_attempt.to_string(),
+                boundary.input_seq.to_string(),
+                boundary.feed_seq.to_string(),
+                prefix.to_string(),
+                active_input_id.to_string(),
+                active_command_id.to_string(),
+                active_attempt.to_string(),
+                active_input_seq.to_string(),
+                active_feed_seq.to_string(),
+            ]);
+            Ok(NativeSourceSelection {
+                purpose: NativeSourcePurposeKind::Side,
+                owner_id: request.owner_id,
+                machine_id,
+                source_conversation_id: request.source_conversation_id,
+                harness,
+                expected_execution_id: request.expected_execution_id,
+                expected_generation: request.expected_generation,
+                accepting_execution_id: boundary.accepting_execution_id,
+                accepting_generation: boundary.accepting_generation,
+                boundary_input_id: boundary.input_id,
+                boundary_command_id: boundary.command_id,
+                boundary_dispatch_attempt: boundary.dispatch_attempt,
+                boundary_input_seq: boundary.input_seq,
+                boundary_feed_seq: boundary.feed_seq,
+                prefix_input_count: prefix,
+                active: Some(active),
+                token,
+                grant_evidence_required: GRANT_EVIDENCE_REQUIRED,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use sqlx::PgPool;
+
+    const NATIVE: &str = "native-session-synthetic";
+    const TEXT: &str = "identical synthetic text";
+
+    struct History {
+        seed: crate::testkit::Seed,
+        execution: Uuid,
+        m1: Uuid,
+        m2: Uuid,
+    }
+
+    async fn insert_turn(
+        pool: &PgPool,
+        history: &History,
+        seq: i64,
+        feed: i64,
+        attempt: i32,
+        settled: bool,
+        cut: Option<&str>,
+    ) -> (Uuid, Uuid) {
+        let command = Uuid::now_v7();
+        let input = Uuid::now_v7();
+        let content = json!([{"type":"text","text":TEXT}]);
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,kind,payload,delivery_state,dispatch_attempt,last_status) \
+             values($1,$2,$3,$4,1,'deliver_input',$5,'completed',$6,'accepted')",
+        )
+        .bind(command)
+        .bind(history.seed.machine_id)
+        .bind(history.seed.conversation_id)
+        .bind(history.execution)
+        .bind(json!({"input_id":input,"conversation_id":history.seed.conversation_id,"content":content,"attachment_ids":[]}))
+        .bind(attempt)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at,feed_seq,owner_authored) \
+             values($1,$2,$3,$4,$5,$6,'accepted',$7,now(),$8,true)",
+        )
+        .bind(input)
+        .bind(history.seed.conversation_id)
+        .bind(history.seed.owner_id)
+        .bind(seq)
+        .bind(Uuid::now_v7().to_string())
+        .bind(&content)
+        .bind(command)
+        .bind(feed)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into runs(input_command_id,execution_id,conversation_id,started_at,finished_at,outcome,forced_close) \
+             values($1,$2,$3,now(),$4,$5,false)",
+        )
+        .bind(command)
+        .bind(history.execution)
+        .bind(history.seed.conversation_id)
+        .bind(if settled { Some(chrono::Utc::now()) } else { None })
+        .bind(if settled { Some("completed") } else { None::<&str> })
+        .execute(pool)
+        .await
+        .unwrap();
+        if let Some(cut) = cut {
+            sqlx::query(
+                "insert into input_fork_cuts(input_id,command_id,execution_id,harness,native_session_id,cut) \
+                 values($1,$2,$3,'pi',$4,$5)",
+            )
+            .bind(input)
+            .bind(command)
+            .bind(history.execution)
+            .bind(NATIVE)
+            .bind(cut)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        (input, command)
+    }
+
+    async fn history(pool: &PgPool) -> History {
+        let seed = crate::testkit::seed(pool).await;
+        sqlx::query("update conversations set harness='pi' where id=$1")
+            .bind(seed.conversation_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into conversation_derived(conversation_id,activity_state,activity_evidence) \
+             values($1,'idle','{\"background_work\":0}')",
+        )
+        .bind(seed.conversation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("update queue_state set hold_reasons='[]',pause_reasons='[]',run_slot='free',run_slot_input_id=null,run_slot_attempt=null where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let execution = Uuid::now_v7();
+        sqlx::query(
+            "insert into executions(id,conversation_id,generation,state,native_conversation_id) values($1,$2,1,'running',$3)",
+        )
+        .bind(execution)
+        .bind(seed.conversation_id)
+        .bind(NATIVE)
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut history = History {
+            seed,
+            execution,
+            m1: Uuid::nil(),
+            m2: Uuid::nil(),
+        };
+        history.m1 = insert_turn(pool, &history, 1, 10, 1, true, Some("cut-before-m2"))
+            .await
+            .0;
+        history.m2 = insert_turn(pool, &history, 2, 20, 1, true, Some("cut-before-m3"))
+            .await
+            .0;
+        history
+    }
+
+    async fn branch(
+        pool: &PgPool,
+        history: &History,
+        input: Uuid,
+    ) -> Result<NativeSourceSelection, NativeSourceError> {
+        let mut conn = pool.acquire().await.unwrap();
+        select_native_source_in_tx(
+            &mut conn,
+            &NativeSourceRequest::branch(
+                history.seed.owner_id,
+                history.seed.conversation_id,
+                history.execution,
+                1,
+                input,
+            ),
+        )
+        .await
+    }
+
+    async fn activate_b(pool: &PgPool, history: &History) -> (Uuid, Uuid) {
+        let (input, command) = insert_turn(pool, history, 3, 30, 1, false, None).await;
+        sqlx::query(
+            "update conversation_derived set activity_state='working' where conversation_id=$1",
+        )
+        .bind(history.seed.conversation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=1,hold_reasons='[{\"reason\":\"run_in_progress\"}]' where conversation_id=$1",
+        )
+        .bind(history.seed.conversation_id)
+        .bind(input)
+        .execute(pool)
+        .await
+        .unwrap();
+        (input, command)
+    }
+
+    async fn side(
+        pool: &PgPool,
+        history: &History,
+        active: Uuid,
+    ) -> Result<NativeSourceSelection, NativeSourceError> {
+        let mut conn = pool.acquire().await.unwrap();
+        select_native_source_in_tx(
+            &mut conn,
+            &NativeSourceRequest::side(
+                history.seed.owner_id,
+                history.seed.conversation_id,
+                history.execution,
+                1,
+                active,
+                1,
+            ),
+        )
+        .await
+    }
+
+    fn assert_token(token: &str) {
+        assert!(token.starts_with("c2:"), "{token}");
+        assert_eq!(token.len(), 67, "{token}");
+        assert!(
+            token[3..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "{token}"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_before_second_of_identical_texts_and_side_through_settled_a() {
+        let pool = crate::testkit::db().await;
+        let history = history(&pool).await;
+        // Два хода с одинаковым текстом различаются только идентификаторами и точкой.
+        assert!(matches!(
+            branch(&pool, &history, history.m1).await,
+            Err(NativeSourceError::EmptyBoundary)
+        ));
+        let branched = branch(&pool, &history, history.m2).await.unwrap();
+        assert_eq!(branched.boundary_input_id, history.m2);
+        assert_eq!(branched.prefix_input_count, 1);
+        assert_token(&branched.token);
+        assert!(!format!("{branched:?}").contains(NATIVE));
+        assert!(!format!("{branched:?}").contains("cut-before-m3"));
+        let again = branch(&pool, &history, history.m2).await.unwrap();
+        assert_eq!(again.token, branched.token);
+        assert_eq!(branched.grant_evidence_required, GRANT_EVIDENCE_REQUIRED);
+
+        // На простое боковой копии нет: откатываться к M2 как к «последнему живому» нельзя.
+        assert!(matches!(
+            side(&pool, &history, history.m2).await,
+            Err(NativeSourceError::SideNotActive)
+        ));
+
+        let (b_input, b_command) = activate_b(&pool, &history).await;
+        // Занятый источник ветке не годится, а боковой копии — годится ровно через A=M2.
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::NotIdle)
+        ));
+        let sided = side(&pool, &history, b_input).await.unwrap();
+        assert_eq!(sided.boundary_input_id, history.m2);
+        assert_eq!(sided.prefix_input_count, 2);
+        assert_eq!(sided.active.unwrap().command_id, b_command);
+        assert_token(&sided.token);
+        assert_ne!(sided.token, branched.token);
+    }
+
+    #[tokio::test]
+    async fn side_never_falls_back_to_older_settled_turn() {
+        let pool = crate::testkit::db().await;
+        let history = history(&pool).await;
+        let (b_input, _) = activate_b(&pool, &history).await;
+        // Неверная попытка и граница вместо активного хода — отказ, не выбор M1/M2.
+        let mut conn = pool.acquire().await.unwrap();
+        let wrong_attempt = select_native_source_in_tx(
+            &mut conn,
+            &NativeSourceRequest::side(
+                history.seed.owner_id,
+                history.seed.conversation_id,
+                history.execution,
+                1,
+                b_input,
+                2,
+            ),
+        )
+        .await;
+        assert!(matches!(
+            wrong_attempt,
+            Err(NativeSourceError::ActiveTurnMismatch)
+        ));
+        assert!(matches!(
+            side(&pool, &history, history.m2).await,
+            Err(NativeSourceError::ActiveTurnMismatch)
+        ));
+        // Позже поставленный ввод после B запрещает границу: откат к M2 недопустим.
+        let _later = insert_turn(&pool, &history, 4, 40, 1, true, Some("cut-later")).await;
+        sqlx::query("update inputs set state='queued',feed_seq=null where input_seq=4")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            side(&pool, &history, b_input).await,
+            Err(NativeSourceError::LaterTurnExists)
+        ));
+    }
+
+    #[tokio::test]
+    async fn wrong_owner_stale_execution_and_conflicted_cut_are_refused() {
+        let pool = crate::testkit::db().await;
+        let history = history(&pool).await;
+        let other_owner = Uuid::now_v7();
+        sqlx::query("insert into owners(id) values($1)")
+            .bind(other_owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let foreign = select_native_source_in_tx(
+            &mut conn,
+            &NativeSourceRequest::branch(
+                other_owner,
+                history.seed.conversation_id,
+                history.execution,
+                1,
+                history.m2,
+            ),
+        )
+        .await;
+        assert!(matches!(foreign, Err(NativeSourceError::NotFound)));
+        let stale = select_native_source_in_tx(
+            &mut conn,
+            &NativeSourceRequest::branch(
+                history.seed.owner_id,
+                history.seed.conversation_id,
+                history.execution,
+                2,
+                history.m2,
+            ),
+        )
+        .await;
+        assert!(matches!(stale, Err(NativeSourceError::StaleExecution)));
+        sqlx::query("update input_fork_cuts set conflicted=true where input_id=$1")
+            .bind(history.m2)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::ConflictedCut)
+        ));
+    }
+
+    #[tokio::test]
+    async fn attachment_steer_background_and_compaction_are_refused() {
+        let pool = crate::testkit::db().await;
+        let history = history(&pool).await;
+        // Вложение в выбранном ходе: точка есть, но обычнОго текстового хода нет.
+        let attachment = Uuid::now_v7();
+        sqlx::query("update inputs set content=$2 where id=$1")
+            .bind(history.m2)
+            .bind(json!([{"type":"attachment","attachment_id":attachment}]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+
+        let pool = crate::testkit::db().await;
+        let history = history(&pool).await;
+        let command: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
+            .bind(history.m2)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,target_command_id) values($1,$2,$3,'steer_input','{}','pending',$4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(history.seed.machine_id)
+        .bind(history.seed.conversation_id)
+        .bind(command)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::AmbiguousTurn)
+        ));
+
+        let pool = crate::testkit::db().await;
+        let history = history(&pool).await;
+        sqlx::query(
+            "insert into background_tasks(conversation_id,task_id,execution_id,generation,source_revision,kind,description,state,started_at) values($1,'task-1',$2,1,1,'bash','synthetic','running',now())",
+        )
+        .bind(history.seed.conversation_id)
+        .bind(history.execution)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::BackgroundWork)
+        ));
+
+        let pool = crate::testkit::db().await;
+        let history = history(&pool).await;
+        sqlx::query("insert into compactions(id,conversation_id,execution_id,trigger) values($1,$2,$3,'auto')")
+            .bind(Uuid::now_v7())
+            .bind(history.seed.conversation_id)
+            .bind(history.execution)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::CompactionPresent)
+        ));
+    }
+
+    #[tokio::test]
+    async fn open_decision_and_rewind_fence_are_refused() {
+        let pool = crate::testkit::db().await;
+        let history = history(&pool).await;
+        sqlx::query(
+            "insert into requests(id,conversation_id,execution_id,generation,kind,native_request_id,state,request_payload) values($1,$2,$3,1,'permission','req-1','open','{}')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(history.seed.conversation_id)
+        .bind(history.execution)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::OpenDecision)
+        ));
+
+        let pool = crate::testkit::db().await;
+        let history = history(&pool).await;
+        sqlx::query(
+            "insert into conversation_rewinds(id,conversation_id,input_id,cut_input_id,from_seq,fence_generation,excerpt,restore_text,state,created_seq) values($1,$2,$3,$3,20,1,'','synthetic','seeded',100)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(history.seed.conversation_id)
+        .bind(history.m2)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::RewindFenced)
+        ));
+    }
+
+    #[tokio::test]
+    async fn opencode_harness_branch_is_selectable() {
+        let pool = crate::testkit::db().await;
+        let history = history(&pool).await;
+        sqlx::query("update conversations set harness='opencode' where id=$1")
+            .bind(history.seed.conversation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("update input_fork_cuts set harness='opencode' where input_id in ($1,$2)")
+            .bind(history.m1)
+            .bind(history.m2)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let branched = branch(&pool, &history, history.m2).await.unwrap();
+        assert_eq!(branched.harness, "opencode");
+        assert_token(&branched.token);
+    }
+}
