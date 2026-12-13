@@ -101,6 +101,24 @@ describe("reasoning preview", () => {
     expect(reasoningPreview("**думаю**\n```\n`код`", "live")).toBe("код");
     expect(reasoningPreview("", "live")).toBe("");
   });
+
+  it("strips_inline_markup_inside_the_line", () => {
+    expect(reasoningPreview("**Проверка** и `тест`")).toBe("Проверка и тест");
+    expect(reasoningPreview("**Проверка** и `тест`", "live")).toBe("Проверка и тест");
+    expect(reasoningPreview("**Проверка")).toBe("Проверка");
+    expect(reasoningPreview("__Проверка__ и `тест`")).toBe("Проверка и тест");
+  });
+
+  it("keeps_literal_punctuation_identifiers_urls_and_versions", () => {
+    const line = "2 * 3 = 6, snake_case, v1.2.3, https://example.com/a_b?x=1";
+    expect(reasoningPreview(line)).toBe(line);
+  });
+
+  it("returns_nothing_for_a_half_streamed_marker_line", () => {
+    expect(reasoningPreview("**")).toBe("");
+    expect(reasoningPreview("##")).toBe("");
+    expect(reasoningPreview("`")).toBe("");
+  });
 });
 
 describe("reasoning tail", () => {
@@ -116,6 +134,38 @@ describe("reasoning tail", () => {
     expect(tail.endsWith("строка 399")).toBe(true);
     // Первая строка не обрезана посередине: хвост начинается с целой строки.
     expect(tail.split("\n")[0]).toMatch(/^строка \d+$/);
+  });
+
+  it("does_not_empty_at_a_trailing_paragraph_break", () => {
+    const paragraph = "а".repeat(2200);
+    expect(reasoningTail(`${paragraph}\n`)).toBe(paragraph.slice(-2000));
+    expect(reasoningTail(`${paragraph}\n\n`)).toBe(paragraph.slice(-2000));
+    expect(reasoningTail("первая строка\n\n")).toBe("первая строка");
+  });
+
+  it("keeps_context_when_the_window_starts_inside_a_long_paragraph", () => {
+    const text = ["короткое начало", "б".repeat(2500), "Новый абзац"].join("\n");
+    const tail = reasoningTail(text);
+    expect(tail.length).toBeLessThanOrEqual(2000);
+    // Не только новый абзац после последнего перевода строки: перед ним видно продолжение мысли.
+    expect(tail).toContain("б".repeat(1500));
+    expect(tail.endsWith("\nНовый абзац")).toBe(true);
+  });
+
+  it("does_not_split_a_surrogate_pair", () => {
+    // Граница окна приходится на младший суррогат пары: половину символа не показываем.
+    const text = "х".repeat(99) + "😀" + "б".repeat(1999);
+    const tail = reasoningTail(text);
+    expect(tail.length).toBeLessThanOrEqual(2000);
+    expect(tail).not.toMatch(/^[\uDC00-\uDFFF]/u);
+    expect(tail.startsWith("б")).toBe(true);
+  });
+
+  it("keeps_meaningful_lines_before_trailing_blank_lines", () => {
+    const text = Array.from({ length: 200 }, (_, index) => `строка ${index}`).join("\n") + "\n\n";
+    const tail = reasoningTail(text);
+    expect(tail.endsWith("строка 199")).toBe(true);
+    expect(tail).not.toMatch(/\n$/);
   });
 });
 
@@ -155,6 +205,37 @@ describe("live reasoning markup", () => {
 
   it("does_not_open_bold_before_a_space", () => {
     expect(textOf(reasoningLiveLines("** два **"))).toBe("** два **");
+  });
+
+  it("keeps_every_intermediate_chunk_free_of_raw_markers", () => {
+    const chunks = ["## ", "План", "\n", "**", "Проверка", "**", " и `", "тест", "`", "\n\n"];
+    let text = "";
+    for (const chunk of chunks) {
+      text += chunk;
+      const visible = textOf(reasoningLiveLines(reasoningTail(text)));
+      expect(visible, `после ${JSON.stringify(chunk)}`).not.toMatch(/[*`#]/);
+    }
+    expect(textOf(reasoningLiveLines(reasoningTail(text)))).toBe("План\nПроверка и тест");
+  });
+
+  it("keeps_a_streamed_code_fence_intact_between_chunks", () => {
+    const chunks = ["``", "`", "\n", "const x", " = 1;", "\n", "``", "`", "\n\n"];
+    let text = "";
+    for (const chunk of chunks) {
+      text += chunk;
+      const visible = textOf(reasoningLiveLines(reasoningTail(text)));
+      expect(visible, `после ${JSON.stringify(chunk)}`).not.toContain("```");
+    }
+    expect(textOf(reasoningLiveLines(reasoningTail(text)))).toBe("const x = 1;");
+  });
+
+  it("keeps_literal_asterisks_identifiers_urls_and_versions_while_streaming", () => {
+    const chunks = ["2 ", "*", " 3 = 6, ", "snake_case ", "v1.2.3 ", "https://example.com/a_b?x=1"];
+    let text = "";
+    for (const chunk of chunks) text += chunk;
+    expect(textOf(reasoningLiveLines(reasoningTail(text)))).toBe(
+      "2 * 3 = 6, snake_case v1.2.3 https://example.com/a_b?x=1",
+    );
   });
 });
 
