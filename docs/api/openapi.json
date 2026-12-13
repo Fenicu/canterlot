@@ -18260,6 +18260,138 @@
         }
       }
     },
+    "/api/v1/suggestion-consent/{harness}": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "get__api_v1_suggestion_consent__harness_",
+        "parameters": [
+          {
+            "name": "harness",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Согласие владельца на подсказки для харнесса; строки нет — выключено с ревизией 0",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuggestionConsentView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "put__api_v1_suggestion_consent__harness_",
+        "parameters": [
+          {
+            "name": "harness",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuggestionConsentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Согласие сохранено; запрос к модели этим не разрешается",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuggestionConsentView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/updates": {
       "get": {
         "tags": [
@@ -33067,6 +33199,70 @@
             "items": {
               "$ref": "#/components/schemas/Subscription"
             }
+          }
+        }
+      },
+      "SuggestionConsentBody": {
+        "type": "object",
+        "description": "Закрытая форма изменения: неизвестные поля и приведение типов отклоняются.",
+        "required": [
+          "enabled",
+          "expected_revision"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Ревизия, которую видел владелец; 0 — строки ещё нет."
+          },
+          "notice_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Подтверждение предупреждения о цене и полном контексте; обязательно при включении."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SuggestionConsentView": {
+        "type": "object",
+        "description": "Ответ несёт только явные метаданные согласия: ни текста, ни данных владельца.",
+        "required": [
+          "harness",
+          "enabled",
+          "revision",
+          "required_notice_version"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "harness": {
+            "type": "string",
+            "description": "`pi`, `codex` или `opencode`."
+          },
+          "notice_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Принятая версия предупреждения; `null`, пока подсказки ни разу не включали."
+          },
+          "required_notice_version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Действующая версия предупреждения, которую принимают перед включением."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "0 — строки ещё нет."
           }
         }
       },

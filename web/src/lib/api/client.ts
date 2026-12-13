@@ -516,6 +516,37 @@ export function putPromptSuggestionSettings(
   return http("PUT", "/api/v1/prompt-suggestion-settings", body, keyed(key, opts));
 }
 
+// Согласие на подсказки для pi, codex и opencode: только настройка, запрос к модели не разрешает.
+export function getSuggestionConsent(
+  harness: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<Ok<operations["get__api_v1_suggestion_consent__harness_"]>>
+> {
+  return http(
+    "GET",
+    `/api/v1/suggestion-consent/${id(harness)}`,
+    undefined,
+    opts,
+  );
+}
+
+export function putSuggestionConsent(
+  harness: string,
+  body: Body<operations["put__api_v1_suggestion_consent__harness_"]>,
+  key: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<Ok<operations["put__api_v1_suggestion_consent__harness_"]>>
+> {
+  return http(
+    "PUT",
+    `/api/v1/suggestion-consent/${id(harness)}`,
+    body,
+    keyed(key, opts),
+  );
+}
+
 export function getContinuationSettings(
   opts?: RequestOptions,
 ): Promise<HttpResponse<Ok<operations["get__api_v1_continuation_settings"]>>> {
