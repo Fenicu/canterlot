@@ -654,11 +654,11 @@ impl HistoryAccumulator {
         }
         // Страница принимается целиком или никак: сначала разбор и проверка дублей без мутации.
         let mut staged: Vec<ParsedRecord> = Vec::with_capacity(data.len());
-        let mut staged_ids: HashSet<&str> = HashSet::new();
+        let mut staged_ids: HashSet<String> = HashSet::new();
         for raw in data {
             let parsed = parse_record(raw, &self.session_id)?;
             if self.seen_ids.contains(&parsed.record.id)
-                || !staged_ids.insert(parsed.record.id.as_str())
+                || !staged_ids.insert(parsed.record.id.clone())
             {
                 return Err(PrefixError::DuplicateId);
             }
