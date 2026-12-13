@@ -851,12 +851,11 @@ async fn historic_steer_uncertainty_with_a_later_completed_turn_hibernates_once_
         input_state(&pool, shape.uncertain_id).await?,
         "acceptance_unconfirmed"
     );
-    let (delivery, last_status): (String, Option<String>) = sqlx::query_as(
-        "select delivery_state,last_status from commands where id=$1",
-    )
-    .bind(shape.uncertain_command)
-    .fetch_one(&pool)
-    .await?;
+    let (delivery, last_status): (String, Option<String>) =
+        sqlx::query_as("select delivery_state,last_status from commands where id=$1")
+            .bind(shape.uncertain_command)
+            .fetch_one(&pool)
+            .await?;
     assert_eq!(
         (delivery.as_str(), last_status.as_deref()),
         ("completed", Some("acceptance_undetermined"))
@@ -867,15 +866,20 @@ async fn historic_steer_uncertainty_with_a_later_completed_turn_hibernates_once_
     .bind(shape.uncertain_deliver_command)
     .fetch_one(&pool)
     .await?;
-    assert_eq!((held_delivery.as_str(), attempt, execution_null), ("held", 0, true));
-    assert_eq!(queued_pauses(&pool, shape.seed.conversation_id).await?, json!([]));
+    assert_eq!(
+        (held_delivery.as_str(), attempt, execution_null),
+        ("held", 0, true)
+    );
+    assert_eq!(
+        queued_pauses(&pool, shape.seed.conversation_id).await?,
+        json!([])
+    );
     let later_id = shape.later_id.unwrap();
-    let (later_state, later_confirmed): (String, bool) = sqlx::query_as(
-        "select state,agent_confirmed_at is not null from inputs where id=$1",
-    )
-    .bind(later_id)
-    .fetch_one(&pool)
-    .await?;
+    let (later_state, later_confirmed): (String, bool) =
+        sqlx::query_as("select state,agent_confirmed_at is not null from inputs where id=$1")
+            .bind(later_id)
+            .fetch_one(&pool)
+            .await?;
     assert_eq!((later_state.as_str(), later_confirmed), ("accepted", true));
 
     assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 1);
@@ -921,7 +925,8 @@ async fn historic_steer_uncertainty_with_a_later_completed_turn_hibernates_once_
     for next in [ExecutionState::Starting, ExecutionState::Running] {
         executions::set_state(&pool, new_id, next, None, Uuid::now_v7()).await?;
     }
-    let dispatched = dispatch_next(&pool, shape.seed.conversation_id, gate(), Uuid::now_v7()).await?;
+    let dispatched =
+        dispatch_next(&pool, shape.seed.conversation_id, gate(), Uuid::now_v7()).await?;
     assert!(
         matches!(dispatched, DispatchOutcome::Dispatched { input_id: id, .. } if id == wake.input_id),
         "the wake message reaches the resumed execution: {dispatched:?}"
@@ -1008,8 +1013,8 @@ async fn historic_uncertainty_is_not_relaxed_for_incomplete_or_active_shapes() -
 /// Первый и единственный ввод не разрешён: завершённый ход для него самого и
 /// живое исполнение ребёнка доказательством более позднего хода не являются.
 #[tokio::test]
-async fn unresolved_first_input_stays_blocked_even_with_a_finished_run_and_a_live_child(
-) -> TestResult {
+async fn unresolved_first_input_stays_blocked_even_with_a_finished_run_and_a_live_child()
+-> TestResult {
     let pool = canterlot_hub::testkit::db().await;
     let (seed, run) = setup(&pool).await;
     let first = owner_input(&pool, seed.conversation_id, "работай").await?;
@@ -1059,10 +1064,7 @@ async fn unresolved_first_input_stays_blocked_even_with_a_finished_run_and_a_liv
     };
     let _child_run = start_running(&pool, &child_seed).await;
     assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
-    assert_eq!(
-        hibernated_stop_count(&pool, seed.conversation_id).await?,
-        0
-    );
+    assert_eq!(hibernated_stop_count(&pool, seed.conversation_id).await?, 0);
     Ok(())
 }
 
