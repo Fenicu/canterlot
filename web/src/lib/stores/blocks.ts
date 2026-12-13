@@ -98,8 +98,6 @@ export class BlockModel {
   toolName: string | null = null;
   summary: string | null = null;
   approvedBy: string | null = null;
-  /** Подтверждённое происхождение основного видимого текста ответа; только явный true. */
-  mainAssistantText = false;
   inputCommandId: string | null = null;
   createdSeq = "0";
   createdAt = 0;
@@ -110,17 +108,20 @@ export class BlockModel {
   checksum: string | null = null;
   bytes = 0;
   body = "";
-  sawGap = false;
   ticket = 0;
   pending: PendingDelta[] = [];
-  /** Модель создана финалом без начала: вид блока неизвестен, история заменит её целиком. */
-  provisional = false;
 
   #text = cell("");
   #rev = cell(0);
   #state = cell<BlockStateName>("streaming");
   #reason = cell<string | null>(null);
   #truncated = cell(false);
+  /** Подтверждённое происхождение основного видимого текста ответа; только явный true. Ячейка: история меняет флаг при том же тексте и ревизии. */
+  #mainAssistantText = cell(false);
+  /** Модель создана финалом без начала: вид блока неизвестен, история заменит её целиком. */
+  #provisional = cell(false);
+  /** В потоке был пропуск ревизий: тело не обязано быть полным. */
+  #sawGap = cell(false);
   #media = cell<BlockMedia[]>([]);
   #files = cell<BlockFile[]>([]);
   #rewoundBy = cell<string | null>(null);
@@ -176,6 +177,24 @@ export class BlockModel {
   }
   set truncated(value: boolean) {
     this.#truncated.set(value);
+  }
+  get mainAssistantText(): boolean {
+    return this.#mainAssistantText.get();
+  }
+  set mainAssistantText(value: boolean) {
+    this.#mainAssistantText.set(value);
+  }
+  get provisional(): boolean {
+    return this.#provisional.get();
+  }
+  set provisional(value: boolean) {
+    this.#provisional.set(value);
+  }
+  get sawGap(): boolean {
+    return this.#sawGap.get();
+  }
+  set sawGap(value: boolean) {
+    this.#sawGap.set(value);
   }
   get media(): BlockMedia[] {
     return this.#media.get();
