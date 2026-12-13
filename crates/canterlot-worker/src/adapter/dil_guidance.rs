@@ -8,7 +8,7 @@
 
 use crate::adapter::StartSpec;
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 /// Текст подсказки целиком, включая delimiters; единственный источник правды.
@@ -238,6 +238,7 @@ mod tests {
 
     #[test]
     fn hint_file_is_private_and_carries_the_asset() {
+        use std::os::unix::fs::PermissionsExt as _;
         let td = tempfile::TempDir::new().unwrap();
         let path = write_hint_file(td.path()).unwrap();
         assert_eq!(path, hint_path(td.path()));

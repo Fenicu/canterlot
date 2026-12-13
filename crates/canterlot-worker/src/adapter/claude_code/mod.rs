@@ -1022,7 +1022,7 @@ impl ClaudeCodeAdapter {
         let exec_dir = self.exec_dir.clone();
         let executable = self.cfg.executable.clone();
         // 1. Файл инструкций нового запуска (или удаление устаревшего).
-        if process::write_instructions_file(&exec_dir, &next).is_err() {
+        if process::write_instructions_file(&exec_dir, &next, self.dil_hint).is_err() {
             return Err("instructions_change_failed");
         }
         // 2. Остановить старый CLI.
