@@ -1,4 +1,15 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Генерация зависит ровно от этих файлов и этого скрипта: без явных
+    // указаний долговременный кэш сборки может переиспользовать старый
+    // бинарник скрипта с прежним списком skip_debug.
+    for path in [
+        "build.rs",
+        "proto/canterlot/worker/v1/worker.proto",
+        "proto/canterlot/worker/v1/ipc.proto",
+        "proto/canterlot/enroll/v1/enroll.proto",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
     tonic_prost_build::configure()
         .extern_path(".canterlot.worker.v1", "crate::worker::v1")
         // Размер варианта растёт с аддитивными полями команды: форму oneof не меняем.
