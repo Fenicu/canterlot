@@ -38,7 +38,6 @@ pub struct PendingCatalog {
     pub token: CatalogToken,
     pub deadline: Instant,
     pub sender: oneshot::Sender<SessionCatalogReply>,
-    pub(crate) guard: std::sync::Arc<crate::adapter::SessionCatalogGuard>,
 }
 
 /// Ответ сервера получен, фоновая проекция ещё проверяет файлы.
@@ -49,7 +48,6 @@ pub struct InflightCatalog {
     pub token: CatalogToken,
     pub deadline: Instant,
     pub sender: Option<oneshot::Sender<SessionCatalogReply>>,
-    pub(crate) guard: std::sync::Arc<crate::adapter::SessionCatalogGuard>,
     pub task: tokio::task::JoinHandle<Option<SkillsProjection>>,
 }
 

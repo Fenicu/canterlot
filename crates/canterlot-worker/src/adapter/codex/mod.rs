@@ -640,7 +640,6 @@ impl CodexAdapter {
             token: pending.token,
             deadline: pending.deadline,
             sender: Some(pending.sender),
-            guard: pending.guard,
             task,
         });
     }
@@ -713,14 +712,13 @@ impl CodexAdapter {
                 "forceReload": true,
             }),
         );
-        self.catalog_guard = Some(guard.clone());
+        self.catalog_guard = Some(guard);
         self.catalog_pending = Some(catalog::PendingCatalog {
             rpc_id: id,
             token,
             deadline: Instant::now() + self.catalog_timeout,
             request,
             sender,
-            guard,
         });
         self.catalog_outbound = Some(message);
         handle
