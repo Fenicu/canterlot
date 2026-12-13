@@ -110,9 +110,13 @@
     if (!dilChatContext(chat.detail as DilChatDetail | null, false)) return;
     return dil.registerBinding({
       conversationId: chat.id,
+      capture: () => {
+        if (composing || dictationView || dictation || editorFile) return null;
+        return model.dilDraftSnapshot();
+      },
       appendSuggestion: (request) => {
         if (composing || dictationView || dictation || editorFile) return false;
-        return model.appendDilSuggestion(request.preview);
+        return model.appendDilSuggestion(request.preview, request.token);
       }
     });
   });

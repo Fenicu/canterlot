@@ -57,17 +57,18 @@ function makeModel(opts: { server?: DraftRecord | null; noServer?: boolean } = {
 describe('ComposerModel.appendDilSuggestion', () => {
   it('refuses_before_draft_hydration_completes', async () => {
     const { model } = makeModel();
-    expect(model.appendDilSuggestion('готово')).toBe(false);
+    expect(model.dilDraftSnapshot()).toBeNull();
+    expect(model.appendDilSuggestion('готово', null)).toBe(false);
     expect(model.text).toBe('');
     await model.startDraft(null);
-    expect(model.appendDilSuggestion('готово')).toBe(true);
+    expect(model.appendDilSuggestion('готово', model.dilDraftSnapshot())).toBe(true);
     expect(model.text).toBe('готово');
   });
 
   it('appends_to_an_existing_draft_without_touching_attachments_or_sending', async () => {
     const { model, deps } = makeModel({ server: { text: 'черновик', revision: 2 } });
     await model.startDraft({ text: 'черновик', revision: 2 });
-    expect(model.appendDilSuggestion('далее')).toBe(true);
+    expect(model.appendDilSuggestion('далее', model.dilDraftSnapshot())).toBe(true);
     expect(model.text).toBe('черновик\n\nдалее');
     expect(deps.uploads.detach).toBeUndefined();
   });
@@ -75,11 +76,11 @@ describe('ComposerModel.appendDilSuggestion', () => {
   it('rejects_slash_commands_and_oversized_results_without_effect', async () => {
     const { model } = makeModel();
     await model.startDraft(null);
-    expect(model.appendDilSuggestion('/side вопрос')).toBe(false);
-    expect(model.appendDilSuggestion('  /side')).toBe(false);
+    expect(model.appendDilSuggestion('/side вопрос', model.dilDraftSnapshot())).toBe(false);
+    expect(model.appendDilSuggestion('  /side', model.dilDraftSnapshot())).toBe(false);
     expect(model.text).toBe('');
     model.text = 'a'.repeat(65_530);
-    expect(model.appendDilSuggestion('😀😀')).toBe(false);
+    expect(model.appendDilSuggestion('😀😀', model.dilDraftSnapshot())).toBe(false);
     expect(model.text).toBe('a'.repeat(65_530));
   });
 
@@ -87,20 +88,23 @@ describe('ComposerModel.appendDilSuggestion', () => {
     const { model } = makeModel({ server: { text: '', revision: 1 } });
     await model.startDraft({ text: '', revision: 1 });
     model.sending = true;
-    expect(model.appendDilSuggestion('x')).toBe(false);
+    expect(model.appendDilSuggestion('x', model.dilDraftSnapshot())).toBe(false);
     model.sending = false;
 
     // Локальная правка ещё не ушла на хаб: чужой черновик ждёт паузы, а не применяется.
+    const staleToken = model.dilDraftSnapshot();
     model.text = 'моя правка';
     model.typed();
     model.remoteDraft({ text: 'чужой', revision: 5, device_id: 'dev-2' });
-    expect(model.appendDilSuggestion('x')).toBe(false);
+    expect(model.dilDraftSnapshot()).toBeNull();
+    expect(model.appendDilSuggestion('x', staleToken)).toBe(false);
     expect(model.text).toBe('моя правка');
   });
 
   it('refuses_without_server_draft_sync', () => {
     const { model } = makeModel({ noServer: true });
-    expect(model.appendDilSuggestion('x')).toBe(false);
+    expect(model.dilDraftSnapshot()).toBeNull();
+    expect(model.appendDilSuggestion('x', null)).toBe(false);
     expect(model.text).toBe('');
   });
 
@@ -108,7 +112,32 @@ describe('ComposerModel.appendDilSuggestion', () => {
     const { model, chat } = makeModel();
     await model.startDraft(null);
     (chat as unknown as { rewinding: boolean }).rewinding = true;
-    expect(model.appendDilSuggestion('x')).toBe(false);
+    expect(model.appendDilSuggestion('x', model.dilDraftSnapshot())).toBe(false);
     expect(model.text).toBe('');
+  });
+
+  it('a_token_captured_before_typing_is_stale_even_if_the_text_returns', async () => {
+    const { model } = makeModel({ server: { text: 'база', revision: 1 } });
+    await model.startDraft({ text: 'база', revision: 1 });
+    const token = model.dilDraftSnapshot();
+    expect(token).not.toBeNull();
+    model.text = 'база и правка';
+    expect(model.appendDilSuggestion('x', token)).toBe(false);
+    model.text = 'база';
+    // На уровне модели штамп — чистое равенство адресата; необратимость согласия
+    // держит сеанс карточки, который такую правку уже погасил бы.
+    expect(model.appendDilSuggestion('x', token)).toBe(true);
+    expect(model.text).toBe('база\n\nx');
+  });
+
+  it('a_token_is_stale_after_a_remote_draft_replaces_the_text', async () => {
+    const { model } = makeModel({ server: { text: '', revision: 1 } });
+    await model.startDraft({ text: '', revision: 1 });
+    const token = model.dilDraftSnapshot();
+    model.snapshotDraft({ text: 'с другого устройства', revision: 2, device_id: 'dev-2' });
+    expect(model.appendDilSuggestion('x', token)).toBe(false);
+    expect(model.text).toBe('с другого устройства');
+    expect(model.appendDilSuggestion('x', model.dilDraftSnapshot())).toBe(true);
+    expect(model.text).toBe('с другого устройства\n\nx');
   });
 });

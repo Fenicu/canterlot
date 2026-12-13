@@ -164,18 +164,32 @@ export class ComposerModel {
   }
 
   /**
-   * Явное присоединение текста карточки DIL к черновику этого редактора.
-   * Допустимо только при завершённой гидратации черновика, без ожидающей
-   * чужой правки и без идущей записи: иначе ревизия между проверкой и
-   * вставкой сменится. Текст проходит повторную проверку помощника
-   * (команды, лимиты в UTF-8, управляющие символы), вложения не трогаются,
-   * отправки нет — дальше работает обычная синхронизация черновика.
+   * Штамп адресата для предпросмотра DIL: ревизия черновика, его точный текст
+   * и готовые вложения. Снимается при показе предпросмотра и сверяется при
+   * присоединении, поэтому печать владельца или чужая правка после
+   * предпросмотра делают согласие недействительным.
    */
-  appendDilSuggestion(preview: string): boolean {
+  dilDraftSnapshot(): string | null {
     const draft = this.#draft;
-    if (!draft || !draft.hydrated || draft.hasPendingRemote || draft.saving) return false;
-    if (this.sending || this.#attachmentsInFlight > 0) return false;
-    if (this.deps.chat.rewinding || this.deps.chat.deleted) return false;
+    if (!draft || !draft.hydrated || draft.hasPendingRemote || draft.saving) return null;
+    if (this.sending || this.#attachmentsInFlight > 0) return null;
+    if (this.deps.chat.rewinding || this.deps.chat.deleted) return null;
+    return JSON.stringify({
+      revision: draft.revision,
+      text: this.text,
+      attachments: this.#readyAttachmentIds()
+    });
+  }
+
+  /**
+   * Явное присоединение текста карточки DIL к черновику этого редактора.
+   * Допустимо только со штампом, снятым при показе предпросмотра, и только
+   * пока адресат в точности тот же. Текст проходит повторную проверку
+   * помощника (команды, лимиты в UTF-8, управляющие символы), вложения не
+   * трогаются, отправки нет — дальше работает обычная синхронизация черновика.
+   */
+  appendDilSuggestion(preview: string, token: string | null): boolean {
+    if (token === null || this.dilDraftSnapshot() !== token) return false;
     const result = appendDilDraft(this.text, preview);
     if (!result.ok) return false;
     this.text = result.text;

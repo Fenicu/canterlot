@@ -1,8 +1,9 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import DilNodeView from './DilNodeView.svelte';
-  import { AGENT_TAG, CARD_LABEL, FORM_PREVIEW_NOTE, stateDefaults } from './presentation.js';
-  import type { DilCard, DilTemplate } from './types.js';
+  import { AGENT_TAG, CARD_LABEL, FORM_PREVIEW_NOTE, attrValue, stateDefaults } from './presentation.js';
+  import type { DilCard, DilNode, DilTemplate } from './types.js';
   import { previewDilSuggestion, type DilDraftReason } from '#lib/composer/dilDraft.js';
   import type { DilControls, DilSession } from '#lib/timeline/dilSession.svelte.js';
 
@@ -23,21 +24,54 @@
   const fieldValues = $derived(
     interactive && session && cardKey ? session.values(cardKey, card.declarations) : defaults
   );
-  const preview = $derived(
-    interactive && session && cardKey ? session.activePreview(cardKey, fieldValues) : null
-  );
+  const preview = $derived(interactive && session && cardKey ? session.activePreview(cardKey) : null);
   const appended = $derived(interactive && session && cardKey ? session.appended(cardKey) : false);
   const form = $derived(card.declarations.length > 0);
 
   let previewError = $state<DilDraftReason | null>(null);
   let appendFailed = $state(false);
 
-  // Запись сеанса создаётся при показе карточки, а не при чтении значений.
+  // Запись сеанса создаётся только для форм и только при показе карточки.
+  // Пересоздание после вытеснения держит видимую карточку отзывчивой: значения
+  // при этом начинают с объявленных, а не воскресают из чужой записи.
   $effect(() => {
-    if (!interactive || !session || !cardKey) return;
+    if (!interactive || !session || !cardKey || card.declarations.length === 0) return;
+    void session.version;
     const declarations = card.declarations;
     const key = cardKey;
     untrack(() => session.ensure(key, declarations));
+  });
+
+  // Смена источника на той же позиции: прошлые ошибки и отказ показаны не должны.
+  $effect(() => {
+    void cardKey;
+    previewError = null;
+    appendFailed = false;
+  });
+
+  // Редактируемо только поле с объявленной парой «переменная + её setter» в onChange:
+  // привязанное значение без setter карточка показывает как чтение, как в строгой грамматике.
+  const editableFields = $derived.by(() => {
+    const setters = new Map(card.declarations.map((declaration) => [declaration.name, declaration.setter]));
+    const found = new SvelteSet<string>();
+    const walk = (node: DilNode): void => {
+      if (node.kind === 'text') return;
+      if (node.kind === 'conditional') {
+        node.consequent.forEach(walk);
+        node.alternate.forEach(walk);
+        return;
+      }
+      if (node.tag === 'textarea' || node.tag === 'radio-group') {
+        const bound = attrValue(node, 'value');
+        const handler = attrValue(node, 'onChange');
+        if (bound?.kind === 'variable' && handler?.kind === 'handler' && setters.get(bound.name) === handler.name) {
+          found.add(bound.name);
+        }
+      }
+      node.children.forEach(walk);
+    };
+    walk(card.root);
+    return found;
   });
 
   const controls: DilControls | null = $derived.by(() => {
@@ -46,6 +80,7 @@
     const activeKey = cardKey;
     return {
       interactive: true,
+      editableFields,
       onField: (name, value) => {
         appendFailed = false;
         previewError = null;
@@ -56,9 +91,11 @@
         const result = previewDilSuggestion(template, fieldValues);
         if (result.ok) {
           previewError = null;
-          activeSession.showPreview(activeKey, fieldValues, result.text);
+          activeSession.showPreview(activeKey, result.text);
         } else {
+          // Неудавшаяся сборка гасит прежний предпросмотр: действовать можно только по новому тексту.
           previewError = result.reason;
+          activeSession.clearPreview(activeKey);
         }
       }
     };
@@ -66,7 +103,7 @@
 
   function appendToDraft(): void {
     if (!interactive || !session || !cardKey || preview === null) return;
-    appendFailed = !session.append(cardKey, fieldValues);
+    appendFailed = !session.append(cardKey);
   }
 
   const REASON_TEXT: Readonly<Partial<Record<DilDraftReason, string>>> = {
@@ -89,18 +126,22 @@
   </figcaption>
   <div class="body">
     <DilNodeView node={card.root} state={fieldValues} {controls} depth={0} />
-    {#if form}
+    {#if form && !interactive}
       <p class="preview-note" data-dil="preview-note">{FORM_PREVIEW_NOTE}</p>
     {/if}
     {#if interactive}
       {#if preview !== null}
         <div class="dil-preview" data-dil="preview">
           <p class="dil-preview-label" data-dil="preview-label">Предпросмотр без отправки</p>
-          <pre class="dil-preview-text" data-dil="preview-text">{preview}</pre>
-          <p class="dil-append-note">Черновик сохранится и синхронизируется на ваших устройствах</p>
-          <button type="button" class="dil-append" data-dil="append" onclick={appendToDraft}>
-            В черновик
-          </button>
+          <pre class="dil-preview-text" data-dil="preview-text">{preview.text}</pre>
+          {#if preview.appendable}
+            <p class="dil-append-note">Черновик сохранится и синхронизируется на ваших устройствах</p>
+            <button type="button" class="dil-append" data-dil="append" onclick={appendToDraft}>
+              В черновик
+            </button>
+          {:else}
+            <p class="dil-append-note">Добавление в черновик сейчас недоступно: текст можно скопировать вручную</p>
+          {/if}
           {#if appendFailed}
             <p class="dil-error" data-role="dil-append-error" role="status">
               Не удалось добавить в черновик: поле ввода сейчас недоступно. Текст выше можно скопировать вручную.

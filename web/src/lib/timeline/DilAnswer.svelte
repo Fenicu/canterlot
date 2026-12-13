@@ -78,6 +78,9 @@
     const state = block.state;
     void block.rev;
     if (!ok) {
+      // Потеря доверия (откат, пробел, отсечение, смена контекста) отзывает
+      // локальное состояние блока, даже если строка затем виртуализируется.
+      if (session) untrack(() => session.revokeBlock(block.id));
       cancelTimer();
       doc = null;
       return;

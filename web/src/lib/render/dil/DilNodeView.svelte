@@ -260,10 +260,10 @@
       <input
         type="radio"
         name={groupName}
-        disabled={!interactive}
+        disabled={!interactive || !(controls?.editableFields.has(groupVar ?? '') ?? false)}
         checked={groupValue !== null && stringAttr(element, 'value') === groupValue}
         onchange={() => {
-          if (interactive && controls && groupVar !== null) {
+          if (interactive && controls && groupVar !== null && controls.editableFields.has(groupVar)) {
             controls.onField(groupVar, stringAttr(element, 'value') ?? '');
           }
         }}
@@ -287,14 +287,14 @@
     <textarea
       class="preview-area"
       data-dil="textarea"
-      disabled={!interactive}
+      disabled={!interactive || !(bound?.kind === 'variable' && (controls?.editableFields.has(bound.name) ?? false))}
       maxlength={interactive ? DIL_LIMITS.maxFieldChars : undefined}
       rows={Math.min(12, Math.max(1, Math.round(rows)))}
       placeholder={stringAttr(element, 'placeholder') ?? ''}
       value={value}
-      aria-label={interactive ? 'Поле карточки' : 'Предпросмотр поля'}
+      aria-label={interactive && bound?.kind === 'variable' && (controls?.editableFields.has(bound.name) ?? false) ? 'Поле карточки' : 'Предпросмотр поля'}
       oninput={(event) => {
-        if (interactive && controls && bound?.kind === 'variable') {
+        if (interactive && controls && bound?.kind === 'variable' && controls.editableFields.has(bound.name)) {
           controls.onField(bound.name, event.currentTarget.value);
         }
       }}

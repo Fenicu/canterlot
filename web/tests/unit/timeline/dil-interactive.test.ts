@@ -65,6 +65,7 @@ function sessionWithBinding(): { session: DilSession; appended: DilAppendRequest
   const appended: DilAppendRequest[] = [];
   session.registerBinding({
     conversationId: 'chat-1',
+    capture: () => 'tok-1',
     appendSuggestion: (request) => {
       appended.push(request);
       return true;
@@ -133,7 +134,7 @@ describe('interactive DIL card in a scoped session', () => {
     expect(appendButton.textContent?.trim()).toBe('В черновик');
     appendButton.click();
     flushSync();
-    expect(appended).toEqual([{ cardKey: keyOf(session, FORM), preview: 'Выбор: b; СЕНТИНЕЛ-97' }]);
+    expect(appended).toEqual([{ cardKey: keyOf(session, FORM), preview: 'Выбор: b; СЕНТИНЕЛ-97', token: 'tok-1' }]);
     // Повторный щелчок невозможен: кнопка присоединения исчезла после успеха, текста дубля нет.
     expect(container.querySelector('[data-dil="append"]')).toBeNull();
     expect(container.querySelector('[data-dil="appended"]')?.textContent).toContain('Добавлено в черновик');
@@ -212,6 +213,7 @@ describe('interactive DIL card in a scoped session', () => {
     const foreign: DilAppendRequest[] = [];
     session.registerBinding({
       conversationId: 'chat-2',
+      capture: () => 'tok-foreign',
       appendSuggestion: (request) => {
         foreign.push(request);
         return true;
@@ -221,15 +223,16 @@ describe('interactive DIL card in a scoped session', () => {
     const container = show(session, key, FORM);
     container.querySelector<HTMLButtonElement>('button[data-dil="button"]')!.click();
     flushSync();
-    container.querySelector<HTMLButtonElement>('[data-dil="append"]')!.click();
-    flushSync();
+    // Предпросмотр виден для чтения, но присоединять его может только редактор этого разговора.
+    expect(container.querySelector('[data-dil="preview-text"]')?.textContent).toBe('Выбор: a; ');
+    expect(container.querySelector('[data-dil="append"]')).toBeNull();
+    expect(session.append(keyOf(session, FORM))).toBe(false);
     expect(foreign).toHaveLength(0);
-    expect(container.querySelector('[data-dil="append"]')).not.toBeNull();
   });
 
   test('a_refused_binding_keeps_the_preview_and_adds_nothing', () => {
     const session = new DilSession('chat-1');
-    session.registerBinding({ conversationId: 'chat-1', appendSuggestion: () => false });
+    session.registerBinding({ conversationId: 'chat-1', capture: () => 'tok-1', appendSuggestion: () => false });
     const container = show(session, keyOf(session, FORM), FORM);
     container.querySelector<HTMLButtonElement>('button[data-dil="button"]')!.click();
     flushSync();
@@ -244,6 +247,7 @@ describe('interactive DIL card in a scoped session', () => {
     const { session, appended } = sessionWithBinding();
     const dispose = session.registerBinding({
       conversationId: 'chat-1',
+      capture: () => 'tok-b',
       appendSuggestion: (request) => {
         appended.push({ ...request, preview: `disposed:${request.preview}` });
         return true;
@@ -256,7 +260,7 @@ describe('interactive DIL card in a scoped session', () => {
     container.querySelector<HTMLButtonElement>('[data-dil="append"]')!.click();
     flushSync();
     // Первая привязка всё ещё действует: снята только вторая, а не глобальное состояние.
-    expect(appended).toEqual([{ cardKey: keyOf(session, FORM), preview: 'Выбор: a; ' }]);
+    expect(appended).toEqual([{ cardKey: keyOf(session, FORM), preview: 'Выбор: a; ', token: 'tok-1' }]);
   });
 
   test('export_clone_has_no_unsent_field_or_preview_sentinel', () => {
@@ -302,5 +306,221 @@ describe('interactive DIL card in a scoped session', () => {
     flushSync();
     expect(radios[0]!.checked).toBe(true);
     expect(radios[3]!.checked).toBe(true);
+  });
+});
+
+describe('preview consent does not resurrect or transfer', () => {
+  test('returning_to_a_previous_value_does_not_restore_the_preview', () => {
+    const { session, appended } = sessionWithBinding();
+    const container = show(session, keyOf(session, FORM), FORM);
+    const radios = [...container.querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+    container.querySelector<HTMLButtonElement>('button[data-dil="button"]')!.click();
+    flushSync();
+    expect(container.querySelector('[data-dil="preview-text"]')?.textContent).toBe('Выбор: a; ');
+    radios[1]!.click();
+    flushSync();
+    expect(container.querySelector('[data-dil="preview"]')).toBeNull();
+    radios[0]!.click();
+    flushSync();
+    // Прежнее согласие не воскресает: нужен новый явный щелчок по кнопке модели.
+    expect(container.querySelector('[data-dil="preview"]')).toBeNull();
+    expect(container.querySelector('[data-dil="append"]')).toBeNull();
+    expect(appended).toHaveLength(0);
+  });
+
+  test('a_failed_second_suggestion_clears_the_previous_preview', () => {
+    const source = [
+      '{@body const [choice, setChoice] = DIL.useState("a", { key: "choice" })}',
+      '<box>',
+      '<button onClick={() => GenUI.issueNewTurn(`Выбор: ${choice}`)}>Хороший</button>',
+      '<button onClick={() => GenUI.issueNewTurn(`/side ${choice}`)}>Плохой</button>',
+      '</box>'
+    ].join('\n');
+    const { session, appended } = sessionWithBinding();
+    const container = show(session, keyOf(session, source), source);
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('button[data-dil="button"]')];
+    expect(buttons).toHaveLength(2);
+    buttons[0]!.click();
+    flushSync();
+    expect(container.querySelector('[data-dil="preview-text"]')?.textContent).toBe('Выбор: a');
+    buttons[1]!.click();
+    flushSync();
+    expect(container.querySelector('[data-dil="preview"]')).toBeNull();
+    expect(container.querySelector('[data-dil="append"]')).toBeNull();
+    expect(container.querySelector('[data-dil="preview-error"]')?.textContent).toContain('служебной команды');
+    expect(appended).toHaveLength(0);
+  });
+
+  test('a_preview_without_an_editor_stays_read_only_even_after_binding_arrives', () => {
+    const session = new DilSession('chat-1');
+    const container = show(session, keyOf(session, FORM), FORM);
+    container.querySelector<HTMLButtonElement>('button[data-dil="button"]')!.click();
+    flushSync();
+    expect(container.querySelector('[data-dil="preview-text"]')?.textContent).toBe('Выбор: a; ');
+    expect(container.querySelector('[data-dil="append"]')).toBeNull();
+
+    // Редактор смонтировался позже: задним числом вставку он не разрешает.
+    const appended: DilAppendRequest[] = [];
+    session.registerBinding({
+      conversationId: 'chat-1',
+      capture: () => 'tok-late',
+      appendSuggestion: (request) => { appended.push(request); return true; }
+    });
+    flushSync();
+    expect(container.querySelector('[data-dil="preview"]')).toBeNull();
+    expect(session.append(keyOf(session, FORM))).toBe(false);
+    expect(appended).toHaveLength(0);
+
+    // Новый явный показ предпросмотра уже захватывает редактора.
+    container.querySelector<HTMLButtonElement>('button[data-dil="button"]')!.click();
+    flushSync();
+    container.querySelector<HTMLButtonElement>('[data-dil="append"]')!.click();
+    flushSync();
+    expect(appended).toEqual([{ cardKey: keyOf(session, FORM), preview: 'Выбор: a; ', token: 'tok-late' }]);
+  });
+
+  test('binding_replacement_and_disposal_clear_a_captured_preview', () => {
+    const { session } = sessionWithBinding();
+    const key = keyOf(session, FORM);
+    const container = show(session, key, FORM);
+    container.querySelector<HTMLButtonElement>('button[data-dil="button"]')!.click();
+    flushSync();
+    expect(container.querySelector('[data-dil="append"]')).not.toBeNull();
+
+    const second: DilAppendRequest[] = [];
+    const disposeSecond = session.registerBinding({
+      conversationId: 'chat-1',
+      capture: () => 'tok-2',
+      appendSuggestion: (request) => { second.push(request); return true; }
+    });
+    flushSync();
+    expect(container.querySelector('[data-dil="preview"]')).toBeNull();
+    expect(session.append(key)).toBe(false);
+    expect(second).toHaveLength(0);
+
+    container.querySelector<HTMLButtonElement>('button[data-dil="button"]')!.click();
+    flushSync();
+    expect(container.querySelector('[data-dil="append"]')).not.toBeNull();
+    disposeSecond();
+    flushSync();
+    expect(container.querySelector('[data-dil="preview"]')).toBeNull();
+    expect(session.append(key)).toBe(false);
+    expect(second).toHaveLength(0);
+  });
+
+  test('a_changed_destination_draft_rejects_the_captured_token', () => {
+    let draftToken = 'rev1';
+    const appended: DilAppendRequest[] = [];
+    const session = new DilSession('chat-1');
+    session.registerBinding({
+      conversationId: 'chat-1',
+      capture: () => draftToken,
+      appendSuggestion: (request) => {
+        if (request.token !== draftToken) return false;
+        appended.push(request);
+        return true;
+      }
+    });
+    const container = show(session, keyOf(session, FORM), FORM);
+    container.querySelector<HTMLButtonElement>('button[data-dil="button"]')!.click();
+    flushSync();
+    // Владелец напечатал в поле после предпросмотра: снимок черновика устарел.
+    draftToken = 'rev2 после печати';
+    container.querySelector<HTMLButtonElement>('[data-dil="append"]')!.click();
+    flushSync();
+    expect(appended).toHaveLength(0);
+    expect(container.querySelector('[data-dil="preview-text"]')?.textContent).toBe('Выбор: a; ');
+    expect(container.querySelector('[data-role="dil-append-error"]')).not.toBeNull();
+  });
+
+  test('source_replacement_back_to_the_original_revokes_old_edits', () => {
+    const { session } = sessionWithBinding();
+    let container = show(session, keyOf(session, FORM), FORM);
+    typeInto(container.querySelector<HTMLTextAreaElement>('textarea')!, 'черновик формы');
+    hide();
+
+    const changed = FORM.replace('Альфа', 'Альфб');
+    container = show(session, keyOf(session, changed), changed);
+    expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('');
+    hide();
+
+    // Вернулся исходный текст: прежние несохранённые правки не воскресают.
+    container = show(session, keyOf(session, FORM), FORM);
+    expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('');
+  });
+
+  test('revoke_block_clears_only_that_block', () => {
+    const { session } = sessionWithBinding();
+    const key = keyOf(session, FORM);
+    const container = show(session, key, FORM);
+    typeInto(container.querySelector<HTMLTextAreaElement>('textarea')!, 'временное');
+    session.revokeBlock('block-1');
+    flushSync();
+    expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('');
+    hide();
+  });
+
+  test('a_static_card_allocates_no_session_entry', () => {
+    const { session } = sessionWithBinding();
+    show(session, keyOf(session, '<box><text>Статика</text></box>'), '<box><text>Статика</text></box>');
+    expect(session.size).toBe(0);
+  });
+});
+
+describe('only declared change bindings make fields editable', () => {
+  test('a_textarea_without_onchange_stays_read_only_in_interactive_mode', () => {
+    const source = [
+      '{@body const [note, setNote] = DIL.useState("исходное", { key: "note" })}',
+      '<box><textarea value={note} placeholder="Только чтение" rows={2} /></box>'
+    ].join('\n');
+    const { session } = sessionWithBinding();
+    const container = show(session, keyOf(session, source), source);
+    const area = container.querySelector<HTMLTextAreaElement>('textarea')!;
+    expect(area.disabled).toBe(true);
+    expect(area.value).toBe('исходное');
+    typeInto(area, 'подделка');
+    // Событие ввода у отключённого поля состояние сеанса не трогает.
+    expect(session.values(keyOf(session, source), cardOf(source).declarations).get('note')).toBe('исходное');
+  });
+
+  test('a_radio_group_without_onchange_is_rejected_by_the_strict_grammar', () => {
+    // #93 требует пару value+onChange у группы: без setter карточка целиком уходит в литерал,
+    // поэтому включить её интерактивно не выйдет даже при живом сеансе.
+    const source = [
+      '{@body const [choice, setChoice] = DIL.useState("a", { key: "choice" })}',
+      '<box><radio-group value={choice}><radio value="a">А</radio><radio value="b">Б</radio></radio-group></box>'
+    ].join('\n');
+    const doc = parseDilDocument(source, true);
+    expect(doc.parts.some((part) => part.kind === 'card')).toBe(false);
+    expect(doc.parts.some((part) => part.kind === 'literal')).toBe(true);
+  });
+
+  test('a_conditional_wrapped_radio_group_keeps_its_name_and_updates_state', () => {
+    const source = [
+      '{@body const [choice, setChoice] = DIL.useState("a", { key: "choice" })}',
+      '<box>',
+      '{#if choice === "a"}<radio-group value={choice} onChange={setChoice}><radio value="a">А</radio><radio value="b">Б</radio></radio-group>{:else}<text>Выбрано Б</text>{/if}',
+      '</box>'
+    ].join('\n');
+    const { session } = sessionWithBinding();
+    const container = show(session, keyOf(session, source), source);
+    const radios = [...container.querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+    expect(radios).toHaveLength(2);
+    expect(radios[0]!.name).toBeTruthy();
+    expect(radios[0]!.name).toBe(radios[1]!.name);
+    radios[1]!.click();
+    flushSync();
+    expect(container.textContent).toContain('Выбрано Б');
+    expect(container.querySelectorAll('input[type="radio"]')).toHaveLength(0);
+  });
+
+  test('the_generic_preview_note_is_hidden_in_interactive_mode', () => {
+    const { session } = sessionWithBinding();
+    const interactiveContainer = show(session, keyOf(session, FORM), FORM);
+    expect(interactiveContainer.textContent).not.toContain('Предпросмотр формы: без отправки');
+    expect(interactiveContainer.querySelector('[data-dil="preview-note"]')).toBeNull();
+    hide();
+    const plain = show(null, null, FORM);
+    expect(plain.querySelector('[data-dil="preview-note"]')?.textContent).toContain('Предпросмотр формы: без отправки');
   });
 });

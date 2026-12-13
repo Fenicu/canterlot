@@ -1,3 +1,4 @@
+import { untrack } from 'svelte';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { DilStateDeclaration, DilTemplate } from '#lib/render/dil/types.js';
 import { DIL_LIMITS } from '#lib/render/dil/types.js';
@@ -6,42 +7,57 @@ import { DIL_LIMITS } from '#lib/render/dil/types.js';
  * Локальное состояние интерактивной карточки DIL одного открытого разговора.
  * Живёт в экземпляре ChatScreen (не в строке ленты): переживает виртуализацию
  * и прокрутку, но умирает вместе с экраном. Ключ записи — разговор, блок,
- * позиция и точное содержимое карточки; смена источника той же длины даёт
- * другой ключ, поэтому чужие значения молча не переносятся.
+ * позиция и точное содержимое карточки; замена источника в той же позиции
+ * отзываемо вытесняет прежнюю запись, поэтому A→B→A не воскрешает правки.
  */
 export interface DilAppendRequest {
   readonly cardKey: string;
   readonly preview: string;
+  /** Непрозрачный штамп черновика в момент предпросмотра (ревизия, текст, вложения). */
+  readonly token: string;
 }
 
-/** Привязка конкретного редактора этого разговора; регистрирует только Composer. */
+/**
+ * Привязка конкретного редактора этого разговора; регистрирует только Composer.
+ * `capture` снимает штамп адресата в момент показа предпросмотра: без него
+ * (или без действующего редактора) предпросмотр остаётся только для чтения,
+ * а поздняя регистрация редактора согласие задним числом не создаёт.
+ */
 export interface DilAppendBinding {
   readonly conversationId: string;
+  capture(): string | null;
   appendSuggestion(request: DilAppendRequest): boolean;
 }
 
 /** Управления, которые карточка пробрасывает в дерево узлов. */
 export interface DilControls {
   readonly interactive: boolean;
+  /** Поля, у которых есть объявленная пара «переменная + setter» в привязке onChange. */
+  readonly editableFields: ReadonlySet<string>;
   onField(name: string, value: string): void;
   onShowPreview(template: DilTemplate): void;
 }
 
 const MAX_ENTRIES = 32;
 
+interface DilPreview {
+  readonly text: string;
+  /** Редактор и штамп черновика, захваченные в момент показа; null — только чтение. */
+  readonly binding: DilAppendBinding | null;
+  readonly token: string | null;
+}
+
 interface DilEntry {
   readonly declared: ReadonlySet<string>;
   readonly values: SvelteMap<string, string>;
-  preview: { readonly text: string; readonly values: ReadonlyMap<string, string> } | null;
+  preview: DilPreview | null;
   appended: boolean;
 }
 
-function sameValues(a: ReadonlyMap<string, string>, b: ReadonlyMap<string, string>): boolean {
-  if (a.size !== b.size) return false;
-  for (const [name, value] of a) {
-    if (b.get(name) !== value) return false;
-  }
-  return true;
+/** Позиция карточки в блоке без содержимого: по ней видна смена источника. */
+function slotOf(key: string): string {
+  const parts = key.split('\u0000');
+  return parts.slice(0, 3).join('\u0000');
 }
 
 export class DilSession {
@@ -49,6 +65,8 @@ export class DilSession {
   /** Счётчик изменений: производные карточки перечитывают значения по нему. */
   version = $state(0);
   readonly #entries = new SvelteMap<string, DilEntry>();
+  /** Какая запись ключа сейчас привязана к позиции каждого блока. */
+  readonly #slots = new SvelteMap<string, string>();
   readonly #bindings: DilAppendBinding[] = [];
 
   constructor(conversationId: string) {
@@ -60,8 +78,18 @@ export class DilSession {
     return `${this.conversationId}\u0000${blockId}\u0000${start}\u0000${source}`;
   }
 
-  /** Создаёт запись при первом показе; существующую только освежает в порядке LRU. */
+  /**
+   * Создаёт запись при первом показе; существующую только освежает в порядке LRU.
+   * Другой источник в той же позиции вытесняет прежнюю запись безвозвратно.
+   */
   ensure(key: string, declarations: readonly DilStateDeclaration[]): void {
+    const slot = slotOf(key);
+    const previous = this.#slots.get(slot);
+    if (previous !== undefined && previous !== key) {
+      this.#entries.delete(previous);
+      this.#slots.delete(slot);
+    }
+    this.#slots.set(slot, key);
     const existing = this.#entries.get(key);
     if (existing) {
       this.#entries.delete(key);
@@ -74,11 +102,7 @@ export class DilSession {
       preview: null,
       appended: false
     });
-    while (this.#entries.size > MAX_ENTRIES) {
-      const oldest = this.#entries.keys().next().value;
-      if (oldest === undefined) break;
-      this.#entries.delete(oldest);
-    }
+    this.#evictOverflow();
     this.version += 1;
   }
 
@@ -99,25 +123,47 @@ export class DilSession {
     if (value.length > DIL_LIMITS.maxFieldChars) return;
     if (entry.values.get(name) === value) return;
     entry.values.set(name, value);
+    // Правка безвозвратно гасит предпросмотр: возврат к прежнему значению согласие не воскрешает.
+    entry.preview = null;
     entry.appended = false;
     this.version += 1;
   }
 
-  /** Показывает предпросмотр: снимок значений рядом с текстом, чтобы правка его аннулировала. */
-  showPreview(key: string, values: ReadonlyMap<string, string>, text: string): void {
+  /**
+   * Показывает предпросмотр и захватывает действующего редактора со штампом
+   * черновика. Без редактора или без штампа текст остаётся только для чтения.
+   */
+  showPreview(key: string, text: string): void {
     const entry = this.#entries.get(key);
     if (!entry) return;
-    entry.preview = { text, values: new SvelteMap(values) };
+    const binding = this.#bindings.at(-1) ?? null;
+    const usable = binding !== null && binding.conversationId === this.conversationId;
+    const token = usable ? binding.capture() : null;
+    entry.preview = { text, binding: usable ? binding : null, token };
     entry.appended = false;
     this.version += 1;
   }
 
-  /** Предпросмотр действителен, только пока значения в точности те, что при снимке. */
-  activePreview(key: string, values: ReadonlyMap<string, string>): string | null {
+  /** Неуспешная сборка текста гасит и прежний предпросмотр: действовать можно только по новому. */
+  clearPreview(key: string): void {
+    const entry = this.#entries.get(key);
+    if (!entry || entry.preview === null) return;
+    entry.preview = null;
+    this.version += 1;
+  }
+
+  /** Действующий предпросмотр и можно ли его присоединить именно захваченным редактором. */
+  activePreview(key: string): { readonly text: string; readonly appendable: boolean } | null {
     void this.version;
     const entry = this.#entries.get(key);
     if (!entry?.preview) return null;
-    return sameValues(entry.preview.values, values) ? entry.preview.text : null;
+    const { text, binding, token } = entry.preview;
+    const appendable =
+      binding !== null &&
+      token !== null &&
+      binding.conversationId === this.conversationId &&
+      this.#bindings.at(-1) === binding;
+    return { text, appendable };
   }
 
   preview(key: string): string | null {
@@ -131,41 +177,91 @@ export class DilSession {
   }
 
   /**
-   * Явное присоединение к черновику этого разговора. Предпросмотр сверяется
-   * заново, привязка обязана принадлежать тому же разговору; успех сжигает
-   * снимок, поэтому повторное нажатие дубля не создаст.
+   * Явное присоединение к черновику. Используется только редактор, захваченный
+   * в момент предпросмотра, и только пока он действующий; штамп черновика
+   * перепроверяет сам редактор. Успех сжигает предпросмотр.
    */
-  append(key: string, values: ReadonlyMap<string, string>): boolean {
+  append(key: string): boolean {
     const entry = this.#entries.get(key);
-    const binding = this.#bindings.at(-1) ?? null;
-    const text = this.activePreview(key, values);
-    if (!entry || !binding || binding.conversationId !== this.conversationId || text === null) {
+    const preview = entry?.preview ?? null;
+    if (!entry || !preview || !preview.binding || preview.token === null) return false;
+    if (this.#bindings.at(-1) !== preview.binding) return false;
+    if (preview.binding.conversationId !== this.conversationId) return false;
+    if (!preview.binding.appendSuggestion({ cardKey: key, preview: preview.text, token: preview.token })) {
       return false;
     }
-    if (!binding.appendSuggestion({ cardKey: key, preview: text })) return false;
     entry.preview = null;
     entry.appended = true;
     this.version += 1;
     return true;
   }
 
-  /** Редактор этого разговора становится действующим; снятие убирает только свою запись. */
+  /**
+   * Редактор этого разговора становится действующим. Предпросмотры, захваченные
+   * прежним редактором, при этом гаснут: согласие давалось конкретному полю ввода.
+   */
   registerBinding(binding: DilAppendBinding): () => void {
     this.#bindings.push(binding);
+    this.#clearPreviews((preview) => preview.binding !== binding);
     return () => {
       const at = this.#bindings.indexOf(binding);
       if (at >= 0) this.#bindings.splice(at, 1);
+      this.#clearPreviews((preview) => preview.binding === binding);
     };
+  }
+
+  /** Откат, потеря доверия или уход блока из ленты: записи блока отзываются все. */
+  revokeBlock(blockId: string): void {
+    const prefix = `${this.conversationId}\u0000${blockId}\u0000`;
+    let changed = false;
+    for (const key of [...this.#entries.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.#entries.delete(key);
+        changed = true;
+      }
+    }
+    for (const [slot, key] of [...this.#slots.entries()]) {
+      if (slot.startsWith(prefix) || key.startsWith(prefix)) {
+        this.#slots.delete(slot);
+        changed = true;
+      }
+    }
+    if (changed) this.version += 1;
   }
 
   /** Закрытие разговора, выход, откат экрана: локальные значения умирают здесь. */
   clear(): void {
     this.#entries.clear();
+    this.#slots.clear();
     this.#bindings.length = 0;
     this.version += 1;
   }
 
   get size(): number {
     return this.#entries.size;
+  }
+
+  #clearPreviews(matches: (preview: DilPreview) => boolean): void {
+    // Регистрация идёт из эффекта композера: чтение записей здесь не должно
+    // подписывать эффект на изменения сеанса, иначе он сам себя перезапустит.
+    untrack(() => {
+      let changed = false;
+      for (const entry of this.#entries.values()) {
+        if (entry.preview !== null && matches(entry.preview)) {
+          entry.preview = null;
+          changed = true;
+        }
+      }
+      if (changed) this.version += 1;
+    });
+  }
+
+  #evictOverflow(): void {
+    while (this.#entries.size > MAX_ENTRIES) {
+      const oldest = this.#entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.#entries.delete(oldest);
+      if (this.#slots.get(slotOf(oldest)) === oldest) this.#slots.delete(slotOf(oldest));
+    }
   }
 }
