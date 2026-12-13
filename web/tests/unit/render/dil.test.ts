@@ -57,6 +57,12 @@ function nodeText(node: DilElement): string {
     .join('');
 }
 
+function literalReason(doc: DilDocument): string {
+  const part = doc.parts.find(part => part.kind === 'literal');
+  expect(part).toBeDefined();
+  return (part as DilLiteralPart).reason;
+}
+
 function expectContiguous(doc: DilDocument, source: string): void {
   let cursor = 0;
   for (const part of doc.parts) {
@@ -173,6 +179,78 @@ describe('DIL document recognition', () => {
     expect(markdownParts[markdownParts.length - 1]!.html).toContain('href="https://example.com/b"');
   });
 
+  test('literal_marker_text_after_entity_decoding_cannot_move_boundaries', () => {
+    const noise = Array.from({ length: 200 }, (_, index) => `DILPART_${index}`).join(' ');
+    const source = [
+      'DILPART&#95;&#95;0~',
+      '',
+      noise,
+      '',
+      '<box><text>карточка</text></box>'
+    ].join('\n');
+    const doc = parseDilDocument(source, true);
+
+    expect(cardParts(doc)).toHaveLength(1);
+    expectContiguous(doc, source);
+    const markdown = doc.parts.filter(
+      (part): part is DilMarkdownPart => part.kind === 'markdown'
+    );
+    expect(markdown[0]!.html).toContain('DILPART__0~');
+    expect(markdown[0]!.html).toContain('DILPART_199');
+    expect(markdown[0]!.html).not.toContain('DILPART__0~</p>\n<box');
+  });
+
+  test('token_ranges_keep_shared_references_quotes_and_offsets', () => {
+    const source =
+      '> цитата с [ссылкой][ref]\n\n<box><text>карточка</text></box>\n\n[ref]: https://example.com/q';
+    const doc = parseDilDocument(source, true);
+
+    expectContiguous(doc, source);
+    const card = cardParts(doc)[0]!;
+    expect(source.slice(card.start, card.end)).toBe('<box><text>карточка</text></box>\n');
+    const markdown = doc.parts.filter(
+      (part): part is DilMarkdownPart => part.kind === 'markdown'
+    );
+    expect(markdown[0]!.html).toContain('<blockquote>');
+    expect(markdown[0]!.html).toContain('href="https://example.com/q"');
+  });
+
+  test('excess_candidates_become_one_escaped_tail_after_the_card_limit', () => {
+    const blocks = Array.from(
+      { length: DIL_LIMITS.maxCards + 20 },
+      (_, index) => `<box><text>${index}</text></box>`
+    );
+    const starts: number[] = [];
+    let cursor = 0;
+    for (const block of blocks) {
+      starts.push(cursor);
+      cursor += block.length + 2;
+    }
+    const source = blocks.join('\n\n');
+    const doc = parseDilDocument(source, true);
+
+    expectContiguous(doc, source);
+    expect(cardParts(doc)).toHaveLength(DIL_LIMITS.maxCards);
+    const literals = doc.parts.filter(
+      (part): part is DilLiteralPart => part.kind === 'literal'
+    );
+    expect(literals).toHaveLength(1);
+    expect(literals[0]!.reason).toBe('too-many-cards');
+    expect(literals[0]!.start).toBe(starts[DIL_LIMITS.maxCards]);
+    expect(literals[0]!.end).toBe(source.length);
+    expect(literals[0]!.html).toContain('&lt;box&gt;');
+    expect(doc.parts.length).toBeLessThan(2 * DIL_LIMITS.maxCards + 4);
+  });
+
+  test('oversized_input_is_skipped_before_dil_work', () => {
+    const huge = `<box>${'a'.repeat(DIL_LIMITS.maxSourceBytes)}</box>`;
+    expect(tryDilDocument(huge, true)).toBeNull();
+    const doc = parseDilDocument(huge, true);
+    expect(cardParts(doc)).toHaveLength(0);
+    expect(doc.parts).toHaveLength(1);
+    expect(doc.parts[0]!.kind).toBe('markdown');
+  });
+
   test('crlf_keeps_original_utf16_offsets', () => {
     const source = 'До\r\n\r\n<box>\r\n  <text>Привет</text>\r\n</box>\r\n\r\nПосле';
     const doc = parseDilDocument(source, true);
@@ -203,22 +281,47 @@ describe('DIL document recognition', () => {
     }
   });
 
-  test('an_incomplete_stream_is_pending_only_before_a_boundary', () => {
+  test('streaming_stays_pending_until_a_boundary_or_the_final_snapshot', () => {
     const pending = parseDilDocument('<box><text>хвост', false);
     expect(pending.parts).toHaveLength(1);
     expect(pending.parts[0]!.kind).toBe('pending');
     expect((pending.parts[0] as DilPendingPart).reason).toBe('incomplete');
 
     const completeInStream = parseDilDocument('<box><text>готово</text></box>', false);
-    expect(cardParts(completeInStream)).toHaveLength(1);
+    expect(completeInStream.parts[0]!.kind).toBe('pending');
+
+    const completeWithBoundary = parseDilDocument('<box><text>готово</text></box>\n\n', false);
+    expect(cardParts(completeWithBoundary)).toHaveLength(1);
+
+    const invalidated = parseDilDocument('<box><text>готово</text></box>\n<bad>', false);
+    expect(invalidated.parts[0]!.kind).toBe('literal');
+    expect((invalidated.parts[0] as DilLiteralPart).reason).toBe('unexpected');
+
+    const partialDeclaration = parseDilDocument(
+      '{@body const [choice, setChoice] = DIL.useState("a"',
+      false
+    );
+    expect(partialDeclaration.parts[0]!.kind).toBe('pending');
+
+    const partialDeclarationWithBoundary = parseDilDocument(
+      '{@body const [choice, setChoice] = DIL.useState("a"\n\n',
+      false
+    );
+    expect(partialDeclarationWithBoundary.parts[0]!.kind).toBe('literal');
+    expect((partialDeclarationWithBoundary.parts[0] as DilLiteralPart).reason).toBe(
+      'invalid-declaration'
+    );
+
+    const final = parseDilDocument('<box><text>готово</text></box>', true);
+    expect(cardParts(final)).toHaveLength(1);
 
     const closedByBlankLine = parseDilDocument('<box><text>хвост\n\nследующий абзац', false);
     expect(closedByBlankLine.parts[0]!.kind).toBe('literal');
     expect((closedByBlankLine.parts[0] as DilLiteralPart).reason).toBe('unclosed');
 
-    const final = parseDilDocument('<box><text>хвост', true);
-    expect(final.parts[0]!.kind).toBe('literal');
-    expect((final.parts[0] as DilLiteralPart).reason).toBe('unclosed');
+    const finalIncomplete = parseDilDocument('<box><text>хвост', true);
+    expect(finalIncomplete.parts[0]!.kind).toBe('literal');
+    expect((finalIncomplete.parts[0] as DilLiteralPart).reason).toBe('unclosed');
   });
 
   test('a_rejected_card_is_one_escaped_literal_without_a_second_search', () => {
@@ -359,6 +462,178 @@ describe('DIL tree validation', () => {
     expect((parseDilDocument(propertyAccess, true).parts[0] as DilLiteralPart).reason).toBe(
       'unknown-condition'
     );
+  });
+
+  test('conditional_and_inactive_branch_nesting_count_against_depth', () => {
+    const declaration =
+      '{@body const [choice, setChoice] = DIL.useState("a", { key: "choice" })}\n';
+
+    let active = '';
+    let inactive = '';
+    for (let index = 0; index < DIL_LIMITS.maxDepth; index += 1) {
+      active = `{#if choice === "a"}${active}{:else}{/if}`;
+      inactive = `{#if choice === "a"}{:else}${inactive}{/if}`;
+    }
+
+    for (const body of [active, inactive]) {
+      const doc = parseDilDocument(`${declaration}<box>${body}</box>`, true);
+      expect(cardParts(doc)).toHaveLength(0);
+      expect(literalReason(doc)).toBe('too-deep');
+    }
+  });
+
+  test('parent_child_grammar_rejects_cross_context_content', () => {
+    const declaration =
+      '{@body const [choice, setChoice] = DIL.useState("a", { key: "choice" })}\n';
+    const button = '<button onClick={() => GenUI.issueNewTurn("x")}>A</button>';
+    const positive =
+      `${declaration}<box><svg viewBox="0 0 10 10"><g>` +
+      '<circle cx={5} cy={5} r={4} fill="accent" />' +
+      '<text x={5} y={6} text-anchor="middle">A</text></g></svg></box>';
+    expect(cardParts(parseDilDocument(positive, true))).toHaveLength(1);
+
+    const cases = [
+      `${declaration}<box><svg viewBox="0 0 10 10"><circle cx={1} cy={1} r={1}><text x={1} y={1}>x</text></circle></svg></box>`,
+      `${declaration}<box><svg viewBox="0 0 10 10"><text x={1} y={1}><bold>x</bold></text></svg></box>`,
+      `${declaration}<box><svg viewBox="0 0 10 10"><g><box><text>x</text></box></g></svg></box>`,
+      `${declaration}<box><svg viewBox="0 0 10 10"><g><text x={1} y={1}><button onClick={() => GenUI.issueNewTurn("x")}>x</button></text></g></svg></box>`,
+      `${declaration}<box><radio value="a">A</radio></box>`,
+      `${declaration}<box><radio-group value={choice} onChange={setChoice}><radio value="a">${button}</radio></radio-group></box>`,
+      `${declaration}<box>${button.replace('A</button>', '<radio value="a">A</radio></button>')}</box>`,
+      `${declaration}<box><grid columns={2}><text>x</text></grid></box>`,
+      `${declaration}<box><radio-group value={choice} onChange={setChoice}>просто текст<radio value="a">A</radio></radio-group></box>`,
+      `${declaration}<box><icon name="check"><text>x</text></icon></box>`
+    ];
+
+    for (const source of cases) {
+      const doc = parseDilDocument(source, true);
+      expect(cardParts(doc), source).toHaveLength(0);
+      expect(literalReason(doc), source).toBe('invalid-tree');
+    }
+  });
+
+  test('radio_group_and_textarea_bindings_match_one_declaration', () => {
+    const declarations =
+      '{@body const [choice, setChoice] = DIL.useState("a", { key: "choice" })}\n' +
+      '{@body const [note, setNote] = DIL.useState("", { key: "note" })}\n';
+
+    const positive =
+      `${declarations}<box>` +
+      '<radio-group value={choice} onChange={setChoice}>' +
+      '<radio value="a">A</radio><radio value="b">B</radio>' +
+      '</radio-group>' +
+      '<textarea value={note} onChange={setNote} />' +
+      '<textarea value={note} />' +
+      '</box>';
+    expect(cardParts(parseDilDocument(positive, true))).toHaveLength(1);
+
+    const cases = [
+      `${declarations}<box><radio-group onChange={setChoice}><radio value="a">A</radio></radio-group></box>`,
+      `${declarations}<box><radio-group value={choice}><radio value="a">A</radio></radio-group></box>`,
+      `${declarations}<box><radio-group value={choice} onChange={setNote}><radio value="a">A</radio></radio-group></box>`,
+      `${declarations}<box><radio-group value={choice} onChange={setChoice}><radio value="a">A</radio><radio value="a">B</radio></radio-group></box>`,
+      `${declarations}<box><textarea value={note} onChange={setChoice} /></box>`
+    ];
+
+    expect(literalReason(parseDilDocument(cases[0]!, true))).toBe('invalid-attribute');
+    expect(literalReason(parseDilDocument(cases[1]!, true))).toBe('invalid-attribute');
+    expect(literalReason(parseDilDocument(cases[2]!, true))).toBe('invalid-attribute');
+    expect(literalReason(parseDilDocument(cases[3]!, true))).toBe('duplicate-value');
+    expect(literalReason(parseDilDocument(cases[4]!, true))).toBe('invalid-attribute');
+  });
+
+  test('state_and_setter_names_share_one_identifier_namespace', () => {
+    const cases = [
+      '{@body const [a, a] = DIL.useState("", { key: "a" })}\n<box><text>x</text></box>',
+      '{@body const [a, setA] = DIL.useState("", { key: "a" })}\n{@body const [setA, setB] = DIL.useState("", { key: "b" })}\n<box><text>x</text></box>',
+      '{@body const [a, setA] = DIL.useState("", { key: "a" })}\n{@body const [b, a] = DIL.useState("", { key: "b" })}\n<box><text>x</text></box>'
+    ];
+
+    for (const source of cases) {
+      expect(literalReason(parseDilDocument(source, true)), source).toBe('duplicate-name');
+    }
+  });
+
+  test('suggestion_envelope_rejects_escapes_and_extra_backticks', () => {
+    const declaration =
+      '{@body const [choice, setChoice] = DIL.useState("a", { key: "choice" })}\n';
+    const button = (argument: string) =>
+      `${declaration}<box><button onClick={() => GenUI.issueNewTurn(${argument})}>x</button></box>`;
+
+    expect(cardParts(parseDilDocument(button('`Выбрано: ${choice}`'), true))).toHaveLength(1);
+    expect(cardParts(parseDilDocument(button('"Просто строка"'), true))).toHaveLength(1);
+
+    const negative = [
+      button('`x` + `y`'),
+      declaration +
+        '<box><button onClick={() => GenUI.issueNewTurn(`a \\${choice}`)}>x</button></box>',
+      declaration +
+        '<box><button onClick={() => GenUI.issueNewTurn("a \\ b")}>x</button></box>',
+      button('`a ${choice} ${unknown}`'),
+      declaration +
+        '<box><button onClick={() => GenUI.issueNewTurn("x"); globalThis.__dilPwned = true}>x</button></box>'
+    ];
+
+    for (const source of negative) {
+      const doc = parseDilDocument(source, true);
+      expect(cardParts(doc), source).toHaveLength(0);
+      expect(doc.parts[0]!.kind, source).toBe('literal');
+    }
+    expect((globalThis as { __dilPwned?: boolean }).__dilPwned).toBeUndefined();
+  });
+
+  test('reference_syntax_aliases_and_semantic_tokens_are_supported', () => {
+    const declarations =
+      '{@body const [choice, setChoice] = DIL.useState("a", { key: "choice" })}\n' +
+      '{@body const [note, setNote] = DIL.useState("", { key: "note" })}\n';
+    const source = [
+      declarations.trimEnd(),
+      '<box background="surface-secondary" radius="lg" border padding={3} gap={2}>',
+      '  <grid columns={2} gap={1}>',
+      '    <grid-item span={1}><badge color="success">OK</badge></grid-item>',
+      '  </grid>',
+      '  <textarea value={note} onChange={setNote} placeholder="Заметка" rows={3} />',
+      '</box>'
+    ].join('\n');
+
+    const legacy = `${declarations}<box><grid cols={2}><grid-item span={1} /></grid></box>`;
+    expect(cardParts(parseDilDocument(legacy, true))).toHaveLength(1);
+
+    const card = onlyCard(parseDilDocument(source, true));
+    expect(card.root.attrs).toEqual([
+      { name: 'background', value: { kind: 'string', value: 'surface-secondary' } },
+      { name: 'radius', value: { kind: 'string', value: 'lg' } },
+      { name: 'border', value: { kind: 'boolean', value: true } },
+      { name: 'padding', value: { kind: 'number', value: 3 } },
+      { name: 'gap', value: { kind: 'number', value: 2 } }
+    ]);
+    const grid = childTag(card.root, 'grid');
+    expect(grid.attrs).toEqual([
+      { name: 'columns', value: { kind: 'number', value: 2 } },
+      { name: 'gap', value: { kind: 'number', value: 1 } }
+    ]);
+    const textarea = childTag(card.root, 'textarea');
+    expect(textarea.attrs).toEqual([
+      { name: 'value', value: { kind: 'variable', name: 'note' } },
+      { name: 'onChange', value: { kind: 'handler', name: 'setNote' } },
+      { name: 'placeholder', value: { kind: 'string', value: 'Заметка' } },
+      { name: 'rows', value: { kind: 'number', value: 3 } }
+    ]);
+
+    const negative: Array<[string, string]> = [
+      [`${declarations}<box><grid cols={2} columns={2}><grid-item span={1} /></grid></box>`, 'invalid-attribute'],
+      [`${declarations}<box background="url(x)">x</box>`, 'invalid-attribute'],
+      [`${declarations}<box radius="12px">x</box>`, 'invalid-attribute'],
+      [`${declarations}<box constructor={1}>x</box>`, 'unknown-attribute'],
+      [`${declarations}<box toString="x">x</box>`, 'unknown-attribute'],
+      [`${declarations}<box><grid columns={0}><grid-item span={1} /></grid></box>`, 'invalid-attribute'],
+      [`${declarations}<box padding={999}>x</box>`, 'invalid-attribute'],
+      [`${declarations}<box><svg viewBox="0 0 10 10"><rect width={99999} height={10} /></svg></box>`, 'invalid-attribute']
+    ];
+
+    for (const [badSource, reason] of negative) {
+      expect(literalReason(parseDilDocument(badSource, true)), badSource).toBe(reason);
+    }
   });
 
   test('form_declarations_and_fields_are_typed_data', () => {

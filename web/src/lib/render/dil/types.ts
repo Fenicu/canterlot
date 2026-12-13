@@ -63,6 +63,7 @@ export type DilRejectReason =
   | 'invalid-attribute'
   | 'duplicate-attribute'
   | 'duplicate-name'
+  | 'duplicate-value'
   | 'unknown-condition'
   | 'invalid-declaration'
   | 'invalid-tree'

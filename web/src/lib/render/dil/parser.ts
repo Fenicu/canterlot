@@ -78,9 +78,14 @@ const SVG_CHILD_TAGS: ReadonlySet<string> = new Set([
 
 const ALL_TAGS: ReadonlySet<string> = new Set([...NORMAL_TAGS, ...SVG_CHILD_TAGS]);
 
-const VOID_TAGS: ReadonlySet<string> = new Set(['divider', 'textarea']);
+const VOID_TAGS: ReadonlySet<string> = new Set(['divider', 'textarea', 'icon']);
 const FIELD_TAGS: ReadonlySet<string> = new Set(['radio', 'textarea', 'button']);
-const SVG_CONTAINER_TAGS: ReadonlySet<string> = new Set(['svg', 'g']);
+const CONTROL_TAGS: ReadonlySet<string> = new Set(['radio-group', 'radio', 'textarea', 'button']);
+const STRUCTURAL_TAGS: ReadonlySet<string> = new Set(['box', 'row', 'col', 'grid', 'grid-item']);
+const INLINE_TAGS: ReadonlySet<string> = new Set(['text', 'bold', 'italic', 'code', 'icon', 'badge']);
+const GRID_CHILD_TAGS: ReadonlySet<string> = new Set(['grid-item']);
+const RADIO_GROUP_CHILD_TAGS: ReadonlySet<string> = new Set(['radio']);
+const SVG_VOID_TAGS: ReadonlySet<string> = new Set(['circle', 'rect', 'line', 'polyline', 'polygon']);
 
 const COLOR_VALUES = ['default', 'muted', 'subtle', 'accent', 'success', 'warning', 'danger', 'info'] as const;
 const ALIGN_VALUES = ['start', 'center', 'end'] as const;
@@ -91,6 +96,18 @@ const VARIANT_VALUES = ['solid', 'soft', 'outline', 'primary', 'secondary', 'gho
 const DIRECTION_VALUES = ['row', 'col'] as const;
 const TEXT_ANCHOR_VALUES = ['start', 'middle', 'end'] as const;
 const ORIENTATION_VALUES = ['horizontal', 'vertical'] as const;
+const BACKGROUND_VALUES = [
+  'surface',
+  'surface-secondary',
+  'surface-muted',
+  'surface-accent',
+  'surface-success',
+  'surface-warning',
+  'surface-danger',
+  'transparent',
+  'none'
+] as const;
+const RADIUS_VALUES = ['none', 'sm', 'md', 'lg', 'full'] as const;
 
 type AttrKind = 'string' | 'number' | 'boolean' | 'variable' | 'handler' | 'suggestion' | 'points';
 
@@ -118,7 +135,9 @@ const TAG_ATTRS: Readonly<Record<DilTag, Readonly<Record<string, AttrSpec>>>> = 
     justify: stringSpec(JUSTIFY_VALUES),
     wrap: { kind: 'boolean' },
     border: { kind: 'boolean' },
-    color: COLOR
+    color: COLOR,
+    background: stringSpec(BACKGROUND_VALUES),
+    radius: stringSpec(RADIUS_VALUES)
   },
   row: {
     gap: numberSpec(0, 64),
@@ -135,6 +154,7 @@ const TAG_ATTRS: Readonly<Record<DilTag, Readonly<Record<string, AttrSpec>>>> = 
   },
   grid: {
     cols: numberSpec(1, 12),
+    columns: numberSpec(1, 12),
     gap: numberSpec(0, 64),
     padding: numberSpec(0, 64)
   },
@@ -191,6 +211,7 @@ const TAG_ATTRS: Readonly<Record<DilTag, Readonly<Record<string, AttrSpec>>>> = 
   label: {},
   textarea: {
     value: { kind: 'variable' },
+    onChange: { kind: 'handler' },
     placeholder: { kind: 'string' },
     rows: numberSpec(1, 12),
     wrap: { kind: 'boolean' },
@@ -297,6 +318,8 @@ function addField(budget: DilBudget): void {
   if (budget.fields > DIL_LIMITS.maxFields) throw new DilError('too-many-fields');
 }
 
+type TextPolicy = 'any' | 'whitespace';
+
 class CardParser {
   private pos = 0;
 
@@ -310,7 +333,7 @@ class CardParser {
   parse(): DilElement {
     this.skipWhitespace();
     if (this.pos >= this.text.length) throw truncated('invalid-tree');
-    const root = this.parseElement(ROOT_TAGS, 1, true, false);
+    const root = this.parseElement(ROOT_TAGS, 1, true, false, null, 0);
     this.skipWhitespace();
     if (this.pos < this.text.length) throw new DilError('unexpected');
     return root;
@@ -341,7 +364,9 @@ class CardParser {
     allowed: ReadonlySet<string>,
     depth: number,
     isRoot: boolean,
-    svg: boolean
+    svg: boolean,
+    parent: DilTag | null,
+    controlDepth: number
   ): DilElement {
     if (depth > DIL_LIMITS.maxDepth) throw new DilError('too-deep');
     if (this.text[this.pos] !== '<') throw new DilError('unexpected');
@@ -350,9 +375,10 @@ class CardParser {
 
     const name = this.readName();
     if (!isDilTag(name)) throw new DilError('unknown-tag');
-    if (!allowed.has(name)) throw new DilError(isRoot ? 'invalid-tree' : 'unknown-tag');
+    if (!allowed.has(name)) throw new DilError('invalid-tree');
 
     const tag = name;
+    this.validateControlPlacement(tag, parent, controlDepth);
     if (FIELD_TAGS.has(tag)) addField(this.budget);
     this.enterNode();
 
@@ -360,27 +386,117 @@ class CardParser {
     for (const required of REQUIRED_ATTRS[tag] ?? []) {
       if (!attrs.list.some(attr => attr.name === required)) throw new DilError('invalid-attribute');
     }
+    this.validateReferenceAliases(tag, attrs.list);
+    this.validateControlBinding(tag, attrs.list);
 
     if (attrs.selfClosing) {
       if (isRoot) throw new DilError('invalid-tree');
       return { kind: 'element', tag, attrs: attrs.list, children: [] };
     }
     if (VOID_TAGS.has(tag)) throw new DilError('invalid-tree');
+    if (svg && SVG_VOID_TAGS.has(tag)) throw new DilError('invalid-tree');
 
     if (tag === 'CodeBlock') {
       const children = this.parseCodeBlock();
       return { kind: 'element', tag, attrs: attrs.list, children };
     }
+    if (svg && tag === 'text') {
+      const children = this.parseSvgText();
+      return { kind: 'element', tag, attrs: attrs.list, children };
+    }
 
-    const childSvg = SVG_CONTAINER_TAGS.has(tag);
-    const allowedChildren = childSvg ? SVG_CHILD_TAGS : NORMAL_TAGS;
-    const result = this.parseChildren(allowedChildren, depth + 1, false, childSvg);
+    let allowedChildren: ReadonlySet<string>;
+    let textPolicy: TextPolicy = 'any';
+    let childSvg = false;
+
+    if (svg || tag === 'svg') {
+      childSvg = true;
+      allowedChildren = SVG_CHILD_TAGS;
+      textPolicy = 'whitespace';
+    } else if (tag === 'grid') {
+      allowedChildren = GRID_CHILD_TAGS;
+      textPolicy = 'whitespace';
+    } else if (tag === 'radio-group') {
+      allowedChildren = RADIO_GROUP_CHILD_TAGS;
+      textPolicy = 'whitespace';
+    } else if (STRUCTURAL_TAGS.has(tag)) {
+      allowedChildren = NORMAL_TAGS;
+    } else {
+      allowedChildren = INLINE_TAGS;
+    }
+
+    const childControlDepth = CONTROL_TAGS.has(tag) ? controlDepth + 1 : controlDepth;
+    const result = this.parseChildren(
+      allowedChildren,
+      depth + 1,
+      false,
+      childSvg,
+      tag,
+      childControlDepth,
+      textPolicy
+    );
     if (result.stop === 'close') {
       this.expectClose(tag);
     } else {
       throw truncated('unclosed');
     }
+    if (tag === 'radio-group') this.validateRadioValues(result.nodes);
     return { kind: 'element', tag, attrs: attrs.list, children: result.nodes };
+  }
+
+  private validateControlPlacement(
+    tag: DilTag,
+    parent: DilTag | null,
+    controlDepth: number
+  ): void {
+    if (!CONTROL_TAGS.has(tag)) return;
+    if (tag === 'radio') {
+      if (parent !== 'radio-group') throw new DilError('invalid-tree');
+      return;
+    }
+    if (controlDepth > 0) throw new DilError('invalid-tree');
+  }
+
+  private validateReferenceAliases(tag: DilTag, attrs: readonly DilAttribute[]): void {
+    if (tag !== 'grid') return;
+    const hasCols = attrs.some(attr => attr.name === 'cols');
+    const hasColumns = attrs.some(attr => attr.name === 'columns');
+    if (hasCols && hasColumns) throw new DilError('invalid-attribute');
+  }
+
+  private validateControlBinding(tag: DilTag, attrs: readonly DilAttribute[]): void {
+    if (tag !== 'radio-group' && tag !== 'textarea') return;
+    const value = attrs.find(attr => attr.name === 'value');
+    const change = attrs.find(attr => attr.name === 'onChange');
+    if (tag === 'radio-group' && (!value || !change)) throw new DilError('invalid-attribute');
+    if (!value) throw new DilError('invalid-attribute');
+    if (!change) return;
+    if (value.value.kind !== 'variable' || change.value.kind !== 'handler') {
+      throw new DilError('invalid-attribute');
+    }
+    const declaration = this.declarations.get(value.value.name);
+    if (!declaration || declaration.setter !== change.value.name) {
+      throw new DilError('invalid-attribute');
+    }
+  }
+
+  private validateRadioValues(nodes: readonly DilNode[]): void {
+    const values = new Set<string>();
+    const visit = (entries: readonly DilNode[]): void => {
+      for (const node of entries) {
+        if (node.kind === 'conditional') {
+          visit(node.consequent);
+          visit(node.alternate);
+          continue;
+        }
+        if (node.kind !== 'element' || node.tag !== 'radio') continue;
+        const value = node.attrs.find(attr => attr.name === 'value');
+        if (value?.value.kind !== 'string') continue;
+        if (values.has(value.value.value)) throw new DilError('duplicate-value');
+        values.add(value.value.value);
+      }
+    };
+    visit(nodes);
   }
 
   /** Считает атрибуты до проверки значений: предел срабатывает раньше разбора. */
@@ -469,7 +585,9 @@ class CardParser {
 
       const name = this.readName();
       if (list.some(attr => attr.name === name)) throw new DilError('duplicate-attribute');
-      const spec = specs[name];
+      const spec = Object.prototype.hasOwnProperty.call(specs, name)
+        ? (specs[name] as AttrSpec | undefined)
+        : undefined;
       if (!spec) throw new DilError('unknown-attribute');
 
       this.skipWhitespace();
@@ -637,16 +755,19 @@ class CardParser {
 
     const argument = trimmed.slice(open + 1, close).trim();
     if (argument.length > DIL_LIMITS.maxSuggestionChars) throw new DilError('invalid-attribute');
+    if (argument.includes('\\')) throw new DilError('invalid-attribute');
     if (argument.startsWith('"') && argument.endsWith('"')) {
       const text = argument.slice(1, -1);
-      if (text.includes('"') || text.includes('\\')) throw new DilError('invalid-attribute');
+      if (text.includes('"') || text.includes('`')) throw new DilError('invalid-attribute');
       return { parts: text ? [{ kind: 'text', text }] : [] };
     }
     if (!argument.startsWith('`') || !argument.endsWith('`')) {
       throw new DilError('invalid-attribute');
     }
     const body = argument.slice(1, -1);
-    if (body.length > DIL_LIMITS.maxSuggestionChars) throw new DilError('invalid-attribute');
+    if (body.length > DIL_LIMITS.maxSuggestionChars || body.includes('`')) {
+      throw new DilError('invalid-attribute');
+    }
     const parts: DilTemplatePart[] = [];
     let cursor = 0;
     while (cursor < body.length) {
@@ -672,7 +793,10 @@ class CardParser {
     allowed: ReadonlySet<string>,
     depth: number,
     stopAtBranch: boolean,
-    svg: boolean
+    svg: boolean,
+    parent: DilTag,
+    controlDepth: number,
+    textPolicy: TextPolicy
   ): { nodes: DilNode[]; stop: 'else' | 'endif' | 'close' | null } {
     const nodes: DilNode[] = [];
 
@@ -682,7 +806,9 @@ class CardParser {
       }
       if (this.text.startsWith('{#if', this.pos)) {
         this.checkIfMarker();
-        nodes.push(this.parseConditional(allowed, depth, svg));
+        nodes.push(
+          this.parseConditional(allowed, depth, svg, parent, controlDepth, textPolicy)
+        );
         continue;
       }
       if (this.text.startsWith('{:else', this.pos) || this.text.startsWith('{/if', this.pos)) {
@@ -691,7 +817,7 @@ class CardParser {
         return { nodes, stop: marker.startsWith('{:') ? 'else' : 'endif' };
       }
       if (this.text[this.pos] === '<') {
-        nodes.push(this.parseElement(allowed, depth, false, svg));
+        nodes.push(this.parseElement(allowed, depth, false, svg, parent, controlDepth));
         continue;
       }
       if (this.text[this.pos] === '{') throw new DilError('unexpected');
@@ -705,9 +831,13 @@ class CardParser {
         this.pos += 1;
       }
       if (this.pos > start) {
+        const text = this.text.slice(start, this.pos);
+        if (textPolicy === 'whitespace' && text.trim() !== '') {
+          throw new DilError('invalid-tree');
+        }
         this.enterNode();
-        const text: DilTextNode = { kind: 'text', text: this.text.slice(start, this.pos) };
-        nodes.push(text);
+        const node: DilTextNode = { kind: 'text', text };
+        nodes.push(node);
       }
     }
 
@@ -722,8 +852,12 @@ class CardParser {
   private parseConditional(
     allowed: ReadonlySet<string>,
     depth: number,
-    svg: boolean
+    svg: boolean,
+    parent: DilTag,
+    controlDepth: number,
+    textPolicy: TextPolicy
   ): DilConditional {
+    if (depth > DIL_LIMITS.maxDepth) throw new DilError('too-deep');
     this.pos += 4; // {#if
     const end = this.text.indexOf('}', this.pos);
     if (end < 0) throw truncated('unclosed');
@@ -731,12 +865,28 @@ class CardParser {
     this.pos = end + 1;
     this.enterNode();
 
-    const consequent = this.parseChildren(allowed, depth + 1, true, svg);
+    const consequent = this.parseChildren(
+      allowed,
+      depth + 1,
+      true,
+      svg,
+      parent,
+      controlDepth,
+      textPolicy
+    );
     let alternate: DilNode[] = [];
 
     if (consequent.stop === 'else') {
       this.readBranchMarker('else');
-      const result = this.parseChildren(allowed, depth + 1, true, svg);
+      const result = this.parseChildren(
+        allowed,
+        depth + 1,
+        true,
+        svg,
+        parent,
+        controlDepth,
+        textPolicy
+      );
       alternate = result.nodes;
       if (result.stop !== 'endif') throw truncated('unclosed');
       this.readBranchMarker('endif');
@@ -766,6 +916,20 @@ class CardParser {
     if (this.text[this.pos] !== '>') throw new DilError('invalid-tree');
     this.pos += 1;
     if (name !== tag) throw new DilError('invalid-tree');
+  }
+
+  private parseSvgText(): DilNode[] {
+    const close = '</text>';
+    const end = this.text.indexOf(close, this.pos);
+    if (end < 0) throw truncated('unclosed');
+    const content = this.text.slice(this.pos, end);
+    if (content.includes('<') || content.includes('{')) {
+      throw new DilError('invalid-tree');
+    }
+    this.pos = end + close.length;
+    if (!content) return [];
+    this.enterNode();
+    return [{ kind: 'text', text: content }];
   }
 
   private parseCodeBlock(): DilNode[] {
@@ -807,12 +971,19 @@ function parseDeclarations(
     const line = lines[index]!.trim();
     if (!line.startsWith('{@body')) break;
     const match = DECLARATION_RE.exec(line);
-    if (!match) throw new DilError('invalid-declaration');
+    if (!match) throw truncated('invalid-declaration');
     const name = match[1]!;
     const setter = match[2]!;
     const initial = match[3]!;
     const key = match[4]!;
-    if (declarations.has(name) || setters.has(setter) || keys.has(key)) {
+    if (
+      name === setter ||
+      declarations.has(name) ||
+      declarations.has(setter) ||
+      setters.has(name) ||
+      setters.has(setter) ||
+      keys.has(key)
+    ) {
       throw new DilError('duplicate-name');
     }
     addField(budget);

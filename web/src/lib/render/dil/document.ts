@@ -1,4 +1,4 @@
-import type { StateBlock } from 'markdown-it';
+import type { StateBlock, Token } from 'markdown-it';
 import { createMarkdownIt, sharedMarkdown } from '../markdown';
 import { sanitizeRendered } from '../sanitize';
 import { hasDilCandidate, parseDilCard, type DilBudget, type DilCardParse } from './parser';
@@ -15,12 +15,13 @@ interface DilCardRegion {
 interface DilEnv {
   readonly [key: string | symbol]: unknown;
   readonly dil: true;
-  readonly marker: string;
   readonly final: boolean;
   readonly source: string;
   readonly map: readonly number[];
   readonly cards: DilCardRegion[];
   readonly budget: DilBudget;
+  /** Начало первого кандидата сверх лимита: дальше один буквальный хвост. */
+  overflowStart: number | null;
 }
 
 const encoder = new TextEncoder();
@@ -94,20 +95,20 @@ function dilBlockRule(
     : state.src.length;
   const start = originalOffset(current, normalizedStart);
   const end = originalOffset(current, normalizedEnd);
+
+  if (current.cards.length >= DIL_LIMITS.maxCards) {
+    current.overflowStart = start;
+    state.line = endLine;
+    return true;
+  }
+
   const normalizedText = state.src.slice(normalizedStart, normalizedEnd);
   const source = current.source.slice(start, end);
   const budget = current.budget;
   budget.cards += 1;
   const result = parseDilCard(normalizedText, budget);
-
   const index = current.cards.length;
-  current.cards.push({
-    start,
-    end,
-    boundary,
-    source,
-    result
-  });
+  current.cards.push({ start, end, boundary, source, result });
 
   state.line = next;
   const token = state.push('dil_card', 'div', 0);
@@ -119,24 +120,14 @@ function dilBlockRule(
 function createDilMarkdown() {
   const md = createMarkdownIt();
   md.block.ruler.before('paragraph', 'dil_card', dilBlockRule);
-  md.renderer.rules.dil_card = (tokens, index, _options, env) => {
-    const current = env as Partial<DilEnv>;
-    const tokenIndex = tokens[index]?.meta?.index;
-    const marker = current.marker;
-    if (typeof marker !== 'string' || typeof tokenIndex !== 'number') return '';
-    return `${marker}${tokenIndex}~\n`;
-  };
+  // Карточки не попадают в Markdown-диапазоны; правило нужно только чтобы
+  // случайный общий рендер не выдал их содержимое как HTML.
+  md.renderer.rules.dil_card = () => '';
   return md;
 }
 
 // Отдельный экземпляр: общий `sharedMarkdown` не получает правил DIL.
 const dilMarkdown = createDilMarkdown();
-
-function chooseMarker(source: string): string {
-  let marker = 'DILPART_';
-  while (source.includes(marker)) marker += '_';
-  return marker;
-}
 
 function markdownPart(source: string, final: boolean, html: string): DilDocument {
   return {
@@ -165,6 +156,15 @@ function escapeSource(text: string): string {
 
 function cardPart(region: DilCardRegion, final: boolean): DilPart {
   if (region.result.status === 'card') {
+    if (!final && !region.boundary) {
+      return {
+        kind: 'pending',
+        start: region.start,
+        end: region.end,
+        html: escapeSource(region.source),
+        reason: 'incomplete'
+      };
+    }
     return {
       kind: 'card',
       start: region.start,
@@ -190,55 +190,62 @@ function cardPart(region: DilCardRegion, final: boolean): DilPart {
   };
 }
 
-function splitMarkdown(raw: string, env: DilEnv): string[] {
-  const fragments: string[] = [];
-  let rest = raw;
-  for (let index = 0; index < env.cards.length; index += 1) {
-    const marker = `${env.marker}${index}~`;
-    const at = rest.indexOf(marker);
-    if (at < 0) {
-      fragments.push(rest);
-      rest = '';
-      continue;
-    }
-    fragments.push(rest.slice(0, at));
-    rest = rest.slice(at + marker.length);
-  }
-  fragments.push(rest);
-  return fragments;
+function renderRange(tokens: Token[], start: number, end: number, env: DilEnv): string {
+  if (start >= end) return '';
+  const html = dilMarkdown.renderer.render(tokens.slice(start, end), dilMarkdown.options, env);
+  return sanitizeRendered(html, 'markdown');
 }
 
-function buildParts(source: string, raw: string, env: DilEnv): DilPart[] {
-  const fragments = splitMarkdown(raw, env);
+function buildParts(source: string, tokens: Token[], env: DilEnv): DilPart[] {
   const parts: DilPart[] = [];
   let cursor = 0;
-  let fragment = 0;
+  let tokenStart = 0;
 
-  for (const region of env.cards) {
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token.type !== 'dil_card') continue;
+    const cardIndex = token.meta?.index;
+    const region = typeof cardIndex === 'number' ? env.cards[cardIndex] : undefined;
+    if (!region) continue;
+
     if (region.start > cursor) {
       parts.push({
         kind: 'markdown',
         start: cursor,
         end: region.start,
-        html: sanitizeRendered(fragments[fragment] ?? '', 'markdown')
+        html: renderRange(tokens, tokenStart, index, env)
       });
-      fragment += 1;
-    } else {
-      // Перед маркером карточки не было Markdown-вывода.
-      fragment += 1;
     }
     parts.push(cardPart(region, env.final));
     cursor = region.end;
+    tokenStart = index + 1;
   }
 
-  if (cursor < source.length) {
+  if (env.overflowStart !== null) {
+    if (env.overflowStart > cursor) {
+      parts.push({
+        kind: 'markdown',
+        start: cursor,
+        end: env.overflowStart,
+        html: renderRange(tokens, tokenStart, tokens.length, env)
+      });
+    }
+    parts.push({
+      kind: 'literal',
+      start: env.overflowStart,
+      end: source.length,
+      html: escapeSource(source.slice(env.overflowStart)),
+      reason: 'too-many-cards'
+    });
+  } else if (cursor < source.length) {
     parts.push({
       kind: 'markdown',
       start: cursor,
       end: source.length,
-      html: sanitizeRendered(fragments[fragment] ?? '', 'markdown')
+      html: renderRange(tokens, tokenStart, tokens.length, env)
     });
   }
+
   return parts;
 }
 
@@ -246,28 +253,40 @@ function buildDocument(source: string, final: boolean): { document: DilDocument;
   if (!source) {
     return { document: markdownPart(source, final, ''), hasDil: false };
   }
-  if (!hasDilCandidate(source) || utf8Bytes(source) > DIL_LIMITS.maxSourceBytes) {
+  // Длина в UTF-16 не больше длины UTF-8, поэтому огромный хвост отсекается
+  // до распределения буфера кодировщика и до поиска кандидатов.
+  if (source.length > DIL_LIMITS.maxSourceBytes) {
+    return { document: markdownPart(source, final, sharedMarkdown.render(source)), hasDil: false };
+  }
+  if (!hasDilCandidate(source)) {
+    return { document: markdownPart(source, final, sharedMarkdown.render(source)), hasDil: false };
+  }
+  if (utf8Bytes(source) > DIL_LIMITS.maxSourceBytes) {
     return { document: markdownPart(source, final, sharedMarkdown.render(source)), hasDil: false };
   }
 
   const env: DilEnv = {
     dil: true,
-    marker: chooseMarker(source),
     final,
     source,
     map: buildOffsetMap(source),
     cards: [],
-    budget: { cards: 0, nodes: 0, fields: 0, points: 0 }
+    budget: { cards: 0, nodes: 0, fields: 0, points: 0 },
+    overflowStart: null
   };
-  const raw = dilMarkdown.render(source, env);
-  if (env.cards.length === 0) {
+  const tokens = dilMarkdown.parse(source, env);
+  if (env.cards.length === 0 && env.overflowStart === null) {
     return {
-      document: markdownPart(source, final, sanitizeRendered(raw, 'markdown')),
+      document: markdownPart(
+        source,
+        final,
+        sanitizeRendered(dilMarkdown.renderer.render(tokens, dilMarkdown.options, env), 'markdown')
+      ),
       hasDil: false
     };
   }
   return {
-    document: { source, final, parts: buildParts(source, raw, env) },
+    document: { source, final, parts: buildParts(source, tokens, env) },
     hasDil: true
   };
 }
@@ -282,7 +301,9 @@ export function parseDilDocument(source: string, final: boolean): DilDocument {
 
 /** Быстрый путь для ленты: null без разбора, если в тексте нет даже намёка на DIL. */
 export function tryDilDocument(source: string, final: boolean): DilDocument | null {
-  if (!source || !hasDilCandidate(source)) return null;
+  if (!source) return null;
+  if (source.length > DIL_LIMITS.maxSourceBytes) return null;
+  if (!hasDilCandidate(source)) return null;
   if (utf8Bytes(source) > DIL_LIMITS.maxSourceBytes) return null;
   const result = buildDocument(source, final);
   return result.hasDil ? result.document : null;
