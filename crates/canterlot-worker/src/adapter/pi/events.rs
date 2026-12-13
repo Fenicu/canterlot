@@ -558,9 +558,10 @@ impl Translator {
         kind: BlockKind,
         tool_name: Option<String>,
         parent: Option<Uuid>,
+        main_assistant_text: bool,
     ) -> AdapterEvent {
         AdapterEvent::BlockStarted {
-            main_assistant_text: false,
+            main_assistant_text,
             block_id,
             kind,
             input_command_id: self.command(),
@@ -583,6 +584,7 @@ impl Translator {
         kind: BlockKind,
         tool_name: Option<String>,
         call_id: Option<&str>,
+        main_assistant_text: bool,
         out: &mut VecDeque<AdapterEvent>,
     ) -> Option<Uuid> {
         let key = (message, index);
@@ -624,11 +626,11 @@ impl Translator {
             self.held.hold(
                 call_id.to_owned(),
                 id,
-                self.started_event(id, kind, tool_name, None),
+                self.started_event(id, kind, tool_name, None, false),
             );
             return Some(id);
         }
-        out.push_back(self.started_event(id, kind, tool_name, None));
+        out.push_back(self.started_event(id, kind, tool_name, None, main_assistant_text));
         Some(id)
     }
 
@@ -670,6 +672,9 @@ impl Translator {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let call_id = event.get("id").and_then(Value::as_str).map(str::to_owned);
+        // Привязка к текущему сообщению ассистента доказана выше; текстом ответа
+        // считается только текстовая часть, не размышление и не вызов.
+        let main_assistant_text = block_kind == BlockKind::Text;
         if kind.ends_with("_start") {
             self.ensure_block(
                 message,
@@ -678,6 +683,7 @@ impl Translator {
                 block_kind,
                 tool_name,
                 call_id.as_deref(),
+                main_assistant_text,
                 out,
             );
             return;
@@ -691,6 +697,7 @@ impl Translator {
                 block_kind,
                 tool_name.clone(),
                 call_id.as_deref(),
+                main_assistant_text,
                 out,
             );
         }
@@ -777,6 +784,9 @@ impl Translator {
         if role != "assistant" {
             return;
         }
+        // Без `message_start` номер взят из счётчика, а не из текущего сообщения:
+        // такой текст не доказан и остаётся обычным Markdown.
+        let bound = self.current.is_some();
         let index = self
             .current
             .take()
@@ -821,7 +831,16 @@ impl Translator {
             // Картинка ассистента сама по себе: ей нужен блок, к которому
             // сопровождение привяжет загруженное вложение.
             if part.get("type").and_then(Value::as_str) == Some("image") {
-                self.ensure_block(index, position, "image", BlockKind::Text, None, None, out);
+                self.ensure_block(
+                    index,
+                    position,
+                    "image",
+                    BlockKind::Text,
+                    None,
+                    None,
+                    false,
+                    out,
+                );
                 if let Some(data) = part.get("data").and_then(Value::as_str) {
                     out.push_back(AdapterEvent::Media {
                         block_id: self.block_id(index, "image", position),
@@ -847,6 +866,7 @@ impl Translator {
                 };
             seen.insert((index, position));
             let reasoning = block_kind == BlockKind::Reasoning;
+            let main_assistant_text = bound && block_kind == BlockKind::Text;
             let tool_name = if block_kind == BlockKind::ToolCall {
                 part.get("name").and_then(Value::as_str).map(str::to_owned)
             } else {
@@ -859,6 +879,7 @@ impl Translator {
                 block_kind,
                 tool_name,
                 part.get("id").and_then(Value::as_str),
+                main_assistant_text,
                 out,
             );
             if let Some(call) =
@@ -1009,7 +1030,7 @@ impl Translator {
                 self.held.hold(
                     id.to_owned(),
                     block,
-                    self.started_event(block, BlockKind::ToolCall, Some(name), parent),
+                    self.started_event(block, BlockKind::ToolCall, Some(name), parent, false),
                 );
             }
         };
@@ -1346,7 +1367,7 @@ impl Translator {
 
     fn notice(&mut self, kind: BlockKind, text: String, out: &mut VecDeque<AdapterEvent>) {
         let id = Uuid::now_v7();
-        out.push_back(self.started_event(id, kind, None, None));
+        out.push_back(self.started_event(id, kind, None, None, false));
         out.push_back(AdapterEvent::BlockFinal {
             block_id: id,
             text,

@@ -1617,3 +1617,167 @@ fn trailing_whitespace_mismatch_is_reported_for_ordinary_text() {
         "для обычного текста хвостовые пробелы — расхождение: {steps:?}"
     );
 }
+
+// Происхождение основного ответа: одинаковый видимый текст доказывается только
+// привязкой к текущему сообщению ассистента, а не самим текстом или его наличием.
+
+fn started_blocks(events: &[AdapterEvent]) -> Vec<(BlockKind, bool)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                kind,
+                main_assistant_text,
+                ..
+            } => Some((kind.clone(), *main_assistant_text)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text_flags(events: &[AdapterEvent]) -> Vec<bool> {
+    started_blocks(events)
+        .into_iter()
+        .filter(|(kind, _)| *kind == BlockKind::Text)
+        .map(|(_, flag)| flag)
+        .collect()
+}
+
+#[test]
+fn streamed_main_assistant_text_is_proven() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = Vec::new();
+    for frame in [
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":0}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Same answer."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}],"stopReason":"stop"}}),
+    ] {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert_eq!(text_flags(&events), [true], "{events:?}");
+    assert!(
+        finals(&events)
+            .iter()
+            .any(|(_, text)| text == "Same answer.")
+    );
+}
+
+#[test]
+fn final_only_main_assistant_text_is_proven() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = Vec::new();
+    for frame in [
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}],"stopReason":"stop"}}),
+    ] {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert_eq!(text_flags(&events), [true], "{events:?}");
+    assert!(
+        finals(&events)
+            .iter()
+            .any(|(_, text)| text == "Same answer.")
+    );
+}
+
+#[test]
+fn reasoning_with_the_same_visible_text_is_not_proven_main_text() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = Vec::new();
+    for frame in [
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Same answer."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Same answer."}],"stopReason":"stop"}}),
+    ] {
+        events.extend(translator.on_frame(&frame));
+    }
+    let blocks = started_blocks(&events);
+    assert!(
+        blocks
+            .iter()
+            .any(|(kind, flag)| *kind == BlockKind::Reasoning && !flag),
+        "{events:?}"
+    );
+    assert!(text_flags(&events).is_empty(), "{events:?}");
+    assert!(
+        finals(&events)
+            .iter()
+            .any(|(_, text)| text == "Same answer.")
+    );
+}
+
+#[test]
+fn image_text_block_is_not_proven_main_text() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = Vec::new();
+    for frame in [
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"image","data":"Same answer."}],"stopReason":"stop"}}),
+    ] {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert_eq!(text_flags(&events), [false], "{events:?}");
+}
+
+#[test]
+fn message_end_without_its_start_does_not_prove_main_text() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&json!({
+        "type":"message_end",
+        "message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}],"stopReason":"stop"},
+    }));
+    assert_eq!(text_flags(&events), [false], "{events:?}");
+    assert!(
+        finals(&events)
+            .iter()
+            .any(|(_, text)| text == "Same answer.")
+    );
+
+    // Ход прошёл: привязка не переживает начало нового хода.
+    translator.begin_run(Uuid::now_v7());
+    for frame in [
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":0}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}],"stopReason":"stop"}}),
+    ] {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert_eq!(text_flags(&events), [false, true], "{events:?}");
+}
+
+#[test]
+fn system_tool_and_handled_frames_never_prove_main_text() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    let command = Uuid::now_v7();
+    translator.begin_run(command);
+    let mut events = Vec::new();
+    for frame in [
+        json!({"type":"message_start","message":{"role":"system","content":[]}}),
+        json!({"type":"message_end","message":{"role":"system","content":[{"type":"text","text":"Same answer."}],"stopReason":"stop"}}),
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_1","name":"bash","arguments":{}}],"stopReason":"toolUse"}}),
+        json!({"type":"tool_execution_start","toolCallId":"call_1","toolName":"bash","args":{}}),
+    ] {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert!(text_flags(&events).is_empty(), "{events:?}");
+    assert!(
+        started_blocks(&events)
+            .iter()
+            .any(|(kind, flag)| *kind == BlockKind::ToolCall && !flag),
+        "{events:?}"
+    );
+    let handled = translator.handled(command);
+    assert!(text_flags(&handled).is_empty(), "{handled:?}");
+    assert!(
+        !started_blocks(&handled).iter().any(|(_, flag)| *flag),
+        "{handled:?}"
+    );
+}
