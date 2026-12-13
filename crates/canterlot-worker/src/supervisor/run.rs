@@ -8155,7 +8155,7 @@ mod tests {
         assert!(supervisor.inputs.is_empty());
         let reply = rx.try_recv().unwrap().msg;
         assert!(
-            matches!(reply, Some(up::Msg::DeliverAck(ack)) if ack.result == "invalid"),
+            matches!(&reply, Some(up::Msg::DeliverAck(ack)) if ack.result == "invalid"),
             "{reply:?}"
         );
     }
