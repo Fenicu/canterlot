@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -10,7 +10,7 @@ use canterlot_proto::{
     limits::{
         IPC_CAP_COMPACT, IPC_CAP_GOALS, IPC_CAP_GUARDED_INTERRUPT,
         IPC_CAP_SESSION_CATALOG_CODEX_V1, IPC_CAP_SHUTDOWN_STOP, IPC_CAP_STEER,
-        IPC_PROTOCOL_VERSION,
+        IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION,
     },
     worker::{
         ipc::{
@@ -93,10 +93,13 @@ pub(crate) enum Msg {
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     /// Запрос каталога активного исполнения: ответ уходит вызывающему, только
-    /// если пришёл с этого соединения и повторил запрос целиком.
+    /// если пришёл с этой привязки до срока и повторил запрос целиком.
     SessionCatalog {
         request: RequestSessionCatalog,
         reply: tokio::sync::oneshot::Sender<SessionCatalogReply>,
+        deadline: Instant,
+        epoch: u64,
+        cancelled: Arc<Mutex<bool>>,
     },
     /// Ожидание снято вызывающим: его ответ уже никому не нужен.
     SessionCatalogCancel {
@@ -109,6 +112,7 @@ pub(crate) enum Msg {
 struct PendingCatalogRequest {
     request: RequestSessionCatalog,
     reply: tokio::sync::oneshot::Sender<SessionCatalogReply>,
+    deadline: Instant,
 }
 
 /// Загрузка картинки агента на хаб; прерывается вместе с актором.
@@ -155,6 +159,30 @@ enum Up {
 struct Link {
     write: OwnedWriteHalf,
     up_rx: mpsc::UnboundedReceiver<Up>,
+}
+
+/// Пробная запись одного кадра каталога без ожидания сокета: насос исполнения
+/// не блокируется заполненным буфером. `Ok(false)` — ни одного байта не
+/// записано, запрос можно потерять. Частичный кадр или ошибка означают, что
+/// связь закрывается: недописанный кадр не должен пережить её.
+fn try_send_session_catalog(link: &mut Link, request: RequestSessionCatalog) -> Result<bool, ()> {
+    use prost::Message as _;
+    let message = ControlToSupervisor {
+        msg: Some(down::Msg::RequestSessionCatalog(request)),
+    };
+    let length = message.encoded_len();
+    if length > IPC_MAX_MESSAGE_BYTES {
+        return Ok(false);
+    }
+    let mut frame = Vec::with_capacity(4 + length);
+    frame.extend_from_slice(&u32::try_from(length).map_err(|_| ())?.to_be_bytes());
+    message.encode(&mut frame).map_err(|_| ())?;
+    match link.write.try_write(&frame) {
+        Ok(written) if written == frame.len() => Ok(true),
+        Ok(_) => Err(()),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(_) => Err(()),
+    }
 }
 
 pub(super) fn is_orphaned(record: &Ownership) -> bool {
@@ -1582,6 +1610,8 @@ pub(super) struct Actor {
     shutdown: watch::Receiver<bool>,
     reconnect_at: Option<Instant>,
     pending_catalogs: HashMap<String, PendingCatalogRequest>,
+    /// Номер текущей живой привязки: запрос с другим номером не уходит в IPC.
+    attachment_epoch: u64,
 }
 
 impl Actor {
@@ -1627,6 +1657,7 @@ impl Actor {
             shutdown,
             reconnect_at: None,
             pending_catalogs: HashMap::new(),
+            attachment_epoch: 0,
         }
     }
 
@@ -1824,6 +1855,7 @@ impl Actor {
         // Ответы прежнего соединения этому не принадлежат: ожидания снимаются
         // до замены набора возможностей, а не наследуют его.
         self.fail_pending_catalogs();
+        self.bump_attachment_epoch();
         #[allow(unused_mut)]
         let mut attached = linked.attached;
         #[cfg(feature = "fault-injection")]
@@ -2304,6 +2336,15 @@ impl Actor {
         self.pending_catalogs.clear();
     }
 
+    /// Номер привязки растёт на каждой замене соединения или его потере:
+    /// запрос, отправленный старому поколению, не должен уйти новому.
+    fn bump_attachment_epoch(&mut self) {
+        self.attachment_epoch = self.attachment_epoch.wrapping_add(1);
+        let epoch = self.attachment_epoch;
+        self.shared
+            .with_info(self.id, |info| info.attachment_epoch = epoch);
+    }
+
     fn link_lost(&mut self) {
         tracing::debug!(
             execution_id = %self.id,
@@ -2314,6 +2355,7 @@ impl Actor {
         );
         self.link = None;
         self.fail_pending_catalogs();
+        self.bump_attachment_epoch();
         if !self.finished {
             self.reconnect_at = Some(Instant::now());
         }
@@ -2517,28 +2559,68 @@ impl Actor {
                 let _ = reply.send(sent);
                 Ok(())
             }
-            Msg::SessionCatalog { request, reply } => {
-                // Новый запрос того же исполнения вытесняет прежнее ожидание:
-                // ответ на старый запрос после этого уже не с чем сверять.
-                self.pending_catalogs
-                    .retain(|_, pending| pending.request.execution_id != request.execution_id);
+            Msg::SessionCatalog {
+                request,
+                reply,
+                deadline,
+                epoch,
+                cancelled,
+            } => {
+                // Отмена держит тот же замок до конца пробной записи: либо
+                // вызывающий снял ожидание до кадра, либо кадр уже ушёл.
+                let cancel_guard = cancelled.lock().expect("session catalog cancel lock");
                 let live = self.link.is_some()
                     && !self.finished
                     && request.execution_generation == self.generation
+                    && epoch == self.attachment_epoch
+                    && !*cancel_guard
+                    && Instant::now() < deadline
                     && self.ipc_caps.contains(IPC_CAP_SESSION_CATALOG_CODEX_V1);
                 if !live {
                     return Ok(());
                 }
+                // Одно ожидание на исполнение: чужой запрос не вытесняет уже
+                // отправленный и не получает ответа от его имени.
+                if self
+                    .pending_catalogs
+                    .values()
+                    .any(|pending| pending.request.execution_id == request.execution_id)
+                {
+                    return Ok(());
+                }
                 let request_id = request.request_id.clone();
-                self.pending_catalogs.insert(
-                    request_id.clone(),
-                    PendingCatalogRequest {
-                        request: request.clone(),
-                        reply,
-                    },
-                );
-                if !self.send(down::Msg::RequestSessionCatalog(request)).await {
-                    self.pending_catalogs.remove(&request_id);
+                match try_send_session_catalog(
+                    self.link.as_mut().expect("live request has a link"),
+                    request.clone(),
+                ) {
+                    // Кадр ушёл целиком и без ожидания сокета.
+                    Ok(true) => {
+                        self.pending_catalogs.insert(
+                            request_id,
+                            PendingCatalogRequest {
+                                request,
+                                reply,
+                                deadline,
+                            },
+                        );
+                    }
+                    // Буфер полон: ни байта не записано, запрос просто потерян.
+                    Ok(false) => {
+                        tracing::debug!(
+                            execution_id = %self.id,
+                            kind = "session_catalog_ipc_busy",
+                            "catalog frame dropped without waiting for the ipc socket"
+                        );
+                    }
+                    // Частичный кадр или ошибка: эта связь больше не годится.
+                    Err(()) => {
+                        tracing::debug!(
+                            execution_id = %self.id,
+                            kind = "session_catalog_ipc_broken",
+                            "catalog frame could not be written completely"
+                        );
+                        self.link_lost();
+                    }
                 }
                 Ok(())
             }
@@ -2685,6 +2767,10 @@ impl Actor {
         let Some(pending) = self.pending_catalogs.remove(&request_id) else {
             return;
         };
+        if Instant::now() >= pending.deadline {
+            // Поздний ответ уже никому не нужен и не возвращается в ожидание.
+            return;
+        }
         if reply.request.as_ref() != Some(&pending.request)
             || !super::valid_session_catalog_reply(&reply)
         {
@@ -5259,6 +5345,7 @@ mod tests {
                 state: "running".into(),
                 outcome: String::new(),
                 attached: true,
+                attachment_epoch: 0,
                 sj_journal_id: None,
                 last_seq: 0,
                 acked_seq: 0,
@@ -5383,7 +5470,7 @@ mod tests {
             let request = request.clone();
             async move {
                 manager
-                    .request_session_catalog(request, Duration::from_secs(5))
+                    .request_session_catalog(request, Instant::now() + Duration::from_secs(5))
                     .await
             }
         });
@@ -5436,7 +5523,7 @@ mod tests {
             let request = request.clone();
             async move {
                 manager
-                    .request_session_catalog(request, Duration::from_secs(5))
+                    .request_session_catalog(request, Instant::now() + Duration::from_secs(5))
                     .await
             }
         });
@@ -5481,7 +5568,7 @@ mod tests {
         let (mut peer, actor) = spawn_catalog_actor(manager.shared.clone(), id, generation, false);
         let request = catalog_request(id, conversation, generation);
         let reply = manager
-            .request_session_catalog(request, Duration::from_secs(1))
+            .request_session_catalog(request, Instant::now() + Duration::from_secs(1))
             .await;
         assert_eq!(
             reply.status,
@@ -5519,7 +5606,7 @@ mod tests {
         let unknown = catalog_request(Uuid::now_v7(), conversation, generation);
         for request in [harness, generation_mismatch, conversation_mismatch, unknown] {
             let reply = manager
-                .request_session_catalog(request, Duration::from_secs(1))
+                .request_session_catalog(request, Instant::now() + Duration::from_secs(1))
                 .await;
             assert_eq!(
                 reply.status,
@@ -5578,7 +5665,7 @@ mod tests {
         let reply = manager
             .request_session_catalog(
                 catalog_request(extra, conversation, 1),
-                Duration::from_secs(1),
+                Instant::now() + Duration::from_secs(1),
             )
             .await;
         assert_eq!(
@@ -5597,7 +5684,7 @@ mod tests {
         let reply = manager
             .request_session_catalog(
                 catalog_request(duplicate, conversation, 1),
-                Duration::from_secs(1),
+                Instant::now() + Duration::from_secs(1),
             )
             .await;
         assert_eq!(
@@ -5622,7 +5709,7 @@ mod tests {
             let request = request.clone();
             async move {
                 manager
-                    .request_session_catalog(request, Duration::from_secs(5))
+                    .request_session_catalog(request, Instant::now() + Duration::from_secs(5))
                     .await
             }
         });
@@ -5663,7 +5750,7 @@ mod tests {
         let (mut peer, actor) = spawn_catalog_actor(shared.clone(), id, generation, true);
         let first = catalog_request(id, conversation, generation);
         let reply = manager
-            .request_session_catalog(first.clone(), Duration::from_millis(50))
+            .request_session_catalog(first.clone(), Instant::now() + Duration::from_millis(50))
             .await;
         assert_eq!(
             reply.status,
@@ -5686,7 +5773,7 @@ mod tests {
             let request = second.clone();
             async move {
                 manager
-                    .request_session_catalog(request, Duration::from_secs(5))
+                    .request_session_catalog(request, Instant::now() + Duration::from_secs(5))
                     .await
             }
         });
@@ -5709,5 +5796,210 @@ mod tests {
         drop(peer);
         drop(shared);
         thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_catalog_duplicate_request_id_does_not_replace_another_execution() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let conversation = Uuid::now_v7();
+        let first = Uuid::now_v7();
+        let second = Uuid::now_v7();
+        catalog_execution(&manager.shared, first, conversation, 1);
+        catalog_execution(&manager.shared, second, conversation, 1);
+        let (_first_sender, _first_receiver) = mpsc::unbounded_channel();
+        manager
+            .shared
+            .actors
+            .lock()
+            .expect("actors lock")
+            .insert(first, _first_sender);
+        let (second_sender, _second_receiver) = mpsc::unbounded_channel();
+        manager
+            .shared
+            .actors
+            .lock()
+            .expect("actors lock")
+            .insert(second, second_sender);
+        let request_id = Uuid::now_v7().to_string();
+        manager
+            .shared
+            .session_catalogs
+            .lock()
+            .expect("session catalog lock")
+            .insert(
+                request_id.clone(),
+                crate::exec::PendingSessionCatalog {
+                    execution_id: first,
+                },
+            );
+        let mut request = catalog_request(second, conversation, 1);
+        request.request_id = request_id.clone();
+        let reply = manager
+            .request_session_catalog(request, Instant::now() + Duration::from_secs(1))
+            .await;
+        assert_eq!(
+            reply.status,
+            canterlot_proto::worker::v1::SessionCatalogStatus::Busy as i32
+        );
+        assert_eq!(
+            manager
+                .shared
+                .session_catalogs
+                .lock()
+                .expect("session catalog lock")
+                .get(&request_id)
+                .expect("the first slot is untouched")
+                .execution_id,
+            first
+        );
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_catalog_reply_is_refused_after_the_attachment_epoch_changes() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let shared = manager.shared.clone();
+        let id = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        let generation = 3;
+        catalog_execution(&shared, id, conversation, generation);
+        let (mut peer, actor) = spawn_catalog_actor(shared.clone(), id, generation, true);
+        let request = catalog_request(id, conversation, generation);
+        let call = tokio::spawn({
+            let request = request.clone();
+            async move {
+                manager
+                    .request_session_catalog(request, Instant::now() + Duration::from_secs(5))
+                    .await
+            }
+        });
+        let down::Msg::RequestSessionCatalog(_) = read_catalog_down(&mut peer).await else {
+            panic!("session catalog request is not forwarded");
+        };
+        // Замена привязки произошла, пока ответ ещё шёл: хаб не должен
+        // получить снимок старого сопровождения.
+        shared
+            .infos
+            .lock()
+            .expect("infos lock")
+            .get_mut(&id)
+            .expect("live execution")
+            .attachment_epoch += 1;
+        write_catalog_up(
+            &mut peer,
+            up::Msg::SessionCatalog(catalog_reply(&request, vec![catalog_entry("review")])),
+        )
+        .await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("stale catalog reply deadline")
+            .expect("session catalog task");
+        assert_eq!(
+            reply.status,
+            canterlot_proto::worker::v1::SessionCatalogStatus::Unavailable as i32
+        );
+        assert!(reply.entries.is_empty());
+        actor.abort();
+        let _ = actor.await;
+        drop(peer);
+        drop(shared);
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_catalog_deadline_is_fixed_before_the_first_poll() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let id = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        catalog_execution(&manager.shared, id, conversation, 1);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        manager
+            .shared
+            .actors
+            .lock()
+            .expect("actors lock")
+            .insert(id, sender);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let call = manager.request_session_catalog(catalog_request(id, conversation, 1), deadline);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let reply = call.await;
+        assert_eq!(
+            reply.status,
+            canterlot_proto::worker::v1::SessionCatalogStatus::Busy as i32
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "an already expired request is never put into the actor mailbox"
+        );
+        assert!(
+            manager
+                .shared
+                .session_catalogs
+                .lock()
+                .expect("session catalog lock")
+                .is_empty()
+        );
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_catalog_stalled_actor_times_out_without_a_slot() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let shared = manager.shared.clone();
+        let id = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        catalog_execution(&shared, id, conversation, 1);
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        shared
+            .actors
+            .lock()
+            .expect("actors lock")
+            .insert(id, sender);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let call = tokio::spawn({
+            let request = catalog_request(id, conversation, 1);
+            async move { manager.request_session_catalog(request, deadline).await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let reply = call.await.unwrap();
+        assert_eq!(
+            reply.status,
+            canterlot_proto::worker::v1::SessionCatalogStatus::Busy as i32
+        );
+        assert!(
+            shared
+                .session_catalogs
+                .lock()
+                .expect("session catalog lock")
+                .is_empty()
+        );
+        drop(shared);
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_catalog_ipc_write_does_not_block_on_a_full_socket() {
+        let (local, peer) = tokio::net::UnixStream::pair().unwrap();
+        let (_read, write) = local.into_split();
+        let (_sender, up_rx) = mpsc::unbounded_channel();
+        let mut link = Link { write, up_rx };
+        let chunk = vec![0_u8; 64 * 1024];
+        loop {
+            match link.write.try_write(&chunk) {
+                Ok(written) if written > 0 => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("socket did not fill: {other:?}"),
+            }
+        }
+        let request = catalog_request(Uuid::now_v7(), Uuid::now_v7(), 1);
+        assert_eq!(
+            try_send_session_catalog(&mut link, request),
+            Ok(false),
+            "a full socket drops the catalog frame instead of blocking the actor"
+        );
+        drop(peer);
     }
 }

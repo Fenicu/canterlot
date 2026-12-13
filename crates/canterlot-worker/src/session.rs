@@ -178,7 +178,10 @@ fn push_bounded<T>(queue: &mut std::collections::VecDeque<T>, item: T, max: usiz
 }
 
 /// Ожидание каталога навыков, привязанное к этому управляющему соединению.
-type SessionCatalogFuture<'a> = Pin<Box<dyn Future<Output = SessionCatalogReply> + Send + 'a>>;
+/// Вместе с ответом едет абсолютный срок, чтобы затор отправки не отдал
+/// хабу запоздавший снимок.
+type SessionCatalogFuture<'a> =
+    Pin<Box<dyn Future<Output = (Instant, SessionCatalogReply)> + Send + 'a>>;
 
 /// Не больше машинного предела ожиданий: лишняя просьба получает отказ, а не
 /// вытесняет уже идущую.
@@ -196,7 +199,7 @@ fn push_session_catalog<'a>(
 /// Готовый ответ снимает ровно своё ожидание; остальные продолжают идти.
 async fn next_session_catalog_reply<'a>(
     operations: &mut Vec<SessionCatalogFuture<'a>>,
-) -> SessionCatalogReply {
+) -> (Instant, SessionCatalogReply) {
     std::future::poll_fn(|cx| {
         let mut index = 0;
         while index < operations.len() {
@@ -209,6 +212,78 @@ async fn next_session_catalog_reply<'a>(
         std::task::Poll::Pending
     })
     .await
+}
+
+/// Ответ каталога в очереди отправки: срок проверяется и при постановке,
+/// и при выдаче, поэтому переполненный канал не отдаёт устаревший снимок.
+fn push_catalog_outbound(
+    outbound: &mut VecDeque<(Instant, ControlUp)>,
+    deadline: Instant,
+    reply: SessionCatalogReply,
+) {
+    if Instant::now() < deadline && outbound.len() < MAX_SESSION_CATALOGS_PER_MACHINE {
+        outbound.push_back((
+            deadline,
+            ControlUp {
+                msg: Some(control_up::Msg::SessionCatalog(reply)),
+            },
+        ));
+    }
+}
+
+/// Следующий неистёкший ответ: просроченные снимаются здесь, а не ждут
+/// отправки, чтобы затор не копил непостоянные кадры.
+fn pop_catalog_outbound(outbound: &mut VecDeque<(Instant, ControlUp)>) -> Option<ControlUp> {
+    let now = Instant::now();
+    while outbound
+        .front()
+        .is_some_and(|(deadline, _)| now >= *deadline)
+    {
+        outbound.pop_front();
+    }
+    outbound.pop_front().map(|(_, message)| message)
+}
+
+fn catalog_outbound_live(outbound: &VecDeque<(Instant, ControlUp)>) -> bool {
+    let now = Instant::now();
+    outbound.iter().any(|(deadline, _)| now < *deadline)
+}
+
+#[cfg(test)]
+mod session_catalog_queue_tests {
+    use super::*;
+
+    fn reply() -> SessionCatalogReply {
+        SessionCatalogReply {
+            request: None,
+            status: SessionCatalogStatus::Busy as i32,
+            snapshot_id: String::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn expired_catalog_replies_are_not_sent() {
+        let mut outbound = VecDeque::new();
+        let deadline = Instant::now();
+        push_catalog_outbound(&mut outbound, deadline, reply());
+        assert!(!catalog_outbound_live(&outbound));
+        assert!(pop_catalog_outbound(&mut outbound).is_none());
+        assert!(outbound.is_empty());
+    }
+
+    #[test]
+    fn live_catalog_reply_keeps_its_slot() {
+        let mut outbound = VecDeque::new();
+        push_catalog_outbound(
+            &mut outbound,
+            Instant::now() + Duration::from_secs(1),
+            reply(),
+        );
+        assert!(catalog_outbound_live(&outbound));
+        assert!(pop_catalog_outbound(&mut outbound).is_some());
+        assert!(outbound.is_empty());
+    }
 }
 
 /// Воркер понимает `StartExecution.remote` и отказывает пути, не равному своему
@@ -2734,7 +2809,7 @@ impl Worker {
         // соединении и снимаются вместе с ним; ответы ограничены той же
         // очередью, чтобы затор отправки не копил непостоянные кадры.
         let mut catalog_operations: Vec<SessionCatalogFuture<'_>> = Vec::new();
-        let mut catalog_outbound: VecDeque<ControlUp> = VecDeque::new();
+        let mut catalog_outbound: VecDeque<(Instant, ControlUp)> = VecDeque::new();
         // Чтение инструкций владельца: тоже только последний запрос.
         let mut owner_next: Option<ReadOwnerInstructions> = None;
         let mut owner_outbound: Option<ControlUp> = None;
@@ -3287,6 +3362,8 @@ impl Worker {
                 .as_ref()
                 .map_or(heartbeat_at, |p| p.deadline.unwrap());
             let batch_deadline = pending_batches.front().and_then(|p| p.deadline);
+            let now = Instant::now();
+            catalog_outbound.retain(|(deadline, _)| now < *deadline);
             let can_send = heartbeat_outbound.is_some()
                 || machine_outbound.is_some()
                 || limits_outbound.is_some()
@@ -3301,7 +3378,7 @@ impl Worker {
                 || mcp_config_outbound.is_some()
                 || !probe_outbound.is_empty()
                 || !precheck_outbound.is_empty()
-                || !catalog_outbound.is_empty()
+                || catalog_outbound_live(&catalog_outbound)
                 || lease_outbound.is_some()
                 || jobs_outbound.is_some()
                 || !chunk_outbound.is_empty()
@@ -3529,32 +3606,41 @@ impl Worker {
                                 tracing::debug!(seq = ack.seq, "heartbeat acknowledged");
                             }
                         }
-                        // Каталог исполнения: только на согласованном соединении,
-                        // в точной форме и через актор живого исполнения.
+                        // Каталог исполнения: только на согласованном соединении
+                        // после сверки, в точной форме и через актор живого
+                        // исполнения. Срок отсчитывается от приёма запроса.
                         Some(control_down::Msg::RequestSessionCatalog(request)) => {
-                            if !session_catalog_enabled {
-                                // Старый хаб возможности не согласовал: молча мимо.
+                            if !session_catalog_enabled || !reconciled {
+                                // Старый хаб или ещё не сверенное соединение:
+                                // возможность не согласована, молча мимо.
                             } else if !valid_session_catalog_request(&request) {
                                 tracing::debug!(
                                     kind = "session_catalog_dropped",
                                     "malformed session catalog request dropped"
                                 );
                             } else {
-                                let future = manager
-                                    .request_session_catalog(request.clone(), SESSION_CATALOG_WAIT);
+                                let deadline = Instant::now() + SESSION_CATALOG_WAIT;
+                                let future = {
+                                    let request = request.clone();
+                                    async move {
+                                        let reply =
+                                            manager.request_session_catalog(request, deadline).await;
+                                        (deadline, reply)
+                                    }
+                                };
                                 if !push_session_catalog(
                                     &mut catalog_operations,
                                     Box::pin(future),
-                                ) && catalog_outbound.len() < MAX_SESSION_CATALOGS_PER_MACHINE
+                                ) && Instant::now() < deadline
                                 {
-                                    catalog_outbound.push_back(ControlUp {
-                                        msg: Some(control_up::Msg::SessionCatalog(
-                                            crate::adapter::session_catalog_refusal(
-                                                request,
-                                                SessionCatalogStatus::Busy,
-                                            ),
-                                        )),
-                                    });
+                                    push_catalog_outbound(
+                                        &mut catalog_outbound,
+                                        deadline,
+                                        crate::adapter::session_catalog_refusal(
+                                            request,
+                                            SessionCatalogStatus::Busy,
+                                        ),
+                                    );
                                 }
                             }
                         }
@@ -3613,7 +3699,7 @@ impl Worker {
                     else if let Some(message)=mcp_config_outbound.take() {message}
                     else if let Some(message)=probe_outbound.pop_front() {message}
                     else if let Some(message)=precheck_outbound.pop_front() {message}
-                    else if let Some(message)=catalog_outbound.pop_front() {message}
+                    else if let Some(message)=pop_catalog_outbound(&mut catalog_outbound) {message}
                     else if let Some(message)=lease_outbound.take() {message}
                     else if let Some(message)=jobs_outbound.take() {message}
                     else if let Some(message)=chunk_outbound.pop_front() {message}
@@ -3631,7 +3717,9 @@ impl Worker {
                     }
                     else if let Some(message) = range_outbound.take() { message }
                     else {
-                        let (message, last) = ready_batch.take().unwrap();
+                        // Живой кадр каталога мог истечь, пока ждали permit:
+                        // тогда отправлять нечего, цикл продолжается.
+                        let Some((message, last)) = ready_batch.take() else { continue; };
                         let mut pending = Pending::new(message.clone(), last, self.config.timers.range_ack);
                         if !pending_batches.is_empty() { pending.deadline = None; }
                         pending_batches.push_back(pending);
@@ -3764,9 +3852,8 @@ impl Worker {
                     queue_precheck_result(&mut precheck_outbound, reply);
                 }
                 reply=next_session_catalog_reply(&mut catalog_operations), if !catalog_operations.is_empty()=>{
-                    if catalog_outbound.len() < MAX_SESSION_CATALOGS_PER_MACHINE {
-                        catalog_outbound.push_back(ControlUp{msg:Some(control_up::Msg::SessionCatalog(reply))});
-                    }
+                    let (deadline, reply) = reply;
+                    push_catalog_outbound(&mut catalog_outbound, deadline, reply);
                 }
                 result = &mut data_loop => return result,
                 changed = data_attached.changed() => {

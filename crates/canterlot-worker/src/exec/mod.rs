@@ -22,6 +22,7 @@ use canterlot_proto::{
 use tokio::{
     sync::{OnceCell, mpsc, watch},
     task::JoinHandle,
+    time::Instant,
 };
 use uuid::Uuid;
 
@@ -65,15 +66,27 @@ struct SessionCatalogSlot {
     shared: Arc<Shared>,
     request_id: String,
     execution_id: Uuid,
+    cancelled: Arc<Mutex<bool>>,
 }
 
 impl Drop for SessionCatalogSlot {
     fn drop(&mut self) {
-        self.shared
-            .session_catalogs
-            .lock()
-            .expect("session catalog lock")
-            .remove(&self.request_id);
+        *self.cancelled.lock().expect("session catalog cancel lock") = true;
+        // Снимается только своя запись: одинаковый request_id у чужого
+        // исполнения не должен исчезнуть из-за этого ожидания.
+        {
+            let mut pending = self
+                .shared
+                .session_catalogs
+                .lock()
+                .expect("session catalog lock");
+            if pending
+                .get(&self.request_id)
+                .is_some_and(|pending| pending.execution_id == self.execution_id)
+            {
+                pending.remove(&self.request_id);
+            }
+        }
         if let Some(sender) = self
             .shared
             .actors
@@ -365,6 +378,9 @@ pub(crate) struct ExecInfo {
     pub state: String,
     pub outcome: String,
     pub attached: bool,
+    /// Номер текущей привязки к живому сопровождению: растёт при каждой
+    /// замене соединения, чтобы запоздавший запрос не ушёл новому.
+    pub attachment_epoch: u64,
     pub sj_journal_id: Option<Uuid>,
     pub last_seq: u64,
     pub acked_seq: u64,
@@ -709,6 +725,7 @@ impl Shared {
                     state: state.state.clone(),
                     outcome: state.outcome.clone(),
                     attached: false,
+                    attachment_epoch: 0,
                     sj_journal_id: None,
                     last_seq: 0,
                     acked_seq: 0,
@@ -976,19 +993,22 @@ impl ExecutionManager {
     }
 
     /// Запрос каталога активного исполнения через его актор и живое
-    /// сопровождение. Отказ всегда приходит тем же запросом, эхо которого
-    /// сверяет хаб; ответ адаптера не выходит наружу без полной проверки
-    /// формы. Вызов ограничен сроком и числом ожиданий на машину и на
-    /// исполнение; при отмене будущего ожидание снимается.
+    /// сопровождение. Срок отсчитывается от приёма запроса управляющим
+    /// каналом, а не от первого опроса будущего. Отказ всегда приходит тем
+    /// же запросом, эхо которого сверяет хаб; ответ адаптера не выходит
+    /// наружу без полной проверки формы, срока и текущей привязки.
     pub async fn request_session_catalog(
         &self,
         request: RequestSessionCatalog,
-        wait: Duration,
+        deadline: Instant,
     ) -> SessionCatalogReply {
         use SessionCatalogStatus::{Busy, Unavailable};
         let refuse = |status| crate::adapter::session_catalog_refusal(request.clone(), status);
         if !valid_session_catalog_request(&request) {
             return refuse(Unavailable);
+        }
+        if Instant::now() >= deadline {
+            return refuse(Busy);
         }
         let (Ok(execution), Ok(conversation)) = (
             Uuid::parse_str(&request.execution_id),
@@ -996,19 +1016,20 @@ impl ExecutionManager {
         ) else {
             return refuse(Unavailable);
         };
-        let live = {
+        let binding = {
             let infos = self.shared.infos.lock().expect("infos lock");
-            infos.get(&execution).is_some_and(|info| {
-                !info.retired
+            infos.get(&execution).and_then(|info| {
+                (!info.retired
                     && info.attached
                     && info.conversation_id == conversation
                     && info.generation == request.execution_generation
-                    && !matches!(info.state.as_str(), "stopped" | "failed" | "owner_lost")
+                    && !matches!(info.state.as_str(), "stopped" | "failed" | "owner_lost"))
+                .then_some(info.attachment_epoch)
             })
         };
-        if !live {
+        let Some(epoch) = binding else {
             return refuse(Unavailable);
-        }
+        };
         let sender = self
             .shared
             .actors
@@ -1026,6 +1047,7 @@ impl ExecutionManager {
                 .lock()
                 .expect("session catalog lock");
             if pending.len() >= MAX_SESSION_CATALOGS_PER_MACHINE
+                || pending.contains_key(&request.request_id)
                 || pending
                     .values()
                     .any(|pending| pending.execution_id == execution)
@@ -1039,31 +1061,55 @@ impl ExecutionManager {
                 },
             );
         }
+        let cancelled = Arc::new(Mutex::new(false));
         let _slot = SessionCatalogSlot {
             shared: self.shared.clone(),
             request_id: request.request_id.clone(),
             execution_id: execution,
+            cancelled: cancelled.clone(),
         };
         let (reply, answer) = tokio::sync::oneshot::channel();
         if sender
             .send(Msg::SessionCatalog {
                 request: request.clone(),
                 reply,
+                deadline,
+                epoch,
+                cancelled: cancelled.clone(),
             })
             .is_err()
         {
             return refuse(Unavailable);
         }
-        match tokio::time::timeout(wait.min(SESSION_CATALOG_WAIT), answer).await {
+        let reply = match tokio::time::timeout_at(deadline, answer).await {
             Ok(Ok(reply))
                 if reply.request.as_ref() == Some(&request)
                     && valid_session_catalog_reply(&reply) =>
             {
                 reply
             }
-            Ok(Ok(_)) | Ok(Err(_)) => refuse(Unavailable),
-            Err(_) => refuse(Busy),
+            Ok(Ok(_)) | Ok(Err(_)) => return refuse(Unavailable),
+            Err(_) => return refuse(Busy),
+        };
+        if Instant::now() >= deadline {
+            return refuse(Busy);
         }
+        // За время ожидания привязка могла смениться: ответ старому
+        // соединению или поколению хабу не отдаётся.
+        let still_bound = {
+            let infos = self.shared.infos.lock().expect("infos lock");
+            infos.get(&execution).is_some_and(|info| {
+                !info.retired
+                    && info.attached
+                    && info.attachment_epoch == epoch
+                    && info.conversation_id == conversation
+                    && info.generation == request.execution_generation
+            })
+        };
+        if !still_bound {
+            return refuse(Unavailable);
+        }
+        reply
     }
 
     /// Сток выключения для [`crate::shutdown::run`]: живёт отдельно от менеджера.
@@ -1516,6 +1562,7 @@ impl ExecutionManager {
                 state: "owner_lost".into(),
                 outcome: String::new(),
                 attached: !lost,
+                attachment_epoch: 0,
                 sj_journal_id: Some(journal),
                 last_seq: 0,
                 acked_seq: 0,
@@ -1693,6 +1740,7 @@ impl ExecutionManager {
                     },
                     outcome: String::new(),
                     attached: false,
+                    attachment_epoch: 0,
                     sj_journal_id: Uuid::parse_str(&record.sj_journal_id).ok(),
                     last_seq: 0,
                     acked_seq: 0,
@@ -2027,6 +2075,7 @@ impl ExecutionManager {
                     state: "starting".into(),
                     outcome: String::new(),
                     attached: false,
+                    attachment_epoch: 0,
                     sj_journal_id: None,
                     last_seq: 0,
                     acked_seq: 0,
