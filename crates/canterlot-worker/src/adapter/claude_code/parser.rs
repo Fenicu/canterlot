@@ -463,7 +463,6 @@ struct TurnEnd {
 
 pub struct Parser {
     input_command: Option<Uuid>,
-    session_model: Option<String>,
     current_model: String,
     prev_usage: HashMap<String, ModelUsage>,
     /// Последний верный накопительный замер `costUSD` по модели, микродоллары. Живёт отдельно
@@ -481,7 +480,9 @@ pub struct Parser {
     /// Сообщения, пришедшие потоком: их целый кадр ничего нового не несёт.
     streamed_messages: HashSet<String>,
     assembler: ToolInputAssembler,
-    last_usage: Option<MessageUsage>,
+    /// Последний замер главного агента с его моделью: замер прежней модели
+    /// новой не отдаётся, а ушедший в итог хода не повторяется в следующем.
+    last_usage: Option<(String, MessageUsage)>,
     /// Ручное сжатие по кнопке ждёт своей границы: адаптер выставил флаг через `compact`.
     compact_manual: bool,
     /// Сжатие уже объявлено началом: повторный `status=compacting` не дублирует эпизод.
@@ -537,7 +538,6 @@ impl Parser {
     pub fn new() -> Self {
         Self {
             input_command: None,
-            session_model: None,
             current_model: String::new(),
             prev_usage: HashMap::new(),
             cost_base: HashMap::new(),
@@ -613,6 +613,11 @@ impl Parser {
     }
 
     pub fn set_input_command(&mut self, id: Uuid) {
+        // Команда вне открытого и пробуждающего хода начинает свой замер с нуля;
+        // идущий ход (steer) и принятый пробуждающий — combined, их замер общий.
+        if !self.command_open && !self.wake_turn_open() {
+            self.last_usage = None;
+        }
         self.input_command = Some(id);
         self.command_open = true;
         self.last_error_category = None;
@@ -799,6 +804,7 @@ impl Parser {
     }
 
     pub fn reset_process(&mut self) {
+        self.last_usage = None;
         self.command_open = false;
         self.wake = None;
         self.cli_turn = false;
@@ -836,6 +842,14 @@ impl Parser {
             }
             None => ("orchestrator".to_owned(), None),
         }
+    }
+
+    /// Текущая модель главного агента: последняя доказанная корнем или init.
+    /// До первого такого кадра — последняя встреченная модель, как было раньше.
+    fn effective_main_model(&self) -> String {
+        self.main_model
+            .clone()
+            .unwrap_or_else(|| self.current_model.clone())
     }
 
     /// Модель блока по его ветке: кадры потомка перезаписывают `current_model` своей
@@ -904,7 +918,6 @@ impl Parser {
                 });
             }
             None => {
-                self.session_model.get_or_insert_with(|| model.to_owned());
                 if self.main_model.as_deref() != Some(model) {
                     // Замер прежней модели новому не отдаётся.
                     self.pending_progress = None;
@@ -932,11 +945,14 @@ impl Parser {
         let total = get("input_tokens")
             + get("cache_read_input_tokens")
             + get("cache_creation_input_tokens");
-        self.last_usage = Some(MessageUsage {
-            input: get("input_tokens"),
-            cache_read: get("cache_read_input_tokens"),
-            cache_write: get("cache_creation_input_tokens"),
-        });
+        self.last_usage = Some((
+            self.effective_main_model(),
+            MessageUsage {
+                input: get("input_tokens"),
+                cache_read: get("cache_read_input_tokens"),
+                cache_write: get("cache_creation_input_tokens"),
+            },
+        ));
         // Живой расход в ходу: та же сумма, что в `RunFinished`, но реже журнала.
         if total >= self.progress_sent + CONTEXT_PROGRESS_STEP {
             self.progress_sent = total;
@@ -1257,7 +1273,6 @@ impl Parser {
                 let model = string("model");
                 if !model.is_empty() {
                     self.current_model = model.clone();
-                    self.session_model.get_or_insert(model.clone());
                     self.main_model = Some(model.clone());
                     self.pending_progress = None;
                 }
@@ -1449,7 +1464,10 @@ impl Parser {
                         .and_then(serde_json::Value::as_str),
                     parent,
                 );
-                if let Some(usage) = message.and_then(|message| message.get("usage")) {
+                // Синтетический кадр — не замер модели: его нули не затирают настоящий.
+                if let Some(usage) = message.and_then(|message| message.get("usage"))
+                    && !Self::synthetic_message(message)
+                {
                     self.note_usage(usage, parent, out);
                 }
                 if let Some(answer) = Self::answer_frame(value) {
@@ -1848,7 +1866,10 @@ impl Parser {
                 .and_then(serde_json::Value::as_str),
             parent,
         );
-        if let Some(usage) = message.and_then(|message| message.get("usage")) {
+        // Синтетический кадр — не замер модели: его нули не затирают настоящий.
+        if let Some(usage) = message.and_then(|message| message.get("usage"))
+            && !Self::synthetic_message(message)
+        {
             self.note_usage(usage, parent, out);
         }
         if let Some(answer) = Self::answer_frame(value) {
@@ -2269,11 +2290,20 @@ impl Parser {
         }
         if let Some(input_command_id) = finished {
             let usage = self.turn_usage(value);
-            let main = self
-                .session_model
-                .clone()
-                .unwrap_or_else(|| self.current_model.clone());
-            let last = self.last_usage.unwrap_or_default();
+            let main = self.effective_main_model();
+            // Замер обязан принадлежать текущей главной модели и этому ходу:
+            // прежний замер новой модели не отдаётся, а свой уходит в итог.
+            // Без доказанной модели — как раньше.
+            let stored = self.last_usage.take();
+            let last = match &stored {
+                Some((model, measured))
+                    if self.main_model.is_none()
+                        || self.main_model.as_deref() == Some(model.as_str()) =>
+                {
+                    *measured
+                }
+                _ => MessageUsage::default(),
+            };
             // Живой учёт следующего хода начинается заново: итог ушёл в `RunFinished`.
             self.progress_sent = 0;
             out.push(Parsed::Event(AdapterEvent::RunFinished {
@@ -2327,10 +2357,7 @@ impl Parser {
         else {
             return usage;
         };
-        let main = self
-            .session_model
-            .clone()
-            .unwrap_or_else(|| self.current_model.clone());
+        let main = self.effective_main_model();
         let mut names: Vec<(&String, &serde_json::Value)> = models.iter().collect();
         names.sort_by(|a, b| a.0.cmp(b.0));
         for (name, model) in names {

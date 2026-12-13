@@ -2642,6 +2642,504 @@ fn pending_progress_discarded_at_turn_end_never_releases_later() {
     );
 }
 
+fn finished_fields(parsed: &[Parsed]) -> (Vec<canterlot_worker::adapter::ModelUsage>, u64, u64) {
+    parsed
+        .iter()
+        .find_map(|p| match p {
+            Parsed::Event(AdapterEvent::RunFinished {
+                usage,
+                context_tokens,
+                context_window_tokens,
+                ..
+            }) => Some((usage.clone(), *context_tokens, *context_window_tokens)),
+            _ => None,
+        })
+        .expect("a finished turn")
+}
+
+fn cumulative_entry(input: u64, output: u64, cost: f64, window: Option<u64>) -> Value {
+    let mut entry = json!({"inputTokens":input,"outputTokens":output,
+        "cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":cost});
+    if let Some(window) = window {
+        entry["contextWindow"] = json!(window);
+    }
+    entry
+}
+
+fn model_usage_of<'a>(
+    usage: &'a [canterlot_worker::adapter::ModelUsage],
+    model: &str,
+) -> &'a canterlot_worker::adapter::ModelUsage {
+    usage
+        .iter()
+        .find(|entry| entry.model == model)
+        .unwrap_or_else(|| panic!("usage entry for {model}: {usage:?}"))
+}
+
+fn root_text_frames(model: &str, msg_id: &str, usage: Option<u64>) -> Vec<String> {
+    let mut message = json!({"id":msg_id,"role":"assistant","model":model,"content":[]});
+    if let Some(input) = usage {
+        message["usage"] = json!({"input_tokens":input,
+            "cache_read_input_tokens":0,"cache_creation_input_tokens":0});
+    }
+    [
+        json!({"type":"stream_event","parent_tool_use_id":null,
+            "event":{"type":"message_start","message":message}}),
+        json!({"type":"stream_event","parent_tool_use_id":null,
+            "event":{"type":"content_block_start","index":0,
+                "content_block":{"type":"text","text":""}}}),
+        json!({"type":"stream_event","parent_tool_use_id":null,
+            "event":{"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":"hi"}}}),
+        json!({"type":"stream_event","parent_tool_use_id":null,
+            "event":{"type":"content_block_stop","index":0}}),
+    ]
+    .into_iter()
+    .map(|frame| frame.to_string())
+    .collect()
+}
+
+// Ход A (окно 1M) сменяется настоящим корневым ходом B, последним идёт потомок C;
+// синтетический кадр модели не меняет. Итог B несёт накопительные A, B и C.
+fn switched_finish(
+    b_usage: Option<u64>,
+    b_window: Option<u64>,
+) -> (Vec<canterlot_worker::adapter::ModelUsage>, u64, u64) {
+    let model_a = "claude-opus-5-5";
+    let model_b = "claude-opus-5-6";
+    let model_c = "claude-haiku-5-5";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    parser.set_input_command(command_a);
+    let mut a_parsed = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(1_000)),
+    );
+    a_parsed.extend(parser.feed(&cost_turn(
+        command_a,
+        json!({model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}),
+    )));
+    let (_, a_tokens, a_window) = finished_fields(&a_parsed);
+    assert_eq!(
+        (a_tokens, a_window),
+        (1_000, 1_000_000),
+        "the same-model first turn keeps its own tokens and window"
+    );
+
+    parser.set_input_command(command_b);
+    let mut b_parsed = feed_all(&mut parser, &root_text_frames(model_b, "msg_b", b_usage));
+    b_parsed.extend(
+        parser.feed(
+            &json!({"type":"assistant","parent_tool_use_id":null,
+            "message":{"id":"syn","role":"assistant","model":"<synthetic>",
+                "content":[{"type":"text","text":"noise"}]}})
+            .to_string(),
+        ),
+    );
+    for frame in child_c_frames() {
+        b_parsed.extend(parser.feed(&frame));
+    }
+    b_parsed.extend(parser.feed(&cost_turn(
+        command_b,
+        json!({
+            model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000)),
+            model_b: cumulative_entry(300, 30, 0.9, b_window),
+            model_c: cumulative_entry(70, 7, 0.07, Some(500_000)),
+        }),
+    )));
+    finished_fields(&b_parsed)
+}
+
+#[test]
+fn run_finished_uses_switched_main_model_window_and_tokens_after_child() {
+    let (usage, tokens, window) = switched_finish(Some(50_000), Some(200_000));
+    assert_eq!(
+        tokens, 50_000,
+        "context tokens are the new main measurement, not the old main or the child"
+    );
+    assert_eq!(
+        window, 200_000,
+        "context window is the new main model's, not the first model's or the child's"
+    );
+    let model_b = model_usage_of(&usage, "claude-opus-5-6");
+    assert_eq!(model_b.agent, "orchestrator");
+    assert_eq!(
+        (
+            model_b.input_tokens,
+            model_b.output_tokens,
+            model_b.cost_micro_usd
+        ),
+        (300, 30, Some(900_000)),
+        "the new main bills its cumulative delta in full"
+    );
+    let model_a = model_usage_of(&usage, "claude-opus-5-5");
+    assert_eq!(
+        (
+            model_a.input_tokens,
+            model_a.output_tokens,
+            model_a.cost_micro_usd
+        ),
+        (0, 0, Some(0)),
+        "the unchanged cumulative baseline of the old model bills nothing this turn"
+    );
+    let model_c = model_usage_of(&usage, "claude-haiku-5-5");
+    assert_eq!(
+        model_c.agent, "subagent",
+        "the distinct child stays the child"
+    );
+    assert_eq!(model_c.input_tokens, 70);
+    assert_eq!(
+        usage.iter().map(|entry| entry.input_tokens).sum::<u64>(),
+        370,
+        "no baseline is billed twice across the cumulative entries"
+    );
+}
+
+#[test]
+fn run_finished_window_is_absent_when_the_new_main_window_is_absent() {
+    let (_, tokens, window) = switched_finish(Some(50_000), None);
+    assert_eq!(tokens, 50_000);
+    assert_eq!(
+        window, 0,
+        "without the new model's contextWindow the old model's 1M must not be reused or guessed"
+    );
+}
+
+#[test]
+fn run_finished_does_not_reuse_previous_main_usage_without_a_new_measurement() {
+    let (usage, tokens, window) = switched_finish(None, Some(200_000));
+    assert_eq!(
+        tokens, 0,
+        "a root block of the new model without a usage measurement inherits neither the old main's nor the child's tokens"
+    );
+    assert_eq!(window, 200_000);
+    assert_eq!(model_usage_of(&usage, "claude-opus-5-6").input_tokens, 300);
+}
+
+#[test]
+fn former_child_model_becoming_main_is_orchestrator_in_turn_usage() {
+    let model_a = "claude-opus-5-5";
+    let model_b = "claude-opus-5-6";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    parser.set_input_command(command_a);
+    let mut a_parsed = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(1_000)),
+    );
+    // Сначала B — модель потомка внутри хода A.
+    for frame in [
+        json!({"type":"stream_event","parent_tool_use_id":"toolu_task",
+            "event":{"type":"message_start","message":{"id":"msg_b_child","role":"assistant",
+                "model":model_b,"usage":{"input_tokens":777}}}}),
+        json!({"type":"stream_event","parent_tool_use_id":"toolu_task",
+            "event":{"type":"content_block_start","index":1,
+                "content_block":{"type":"text","text":""}}}),
+    ] {
+        a_parsed.extend(parser.feed(&frame.to_string()));
+    }
+    a_parsed.extend(parser.feed(&cost_turn(
+        command_a,
+        json!({
+            model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000)),
+            model_b: cumulative_entry(40, 4, 0.04, Some(200_000)),
+        }),
+    )));
+    let (a_usage, _, _) = finished_fields(&a_parsed);
+    assert_eq!(
+        model_usage_of(&a_usage, model_b).agent,
+        "subagent",
+        "while B is only the child's model it is billed to the child"
+    );
+
+    // Затем владелец переключает главного агента на B.
+    parser.set_input_command(command_b);
+    let mut b_parsed = feed_all(
+        &mut parser,
+        &root_text_frames(model_b, "msg_b", Some(50_000)),
+    );
+    b_parsed.extend(parser.feed(&cost_turn(
+        command_b,
+        json!({
+            model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000)),
+            model_b: cumulative_entry(340, 34, 0.94, Some(200_000)),
+        }),
+    )));
+    let (usage, tokens, window) = finished_fields(&b_parsed);
+    assert_eq!((tokens, window), (50_000, 200_000));
+    let model_b_usage = model_usage_of(&usage, model_b);
+    assert_eq!(
+        model_b_usage.agent, "orchestrator",
+        "as the current main model B is the orchestrator, not the former child"
+    );
+    assert_eq!(
+        (model_b_usage.input_tokens, model_b_usage.cost_micro_usd),
+        (300, Some(900_000)),
+        "the cumulative delta is preserved across the switch"
+    );
+}
+
+#[test]
+fn system_init_switch_to_new_main_replaces_finished_window() {
+    let model_a = "claude-opus-5-5";
+    let model_b = "claude-opus-5-6";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    let init = |model: &str| {
+        json!({"type":"system","subtype":"init","session_id":"s","model":model,
+            "permissionMode":"bypassPermissions","claude_code_version":"2.1.999"})
+        .to_string()
+    };
+    parser.set_input_command(command_a);
+    parser.feed(&init(model_a));
+    let mut a_parsed = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(1_000)),
+    );
+    a_parsed.extend(parser.feed(&cost_turn(
+        command_a,
+        json!({model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}),
+    )));
+    let (_, a_tokens, a_window) = finished_fields(&a_parsed);
+    assert_eq!((a_tokens, a_window), (1_000, 1_000_000));
+
+    parser.set_input_command(command_b);
+    parser.feed(&init(model_b));
+    let mut b_parsed = feed_all(
+        &mut parser,
+        &root_text_frames(model_b, "msg_b", Some(50_000)),
+    );
+    b_parsed.extend(parser.feed(&cost_turn(
+        command_b,
+        json!({
+            model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000)),
+            model_b: cumulative_entry(300, 30, 0.9, Some(200_000)),
+        }),
+    )));
+    let (usage, tokens, window) = finished_fields(&b_parsed);
+    assert_eq!((tokens, window), (50_000, 200_000));
+    assert_eq!(model_usage_of(&usage, model_b).agent, "orchestrator");
+}
+
+#[test]
+fn second_turn_without_usage_does_not_repeat_previous_measurement() {
+    let model_a = "claude-opus-5-5";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    parser.set_input_command(command_a);
+    let mut a_parsed = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(50_000)),
+    );
+    a_parsed.extend(parser.feed(&cost_turn(
+        command_a,
+        json!({model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}),
+    )));
+    let (_, tokens, window) = finished_fields(&a_parsed);
+    assert_eq!((tokens, window), (50_000, 1_000_000));
+
+    // Второй ход той же модели: настоящий корневой текст есть, замера нет.
+    parser.set_input_command(command_b);
+    let mut b_parsed = feed_all(&mut parser, &root_text_frames(model_a, "msg_a2", None));
+    b_parsed.extend(parser.feed(&cost_turn(
+        command_b,
+        json!({model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}),
+    )));
+    let (usage, tokens, window) = finished_fields(&b_parsed);
+    assert_eq!(
+        (tokens, window),
+        (0, 1_000_000),
+        "a missing measurement is not the previous turn's 50k again, but the known window stays"
+    );
+    assert_eq!(
+        model_usage_of(&usage, model_a).input_tokens,
+        0,
+        "the cumulative delta of the unchanged baseline is still zero"
+    );
+}
+
+#[test]
+fn switched_back_without_usage_does_not_resurrect_first_measurement() {
+    let model_a = "claude-opus-5-5";
+    let model_b = "claude-opus-5-6";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let command_c = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+    let mut parser = Parser::new();
+    parser.set_input_command(command_a);
+    let mut parsed = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(50_000)),
+    );
+    parsed.extend(parser.feed(&cost_turn(
+        command_a,
+        json!({model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}),
+    )));
+    assert_eq!(finished_fields(&parsed).1, 50_000);
+
+    parser.set_input_command(command_b);
+    let mut parsed = feed_all(&mut parser, &root_text_frames(model_b, "msg_b", None));
+    parsed.extend(parser.feed(&cost_turn(
+        command_b,
+        json!({
+            model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000)),
+            model_b: cumulative_entry(300, 30, 0.9, Some(200_000)),
+        }),
+    )));
+    assert_eq!(
+        (finished_fields(&parsed).1, finished_fields(&parsed).2),
+        (0, 200_000),
+        "the B turn without a measurement reports none of A's tokens"
+    );
+
+    parser.set_input_command(command_c);
+    let mut parsed = feed_all(&mut parser, &root_text_frames(model_a, "msg_a2", None));
+    parsed.extend(parser.feed(&cost_turn(
+        command_c,
+        json!({
+            model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000)),
+            model_b: cumulative_entry(300, 30, 0.9, Some(200_000)),
+        }),
+    )));
+    assert_eq!(
+        (finished_fields(&parsed).1, finished_fields(&parsed).2),
+        (0, 1_000_000),
+        "switching back to A does not resurrect the first turn's measurement"
+    );
+}
+
+#[test]
+fn synthetic_error_zero_usage_does_not_replace_valid_measurement() {
+    let model_a = "claude-opus-5-5";
+    let command = command_id();
+    let mut parser = Parser::new();
+    parser.set_input_command(command);
+    let _ = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(50_000)),
+    );
+    // Форма синтетического отказа из service_failure.jsonl: модель `<synthetic>`,
+    // явный usage нулями — это маркер отсутствия расхода, не замер модели.
+    let synthetic = parser.feed(
+        &json!({"type":"assistant","parent_tool_use_id":null,
+            "error":"server_error","is_api_error_message":true,"api_error_status":null,
+            "message":{"id":"syn","model":"<synthetic>","role":"assistant",
+                "content":[{"type":"text","text":"API Error: Connection refused"}],
+                "usage":{"input_tokens":0,"cache_read_input_tokens":0,
+                    "cache_creation_input_tokens":0,"output_tokens":0}}})
+        .to_string(),
+    );
+    assert!(
+        synthetic.iter().any(|p| matches!(
+            p,
+            Parsed::AssistantError { kind, .. } if kind == "server_error"
+        )),
+        "the synthetic error is still reported: {synthetic:?}"
+    );
+    let parsed = parser.feed(
+        &json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "api_error_status":500,"user_message_uuids":[command],
+            "modelUsage":{model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}})
+        .to_string(),
+    );
+    let (_, tokens, window) = finished_fields(&parsed);
+    assert_eq!(
+        (tokens, window),
+        (50_000, 1_000_000),
+        "the valid measurement survives the synthetic zero marker"
+    );
+}
+
+#[test]
+fn steer_during_turn_keeps_measurement_for_combined_final() {
+    let model_a = "claude-opus-5-5";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    parser.set_input_command(command_a);
+    let _ = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(50_000)),
+    );
+    // Владелец дописывает сообщение в идущий ход: замер хода общий, не сбрасывается.
+    parser.set_input_command(command_b);
+    let parsed = parser.feed(&cost_turn(
+        command_b,
+        json!({model_a: cumulative_entry(100, 10, 0.5, Some(1_000_000))}),
+    ));
+    let (_, tokens, window) = finished_fields(&parsed);
+    assert_eq!(
+        (tokens, window),
+        (50_000, 1_000_000),
+        "the combined final of a steered turn keeps its measurement"
+    );
+}
+
+#[test]
+fn adopted_wake_turn_keeps_measurement_when_message_is_written() {
+    let rows = fixtures::replay_fixture_rows("background_wake_2_1_326");
+    let mut parser = Parser::new();
+    let mut before = replay_rows(&mut parser, &rows[..rows.len() - 2]);
+    before.extend(
+        parser.feed(
+            &json!({"type":"stream_event","parent_tool_use_id":null,
+            "event":{"type":"message_start","message":{"id":"w","model":"m",
+                "usage":{"input_tokens":50_000}}}})
+            .to_string(),
+        ),
+    );
+    let first = *adopted(&before).last().expect("the wake turn is adopted");
+    let second = Uuid::now_v7();
+    parser.set_input_command(second);
+    let parsed = parser.feed(&merged_result(second));
+    assert_eq!(finished(&parsed), [first, second]);
+    let tokens: Vec<u64> = parsed
+        .iter()
+        .filter_map(|p| match p {
+            Parsed::Event(AdapterEvent::RunFinished { context_tokens, .. }) => {
+                Some(*context_tokens)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        [0, 50_000],
+        "the adopted run gets no measurement, the written message gets the turn's"
+    );
+}
+
+#[test]
+fn reset_process_drops_measurement_of_the_dead_turn() {
+    let model_a = "claude-opus-5-5";
+    let command_a = command_id();
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    parser.set_input_command(command_a);
+    let _ = feed_all(
+        &mut parser,
+        &root_text_frames(model_a, "msg_a", Some(50_000)),
+    );
+    // CLI перезапущен посреди хода: его замер новому процессу не принадлежит.
+    parser.reset_process();
+    parser.set_input_command(command_b);
+    let mut parsed = feed_all(&mut parser, &root_text_frames(model_a, "msg_a2", None));
+    parsed.extend(parser.feed(&cost_turn(
+        command_b,
+        json!({model_a: cumulative_entry(300, 30, 0.9, Some(1_000_000))}),
+    )));
+    let (_, tokens, window) = finished_fields(&parsed);
+    assert_eq!(
+        (tokens, window),
+        (0, 1_000_000),
+        "the dead process's measurement is not reported by the new turn"
+    );
+}
+
 #[test]
 fn duplicate_compact_boundary_is_dropped_by_frame_identity() {
     let mut parser = Parser::new();
