@@ -1488,10 +1488,40 @@ impl Supervisor {
         if !matches!(self.lifecycle, Lifecycle::Draining { .. }) {
             self.record(body)?;
             self.sj.flush()?;
+            if matches!(outcome, Outcome::Unconfirmed(_)) {
+                self.clear_stale_awaiting_phase()?;
+            }
         }
         self.send(up::Msg::DecisionOutcome(IpcOutcome {
             outcome: Some(outcome),
         }));
+        Ok(())
+    }
+
+    /// Неподтверждённое решение закрыло последний открытый запрос, а адаптер фазу
+    /// ожидания не покинул (Claude выходит из неё только по `Applied`) и молчит:
+    /// хаб по одной опубликованной фазе держит очередь и отказывает «Отправить
+    /// сейчас», хотя отвечать уже не на что. Публикуем `unknown` только когда
+    /// кэшированная фаза — ожидание и открытых запросов не осталось; уже
+    /// сообщённую адаптером работу не перекрываем. Запрос у адаптера не трогаем:
+    /// его по-прежнему снимает отказ в конце хода.
+    fn clear_stale_awaiting_phase(&mut self) -> Result<(), SupervisorError> {
+        let waiting = matches!(
+            self.last_phase.as_ref().map(|fact| fact.phase.as_str()),
+            Some("awaiting_permission" | "awaiting_answer")
+        );
+        if !waiting || self.sj.has_open_requests() {
+            return Ok(());
+        }
+        let changed = PhaseChanged {
+            execution_id: self.spec.execution_id.to_string(),
+            phase: snake(&Phase::Unknown),
+            tool_name: String::new(),
+            summary: String::new(),
+            retry: None,
+        };
+        self.last_phase = Some(changed.clone());
+        self.record(Body::PhaseChanged(changed))?;
         Ok(())
     }
 
