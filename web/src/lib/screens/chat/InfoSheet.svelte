@@ -7,6 +7,7 @@
 	import InstructionsEditor, { type InstructionFile } from '#lib/screens/presets/InstructionsEditor.svelte';
 	import type { RunInfo } from '#lib/stores/run.js';
 	import { summarizeRun } from './info';
+	import { contextDetails } from '#lib/timeline/compaction.js';
 	import ExportActions from './ExportActions.svelte';
 	import Sheet from '#lib/ui/Sheet.svelte';
 	import Button from '#lib/ui/Button.svelte';
@@ -299,7 +300,11 @@
 			{#if summary.context}
 				<div class="key-value">
 					<span>Контекст</span>
-					<strong>{formatThousands(summary.context.used)} из {formatThousands(summary.context.window)}</strong>
+					{#if summary.context.window !== null}
+						<strong>{formatThousands(summary.context.used)} из {formatThousands(summary.context.window)}</strong>
+					{:else}
+						<strong>{contextDetails(summary.context.used, null)}</strong>
+					{/if}
 				</div>
 			{/if}
 

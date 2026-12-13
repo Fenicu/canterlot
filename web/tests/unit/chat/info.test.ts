@@ -203,6 +203,39 @@ describe("summarizeRun", () => {
     expect(summarizeRun({ ...base } as RunInfo).speed).toEqual([]);
   });
 
+  test("run_context_hides_missing_or_nonpositive_usage", () => {
+    const base = {
+      run_id: "r",
+      input_id: "i",
+      started_at: "2026-10-26T22:12:00.000Z",
+      finished_at: "2026-10-26T22:12:03.000Z",
+      duration_ms: 3000,
+      parts: [],
+      usage: [],
+    } as unknown as RunInfo;
+    expect(summarizeRun({ ...base, context: null }).context).toBeNull();
+    expect(summarizeRun({ ...base }).context).toBeNull();
+    expect(summarizeRun({ ...base, context: { tokens: 0, window_tokens: 0 } }).context).toBeNull();
+    expect(summarizeRun({ ...base, context: { tokens: 0, window_tokens: 200000 } }).context).toBeNull();
+    expect(summarizeRun({ ...base, context: { tokens: -5, window_tokens: 200000 } }).context).toBeNull();
+  });
+
+  test("run_context_shows_only_used_tokens_when_window_is_unknown", () => {
+    const base = {
+      run_id: "r",
+      input_id: "i",
+      started_at: "2026-10-26T22:12:00.000Z",
+      finished_at: "2026-10-26T22:12:03.000Z",
+      duration_ms: 3000,
+      parts: [],
+      usage: [],
+    } as unknown as RunInfo;
+    expect(summarizeRun({ ...base, context: { tokens: 120000, window_tokens: null } }).context).toEqual({ used: 120000, window: null });
+    expect(summarizeRun({ ...base, context: { tokens: 120000, window_tokens: 0 } }).context).toEqual({ used: 120000, window: null });
+    expect(summarizeRun({ ...base, context: { tokens: 120000 } }).context).toEqual({ used: 120000, window: null });
+    expect(summarizeRun({ ...base, context: { tokens: 120000, window_tokens: -1 } }).context).toEqual({ used: 120000, window: null });
+  });
+
   test("run_info_names_the_price_per_model_and_its_source", () => {
     const base = { input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0 };
     const info: RunInfo = {
