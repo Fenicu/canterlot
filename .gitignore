@@ -6,6 +6,8 @@ node_modules/
 /.superpowers/
 # Результаты гейта в контейнере (scripts/gate-remote.sh, scripts/gate/runner-gate.sh)
 /.gate-out/
+# Результаты быстрого прогона ветки (scripts/gate/runner-fast.sh)
+/.fast-out/
 
 # PWA
 web/node_modules/

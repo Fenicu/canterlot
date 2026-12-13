@@ -6,6 +6,18 @@ set -euo pipefail
 export LC_ALL=C
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+# Окружение внешнего контейнерного прогона не должно протекать во вложенные
+# фикстуры: этот сьют гоняет локальный гейт под подменами, и утекшая метка
+# контейнера (CANTERLOT_GATE_CONTAINER) или аренды подавила бы шаги, которые
+# случай ожидает включёнными (например, сборку выпуска за fake docker), а
+# утекшая CANTERLOT_NO_LEASE — проверки классификации аренды. Утекший
+# CANTERLOT_GATE_TMPDIR (контейнер ставит его в /tmp намеренно) заменил бы
+# выбор каталога в памяти, который проверяет отдельный случай ниже. Метки и
+# значения ставит только явное окружение конкретного случая ниже.
+unset CANTERLOT_GATE_CONTAINER CANTERLOT_FAST_CONTAINER CANTERLOT_NO_LEASE \
+    CANTERLOT_LEASE_HELD CANTERLOT_LEASE_BUDGET CANTERLOT_GATE_TMPDIR
+
 gate=scripts/gate-remote.sh
 # Литеральный путь: тест удаляет только свой каталог и только с меткой.
 tmp=/tmp/canterlot-gate-test
@@ -1507,13 +1519,34 @@ done
 # gate-remote.sh --local: рабочая копия — связанный worktree этого репозитория, и
 # контейнеру нужен общий каталог git по его собственному пути (иначе in-container.sh не
 # сверит HEAD). Docker подменён, рабочая копия убирается скриптом сама.
+# Случай гоняется всегда, в том числе в быстром контейнере, где общий каталог
+# настоящей копии смонтирован только на чтение: вместо записи в него — своя
+# синтетическая копия репозитория под временным каталогом теста с настоящим
+# gate-remote.sh и его входами, а общий каталог берётся из неё.
+gr_repo="$tmp/gr-fixture"
+mkdir -p "$gr_repo/scripts/gate" "$gr_repo/docker/gate"
+cp scripts/gate-remote.sh "$gr_repo/scripts/gate-remote.sh"
+cp scripts/gate/in-container.sh "$gr_repo/scripts/gate/in-container.sh"
+cp docker/gate/Dockerfile "$gr_repo/docker/gate/Dockerfile"
+cp rust-toolchain.toml "$gr_repo/rust-toolchain.toml"
+printf 'fixture\n' >"$gr_repo/tracked"
+(
+    cd "$gr_repo"
+    git init -q
+    git config user.email gate@example.invalid
+    git config user.name gate
+    git config commit.gpgsign false
+    git add .
+    git commit -qm fixture
+)
+gr_common=$(git -C "$gr_repo" rev-parse --path-format=absolute --git-common-dir)
 : >"$FAKE_DOCKER_CALLS"
 export FAKE_DOCKER_WRITE=1
 run 0 env CANTERLOT_DOCKER="$fake_docker" CANTERLOT_GATE_OUT="$tmp/gr-out" CANTERLOT_GATE_CACHE="$tmp/gr-cache" \
-    bash "$gate" HEAD --local
+    bash "$gr_repo/scripts/gate-remote.sh" HEAD --local
 unset FAKE_DOCKER_WRITE
 run_line=$(grep '^run ' "$FAKE_DOCKER_CALLS") || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'gate-remote --local: нет docker run'; }
-common=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
+common=$gr_common
 src_host=$(sed -n 's/.* -v \([^ ]*\):\/src .*/\1/p' <<<"$run_line")
 [[ "$src_host" == "$common"/canterlot-gate/src-* ]] || fail "gate-remote --local: рабочая копия не там: $src_host"
 grep -qF -- " -v $common:$common:ro " <<<"$run_line" || fail "gate-remote --local: общий каталог git не смонтирован только на чтение: $run_line"
@@ -1521,13 +1554,353 @@ grep -qF -- ' -e CANTERLOT_GATE_CONTAINER=1 ' <<<"$run_line" || fail "gate-remot
 grep -qE '^tmpfs /tmp:exec,size=[0-9]+[kmg]$' "$FAKE_DOCKER_CALLS" \
     || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'gate-remote --local: /tmp не tmpfs с exec и размером'; }
 if grep -q '^tmp ' "$FAKE_DOCKER_CALLS"; then fail 'gate-remote --local: на /tmp смонтирован каталог хоста'; fi
+[[ ! -e "$src_host" ]] || fail 'gate-remote --local: рабочая копия после прогона не убрана'
 
 # Каждый локальный гейт этого файла убрал свой каталог в памяти.
 [[ -z "$(ls -A "$shm")" ]] || { ls -la "$shm" >&2; fail "в корне каталогов в памяти остались каталоги гейтов"; }
 
+# --- быстрый прогон ветки: scripts/gate/fast-job.sh и runner-fast.sh ---
+# Синтетические git-репозитории во временном каталоге и fake docker: настоящих
+# машин, сети и контейнера нет. Seed с тремя коммитами: base, head (обычный файл),
+# dockerhead (файл в docker/compose/web).
+fast_uuid='00000000-0000-4000-8000-0000000000bb'
+fast_uuid2='00000000-0000-4000-8000-0000000000cc'
+new_fast_seed() {
+    local dir=$1
+    mkdir -p "$dir/scripts/gate" "$dir/scripts/deploy" "$dir/docker/gate" \
+        "$dir/docker/compose/web" "$dir/crates/widget"
+    cp scripts/gate/fast-job.sh scripts/gate/runner-fast.sh scripts/gate/in-container.sh \
+        "$dir/scripts/gate/"
+    cp scripts/deploy/changed.sh scripts/deploy/traps.sh "$dir/scripts/deploy/"
+    printf 'FROM scratch\n' >"$dir/docker/gate/Dockerfile"
+    printf '[toolchain]\nchannel = "1.99.1"\n' >"$dir/rust-toolchain.toml"
+    printf '.fast-out/\n.gate-out/\ntarget/\n' >"$dir/.gitignore"
+    printf 'widget one\n' >"$dir/crates/widget/lib.rs"
+    (
+        cd "$dir"
+        git init -q
+        git config user.email gate@example.invalid
+        git config user.name gate
+        git config commit.gpgsign false
+        git add .
+        git commit -qm base
+        printf 'widget two\n' >crates/widget/lib.rs
+        git add .
+        git commit -qm head
+        printf 'web image fixture\n' >docker/compose/web/fixture.txt
+        git add .
+        git commit -qm dockerhead
+    )
+    fseed_dir=$dir
+    fbase_sha=$(git -C "$dir" rev-parse HEAD~2)
+    fhead_sha=$(git -C "$dir" rev-parse HEAD~1)
+    fdocker_sha=$(git -C "$dir" rev-parse HEAD)
+}
+
+# fast-job.sh: минимальный JSON задачи, без env и labels, rev ровно HEAD,
+# база — merge-base, а не ссылка; грязное дерево, пустой diff, чужая база и
+# Docker-diff задачу не дают.
+fr="$tmp/fast-repo"
+new_fast_seed "$fr"
+git -C "$fr" checkout -q "$fhead_sha"
+run 0 bash "$fr/scripts/gate/fast-job.sh" "$fbase_sha"
+python3 - "$fr" "$fhead_sha" "$fbase_sha" "$out" <<'PY' || fail 'fast-job: неверный JSON задачи'
+import json, os, sys
+repo, head, base, path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+doc = json.load(open(path))
+assert set(doc) == {"machine", "placement", "lease", "source", "outputs",
+                    "shell", "timeout_minutes", "wait_seconds"}, doc
+assert doc["machine"] == "auto"
+assert doc["placement"] == ["runner", "local"]
+assert doc["lease"] == "gate"
+assert doc["source"] == {"repo": os.path.realpath(repo), "rev": head}, doc["source"]
+assert doc["outputs"] == [".fast-out"]
+assert doc["shell"] == f"scripts/gate/runner-fast.sh {head} {base}"
+assert doc["wait_seconds"] == 0 and doc["timeout_minutes"] >= 120
+PY
+: >"$fr/stray"
+run 1 bash "$fr/scripts/gate/fast-job.sh" "$fbase_sha"
+if grep -q '"machine"' "$out"; then cat "$out" >&2; fail 'fast-job: грязное дерево дало JSON'; fi
+rm -f "$fr/stray"
+run 1 bash "$fr/scripts/gate/fast-job.sh" "$fhead_sha"
+run 1 bash "$fr/scripts/gate/fast-job.sh" nosuchref
+run 2 bash "$fr/scripts/gate/fast-job.sh"
+git -C "$fr" checkout -q --orphan other
+git -C "$fr" commit -q --allow-empty -m orphan
+fr_orphan=$(git -C "$fr" rev-parse HEAD)
+git -C "$fr" checkout -q "$fhead_sha"
+run 1 bash "$fr/scripts/gate/fast-job.sh" "$fr_orphan"
+grep -q 'merge-base\|предк\|баз' "$out" || { cat "$out" >&2; fail 'fast-job: нет отказа для базы без общего предка'; }
+git -C "$fr" checkout -q "$fdocker_sha"
+run 1 bash "$fr/scripts/gate/fast-job.sh" "$fbase_sha"
+grep -q 'Docker' "$out" || { cat "$out" >&2; fail 'fast-job: нет отказа для Docker-diff'; }
+grep -q 'scripts/check.sh' "$out" || { cat "$out" >&2; fail 'fast-job: нет направления на локальную проверку'; }
+git -C "$fr" checkout -q "$fhead_sha"
+
+# Связанный worktree живёт в другом месте: source.repo — основная копия.
+flink="$tmp/fast-linked"
+git -C "$fr" worktree add -q --detach "$flink" "$fhead_sha"
+run 0 bash "$flink/scripts/gate/fast-job.sh" "$fbase_sha"
+python3 - "$fr" "$flink" "$out" <<'PY' || fail 'fast-job из worktree: source.repo не основная копия'
+import json, os, sys
+primary, linked, path = sys.argv[1], sys.argv[2], sys.argv[3]
+repo = json.load(open(path))["source"]["repo"]
+assert repo == os.path.realpath(primary), repo
+assert repo != os.path.realpath(linked)
+PY
+git -C "$fr" worktree remove --force "$flink"
+
+# status.showUntrackedFiles=no у пользователя не должен прятать неотслеживаемое:
+# fast-job передаёт --untracked-files=all явно.
+git -C "$fr" config status.showUntrackedFiles no
+mkdir -p "$fr/straydir"
+: >"$fr/straydir/file"
+run 1 bash "$fr/scripts/gate/fast-job.sh" "$fbase_sha"
+git -C "$fr" config --unset status.showUntrackedFiles
+rm -rf "$fr/straydir"
+
+# runner-fast.sh в рабочей копии задачи раннера (<корень>/jobs/<домен>/<задача>).
+froot="$tmp/fast-runner"
+new_fast_seed "$froot/seed"
+mkdir -p "$froot/repos/personal" "$froot/jobs/personal"
+git clone -q --bare "$fseed_dir" "$froot/repos/personal/key.git"
+git -C "$froot/repos/personal/key.git" worktree add -q --detach \
+    "$froot/jobs/personal/$fast_uuid" "$fhead_sha"
+fwt="$froot/jobs/personal/$fast_uuid"
+: >"$froot/worker.toml"
+fast_env=(env CANTERLOT_DOCKER="$fake_docker")
+fast_runner="$fwt/scripts/gate/runner-fast.sh"
+
+: >"$FAKE_DOCKER_CALLS"
+run 1 "${rg_env[@]}" bash "$fast_runner" "$fhead_sha" "$fbase_sha"
+grep -q 'result.txt' "$out" || { cat "$out" >&2; fail 'runner-fast: код 0 без результата не отклонён'; }
+
+export FAKE_DOCKER_FAST_WRITE=1
+run 0 "${fast_env[@]}" CANTERLOT_RUNNER_NAME=runner-a bash "$fast_runner" "$fhead_sha" "$fbase_sha"
+run_line=$(grep '^create ' "$FAKE_DOCKER_CALLS") || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-fast: нет docker create'; }
+grep -q -- "--name canterlot-fast-${fhead_sha:0:12}-[0-9a-f]\{8\} " <<<"$run_line" \
+    || fail "runner-fast: нет имени canterlot-fast-<sha12>-<случайное>: $run_line"
+for cache in cargo target npm; do
+    grep -qF -- "-v $froot/cache-fast/personal/key/$cache:" <<<"$run_line" \
+        || fail "runner-fast: кэш $cache не в отдельном fast-каталоге: $run_line"
+done
+if grep -qF -- "-v $froot/cache/" <<<"$run_line"; then fail 'runner-fast: fast-прогон пишет в кэш полного гейта'; fi
+assert_git_mounted "$run_line" "$fwt" 'runner-fast'
+grep -qF -- "-v $fwt/.fast-out:/out" <<<"$run_line" || fail 'runner-fast: результат не в .fast-out'
+grep -qF -- "-v $fwt/scripts/gate/in-container.sh:/build/in-container.sh:ro" <<<"$run_line" \
+    || fail 'runner-fast: in-container.sh не из этой рабочей копии'
+grep -qF -- ' -e CANTERLOT_FAST_CONTAINER=1 ' <<<"$run_line" || fail 'runner-fast: нет метки CANTERLOT_FAST_CONTAINER'
+if grep -q -- '--network host' <<<"$run_line"; then fail 'runner-fast: контейнер получил сеть хоста'; fi
+if grep -qE -- '(^| )-e [A-Za-z_]*PROXY=' <<<"$run_line"; then fail 'runner-fast: контейнер получил переменные прокси'; fi
+grep -qE -- "bash /build/in-container.sh --src /src --out /out --sha ${fhead_sha:0:12} --fast --base $fbase_sha --head $fhead_sha" <<<"$run_line" \
+    || fail "runner-fast: не та команда в контейнере: $run_line"
+grep -qx "head=$fhead_sha" "$fwt/.fast-out/result.txt" || fail 'runner-fast: в result.txt нет полного head'
+grep -qx "base=$fbase_sha" "$fwt/.fast-out/result.txt" || fail 'runner-fast: в result.txt нет полного base'
+grep -qx 'exit=0' "$fwt/.fast-out/result.txt" || fail 'runner-fast: в result.txt нет exit=0'
+grep -q 'fake fast check log' "$fwt/.fast-out/check.log" || fail 'runner-fast: нет check.log в .fast-out'
+[[ ! -e "$fwt/.gate-out" ]] || fail 'runner-fast создал .gate-out'
+if find "$fwt" -name '*.ok' -print | grep -q .; then fail 'runner-fast создал аттестацию .ok'; fi
+
+# Остаток .fast-out от прежнего прогона: отказ до docker; после уборки — снова успех на тёплом кэше.
+: >"$FAKE_DOCKER_CALLS"
+run 1 "${fast_env[@]}" bash "$fast_runner" "$fhead_sha" "$fbase_sha"
+grep -q 'не пуст' "$out" || { cat "$out" >&2; fail 'runner-fast: непустой .fast-out не отклонён'; }
+[[ ! -s "$FAKE_DOCKER_CALLS" ]] || fail 'runner-fast: docker вызван при непустом .fast-out'
+rm -rf "$fwt/.fast-out"
+run 0 "${fast_env[@]}" bash "$fast_runner" "$fhead_sha" "$fbase_sha"
+[[ -d "$froot/cache-fast/personal/key/target" ]] || fail 'runner-fast: тёплый fast-кэш потерян'
+
+# Отказы аргументов и дерева — до docker.
+rm -rf "$fwt/.fast-out"
+: >"$FAKE_DOCKER_CALLS"
+run 1 "${fast_env[@]}" bash "$fast_runner" 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' "$fbase_sha"
+run 1 "${fast_env[@]}" bash "$fast_runner" "$fhead_sha" "$fhead_sha"
+run 1 "${fast_env[@]}" bash "$fast_runner" not-a-sha "$fbase_sha"
+run 2 "${fast_env[@]}" bash "$fast_runner" "$fhead_sha"
+: >"$fwt/stray"
+run 1 "${fast_env[@]}" bash "$fast_runner" "$fhead_sha" "$fbase_sha"
+grep -q 'грязн' "$out" || { cat "$out" >&2; fail 'runner-fast: нет отказа для грязного дерева'; }
+rm -f "$fwt/stray"
+[[ ! -s "$FAKE_DOCKER_CALLS" ]] || fail 'runner-fast: docker вызван при отказе предусловий'
+
+# Docker-diff отклоняется раннером до docker, с направлением на локальную проверку.
+git -C "$froot/repos/personal/key.git" worktree add -q --detach \
+    "$froot/jobs/personal/$fast_uuid2" "$fdocker_sha"
+fdwt="$froot/jobs/personal/$fast_uuid2"
+: >"$FAKE_DOCKER_CALLS"
+run 1 "${fast_env[@]}" bash "$fdwt/scripts/gate/runner-fast.sh" "$fdocker_sha" "$fbase_sha"
+grep -q 'Docker' "$out" || { cat "$out" >&2; fail 'runner-fast: нет отказа для Docker-diff'; }
+grep -q 'scripts/check.sh' "$out" || { cat "$out" >&2; fail 'runner-fast: нет направления на локальную проверку'; }
+[[ ! -s "$FAKE_DOCKER_CALLS" ]] || fail 'runner-fast: docker вызван для Docker-diff'
+[[ ! -e "$fdwt/.fast-out/result.txt" && ! -e "$fdwt/.gate-out" ]] || fail 'runner-fast: Docker-diff оставил результат'
+git -C "$froot/repos/personal/key.git" worktree remove --force "$fdwt"
+
+# Символическая ссылка в fast-кэше отклоняется до docker.
+rm -rf "$froot/cache-fast/personal/key/cargo"
+ln -s "$tmp" "$froot/cache-fast/personal/key/cargo"
+run 1 "${fast_env[@]}" bash "$fast_runner" "$fhead_sha" "$fbase_sha"
+grep -q 'ссыл' "$out" || { cat "$out" >&2; fail 'runner-fast: ссылка в кэше не отклонена'; }
+[[ ! -s "$FAKE_DOCKER_CALLS" ]] || fail 'runner-fast: docker вызван при ссылке в кэше'
+rm "$froot/cache-fast/personal/key/cargo"
+mkdir -p "$froot/cache-fast/personal/key/cargo"
+
+# Промежуточная ссылка в пути кэша отклоняется до mkdir: каталоги в canary не создаются.
+rm -rf "$froot/cache-fast"
+mkdir -p "$tmp/fast-canary"
+ln -s "$tmp/fast-canary" "$froot/cache-fast"
+: >"$FAKE_DOCKER_CALLS"
+run 1 "${fast_env[@]}" bash "$fast_runner" "$fhead_sha" "$fbase_sha"
+grep -q 'fast-кэша' "$out" || { cat "$out" >&2; fail 'runner-fast: промежуточная ссылка кэша не отклонена'; }
+[[ -z "$(ls -A "$tmp/fast-canary")" ]] || { ls -la "$tmp/fast-canary" >&2; fail 'runner-fast: mkdir ушёл через ссылку в canary'; }
+[[ ! -s "$FAKE_DOCKER_CALLS" ]] || fail 'runner-fast: docker вызван при промежуточной ссылке кэша'
+rm "$froot/cache-fast"
+
+# Провал проверки проходит кодом наружу и записан в result.txt; пустой результат при коде 0 — провал.
+run 3 "${fast_env[@]}" FAKE_DOCKER_RUN_RC=3 bash "$fast_runner" "$fhead_sha" "$fbase_sha"
+grep -qx 'exit=3' "$fwt/.fast-out/result.txt" || fail 'runner-fast: exit=3 не записан в result.txt'
+if find "$fwt" -name '*.ok' -print | grep -q .; then fail 'runner-fast: провал создал аттестацию'; fi
+rm -rf "$fwt/.fast-out"
+run 1 env -u FAKE_DOCKER_FAST_WRITE -u FAKE_DOCKER_WRITE "${rg_env[@]}" bash "$fast_runner" "$fhead_sha" "$fbase_sha"
+grep -q 'result.txt' "$out" || { cat "$out" >&2; fail 'runner-fast: нет отказа без результата при коде 0'; }
+
+# result.txt ссылкой наружу — отказ до чтения и append: canary не тронут.
+rm -rf "$fwt/.fast-out"
+flink_target="$tmp/fast-link-target"
+run 1 "${fast_env[@]}" FAKE_DOCKER_FAST_WRITE=1 FAKE_DOCKER_FAST_LINK=1 \
+    FAKE_DOCKER_LINK_TARGET="$flink_target" bash "$fast_runner" "$fhead_sha" "$fbase_sha"
+grep -q 'result.txt' "$out" || { cat "$out" >&2; fail 'runner-fast: ссылка result.txt не отклонена'; }
+grep -qx 'canary' "$flink_target" || { cat "$flink_target" >&2; fail 'runner-fast: append ушёл по ссылке из .fast-out'; }
+
+# Дубль поля в result.txt — отказ, а не первое попавшееся значение.
+rm -rf "$fwt/.fast-out"
+run 1 "${fast_env[@]}" FAKE_DOCKER_FAST_WRITE=1 FAKE_DOCKER_FAST_DUP=1 \
+    bash "$fast_runner" "$fhead_sha" "$fbase_sha"
+grep -q 'ровно один' "$out" || { cat "$out" >&2; fail 'runner-fast: дубль поля head не отклонён'; }
+unset FAKE_DOCKER_FAST_WRITE
+
+# Рабочая копия носителя (<родитель>/.canterlot-jobs/<репозиторий>/<задача-с-попыткой>):
+# кэш — fast-cache рядом с задачами этого репозитория, а не внутри чужой копии.
+croot="$tmp/fast-carrier"
+cprimary="$croot/myrepo"
+git clone -q "$fseed_dir" "$cprimary"
+git -C "$cprimary" checkout -q "$fhead_sha"
+mkdir -p "$croot/.canterlot-jobs/myrepo"
+cwt="$croot/.canterlot-jobs/myrepo/${fast_uuid2}-2"
+git -C "$cprimary" worktree add -q --detach "$cwt" "$fhead_sha"
+: >"$FAKE_DOCKER_CALLS"
+run 0 "${fast_env[@]}" FAKE_DOCKER_FAST_WRITE=1 bash "$cwt/scripts/gate/runner-fast.sh" "$fhead_sha" "$fbase_sha"
+run_line=$(grep '^create ' "$FAKE_DOCKER_CALLS") || fail 'runner-fast (носитель): нет docker create'
+grep -qF -- "-v $croot/.canterlot-jobs/myrepo/fast-cache/target:/src/target" <<<"$run_line" \
+    || fail "runner-fast (носитель): кэш не в fast-cache репозитория: $run_line"
+assert_git_mounted "$run_line" "$cwt" 'runner-fast (носитель)'
+grep -qx 'exit=0' "$cwt/.fast-out/result.txt" || fail 'runner-fast (носитель): нет exit=0 в result.txt'
+[[ ! -e "$cwt/.gate-out" ]] || fail 'runner-fast (носитель): создан .gate-out'
+
+# Неизвестное расположение рабочей копии отклоняется до docker.
+mkdir -p "$tmp/fast-unknown"
+cp -a "$cwt" "$tmp/fast-unknown/$fast_uuid"
+: >"$FAKE_DOCKER_CALLS"
+run 1 "${fast_env[@]}" bash "$tmp/fast-unknown/$fast_uuid/scripts/gate/runner-fast.sh" "$fhead_sha" "$fbase_sha"
+grep -q 'jobs' "$out" || { cat "$out" >&2; fail 'runner-fast: нет отказа для неизвестного расположения'; }
+[[ ! -s "$FAKE_DOCKER_CALLS" ]] || fail 'runner-fast: docker вызван для неизвестного расположения'
+
+# TERM убирает ровно свой контейнер по имени и выходит с 143.
+rm -rf "$fwt/.fast-out"
+: >"$FAKE_DOCKER_CALLS"
+fpid="$tmp/fast-docker.pid"
+rm -f "$fpid"
+"${rg_env[@]}" FAKE_DOCKER_PIDFILE="$fpid" bash "$fwt/scripts/gate/runner-fast.sh" "$fhead_sha" "$fbase_sha" \
+    >"$out" 2>&1 &
+frun_pid=$!
+for _ in $(seq 1 100); do
+    [[ -s "$fpid" ]] && break
+    sleep 0.1
+done
+[[ -s "$fpid" ]] || { cat "$out" >&2; fail 'runner-fast TERM: контейнер не стартовал'; }
+kill -TERM "$frun_pid"
+frc=0
+wait "$frun_pid" || frc=$?
+[[ "$frc" == 143 ]] || { cat "$out" >&2; fail "runner-fast TERM: код $frc, а не 143"; }
+fname=$(sed -n 's/^create .*--name \(canterlot-fast-[0-9a-f]*-[0-9a-f]*\) .*/\1/p' "$FAKE_DOCKER_CALLS")
+[[ -n "$fname" ]] || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-fast TERM: не нашли имя контейнера'; }
+grep -qx "rm -f $fname" "$FAKE_DOCKER_CALLS" || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-fast TERM: контейнер не убран по имени'; }
+[[ ! -e "$fwt/.gate-out" ]] || fail 'runner-fast TERM: создан .gate-out'
+
+# in-container.sh --fast: без --head — usage, битая база и чужой полный HEAD — отказ до шагов.
+mkdir -p "$tmp/fast-out-empty"
+run 2 bash scripts/gate/in-container.sh --src "$fwt" --out "$tmp/fast-out-empty" \
+    --sha "${fhead_sha:0:12}" --fast --base "$fbase_sha"
+run 1 bash scripts/gate/in-container.sh --src "$fwt" --out "$tmp/fast-out-empty" \
+    --sha "${fhead_sha:0:12}" --fast --base not-a-sha --head "$fhead_sha"
+grep -q 'base' "$out" || { cat "$out" >&2; fail 'in-container --fast: нет отказа для битой базы'; }
+run 1 env CANTERLOT_GATE_CONTAINER=1 bash scripts/gate/in-container.sh --src "$fwt" \
+    --out "$tmp/fast-out-empty" --sha "${fhead_sha:0:12}" --fast --base "$fbase_sha" \
+    --head 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'
+grep -q 'HEAD' "$out" || { cat "$out" >&2; fail 'in-container --fast: нет отказа для чужого HEAD'; }
+
+# Битый индекс: git status падает, и пустой вывод упавшей команды чистотой не считается.
+mkdir -p "$tmp/fast-out-empty2"
+fwt_index=$(git -C "$fwt" rev-parse --path-format=absolute --git-path index)
+cp "$fwt_index" "$tmp/fast-index.bak"
+printf 'garbage' >"$fwt_index"
+run 1 env CANTERLOT_GATE_CONTAINER=1 bash scripts/gate/in-container.sh --src "$fwt" \
+    --out "$tmp/fast-out-empty2" --sha "${fhead_sha:0:12}" --fast --base "$fbase_sha" \
+    --head "$fhead_sha"
+cp "$tmp/fast-index.bak" "$fwt_index"
+grep -q 'git status' "$out" || { cat "$out" >&2; fail 'in-container --fast: упавший git status принят за чистоту'; }
+
+# Прямой локальный check.sh --fast сохраняет одобренную семантику: Docker-diff
+# без демона маршрутный отказ не получает (шаги честно сообщат skip сами),
+# отказ живёт только в fast-job/runner/in-container --fast. А вот ошибка
+# вычисления diff у помощника — код 2, не разрешение.
+ck="$tmp/check-repo"
+mkdir -p "$ck/scripts/deploy" "$ck/fakehome/.cargo"
+cp scripts/check.sh scripts/lease.sh "$ck/scripts/"
+cp scripts/deploy/changed.sh "$ck/scripts/deploy/"
+: >"$ck/fakehome/.cargo/env"
+printf 'one\n' >"$ck/tracked"
+(
+    cd "$ck"
+    git init -q
+    git config user.email gate@example.invalid
+    git config user.name gate
+    git config commit.gpgsign false
+    git add .
+    git commit -qm base
+    mkdir -p docker/compose/web
+    printf 'fixture\n' >docker/compose/web/fixture.txt
+    git add .
+    git commit -qm dockerhead
+)
+ck_base=$(git -C "$ck" rev-parse HEAD^)
+env CANTERLOT_NO_LEASE=1 CANTERLOT_GATE_CONTAINER=1 HOME="$ck/fakehome" \
+    bash "$ck/scripts/check.sh" --fast --base "$ck_base" >"$out" 2>&1 || true
+grep -q 'режим: fast' "$out" || { cat "$out" >&2; fail 'check.sh --fast: прямой запуск не дошёл до селектора diff'; }
+if grep -q 'настоящего Docker' "$out"; then cat "$out" >&2; fail 'check.sh --fast: прямой локальный запуск получил маршрутный Docker-отказ'; fi
+docker_rc=0
+# shellcheck disable=SC1091 # путь задаётся синтетической копией
+(cd "$ck" && source scripts/deploy/changed.sh && fast_docker_changed "$ck_base") || docker_rc=$?
+[[ "$docker_rc" == 0 ]] || fail "fast_docker_changed: Docker-diff не распознан (код $docker_rc)"
+docker_rc=0
+# shellcheck disable=SC1091 # путь задаётся синтетической копией
+(cd "$ck" && source scripts/deploy/changed.sh && fast_docker_changed 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef') || docker_rc=$?
+[[ "$docker_rc" == 2 ]] || fail "fast_docker_changed: ошибка diff не дала код 2 (код $docker_rc)"
+git -C "$ck" reset -q --hard HEAD^
+printf 'two\n' >"$ck/tracked"
+git -C "$ck" add tracked
+git -C "$ck" commit -qm regular
+docker_rc=0
+# shellcheck disable=SC1091 # путь задаётся синтетической копией
+(cd "$ck" && source scripts/deploy/changed.sh && fast_docker_changed "$ck_base") || docker_rc=$?
+[[ "$docker_rc" == 1 ]] || fail "fast_docker_changed: обычный diff не чист (код $docker_rc)"
+env CANTERLOT_NO_LEASE=1 CANTERLOT_GATE_CONTAINER=1 HOME="$ck/fakehome" \
+    bash "$ck/scripts/check.sh" --fast --base "$ck_base" >"$out" 2>&1 || true
+if grep -q 'настоящего Docker' "$out"; then cat "$out" >&2; fail 'check.sh --fast: обычный diff отклонён как Docker'; fi
+
 if command -v shellcheck >/dev/null 2>&1; then
     shellcheck scripts/gate.sh scripts/gate-coverage.sh scripts/gate-remote.sh \
         scripts/gate/in-container.sh scripts/gate/runner-gate.sh scripts/gate/test.sh \
+        scripts/gate/fast-job.sh scripts/gate/runner-fast.sh \
         scripts/gate/fake-check-web.sh scripts/gate/fake-worker scripts/gate/fake-docker \
         || fail "shellcheck"
 fi

@@ -98,6 +98,39 @@ release_build_needed() {
     release_lock_changed "$base"
 }
 
+# Пути, чьи быстрые проверки в scripts/check.sh нуждаются в настоящем Docker
+# (тест caddy образа web, `docker compose config`, сборка слоёв из scratch):
+# без него они молча пропускаются, поэтому diff по ним быстрый прогон в
+# контейнере не засчитывает, а направляет на локальную проверку с Docker.
+fast_docker_path() {
+    case "$1" in
+        docker/compose/* | scripts/compose/* | scripts/compose-e2e/* | cli/* | \
+            scripts/install-tools.sh | crates/canterlot-ctl/src/render.rs | \
+            crates/canterlot-ctl/tests/golden/*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# 0 — diff от BASE (плюс неотслеживаемое) затрагивает пути выше; 1 — не затрагивает;
+# 2 — diff вычислить не удалось. Вызывающий в быстром маршруте код 2 обязан
+# трактовать отказом, а не разрешением: тихая ошибка git не должна давать зелёный.
+fast_docker_changed() {
+    local base=${1:-} path paths diff_paths untracked
+    [[ -n "$base" ]] || return 2
+    # По отдельности и с проверкой каждого: группа { diff; ls-files; } прячет
+    # код diff за успешным ls-files, и битая база выглядела бы чистым diff.
+    diff_paths=$(git diff --name-only "$base") || return 2
+    untracked=$(git ls-files --others --exclude-standard) || return 2
+    paths=$(printf '%s\n%s\n' "$diff_paths" "$untracked" | sort -u)
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        fast_docker_path "$path" && return 0
+    done <<<"$paths"
+    return 1
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     if deploy_tests_needed "$@"; then
         echo run
