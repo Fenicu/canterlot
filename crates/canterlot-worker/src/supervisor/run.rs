@@ -28,10 +28,9 @@ use canterlot_proto::{
             InputAccepted, InputCancelLost, InputCancelWon, InputDispatchDeferred, InputRejected,
             InputTransmissionStarted, InputWithdrawn, InterruptState, InterruptStatus,
             JournalClosed, JournalOpened, PhaseChanged, PromptSuggested, RequestClosed,
-            RequestOpened, RequestSessionCatalog, RunFinished, SessionCatalogEntry,
-            SessionCatalogEntryKind, SessionCatalogReply, SessionCatalogStatus, SessionStuck,
-            TodoItem as ProtoTodoItem, TodoStatus as ProtoTodoStatus, TodoUpdated, content_block,
-            record_body::Body,
+            RequestOpened, RequestSessionCatalog, RunFinished, SessionCatalogEntryKind,
+            SessionCatalogReply, SessionCatalogStatus, SessionStuck, TodoItem as ProtoTodoItem,
+            TodoStatus as ProtoTodoStatus, TodoUpdated, content_block, record_body::Body,
         },
     },
 };
@@ -4698,6 +4697,8 @@ fn share_refusal(reason: &str) -> (&'static str, String) {
 
 #[cfg(test)]
 mod tests {
+    use canterlot_proto::worker::v1::SessionCatalogEntry;
+
     use super::*;
 
     async fn start_text_block(supervisor: &mut Supervisor) -> Uuid {
