@@ -1153,6 +1153,7 @@ mod tests {
             "marker": DECISION_MARKER,
             "nonce": NONCE,
             "generation": 3,
+            "runtime": "runtime-1",
             "dialogId": "dialog-1",
             "toolCallId": "call_1",
             "allowed": true,

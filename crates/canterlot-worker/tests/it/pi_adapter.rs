@@ -511,6 +511,37 @@ fn prompt_step(runtime: &str, seq: u64, dialog_id: &str, answer: bool, stale: bo
                "title": "canterlot.permission:0123456789abcdef0123456789abcdef",
                "message": message}),
     ];
+    if stale {
+        let old = gate_notice_message("call_1", "runtime-test", "dialog-1");
+        frames.push(json!({"type": "extension_ui_request", "id": "old-runtime",
+               "method": "setStatus", "statusKey": "canterlot-runtime",
+               "statusText": "runtime-test:1"}));
+        frames.push(json!({"type": "extension_ui_request", "id": "old-note",
+               "method": "notify", "message": old, "notifyType": "info"}));
+        frames.push(json!({"type": "extension_ui_request", "id": "old-ack",
+               "method": "notify",
+               "message": json!({
+                   "marker": "canterlot.decision",
+                   "nonce": "0123456789abcdef0123456789abcdef",
+                   "generation": 1,
+                   "runtime": "runtime-test",
+                   "dialogId": "dialog-1",
+                   "toolCallId": "call_1",
+                   "allowed": false,
+               }).to_string(),
+               "notifyType": "info"}));
+        frames.push(json!({"type": "extension_ui_request", "id": "old-todo",
+               "method": "notify",
+               "message": json!({
+                   "marker": "canterlot.todo",
+                   "nonce": "0123456789abcdef0123456789abcdef",
+                   "runtime": "runtime-test",
+                   "toolName": "todo_write",
+                   "toolCallId": "call_1",
+                   "items": [{"content": "STALE", "status": "pending"}],
+               }).to_string(),
+               "notifyType": "info"}));
+    }
     if !answer {
         frames.push(json!({"type": "agent_settled", "aborted": false}));
     }
@@ -816,6 +847,80 @@ async fn todo_write_full_snapshot_gives_one_update_in_the_main_lane() {
     assert_eq!(items[1].status, TodoStatus::InProgress);
     assert_eq!(items[2].status, TodoStatus::Cancelled);
     assert_eq!(items[3].status, TodoStatus::Pending);
+    bench.close().await;
+}
+
+// Неподтверждённая отрицательная квитанция с тем же id вызова не должна
+// помечать новый вызов отказанным до проверки гейта: иначе доверенный
+// todo_write теряет список, хотя вызов успешен.
+#[tokio::test]
+async fn an_unmatched_negative_ack_does_not_suppress_a_trusted_todo() {
+    let stale = json!({
+        "type": "extension_ui_request",
+        "id": "stale-ack",
+        "method": "notify",
+        "message": json!({
+            "marker": "canterlot.decision",
+            "nonce": "0123456789abcdef0123456789abcdef",
+            "generation": 1,
+            "runtime": "runtime-test",
+            "dialogId": "dialog-stale",
+            "toolCallId": "call_todo",
+            "allowed": false,
+        })
+        .to_string(),
+        "notifyType": "info",
+    });
+    let todo = json!({
+        "type": "extension_ui_request",
+        "id": "todo",
+        "method": "notify",
+        "message": json!({
+            "marker": "canterlot.todo",
+            "nonce": "0123456789abcdef0123456789abcdef",
+            "runtime": "runtime-test",
+            "toolName": "todo_write",
+            "toolCallId": "call_todo",
+            "items": [{"content": "TRUSTED", "status": "pending"}],
+        })
+        .to_string(),
+        "notifyType": "info",
+    });
+    let script = [
+        r#"> {"id":"c0","type":"prompt","message":"todo"}"#.to_owned(),
+        json!({"type": "response", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}})
+        .to_string(),
+        json!({"type": "agent_start"}).to_string(),
+        json!({"type": "tool_execution_start", "toolCallId": "call_todo",
+               "toolName": "todo_write", "args": {"todos": []}})
+        .to_string(),
+        stale.to_string(),
+        todo.to_string(),
+        json!({"type": "tool_execution_end", "toolCallId": "call_todo",
+               "toolName": "todo_write", "durationMs": 1,
+               "result": {"content": [], "details": {}}, "isError": false})
+        .to_string(),
+        json!({"type": "agent_settled", "aborted": false}).to_string(),
+    ]
+    .join("\n");
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    let input = bench.input("todo");
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let items = events
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::TodoUpdated { items, .. } => Some(items.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("a trusted todo survives an unmatched negative ack: {events:?}"));
+    assert_eq!(items[0].text, "TRUSTED");
     bench.close().await;
 }
 

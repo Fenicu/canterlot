@@ -29,7 +29,7 @@ pub use install::{PiInstall, PiInstallError, owner_agent_dir, resolve};
 
 use self::{
     events::{RunMode, Translator},
-    gate::{ConfirmAction, ForeignMethod, Gate, NoticeAction, UiFrame},
+    gate::{AckOutcome, ConfirmAction, ForeignMethod, Gate, NoticeAction, UiFrame},
     process::{ExecLayout, PiProcess},
     sessions::{ResumeError, check_resume},
 };
@@ -1459,10 +1459,15 @@ impl PiAdapter {
                     if !self.gate.belongs(&ack.runtime) {
                         return;
                     }
-                    if let Some(translator) = self.translator.as_mut() {
-                        translator.on_gate_decision(&ack);
+                    let decision = ack.clone();
+                    // Отказ помечает вызов только после проверки гейта: чужая
+                    // или устаревшая квитанция не должна менять новый вызов с
+                    // тем же id.
+                    if self.gate.on_decision(ack) == AckOutcome::Matched
+                        && let Some(translator) = self.translator.as_mut()
+                    {
+                        translator.on_gate_decision(&decision);
                     }
-                    self.gate.on_decision(ack);
                     return;
                 }
                 UiFrame::Confirm { ui_id, notice } => {
