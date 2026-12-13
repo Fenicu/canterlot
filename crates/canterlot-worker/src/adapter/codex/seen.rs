@@ -218,6 +218,41 @@ mod tests {
     }
 
     #[test]
+    fn records_without_the_hint_field_count_as_not_seen() {
+        let spec = InstructionSpec {
+            mode: InstructionMode::Clean,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        };
+        let old: Seen =
+            serde_json::from_str(r#"{"mode":"clean","preset_id":null,"revision":0}"#).unwrap();
+        assert!(!old.dil_seen);
+        assert!(old.matches_dil(&spec, false));
+        assert!(
+            !old.matches_dil(&spec, true),
+            "a thread recorded before the hint gets it once on resume"
+        );
+        assert!(Seen::of_dil(&spec, true).matches_dil(&spec, true));
+        assert!(!Seen::of_dil(&spec, true).matches_dil(&spec, false));
+    }
+
+    #[test]
+    fn store_roundtrips_the_hint_flag() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let record = Seen {
+            mode: InstructionMode::Preset,
+            preset_id: None,
+            revision: 2,
+            dil_seen: true,
+        };
+        store.write("thread-hint", &record).unwrap();
+        assert_eq!(store.read("thread-hint"), Some(record));
+    }
+
+    #[test]
     fn forget_removes_exactly_the_named_records() {
         let root = tempfile::tempdir().unwrap();
         let store = store(root.path());
