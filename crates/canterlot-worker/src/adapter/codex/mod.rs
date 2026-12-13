@@ -3585,12 +3585,6 @@ mod catalog_revalidate_tests {
         }
     }
 
-    struct NoopWaker;
-
-    impl std::task::Wake for NoopWaker {
-        fn wake(self: std::sync::Arc<Self>) {}
-    }
-
     #[test]
     fn cancelled_handoff_appends_exactly_once_and_leaves_the_slot_empty() {
         use std::future::Future as _;
@@ -3603,8 +3597,7 @@ mod catalog_revalidate_tests {
             &mut writer,
             async move |writer: &mut StallWriter, line: Value| writer.write_stall(line).await,
         ));
-        let waker = std::task::Waker::from(std::sync::Arc::new(NoopWaker));
-        let mut context = std::task::Context::from_waker(&waker);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(handoff.as_mut().poll(&mut context).is_pending());
         drop(handoff);
         assert_eq!(writer.buffered.len(), 1);
