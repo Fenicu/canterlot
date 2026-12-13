@@ -1,4 +1,4 @@
-import { modelLabel, permissionLabel } from '#lib/format/labels.js';
+import { modelLabel, permissionHint, permissionLabel } from '#lib/format/labels.js';
 
 export interface SpawnApprovalView {
   facts: { label: string; value: string }[];
@@ -23,13 +23,18 @@ export function spawnApprovalView(payload: unknown): SpawnApprovalView {
   const harness = text(top.harness);
   const model = text(top.model);
   const base = text(top.base);
+  const mode = text(top.permission_mode);
+  const wider = top.wider_than_parent === true ? 'Права шире, чем у родителя.' : '';
+  // Доступ Codex называем всегда; чужим харнессам не подставляем подсказку Claude.
+  const access = harness === 'codex' && mode ? permissionHint(mode, 'codex') : '';
+  const rights = [access, wider].filter(Boolean).join(' ');
   const facts = [
     { label: 'Харнесс', value: HARNESS_TITLES[harness] ?? harness },
     { label: 'Модель', value: model ? modelLabel(model) : '' },
-    { label: 'Режим', value: text(top.permission_mode) ? permissionLabel(text(top.permission_mode)) : '' },
+    { label: 'Режим', value: mode ? permissionLabel(mode) : '' },
     {
       label: 'Права',
-      value: top.wider_than_parent === true ? 'шире, чем у родителя: у этого CLI режим выполняет команды без вопроса' : ''
+      value: rights
     },
     { label: 'Каталог', value: text(top.workdir) },
     { label: 'Отдельная рабочая копия', value: top.isolated === true ? (base ? `да, от ${base}` : 'да') : 'нет' }

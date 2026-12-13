@@ -180,6 +180,8 @@ pub struct CodexAdapter {
     proc: Option<AppServerProcess>,
     rpc: RpcClient,
     translator: Option<Translator>,
+    /// Наблюдаемые статусы MCP этого процесса: уведомления CLI, не конфигурация.
+    mcp_statuses: mcp::McpStatuses,
     requests: Requests,
     limits_calls: HashMap<Uuid, String>,
     outbox: Outbox,
@@ -305,6 +307,7 @@ impl CodexAdapter {
             proc: None,
             rpc: RpcClient::new(),
             translator: None,
+            mcp_statuses: mcp::McpStatuses::new(),
             requests: Requests::new(),
             limits_calls: HashMap::new(),
             outbox: Outbox::new(),
@@ -390,6 +393,44 @@ impl CodexAdapter {
         });
     }
 
+    /// Наблюдение статуса MCP: публикуется только после подтверждения треда и
+    /// только для серверов, которые процесс этой сессии действительно держит.
+    fn note_mcp_status(&mut self, method: &str, params: &Value) {
+        if let Some(servers) = self.mcp_statuses.note(method, params) {
+            self.events.push_back(AdapterEvent::McpServers { servers });
+        }
+    }
+
+    fn confirm_mcp_statuses(&mut self, thread_id: &str) {
+        if let Some(servers) = self.mcp_statuses.confirm(thread_id) {
+            self.events.push_back(AdapterEvent::McpServers { servers });
+        }
+    }
+
+    /// Изолированной сессии доступны только canterlot и оставленные владельцем
+    /// серверы; фильтр применяется до накопления статусов и до занятия места.
+    fn configure_mcp_statuses(&mut self) {
+        let allowed = self.isolate_mcp.then(|| {
+            let mut names = Vec::with_capacity(self.delegate_mcp_kept.len() + 1);
+            names.push(mcp::SERVER_NAME.to_owned());
+            names.extend(self.delegate_mcp_kept.iter().cloned());
+            names
+        });
+        self.mcp_statuses.set_allowed(allowed);
+    }
+
+    /// Забыть наблюдения прежнего процесса; прежний снимок в хабе заменяется пустым.
+    fn reset_mcp_statuses(&mut self) {
+        if let Some(servers) = self.mcp_statuses.reset() {
+            self.events.push_back(AdapterEvent::McpServers { servers });
+        }
+    }
+
+    fn push_process_exited(&mut self, event: AdapterEvent) {
+        self.reset_mcp_statuses();
+        self.events.push_back(event);
+    }
+
     fn error_block(&mut self, text: String, command_id: Option<Uuid>) {
         let block_id = Uuid::now_v7();
         let model = self
@@ -433,7 +474,11 @@ impl CodexAdapter {
                 result = crunch_done(crunch) => self.finish_crunch(result),
                 status = proc.wait() => {
                     self.exited = true;
-                    self.events.push_back(status.map(exit_event).unwrap_or(AdapterEvent::ProcessExited { code: None, signal: None }));
+                    let event = status.map(exit_event).unwrap_or(AdapterEvent::ProcessExited {
+                        code: None,
+                        signal: None,
+                    });
+                    self.push_process_exited(event);
                 }
                 event = broker.next() => self.on_broker(event),
             }
@@ -446,7 +491,7 @@ impl CodexAdapter {
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {
                     if let Some(status) = proc.try_wait().ok().flatten() {
                         self.exited = true;
-                        self.events.push_back(exit_event(status));
+                        self.push_process_exited(exit_event(status));
                     }
                 }
             }
@@ -503,8 +548,14 @@ impl CodexAdapter {
 
     // Уведомления без ожидания: перевод и очередь событий.
     fn feed_notification(&mut self, method: &str, params: &Value) -> Vec<Translated> {
+        self.note_mcp_status(method, params);
         if let Some(event) = mcp::startup_status_event(method, params) {
             self.events.push_back(event);
+        }
+        // Статус MCP уже разобран выше; переводчику он не нужен и не должен
+        // считаться кадром чужого треда.
+        if method == "mcpServer/startupStatus/updated" {
+            return Vec::new();
         }
         if method == "item/started"
             && let Some(item) = params.get("item")
@@ -740,7 +791,7 @@ impl CodexAdapter {
                 }
             }
             Translated::Event(event) => self.on_block_event(event),
-            Translated::McpStatus { .. } | Translated::Ignored => {}
+            Translated::Ignored => {}
         }
     }
 
@@ -1318,6 +1369,7 @@ impl CodexAdapter {
         let mut translator = Translator::new(&effective.thread_id, &effective.model);
         translator.set_workdir(&spec.workdir);
         self.translator = Some(translator);
+        self.confirm_mcp_statuses(&effective.thread_id);
         let started = Started {
             fresh_fork,
             native_conversation_id: effective.thread_id.clone(),
@@ -1444,6 +1496,7 @@ impl CodexAdapter {
         } else {
             None
         };
+        self.configure_mcp_statuses();
         let dev = thread::compose_developer_instructions(
             &next,
             &self.owner,
@@ -1529,7 +1582,10 @@ impl CodexAdapter {
 
     /// Остановить текущий app-server и забыть состояние его соединения.
     async fn discard_server(&mut self) {
+        self.reset_mcp_statuses();
         self.stop_old_server().await;
+        // Дочитанные кадры прежнего процесса не должны попасть в снимок нового.
+        self.mcp_statuses.reset();
         if let Some(translator) = self.translator.as_mut() {
             self.events.extend(translator.abandon_children());
         }
@@ -1556,7 +1612,9 @@ impl CodexAdapter {
         self.proc = Some(proc);
         self.handshake_base().await?;
         let thread_id = self.thread_id();
-        self.resume_thread(&thread_id, launch).await
+        let effective = self.resume_thread(&thread_id, launch).await?;
+        self.confirm_mcp_statuses(&effective.thread_id);
+        Ok(effective)
     }
 
     /// Запасной запуск со старыми инструкциями и домом после неудачного
@@ -1570,7 +1628,7 @@ impl CodexAdapter {
                 Ok(home) => Some(home),
                 // Сервера уже нет: без этого события сессия выглядела бы живой.
                 Err(_) => {
-                    self.events.push_back(AdapterEvent::ProcessExited {
+                    self.push_process_exited(AdapterEvent::ProcessExited {
                         code: None,
                         signal: None,
                     });
@@ -1578,6 +1636,7 @@ impl CodexAdapter {
                 }
             }
         };
+        self.configure_mcp_statuses();
         let mode = self.mode;
         let model = self
             .effective
@@ -1615,7 +1674,7 @@ impl CodexAdapter {
             }
             Err(_) => {
                 self.discard_server().await;
-                self.events.push_back(AdapterEvent::ProcessExited {
+                self.push_process_exited(AdapterEvent::ProcessExited {
                     code: None,
                     signal: None,
                 });
@@ -2158,6 +2217,35 @@ impl CodexAdapter {
         }
     }
 
+    /// Ответ `thread/goal/set` для этой цели: явный бюджет должен быть положительным
+    /// числом, явный `threadId` — нашим тредом. Старые ответы без `threadId` и без
+    /// бюджета остаются годными.
+    fn goal_snapshot_matches(thread_id: &str, goal: &Value) -> bool {
+        if let Some(budget) = goal.get("tokenBudget")
+            && !budget.is_null()
+            && !budget.as_i64().is_some_and(|budget| budget > 0)
+        {
+            return false;
+        }
+        if let Some(goal_thread) = goal.get("threadId")
+            && !goal_thread.is_null()
+            && goal_thread.as_str() != Some(thread_id)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn reject_invalid_goal(&mut self) -> GoalCommandOutcome {
+        self.events.push_back(AdapterEvent::Diagnostic {
+            kind: "codex_goal_invalid",
+            event_type: "codex_goal_invalid".into(),
+            required: false,
+            field_names: Vec::new(),
+        });
+        GoalCommandOutcome::Failed
+    }
+
     fn thread_id(&self) -> String {
         self.effective
             .as_ref()
@@ -2335,27 +2423,40 @@ impl Adapter for CodexAdapter {
                     GoalAction::Resume | GoalAction::Set => "active",
                     GoalAction::Clear => unreachable!(),
                 };
-                (
-                    "thread/goal/set",
-                    json!({
-                        "threadId": thread_id,
-                        "objective": objective,
-                        "status": status,
-                        "tokenBudget": token_budget,
-                        // Схема app-server: без provenance пользователь не авторизован.
-                        "origin": "user",
-                    }),
-                )
+                let mut params = json!({
+                    "threadId": thread_id.clone(),
+                    "objective": objective,
+                    "status": status,
+                    // Схема app-server: без provenance пользователь не авторизован.
+                    "origin": "user",
+                });
+                // Хаб не различает `null` и отсутствие бюджета, а CLI различает:
+                // без ключа он сохраняет прежний лимит, `null` сбрасывает его.
+                if let Some(budget) = token_budget {
+                    params["tokenBudget"] = budget.into();
+                }
+                ("thread/goal/set", params)
             }
         };
         match self.rpc_round(method, params, self.deadline).await {
             Some(Ok(value)) => {
-                let goal = if action == GoalAction::Clear {
-                    None
-                } else {
-                    value.get("goal").and_then(Translator::goal_from_value)
+                if action == GoalAction::Clear {
+                    self.events.push_back(AdapterEvent::Goal { goal: None });
+                    return GoalCommandOutcome::Applied;
+                }
+                // Успешный ответ без цели нельзя принять за снятие: хаб затёр бы
+                // прежнюю верную запись. Битая цель — отказ без повтора.
+                let Some(raw_goal) = value.get("goal") else {
+                    return self.reject_invalid_goal();
                 };
-                self.events.push_back(AdapterEvent::Goal { goal });
+                if !Self::goal_snapshot_matches(&thread_id, raw_goal) {
+                    return self.reject_invalid_goal();
+                }
+                let Some(goal) = Translator::goal_from_value(raw_goal) else {
+                    return self.reject_invalid_goal();
+                };
+                self.events
+                    .push_back(AdapterEvent::Goal { goal: Some(goal) });
                 GoalCommandOutcome::Applied
             }
             Some(Err(_)) => {
@@ -2439,6 +2540,7 @@ impl Adapter for CodexAdapter {
         } else {
             None
         };
+        self.configure_mcp_statuses();
         let launch = LaunchSpec {
             executable: &self.cfg.executable,
             exec_dir: &self.exec_dir,

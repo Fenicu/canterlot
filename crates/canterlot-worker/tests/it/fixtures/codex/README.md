@@ -56,9 +56,15 @@
   `rate_limit_turn.jsonl` — сконструировано, подтвердить в live smoke. Сценарии
   «кранча» для `usageLimitExceeded` и `rateLimitExceeded` (Task 6).
 
-- `mcp_status.jsonl` — сконструировано, подтвердить в live smoke. Две строки
-  уведомлений `mcpServer/startupStatus/updated` для сервера `canterlot`: статусы
-  `ready` и `failed` (форма `McpServerStatusUpdatedNotification`).
+- `mcp_status.jsonl` — сконструировано по схеме 0.164, подтвердить в live smoke.
+  Две строки уведомлений `mcpServer/startupStatus/updated` для сервера
+  `canterlot`: статусы `ready` и `failed` (форма
+  `McpServerStatusUpdatedNotification`). В настоящих записях
+  `subagent_live_*.jsonl` та же форма несёт ещё `threadId` и
+  `error`/`failureReason`. Снимок сессии принимает только уведомление с точным
+  `threadId` подтверждённого треда и берёт лишь имя и состояние; строки этого
+  сконструированного файла без `threadId` проверяют только диагностику отказа
+  canterlot, а не снимок.
 - `model_list.json` — сконструировано по схеме 0.164 `ModelListResponse`
   (`data` + `nextCursor`; у модели `id`, `model`, `displayName`, `description`,
   `hidden`, `isDefault`, `defaultReasoningEffort`,

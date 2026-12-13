@@ -171,6 +171,120 @@ for raw in sys.stdin:
         print(json.dumps({'id':msg['id'],'result':f if f is not None else {}}),flush=True)
 "#;
 
+// Поддельный app-server для целей: состояние живёт между запросами, поэтому
+// проверяется не только метод, но и параметры `thread/goal/set`. Отсутствие
+// `tokenBudget` сохраняет прежний бюджет, явное число его меняет, `null` сбрасывает.
+pub(crate) const GOAL_REPLAY: &str = r#"#!/usr/bin/env python3
+import json, sys, pathlib
+d = pathlib.Path(__file__).parent
+if '--version' in sys.argv:
+    print('codex-cli 0.177.3'); sys.exit(0)
+log = (d/'stdin.log').open('a')
+state = d/'goal-state.json'
+def load():
+    try: return json.loads(state.read_text())
+    except (FileNotFoundError, json.JSONDecodeError): return None
+def store(goal):
+    if goal is None:
+        try: state.unlink()
+        except FileNotFoundError: pass
+    else: state.write_text(json.dumps(goal, sort_keys=True))
+def fail(rid, message):
+    print(json.dumps({'id': rid, 'error': {'code': -32000, 'message': message}}), flush=True)
+def goal_value(g):
+    return {'threadId': g['threadId'], 'objective': g['objective'], 'status': g['status'],
+            'tokensUsed': g.get('tokensUsed', 0), 'timeUsedSeconds': g.get('timeUsedSeconds', 0),
+            'tokenBudget': g.get('tokenBudget'), 'createdAt': g.get('createdAt', 100),
+            'updatedAt': g.get('updatedAt', 120)}
+def thread_result(p):
+    sandbox = p.get('sandbox') if isinstance(p.get('sandbox'), str) else 'read-only'
+    return {'approvalPolicy': p.get('approvalPolicy') or 'on-request',
+            'model': 'gpt-6-luna',
+            'sandbox': {'type': 'dangerFullAccess'} if sandbox == 'danger-full-access'
+                       else {'type': 'readOnly', 'networkAccess': False},
+            'instructionSources': [],
+            'thread': {'id': 'thread-goal', 'model': 'gpt-6-luna', 'cliVersion': '0.177.3'}}
+for raw in sys.stdin:
+    log.write(raw); log.flush()
+    try: msg = json.loads(raw)
+    except json.JSONDecodeError: continue
+    method = msg.get('method')
+    if not isinstance(method, str): continue
+    rid = msg.get('id')
+    p = msg.get('params') if isinstance(msg.get('params'), dict) else {}
+    if method == 'initialize': result = {'codexHome': str(d/'home')}
+    elif method == 'account/read': result = {'account': {'type': 'chatgpt'}, 'requiresOpenaiAuth': True}
+    elif method == 'config/read': result = {'config': {}, 'origins': {}, 'layers': []}
+    elif method == 'model/list':
+        fixture = d/'fixtures'/'model_list.json'
+        result = json.loads(fixture.read_text()) if fixture.exists() else {'data': []}
+    elif method == 'thread/start': result = thread_result(p)
+    elif method == 'thread/goal/set':
+        objective = p.get('objective')
+        current = load()
+        if objective == 'malformed-goal':
+            result = {'goal': {'objective': 7, 'status': 'active',
+                               'tokenBudget': current.get('tokenBudget') if current else None}}
+        elif objective == 'missing-goal': result = {}
+        elif objective == 'bad-budget':
+            result = {'goal': {'threadId': 'thread-goal', 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': 'invalid'}}
+        elif objective == 'zero-budget':
+            result = {'goal': {'threadId': 'thread-goal', 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': 0}}
+        elif objective == 'wrong-thread':
+            result = {'goal': {'threadId': 'other-thread', 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': None}}
+        elif objective == 'legacy-shape':
+            result = {'goal': {'objective': 'neutral objective', 'status': 'active',
+                               'tokenBudget': None}}
+        elif objective == 'null-thread':
+            result = {'goal': {'threadId': None, 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': None}}
+        elif objective == 'null-budget':
+            result = {'goal': {'threadId': 'thread-goal', 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': None}}
+        elif objective == 'omitted-budget':
+            result = {'goal': {'threadId': 'thread-goal', 'objective': 'neutral objective',
+                               'status': 'active'}}
+        elif objective == 'unknown-fields':
+            result = {'goal': {'threadId': 'thread-goal', 'objective': 'neutral objective',
+                               'status': 'active', 'tokenBudget': 9_000, 'unexpected': {'x': 1}},
+                      'extra': 'ignored'}
+        elif objective == 'reject-goal':
+            fail(rid, 'goal rejected'); continue
+        else:
+            status = p.get('status')
+            if objective is not None and not isinstance(objective, str):
+                fail(rid, 'invalid objective'); continue
+            if status not in ('active', 'paused'):
+                fail(rid, 'invalid status'); continue
+            if current is None:
+                if objective is None:
+                    fail(rid, 'no goal'); continue
+                current = {'threadId': p.get('threadId'), 'objective': objective,
+                           'status': status, 'tokenBudget': None, 'createdAt': 100}
+            if objective is not None: current['objective'] = objective
+            current['threadId'] = p.get('threadId') or current['threadId']
+            current['status'] = status
+            if 'tokenBudget' in p:
+                budget = p['tokenBudget']
+                if budget is None: current['tokenBudget'] = None
+                elif isinstance(budget, int) and not isinstance(budget, bool) and budget > 0:
+                    current['tokenBudget'] = budget
+                else:
+                    fail(rid, 'invalid budget'); continue
+            current['updatedAt'] = current.get('updatedAt', 120) + 10
+            store(current)
+            result = {'goal': goal_value(current)}
+    elif method == 'thread/goal/clear':
+        store(None)
+        result = {} if (d/'legacy-clear').exists() else {
+            'cleared': True, 'threadId': 'unrelated-thread', 'metrics': {'x': 1}}
+    else: result = {}
+    if rid is not None: print(json.dumps({'id': rid, 'result': result}), flush=True)
+"#;
+
 pub(crate) fn repo_fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/codex")
 }
@@ -277,6 +391,13 @@ struct Fake {
 impl Fake {
     fn new(evidence: Vec<String>) -> Self {
         Self::with_deadline(evidence, WAIT)
+    }
+
+    /// Свой app-server вместо скриптового повтора: состояние запоминает сам двойник.
+    fn with_script(self, script: &str) -> Self {
+        let exe = self.dir.path().join("fake-codex");
+        fake_exec::write_executable(&exe, script, 0o700);
+        self
     }
 
     fn with_deadline(evidence: Vec<String>, transmit_deadline: Duration) -> Self {
@@ -2150,6 +2271,311 @@ async fn rejected_turn_keeps_the_previous_settings() {
         starts[1]["effort"], "low",
         "rejected effort not kept: {}",
         starts[1]
+    );
+    fake.close().await;
+}
+
+async fn next_mcp_snapshot(fake: &mut Fake) -> Vec<(String, String)> {
+    match fake.event().await {
+        AdapterEvent::McpServers { servers } => servers
+            .into_iter()
+            .map(|server| (server.name, server.status))
+            .collect(),
+        other => panic!("expected an MCP snapshot, got {other:?}"),
+    }
+}
+
+async fn next_mcp_snapshot_skipping_others(fake: &mut Fake) -> Vec<(String, String)> {
+    loop {
+        if let AdapterEvent::McpServers { servers } = fake.event().await {
+            return servers
+                .into_iter()
+                .map(|server| (server.name, server.status))
+                .collect();
+        }
+    }
+}
+
+/// Уведомления до `thread/start` копятся и становятся первым снимком; отказ
+/// сервера canterlot по-прежнему даёт необязательную диагностику.
+#[tokio::test]
+async fn codex_mcp_status_before_thread_start_becomes_the_first_snapshot() {
+    let mut lines = vec![
+        w_in(0, "initialize", json!({"clientInfo": {"name": "t"}})),
+        w_out(json!({"id": 0, "result": {"codexHome": "/h"}})),
+        w_in_notification("initialized"),
+        note(
+            "mcpServer/startupStatus/updated",
+            json!({"name": "canterlot", "status": "starting", "threadId": "thread-main"}),
+        ),
+        note(
+            "mcpServer/startupStatus/updated",
+            json!({"name": "canterlot", "status": "failed", "threadId": "thread-main",
+                "failureReason": "CANARY-PRE-THREAD"}),
+        ),
+        w_in(1, "account/read", json!({"refreshToken": false})),
+        w_out(
+            json!({"id": 1, "result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true}}),
+        ),
+        w_in(2, "config/read", json!({})),
+        w_out(json!({"id": 2, "result": "<omitted: test>"})),
+        note(
+            "mcpServer/startupStatus/updated",
+            json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+        ),
+        note(
+            "mcpServer/startupStatus/updated",
+            json!({"name": "docs", "status": "starting", "threadId": "thread-main"}),
+        ),
+        w_in(3, "thread/start", json!({})),
+        w_out(json!({"id": 3, "result": thread_result("thread-main", "gpt-6-luna")})),
+    ];
+    lines.push(w_out(json!("@exit")));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    let diagnostic = fake.event().await;
+    assert!(
+        matches!(
+            diagnostic,
+            AdapterEvent::Diagnostic {
+                kind: "mcp_unavailable",
+                required: false,
+                ..
+            }
+        ),
+        "{diagnostic:?}"
+    );
+    let snapshot = next_mcp_snapshot(&mut fake).await;
+    assert_eq!(
+        snapshot,
+        vec![
+            ("canterlot".to_owned(), "connected".to_owned()),
+            ("docs".to_owned(), "starting".to_owned())
+        ]
+    );
+    assert!(!format!("{snapshot:?}").contains("CANARY-PRE-THREAD"));
+    fake.close().await;
+}
+
+/// Изменения после старта приходят снимками: прежние имена не теряются, дубликаты
+/// не задваивают строки, чужой тред и причина отказа в снимок не попадают.
+#[tokio::test]
+async fn codex_mcp_status_updates_keep_names_and_drop_foreign_or_raw_fields() {
+    let canary = "CANARY-STATUS-FIELDS";
+    let mut lines = handshake("thread-main");
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "docs", "status": "starting", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "foreign", "status": "ready", "threadId": "thread-other",
+            "failureReason": canary}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "docs", "status": "failed", "threadId": "thread-main",
+            "failureReason": canary, "error": {"message": canary}}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "unknown", "status": "some-new-word", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot ", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "https://canary.example/mcp", "status": "ready",
+            "threadId": "thread-main"}),
+    ));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    assert!(next_mcp_snapshot(&mut fake).await.is_empty());
+    assert_eq!(
+        next_mcp_snapshot(&mut fake).await,
+        vec![("canterlot".to_owned(), "connected".to_owned())]
+    );
+    assert_eq!(
+        next_mcp_snapshot(&mut fake).await,
+        vec![
+            ("canterlot".to_owned(), "connected".to_owned()),
+            ("docs".to_owned(), "starting".to_owned())
+        ]
+    );
+    assert_eq!(
+        next_mcp_snapshot(&mut fake).await,
+        vec![
+            ("canterlot".to_owned(), "connected".to_owned()),
+            ("docs".to_owned(), "failed".to_owned())
+        ]
+    );
+    let with_unknown = next_mcp_snapshot(&mut fake).await;
+    assert_eq!(
+        with_unknown,
+        vec![
+            ("canterlot".to_owned(), "connected".to_owned()),
+            ("docs".to_owned(), "failed".to_owned()),
+            ("unknown".to_owned(), "unknown".to_owned())
+        ],
+        "a repeated notification does not republish, an unknown word is not success, \
+         and a malformed name adds nothing"
+    );
+    assert!(!format!("{with_unknown:?}").contains(canary));
+    fake.close().await;
+}
+
+/// Изолированная сессия показывает только canterlot и серверы, оставленные ей
+/// владельцем; статусы чужих серверов не расширяют список.
+#[tokio::test]
+async fn codex_mcp_status_in_an_isolated_session_stays_within_the_allowlist() {
+    let mut lines = handshake("thread-main");
+    lines[5] = w_out(json!({"id": 2, "result": {"config": {
+        "mcp_servers": {"canterlot": {"enabled": true}},
+        "features": {"apps": false, "plugins": false},
+    }}}));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "codex_apps", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "context7", "status": "ready", "threadId": "thread-main"}),
+    ));
+    let mut fake = Fake::with_home(lines);
+    fake.spec.isolate_mcp = true;
+    fake.start().await;
+    assert!(next_mcp_snapshot(&mut fake).await.is_empty());
+    assert_eq!(
+        next_mcp_snapshot(&mut fake).await,
+        vec![("canterlot".to_owned(), "connected".to_owned())]
+    );
+    fake.close().await;
+}
+
+/// Конец процесса убирает прежние строки: пустой снимок идёт до `ProcessExited`.
+#[tokio::test]
+async fn codex_mcp_status_is_cleared_when_the_process_exits() {
+    let mut lines = handshake("thread-main");
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.push(w_out(json!("@exit")));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    assert!(next_mcp_snapshot(&mut fake).await.is_empty());
+    assert_eq!(
+        next_mcp_snapshot(&mut fake).await,
+        vec![("canterlot".to_owned(), "connected".to_owned())]
+    );
+    assert!(
+        next_mcp_snapshot(&mut fake).await.is_empty(),
+        "the old process rows are removed"
+    );
+    assert!(matches!(
+        fake.event().await,
+        AdapterEvent::ProcessExited { .. }
+    ));
+}
+
+/// Перезапуск процесса заменяет прежний снимок: сначала пусто, затем только
+/// наблюдения нового процесса; старые имена в новый снимок не переезжают.
+#[tokio::test]
+async fn codex_mcp_status_is_replaced_after_an_instructions_restart() {
+    let mut lines = handshake("thread-main");
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "canterlot", "status": "ready", "threadId": "thread-main"}),
+    ));
+    // Второй процесс повторяет рукопожатие из того же файла и возобновляет тред.
+    lines.push(w_in(10, "thread/resume", json!({})));
+    lines.push(w_out(json!({
+        "id": 10,
+        "result": thread_result("thread-main", "gpt-6-luna"),
+    })));
+    lines.push(note(
+        "mcpServer/startupStatus/updated",
+        json!({"name": "docs", "status": "ready", "threadId": "thread-main"}),
+    ));
+    lines.extend(turn_exchange(11, "thread-main", "turn-second"));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    assert!(next_mcp_snapshot(&mut fake).await.is_empty());
+    assert_eq!(
+        next_mcp_snapshot(&mut fake).await,
+        vec![("canterlot".to_owned(), "connected".to_owned())]
+    );
+
+    let mut change = fake.tx("second");
+    change.settings = Some(adapter::SettingsChange {
+        instructions: Some(canterlot_worker::adapter::InstructionSpec {
+            mode: canterlot_worker::adapter::InstructionMode::Owner,
+            text: "changed instructions".into(),
+            preset_id: None,
+            revision: 1,
+            title: String::new(),
+        }),
+        ..Default::default()
+    });
+    match tokio::time::timeout(WAIT, fake.adapter.transmit(&change, &fake.group))
+        .await
+        .expect("transmit must finish")
+    {
+        TransmitOutcome::Accepted(_) => {}
+        other => panic!("delivery after restart: {other:?}"),
+    }
+    let mut cleared = false;
+    let snapshot = loop {
+        let snapshot = next_mcp_snapshot_skipping_others(&mut fake).await;
+        if snapshot.is_empty() {
+            cleared = true;
+            continue;
+        }
+        break snapshot;
+    };
+    assert!(
+        cleared,
+        "the retired process rows are cleared before the new snapshot"
+    );
+    assert_eq!(
+        snapshot,
+        vec![("docs".to_owned(), "connected".to_owned())],
+        "the new process reports only its own server"
+    );
+    fake.close().await;
+}
+
+/// CLI без уведомлений о статусе не получает новых запросов, а снимок остаётся
+/// пустым: отсутствие отчёта не выдаётся за список серверов.
+#[tokio::test]
+async fn codex_without_mcp_status_notifications_asks_for_nothing_extra() {
+    let mut fake = Fake::new(handshake("thread-main"));
+    fake.start().await;
+    assert!(next_mcp_snapshot(&mut fake).await.is_empty());
+    assert!(
+        fake.stdin_methods()
+            .iter()
+            .all(|method| !method.contains("mcpServerStatus")),
+        "{:?}",
+        fake.stdin_methods()
     );
     fake.close().await;
 }
@@ -4961,5 +5387,444 @@ async fn goal_autonomous_turns_are_adopted_runs_and_owner_input_waits() {
         active,
         "the goal snapshot must reach the stream: {events:?}"
     );
+    fake.close().await;
+}
+
+fn goal_requests(fake: &Fake) -> Vec<Value> {
+    fake.stdin_log()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|entry: &Value| {
+            matches!(
+                entry["method"].as_str(),
+                Some("thread/goal/set" | "thread/goal/clear")
+            )
+        })
+        .collect()
+}
+
+async fn goal_snapshot(
+    fake: &mut Fake,
+    action: GoalAction,
+    objective: Option<&str>,
+    token_budget: Option<i64>,
+) -> (
+    canterlot_worker::adapter::GoalCommandOutcome,
+    Option<canterlot_proto::goals::GoalState>,
+) {
+    let outcome = tokio::time::timeout(
+        WAIT,
+        fake.adapter.goal_command(action, objective, token_budget),
+    )
+    .await
+    .expect("goal command deadline");
+    let event = loop {
+        let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
+            .await
+            .expect("goal event deadline");
+        match event {
+            AdapterEvent::McpServers { .. } => continue,
+            other => break other,
+        }
+    };
+    match event {
+        AdapterEvent::Goal { goal } => (outcome, goal),
+        other => panic!("expected a goal snapshot, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_goal_without_a_budget_omits_the_key_instead_of_resetting_it() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+
+    let (outcome, goal) =
+        goal_snapshot(&mut fake, GoalAction::Set, Some("neutral objective"), None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    let goal = goal.expect("goal snapshot");
+    assert_eq!(goal.token_budget, None);
+
+    let requests = goal_requests(&fake);
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0]["method"], "thread/goal/set");
+    assert_eq!(requests[0]["params"]["origin"], "user");
+    assert_eq!(requests[0]["params"]["status"], "active");
+    assert_eq!(requests[0]["params"]["objective"], "neutral objective");
+    assert!(
+        requests[0]["params"].get("tokenBudget").is_none(),
+        "a new goal without a budget must not send tokenBudget at all: {requests:?}"
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn a_goal_budget_survives_pause_and_resume_and_changes_only_by_an_explicit_number() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    let goal = goal.expect("goal snapshot");
+    assert_eq!(goal.token_budget, Some(11_000));
+    assert_eq!(goal.status, canterlot_proto::goals::GoalStatus::Active);
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Pause, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    let goal = goal.expect("paused snapshot");
+    assert_eq!(goal.token_budget, Some(11_000), "pause must keep the cap");
+    assert_eq!(goal.status, canterlot_proto::goals::GoalStatus::Paused);
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Resume, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    let goal = goal.expect("resumed snapshot");
+    assert_eq!(goal.token_budget, Some(11_000), "resume must keep the cap");
+    assert_eq!(goal.status, canterlot_proto::goals::GoalStatus::Active);
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Pause, None, Some(12_000)).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("changed snapshot").token_budget, Some(12_000));
+
+    let requests = goal_requests(&fake);
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert_eq!(requests[0]["params"]["tokenBudget"], 11_000);
+    assert_eq!(requests[1]["params"]["status"], "paused");
+    assert!(
+        requests[1]["params"].get("tokenBudget").is_none(),
+        "pause without a budget must omit tokenBudget: {requests:?}"
+    );
+    assert_eq!(requests[2]["params"]["status"], "active");
+    assert!(
+        requests[2]["params"].get("tokenBudget").is_none(),
+        "resume without a budget must omit tokenBudget: {requests:?}"
+    );
+    assert_eq!(requests[3]["params"]["tokenBudget"], 12_000);
+    assert_eq!(requests[1]["params"]["origin"], "user");
+    assert_eq!(requests[1]["params"]["threadId"], "thread-goal");
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn a_non_clear_response_without_a_goal_is_rejected_without_clearing_or_retrying() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("goal snapshot").token_budget, Some(11_000));
+
+    let outcome = tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .goal_command(GoalAction::Set, Some("missing-goal"), None),
+    )
+    .await
+    .expect("goal command deadline");
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Failed
+    );
+    let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
+        .await
+        .expect("diagnostic deadline");
+    match event {
+        AdapterEvent::Diagnostic { kind, .. } => assert_eq!(kind, "codex_goal_invalid"),
+        other => panic!("a missing goal must not become a cleared goal: {other:?}"),
+    }
+
+    let requests = goal_requests(&fake);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|entry| entry["params"]["objective"] == "missing-goal")
+            .count(),
+        1,
+        "a rejected goal must not be retried: {requests:?}"
+    );
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Resume, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    let goal = goal.expect("resumed snapshot");
+    assert_eq!(goal.token_budget, Some(11_000));
+    assert_eq!(goal.status, canterlot_proto::goals::GoalStatus::Active);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn a_non_clear_response_with_a_malformed_goal_is_rejected_without_retrying() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("goal snapshot").token_budget, Some(11_000));
+
+    let outcome = tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .goal_command(GoalAction::Set, Some("malformed-goal"), None),
+    )
+    .await
+    .expect("goal command deadline");
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Failed
+    );
+    let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
+        .await
+        .expect("diagnostic deadline");
+    match event {
+        AdapterEvent::Diagnostic { kind, .. } => assert_eq!(kind, "codex_goal_invalid"),
+        other => panic!("a malformed goal must not be applied: {other:?}"),
+    }
+
+    let requests = goal_requests(&fake);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|entry| entry["params"]["objective"] == "malformed-goal")
+            .count(),
+        1,
+        "a malformed goal must not be retried: {requests:?}"
+    );
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Resume, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("resumed snapshot").token_budget, Some(11_000));
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn a_rejected_goal_command_keeps_the_previous_snapshot_without_retrying() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("goal snapshot").token_budget, Some(11_000));
+
+    let outcome = tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .goal_command(GoalAction::Set, Some("reject-goal"), None),
+    )
+    .await
+    .expect("goal command deadline");
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Failed
+    );
+    let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
+        .await
+        .expect("diagnostic deadline");
+    match event {
+        AdapterEvent::Diagnostic { kind, .. } => assert_eq!(kind, "codex_goal_rejected"),
+        other => panic!("a rejected goal must not change the snapshot: {other:?}"),
+    }
+
+    let requests = goal_requests(&fake);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|entry| entry["params"]["objective"] == "reject-goal")
+            .count(),
+        1,
+        "a rejected goal must not be retried: {requests:?}"
+    );
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Resume, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("resumed snapshot").token_budget, Some(11_000));
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn goal_snapshot_shapes_are_validated_at_the_command_boundary() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal.expect("goal snapshot").token_budget, Some(11_000));
+
+    let cases: [(&str, Option<Option<i64>>); 8] = [
+        ("bad-budget", None),
+        ("zero-budget", None),
+        ("wrong-thread", None),
+        ("legacy-shape", Some(None)),
+        ("null-thread", Some(None)),
+        ("null-budget", Some(None)),
+        ("omitted-budget", Some(None)),
+        ("unknown-fields", Some(Some(9_000))),
+    ];
+    for (objective, expected) in cases {
+        let outcome = tokio::time::timeout(
+            WAIT,
+            fake.adapter
+                .goal_command(GoalAction::Set, Some(objective), None),
+        )
+        .await
+        .expect("goal command deadline");
+        let event = tokio::time::timeout(WAIT, fake.adapter.next_event())
+            .await
+            .expect("goal event deadline");
+        match expected {
+            None => {
+                assert_eq!(
+                    outcome,
+                    canterlot_worker::adapter::GoalCommandOutcome::Failed,
+                    "{objective} must be rejected"
+                );
+                match event {
+                    AdapterEvent::Diagnostic { kind, .. } => assert_eq!(kind, "codex_goal_invalid"),
+                    other => panic!("{objective} must not become a goal snapshot: {other:?}"),
+                }
+                let (outcome, goal) =
+                    goal_snapshot(&mut fake, GoalAction::Resume, None, None).await;
+                assert_eq!(
+                    outcome,
+                    canterlot_worker::adapter::GoalCommandOutcome::Applied
+                );
+                let goal = goal.expect("previous snapshot");
+                assert_eq!(
+                    goal.token_budget,
+                    Some(11_000),
+                    "{objective} must not reset the cap"
+                );
+                assert_eq!(goal.objective, "neutral objective");
+                assert_eq!(goal.status, canterlot_proto::goals::GoalStatus::Active);
+            }
+            Some(budget) => {
+                assert_eq!(
+                    outcome,
+                    canterlot_worker::adapter::GoalCommandOutcome::Applied,
+                    "{objective} must be accepted"
+                );
+                match event {
+                    AdapterEvent::Goal { goal: Some(goal) } => {
+                        assert_eq!(goal.token_budget, budget, "{objective}")
+                    }
+                    other => panic!("{objective} must publish a goal snapshot: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            goal_requests(&fake)
+                .iter()
+                .filter(|entry| entry["params"]["objective"] == objective)
+                .count(),
+            1,
+            "{objective} must be sent once: no retry"
+        );
+    }
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn clear_accepts_the_known_and_the_legacy_response_shapes() {
+    let mut fake = Fake::new(Vec::new()).with_script(GOAL_REPLAY);
+    fake.start().await;
+
+    let (outcome, goal) = goal_snapshot(
+        &mut fake,
+        GoalAction::Set,
+        Some("neutral objective"),
+        Some(11_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert!(goal.is_some());
+
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Clear, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal, None);
+
+    let (outcome, goal) =
+        goal_snapshot(&mut fake, GoalAction::Set, Some("neutral objective"), None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert!(goal.is_some());
+
+    std::fs::write(fake.dir.path().join("legacy-clear"), "").unwrap();
+    let (outcome, goal) = goal_snapshot(&mut fake, GoalAction::Clear, None, None).await;
+    assert_eq!(
+        outcome,
+        canterlot_worker::adapter::GoalCommandOutcome::Applied
+    );
+    assert_eq!(goal, None);
+
+    let requests = goal_requests(&fake);
+    assert_eq!(requests[3]["method"], "thread/goal/clear");
+    assert_eq!(requests[3]["params"]["origin"], "user");
+    assert_eq!(requests[3]["params"]["threadId"], "thread-goal");
     fake.close().await;
 }
