@@ -122,11 +122,14 @@ describe('ComposerModel.appendDilSuggestion', () => {
     const token = model.dilDraftSnapshot();
     expect(token).not.toBeNull();
     model.text = 'база и правка';
+    model.typed();
     expect(model.appendDilSuggestion('x', token)).toBe(false);
     model.text = 'база';
-    // На уровне модели штамп — чистое равенство адресата; необратимость согласия
-    // держит сеанс карточки, который такую правку уже погасил бы.
-    expect(model.appendDilSuggestion('x', token)).toBe(true);
+    model.typed();
+    // Поколение правок выросло: даже дословный возврат текста согласие не воскрешает.
+    expect(model.appendDilSuggestion('x', token)).toBe(false);
+    expect(model.text).toBe('база');
+    expect(model.appendDilSuggestion('x', model.dilDraftSnapshot())).toBe(true);
     expect(model.text).toBe('база\n\nx');
   });
 

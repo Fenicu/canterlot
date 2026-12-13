@@ -41,6 +41,7 @@
     groupValue = null,
     groupName = undefined,
     groupVar = null,
+    groupEditable = false,
     inSvg = false,
     parentColumns = 1
   }: {
@@ -54,6 +55,8 @@
     groupName?: string | undefined;
     /** Объявленная переменная группы: радио пишет значение только в неё. */
     groupVar?: string | null;
+    /** onChange самой группы называет setter её переменной: решает узел группы, не имя поля. */
+    groupEditable?: boolean;
     inSvg?: boolean;
     /** Число колонок ближайшей сетки: span не должен создавать скрытые колонки. */
     parentColumns?: number;
@@ -65,11 +68,11 @@
 {#if node.kind === 'conditional'}
   {#if conditionHolds(node.condition, state)}
     {#each node.consequent as child, index (index)}
-      <DilNodeView controls={controls} node={child} {state} depth={depth} {groupValue} {groupName} {groupVar} {inSvg} {parentColumns} />
+      <DilNodeView controls={controls} node={child} {state} depth={depth} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} {parentColumns} />
     {/each}
   {:else}
     {#each node.alternate as child, index (index)}
-      <DilNodeView controls={controls} node={child} {state} depth={depth} {groupValue} {groupName} {groupVar} {inSvg} {parentColumns} />
+      <DilNodeView controls={controls} node={child} {state} depth={depth} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} {parentColumns} />
     {/each}
   {/if}
 {:else if node.kind === 'text'}
@@ -252,7 +255,8 @@
       style:--dil-gap={spacing(numberAttr(element, 'gap'))}
     >
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} groupValue={current} groupName={interactive ? `dil-${uid}` : undefined} groupVar={bound?.kind === 'variable' ? bound.name : null} {inSvg} />
+        {@const change = attrValue(element, 'onChange')}
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} groupValue={current} groupName={interactive ? `dil-${uid}` : undefined} groupVar={bound?.kind === 'variable' ? bound.name : null} groupEditable={interactive && bound?.kind === 'variable' && change?.kind === 'handler' && (controls?.setters.get(bound.name) === change.name)} {inSvg} />
       {/each}
     </div>
   {:else if element.tag === 'radio'}
@@ -260,17 +264,17 @@
       <input
         type="radio"
         name={groupName}
-        disabled={!interactive || !(controls?.editableFields.has(groupVar ?? '') ?? false)}
+        disabled={!interactive || !groupEditable}
         checked={groupValue !== null && stringAttr(element, 'value') === groupValue}
         onchange={() => {
-          if (interactive && controls && groupVar !== null && controls.editableFields.has(groupVar)) {
+          if (interactive && controls && groupVar !== null && groupEditable) {
             controls.onField(groupVar, stringAttr(element, 'value') ?? '');
           }
         }}
       />
       <span class="radio-label">
         {#each element.children as child, index (index)}
-          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {groupName} {groupVar} {inSvg} />
+          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} />
         {/each}
       </span>
     </label>
@@ -282,19 +286,21 @@
     </span>
   {:else if element.tag === 'textarea'}
     {@const bound = attrValue(element, 'value')}
+    {@const ownChange = attrValue(element, 'onChange')}
+    {@const editable = interactive && controls !== null && bound?.kind === 'variable' && ownChange?.kind === 'handler' && controls.setters.get(bound.name) === ownChange.name}
     {@const value = bound?.kind === 'variable' ? (state.get(bound.name) ?? '') : ''}
     {@const rows = numberAttr(element, 'rows') ?? 3}
     <textarea
       class="preview-area"
       data-dil="textarea"
-      disabled={!interactive || !(bound?.kind === 'variable' && (controls?.editableFields.has(bound.name) ?? false))}
+      disabled={!editable}
       maxlength={interactive ? DIL_LIMITS.maxFieldChars : undefined}
       rows={Math.min(12, Math.max(1, Math.round(rows)))}
       placeholder={stringAttr(element, 'placeholder') ?? ''}
       value={value}
-      aria-label={interactive && bound?.kind === 'variable' && (controls?.editableFields.has(bound.name) ?? false) ? 'Поле карточки' : 'Предпросмотр поля'}
+      aria-label={editable ? 'Поле карточки' : 'Предпросмотр поля'}
       oninput={(event) => {
-        if (interactive && controls && bound?.kind === 'variable' && controls.editableFields.has(bound.name)) {
+        if (editable && controls && bound?.kind === 'variable') {
           controls.onField(bound.name, event.currentTarget.value);
         }
       }}

@@ -1,9 +1,9 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { SvelteSet } from 'svelte/reactivity';
+  import { SvelteMap } from 'svelte/reactivity';
   import DilNodeView from './DilNodeView.svelte';
-  import { AGENT_TAG, CARD_LABEL, FORM_PREVIEW_NOTE, attrValue, stateDefaults } from './presentation.js';
-  import type { DilCard, DilNode, DilTemplate } from './types.js';
+  import { AGENT_TAG, CARD_LABEL, FORM_PREVIEW_NOTE, stateDefaults } from './presentation.js';
+  import type { DilCard, DilTemplate } from './types.js';
   import { previewDilSuggestion, type DilDraftReason } from '#lib/composer/dilDraft.js';
   import type { DilControls, DilSession } from '#lib/timeline/dilSession.svelte.js';
 
@@ -31,15 +31,13 @@
   let previewError = $state<DilDraftReason | null>(null);
   let appendFailed = $state(false);
 
-  // Запись сеанса создаётся только для форм и только при показе карточки.
-  // Пересоздание после вытеснения держит видимую карточку отзывчивой: значения
-  // при этом начинают с объявленных, а не воскресают из чужой записи.
+  // Показ только отмечает позицию источника: запись выделяется лениво при
+  // первой правке, поэтому десятки видимых форм не вытесняют друг друга.
   $effect(() => {
-    if (!interactive || !session || !cardKey || card.declarations.length === 0) return;
-    void session.version;
-    const declarations = card.declarations;
+    if (!session || !cardKey) return;
     const key = cardKey;
-    untrack(() => session.ensure(key, declarations));
+    const active = session;
+    untrack(() => active.noteSlot(key));
   });
 
   // Смена источника на той же позиции: прошлые ошибки и отказ показаны не должны.
@@ -49,49 +47,29 @@
     appendFailed = false;
   });
 
-  // Редактируемо только поле с объявленной парой «переменная + её setter» в onChange:
-  // привязанное значение без setter карточка показывает как чтение, как в строгой грамматике.
-  const editableFields = $derived.by(() => {
-    const setters = new Map(card.declarations.map((declaration) => [declaration.name, declaration.setter]));
-    const found = new SvelteSet<string>();
-    const walk = (node: DilNode): void => {
-      if (node.kind === 'text') return;
-      if (node.kind === 'conditional') {
-        node.consequent.forEach(walk);
-        node.alternate.forEach(walk);
-        return;
-      }
-      if (node.tag === 'textarea' || node.tag === 'radio-group') {
-        const bound = attrValue(node, 'value');
-        const handler = attrValue(node, 'onChange');
-        if (bound?.kind === 'variable' && handler?.kind === 'handler' && setters.get(bound.name) === handler.name) {
-          found.add(bound.name);
-        }
-      }
-      node.children.forEach(walk);
-    };
-    walk(card.root);
-    return found;
-  });
+  // Конкретный узел редактируем, только если его собственный onChange называет
+  // setter именно его переменной; карта объявлений живёт в управлении карточкой.
+  const setters = $derived(new SvelteMap(card.declarations.map((declaration) => [declaration.name, declaration.setter])));
 
   const controls: DilControls | null = $derived.by(() => {
     if (!interactive || !session || !cardKey) return null;
     const activeSession = session;
     const activeKey = cardKey;
+    const declarations = card.declarations;
     return {
       interactive: true,
-      editableFields,
+      setters,
       onField: (name, value) => {
         appendFailed = false;
         previewError = null;
-        activeSession.setValue(activeKey, name, value);
+        activeSession.setValue(activeKey, name, value, declarations);
       },
       onShowPreview: (template: DilTemplate) => {
         appendFailed = false;
         const result = previewDilSuggestion(template, fieldValues);
         if (result.ok) {
           previewError = null;
-          activeSession.showPreview(activeKey, result.text);
+          activeSession.showPreview(activeKey, result.text, declarations);
         } else {
           // Неудавшаяся сборка гасит прежний предпросмотр: действовать можно только по новому тексту.
           previewError = result.reason;

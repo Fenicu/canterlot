@@ -524,3 +524,71 @@ describe('only declared change bindings make fields editable', () => {
     expect(plain.querySelector('[data-dil="preview-note"]')?.textContent).toContain('Предпросмотр формы: без отправки');
   });
 });
+
+describe('many mounted forms stay lazy and bounded', () => {
+  test('mounting_more_forms_than_capacity_allocates_nothing_until_edited', () => {
+    const { session } = sessionWithBinding();
+    const card = cardOf(FORM);
+    target = document.createElement('div');
+    document.body.append(target);
+    const instances: Mounted[] = [];
+    const areas: HTMLTextAreaElement[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      const host = document.createElement('div');
+      target.append(host);
+      instances.push(mount(DilCardView, {
+        target: host,
+        props: { card, session, cardKey: session.keyFor(`block-${i}`, 0, FORM) }
+      }));
+      areas.push(host.querySelector<HTMLTextAreaElement>('textarea[data-dil="textarea"]')!);
+    }
+    flushSync();
+    // Показ сам по себе записи не создаёт: вытеснять друг друга нечему, цикла нет.
+    expect(session.size).toBe(0);
+    expect(areas).toHaveLength(40);
+    areas.forEach((area, i) => typeInto(area, `значение ${i}`));
+    expect(session.size).toBeLessThanOrEqual(32);
+    // Последняя правка на месте и переживает перемонтирование; самая старая
+    // вытеснена границей, но карточка снова отзывчива к новым правкам.
+    const last = areas.at(-1)!;
+    expect(session.values(session.keyFor('block-39', 0, FORM), card.declarations).get('note')).toBe('значение 39');
+    for (const item of instances) void unmount(item);
+    instances.length = 0;
+    expect(last.isConnected).toBe(false);
+    const again = document.createElement('div');
+    document.body.append(again);
+    instance = mount(DilCardView, {
+      target: again,
+      props: { card, session, cardKey: session.keyFor('block-39', 0, FORM) }
+    });
+    flushSync();
+    expect(again.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('значение 39');
+  });
+});
+
+describe('each control is gated by its own setter binding', () => {
+  test('same_variable_read_only_and_editable_textareas_stay_distinct_across_branches', () => {
+    const source = [
+      '{@body const [note, setNote] = DIL.useState("", { key: "note" })}',
+      '<box>',
+      '<textarea value={note} placeholder="Только чтение" rows={1} />',
+      '{#if note === ""}<textarea value={note} onChange={setNote} placeholder="Пиши сюда" rows={1} />{:else}<textarea value={note} onChange={setNote} placeholder="Продолжай" rows={1} />{/if}',
+      '</box>'
+    ].join('\n');
+    const { session } = sessionWithBinding();
+    const container = show(session, keyOf(session, source), source);
+    const areas = [...container.querySelectorAll<HTMLTextAreaElement>('textarea[data-dil="textarea"]')];
+    expect(areas).toHaveLength(2);
+    expect(areas[0]!.disabled).toBe(true);
+    expect(areas[0]!.getAttribute('aria-label')).toBe('Предпросмотр поля');
+    expect(areas[1]!.disabled).toBe(false);
+    typeInto(areas[1]!, 'x');
+    const after = [...container.querySelectorAll<HTMLTextAreaElement>('textarea[data-dil="textarea"]')];
+    expect(after).toHaveLength(2);
+    expect(after[0]!.disabled).toBe(true);
+    expect(after[0]!.value).toBe('x');
+    expect(after[1]!.disabled).toBe(false);
+    expect(after[1]!.value).toBe('x');
+    expect(after[1]!.getAttribute('placeholder')).toBe('Продолжай');
+  });
+});

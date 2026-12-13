@@ -32,8 +32,9 @@ export interface DilAppendBinding {
 /** Управления, которые карточка пробрасывает в дерево узлов. */
 export interface DilControls {
   readonly interactive: boolean;
-  /** Поля, у которых есть объявленная пара «переменная + setter» в привязке onChange. */
-  readonly editableFields: ReadonlySet<string>;
+  /** Объявленные пары «переменная → её setter»: конкретный узел редактируем,
+   * только если его собственный onChange называет setter именно его переменной. */
+  readonly setters: ReadonlyMap<string, string>;
   onField(name: string, value: string): void;
   onShowPreview(template: DilTemplate): void;
 }
@@ -79,37 +80,60 @@ export class DilSession {
   }
 
   /**
-   * Создаёт запись при первом показе; существующую только освежает в порядке LRU.
+   * Отмечает, какой источник сейчас занимает позицию карточки, ничего не выделяя.
    * Другой источник в той же позиции вытесняет прежнюю запись безвозвратно.
+   * Вызов из эффекта показа: чтение карт здесь не подписывает эффект на сеанс.
    */
-  ensure(key: string, declarations: readonly DilStateDeclaration[]): void {
+  noteSlot(key: string): void {
+    untrack(() => {
+      const slot = slotOf(key);
+      const previous = this.#slots.get(slot);
+      if (previous === key) return;
+      this.#slots.set(slot, key);
+      if (previous !== undefined) {
+        this.#entries.delete(previous);
+        this.version += 1;
+      }
+    });
+  }
+
+  /** Запись создаётся только при первой правке или предпросмотре, не при показе. */
+  ensure(key: string, declarations: readonly DilStateDeclaration[]): DilEntry {
+    return this.#allocate(key, declarations);
+  }
+
+  #allocate(key: string, declarations: readonly DilStateDeclaration[]): DilEntry {
     const slot = slotOf(key);
     const previous = this.#slots.get(slot);
     if (previous !== undefined && previous !== key) {
       this.#entries.delete(previous);
-      this.#slots.delete(slot);
+      this.version += 1;
     }
     this.#slots.set(slot, key);
     const existing = this.#entries.get(key);
     if (existing) {
       this.#entries.delete(key);
       this.#entries.set(key, existing);
-      return;
+      return existing;
     }
-    this.#entries.set(key, {
+    const entry: DilEntry = {
       declared: new SvelteSet(declarations.map((declaration) => declaration.name)),
       values: new SvelteMap(),
       preview: null,
       appended: false
-    });
-    this.#evictOverflow();
+    };
+    this.#entries.set(key, entry);
+    this.#evictOverflow(key);
     this.version += 1;
+    return entry;
   }
 
-  /** Значения карточки: объявленные по умолчанию, поверх — локальные правки. */
+  /** Значения карточки: объявленные по умолчанию, поверх — локальные правки.
+   * Запись чужого источника в этой позиции не читается даже до её отзыва. */
   values(key: string, declarations: readonly DilStateDeclaration[]): ReadonlyMap<string, string> {
     void this.version;
-    const entry = this.#entries.get(key);
+    const slotKey = untrack(() => this.#slots.get(slotOf(key)));
+    const entry = slotKey === undefined || slotKey === key ? this.#entries.get(key) : undefined;
     const merged = new SvelteMap<string, string>();
     for (const declaration of declarations) {
       merged.set(declaration.name, entry?.values.get(declaration.name) ?? declaration.initial);
@@ -117,10 +141,14 @@ export class DilSession {
     return merged;
   }
 
-  setValue(key: string, name: string, value: string): void {
-    const entry = this.#entries.get(key);
-    if (!entry || !entry.declared.has(name)) return;
+  setValue(key: string, name: string, value: string, declarations: readonly DilStateDeclaration[]): void {
+    const declared = declarations.some((declaration) => declaration.name === name);
+    if (!declared) return;
     if (value.length > DIL_LIMITS.maxFieldChars) return;
+    const slotKey = untrack(() => this.#slots.get(slotOf(key)));
+    const current = slotKey === undefined || slotKey === key ? this.#entries.get(key) : undefined;
+    const entry = current ?? this.#allocate(key, declarations);
+    if (!entry.declared.has(name)) return;
     if (entry.values.get(name) === value) return;
     entry.values.set(name, value);
     // Правка безвозвратно гасит предпросмотр: возврат к прежнему значению согласие не воскрешает.
@@ -133,9 +161,10 @@ export class DilSession {
    * Показывает предпросмотр и захватывает действующего редактора со штампом
    * черновика. Без редактора или без штампа текст остаётся только для чтения.
    */
-  showPreview(key: string, text: string): void {
-    const entry = this.#entries.get(key);
-    if (!entry) return;
+  showPreview(key: string, text: string, declarations: readonly DilStateDeclaration[]): void {
+    const slotKey = untrack(() => this.#slots.get(slotOf(key)));
+    const current = slotKey === undefined || slotKey === key ? this.#entries.get(key) : undefined;
+    const entry = current ?? this.#allocate(key, declarations);
     const binding = this.#bindings.at(-1) ?? null;
     const usable = binding !== null && binding.conversationId === this.conversationId;
     const token = usable ? binding.capture() : null;
@@ -256,12 +285,22 @@ export class DilSession {
     });
   }
 
-  #evictOverflow(): void {
+  #evictOverflow(keepKey: string): void {
     while (this.#entries.size > MAX_ENTRIES) {
-      const oldest = this.#entries.keys().next().value;
-      if (oldest === undefined) break;
-      this.#entries.delete(oldest);
-      if (this.#slots.get(slotOf(oldest)) === oldest) this.#slots.delete(slotOf(oldest));
+      // Сначала вытесняются записи без правок и предпросмотра, затем — самые давние;
+      // только что созданная запись не вытесняется в момент своего появления.
+      let victim: string | undefined;
+      let oldestEdited: string | undefined;
+      for (const [key, entry] of this.#entries) {
+        if (key === keepKey) continue;
+        if (victim === undefined && entry.values.size === 0 && entry.preview === null) victim = key;
+        if (oldestEdited === undefined) oldestEdited = key;
+        if (victim !== undefined) break;
+      }
+      const gone = victim ?? oldestEdited;
+      if (gone === undefined) break;
+      this.#entries.delete(gone);
+      if (this.#slots.get(slotOf(gone)) === gone) this.#slots.delete(slotOf(gone));
     }
   }
 }

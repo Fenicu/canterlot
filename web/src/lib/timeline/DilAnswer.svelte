@@ -88,12 +88,21 @@
     if (state === 'final') {
       // Канонический снимок разбирается сразу — даже той же длины, что промежуточный.
       cancelTimer();
-      doc = tryDilDocument(text, true);
+      const parsed = tryDilDocument(text, true);
+      doc = parsed;
+      // Финал без карточек: локальное состояние прежней формы отзывается сразу,
+      // а не ждёт, пока тот же источник вернётся.
+      if (session && (!parsed || !parsed.parts.some((part) => part.kind === 'card'))) {
+        untrack(() => session.revokeBlock(block.id));
+      }
       lastParseAt = Date.now();
       prevText = text;
       scannedUpTo = text.length;
       return;
     }
+    // Поток после финала: прежнее согласие и правки отзываются в момент перехода,
+    // даже пока снимок карточки ещё не пересобран.
+    if (session) untrack(() => session.revokeBlock(block.id));
     // Поток: кандидата ищем только в новом суффиксе (с заходом на границу дельт),
     // обычного текста разбора не навязываем вовсе.
     const appended = text.startsWith(prevText);
@@ -178,8 +187,8 @@
         <div class="dil-part">
           <DilCardView
             card={part.card}
-            session={doc.final && session ? session : null}
-            cardKey={doc.final && session ? session.keyFor(block.id, part.start, src) : null}
+            session={doc.final && block.state === 'final' && session ? session : null}
+            cardKey={doc.final && block.state === 'final' && session ? session.keyFor(block.id, part.start, src) : null}
           />
           <button
             type="button"
