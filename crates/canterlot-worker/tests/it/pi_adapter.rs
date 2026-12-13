@@ -1817,6 +1817,283 @@ async fn handled_prompt_is_accepted_and_closes_turn() {
     bench.close().await;
 }
 
+/// Кадр явной ошибки команды расширения в форме записанного зонда Pi.
+fn command_error_frame(extension_path: &str, event: &str, error: Value) -> Value {
+    json!({
+        "type": "extension_error",
+        "extensionPath": extension_path,
+        "event": event,
+        "error": error,
+    })
+}
+
+/// Сценарий из шагов ввода и кадров двойника: порядок шагов — порядок `prompt`.
+fn prompt_script(steps: &[(Value, Vec<Value>)]) -> String {
+    let mut script = String::new();
+    for (input, outputs) in steps {
+        script.push_str(&format!("> {input}\n"));
+        for output in outputs {
+            script.push_str(&format!("{output}\n"));
+        }
+    }
+    script
+}
+
+fn handled_response() -> Value {
+    json!({"type": "response", "command": "prompt", "success": true,
+           "data": {"disposition": "handled"}})
+}
+
+/// Один `handled`-ход: приём подтверждён, конец хода и готовность идут сразу.
+async fn handled_turn(bench: &mut Bench, text: &str) -> (Uuid, RunEnd) {
+    let input = bench.input(text);
+    let command_id = input.command_id;
+    match bench.transmit(&input).await {
+        TransmitOutcome::Accepted(proof) => assert_eq!(proof.kind, "pi_prompt_handled"),
+        other => panic!("handled prompt must stay accepted: {other:?}"),
+    }
+    let end = match bench.event().await {
+        AdapterEvent::RunFinished {
+            input_command_id,
+            end,
+            error_category,
+            ..
+        } => {
+            assert_eq!(input_command_id, command_id);
+            if end == RunEnd::Failed {
+                assert_eq!(
+                    error_category, None,
+                    "unknown command failure has no category"
+                );
+            }
+            end
+        }
+        other => panic!("expected RunFinished, got {other:?}"),
+    };
+    bench.expect_awaiting_input().await;
+    (command_id, end)
+}
+
+#[tokio::test]
+async fn handled_command_error_fails_its_turn_but_stays_accepted() {
+    let error = command_error_frame(
+        "command:boom",
+        "command",
+        json!("BOOM_SYNTHETIC_125 secret-arg-125"),
+    );
+    let script = prompt_script(&[
+        (
+            json!({"type": "prompt", "message": "/boom secret-arg-125"}),
+            vec![error.clone(), handled_response()],
+        ),
+        (
+            json!({"type": "prompt", "message": "/probeonly hello"}),
+            vec![
+                json!({"type": "extension_ui_request", "id": "note-ok", "method": "notify",
+                       "notifyType": "info", "message": "HANDLED_OK"}),
+                handled_response(),
+            ],
+        ),
+    ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    let (_, end) = handled_turn(&mut bench, "/boom secret-arg-125").await;
+    assert_eq!(end, RunEnd::Failed);
+    // Диагностика кадра ошибки сохраняется, но её текст и аргументы наружу не уходят.
+    let diagnostic = bench.event().await;
+    assert!(
+        !format!("{diagnostic:?}").contains("BOOM_SYNTHETIC_125"),
+        "{diagnostic:?}"
+    );
+    match diagnostic {
+        AdapterEvent::Diagnostic {
+            kind, field_names, ..
+        } => {
+            assert_eq!(kind, "extension_error");
+            assert!(
+                field_names.iter().any(|name| name == "extensionPath"),
+                "{field_names:?}"
+            );
+        }
+        other => panic!("expected the preserved extension_error diagnostic, got {other:?}"),
+    }
+    let (_, end) = handled_turn(&mut bench, "/probeonly hello").await;
+    assert_eq!(end, RunEnd::Completed);
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn handled_prompt_ignores_non_matching_command_errors() {
+    let variants: Vec<(Value, &str)> = vec![
+        (
+            command_error_frame("command:other", "command", json!("BOOM_SYNTHETIC_125")),
+            "/boom",
+        ),
+        (
+            // Суффикс имени — другая команда, а не совпадение по префиксу.
+            command_error_frame("command:boom2", "command", json!("BOOM_SYNTHETIC_125")),
+            "/boom",
+        ),
+        (
+            command_error_frame("command:boom", "tool", json!("BOOM_SYNTHETIC_125")),
+            "/boom",
+        ),
+        (
+            command_error_frame("boom", "command", json!("BOOM_SYNTHETIC_125")),
+            "/boom",
+        ),
+        (
+            command_error_frame("command:Boom", "command", json!("BOOM_SYNTHETIC_125")),
+            "/boom",
+        ),
+        (
+            command_error_frame("command:boom", "command", json!(125)),
+            "/boom",
+        ),
+        (
+            command_error_frame("command:boom", "command", json!("")),
+            "/boom",
+        ),
+        // Пробелы перед косой чертой не превращают текст в команду: угадывать нельзя.
+        (
+            command_error_frame("command:boom", "command", json!("BOOM_SYNTHETIC_125")),
+            "  /boom",
+        ),
+        // Префикс отправленной команды не совпадает с именем ошибки.
+        (
+            command_error_frame("command:boom", "command", json!("BOOM_SYNTHETIC_125")),
+            "/boom2 arg",
+        ),
+    ];
+    let steps: Vec<(Value, Vec<Value>)> = variants
+        .iter()
+        .map(|(frame, text)| {
+            (
+                json!({"type": "prompt", "message": text}),
+                vec![frame.clone(), handled_response()],
+            )
+        })
+        .collect();
+    let mut bench = Bench::scripted(&prompt_script(&steps), &[]);
+    bench.start_ok().await;
+    for (_, text) in &variants {
+        let (_, end) = handled_turn(&mut bench, text).await;
+        assert_eq!(end, RunEnd::Completed, "text {text:?} must not fail");
+    }
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn a_stale_command_error_does_not_contaminate_the_next_prompt() {
+    let script = prompt_script(&[
+        (
+            json!({"type": "prompt", "message": "/first"}),
+            vec![
+                command_error_frame("command:second", "command", json!("BOOM_SYNTHETIC_125")),
+                handled_response(),
+            ],
+        ),
+        (
+            json!({"type": "prompt", "message": "/second"}),
+            vec![handled_response()],
+        ),
+    ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    let (_, end) = handled_turn(&mut bench, "/first").await;
+    assert_eq!(end, RunEnd::Completed);
+    // Диагностику первого кадра намеренно не читаем: он остаётся в буфере канала.
+    let (_, end) = handled_turn(&mut bench, "/second").await;
+    assert_eq!(end, RunEnd::Completed);
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn command_error_during_started_and_queued_prompts_does_not_fail_them() {
+    let error = command_error_frame("command:boom", "command", json!("BOOM_SYNTHETIC_125"));
+    let script = prompt_script(&[
+        (
+            json!({"type": "prompt", "message": "plain text"}),
+            vec![
+                error.clone(),
+                json!({"type": "response", "command": "prompt", "success": true,
+                       "data": {"disposition": "started"}}),
+                json!({"type": "agent_start"}),
+                json!({"type": "agent_settled", "aborted": false}),
+            ],
+        ),
+        (
+            json!({"type": "prompt", "message": "/boom"}),
+            vec![
+                error,
+                json!({"type": "response", "command": "prompt", "success": true,
+                       "data": {"disposition": "queued"}}),
+                json!({"type": "agent_start"}),
+                json!({"type": "agent_settled", "aborted": false}),
+            ],
+        ),
+    ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    for text in ["plain text", "/boom"] {
+        assert!(matches!(
+            bench.transmit(&bench.input(text)).await,
+            TransmitOutcome::Accepted(_)
+        ));
+        let (end, _) = bench.until_finished().await;
+        assert_eq!(end, RunEnd::Completed, "text {text:?} must not fail");
+        bench.expect_awaiting_input().await;
+    }
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn command_error_during_a_handled_steer_does_not_fail_the_running_turn() {
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n> {}\n{}\n{}\n{}\n",
+        json!({"type": "prompt", "message": "Stream"}),
+        json!({"type": "response", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        json!({"type": "turn_start"}),
+        json!({"type": "steer", "message": "/boom"}),
+        command_error_frame("command:boom", "command", json!("BOOM_SYNTHETIC_125")),
+        json!({"type": "response", "command": "steer", "success": true,
+               "data": {"disposition": "handled"}}),
+        json!({"type": "agent_settled", "aborted": false}),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    let prompt = bench.input("Stream");
+    let prompt_id = prompt.command_id;
+    assert!(matches!(
+        bench.transmit(&prompt).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let steer = bench.input("/boom");
+    match bench.adapter.steer(&steer).await {
+        SteerOutcome::Accepted(proof) => assert_eq!(proof.kind, "pi_steer_handled"),
+        other => panic!("handled steer stays accepted: {other:?}"),
+    }
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == prompt_id
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == steer.command_id
+        )),
+        "{events:?}"
+    );
+    bench.close().await;
+}
+
 #[tokio::test]
 async fn queued_prompt_when_idle_is_accepted_with_diagnostic() {
     let mut bench = Bench::new(&evidence_path("turn"), &["--queued-prompt"]);

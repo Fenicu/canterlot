@@ -409,6 +409,20 @@ impl PiAdapter {
             .await
     }
 
+    /// `prompt` с наблюдением за отказом именно отправленной команды:
+    /// второй элемент — был ли такой кадр во время этого ожидания.
+    async fn request_prompt(
+        &mut self,
+        id: &str,
+        body: Value,
+        watch: Option<&str>,
+    ) -> Result<(Value, bool), rpc::RpcError> {
+        let proc = self.proc.as_mut().ok_or(rpc::RpcError::Closed)?;
+        proc.channel()
+            .request_with_id_watching(id, "prompt", body, self.deadline, watch)
+            .await
+    }
+
     async fn get_state(&mut self) -> Result<Value, rpc::RpcError> {
         self.request("get_state", json!({})).await
     }
@@ -1362,11 +1376,14 @@ impl PiAdapter {
             Err(reason) => return TransmitOutcome::Rejected(reason.into()),
         };
         let id = input::proof_id(input.command_id, input.attempt);
+        // Имя команды берётся из отправляемого кадра, а не из исходного текста:
+        // вложения меняют текст, и именно кадр увидит Pi.
+        let watch = command_extension_path(&input::visible_text(&body));
         if let Some(translator) = self.translator.as_mut() {
             translator.begin_run(input.command_id);
         }
-        match self.request_with_id(&id, "prompt", body).await {
-            Ok(reply) => {
+        match self.request_prompt(&id, body, watch.as_deref()).await {
+            Ok((reply, command_failed)) => {
                 let disposition = reply
                     .get("disposition")
                     .and_then(Value::as_str)
@@ -1381,7 +1398,13 @@ impl PiAdapter {
                     }
                     "handled" => {
                         self.running = false;
+                        // Отказ команды виден только когда пришёл до ответа на
+                        // этот самый `prompt`: приём всё равно подтверждён,
+                        // поэтому не отказ и не повтор, а один конец хода.
                         let events = match self.translator.as_mut() {
+                            Some(translator) if command_failed => {
+                                translator.handled_failed(input.command_id)
+                            }
                             Some(translator) => translator.handled(input.command_id),
                             None => Vec::new(),
                         };
@@ -2219,6 +2242,20 @@ impl PiAdapter {
             payload: json!({"tool_call_id": tool_call_id}),
         })
     }
+}
+
+/// Путь команды из фактически отправленного текста Pi: `/имя`, дальше имя —
+/// до первого пробела. Подрезка по краям не делается: текст с ведущими
+/// пробелами команды не называет, и угадывать её нельзя. Длинное имя не
+/// наблюдаем: состояние ожидания должно оставаться ограниченным.
+fn command_extension_path(message: &str) -> Option<String> {
+    const MAX_COMMAND_NAME: usize = 128;
+    let name = message
+        .strip_prefix('/')?
+        .split(' ')
+        .next()
+        .filter(|name| !name.is_empty() && name.len() <= MAX_COMMAND_NAME)?;
+    Some(format!("command:{name}"))
 }
 
 /// Значение ответа для диалога Pi: одиночное — строкой, множественное — JSON.

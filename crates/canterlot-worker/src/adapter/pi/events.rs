@@ -413,9 +413,20 @@ impl Translator {
 
     /// `handled`: команда расширения поглотила ввод, хода и `agent_settled` не будет.
     pub fn handled(&mut self, command: Uuid) -> Vec<AdapterEvent> {
+        self.handled_with(command, RunEnd::Completed)
+    }
+
+    /// `handled` с явной ошибкой той же команды во время ожидания ввода:
+    /// ход закрывается отказом, но текст ошибки наружу не идёт — он остаётся
+    /// только в диагностике кадра, как у остальных `extension_error`.
+    pub fn handled_failed(&mut self, command: Uuid) -> Vec<AdapterEvent> {
+        self.handled_with(command, RunEnd::Failed)
+    }
+
+    fn handled_with(&mut self, command: Uuid, end: RunEnd) -> Vec<AdapterEvent> {
         self.command = Some(command);
         let mut out = VecDeque::new();
-        self.finish_run(&mut out, RunEnd::Completed);
+        self.finish_run(&mut out, end);
         out.into()
     }
 
