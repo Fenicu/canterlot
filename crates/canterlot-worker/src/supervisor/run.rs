@@ -1297,6 +1297,8 @@ impl Supervisor {
             down::Msg::ShareResult(result) => self.on_share_result(result).await?,
             down::Msg::DeliverDecision(decision) => self.on_decision(decision).await?,
             down::Msg::AgentCallResult(result) => self.on_agent_call_result(result).await,
+            // Каталог исполнения пока никем не согласован: запрос игнорируется.
+            down::Msg::RequestSessionCatalog(_) => {}
         }
         Ok(())
     }

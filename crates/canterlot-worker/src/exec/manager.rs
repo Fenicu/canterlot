@@ -2622,6 +2622,8 @@ impl Actor {
                 }
             }
             up::Msg::DecisionOutcome(_) => {}
+            // Каталог исполнения пока никем не согласован: ответ игнорируется.
+            up::Msg::SessionCatalog(_) => {}
             up::Msg::Attached(_) => {}
             up::Msg::CliStarted(started) => self.on_cli_started(started).await?,
             up::Msg::AgentCall(call) => {
