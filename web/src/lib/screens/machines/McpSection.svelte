@@ -274,10 +274,11 @@
           {#each form.env as pair, index (index)}
             <div class="pair">
               <input bind:value={pair.key} placeholder="KEY" aria-label="Ключ" />
-              <input bind:value={pair.value} placeholder={pair.keep ? 'значение скрыто' : 'значение'} aria-label="Значение"
+              <input bind:value={pair.value} placeholder={pair.keep ? '' : 'значение'} aria-label="Значение"
+                aria-describedby={pair.keep ? `env-secret-${index}` : undefined}
                 oninput={() => { pair.keep = pair.keep && pair.value === ''; }} />
-              {#if pair.keep}<span class="hidden">значение скрыто</span>{/if}
               <button type="button" onclick={() => removePair('env', index)}>Убрать</button>
+              {#if pair.keep}<span class="hidden" id={`env-secret-${index}`}>значение скрыто</span>{/if}
             </div>
           {/each}
           <button type="button" onclick={() => addPair('env')}>Добавить переменную</button>
@@ -290,10 +291,11 @@
           {#each form.headers as pair, index (index)}
             <div class="pair">
               <input bind:value={pair.key} placeholder="Authorization" aria-label="Ключ" />
-              <input bind:value={pair.value} placeholder={pair.keep ? 'значение скрыто' : 'значение'} aria-label="Значение"
+              <input bind:value={pair.value} placeholder={pair.keep ? '' : 'значение'} aria-label="Значение"
+                aria-describedby={pair.keep ? `headers-secret-${index}` : undefined}
                 oninput={() => { pair.keep = pair.keep && pair.value === ''; }} />
-              {#if pair.keep}<span class="hidden">значение скрыто</span>{/if}
               <button type="button" onclick={() => removePair('headers', index)}>Убрать</button>
+              {#if pair.keep}<span class="hidden" id={`headers-secret-${index}`}>значение скрыто</span>{/if}
             </div>
           {/each}
           <button type="button" onclick={() => addPair('headers')}>Добавить заголовок</button>
@@ -363,7 +365,7 @@
 />
 
 <style>
-  .mcp { background: var(--surface); border-radius: var(--radius-card); padding: var(--s5) var(--s6); margin-block: var(--s4); }
+  .mcp { min-width: 0; background: var(--surface); border-radius: var(--radius-card); padding: var(--s5) var(--s6); margin-block: var(--s4); }
   .mcp .head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); }
   .mcp h3 { margin: 0 0 var(--s3); }
   .mcp h4 { margin: var(--s4) 0 var(--s2); font-size: var(--fs-meta); color: var(--muted); }
@@ -379,11 +381,22 @@
   .mcp .error { margin: var(--s3) 0 0; color: var(--danger); font-size: var(--fs-meta); }
   .mcp .notice { margin: var(--s3) 0 0; color: var(--muted); font-size: var(--fs-meta); }
   .mcp .warn { color: var(--danger); font-size: var(--fs-meta); }
-  .mcp .hidden { color: var(--muted); font-size: var(--fs-meta); }
-  .mcp .form { display: grid; gap: var(--s3); margin-block: var(--s3); }
+  /* Подсказка о скрытом значении стоит отдельной строкой пары: в третьей колонке она сжималась до буквы. */
+  .mcp .hidden { grid-column: 1 / -1; color: var(--muted); font-size: var(--fs-meta); overflow-wrap: anywhere; }
+  .mcp .form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); min-width: 0; margin-block: var(--s3); }
+  .mcp .form > * { min-width: 0; }
   .mcp .form label { display: grid; gap: var(--s1); }
-  .mcp .form fieldset { display: grid; gap: var(--s2); border: var(--hairline) solid var(--line); padding: var(--s3); }
-  .mcp .pair { display: grid; grid-template-columns: 1fr 1fr auto; gap: var(--s2); align-items: center; }
+  /* Поле не диктует ширину формы своим размером по умолчанию — иначе при крупном тексте оно распирает карточку. */
+  .mcp .form label > input:not([type='checkbox']), .mcp .form label > select { width: 100%; min-width: 0; }
+  .mcp .form fieldset { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s2); min-width: 0; border: var(--hairline) solid var(--line); padding: var(--s3); }
+  /* Поля пары ужимаются вместе с карточкой: без minmax(0) собственный размер поля распирал сетку. */
+  .mcp .pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: var(--s2); align-items: center; }
+  .mcp .pair input { min-width: 0; width: 100%; }
+  /* На телефоне ключ занимает свою строку, значение делит её с кнопкой: при крупном тексте поля не сжимаются до пары букв. */
+  @media (max-width: 30rem) {
+    .mcp .pair { grid-template-columns: minmax(0, 1fr) auto; }
+    .mcp .pair input:first-child { grid-column: 1 / -1; }
+  }
   .mcp .actions { display: flex; gap: var(--s2); flex-wrap: wrap; }
   .mcp input, .mcp textarea, .mcp select { font: inherit; min-height: var(--s10); }
   .mcp textarea { min-height: var(--s10); resize: vertical; width: 100%; }
