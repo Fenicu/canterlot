@@ -316,14 +316,11 @@ struct PendingTurn {
 /// Слот пуст с момента забора: повторной отправки той же строки не будет
 /// ни при ошибке записи, ни при отмене ожидающего будущего (писатель
 /// буферизует строку до своего первого ожидания).
-async fn take_and_write<W, Fut>(
+async fn take_and_write<W>(
     slot: &mut Option<Value>,
     writer: &mut W,
-    write: impl FnOnce(&mut W, Value) -> Fut,
-) -> std::io::Result<bool>
-where
-    Fut: std::future::Future<Output = std::io::Result<()>>,
-{
+    mut write: impl AsyncFnMut(&mut W, Value) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
     let Some(line) = slot.take() else {
         return Ok(false);
     };
@@ -1668,9 +1665,11 @@ impl CodexAdapter {
         let Some(proc) = self.proc.as_mut() else {
             return;
         };
-        let failed = take_and_write(&mut self.catalog_outbound, proc, |proc, line| async move {
-            proc.write_message(&line).await
-        })
+        let failed = take_and_write(
+            &mut self.catalog_outbound,
+            proc,
+            async move |proc: &mut AppServerProcess, line: Value| proc.write_message(&line).await,
+        )
         .await
         .is_err();
         if failed {
@@ -3599,9 +3598,11 @@ mod catalog_revalidate_tests {
         let mut writer = StallWriter {
             buffered: Vec::new(),
         };
-        let mut handoff = Box::pin(take_and_write(&mut slot, &mut writer, |writer, line| {
-            writer.write_stall(line)
-        }));
+        let mut handoff = Box::pin(take_and_write(
+            &mut slot,
+            &mut writer,
+            async move |writer: &mut StallWriter, line: Value| writer.write_stall(line).await,
+        ));
         let waker = std::task::Waker::from(std::sync::Arc::new(NoopWaker));
         let mut context = std::task::Context::from_waker(&waker);
         assert!(handoff.as_mut().poll(&mut context).is_pending());
@@ -3616,9 +3617,11 @@ mod catalog_revalidate_tests {
         let mut writer = StallWriter {
             buffered: Vec::new(),
         };
-        let result = take_and_write(&mut slot, &mut writer, |writer, line| {
-            writer.write_err(line)
-        })
+        let result = take_and_write(
+            &mut slot,
+            &mut writer,
+            async move |writer: &mut StallWriter, line: Value| writer.write_err(line).await,
+        )
         .await;
         assert!(result.is_err());
         assert!(slot.is_none());
@@ -3631,16 +3634,22 @@ mod catalog_revalidate_tests {
         let mut writer = StallWriter {
             buffered: Vec::new(),
         };
-        let written = take_and_write(&mut slot, &mut writer, |writer, line| writer.write_ok(line))
-            .await
-            .expect("written");
+        let written = take_and_write(
+            &mut slot,
+            &mut writer,
+            async move |writer: &mut StallWriter, line: Value| writer.write_ok(line).await,
+        )
+        .await
+        .expect("written");
         assert!(written);
         assert!(slot.is_none());
         assert_eq!(writer.buffered.len(), 1);
         let mut empty: Option<Value> = None;
-        let written = take_and_write(&mut empty, &mut writer, |writer, line| {
-            writer.write_ok(line)
-        })
+        let written = take_and_write(
+            &mut empty,
+            &mut writer,
+            async move |writer: &mut StallWriter, line: Value| writer.write_ok(line).await,
+        )
         .await
         .expect("no line");
         assert!(!written);
