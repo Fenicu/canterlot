@@ -490,7 +490,7 @@ mod tests {
         let mut lo = 0usize;
         let mut hi = MAX_RECORD_BYTES;
         while lo < hi {
-            let mid = (lo + hi + 1) / 2;
+            let mid = (lo + hi).div_ceil(2);
             if fits(mid) <= MAX_RECORD_BYTES {
                 lo = mid;
             } else {
