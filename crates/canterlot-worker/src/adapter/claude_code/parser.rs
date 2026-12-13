@@ -481,7 +481,7 @@ pub struct Parser {
     streamed_messages: HashSet<String>,
     assembler: ToolInputAssembler,
     /// Последний замер главного агента с его моделью: замер прежней модели
-    /// новой не отдаётся, даже если у новой замера ещё нет.
+    /// новой не отдаётся, а ушедший в итог хода не повторяется в следующем.
     last_usage: Option<(String, MessageUsage)>,
     /// Ручное сжатие по кнопке ждёт своей границы: адаптер выставил флаг через `compact`.
     compact_manual: bool,
@@ -613,6 +613,11 @@ impl Parser {
     }
 
     pub fn set_input_command(&mut self, id: Uuid) {
+        // Команда вне открытого и пробуждающего хода начинает свой замер с нуля;
+        // идущий ход (steer) и принятый пробуждающий — combined, их замер общий.
+        if !self.command_open && !self.wake_turn_open() {
+            self.last_usage = None;
+        }
         self.input_command = Some(id);
         self.command_open = true;
         self.last_error_category = None;
@@ -799,6 +804,7 @@ impl Parser {
     }
 
     pub fn reset_process(&mut self) {
+        self.last_usage = None;
         self.command_open = false;
         self.wake = None;
         self.cli_turn = false;
@@ -1458,7 +1464,10 @@ impl Parser {
                         .and_then(serde_json::Value::as_str),
                     parent,
                 );
-                if let Some(usage) = message.and_then(|message| message.get("usage")) {
+                // Синтетический кадр — не замер модели: его нули не затирают настоящий.
+                if let Some(usage) = message.and_then(|message| message.get("usage"))
+                    && !Self::synthetic_message(message)
+                {
                     self.note_usage(usage, parent, out);
                 }
                 if let Some(answer) = Self::answer_frame(value) {
@@ -1857,7 +1866,10 @@ impl Parser {
                 .and_then(serde_json::Value::as_str),
             parent,
         );
-        if let Some(usage) = message.and_then(|message| message.get("usage")) {
+        // Синтетический кадр — не замер модели: его нули не затирают настоящий.
+        if let Some(usage) = message.and_then(|message| message.get("usage"))
+            && !Self::synthetic_message(message)
+        {
             self.note_usage(usage, parent, out);
         }
         if let Some(answer) = Self::answer_frame(value) {
@@ -2279,9 +2291,11 @@ impl Parser {
         if let Some(input_command_id) = finished {
             let usage = self.turn_usage(value);
             let main = self.effective_main_model();
-            // Замер обязан принадлежать текущей главной модели: прежний замер
-            // новой модели не отдаётся. Без доказанной модели — как раньше.
-            let last = match &self.last_usage {
+            // Замер обязан принадлежать текущей главной модели и этому ходу:
+            // прежний замер новой модели не отдаётся, а свой уходит в итог.
+            // Без доказанной модели — как раньше.
+            let stored = self.last_usage.take();
+            let last = match &stored {
                 Some((model, measured))
                     if self.main_model.is_none()
                         || self.main_model.as_deref() == Some(model.as_str()) =>
