@@ -3120,6 +3120,7 @@ impl Supervisor {
                         }
                     } as i32,
                     error_category: error_category.unwrap_or_default().to_owned(),
+                    resolved_fork_cut: None,
                 }))?;
                 if ours {
                     self.active_turn = None;

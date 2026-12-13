@@ -470,6 +470,7 @@ async fn failed_run(run: &mut Run, pool: &PgPool) -> (Uuid, Uuid) {
         git: None,
         end: RunEnd::Failed as i32,
         error_category: "authentication_failed".into(),
+        resolved_fork_cut: None,
     })])
     .await;
     (input.input_id, command)
@@ -509,6 +510,7 @@ async fn turn(
         git: None,
         end: end as i32,
         error_category: category.into(),
+        resolved_fork_cut: None,
     })])
     .await;
     (input.input_id, command)

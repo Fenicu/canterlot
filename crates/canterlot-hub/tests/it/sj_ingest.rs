@@ -1058,3 +1058,782 @@ async fn a_delta_batch_costs_few_round_trips_and_does_not_wake_the_dispatcher() 
     assert_eq!(triggers.try_recv().ok(), Some(run.seed.conversation_id));
     Ok(())
 }
+
+// ---------------------------------------------------------------- поздняя привязка точки
+
+const LATE_HARNESS: &str = "opencode";
+const LATE_NATIVE: &str = "native-opencode-session";
+const LATE_CUT: &str = "cut-a";
+
+struct LateTurn {
+    command: Uuid,
+    input: Uuid,
+}
+
+/// Ввод уже передаётся, но ещё не принят: обычная квитанция `InputAccepted` ниже
+/// доказывает принятие и открывает ход так же, как это делает настоящий воркер.
+async fn late_pending_turn(run: &Run, pool: &PgPool, number: i64) -> LateTurn {
+    let command = Uuid::now_v7();
+    let input = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands
+           (id,machine_id,conversation_id,execution_id,execution_generation,kind,payload,
+            delivery_state,dispatch_attempt,last_status,last_status_rank)
+         values($1,$2,$3,$4,$5,'deliver_input','{}'::jsonb,
+                'stored_on_machine',1,'transmission_started',2)",
+    )
+    .bind(command)
+    .bind(run.seed.machine_id)
+    .bind(run.seed.conversation_id)
+    .bind(run.execution.execution_id)
+    .bind(run.execution.generation)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into inputs
+           (id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at)
+         values($1,$2,$3,$4,$5,'[]'::jsonb,'transmitting',$6,now())",
+    )
+    .bind(input)
+    .bind(run.seed.conversation_id)
+    .bind(run.seed.owner_id)
+    .bind(number)
+    .bind(Uuid::now_v7().to_string())
+    .bind(command)
+    .execute(pool)
+    .await
+    .unwrap();
+    LateTurn { command, input }
+}
+
+async fn late_run(pool: &PgPool) -> Run {
+    late_run_with(pool, LATE_HARNESS).await
+}
+
+async fn late_run_with(pool: &PgPool, harness: &str) -> Run {
+    let run = Run::new(pool).await;
+    sqlx::query("update conversations set harness=$2,model='opencode-go/pro' where id=$1")
+        .bind(run.seed.conversation_id)
+        .bind(harness)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("update executions set native_conversation_id=$2 where id=$1")
+        .bind(run.execution.execution_id)
+        .bind(LATE_NATIVE)
+        .execute(pool)
+        .await
+        .unwrap();
+    run
+}
+
+fn late_resolved(cut: &str, attempt: u32, execution: Uuid, native: &str) -> ResolvedForkCut {
+    ResolvedForkCut {
+        cut: Some(ForkCut {
+            harness: LATE_HARNESS.into(),
+            execution_id: execution.to_string(),
+            native_session_id: native.into(),
+            cut: cut.into(),
+        }),
+        dispatch_attempt: attempt,
+    }
+}
+
+fn late_finished(run: &Run, command: Uuid, cut: Option<ResolvedForkCut>) -> RunFinished {
+    RunFinished {
+        adopted: false,
+        execution_id: run.execution.execution_id.to_string(),
+        input_command_id: command.to_string(),
+        duration_ms: 1000,
+        machine_time_ms: 0,
+        context_tokens: 123,
+        context_window_tokens: 200_000,
+        usage: vec![ModelUsage {
+            model: "opencode-go/pro".into(),
+            agent: "main".into(),
+            input_tokens: 10,
+            output_tokens: 20,
+            cache_read_tokens: 3,
+            cache_write_tokens: 4,
+            ..Default::default()
+        }],
+        git: None,
+        end: RunEnd::Completed as i32,
+        error_category: String::new(),
+        resolved_fork_cut: cut,
+    }
+}
+
+fn late_accept(turn: &LateTurn, cut: Option<ForkCut>) -> Body {
+    Body::InputAccepted(InputAccepted {
+        command_id: turn.command.to_string(),
+        dispatch_attempt: 1,
+        machine_time_ms: 0,
+        fork_cut: cut,
+    })
+}
+
+async fn stored_cut(pool: &PgPool, input: Uuid) -> Option<(String, bool)> {
+    sqlx::query_as("select cut,conflicted from input_fork_cuts where input_id=$1")
+        .bind(input)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+async fn queue_state(pool: &PgPool, conversation: Uuid) -> (String, Option<Uuid>, Value, Value) {
+    sqlx::query_as(
+        "select run_slot,run_slot_input_id,pause_reasons,hold_reasons
+           from queue_state where conversation_id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn finish_state(
+    pool: &PgPool,
+    command: Uuid,
+) -> (Option<chrono::DateTime<chrono::Utc>>, i32, i64) {
+    sqlx::query_as(
+        "select r.finished_at,r.finish_count,
+                (select count(*) from run_model_usage u
+                  where u.input_command_id=r.input_command_id)
+           from runs r where r.input_command_id=$1",
+    )
+    .bind(command)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn assert_finished(pool: &PgPool, run: &Run, turn: &LateTurn) {
+    let finished: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select finished_at from runs where input_command_id=$1")
+            .bind(turn.command)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(finished.is_some(), "valid finish must be stored");
+    let usage: i64 =
+        sqlx::query_scalar("select count(*) from run_model_usage where input_command_id=$1")
+            .bind(turn.command)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(usage, 1, "usage must survive any optional-cut problem");
+    let _ = run;
+}
+
+#[tokio::test]
+async fn a_late_cut_binds_the_finish_of_a_proven_accepted_turn() -> TestResult {
+    let pool = testkit::db().await;
+    let mut run = late_run(&pool).await;
+    run.send(vec![run.opened(), run.state("running", "")]).await;
+    let turn = late_pending_turn(&run, &pool, 1).await;
+    run.send(vec![late_accept(&turn, None)]).await;
+    assert_eq!(stored_cut(&pool, turn.input).await, None);
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        turn.command,
+        Some(late_resolved(
+            LATE_CUT,
+            1,
+            run.execution.execution_id,
+            LATE_NATIVE,
+        )),
+    ))])
+    .await;
+    assert_eq!(
+        stored_cut(&pool, turn.input).await,
+        Some((LATE_CUT.into(), false))
+    );
+    assert_finished(&pool, &run, &turn).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_cut_refuses_unproven_turns_without_costing_the_finish() -> TestResult {
+    let pool = testkit::db().await;
+    let mut run = late_run(&pool).await;
+    run.send(vec![run.opened(), run.state("running", "")]).await;
+    let execution = run.execution.execution_id;
+
+    // Ввод не принят: ход есть, но точки нет.
+    let missing = late_pending_turn(&run, &pool, 1).await;
+    sqlx::query(
+        "insert into runs(input_command_id,execution_id,conversation_id,provider,started_at,exact,account)
+         values($1,$2,$3,'opencode',now()-interval '1 second',true,'owner')",
+    )
+    .bind(missing.command)
+    .bind(execution)
+    .bind(run.seed.conversation_id)
+    .execute(&pool)
+    .await?;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        missing.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(stored_cut(&pool, missing.input).await, None);
+    assert_finished(&pool, &run, &missing).await;
+
+    // Синтетический ход: строки `runs` до финала не было, её создала длительность.
+    let synthetic = late_pending_turn(&run, &pool, 2).await;
+    run.send(vec![late_accept(&synthetic, None)]).await;
+    sqlx::query("delete from runs where input_command_id=$1")
+        .bind(synthetic.command)
+        .execute(&pool)
+        .await?;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        synthetic.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(stored_cut(&pool, synthetic.input).await, None);
+
+    // Влитый в ход ввод: его собственная выдача заменена вливанием.
+    let steered = late_pending_turn(&run, &pool, 3).await;
+    run.send(vec![late_accept(&steered, None)]).await;
+    sqlx::query("update commands set result='{\"superseded\":\"accepted\"}'::jsonb where id=$1")
+        .bind(steered.command)
+        .execute(&pool)
+        .await?;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        steered.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(stored_cut(&pool, steered.input).await, None);
+
+    // Другая попытка того же ввода.
+    let other_attempt = late_pending_turn(&run, &pool, 4).await;
+    run.send(vec![late_accept(&other_attempt, None)]).await;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        other_attempt.command,
+        Some(late_resolved(LATE_CUT, 2, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(stored_cut(&pool, other_attempt.input).await, None);
+
+    // Чужое поколение: команда принадлежит следующему запуску.
+    let stale = late_pending_turn(&run, &pool, 5).await;
+    run.send(vec![late_accept(&stale, None)]).await;
+    sqlx::query("update commands set execution_generation=execution_generation+1 where id=$1")
+        .bind(stale.command)
+        .execute(&pool)
+        .await?;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        stale.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(stored_cut(&pool, stale.input).await, None);
+
+    // Откат отгородил исполнение.
+    let rewound = late_pending_turn(&run, &pool, 6).await;
+    run.send(vec![late_accept(&rewound, None)]).await;
+    sqlx::query(
+        "insert into conversation_rewinds
+           (id,conversation_id,input_id,cut_input_id,from_seq,fence_generation,excerpt,
+            restore_text,state,created_seq)
+         values($1,$2,$3,$3,0,$4,'','', 'pending',500)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(run.seed.conversation_id)
+    .bind(rewound.input)
+    .bind(run.execution.generation)
+    .execute(&pool)
+    .await?;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        rewound.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(stored_cut(&pool, rewound.input).await, None);
+
+    assert_finished(&pool, &run, &steered).await;
+    assert_finished(&pool, &run, &other_attempt).await;
+    assert_finished(&pool, &run, &stale).await;
+    assert_finished(&pool, &run, &rewound).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_cut_refuses_illegal_proofs_and_stale_duplicates() -> TestResult {
+    let pool = testkit::db().await;
+    let mut run = late_run(&pool).await;
+    run.send(vec![run.opened(), run.state("running", "")]).await;
+    let execution = run.execution.execution_id;
+
+    // Неуспешный финал.
+    let failed = late_pending_turn(&run, &pool, 1).await;
+    run.send(vec![late_accept(&failed, None)]).await;
+    let mut fact = late_finished(
+        &run,
+        failed.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    );
+    fact.end = RunEnd::Failed as i32;
+    run.send(vec![Body::RunFinished(fact)]).await;
+    assert_eq!(stored_cut(&pool, failed.input).await, None);
+    assert_finished(&pool, &run, &failed).await;
+
+    // Приписанный ход.
+    let adopted = late_pending_turn(&run, &pool, 2).await;
+    run.send(vec![late_accept(&adopted, None)]).await;
+    let mut fact = late_finished(
+        &run,
+        adopted.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    );
+    fact.adopted = true;
+    run.send(vec![Body::RunFinished(fact)]).await;
+    assert_eq!(stored_cut(&pool, adopted.input).await, None);
+    assert_finished(&pool, &run, &adopted).await;
+
+    // Вложенное исполнение не совпало с внешним.
+    let nested = late_pending_turn(&run, &pool, 3).await;
+    run.send(vec![late_accept(&nested, None)]).await;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        nested.command,
+        Some(late_resolved(LATE_CUT, 1, Uuid::now_v7(), LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(stored_cut(&pool, nested.input).await, None);
+    assert_finished(&pool, &run, &nested).await;
+
+    // Запись того же ввода сначала пришла без точки: поздний дубль её не выдумывает.
+    let duplicate = late_pending_turn(&run, &pool, 4).await;
+    run.send(vec![late_accept(&duplicate, None)]).await;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        duplicate.command,
+        None,
+    ))])
+    .await;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        duplicate.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(stored_cut(&pool, duplicate.input).await, None);
+    let finishes: i32 =
+        sqlx::query_scalar("select finish_count from runs where input_command_id=$1")
+            .bind(duplicate.command)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(finishes, 1, "the duplicate must not replay the finish");
+
+    // Чужой SJ той же машины приносит финал своего старого исполнения.
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,2,'stopped')",
+    )
+    .bind(other)
+    .bind(run.seed.conversation_id)
+    .execute(&pool)
+    .await?;
+    let foreign = late_pending_turn(&run, &pool, 5).await;
+    run.send(vec![late_accept(&foreign, None)]).await;
+    let batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: other.to_string(),
+                        generation: 2,
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::RunFinished(late_finished(
+                        &run,
+                        foreign.command,
+                        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+                    ))),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        run.ingest
+            .apply_batch(
+                run.seed.machine_id,
+                &run.seed.credential_digest(),
+                JournalKind::Sj,
+                &batch,
+            )
+            .await
+            .unwrap(),
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    assert_eq!(stored_cut(&pool, foreign.input).await, None);
+    assert_finished(&pool, &run, &foreign).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_damaged_late_cut_never_cancels_the_finish() -> TestResult {
+    let pool = testkit::db().await;
+    let mut run = late_run(&pool).await;
+    run.send(vec![run.opened(), run.state("running", "")]).await;
+    let execution = run.execution.execution_id;
+
+    let mut unknown_harness = late_resolved(LATE_CUT, 1, execution, LATE_NATIVE);
+    unknown_harness.cut.as_mut().unwrap().harness = "synthetic".into();
+    let mut nul_cut = late_resolved(LATE_CUT, 1, execution, LATE_NATIVE);
+    nul_cut.cut.as_mut().unwrap().cut = "cut\0tail".into();
+    let mut huge_cut = late_resolved(LATE_CUT, 1, execution, LATE_NATIVE);
+    huge_cut.cut.as_mut().unwrap().cut = "x".repeat(64 * 1024);
+    let mut empty_native = late_resolved(LATE_CUT, 1, execution, LATE_NATIVE);
+    empty_native.cut.as_mut().unwrap().native_session_id.clear();
+    let mut broken_execution = late_resolved(LATE_CUT, 1, execution, LATE_NATIVE);
+    broken_execution.cut.as_mut().unwrap().execution_id = "not-a-uuid".into();
+    let cases = [
+        late_resolved(LATE_CUT, 0, execution, LATE_NATIVE),
+        late_resolved(LATE_CUT, u32::MAX, execution, LATE_NATIVE),
+        unknown_harness,
+        nul_cut,
+        huge_cut,
+        empty_native,
+        broken_execution,
+    ];
+    for (number, cut) in (1i64..).zip(cases) {
+        let turn = late_pending_turn(&run, &pool, number).await;
+        run.send(vec![late_accept(&turn, None)]).await;
+        run.send(vec![Body::RunFinished(late_finished(
+            &run,
+            turn.command,
+            Some(cut),
+        ))])
+        .await;
+        assert_eq!(stored_cut(&pool, turn.input).await, None);
+        assert_finished(&pool, &run, &turn).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_valid_late_finish_poisons_the_first_cut() -> TestResult {
+    let pool = testkit::db().await;
+    let mut run = late_run(&pool).await;
+    run.send(vec![run.opened(), run.state("running", "")]).await;
+    let execution = run.execution.execution_id;
+    let turn = late_pending_turn(&run, &pool, 1).await;
+    run.send(vec![late_accept(&turn, None)]).await;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        turn.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(
+        stored_cut(&pool, turn.input).await,
+        Some((LATE_CUT.into(), false))
+    );
+    let before = finish_state(&pool, turn.command).await;
+    let queue = queue_state(&pool, run.seed.conversation_id).await;
+
+    // Второй допустимый финал того же ввода с другой точкой, но с новым номером SJ.
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        turn.command,
+        Some(late_resolved("cut-b", 1, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(
+        stored_cut(&pool, turn.input).await,
+        Some((LATE_CUT.into(), true))
+    );
+    assert_eq!(
+        finish_state(&pool, turn.command).await,
+        before,
+        "the repeat must not replay the finish or its usage"
+    );
+    assert_eq!(
+        queue_state(&pool, run.seed.conversation_id).await,
+        queue,
+        "the repeat must not touch the queue"
+    );
+
+    // Повтор первой точки после конфликта доверие не возвращает.
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        turn.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(
+        stored_cut(&pool, turn.input).await,
+        Some((LATE_CUT.into(), true))
+    );
+    assert_eq!(finish_state(&pool, turn.command).await, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn identical_late_replays_do_not_poison() -> TestResult {
+    let pool = testkit::db().await;
+    let mut run = late_run(&pool).await;
+    run.send(vec![run.opened(), run.state("running", "")]).await;
+    let execution = run.execution.execution_id;
+    let turn = late_pending_turn(&run, &pool, 1).await;
+    run.send(vec![late_accept(&turn, None)]).await;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        turn.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(
+        stored_cut(&pool, turn.input).await,
+        Some((LATE_CUT.into(), false))
+    );
+    let before = finish_state(&pool, turn.command).await;
+    for _ in 0..2 {
+        run.send(vec![Body::RunFinished(late_finished(
+            &run,
+            turn.command,
+            Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+        ))])
+        .await;
+        assert_eq!(
+            stored_cut(&pool, turn.input).await,
+            Some((LATE_CUT.into(), false))
+        );
+        assert_eq!(finish_state(&pool, turn.command).await, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_late_replays_cannot_poison_an_existing_cut() -> TestResult {
+    let pool = testkit::db().await;
+    let mut run = late_run(&pool).await;
+    run.send(vec![run.opened(), run.state("running", "")]).await;
+    let execution = run.execution.execution_id;
+    let turn = late_pending_turn(&run, &pool, 1).await;
+    run.send(vec![late_accept(&turn, None)]).await;
+    let proof = |run: &Run, cut: &str, attempt: u32, execution: Uuid, native: &str| {
+        Body::RunFinished(late_finished(
+            run,
+            turn.command,
+            Some(late_resolved(cut, attempt, execution, native)),
+        ))
+    };
+    run.send(vec![proof(&run, LATE_CUT, 1, execution, LATE_NATIVE)])
+        .await;
+    let stored = |pool: PgPool, input: Uuid| async move {
+        sqlx::query_as::<_, (String, bool)>(
+            "select cut,conflicted from input_fork_cuts where input_id=$1",
+        )
+        .bind(input)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        stored(pool.clone(), turn.input).await,
+        (LATE_CUT.into(), false)
+    );
+
+    // Чужой SJ той же машины.
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,2,'stopped')",
+    )
+    .bind(other)
+    .bind(run.seed.conversation_id)
+    .execute(&pool)
+    .await?;
+    let batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: other.to_string(),
+                        generation: 2,
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(proof(&run, "cut-b", 1, execution, LATE_NATIVE)),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        run.ingest
+            .apply_batch(
+                run.seed.machine_id,
+                &run.seed.credential_digest(),
+                JournalKind::Sj,
+                &batch,
+            )
+            .await
+            .unwrap(),
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    assert_eq!(
+        stored(pool.clone(), turn.input).await,
+        (LATE_CUT.into(), false)
+    );
+
+    // Другая попытка, чужая родная сессия, чужое вложенное исполнение, чужой харнесс и NUL.
+    for body in [
+        proof(&run, "cut-b", 2, execution, LATE_NATIVE),
+        proof(&run, "cut-b", 1, execution, "another-native"),
+        proof(&run, "cut-b", 1, Uuid::now_v7(), LATE_NATIVE),
+        {
+            let mut resolved = late_resolved("cut-b", 1, execution, LATE_NATIVE);
+            resolved.cut.as_mut().unwrap().harness = "synthetic".into();
+            Body::RunFinished(late_finished(&run, turn.command, Some(resolved)))
+        },
+        {
+            let mut resolved = late_resolved("cut-b", 1, execution, LATE_NATIVE);
+            resolved.cut.as_mut().unwrap().cut = "cut\0b".into();
+            Body::RunFinished(late_finished(&run, turn.command, Some(resolved)))
+        },
+    ] {
+        run.send(vec![body]).await;
+        assert_eq!(
+            stored(pool.clone(), turn.input).await,
+            (LATE_CUT.into(), false)
+        );
+    }
+
+    // Отсутствующее поколение не доказывает то же поколение.
+    sqlx::query("update commands set execution_generation=null where id=$1")
+        .bind(turn.command)
+        .execute(&pool)
+        .await?;
+    run.send(vec![proof(&run, "cut-b", 1, execution, LATE_NATIVE)])
+        .await;
+    assert_eq!(
+        stored(pool.clone(), turn.input).await,
+        (LATE_CUT.into(), false)
+    );
+    sqlx::query("update commands set execution_generation=$2 where id=$1")
+        .bind(turn.command)
+        .bind(run.execution.generation)
+        .execute(&pool)
+        .await?;
+
+    // Тот же финал с настоящим поколением и точкой действительно портит первую.
+    run.send(vec![proof(&run, "cut-b", 1, execution, LATE_NATIVE)])
+        .await;
+    assert_eq!(
+        stored(pool.clone(), turn.input).await,
+        (LATE_CUT.into(), true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_first_finish_without_a_cut_never_gets_one_from_a_late_replay() -> TestResult {
+    let pool = testkit::db().await;
+    let mut run = late_run(&pool).await;
+    run.send(vec![run.opened(), run.state("running", "")]).await;
+    let execution = run.execution.execution_id;
+    let turn = late_pending_turn(&run, &pool, 1).await;
+    run.send(vec![late_accept(&turn, None)]).await;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        turn.command,
+        None,
+    ))])
+    .await;
+    assert_eq!(stored_cut(&pool, turn.input).await, None);
+    let before = finish_state(&pool, turn.command).await;
+    for _ in 0..2 {
+        run.send(vec![Body::RunFinished(late_finished(
+            &run,
+            turn.command,
+            Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+        ))])
+        .await;
+        assert_eq!(stored_cut(&pool, turn.input).await, None);
+        assert_eq!(finish_state(&pool, turn.command).await, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_null_generation_cannot_open_a_cut() -> TestResult {
+    let pool = testkit::db().await;
+    let mut run = late_run(&pool).await;
+    run.send(vec![run.opened(), run.state("running", "")]).await;
+    let execution = run.execution.execution_id;
+    let turn = late_pending_turn(&run, &pool, 1).await;
+    run.send(vec![late_accept(&turn, None)]).await;
+    sqlx::query("update commands set execution_generation=null where id=$1")
+        .bind(turn.command)
+        .execute(&pool)
+        .await?;
+    run.send(vec![Body::RunFinished(late_finished(
+        &run,
+        turn.command,
+        Some(late_resolved(LATE_CUT, 1, execution, LATE_NATIVE)),
+    ))])
+    .await;
+    assert_eq!(stored_cut(&pool, turn.input).await, None);
+    assert_finished(&pool, &run, &turn).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_early_pi_or_opencode_cut_cannot_open_the_late_channel() -> TestResult {
+    let pool = testkit::db().await;
+    for harness in ["opencode", "pi"] {
+        let mut run = late_run_with(&pool, harness).await;
+        run.send(vec![run.opened(), run.state("running", "")]).await;
+        let turn = late_pending_turn(&run, &pool, 1).await;
+        let early = ForkCut {
+            harness: harness.into(),
+            execution_id: run.execution.execution_id.to_string(),
+            native_session_id: LATE_NATIVE.into(),
+            cut: LATE_CUT.into(),
+        };
+        run.send(vec![late_accept(&turn, Some(early))]).await;
+        let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+            .bind(turn.input)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(state, "accepted");
+        assert_eq!(
+            stored_cut(&pool, turn.input).await,
+            None,
+            "{harness} early cut must not open the late channel"
+        );
+        run.send(vec![Body::RunFinished(late_finished(
+            &run,
+            turn.command,
+            None,
+        ))])
+        .await;
+        assert_eq!(stored_cut(&pool, turn.input).await, None);
+        assert_finished(&pool, &run, &turn).await;
+    }
+    Ok(())
+}

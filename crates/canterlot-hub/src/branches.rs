@@ -698,7 +698,7 @@ async fn cut_point(
         "select f.harness,f.native_session_id,f.cut,f.execution_id
            from input_fork_cuts f
            join executions e on e.id=f.execution_id
-          where f.input_id=$1 and e.conversation_id=$2",
+          where f.input_id=$1 and e.conversation_id=$2 and not f.conflicted",
     )
     .bind(input_id)
     .bind(conversation_id)
