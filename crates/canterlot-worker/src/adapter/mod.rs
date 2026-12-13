@@ -1184,6 +1184,28 @@ impl SessionCatalogHandle {
         )
     }
 
+    /// Проверка срока и отзыва в момент забора: готовый, но ещё не забранный
+    /// снимок после отзыва или срока отдаётся временным отказом, в том числе
+    /// если его уже предзабрал `is_finished`.
+    fn finish_reply(&self, reply: SessionCatalogReply) -> SessionCatalogReply {
+        let expired = self
+            .deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+        let revoked = self.guard.as_ref().is_some_and(|guard| guard.revoked());
+        if (expired || revoked) && reply.status == SessionCatalogStatus::Ready as i32 {
+            return match reply.request {
+                Some(request) => session_catalog_refusal(request, SessionCatalogStatus::Busy),
+                None => SessionCatalogReply {
+                    request: None,
+                    status: SessionCatalogStatus::Busy as i32,
+                    snapshot_id: String::new(),
+                    entries: Vec::new(),
+                },
+            };
+        }
+        reply
+    }
+
     /// Неблокирующий опрос: `Some` ровно один раз, когда ответ готов.
     /// Отозванный снимок отдаётся временным отказом, а не готовым списком.
     pub fn try_take(&mut self) -> Option<SessionCatalogReply> {
@@ -1200,22 +1222,34 @@ impl SessionCatalogHandle {
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return None,
             }
         };
-        let expired = self
-            .deadline
-            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
-        let revoked = self.guard.as_ref().is_some_and(|guard| guard.revoked());
-        if (expired || revoked) && reply.status == SessionCatalogStatus::Ready as i32 {
-            return Some(match reply.request {
-                Some(request) => session_catalog_refusal(request, SessionCatalogStatus::Busy),
-                None => SessionCatalogReply {
-                    request: None,
-                    status: SessionCatalogStatus::Busy as i32,
-                    snapshot_id: String::new(),
-                    entries: Vec::new(),
-                },
-            });
+        Some(self.finish_reply(reply))
+    }
+
+    /// Ожидающий опрос для цикла сопровождения: `Ready` — ответ уже лежит
+    /// в ручке и заберётся `try_take` (или отправитель закрылся без ответа),
+    /// `Pending` — ответа ещё нет, и пробуждение придёт от отправителя.
+    /// Готовность кэшируется, а не отдаётся из опроса: проигравший в
+    /// `select!` опрос ответ не теряет. Срок и отзыв по-прежнему
+    /// проверяются в момент забора `try_take`.
+    pub fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        use std::future::Future;
+        if self.taken.is_some() || self.receiver.is_none() {
+            return std::task::Poll::Ready(());
         }
-        Some(reply)
+        let mut receiver = self.receiver.take().expect("receiver checked above");
+        match std::pin::Pin::new(&mut receiver).poll(cx) {
+            std::task::Poll::Pending => {
+                self.receiver = Some(receiver);
+                std::task::Poll::Pending
+            }
+            std::task::Poll::Ready(Ok(reply)) => {
+                self.taken = Some(reply);
+                std::task::Poll::Ready(())
+            }
+            // Отправитель закрылся без ответа: ручка завершена пустой,
+            // `is_finished` и дальнейший `try_take` это покажут.
+            std::task::Poll::Ready(Err(_)) => std::task::Poll::Ready(()),
+        }
     }
 
     /// Готов ли ответ или закрыт отправитель без него.
@@ -1284,6 +1318,39 @@ mod catalog_handle_tests {
         let reply = handle.try_take().expect("answered");
         assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
         assert_eq!(reply.entries.len(), 1);
+    }
+
+    #[test]
+    fn poll_ready_waits_then_caches_for_one_take() {
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
+        let (mut handle, sender, _guard) = SessionCatalogHandle::pending(deadline);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert_eq!(handle.poll_ready(&mut cx), std::task::Poll::Pending);
+        sender.send(ready_reply()).unwrap();
+        assert_eq!(handle.poll_ready(&mut cx), std::task::Poll::Ready(()));
+        // Проигравший опрос кэшированный ответ не теряет и не отдаёт дважды.
+        assert_eq!(handle.poll_ready(&mut cx), std::task::Poll::Ready(()));
+        let reply = handle.try_take().expect("cached reply taken once");
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.entries.len(), 1);
+        assert!(handle.try_take().is_none());
+    }
+
+    #[test]
+    fn poll_ready_after_revoke_is_busy_on_take() {
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
+        let (mut handle, sender, guard) = SessionCatalogHandle::pending(deadline);
+        sender.send(ready_reply()).unwrap();
+        assert!(handle.is_finished(), "ready reply is prefetched");
+        guard.revoke();
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert_eq!(handle.poll_ready(&mut cx), std::task::Poll::Ready(()));
+        let reply = handle.try_take().expect("revoked reply taken");
+        assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+        assert!(reply.snapshot_id.is_empty());
+        assert!(reply.entries.is_empty());
     }
 }
 

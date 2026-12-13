@@ -8,7 +8,10 @@ use std::{
 
 use canterlot_proto::{
     goals::{GoalAction, GoalState},
-    limits::{BLOCK_FINAL_INLINE_MAX_BYTES, IPC_PROTOCOL_VERSION},
+    limits::{
+        BLOCK_FINAL_INLINE_MAX_BYTES, IPC_PROTOCOL_VERSION, MAX_SESSION_CATALOG_ENTRIES,
+        MAX_SESSION_CATALOG_REPLY_BYTES, valid_session_catalog_name,
+    },
     requests::DecisionPayload,
     worker::{
         ipc::{
@@ -25,11 +28,13 @@ use canterlot_proto::{
             InputAccepted, InputCancelLost, InputCancelWon, InputDispatchDeferred, InputRejected,
             InputTransmissionStarted, InputWithdrawn, InterruptState, InterruptStatus,
             JournalClosed, JournalOpened, PhaseChanged, PromptSuggested, RequestClosed,
-            RequestOpened, RunFinished, SessionStuck, TodoItem as ProtoTodoItem,
+            RequestOpened, RequestSessionCatalog, RunFinished, SessionCatalogEntryKind,
+            SessionCatalogReply, SessionCatalogStatus, SessionStuck, TodoItem as ProtoTodoItem,
             TodoStatus as ProtoTodoStatus, TodoUpdated, content_block, record_body::Body,
         },
     },
 };
+use prost::Message as _;
 use sha2::{Digest, Sha256};
 use tokio::{
     sync::mpsc,
@@ -53,8 +58,8 @@ use crate::{
         Adapter, AdapterContext, AdapterEvent, AgentCallResult, BackgroundKind, BackgroundState,
         BackgroundTask, CloseMode, CompactOutcome, DecisionOutcome, GoalCommandOutcome,
         InstructionSpec, InterruptOutcome, LimitFact, LimitWindow, LocalFile, MediaSource, Phase,
-        SettingsChange, StartSpec, SteerOutcome, TodoStatus, Transmission, TransmitOutcome,
-        frame_names, registry_with,
+        SessionCatalogHandle, SettingsChange, StartSpec, SteerOutcome, TodoStatus, Transmission,
+        TransmitOutcome, frame_names, registry_with, session_catalog_refusal,
     },
     containment::{Containment, ContainmentError, Member, Termination, TreeContainment},
     machine::share::{self, Prepared as PreparedShare, ShareError},
@@ -82,6 +87,23 @@ const SHARE_QUEUE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SHARE_TRANSFER_BASE: Duration = Duration::from_secs(60);
 const SHARE_TRANSFER_PER_MIB: Duration = Duration::from_secs(2);
 const SHARE_TRANSFER_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// Срок одного запроса каталога исполнения: абсолютный от приёма, не
+/// продлевается очередным опросом ручки и не превышает десяти секунд.
+const SESSION_CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Один принятый запрос каталога: живёт только в памяти, в журнал не пишется
+/// и предзаписанного повтора после переподключения не получает.
+struct PendingSessionCatalog {
+    /// Соединение, с которого пришёл запрос: ответ уходит только ему.
+    conn_id: u64,
+    request: RequestSessionCatalog,
+    handle: SessionCatalogHandle,
+    deadline: Instant,
+    /// Процесс CLI на момент приёма: замена делает снимок чужим.
+    started_pid: u32,
+    started_ticks: u64,
+}
 
 fn share_transfer_timeout(size: u64) -> Duration {
     let mib = u32::try_from(size / (1024 * 1024)).unwrap_or(u32::MAX);
@@ -337,6 +359,10 @@ struct Supervisor {
     /// у себя: журнал их уже закрыл, но конец хода обязан снять их отказом,
     /// как открытые. Живёт отдельно от SJ и переживает его чистку.
     unconfirmed_cleanups: BTreeSet<String>,
+    /// Единственный принятый запрос каталога исполнения, ждущий адаптера.
+    pending_catalog: Option<PendingSessionCatalog>,
+    /// Срок этого запроса: в бою всегда [`SESSION_CATALOG_TIMEOUT`].
+    session_catalog_timeout: Duration,
 }
 
 /// Как часто повторяется запись журнала, пока хранилище отказывает.
@@ -366,6 +392,38 @@ fn snake<T: serde::Serialize>(value: &T) -> String {
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_default()
+}
+
+/// Форма ответа адаптера целиком: статус известен, у готового ответа —
+/// канонический снимок, не больше предела строк, уникальные канонические
+/// ключи выбора, только вид проектного навыка Codex и подписи по тем же
+/// строгим правилам (без путей); у отказа снимка и строк нет. Точное
+/// совпадение запроса проверяет вызывающий.
+fn valid_session_catalog_reply(reply: &SessionCatalogReply) -> bool {
+    use crate::adapter::codex::catalog::canonical_uuid;
+    if reply.encoded_len() > MAX_SESSION_CATALOG_REPLY_BYTES
+        || reply.entries.len() > MAX_SESSION_CATALOG_ENTRIES
+    {
+        return false;
+    }
+    if reply.status == SessionCatalogStatus::Ready as i32 {
+        if !canonical_uuid(&reply.snapshot_id) {
+            return false;
+        }
+        let mut selections = HashSet::with_capacity(reply.entries.len());
+        reply.entries.iter().all(|entry| {
+            canonical_uuid(&entry.selection_id)
+                && selections.insert(entry.selection_id.clone())
+                && entry.kind == SessionCatalogEntryKind::CodexProjectSkill as i32
+                && valid_session_catalog_name(&entry.name)
+        })
+    } else if reply.status == SessionCatalogStatus::Unavailable as i32
+        || reply.status == SessionCatalogStatus::Busy as i32
+    {
+        reply.snapshot_id.is_empty() && reply.entries.is_empty()
+    } else {
+        false
+    }
 }
 
 fn diagnostic_fact(
@@ -565,6 +623,8 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         share_jobs,
         storage_retry: None,
         unconfirmed_cleanups: BTreeSet::new(),
+        pending_catalog: None,
+        session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
     };
     if !recovered {
         supervisor.record(Body::JournalOpened(JournalOpened {
@@ -715,6 +775,17 @@ async fn terminate_result(
         Some(handle) => handle.await,
         None => std::future::pending().await,
     }
+}
+
+/// Ветка цикла для принятого запроса каталога: просыпается от отправителя
+/// ручки, а не от событий адаптера, и не занимает насос событий ожиданием.
+/// Готовность ручка кэширует сама, поэтому проигравшая ветка ответ не теряет.
+async fn catalog_reply_ready(pending: &mut Option<PendingSessionCatalog>) {
+    std::future::poll_fn(|cx| match pending.as_mut() {
+        Some(pending) => pending.handle.poll_ready(cx),
+        None => std::task::Poll::Pending,
+    })
+    .await
 }
 
 impl Supervisor {
@@ -906,6 +977,10 @@ impl Supervisor {
                     Ok(())
                 }
                 result = terminate_result(&mut self.terminate) => self.on_terminate(result).await,
+                () = catalog_reply_ready(&mut self.pending_catalog) => {
+                    self.drive_session_catalog();
+                    Ok(())
+                },
                 () = async { match wake { Some(at) => sleep_until(at).await, None => std::future::pending().await } } => {
                     self.attach_deadline = None;
                     Ok(())
@@ -1019,12 +1094,16 @@ impl Supervisor {
         {
             consider(earliest);
         }
+        if let Some(pending) = &self.pending_catalog {
+            consider(pending.deadline);
+        }
         wake
     }
 
     async fn after_event(&mut self) -> Result<Option<ExitCode>, SupervisorError> {
         self.flush_due_deltas()?;
         self.commit()?;
+        self.drive_session_catalog();
         self.drive_stop().await?;
         self.try_transmit().await?;
         self.expire_agent_calls().await;
@@ -1094,6 +1173,14 @@ impl Supervisor {
     }
 
     fn drop_connection(&mut self, id: u64) {
+        // Запрос каталога старому соединению не переживает: ответ ему уже не уйдёт.
+        if self
+            .pending_catalog
+            .as_ref()
+            .is_some_and(|pending| pending.conn_id == id)
+        {
+            self.pending_catalog = None;
+        }
         self.conns.remove(&id);
         if self.attached == Some(id) {
             self.attached = None;
@@ -1176,6 +1263,13 @@ impl Supervisor {
                 return Ok(());
             }
             if let Some(previous) = self.attached.take() {
+                if self
+                    .pending_catalog
+                    .as_ref()
+                    .is_some_and(|pending| pending.conn_id == previous)
+                {
+                    self.pending_catalog = None;
+                }
                 self.conns.remove(&previous);
             }
             self.sj.disable_ship();
@@ -1300,8 +1394,7 @@ impl Supervisor {
             // Защищённые конверты пока не поддерживаются: без запуска,
             // передачи, подтверждения и распаковки в прежние сообщения.
             down::Msg::GuardedStart(_) | down::Msg::GuardedInput(_) => {}
-            // Каталог исполнения пока никем не согласован: запрос игнорируется.
-            down::Msg::RequestSessionCatalog(_) => {}
+            down::Msg::RequestSessionCatalog(request) => self.on_session_catalog(id, request),
         }
         Ok(())
     }
@@ -1335,6 +1428,222 @@ impl Supervisor {
                 }));
             }
             _ => {}
+        }
+    }
+
+    /// Привязка запроса к доверенной спеке: канонические непустые UUID,
+    /// живой разговор, исполнение, поколение и харнесс Codex. Всё остальное
+    /// негодно уже формой: у допустимого запроса все поля фиксированного вида.
+    fn session_catalog_binding_ok(&self, request: &RequestSessionCatalog) -> bool {
+        use crate::adapter::codex::catalog::canonical_uuid;
+        request.harness == "codex"
+            && canonical_uuid(&request.request_id)
+            && canonical_uuid(&request.conversation_id)
+            && request.conversation_id == self.spec.conversation_id.to_string()
+            && canonical_uuid(&request.execution_id)
+            && request.execution_id == self.spec.execution_id.to_string()
+            && request.execution_generation == self.spec.generation
+            && self.spec.generation != 0
+    }
+
+    /// Готовность сопровождения к чтению каталога. Постоянно непригодное
+    /// состояние (нет живого первичного запуска, остановка, завершение,
+    /// форк или ограниченное исполнение) — `Unavailable`; занятость,
+    /// которая пройдёт сама (ход, очередь, открытые запросы и чистки,
+    /// сжатие, переход управления), — `Busy`. Доказательств корня и глубины
+    /// разговора в спеке нет и новых полей не добавляется: владелец, корень
+    /// и очередь хаба доказывает уровень выше (хаб и воркер при отправке),
+    /// а здесь доказывается только своё исполнение и живой процесс.
+    fn session_catalog_gate(&self) -> Result<(), SessionCatalogStatus> {
+        use SessionCatalogStatus::{Busy, Unavailable};
+        if self.harness != "codex"
+            || self.started.is_none()
+            || self.adapter.is_none()
+            || self.adapter_exited
+            || !matches!(self.lifecycle, Lifecycle::Running)
+        {
+            return Err(Unavailable);
+        }
+        if self.fork_pending
+            || self.fork_accepted
+            || self.fork_workdir_note
+            || !self.spec.delegate_mcp_servers.is_empty()
+        {
+            return Err(Unavailable);
+        }
+        if !self.ready
+            || self.active_turn.is_some()
+            || self.aborting_turn
+            || self.closing.is_some()
+            || self.terminate.is_some()
+            || self.pending_compaction.is_some()
+            || self.compaction_episode.is_some()
+            || !self.queue.is_empty()
+            || !self.pending_steers.is_empty()
+            || self
+                .inputs
+                .values()
+                .any(|input| matches!(input.state, InputState::Queued | InputState::Transmitting))
+            || self.sj.has_open_requests()
+            || !self.unconfirmed_cleanups.is_empty()
+        {
+            return Err(Busy);
+        }
+        Ok(())
+    }
+
+    /// Ответ каталога без снимка текущему соединению.
+    fn refuse_session_catalog(
+        &mut self,
+        request: RequestSessionCatalog,
+        status: SessionCatalogStatus,
+    ) {
+        self.send_session_catalog(session_catalog_refusal(request, status));
+    }
+
+    /// Неблокирующая ограниченная отправка ответа каталога: полный канал
+    /// теряет только этот ответ, связь и насос событий не трогаются. Ответ
+    /// целиком, включая повтор запроса в отказе, обязан влезать в предел
+    /// каталога: сверх него ответ молча теряется, связь остаётся целой.
+    fn send_session_catalog(&mut self, reply: SessionCatalogReply) {
+        if reply.encoded_len() > MAX_SESSION_CATALOG_REPLY_BYTES {
+            tracing::debug!(
+                kind = "session_catalog_dropped",
+                "session catalog reply dropped without disconnecting control"
+            );
+            return;
+        }
+        let Some(id) = self.attached else { return };
+        let delivered = self.conns.get(&id).is_some_and(|conn| {
+            conn.tx
+                .try_send(SupervisorToControl {
+                    msg: Some(up::Msg::SessionCatalog(reply)),
+                })
+                .is_ok()
+        });
+        if !delivered {
+            tracing::debug!(
+                kind = "session_catalog_dropped",
+                "session catalog reply dropped without disconnecting control"
+            );
+        }
+    }
+
+    /// Приём запроса каталога с уже аутентифицированного присоединённого
+    /// соединения (`on_control` дальше не пропускает). Синхронно: адаптеру
+    /// отдаётся один запрос, ожидание его ответа цикл не блокирует.
+    fn on_session_catalog(&mut self, conn_id: u64, request: RequestSessionCatalog) {
+        // Завершённый или просроченный предыдущий запрос сначала уходит
+        // своему соединению: второй запрос судит по оставщемуся месту.
+        self.drive_session_catalog();
+        if self.attached != Some(conn_id)
+            || !self.conns.get(&conn_id).is_some_and(|conn| conn.attached)
+        {
+            return;
+        }
+        // Валидный запрос имеет фиксированную форму (канонические UUID) и
+        // потому короток: сверх предела каталога — мусор, молча мимо
+        // адаптера и без эха, связь остаётся целой.
+        if request.encoded_len() > MAX_SESSION_CATALOG_REPLY_BYTES {
+            return;
+        }
+        if !self.session_catalog_binding_ok(&request) {
+            self.refuse_session_catalog(request, SessionCatalogStatus::Unavailable);
+            return;
+        }
+        if self.pending_catalog.is_some() {
+            self.refuse_session_catalog(request, SessionCatalogStatus::Busy);
+            return;
+        }
+        if let Err(status) = self.session_catalog_gate() {
+            self.refuse_session_catalog(request, status);
+            return;
+        }
+        let started = self.started.clone().expect("gate checked started");
+        let deadline = Instant::now() + self.session_catalog_timeout.min(SESSION_CATALOG_TIMEOUT);
+        let handle = self
+            .adapter
+            .as_mut()
+            .expect("gate checked adapter")
+            .request_session_catalog(request.clone());
+        self.pending_catalog = Some(PendingSessionCatalog {
+            conn_id,
+            request,
+            handle,
+            deadline,
+            started_pid: started.pid,
+            started_ticks: started.start_ticks,
+        });
+        self.drive_session_catalog();
+    }
+
+    /// Опрос принятого запроса после очередного события цикла: срок,
+    /// отключение и готовый ответ. Готовность без событий приносит ветка
+    /// `catalog_reply_ready` цикла.
+    fn drive_session_catalog(&mut self) {
+        let Some((conn_id, deadline_at)) = self
+            .pending_catalog
+            .as_ref()
+            .map(|pending| (pending.conn_id, pending.deadline))
+        else {
+            return;
+        };
+        if self.attached != Some(conn_id) || !self.conns.contains_key(&conn_id) {
+            self.pending_catalog = None;
+            return;
+        }
+        if Instant::now() >= deadline_at {
+            let pending = self.pending_catalog.take().expect("checked above");
+            self.refuse_session_catalog(pending.request, SessionCatalogStatus::Busy);
+            return;
+        }
+        let ready = {
+            let pending = self
+                .pending_catalog
+                .as_mut()
+                .expect("pending catalog checked above");
+            // Готовность проверяется первой и в том же синхронном заходе
+            // забирается `try_take`: предзабранный `is_finished` ответ не
+            // теряется как пустая ручка, а закрытие без ответа даёт `None`.
+            if pending.handle.is_finished() {
+                Some(pending.handle.try_take())
+            } else {
+                pending.handle.try_take().map(Some)
+            }
+        };
+        if let Some(reply) = ready {
+            self.finish_session_catalog(reply);
+        }
+    }
+
+    /// Завершение принятого запроса. Соединение, привязка, процесс и
+    /// простой перепроверяются здесь синхронно и непосредственно перед
+    /// отправкой — между проверкой и `try_send` нет `await`. Чужой или
+    /// битый ответ адаптера наружу не уходит: вместо него отказ с запросом
+    /// этого соединения. Закрытая ручка без ответа ничего не публикует.
+    fn finish_session_catalog(&mut self, reply: Option<SessionCatalogReply>) {
+        let Some(pending) = self.pending_catalog.take() else {
+            return;
+        };
+        if self.attached != Some(pending.conn_id) || !self.conns.contains_key(&pending.conn_id) {
+            return;
+        }
+        let Some(reply) = reply else { return };
+        if reply.request.as_ref() != Some(&pending.request) || !valid_session_catalog_reply(&reply)
+        {
+            self.refuse_session_catalog(pending.request, SessionCatalogStatus::Unavailable);
+            return;
+        }
+        let started_ok = self.started.as_ref().is_some_and(|started| {
+            started.pid == pending.started_pid && started.start_ticks == pending.started_ticks
+        });
+        if !started_ok || !self.session_catalog_binding_ok(&pending.request) {
+            self.refuse_session_catalog(pending.request, SessionCatalogStatus::Unavailable);
+            return;
+        }
+        match self.session_catalog_gate() {
+            Ok(()) => self.send_session_catalog(reply),
+            Err(status) => self.refuse_session_catalog(pending.request, status),
         }
     }
 
@@ -4388,6 +4697,8 @@ fn share_refusal(reason: &str) -> (&'static str, String) {
 
 #[cfg(test)]
 mod tests {
+    use canterlot_proto::worker::v1::SessionCatalogEntry;
+
     use super::*;
 
     async fn start_text_block(supervisor: &mut Supervisor) -> Uuid {
@@ -4964,6 +5275,17 @@ mod tests {
         reject_reason: Option<String>,
         /// Порядок «рецепт израсходован» и «ввод ушёл в адаптер».
         calls: Vec<&'static str>,
+        /// Запросы каталога, дошедшие до адаптера.
+        catalog_calls: Vec<RequestSessionCatalog>,
+        /// Готовые ответы каталога по очереди: следующий вызов вернёт первый.
+        catalog_ready: std::collections::VecDeque<SessionCatalogReply>,
+        /// Вызовы без готового ответа висят до отправки тестом вручную.
+        catalog_pending: bool,
+        /// Отправители и стражи зависших вызовов: тест завершает или отзывает.
+        catalog_senders: Vec<(
+            tokio::sync::oneshot::Sender<SessionCatalogReply>,
+            std::sync::Arc<crate::adapter::SessionCatalogGuard>,
+        )>,
     }
 
     struct StubAdapter {
@@ -5094,6 +5416,28 @@ mod tests {
             state
                 .goal_outcome
                 .unwrap_or(crate::adapter::GoalCommandOutcome::Applied)
+        }
+
+        fn request_session_catalog(
+            &mut self,
+            request: RequestSessionCatalog,
+        ) -> SessionCatalogHandle {
+            let mut state = self.state.lock().unwrap();
+            state.catalog_calls.push(request.clone());
+            if let Some(reply) = state.catalog_ready.pop_front() {
+                return SessionCatalogHandle::ready(reply);
+            }
+            if state.catalog_pending {
+                let (handle, sender, guard) = SessionCatalogHandle::pending(
+                    crate::adapter::catalog_deadline_after(Duration::from_secs(60)),
+                );
+                state.catalog_senders.push((sender, guard));
+                return handle;
+            }
+            SessionCatalogHandle::ready(session_catalog_refusal(
+                request,
+                SessionCatalogStatus::Unavailable,
+            ))
         }
 
         async fn refuse_request(&mut self, request_id: &str, _message: &str) {
@@ -5264,8 +5608,689 @@ mod tests {
             share_jobs,
             storage_retry: None,
             unconfirmed_cleanups: BTreeSet::new(),
+            pending_catalog: None,
+            session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
         };
         (dir, supervisor, state)
+    }
+
+    // --- каталог исполнения -------------------------------------------------
+
+    const CATALOG_CONN: u64 = 7;
+
+    fn catalog_request(supervisor: &Supervisor) -> RequestSessionCatalog {
+        RequestSessionCatalog {
+            request_id: Uuid::now_v7().to_string(),
+            conversation_id: supervisor.spec.conversation_id.to_string(),
+            execution_id: supervisor.spec.execution_id.to_string(),
+            execution_generation: supervisor.spec.generation,
+            harness: "codex".into(),
+        }
+    }
+
+    fn catalog_ready_reply(request: &RequestSessionCatalog, names: &[&str]) -> SessionCatalogReply {
+        SessionCatalogReply {
+            request: Some(request.clone()),
+            status: SessionCatalogStatus::Ready as i32,
+            snapshot_id: Uuid::now_v7().to_string(),
+            entries: names
+                .iter()
+                .map(|name| SessionCatalogEntry {
+                    selection_id: Uuid::now_v7().to_string(),
+                    kind: SessionCatalogEntryKind::CodexProjectSkill as i32,
+                    name: (*name).to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    fn catalog_supervisor() -> (
+        tempfile::TempDir,
+        Supervisor,
+        std::sync::Arc<std::sync::Mutex<StubState>>,
+        mpsc::Receiver<SupervisorToControl>,
+    ) {
+        let (dir, mut supervisor, state) = test_supervisor();
+        supervisor.harness = "codex".into();
+        supervisor.started = Some(CliStarted {
+            pid: 4242,
+            start_ticks: 99,
+            native_conversation_id: "thread-1".into(),
+        });
+        let (tx, rx) = mpsc::channel(64);
+        supervisor
+            .conns
+            .insert(CATALOG_CONN, Conn { tx, attached: true });
+        supervisor.attached = Some(CATALOG_CONN);
+        supervisor.next_conn = CATALOG_CONN + 1;
+        (dir, supervisor, state, rx)
+    }
+
+    async fn send_catalog(supervisor: &mut Supervisor, request: RequestSessionCatalog) {
+        supervisor
+            .on_control(Control::Message(
+                CATALOG_CONN,
+                ControlToSupervisor {
+                    msg: Some(down::Msg::RequestSessionCatalog(request)),
+                },
+            ))
+            .await
+            .unwrap();
+    }
+
+    fn catalog_reply(rx: &mut mpsc::Receiver<SupervisorToControl>) -> SessionCatalogReply {
+        match rx.try_recv() {
+            Ok(message) => match message.msg {
+                Some(up::Msg::SessionCatalog(reply)) => reply,
+                _ => panic!("expected a session catalog reply"),
+            },
+            Err(error) => panic!("session catalog reply missing: {error}"),
+        }
+    }
+
+    fn assert_catalog_refusal(
+        reply: &SessionCatalogReply,
+        request: &RequestSessionCatalog,
+        status: SessionCatalogStatus,
+    ) {
+        assert_eq!(reply.status, status as i32);
+        assert_eq!(reply.request.as_ref(), Some(request));
+        assert!(reply.snapshot_id.is_empty(), "refusal carries no snapshot");
+        assert!(reply.entries.is_empty(), "refusal carries no entries");
+    }
+
+    fn assert_no_message(rx: &mut mpsc::Receiver<SupervisorToControl>) {
+        assert!(
+            rx.try_recv().is_err(),
+            "no message expected (disconnected counts: the sender is gone)"
+        );
+    }
+
+    fn complete_pending_catalog(
+        state: &std::sync::Arc<std::sync::Mutex<StubState>>,
+        reply: SessionCatalogReply,
+    ) -> std::sync::Arc<crate::adapter::SessionCatalogGuard> {
+        let (sender, guard) = state
+            .lock()
+            .unwrap()
+            .catalog_senders
+            .pop()
+            .expect("pending catalog sender");
+        let _ = sender.send(reply);
+        guard
+    }
+
+    #[tokio::test]
+    async fn session_catalog_ready_is_returned_without_unrelated_activity() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        let request = catalog_request(&supervisor);
+        state
+            .lock()
+            .unwrap()
+            .catalog_ready
+            .push_back(catalog_ready_reply(&request, &["review"]));
+        let seq_before = supervisor.sj.next_seq();
+
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.request.as_ref(), Some(&request));
+        assert!(Uuid::parse_str(&reply.snapshot_id).is_ok());
+        assert_eq!(reply.entries.len(), 1);
+        assert_eq!(reply.entries[0].name, "review");
+        assert_eq!(
+            reply.entries[0].kind,
+            SessionCatalogEntryKind::CodexProjectSkill as i32
+        );
+        assert!(Uuid::parse_str(&reply.entries[0].selection_id).is_ok());
+        assert_eq!(
+            state.lock().unwrap().catalog_calls,
+            vec![request],
+            "adapter asked exactly once"
+        );
+        assert!(state.lock().unwrap().transmit_calls.is_empty());
+        assert_eq!(
+            supervisor.sj.next_seq(),
+            seq_before,
+            "catalog request writes no journal entries"
+        );
+        assert!(supervisor.pending_catalog.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_catalog_ready_empty_list_is_ready_with_snapshot() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        let request = catalog_request(&supervisor);
+        state
+            .lock()
+            .unwrap()
+            .catalog_ready
+            .push_back(catalog_ready_reply(&request, &[]));
+
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.request.as_ref(), Some(&request));
+        assert!(Uuid::parse_str(&reply.snapshot_id).is_ok());
+        assert!(reply.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_catalog_wrong_binding_is_unavailable_without_adapter_call() {
+        type Mutate = Box<dyn Fn(&mut RequestSessionCatalog)>;
+        let mutations: Vec<Mutate> = vec![
+            Box::new(|request| request.harness = "pi".into()),
+            Box::new(|request| request.conversation_id = Uuid::now_v7().to_string()),
+            Box::new(|request| {
+                request.conversation_id = format!("{{{}}}", request.conversation_id)
+            }),
+            Box::new(|request| request.execution_id = Uuid::now_v7().to_string()),
+            Box::new(|request| request.execution_id = format!("{{{}}}", request.execution_id)),
+            Box::new(|request| request.execution_generation += 1),
+            Box::new(|request| request.execution_generation = 0),
+            Box::new(|request| request.request_id = String::new()),
+            Box::new(|request| request.request_id = "not-a-uuid".into()),
+            Box::new(|request| request.request_id = "00000000-0000-0000-0000-000000000000".into()),
+            Box::new(|request| request.request_id = format!("{{{}}}", request.request_id)),
+        ];
+        for mutate in mutations {
+            let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+            let mut request = catalog_request(&supervisor);
+            mutate(&mut request);
+            let seq_before = supervisor.sj.next_seq();
+
+            send_catalog(&mut supervisor, request.clone()).await;
+
+            let reply = catalog_reply(&mut rx);
+            assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Unavailable);
+            assert!(
+                state.lock().unwrap().catalog_calls.is_empty(),
+                "invalid binding must not reach the adapter"
+            );
+            assert_eq!(supervisor.sj.next_seq(), seq_before);
+        }
+        // Харнесс живого запуска не Codex — тоже отказ без вызова.
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        supervisor.harness = "claude_code".into();
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+        let reply = catalog_reply(&mut rx);
+        assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Unavailable);
+        assert!(state.lock().unwrap().catalog_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_catalog_busy_gates_refuse_without_adapter_call() {
+        enum Gate {
+            Turn,
+            QueuedInput,
+            Compaction,
+            OpenRequest,
+            PendingCleanup,
+        }
+        for gate in [
+            Gate::Turn,
+            Gate::QueuedInput,
+            Gate::Compaction,
+            Gate::OpenRequest,
+            Gate::PendingCleanup,
+        ] {
+            let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+            match gate {
+                Gate::Turn => supervisor.active_turn = Some(Uuid::now_v7()),
+                Gate::QueuedInput => {
+                    queue_owner(&mut supervisor);
+                }
+                Gate::Compaction => {
+                    supervisor.pending_compaction = Some(("compact-1".into(), 1));
+                }
+                Gate::OpenRequest => {
+                    supervisor
+                        .record(Body::RequestOpened(RequestOpened {
+                            request_id: "req-1".into(),
+                            execution_id: supervisor.spec.execution_id.to_string(),
+                            generation: supervisor.spec.generation,
+                            kind: "permission".into(),
+                            payload_json: vec![1],
+                        }))
+                        .unwrap();
+                }
+                Gate::PendingCleanup => {
+                    supervisor.unconfirmed_cleanups.insert("req-1".into());
+                }
+            }
+            let request = catalog_request(&supervisor);
+            let seq_before = supervisor.sj.next_seq();
+
+            send_catalog(&mut supervisor, request.clone()).await;
+
+            let reply = catalog_reply(&mut rx);
+            assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Busy);
+            assert!(state.lock().unwrap().catalog_calls.is_empty());
+            assert_eq!(supervisor.sj.next_seq(), seq_before);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_catalog_unavailable_gates_refuse_without_adapter_call() {
+        enum Gate {
+            NotStarted,
+            Exited,
+            Fork,
+            Restricted,
+            Stopping,
+        }
+        for gate in [
+            Gate::NotStarted,
+            Gate::Exited,
+            Gate::Fork,
+            Gate::Restricted,
+            Gate::Stopping,
+        ] {
+            let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+            match gate {
+                Gate::NotStarted => supervisor.started = None,
+                Gate::Exited => supervisor.adapter_exited = true,
+                Gate::Fork => supervisor.fork_pending = true,
+                Gate::Restricted => {
+                    supervisor.spec.delegate_mcp_servers.push("side".into());
+                }
+                Gate::Stopping => {
+                    supervisor.on_stop(false).await.unwrap();
+                }
+            }
+            let request = catalog_request(&supervisor);
+
+            send_catalog(&mut supervisor, request.clone()).await;
+
+            let reply = catalog_reply(&mut rx);
+            assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Unavailable);
+            assert!(state.lock().unwrap().catalog_calls.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn session_catalog_second_request_is_busy_and_first_completes() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let first = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, first.clone()).await;
+        assert_no_message(&mut rx);
+
+        let second = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, second.clone()).await;
+
+        let reply = catalog_reply(&mut rx);
+        assert_catalog_refusal(&reply, &second, SessionCatalogStatus::Busy);
+        assert_eq!(state.lock().unwrap().catalog_calls, vec![first.clone()]);
+
+        complete_pending_catalog(&state, catalog_ready_reply(&first, &["review"]));
+        supervisor.drive_session_catalog();
+
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.request.as_ref(), Some(&first));
+        assert_eq!(reply.entries.len(), 1);
+        assert!(supervisor.pending_catalog.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_catalog_ready_future_wakes_without_adapter_events() {
+        use std::future::Future as _;
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        {
+            let mut future = Box::pin(catalog_reply_ready(&mut supervisor.pending_catalog));
+            assert!(
+                future.as_mut().poll(&mut cx).is_pending(),
+                "no wake before the adapter answers"
+            );
+            complete_pending_catalog(&state, catalog_ready_reply(&request, &["review"]));
+            assert!(
+                future.as_mut().poll(&mut cx).is_ready(),
+                "ready future must complete after the adapter answers"
+            );
+        }
+        supervisor.drive_session_catalog();
+
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.request.as_ref(), Some(&request));
+    }
+
+    #[tokio::test]
+    async fn session_catalog_reattach_drops_pending_without_stale_reply() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+        assert!(supervisor.pending_catalog.is_some());
+
+        let (tx8, mut rx8) = mpsc::channel(64);
+        supervisor.conns.insert(
+            CATALOG_CONN + 1,
+            Conn {
+                tx: tx8,
+                attached: false,
+            },
+        );
+        supervisor
+            .on_control(Control::Message(
+                CATALOG_CONN + 1,
+                ControlToSupervisor {
+                    msg: Some(down::Msg::Attach(canterlot_proto::worker::ipc::Attach {
+                        protocol_version: IPC_PROTOCOL_VERSION,
+                        secret: Vec::new(),
+                        execution_id: supervisor.spec.execution_id.to_string(),
+                        generation: supervisor.spec.generation,
+                    })),
+                },
+            ))
+            .await
+            .unwrap();
+        let _ = rx8.try_recv();
+        assert!(
+            supervisor.pending_catalog.is_none(),
+            "reattach must drop the pending request"
+        );
+
+        complete_pending_catalog(&state, catalog_ready_reply(&request, &["review"]));
+        supervisor.drive_session_catalog();
+
+        assert_no_message(&mut rx);
+        assert_no_message(&mut rx8);
+        assert_eq!(state.lock().unwrap().catalog_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn session_catalog_disconnect_drops_pending() {
+        let (_dir, mut supervisor, state, _rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        supervisor.drop_connection(CATALOG_CONN);
+
+        assert!(supervisor.pending_catalog.is_none());
+        complete_pending_catalog(&state, catalog_ready_reply(&request, &["review"]));
+        supervisor.drive_session_catalog();
+        assert!(supervisor.pending_catalog.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_catalog_timeout_is_busy_and_late_reply_is_dropped() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        supervisor.session_catalog_timeout = Duration::ZERO;
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        let reply = catalog_reply(&mut rx);
+        assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Busy);
+        assert!(supervisor.pending_catalog.is_none());
+        assert_eq!(state.lock().unwrap().catalog_calls.len(), 1);
+
+        complete_pending_catalog(&state, catalog_ready_reply(&request, &["review"]));
+        supervisor.drive_session_catalog();
+        assert_no_message(&mut rx);
+    }
+
+    #[tokio::test]
+    async fn session_catalog_revoked_ready_reply_is_busy() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        let guard = complete_pending_catalog(&state, catalog_ready_reply(&request, &["review"]));
+        guard.revoke();
+        supervisor.drive_session_catalog();
+
+        let reply = catalog_reply(&mut rx);
+        assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Busy);
+    }
+
+    #[tokio::test]
+    async fn session_catalog_prefetched_reply_is_delivered_not_dropped() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        complete_pending_catalog(&state, catalog_ready_reply(&request, &["review"]));
+        // Предзабор в том же опросе, что и гонка из разбора: ответ уже
+        // закэширован в ручке до `drive_session_catalog`, терять его нельзя.
+        let prefetched = supervisor
+            .pending_catalog
+            .as_mut()
+            .expect("pending catalog")
+            .handle
+            .is_finished();
+        assert!(prefetched, "reply must be prefetched into the handle");
+
+        supervisor.drive_session_catalog();
+
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.request.as_ref(), Some(&request));
+        assert_eq!(reply.entries.len(), 1);
+        assert!(supervisor.pending_catalog.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_catalog_closed_handle_publishes_nothing_and_connection_survives() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        let (sender, _guard) = state
+            .lock()
+            .unwrap()
+            .catalog_senders
+            .pop()
+            .expect("pending catalog sender");
+        drop(sender);
+        supervisor.drive_session_catalog();
+
+        assert_no_message(&mut rx);
+        assert!(
+            supervisor.pending_catalog.is_none(),
+            "closed handle must finish the pending request silently"
+        );
+
+        // Соединение живо: следующий валидный запрос на нём работает.
+        state.lock().unwrap().catalog_pending = false;
+        let second = catalog_request(&supervisor);
+        state
+            .lock()
+            .unwrap()
+            .catalog_ready
+            .push_back(catalog_ready_reply(&second, &["review"]));
+        send_catalog(&mut supervisor, second.clone()).await;
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.request.as_ref(), Some(&second));
+    }
+
+    #[tokio::test]
+    async fn session_catalog_oversized_malformed_request_is_dropped_and_connection_survives() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        let valid = catalog_request(&supervisor);
+        state
+            .lock()
+            .unwrap()
+            .catalog_ready
+            .push_back(catalog_ready_reply(&valid, &["review"]));
+        let mut oversized = catalog_request(&supervisor);
+        oversized.request_id = "x".repeat(70_000);
+        let seq_before = supervisor.sj.next_seq();
+
+        send_catalog(&mut supervisor, oversized).await;
+
+        assert_no_message(&mut rx);
+        assert!(
+            state.lock().unwrap().catalog_calls.is_empty(),
+            "oversized malformed input must not reach the adapter or be echoed"
+        );
+        assert_eq!(supervisor.attached, Some(CATALOG_CONN));
+        assert_eq!(supervisor.sj.next_seq(), seq_before);
+        assert!(supervisor.pending_catalog.is_none());
+
+        // То же соединение: валидный запрос следом доставляется как обычно.
+        send_catalog(&mut supervisor, valid.clone()).await;
+
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.request.as_ref(), Some(&valid));
+        assert_eq!(state.lock().unwrap().catalog_calls, vec![valid]);
+    }
+
+    #[tokio::test]
+    async fn session_catalog_malformed_reply_is_unavailable_not_forwarded() {
+        type Make = fn(&RequestSessionCatalog) -> SessionCatalogReply;
+        let variants: Vec<Make> = vec![
+            |request| {
+                let mut reply = catalog_ready_reply(request, &["review"]);
+                reply.request = Some(RequestSessionCatalog {
+                    request_id: Uuid::now_v7().to_string(),
+                    ..request.clone()
+                });
+                reply
+            },
+            |request| {
+                let mut reply = catalog_ready_reply(request, &["review"]);
+                reply.status = 0;
+                reply
+            },
+            |request| {
+                let mut reply = catalog_ready_reply(request, &["review"]);
+                reply.snapshot_id = String::new();
+                reply
+            },
+            |request| {
+                let mut reply = catalog_ready_reply(request, &["review"]);
+                reply.snapshot_id = "bogus".into();
+                reply
+            },
+            |request| {
+                let mut reply = catalog_ready_reply(request, &["review", "deploy"]);
+                reply.entries[1].selection_id = reply.entries[0].selection_id.clone();
+                reply
+            },
+            |request| {
+                let mut reply = catalog_ready_reply(request, &["review"]);
+                reply.entries[0].kind = 0;
+                reply
+            },
+            |request| {
+                let mut reply = catalog_ready_reply(request, &["review"]);
+                reply.entries[0].name = "../secret".into();
+                reply
+            },
+            |request| {
+                let mut reply = catalog_ready_reply(request, &["review"]);
+                reply.status = SessionCatalogStatus::Busy as i32;
+                reply.snapshot_id = String::new();
+                reply
+            },
+            |request| SessionCatalogReply {
+                request: Some(request.clone()),
+                status: SessionCatalogStatus::Ready as i32,
+                snapshot_id: Uuid::now_v7().to_string(),
+                entries: (0..257)
+                    .map(|_| SessionCatalogEntry {
+                        selection_id: Uuid::now_v7().to_string(),
+                        kind: SessionCatalogEntryKind::CodexProjectSkill as i32,
+                        name: "skill".into(),
+                    })
+                    .collect(),
+            },
+        ];
+        for make in variants {
+            let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+            let request = catalog_request(&supervisor);
+            state
+                .lock()
+                .unwrap()
+                .catalog_ready
+                .push_back(make(&request));
+
+            send_catalog(&mut supervisor, request.clone()).await;
+
+            let reply = catalog_reply(&mut rx);
+            assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Unavailable);
+            assert_eq!(state.lock().unwrap().catalog_calls.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_catalog_input_arriving_while_pending_makes_ready_busy() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        queue_owner(&mut supervisor);
+        complete_pending_catalog(&state, catalog_ready_reply(&request, &["review"]));
+        supervisor.drive_session_catalog();
+
+        let reply = catalog_reply(&mut rx);
+        assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Busy);
+        assert!(
+            state.lock().unwrap().transmit_calls.is_empty(),
+            "queued input must not be transmitted by catalog handling"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_catalog_stop_while_pending_makes_ready_unavailable() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        supervisor.on_stop(false).await.unwrap();
+        let seq_before = supervisor.sj.next_seq();
+        complete_pending_catalog(&state, catalog_ready_reply(&request, &["review"]));
+        supervisor.drive_session_catalog();
+
+        let reply = catalog_reply(&mut rx);
+        assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Unavailable);
+        assert_eq!(
+            supervisor.sj.next_seq(),
+            seq_before,
+            "finishing a catalog request writes no journal entries"
+        );
+        assert!(state.lock().unwrap().transmit_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_catalog_from_unknown_connection_is_ignored() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        let request = catalog_request(&supervisor);
+
+        supervisor
+            .on_control(Control::Message(
+                99,
+                ControlToSupervisor {
+                    msg: Some(down::Msg::RequestSessionCatalog(request)),
+                },
+            ))
+            .await
+            .unwrap();
+
+        assert_no_message(&mut rx);
+        assert!(state.lock().unwrap().catalog_calls.is_empty());
+        assert!(supervisor.pending_catalog.is_none());
     }
 
     fn queue_owner(supervisor: &mut Supervisor) -> (Uuid, u32) {
