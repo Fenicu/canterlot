@@ -82,7 +82,7 @@
     {#if data.outcome.exit === 0}<span>код 0</span>{/if}
     {#if took}<span data-role="shell-took">{took}</span>{/if}
     {#if outputLines > 0}<span>вывод · {outputLines} {fmt.plural(outputLines, ['строка', 'строки', 'строк'])}</span>{/if}
-    {#if !env.requested}<CopyButton text={data.command} label="Скопировать команду" />{/if}
+    {#if !env.requested && data.complete}<CopyButton text={data.command} label="Скопировать команду" />{/if}
   </div>
   {#snippet fold()}
     {#if call.result}

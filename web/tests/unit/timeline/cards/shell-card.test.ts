@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { resolveCard } from '../../../../src/lib/timeline/cards/registry';
 import { cardCall } from '../../../../src/lib/timeline/cards/call';
@@ -88,6 +88,15 @@ describe('shell card', () => {
   it('a_call_without_any_command_falls_back_to_the_generic_block', () => {
     expect(resolveCard(made('Bash', { nothing: true }, 'out'), NOW)).toBeNull();
   });
+
+  it('only_a_whole_call_text_is_complete_for_copy', () => {
+    const call = made('Bash', { command: 'npm test', description: 'Run tests' }, 'ok');
+    expect(shell(call)!.data.complete).toBe(true);
+    call.block.truncated = true;
+    expect(shell(call)!.data.complete).toBe(false);
+    const cut = cardCall(callBlock('Bash', '{"command":"npm test","description":"Run tes'), resultBlock('ok'), { root: true });
+    expect(shell(cut)!.data.complete).toBe(false);
+  });
 });
 
 describe('skill card', () => {
@@ -122,7 +131,15 @@ describe('shell card row cap', () => {
     if (instance) void unmount(instance);
     instance = undefined;
     document.body.textContent = '';
+    Reflect.deleteProperty(navigator, 'clipboard');
   });
+
+  /** Синтетический буфер обмена: кнопка копирует в него, а не в системный. */
+  function clipboard(): ReturnType<typeof vi.fn> {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    return writeText;
+  }
 
   function render(command: string, requested = false): HTMLElement {
     return show(made('Bash', { command }, 'ok'), requested);
@@ -205,6 +222,38 @@ describe('shell card row cap', () => {
     expect(target.querySelector('[data-role="shell-title"]')?.textContent).toBe('Run unit tests');
     expect(target.querySelector('pre.code')?.textContent).toContain('npm test -- --run');
     expect(target.querySelector('[data-role="shell-cwd"]')).toBeNull();
+  });
+
+  it('copies_the_whole_bash_command_from_the_call_input', () => {
+    const command = 'set -e\nrg -n "a\\"b" src | head -3\nprintf \'%s\\n\' "\\t \\\\ слэш"';
+    const writeText = clipboard();
+    const target = show(made('Bash', { command, description: 'Run checks' }, 'ok'));
+    target.querySelector<HTMLButtonElement>('[aria-label="Скопировать команду"]')!.click();
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenCalledWith(command);
+  });
+
+  it('copies_the_whole_codex_command_with_its_folder_on_the_row', () => {
+    const command = 'cd web && npm test 2>&1 | tee "a\\"b.log"';
+    const writeText = clipboard();
+    const target = show(made('shell', { command, cwd: '/srv/proj' }, 'ok'));
+    expect(target.querySelector('[data-role="shell-cwd"]')?.textContent).toBe('/srv/proj');
+    target.querySelector<HTMLButtonElement>('[aria-label="Скопировать команду"]')!.click();
+    expect(writeText).toHaveBeenCalledWith(command);
+  });
+
+  it('hides_copy_when_history_returned_only_the_start_of_the_call', () => {
+    const call = made('Bash', { command: 'npm test -- --run', description: 'Run unit tests' }, 'ok');
+    call.block.truncated = true;
+    const target = show(call);
+    expect(target.querySelector('pre.code')?.textContent).toContain('npm test');
+    expect(target.querySelector('[aria-label="Скопировать команду"]')).toBeNull();
+  });
+
+  it('hides_copy_and_keeps_the_row_when_the_call_text_was_cut', () => {
+    const cut = cardCall(callBlock('Bash', '{"command":"npm test","description":"Run tes'), resultBlock('ok'), { root: true });
+    const target = show(cut);
+    expect(target.querySelector('[aria-label="Скопировать команду"]')).toBeNull();
   });
 });
 

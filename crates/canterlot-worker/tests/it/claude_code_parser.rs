@@ -1538,6 +1538,40 @@ fn bash_call_text_adds_the_folder_only_when_the_frame_has_one() {
     assert_eq!(input["description"], "List files");
 }
 
+// История отдаёт первые 4096 байт текста вызова: конверт с метой не удлиняет команду
+// сверх предела, иначе её начало пропадёт из копии.
+/// Тот же предел, что у истории хаба (`TOOL_PREVIEW_BYTES`).
+const CALL_TEXT_PREVIEW_BYTES: usize = 4096;
+
+#[test]
+fn bash_call_text_keeps_the_metadata_only_within_the_history_preview() {
+    let description = "Run unit tests";
+    let empty = json!({"command": "", "description": description}).to_string();
+    let room = CALL_TEXT_PREVIEW_BYTES - empty.len();
+    assert!(room > 0);
+    let fits = "a".repeat(room);
+    let (_, text) = tool_final("Bash", json!({"command": fits, "description": description}));
+    assert_eq!(text.len(), CALL_TEXT_PREVIEW_BYTES);
+    let input: Value = serde_json::from_str(&text).expect("the call carries its input as JSON");
+    assert_eq!(input["command"], fits);
+    let over = "a".repeat(room + 1);
+    let (_, text) = tool_final("Bash", json!({"command": over, "description": description}));
+    assert_eq!(text, over);
+}
+
+// Кавычки, косые черты и переводы строк в конверте удваиваются: предел считается по нему.
+#[test]
+fn bash_call_text_measures_the_escaped_envelope() {
+    let quotes = format!("echo \"{}\"", "\"".repeat(2500));
+    assert!(quotes.len() < CALL_TEXT_PREVIEW_BYTES);
+    let (_, text) = tool_final("Bash", json!({"command": quotes, "description": "Эхо"}));
+    assert_eq!(text, quotes);
+    let escaped = "set -e\nprintf '%s' \"a\\\\b\\\"c\"";
+    let (_, text) = tool_final("Bash", json!({"command": escaped, "description": "Эхо"}));
+    let input: Value = serde_json::from_str(&text).expect("the call carries its input as JSON");
+    assert_eq!(input["command"], escaped);
+}
+
 // Чужой инструмент с полем команды не команда оболочки: его текст остаётся голой командой.
 #[test]
 fn a_foreign_tool_keeps_the_plain_command() {

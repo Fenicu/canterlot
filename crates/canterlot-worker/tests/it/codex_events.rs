@@ -211,19 +211,39 @@ fn command_items_become_call_and_result_blocks() {
     assert_eq!(proofs.len(), 1);
 }
 
-#[test]
-fn shell_call_text_carries_the_working_directory() {
+/// Тот же предел, что у истории хаба (`TOOL_PREVIEW_BYTES`).
+const CALL_TEXT_PREVIEW_BYTES: usize = 4096;
+
+/// Текст вызова команды из пары кадров: начало и конец одного `commandExecution`.
+fn shell_call_text(command: &str, cwd: Option<&str>) -> String {
     let frame = |body: &str| {
         serde_json::from_str::<Value>(&format!(
             r#"{{{body},"threadId":"thread","turnId":"turn"}}"#
         ))
         .unwrap()
     };
+    let item = |status: &str, extra: Value| {
+        let mut item = json!({
+            "id": "c1",
+            "type": "commandExecution",
+            "command": command,
+            "status": status,
+        });
+        if let Some(dir) = cwd {
+            item["cwd"] = Value::String(dir.to_owned());
+        }
+        if let Value::Object(extra) = extra {
+            for (key, value) in extra {
+                item[key] = value;
+            }
+        }
+        item
+    };
     let mut translator = Translator::new("thread", "gpt-6-luna");
     translator.begin_turn("turn", command_id());
     let started = translator.feed(
         "item/started",
-        &frame(r#""item":{"id":"c1","type":"commandExecution","command":"/bin/bash -lc 'ls'","cwd":"/srv/proj","status":"inProgress"}"#),
+        &frame(&format!(r#""item":{}"#, item("inProgress", Value::Null))),
     );
     let block = events_of(&started)
         .iter()
@@ -238,9 +258,12 @@ fn shell_call_text_carries_the_working_directory() {
         .expect("call block");
     let done = translator.feed(
         "item/completed",
-        &frame(r#""item":{"id":"c1","type":"commandExecution","command":"/bin/bash -lc 'ls'","cwd":"/srv/proj","status":"completed","exitCode":0,"aggregatedOutput":""}"#),
+        &frame(&format!(
+            r#""item":{}"#,
+            item("completed", json!({"exitCode": 0, "aggregatedOutput": ""}))
+        )),
     );
-    let text = events_of(&done)
+    events_of(&done)
         .iter()
         .find_map(|event| match event {
             AdapterEvent::BlockFinal { block_id, text, .. } if *block_id == block => {
@@ -248,7 +271,12 @@ fn shell_call_text_carries_the_working_directory() {
             }
             _ => None,
         })
-        .expect("call final");
+        .expect("call final")
+}
+
+#[test]
+fn shell_call_text_carries_the_working_directory() {
+    let text = shell_call_text("/bin/bash -lc 'ls'", Some("/srv/proj"));
     let input: Value = serde_json::from_str(&text).expect("the call carries its input as JSON");
     assert_eq!(input["command"], "/bin/bash -lc 'ls'");
     assert_eq!(input["cwd"], "/srv/proj");
@@ -257,43 +285,34 @@ fn shell_call_text_carries_the_working_directory() {
 
 #[test]
 fn shell_call_text_without_a_folder_stays_the_plain_command() {
-    let frame = |body: &str| {
-        serde_json::from_str::<Value>(&format!(
-            r#"{{{body},"threadId":"thread","turnId":"turn"}}"#
-        ))
-        .unwrap()
-    };
-    let mut translator = Translator::new("thread", "gpt-6-luna");
-    translator.begin_turn("turn", command_id());
-    let started = translator.feed(
-        "item/started",
-        &frame(r#""item":{"id":"c1","type":"commandExecution","command":"/bin/bash -lc 'ls'","status":"inProgress"}"#),
+    assert_eq!(
+        shell_call_text("/bin/bash -lc 'ls'", None),
+        "/bin/bash -lc 'ls'"
     );
-    let block = events_of(&started)
-        .iter()
-        .find_map(|event| match event {
-            AdapterEvent::BlockStarted {
-                block_id,
-                kind: BlockKind::ToolCall,
-                ..
-            } => Some(*block_id),
-            _ => None,
-        })
-        .expect("call block");
-    let done = translator.feed(
-        "item/completed",
-        &frame(r#""item":{"id":"c1","type":"commandExecution","command":"/bin/bash -lc 'ls'","status":"completed","exitCode":0,"aggregatedOutput":""}"#),
-    );
-    let text = events_of(&done)
-        .iter()
-        .find_map(|event| match event {
-            AdapterEvent::BlockFinal { block_id, text, .. } if *block_id == block => {
-                Some(text.clone())
-            }
-            _ => None,
-        })
-        .expect("call final");
-    assert_eq!(text, "/bin/bash -lc 'ls'");
+}
+
+// История отдаёт первые 4096 байт текста вызова: конверт с папкой не должен удлинить его
+// сверх предела, иначе начало команды пропадёт из копии.
+#[test]
+fn shell_call_text_keeps_the_folder_only_within_the_history_preview() {
+    let empty = json!({"command": "", "cwd": "/srv/proj"}).to_string();
+    let room = CALL_TEXT_PREVIEW_BYTES - empty.len();
+    assert!(room > 0);
+    let fits = "a".repeat(room);
+    let text = shell_call_text(&fits, Some("/srv/proj"));
+    assert_eq!(text.len(), CALL_TEXT_PREVIEW_BYTES);
+    let input: Value = serde_json::from_str(&text).expect("the call carries its input as JSON");
+    assert_eq!(input["command"], fits);
+    let over = "a".repeat(room + 1);
+    assert_eq!(shell_call_text(&over, Some("/srv/proj")), over);
+}
+
+// Кавычки в конверте удваиваются: предел считается по нему, а не по команде.
+#[test]
+fn shell_call_text_measures_the_escaped_envelope() {
+    let quotes = format!("printf '%s' {}", "\"".repeat(2500));
+    assert!(quotes.len() < CALL_TEXT_PREVIEW_BYTES);
+    assert_eq!(shell_call_text(&quotes, Some("/srv/proj")), quotes);
 }
 
 #[test]

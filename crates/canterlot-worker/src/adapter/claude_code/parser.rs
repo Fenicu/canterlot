@@ -23,6 +23,10 @@ use super::super::{
 /// Summary of a tool call: tool name plus the identifying argument.
 const TOOL_CALL_SUMMARY_LIMIT: usize = 120;
 
+/// Предел текста вызова в истории: хаб отдаёт первые 4096 байт, и конверт с метой не должен
+/// отнимать место у самой команды — иначе её копия станет короче кадра.
+const CALL_TEXT_PREVIEW_BYTES: usize = 4096;
+
 /// Сводка результата, завершившегося ошибкой: у результата своей сводки нет, отметка
 /// доходит до ленты без новых полей в протоколе, журнале и истории.
 const TOOL_FAILED_SUMMARY: &str = "error";
@@ -2552,7 +2556,11 @@ fn call_text(tool_name: &str, input: &serde_json::Value) -> String {
     if let Some(dir) = cwd {
         shown["cwd"] = serde_json::Value::String(dir.to_owned());
     }
-    shown.to_string()
+    let text = shown.to_string();
+    if text.len() > CALL_TEXT_PREVIEW_BYTES {
+        return command.to_owned();
+    }
+    text
 }
 
 fn tool_summary(tool_name: &str, input: &serde_json::Value) -> String {

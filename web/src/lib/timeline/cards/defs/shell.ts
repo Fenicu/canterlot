@@ -18,7 +18,18 @@ export interface ShellData {
   cwd: string;
   /** Запущена в фоне: её вывод придёт позже отдельным инструментом. */
   background: boolean;
+  /** Текст вызова пришёл целиком: команду можно копировать как полную. */
+  complete: boolean;
   outcome: Outcome;
+}
+
+/**
+ * Текст вызова известен целиком: история отдаёт только его начало, а поток — пришедшее.
+ * По оборванному началу нельзя копировать команду как полную и нельзя связывать строку
+ * с карточкой разрешения.
+ */
+export function callTextWhole(call: Pick<CardCall, 'partial' | 'block'>): boolean {
+  return !call.partial && !call.block.truncated;
 }
 
 /** Codex старых версий передаёт команду списком: `["bash", "-lc", "…"]`. */
@@ -53,6 +64,7 @@ export const shell: CardLogic<ShellData> = {
       description: str(input.description).trim(),
       cwd: str(input.cwd) || str(input.workdir) || str(input.workingDirectory),
       background: input.run_in_background === true,
+      complete: callTextWhole(call),
       outcome: callOutcome(call)
     };
   },

@@ -2249,6 +2249,10 @@ impl Translator {
     }
 }
 
+/// Хаб отдаёт в истории первые 4096 байт текста вызова: конверт с папкой не должен
+/// отнимать место у самой команды — иначе её копия станет короче кадра.
+const CALL_TEXT_PREVIEW_BYTES: usize = 4096;
+
 /// Текст вызова команды: карточка берёт папку исполнения из входа, поэтому она стоит
 /// рядом с командой. Кадр без папки остаётся голой командой, как и раньше.
 fn command_call_text(item: &Value) -> String {
@@ -2261,7 +2265,14 @@ fn command_call_text(item: &Value) -> String {
         .and_then(Value::as_str)
         .filter(|dir| !dir.is_empty())
     {
-        Some(dir) => serde_json::json!({"command": command, "cwd": dir}).to_string(),
+        Some(dir) => {
+            let text = serde_json::json!({"command": command, "cwd": dir}).to_string();
+            if text.len() > CALL_TEXT_PREVIEW_BYTES {
+                command.to_owned()
+            } else {
+                text
+            }
+        }
         None => command.to_owned(),
     }
 }
