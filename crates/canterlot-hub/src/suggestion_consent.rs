@@ -683,6 +683,219 @@ mod tests {
         }
     }
 
+    /// Проверка ограничения: именно SQLSTATE 23514, а не любая ошибка базы.
+    fn check_violation(error: &sqlx::Error) -> bool {
+        matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("23514"))
+    }
+
+    #[tokio::test]
+    async fn direct_insert_enabled_without_notice_is_rejected() {
+        let pool = crate::testkit::db().await;
+        let owner_id = owner(&pool).await;
+        let error = sqlx::query(
+            "insert into suggestion_consent
+                 (owner_id, harness, enabled, revision, notice_version)
+             values ($1, 'pi', true, 1, null)",
+        )
+        .bind(owner_id)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(
+            check_violation(&error),
+            "enabled with a NULL notice must violate a check: {error:?}"
+        );
+        let rows: i64 =
+            sqlx::query_scalar("select count(*) from suggestion_consent where owner_id = $1")
+                .bind(owner_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0, "the rejected insert must leave no row");
+    }
+
+    #[tokio::test]
+    async fn direct_update_to_enabled_without_notice_is_rejected() {
+        let pool = crate::testkit::db().await;
+        let owner_id = owner(&pool).await;
+        sqlx::query(
+            "insert into suggestion_consent
+                 (owner_id, harness, enabled, revision, notice_version)
+             values ($1, 'pi', false, 1, null)",
+        )
+        .bind(owner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = sqlx::query(
+            "update suggestion_consent set enabled = true
+              where owner_id = $1 and harness = 'pi'",
+        )
+        .bind(owner_id)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(
+            check_violation(&error),
+            "enabling without a notice must violate a check: {error:?}"
+        );
+        let row: (bool, i64, Option<i32>) = sqlx::query_as(
+            "select enabled, revision, notice_version from suggestion_consent
+              where owner_id = $1 and harness = 'pi'",
+        )
+        .bind(owner_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (false, 1, None), "the rejected update must not stick");
+    }
+
+    #[tokio::test]
+    async fn direct_disabled_null_and_enabled_notice_inserts_are_allowed() {
+        let pool = crate::testkit::db().await;
+        let disabled_owner = owner(&pool).await;
+        sqlx::query(
+            "insert into suggestion_consent
+                 (owner_id, harness, enabled, revision, notice_version)
+             values ($1, 'codex', false, 1, null)",
+        )
+        .bind(disabled_owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let enabled_owner = owner(&pool).await;
+        sqlx::query(
+            "insert into suggestion_consent
+                 (owner_id, harness, enabled, revision, notice_version)
+             values ($1, 'opencode', true, 1, $2)",
+        )
+        .bind(enabled_owner)
+        .bind(SUPPORTED_NOTICE_VERSION)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            read(
+                &mut pool.acquire().await.unwrap(),
+                disabled_owner,
+                Harness::Codex
+            )
+            .await
+            .unwrap(),
+            Consent {
+                enabled: false,
+                revision: 1,
+                notice_version: None,
+            }
+        );
+        assert_eq!(
+            read(
+                &mut pool.acquire().await.unwrap(),
+                enabled_owner,
+                Harness::Opencode
+            )
+            .await
+            .unwrap(),
+            Consent {
+                enabled: true,
+                revision: 1,
+                notice_version: Some(SUPPORTED_NOTICE_VERSION),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_never_enabled_row_does_not_manufacture_acknowledgement() {
+        let pool = crate::testkit::db().await;
+        let owner_id = owner(&pool).await;
+        // Неизвестная версия отклоняется и при выключении, строка не появляется.
+        assert!(matches!(
+            put(
+                &pool,
+                owner_id,
+                Harness::Pi,
+                PutConsent {
+                    enabled: false,
+                    expected_revision: 0,
+                    notice_version: Some(SUPPORTED_NOTICE_VERSION + 1),
+                },
+            )
+            .await,
+            Err(ConsentError::UnknownNoticeVersion)
+        ));
+        let disabled = put(
+            &pool,
+            owner_id,
+            Harness::Pi,
+            PutConsent {
+                enabled: false,
+                expected_revision: 0,
+                notice_version: Some(SUPPORTED_NOTICE_VERSION),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            disabled,
+            Consent {
+                enabled: false,
+                revision: 1,
+                notice_version: None,
+            },
+            "a disable must not record an acknowledgement"
+        );
+        let again = put(
+            &pool,
+            owner_id,
+            Harness::Pi,
+            PutConsent {
+                enabled: false,
+                expected_revision: 1,
+                notice_version: Some(SUPPORTED_NOTICE_VERSION),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            again,
+            Consent {
+                enabled: false,
+                revision: 2,
+                notice_version: None,
+            }
+        );
+        let enabled = put(&pool, owner_id, Harness::Pi, enable()).await.unwrap();
+        assert_eq!(
+            enabled,
+            Consent {
+                enabled: true,
+                revision: 3,
+                notice_version: Some(SUPPORTED_NOTICE_VERSION),
+            }
+        );
+        // Подтверждение, полученное при включении, выключение сохраняет.
+        let disabled = put(
+            &pool,
+            owner_id,
+            Harness::Pi,
+            PutConsent {
+                enabled: false,
+                expected_revision: 3,
+                notice_version: Some(SUPPORTED_NOTICE_VERSION),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            disabled,
+            Consent {
+                enabled: false,
+                revision: 4,
+                notice_version: Some(SUPPORTED_NOTICE_VERSION),
+            }
+        );
+    }
+
     #[test]
     fn strict_external_parse_accepts_only_the_allowlist() {
         for (value, harness) in [
