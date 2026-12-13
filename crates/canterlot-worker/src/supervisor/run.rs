@@ -5879,14 +5879,7 @@ mod tests {
                     supervisor.spec.delegate_mcp_servers.push("side".into());
                 }
                 Gate::Stopping => {
-                    supervisor.lifecycle = Lifecycle::Stopping(StopState {
-                        cause: StopCause::User { force: false },
-                        force: false,
-                        closed: false,
-                        next_round: Instant::now(),
-                        survivors_reported: 0,
-                        escalate_at: None,
-                    });
+                    supervisor.on_stop(false).await.unwrap();
                 }
             }
             let request = catalog_request(&supervisor);
