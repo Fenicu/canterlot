@@ -505,23 +505,33 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Self {
+        Self::with_old(OLD)
+    }
+
+    /// Хост, на котором уже стоит заданная версия хаба: границы версий проверяются
+    /// на настоящей прежней версии, а не на имени из умолчания.
+    pub fn with_old(version: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
         let layout = Layout::new(root.clone(), None);
         let state = install_state(&root);
-        let old = v(OLD);
+        let old = v(version);
 
         let bin = layout.hub_release(&old).join("bin");
         fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("canterlot-hub"), "hub old").unwrap();
-        symlink(format!("releases/{OLD}"), layout.hub_current()).unwrap();
+        symlink(format!("releases/{version}"), layout.hub_current()).unwrap();
         let web_old = layout.web_release(&old);
         fs::create_dir_all(web_old.join("_app/immutable")).unwrap();
         fs::write(web_old.join("200.html"), "old").unwrap();
         fs::write(web_old.join("_app/immutable/old.js"), "old js").unwrap();
         fs::write(web_old.join("_app/immutable/old.js.br"), "old br").unwrap();
-        symlink(format!("releases/{OLD}"), layout.web_parent().join("build")).unwrap();
+        symlink(
+            format!("releases/{version}"),
+            layout.web_parent().join("build"),
+        )
+        .unwrap();
 
         fs::create_dir_all(layout.caddy_dir()).unwrap();
         fs::write(
@@ -578,6 +588,7 @@ impl Fixture {
 
         let runner = FakeRunner::new();
         let world = Arc::new(Mutex::new(World::default()));
+        world.lock().unwrap().hub = Some(version.to_owned());
         {
             let world = world.clone();
             let layout = layout.clone();

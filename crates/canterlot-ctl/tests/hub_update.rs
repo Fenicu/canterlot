@@ -614,35 +614,28 @@ async fn probe_failure_reason_includes_candidate_log_tail() {
     );
 }
 
-/// Явное хранилище доверия в прежнем compose перерисовка заменила бы публичными
-/// корнями молча. Отказ идёт до первой команды, до обслуживания и без правки файла.
+/// Отредактированный compose не перерисовывается молча: перед окном установщик
+/// требует ровно свой прежний рендер, а не «похожий» файл с доверием внутри.
 #[tokio::test]
-async fn an_explicit_trust_override_stops_the_public_roots_switch_before_any_change() {
+async fn an_edited_compose_before_fence_is_refused_without_any_command() {
     let fx = Fixture::new();
     let compose = fx.layout.compose_dir().join("compose.yaml");
-    let old = fs::read_to_string(&compose).unwrap();
-    fs::write(
-        &compose,
-        with_hub_env(&old, "SSL_CERT_FILE", "/srv/private/roots.pem"),
-    )
-    .unwrap();
+    let mut text = fs::read_to_string(&compose).unwrap();
+    text.push_str("      - SSL_CERT_FILE=/srv/private/ca.pem\n");
+    fs::write(&compose, &text).unwrap();
     let dir = fx.release("1.76.0");
 
     let err = fx.update_from(&dir).await.unwrap_err();
-    let text = err.to_string();
-    assert!(text.contains("tls_trust_transition_conflict"), "{text}");
+    let message = err.to_string();
+    assert!(message.contains("compose_trust_unverified"), "{message}");
     assert!(
-        !text.contains("/srv/private/roots.pem"),
-        "the override value leaked: {text}"
+        !message.contains("/srv/private"),
+        "the edit leaked: {message}"
     );
     assert!(fx.events().is_empty(), "{:#?}", fx.events());
     assert!(!web::maintenance_flag(&fx.layout).exists());
     assert_eq!(fx.world().hub.as_deref(), Some(OLD));
-    assert!(
-        fs::read_to_string(&compose)
-            .unwrap()
-            .contains("SSL_CERT_FILE")
-    );
+    assert_eq!(fs::read_to_string(&compose).unwrap(), text);
     let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
     assert!(
         matches!(rec.result, Some(OpResult::FailedBeforeChange { .. })),
@@ -650,73 +643,29 @@ async fn an_explicit_trust_override_stops_the_public_roots_switch_before_any_cha
     );
 }
 
-/// Цель старше 1.75.0 публичных корней не включает: поведение и рендер прежние.
+/// Сравнение побайтное: даже безобидная правка файла не даёт перейти на новый режим,
+/// потому что доказать отсутствие чужого доверия в нём больше нельзя.
 #[tokio::test]
-async fn a_legacy_target_does_not_switch_public_roots() {
+async fn a_single_extra_byte_also_stops_the_public_roots_switch() {
     let fx = Fixture::new();
     let compose = fx.layout.compose_dir().join("compose.yaml");
-    let old = fs::read_to_string(&compose).unwrap();
-    fs::write(
-        &compose,
-        with_hub_env(&old, "SSL_CERT_DIR", "/srv/private/certs"),
-    )
-    .unwrap();
-    let dir = fx.release("1.5.0");
-
-    let rec = finished(fx.update_from(&dir).await.unwrap());
-    assert_eq!(rec.result, Some(OpResult::Done), "{rec:#?}");
-    let text = fs::read_to_string(&compose).unwrap();
-    assert!(!text.contains("CANTERLOT_INSTALLER_TLS_ROOTS"), "{text}");
-}
-
-/// Правка доверия после подготовки не переживает перерисовку молча: кандидат не
-/// переписывает compose, а окно возвращает прежний выпуск и снимает обслуживание.
-#[tokio::test]
-async fn a_trust_edit_after_prepare_is_refused_before_the_candidate_rewrites_the_compose() {
-    let fx = Fixture::new();
+    let mut text = fs::read_to_string(&compose).unwrap();
+    text.push('\n');
+    fs::write(&compose, &text).unwrap();
     let dir = fx.release("1.76.0");
-    let crashed = fx
-        .update_crashing_from(dir.clone(), |_, cmd| {
-            has(cmd, &["up", "-d", "--force-recreate", "--no-deps", "hub"])
-        })
-        .await;
-    assert!(
-        crashed,
-        "the update must stop before the fenced candidate starts"
-    );
-    let compose = fx.layout.compose_dir().join("compose.yaml");
-    let text = fs::read_to_string(&compose).unwrap();
-    assert!(
-        text.contains("CANTERLOT_INSTALLER_TLS_ROOTS"),
-        "the candidate render is already written: {text}"
-    );
-    fs::write(
-        &compose,
-        with_hub_env(&text, "SSL_CERT_DIR", "/srv/private/certs"),
-    )
-    .unwrap();
 
-    let rec = finished(fx.update_from(&dir).await.unwrap());
-    let Some(OpResult::FailedBeforeChange { reason }) = &rec.result else {
-        panic!("expected a refusal before the change: {rec:#?}");
-    };
-    assert!(reason.contains("tls_trust_transition_conflict"), "{reason}");
-    assert_eq!(rec.traffic, Traffic::Admitted);
-    assert_eq!(fx.world().hub.as_deref(), Some(OLD));
-    assert!(!web::maintenance_flag(&fx.layout).exists());
+    let err = fx.update_from(&dir).await.unwrap_err();
     assert!(
-        !fx.events()
-            .iter()
-            .any(|e| e.starts_with("up hub 1.76.0 fenced")),
-        "{:#?}",
-        fx.events()
+        err.to_string().contains("compose_trust_unverified"),
+        "{err}"
     );
+    assert!(fx.events().is_empty(), "{:#?}", fx.events());
+    assert_eq!(fs::read_to_string(&compose).unwrap(), text);
 }
 
-/// Доказательства прежнего доверия нет — цель 1.75.0 не переключается на публичные
-/// корни вслепую: отказ называет недоступный файл, ничего не запускается.
+/// Прежнего файла нет — доверие установленной версии не доказать; отказ до команд.
 #[tokio::test]
-async fn a_missing_previous_compose_refuses_the_public_roots_switch() {
+async fn a_missing_compose_before_fence_refuses_the_switch() {
     let fx = Fixture::new();
     fs::remove_file(fx.layout.compose_dir().join("compose.yaml")).unwrap();
     let dir = fx.release("1.76.0");
@@ -727,17 +676,172 @@ async fn a_missing_previous_compose_refuses_the_public_roots_switch() {
         "{err}"
     );
     assert!(fx.events().is_empty(), "{:#?}", fx.events());
+    assert!(!web::maintenance_flag(&fx.layout).exists());
 }
 
-/// Вписывает окружение в службу `hub` прежнего compose: так выглядит ручная правка
-/// доверия, которую перерисовка не должна потерять молча. Docker такой файл читать
-/// не будет: тест разбирает только установщик.
-fn with_hub_env(compose: &str, key: &str, value: &str) -> String {
-    let anchor = "  hub:\n";
-    let at = compose
-        .find(anchor)
-        .unwrap_or_else(|| panic!("no hub service in {compose}"))
-        + anchor.len();
-    let (head, tail) = compose.split_at(at);
-    format!("{head}    environment:\n      {key}: \"{value}\"\n{tail}")
+/// Прежний выпуск 1.74 рендерит compose тем же кодом: его байты доказуемы, и переход
+/// на 1.75.0 включает маркер публичных корней.
+#[tokio::test]
+async fn an_untouched_1_74_compose_moves_to_the_public_roots_mode() {
+    let fx = Fixture::with_old("1.74.0");
+    let dir = fx.release("1.75.0");
+
+    let rec = finished(fx.update_from(&dir).await.unwrap());
+    assert_eq!(rec.result, Some(OpResult::Done), "{rec:#?}");
+    let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    assert!(
+        compose.contains("      CANTERLOT_INSTALLER_TLS_ROOTS: \"public-v1\"\n"),
+        "{compose}"
+    );
+}
+
+/// Правка в окне до остановки хаба: запись уходит в ручную проверку, обслуживание и
+/// запущенный хаб остаются как были, compose не переписывается.
+#[tokio::test]
+async fn an_edit_during_the_window_is_ambiguous_and_preserves_the_state() {
+    let fx = Fixture::new();
+    let dir = fx.release("1.76.0");
+    assert!(
+        fx.update_crashing_from(dir.clone(), |_, cmd| has(cmd, &["stop", "hub"]))
+            .await,
+        "the first run must crash before the hub stops"
+    );
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = fs::read_to_string(&compose).unwrap();
+    let edited = format!("{text}# operator edit\n");
+    fs::write(&compose, &edited).unwrap();
+
+    let err = fx.update_from(&dir).await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous record, got {err}");
+    };
+    assert_eq!(rec.phase, "fence");
+    assert!(rec.result.is_none());
+    assert!(web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(fx.count("stop hub"), 0, "no stop on resume");
+    assert_eq!(fx.world().hub.as_deref(), Some(OLD));
+    assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
+}
+
+/// Кандидат уже мог применить миграции: правка compose после его запуска не ведёт ни в
+/// прежний выпуск, ни в восстановление базы. Всё остаётся на месте для ручной проверки.
+#[tokio::test]
+async fn an_edit_after_the_candidate_started_is_ambiguous() {
+    let fx = Fixture::new();
+    let dir = fx.release("1.76.0");
+    assert!(
+        fx.update_crashing_from(dir.clone(), |w, cmd| {
+            has(cmd, &["exec", "-T", "hub"]) && w.hub.as_deref() == Some("1.76.0")
+        })
+        .await,
+        "the first run must crash after the candidate started"
+    );
+    assert_eq!(fx.world().hub.as_deref(), Some("1.76.0"));
+    assert!(
+        fx.world().migrations["canterlot"]
+            .iter()
+            .any(|row| row.starts_with("3 "))
+    );
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = fs::read_to_string(&compose).unwrap();
+    let edited = text.replace("      CANTERLOT_INSTALLER_TLS_ROOTS: \"public-v1\"\n", "");
+    fs::write(&compose, &edited).unwrap();
+
+    let err = fx.update_from(&dir).await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous record, got {err}");
+    };
+    assert_eq!(rec.phase, "candidate");
+    assert!(rec.result.is_none());
+    assert!(web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(
+        fx.world().hub.as_deref(),
+        Some("1.76.0"),
+        "the candidate hub stays; the old hub is not started"
+    );
+    assert!(
+        fx.world().migrations["canterlot"]
+            .iter()
+            .any(|row| row.starts_with("3 ")),
+        "the migrated database is neither restored nor swapped"
+    );
+    assert_eq!(fx.count("up hub 1.2.3"), 0);
+    assert_eq!(fx.count("pg_restore"), 0);
+    assert_eq!(fx.count("swap"), 0);
+    assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
+    let dump = rec.dump.clone().expect("the dump path stays in the record");
+    assert!(dump.is_file(), "the pre-update dump is kept");
+}
+
+/// Пропавший compose после запуска кандидата — та же ручная неоднозначность.
+#[tokio::test]
+async fn a_compose_missing_after_the_candidate_started_is_ambiguous() {
+    let fx = Fixture::new();
+    let dir = fx.release("1.76.0");
+    assert!(
+        fx.update_crashing_from(dir.clone(), |w, cmd| {
+            has(cmd, &["exec", "-T", "hub"]) && w.hub.as_deref() == Some("1.76.0")
+        })
+        .await
+    );
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    fs::remove_file(&compose).unwrap();
+
+    let err = fx.update_from(&dir).await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous record, got {err}");
+    };
+    assert_eq!(rec.phase, "candidate");
+    assert!(web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(fx.world().hub.as_deref(), Some("1.76.0"));
+    assert_eq!(fx.count("up hub 1.2.3"), 0);
+    assert!(!compose.exists(), "a missing file is not recreated");
+}
+
+/// Фиксация не публикуется по непроверенному compose: правка после кандидата оставляет
+/// запись на admit, обслуживание включённым, а Caddy не перезагружается.
+#[tokio::test]
+async fn an_edit_after_the_candidate_stops_admit_before_publication() {
+    let fx = Fixture::new();
+    let dir = fx.release("1.76.0");
+    assert!(
+        fx.update_crashing_from(dir.clone(), |_, cmd| has(cmd, &["exec", "-T", "caddy"]))
+            .await,
+        "the first run must crash before admit publishes traffic"
+    );
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = fs::read_to_string(&compose).unwrap();
+    let edited = text.replace("      CANTERLOT_INSTALLER_TLS_ROOTS: \"public-v1\"\n", "");
+    fs::write(&compose, &edited).unwrap();
+
+    let err = fx.update_from(&dir).await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous record, got {err}");
+    };
+    assert_eq!(rec.phase, "admit");
+    assert!(rec.result.is_none());
+    assert!(web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(fx.count("caddy reload"), 0);
+    assert_eq!(fx.count("up hub 1.76.0 public"), 0);
+    assert_eq!(fx.world().hub.as_deref(), Some("1.76.0"));
+    assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
+}
+
+/// Старые цели не входят в новый режим: их поведение не меняется правкой compose.
+#[tokio::test]
+async fn a_legacy_target_ignores_the_compose_evidence() {
+    let fx = Fixture::new();
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let mut text = fs::read_to_string(&compose).unwrap();
+    text.push_str("# operator edit\n");
+    fs::write(&compose, &text).unwrap();
+    let dir = fx.release("1.5.0");
+
+    let rec = finished(fx.update_from(&dir).await.unwrap());
+    assert_eq!(rec.result, Some(OpResult::Done), "{rec:#?}");
+    assert!(
+        !fs::read_to_string(&compose)
+            .unwrap()
+            .contains("CANTERLOT_INSTALLER_TLS_ROOTS")
+    );
 }

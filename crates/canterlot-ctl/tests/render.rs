@@ -6,9 +6,8 @@ use std::{
 use canterlot_ctl::{
     cli::{TlsMode, Version},
     render::{
-        HUB_CLOUD_KEY, check_public_roots_transition, csp_for_origin, hub_trust_policy,
-        render_caddyfile, render_compose, render_compose_fenced, render_front_block,
-        render_hub_toml, render_worker_toml, render_worker_unit,
+        HUB_CLOUD_KEY, csp_for_origin, render_caddyfile, render_compose, render_compose_fenced,
+        render_front_block, render_hub_toml, render_worker_toml, render_worker_unit,
     },
     state::{Components, InstallState},
     worker::{DetectedAgent, Harness, MachineIds},
@@ -301,71 +300,6 @@ fn public_roots_marker_goes_only_to_a_supported_hub() {
     }
     // Файл ограждения — добавка к базовому compose: маркера в нём нет.
     assert!(!render_compose_fenced().contains("CANTERLOT_INSTALLER_TLS_ROOTS"));
-}
-
-/// Явное доверие в прежнем compose останавливает переход на публичные корни: ошибка
-/// называет переменные, но не значения и пути. Прежняя цель рендерится как раньше.
-#[test]
-fn explicit_trust_in_the_previous_compose_stops_the_public_roots_switch() {
-    let hub = |environment: &str| {
-        format!(
-            "name: canterlot\nservices:\n  postgres:\n    environment:\n      A: b\n  hub:\n    image: debian:trixie-slim\n    environment:\n{environment}  hub-init:\n    image: debian:trixie-slim\n"
-        )
-    };
-    let target = Version::parse("1.75.0").unwrap();
-    let older = Version::parse("1.74.9").unwrap();
-    for (environment, name) in [
-        (
-            "      SSL_CERT_FILE: /srv/private/ca.pem\n",
-            "SSL_CERT_FILE",
-        ),
-        (
-            "      SSL_CERT_DIR: \"/srv/private/certs\"\n",
-            "SSL_CERT_DIR",
-        ),
-        ("      SSL_CERT_FILE:\n", "SSL_CERT_FILE"),
-        ("      - SSL_CERT_DIR=/srv/private/certs\n", "SSL_CERT_DIR"),
-    ] {
-        let text = hub(environment);
-        let err = check_public_roots_transition(&text, &target).unwrap_err();
-        let message = err.to_string();
-        assert!(
-            message.contains("tls_trust_transition_conflict"),
-            "{message}"
-        );
-        assert!(message.contains(name), "{message}");
-        assert!(
-            !message.contains("/srv/private"),
-            "a path leaked: {message}"
-        );
-        assert!(
-            check_public_roots_transition(&text, &older).is_ok(),
-            "{name}: a legacy target does not switch the mode"
-        );
-    }
-    // Отображение маркера — политика установщика; незнакомое значение и env_file — нет.
-    for (environment, installer_default) in [
-        ("      CANTERLOT_INSTALLER_TLS_ROOTS: \"public-v1\"\n", true),
-        ("      CANTERLOT_INSTALLER_TLS_ROOTS: \"legacy\"\n", false),
-        ("      CANTERLOT_INSTALLER_TLS_ROOTS:\n", false),
-        ("      env_file: hub.env\n", false),
-    ] {
-        let text = hub(environment);
-        assert_eq!(
-            check_public_roots_transition(&text, &target).is_ok(),
-            installer_default,
-            "{environment}"
-        );
-        assert_eq!(
-            hub_trust_policy(&text).is_installer_default(),
-            installer_default,
-            "{environment}"
-        );
-    }
-    // Чужая служба не делает политику хаба явной.
-    let other = "name: canterlot\nservices:\n  hub:\n    image: debian:trixie-slim\n  hub-init:\n    environment:\n      SSL_CERT_FILE: /srv/private/ca.pem\n";
-    assert!(hub_trust_policy(other).is_installer_default());
-    assert!(check_public_roots_transition(other, &target).is_ok());
 }
 
 fn position(text: &str, needle: &str) -> usize {

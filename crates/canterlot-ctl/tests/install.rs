@@ -211,13 +211,12 @@ fn fixture_at(version: &str) -> Fixture {
     let runner = FakeRunner::new();
     let probe_ready = Arc::new(AtomicBool::new(true));
     let identity = Arc::new(Mutex::new(identity_line(IDS[1])));
-    let hub_version = Arc::new(Mutex::new(version.to_owned()));
     let manifest = layout.manifest_dir().join("installation.toml");
     let home_text = home.display().to_string();
+    let hub_version = version.to_owned();
     {
         let probe_ready = probe_ready.clone();
         let identity = identity.clone();
-        let hub_version = hub_version.clone();
         runner.respond(move |cmd| {
             let input = stdin(cmd);
             match cmd.program.as_str() {
@@ -247,16 +246,15 @@ fn fixture_at(version: &str) -> Fixture {
                     Some(Output::ok(""))
                 }
                 "docker" if has(cmd, &["probe"]) => {
-                    let version = hub_version.lock().unwrap().clone();
                     if probe_ready.load(Ordering::SeqCst) {
                         Some(Output::ok(format!(
-                            "{{\"ready\":true,\"version\":\"{version}\",\"status\":{{}}}}\n"
+                            "{{\"ready\":true,\"version\":\"{hub_version}\",\"status\":{{}}}}\n"
                         )))
                     } else {
                         Some(Output {
                             status: 1,
                             stdout: format!(
-                                "{{\"ready\":false,\"version\":\"{version}\",\"status\":{{}}}}\n"
+                                "{{\"ready\":false,\"version\":\"{hub_version}\",\"status\":{{}}}}\n"
                             )
                             .into_bytes(),
                             stderr: Vec::new(),
@@ -433,11 +431,7 @@ async fn install_of_a_supported_target_marks_only_the_hub() {
     let release = tempfile::tempdir().unwrap();
     release_dir(release.path(), "1.76.0");
     let fx = fixture_at("1.76.0");
-    let mut args = args();
-    args.from_dir = Some(release.path().to_path_buf());
-    install(args, &fx.layout, &fx.runner, &offline_source(), &host())
-        .await
-        .unwrap();
+    install_at(&fx, release.path(), false).await;
 
     let compose = std::fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
     let marker = "      CANTERLOT_INSTALLER_TLS_ROOTS: \"public-v1\"\n";
@@ -448,6 +442,68 @@ async fn install_of_a_supported_target_marks_only_the_hub() {
     let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
     assert_eq!(rec.target.unwrap().as_str(), "1.76.0");
     assert_eq!(rec.result, Some(OpResult::Done));
+}
+
+/// Повторная установка на оставшийся хост (без `--purge`) принимает ровно свой
+/// прежний compose и сохраняет маркер.
+#[tokio::test]
+async fn a_supported_reinstall_keeps_the_marker() {
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), "1.76.0");
+    let fx = fixture_at("1.76.0");
+    install_at(&fx, release.path(), true).await;
+    install_at(&fx, release.path(), true).await;
+
+    let compose = std::fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    let marker = "      CANTERLOT_INSTALLER_TLS_ROOTS: \"public-v1\"\n";
+    assert_eq!(compose.matches(marker).count(), 1, "{compose}");
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.result, Some(OpResult::Done));
+    assert_eq!(rec.target.unwrap().as_str(), "1.76.0");
+}
+
+/// Оставшийся от прежней установки изменённый compose не перезаписывается: установка
+/// отказывает до запуска служб, файл оператора остаётся на месте.
+#[tokio::test]
+async fn a_reinstall_refuses_an_edited_compose_without_overwriting_it() {
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), "1.76.0");
+    let fx = fixture_at("1.76.0");
+    install_at(&fx, release.path(), true).await;
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = std::fs::read_to_string(&compose).unwrap();
+    let edited = format!("{text}# operator edit\n");
+    std::fs::write(&compose, &edited).unwrap();
+    let before = fx.runner.calls().len();
+
+    let mut args = args();
+    args.from_dir = Some(release.path().to_path_buf());
+    args.hub_only = true;
+    let err = install(args, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("compose_trust_unverified"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&compose).unwrap(), edited);
+    let calls = fx.runner.calls();
+    let late = &calls[before..];
+    assert!(
+        !late
+            .iter()
+            .any(|cmd| has(cmd, &["hub-init"]) || has(cmd, &["up", "-d"])),
+        "{late:#?}"
+    );
+}
+
+async fn install_at(fx: &Fixture, release: &Path, hub_only: bool) {
+    let mut args = args();
+    args.from_dir = Some(release.to_path_buf());
+    args.hub_only = hub_only;
+    install(args, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

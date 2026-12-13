@@ -2151,10 +2151,10 @@ async fn a_truncated_rendered_hub_config_is_refused_before_commit() {
     assert_abort_still_works(&fx).await;
 }
 
-/// Прежний compose установщика с явным хранилищем доверия не переписывается молча:
-/// подготовка отказывает до первой записи, нативный хаб остаётся работать.
+/// Прежний compose установщика, не совпадающий с рендером переноса, не переписывается
+/// и не удаляется: подготовка отказывает до первой записи, нативный хаб работает.
 #[tokio::test]
-async fn a_private_trust_override_in_a_previous_compose_refuses_prepare() {
+async fn a_foreign_compose_in_a_previous_install_refuses_prepare() {
     let fx = Fixture::new();
     let compose = fx.layout.compose_dir().join("compose.yaml");
     let text = "name: canterlot\nservices:\n  hub:\n    environment:\n      SSL_CERT_FILE: \"/srv/private/roots.pem\"\n";
@@ -2162,44 +2162,87 @@ async fn a_private_trust_override_in_a_previous_compose_refuses_prepare() {
 
     let err = fx.run_err(AdoptPhase::Prepare).await;
     let message = err.to_string();
+    assert!(message.contains("compose_trust_unverified"), "{message}");
     assert!(
-        message.contains("tls_trust_transition_conflict"),
-        "{message}"
-    );
-    assert!(
-        !message.contains("/srv/private/roots.pem"),
-        "the override value leaked: {message}"
+        !message.contains("/srv/private"),
+        "the edit leaked: {message}"
     );
     assert_eq!(fs::read_to_string(&compose).unwrap(), text);
     assert!(fx.world().native_hub);
     assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(
+        !fx.events()
+            .iter()
+            .any(|event| event.contains("stop native hub"))
+    );
 }
 
-/// Правка доверия в подготовленном compose не входит в окно: `switch` отказывает до
-/// обслуживания и возвращает нативную установку.
+/// Правка подготовленного compose не входит в окно: отказ до обслуживания, без
+/// возврата через `to_native`, который переписал бы или удалил файл оператора.
 #[tokio::test]
-async fn a_private_trust_override_added_after_prepare_refuses_the_switch() {
+async fn an_edited_compose_after_prepare_stops_before_the_window() {
     let fx = Fixture::new();
     fx.run(AdoptPhase::Prepare).await;
     let compose = fx.layout.compose_dir().join("compose.yaml");
     let text = fs::read_to_string(&compose).unwrap();
-    let anchor = "  hub:\n";
-    let at = text.find(anchor).unwrap() + anchor.len();
-    let (head, tail) = text.split_at(at);
-    fs::write(
-        &compose,
-        format!("{head}    environment:\n      SSL_CERT_DIR: \"/srv/private/certs\"\n{tail}"),
-    )
-    .unwrap();
+    let edited = format!("{text}# operator edit\n");
+    fs::write(&compose, &edited).unwrap();
 
     let err = fx.run_err(AdoptPhase::Switch).await;
-    let message = err.to_string();
     assert!(
-        message.contains("tls_trust_transition_conflict"),
-        "{message}"
+        err.to_string().contains("compose_trust_unverified"),
+        "{err}"
     );
+    assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
     assert!(!fx.world().maint());
     assert!(fx.world().native_hub);
+    assert!(!dropin(&fx).exists(), "the fence must not start");
+    assert!(
+        !fx.events()
+            .iter()
+            .any(|event| event.contains("stop native hub"))
+    );
+}
+
+/// Продолжение прерванного окна с изменённым compose — ручная неоднозначность: ни
+/// обслуживание, ни drop-in, ни файл не меняются, нативный хаб не перезапускается.
+#[tokio::test]
+async fn an_edited_compose_during_a_resumed_fence_is_ambiguous() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "systemctl" && has(cmd, &["stop", "canterlot-hub"])
+            }),
+        )
+        .await;
+    assert!(
+        crashed,
+        "the first run must crash before the native hub stops"
+    );
+    assert!(fx.world().maint());
+    assert!(dropin(&fx).exists());
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = fs::read_to_string(&compose).unwrap();
+    let edited = format!("{text}# operator edit\n");
+    fs::write(&compose, &edited).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous record, got {err}");
+    };
+    assert_eq!(rec.phase, "fence");
+    assert!(rec.result.is_none());
+    assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
+    assert!(fx.world().maint());
+    assert!(dropin(&fx).exists());
+    assert!(fx.world().native_hub);
+    assert!(
+        !fx.events()
+            .iter()
+            .any(|event| event.contains("stop native hub"))
+    );
 }
 
 #[tokio::test]
