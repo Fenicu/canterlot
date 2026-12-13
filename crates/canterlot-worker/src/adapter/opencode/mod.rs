@@ -1639,6 +1639,8 @@ impl OpenCodeAdapter {
         ));
         if spec.native_conversation_id.is_some() {
             self.reconcile_resume().await?;
+        } else if fresh_fork {
+            self.seed_fork().await?;
         }
         let proc = self
             .proc
@@ -2519,6 +2521,25 @@ impl OpenCodeAdapter {
             proc.signal(rustix::process::Signal::TERM);
             self.kill_at = Some(Instant::now() + TERM_GRACE);
         }
+    }
+
+    // Свежий форк: хвост ребёнка в этот момент целиком родительский, а кода у него ещё
+    // нет. Завершённые шаги отмечаются виденными молча: иначе сверка первого хода
+    // (разрыв посреди хода, ввод ещё в очереди) сочтёт последний ход родителя своим
+    // расходом и текстом. Чтение хвоста ограничено как у сверки; обрезка хвоста —
+    // диагностика, старт продолжается по прочитанному.
+    async fn seed_fork(&mut self) -> Result<(), AdapterError> {
+        let (messages, truncated) =
+            reconcile::tail_within(self.http()?, &self.session, reconcile::MAX_TAIL_BYTES)
+                .await
+                .map_err(|_| AdapterError::ForkFailed)?;
+        if truncated {
+            self.diagnostic("history_unreadable", false);
+        }
+        if let Some(translator) = self.translator.as_mut() {
+            translator.seed_seen(&messages);
+        }
+        Ok(())
     }
 
     // Запуск после падения: исполнения нет, поэтому `running` значит сироту, а ввод, оставшийся

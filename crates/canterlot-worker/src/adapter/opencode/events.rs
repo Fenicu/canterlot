@@ -679,6 +679,50 @@ impl Translator {
         })
     }
 
+    /// Отмечает завершённые сообщения снимка виденными без событий: те же части,
+    /// что отдал бы `replay` без расхода, только молча. Незавершённое не трогает:
+    /// живой ход ещё может его закончить.
+    pub fn seed_seen(&mut self, messages: &[Value]) {
+        for message in messages
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("assistant"))
+        {
+            let id = string_field(message, "id");
+            if message.pointer("/time/completed").is_some() {
+                self.counted.insert(id.to_owned());
+            }
+            for (_, ordinal, part, last) in assistant_parts(std::slice::from_ref(message)) {
+                match part_kind(part) {
+                    "tool" => {
+                        let status = part
+                            .pointer("/state/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if matches!(status, "completed" | "error") {
+                            self.finished.insert(block_id(
+                                &self.root,
+                                id,
+                                "tool_result",
+                                string_field(part, "id"),
+                            ));
+                        }
+                    }
+                    "text" | "reasoning"
+                        if !part_text(part).is_empty() && part_finished(message, part, last) =>
+                    {
+                        self.finished.insert(block_id(
+                            &self.root,
+                            id,
+                            part_kind(part),
+                            &ordinal.to_string(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// Блоки из проекции. Проходит теми же обработчиками, что и живые события, поэтому ключи
     /// те же, а всё уже закрытое пропускается. `orphans`: исполнения нет, инструменту в
     /// `running` никто не ответит. `usage`: расход идёт текущему ходу, после падения хода нет.
