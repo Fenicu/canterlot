@@ -634,7 +634,7 @@ fn payload_and_answers_never_appear_in_debug() {
     assert!(debug.contains("exec-1/0"));
 }
 
-// Коллизии RPC id сервера (#172): занятый типизированный id нельзя ни
+// Коллизии RPC id сервера: занятый типизированный id нельзя ни
 // перезаписать, ни ответить на него от чужого имени.
 
 fn cmd_params(item_id: &str, command: &str) -> Value {
@@ -687,6 +687,14 @@ fn open_cmd(requests: &mut Requests, id: RpcId, item_id: &str, command: &str) ->
     }
 }
 
+fn resolved_tag(resolved: &Option<Resolved>) -> &'static str {
+    match resolved {
+        Some(Resolved::Ours { .. }) => "ours",
+        Some(Resolved::Cleared { .. }) => "cleared",
+        _ => "other",
+    }
+}
+
 fn has_collision_diagnostic(requests: &mut Requests) -> bool {
     requests.drain_diagnostics().iter().any(|event| {
         matches!(
@@ -729,13 +737,21 @@ fn unsupported_method_on_pending_rpc_id_gets_no_reply_and_does_not_steal_it() {
         !format!("{diagnostics:?}").contains("MARKER-ARG"),
         "raw args stay out of diagnostics"
     );
-    let line = requests.answer(&request_id, &allow()).unwrap();
-    assert_eq!(line["id"], 0);
-    assert_eq!(line["result"], json!({"decision": "accept"}));
+    assert!(
+        !format!("{diagnostics:?}").contains("item/tool/call"),
+        "untrusted method stays out of diagnostics: {diagnostics:?}"
+    );
+    // После конфликта на том же типизированном id ответ не доказуемо принадлежит
+    // первому запросу: ни решения, ни отказа на провод.
+    assert_eq!(
+        requests.answer(&request_id, &allow()),
+        Err("rpc_id_collision")
+    );
+    assert!(requests.refuse(&request_id).is_none());
 }
 
 #[test]
-fn unsupported_method_first_still_gets_error_and_does_not_block_later_reuse() {
+fn immediate_reply_reserves_the_id_until_resolved() {
     let mut requests = Requests::new();
     let params = json!({"threadId": "thread-main"});
     assert_eq!(
@@ -747,9 +763,52 @@ fn unsupported_method_first_still_gets_error_and_does_not_block_later_reuse() {
         ),
         "reply"
     );
-    // После немедленного ответа id свободен для обычного разрешения.
+    // Тот же кадр повторно: второго ответа на id нет.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "attestation/generate",
+            &params
+        ),
+        "other"
+    );
+    assert!(requests.drain_diagnostics().is_empty());
+    // Другой запрос на тот же id до resolved — конфликт, не новое разрешение.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-1", "first"),
+        ),
+        "other"
+    );
+    assert!(has_collision_diagnostic(&mut requests));
+    assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
     let request_id = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
     assert!(requests.is_pending(&request_id));
+}
+
+#[test]
+fn nested_params_with_same_flattened_text_are_not_a_retransmit() {
+    let mut requests = Requests::new();
+    let first = json!({"v": [["ab"], ["c"]]});
+    let second = json!({"v": [["a"], ["bc"]]});
+    assert_eq!(
+        send(&mut requests, RpcId::Int(0), "attestation/generate", &first),
+        "reply"
+    );
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "attestation/generate",
+            &second
+        ),
+        "other"
+    );
+    assert!(has_collision_diagnostic(&mut requests));
 }
 
 #[test]
@@ -767,9 +826,10 @@ fn numbering_occupied_rpc_id_by_another_approval_opens_no_second_card() {
     );
     assert!(requests.is_pending(&first));
     assert!(!requests.is_pending("exec-2/0"));
-    let line = requests.answer(&first, &allow()).unwrap();
-    assert_eq!(line["result"], json!({"decision": "accept"}));
     assert!(has_collision_diagnostic(&mut requests));
+    // Два разных запроса на одном проводе: решению не доказуемо, кому оно.
+    assert_eq!(requests.answer(&first, &allow()), Err("rpc_id_collision"));
+    assert!(requests.refuse(&first).is_none());
 }
 
 #[test]
@@ -805,8 +865,7 @@ fn same_rpc_id_same_item_but_different_command_is_a_conflict() {
         "other"
     );
     assert!(has_collision_diagnostic(&mut requests));
-    let line = requests.answer(&first, &deny()).unwrap();
-    assert_eq!(line["result"], json!({"decision": "decline"}));
+    assert_eq!(requests.answer(&first, &deny()), Err("rpc_id_collision"));
 }
 
 #[test]
@@ -878,15 +937,13 @@ fn answered_but_unresolved_rpc_id_stays_occupied() {
         ),
         "other"
     );
+    // Конфликт наблюдён после записи решения: повторного ответа нет, а resolved
+    // исход уже записанного решения не доказывает.
+    assert_eq!(requests.answer(&first, &allow()), Err("rpc_id_collision"));
     assert_eq!(
-        requests.answer(&first, &allow()),
-        Err("request_not_pending")
-    );
-    assert_eq!(
-        requests.on_resolved(&RpcId::Int(0)),
-        Some(Resolved::Ours {
-            request_id: first.clone()
-        })
+        resolved_tag(&requests.on_resolved(&RpcId::Int(0))),
+        "other",
+        "ambiguous resolved is not proof of our decision"
     );
     // После resolved id свободен для настоящего нового запроса.
     let second = open_cmd(&mut requests, RpcId::Int(0), "exec-2", "next");
@@ -915,8 +972,7 @@ fn declined_elicitation_on_pending_rpc_id_gets_no_reply() {
         "other"
     );
     assert!(requests.is_pending(&first));
-    let line = requests.answer(&first, &allow()).unwrap();
-    assert_eq!(line["result"], json!({"decision": "accept"}));
+    assert_eq!(requests.answer(&first, &allow()), Err("rpc_id_collision"));
 }
 
 #[test]
@@ -940,6 +996,105 @@ fn refused_rpc_id_stays_occupied_until_resolved() {
     assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
     let second = open_cmd(&mut requests, RpcId::Int(0), "exec-2", "next");
     assert!(requests.is_pending(&second));
+}
+
+#[test]
+fn refused_render_key_cannot_be_recycled_by_another_typed_id() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    assert_eq!(first, "exec-1/0");
+    requests.refuse(&first).unwrap();
+    // Тот же рендер-ключ другим типизированным id: прежнее надгробие на Int(0)
+    // ещё живо, и поздний resolved по нему не должен встретить новый запрос.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Str("0".into()),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-1", "second"),
+        ),
+        "other"
+    );
+    assert!(!requests.is_pending("exec-1/0"));
+    assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
+    assert!(!requests.is_pending("exec-1/0"));
+    // После resolved ключ свободен и для строкового id.
+    let second = open_cmd(&mut requests, RpcId::Str("0".into()), "exec-1", "second");
+    assert!(requests.is_pending(&second));
+    let line = requests.answer(&second, &allow()).unwrap();
+    assert_eq!(line["id"], "0");
+}
+
+#[test]
+fn refused_slash_render_key_cannot_be_recycled() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(1), "a/0", "first");
+    assert_eq!(first, "a/0/1");
+    requests.refuse(&first).unwrap();
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Str("0/1".into()),
+            "item/commandExecution/requestApproval",
+            &cmd_params("a", "second"),
+        ),
+        "other"
+    );
+    assert_eq!(requests.on_resolved(&RpcId::Int(1)), None);
+    assert!(!requests.is_pending("a/0/1"));
+}
+
+#[test]
+fn same_render_key_in_a_new_generation_cannot_be_recycled() {
+    let mut requests = Requests::new();
+    let stale = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    requests.next_generation();
+    // Новый процесс с тем же элементом и id: карточка не открывается, а действие
+    // по старой карточке новому запросу не отвечает.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-1", "second"),
+        ),
+        "other"
+    );
+    assert_eq!(
+        requests.answer(&stale, &allow()),
+        Err("request_not_pending")
+    );
+    assert!(requests.is_pending(&stale));
+}
+
+#[test]
+fn reservations_are_bounded_and_exhaustion_fails_closed() {
+    let mut requests = Requests::new();
+    let params = json!({"threadId": "thread-main"});
+    let mut dropped = false;
+    for id in 0..4096 {
+        if send(
+            &mut requests,
+            RpcId::Int(id),
+            "attestation/generate",
+            &params,
+        ) != "reply"
+        {
+            dropped = true;
+            break;
+        }
+    }
+    assert!(dropped, "reservations must stop before unbounded growth");
+    // Вытеснения нет: первый занятый id по-прежнему занят.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "attestation/generate",
+            &params
+        ),
+        "other"
+    );
 }
 
 #[test]

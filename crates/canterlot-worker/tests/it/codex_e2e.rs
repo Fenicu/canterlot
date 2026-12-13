@@ -2094,9 +2094,9 @@ async fn undetermined_interrupt_refuses_every_open_request() {
     fake.close().await;
 }
 
-/// Неподдержанный запрос с тем же RPC id, что ждёт разрешение: ошибка
-/// «unsupported» ушла бы серверу ответом на разрешение. Никакого ответа на
-/// коллизию — владелец отвечает только на первое разрешение (#172).
+/// Неподдержанный запрос с тем же RPC id, что ждёт разрешение, наблюдён
+/// до ответа владельца: на занятый id не уходит ни ошибка, ни решение,
+/// карточка закрывается по коллизии.
 #[tokio::test]
 async fn unsupported_request_on_pending_rpc_id_does_not_answer_the_permission() {
     let mut lines = handshake("thread-mini");
@@ -2117,21 +2117,19 @@ async fn unsupported_request_on_pending_rpc_id_does_not_answer_the_permission() 
     let mut fake = Fake::new(lines);
     fake.start().await;
     let id = fake.start_turn("run it").await;
-    let request_id = loop {
+    let mut opened = None;
+    loop {
         match fake.event().await {
-            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
-            AdapterEvent::RunFinished { .. } => panic!("the owner saw no card"),
+            AdapterEvent::RequestOpened { request_id, .. } => opened = Some(request_id),
+            AdapterEvent::RequestClosed { reason, .. } if reason == "rpc_id_collision" => {
+                break;
+            }
+            AdapterEvent::RunFinished { .. } => panic!("card closed without a collision"),
             _ => {}
         }
-    };
-    fake.decide(&request_id, &allow()).await;
+    }
+    let _ = opened;
     fake.finish(id).await;
-    let (reply, _events) = fake.reply_to(0).await;
-    assert_eq!(
-        reply["result"],
-        json!({"decision": "accept"}),
-        "the reply on id 0 answers the permission, not the collision: {reply}"
-    );
     let log = fake.stdin_log();
     let replies: Vec<&str> = log
         .lines()
@@ -2140,10 +2138,72 @@ async fn unsupported_request_on_pending_rpc_id_does_not_answer_the_permission() 
                 .is_ok_and(|value| value["id"] == 0 && value.get("method").is_none())
         })
         .collect();
-    assert_eq!(replies.len(), 1, "exactly one reply on id 0: {replies:?}");
     assert!(
-        !replies[0].contains("-32601") && !replies[0].contains("MARKER-ARG"),
-        "no unsupported error reply was written: {}",
+        replies.is_empty(),
+        "no reply on the ambiguous id 0: {replies:?}"
+    );
+    assert!(
+        !log.contains("MARKER-ARG"),
+        "raw args never reach the wire log as a reply: {log}"
+    );
+    fake.close().await;
+}
+
+/// Тот же конфликт, но решение владельца уже записано до того, как кадр
+/// коллизии разобран: запись не отзываем, однако поздний resolved исход
+/// не доказывает — результат честно неопределённый.
+#[tokio::test]
+async fn collision_after_the_decision_is_written_is_undetermined_not_applied() {
+    use canterlot_worker::adapter::DecisionOutcome;
+    let mut lines = handshake("thread-mini");
+    lines.extend(turn_exchange(10, "thread-mini", "turn-1"));
+    lines.push(w_out(
+        json!({"id": 0, "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread-mini", "turnId": "turn-1", "itemId": "exec-main",
+            "command": "cargo test", "cwd": "/tmp"}}),
+    ));
+    lines.push(w_out(json!({"id": 0, "method": "item/tool/call",
+        "params": {"threadId": "thread-mini", "turnId": "turn-1", "itemId": "dyn-1",
+            "tool": "fancy"}})));
+    lines.push(note(
+        "serverRequest/resolved",
+        json!({"threadId": "thread-mini", "requestId": 0}),
+    ));
+    lines.push(turn_end("thread-mini", "turn-1", "completed"));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    let id = fake.start_turn("run it").await;
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("the owner saw no card"),
+            _ => {}
+        }
+    };
+    match tokio::time::timeout(WAIT, fake.adapter.deliver_decision(&request_id, &allow()))
+        .await
+        .unwrap()
+    {
+        DecisionOutcome::Undetermined => {}
+        other => panic!("ambiguous resolved must not prove the decision: {other:?}"),
+    }
+    fake.finish(id).await;
+    let log = fake.stdin_log();
+    let replies: Vec<&str> = log
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<Value>(line)
+                .is_ok_and(|value| value["id"] == 0 && value.get("method").is_none())
+        })
+        .collect();
+    assert_eq!(
+        replies.len(),
+        1,
+        "the written decision stands alone: {replies:?}"
+    );
+    assert!(
+        replies[0].contains("\"decision\":\"accept\""),
+        "written before the collision was observed: {}",
         replies[0]
     );
     fake.close().await;
