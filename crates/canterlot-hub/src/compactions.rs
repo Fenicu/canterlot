@@ -277,8 +277,10 @@ pub(crate) async fn close_open(
 }
 
 /// Живой расход контекста: измерение с токенами задаёт окно как есть — без окна оно
-/// неизвестно и прежнее окно другой модели не годится. Нулевой размер после сжатия
-/// гасит токены, окно при этом не трогаем (сжатие окно не меняет).
+/// неизвестно и прежнее окно другой модели не годится. Исключение одно: Claude живой
+/// прогресс окно не называет вовсе (0 во всех образцах), а настоящую пару даёт только
+/// итог хода, поэтому его образец без окна сохраняет окно этого же исполнения.
+/// Нулевой размер после сжатия гасит токены, окно при этом не трогаем.
 pub async fn apply_progress(
     conn: &mut PgConnection,
     run: &ExecutionRef,
@@ -286,15 +288,41 @@ pub async fn apply_progress(
     correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     execution_of(&fact.execution_id, run)?;
-    store_context(
-        conn,
-        run,
-        u64_to_tokens(fact.context_tokens)?,
-        u64_to_tokens(fact.context_window_tokens)?,
-        correlation_id,
-    )
-    .await?;
+    let tokens = u64_to_tokens(fact.context_tokens)?;
+    let window = u64_to_tokens(fact.context_window_tokens)?;
+    let keep_window =
+        tokens.is_some() && window.is_none() && claude_keeps_window(conn, run).await?;
+    store_context(conn, run, tokens, window, keep_window, correlation_id).await?;
     Ok(false)
+}
+
+/// Живой образец Claude без окна сохраняет известное окно лишь до доказанной смены
+/// модели самого исполнения. Смена доказана строкой `model_changes` этого исполнения
+/// позже последнего события расхода с окном; разрешение псевдонима само по себе
+/// (событие между исполнениями) окно не трогает — там строка исполнения пуста.
+async fn claude_keeps_window(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+) -> Result<bool, sqlx::Error> {
+    let harness: Option<String> =
+        sqlx::query_scalar("select harness from conversations where id = $1")
+            .bind(run.conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if harness.as_deref() != Some("claude_code") {
+        return Ok(false);
+    }
+    let switched: bool = sqlx::query_scalar(
+        "select exists(select 1 from model_changes where execution_id = $1 \
+         and created_seq > coalesce((select scope_seq from events \
+           where kind = 'context_changed' and execution_id = $1 \
+           and payload->>'window_tokens' is not null \
+           order by scope_seq desc limit 1), -1))",
+    )
+    .bind(run.execution_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(!switched)
 }
 
 /// Итог хода — авторитетный расход: зеркалит `runs` в исполнение и сообщает ленте.
@@ -308,11 +336,13 @@ pub async fn note_turn_context(
     if fact.context_tokens == 0 {
         return Ok(true);
     }
+    // Итог хода окно задаёт как есть всегда: молчание здесь — неизвестное окно.
     store_context(
         conn,
         run,
         u64_to_tokens(fact.context_tokens)?,
         u64_to_tokens(fact.context_window_tokens)?,
+        false,
         correlation_id,
     )
     .await?;
@@ -333,12 +363,14 @@ async fn store_context(
     run: &ExecutionRef,
     tokens: Option<i64>,
     window: Option<i64>,
+    keep_window: bool,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    // Гашение без токенов окно не трогает; новое измерение окно задаёт целиком.
+    // Гашение без токенов окно не трогает; образец с сохранением — тоже; иначе
+    // новое измерение окно задаёт целиком, включая неизвестное.
     let row: (Option<i64>, Option<i64>) = sqlx::query_as(
         "update executions set context_tokens = $2,
-         context_window_tokens = case when $2::bigint is null
+         context_window_tokens = case when $2::bigint is null or $4
            then coalesce($3, context_window_tokens) else $3 end,
          updated_at = now() where id = $1
          returning context_tokens, context_window_tokens",
@@ -346,6 +378,7 @@ async fn store_context(
     .bind(run.execution_id)
     .bind(tokens)
     .bind(window)
+    .bind(keep_window)
     .fetch_one(&mut *conn)
     .await?;
     events::append(
