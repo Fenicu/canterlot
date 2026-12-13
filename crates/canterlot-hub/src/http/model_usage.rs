@@ -42,8 +42,11 @@ async fn usage(
     Ok(Json(read(&s.pool, o.owner_id, range.0).await?))
 }
 
+/// Границы диапазона `[from, to)` в UTC.
+type MinuteRange = (DateTime<Utc>, DateTime<Utc>);
+
 /// Разобранный диапазон из сырого запроса.
-struct Range(Option<(DateTime<Utc>, DateTime<Utc>)>);
+struct Range(Option<MinuteRange>);
 
 impl<S> FromRequestParts<S> for Range
 where
@@ -63,7 +66,7 @@ fn invalid() -> ApiError {
 /// Строгий разбор запроса: допустимы только пара `from`/`to` по одному разу,
 /// значения — RFC 3339 с секундами и зоной, обе границы точно на минуте в UTC
 /// (дробная часть может быть только нулевой), `from < to`, не больше 32 дней.
-fn parse_range(query: Option<&str>) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, ApiError> {
+fn parse_range(query: Option<&str>) -> Result<Option<MinuteRange>, ApiError> {
     let Some(query) = query.filter(|query| !query.is_empty()) else {
         return Ok(None);
     };
@@ -181,7 +184,7 @@ fn parse_boundary(value: &str) -> Result<DateTime<Utc>, ApiError> {
 mod tests {
     use super::*;
 
-    fn range(query: &str) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, ApiError> {
+    fn range(query: &str) -> Result<Option<MinuteRange>, ApiError> {
         parse_range(Some(query))
     }
 
@@ -207,7 +210,7 @@ mod tests {
             Some(want)
         );
         // Нулевая дробь и минуты в другом поясе, дающие ту же границу UTC, допустимы.
-        assert!(range("from=2026-01-01T00:00:00.000Z&to=2026-01-02T03:00:00+03:00").is_ok());
+        assert!(range("from=2026-01-01T00:00:00.000Z&to=2026-01-02T03:00:00%2B03:00").is_ok());
         // Ровно 32 дня — предел включительно.
         assert!(range("from=2026-01-01T00:00:00Z&to=2026-02-02T00:00:00Z").is_ok());
     }
