@@ -618,6 +618,9 @@ async fn delete_in_tx(
     if !crate::routines::finalize_pending_for_parent_in_tx(conn, id).await? {
         return Err(DeleteError::Busy);
     }
+    // Архив собственных ходов уходит в ту же транзакцию непосредственно перед
+    // очисткой строк: откат удаления откатывает и архив, повтор не задваивает.
+    crate::model_usage::archive_before_purge_in_tx(conn, owner_id, id).await?;
     purge_rows(conn, id, &execution_ids).await?;
     purge_events(conn, owner_id, id, &execution_ids).await?;
     // После чистки событий: прежние события задач с ID исполнителя скрыты.
