@@ -12,7 +12,7 @@ export class FakeComposerModel {
 	typedTexts: string[] = [];
 
 	get gate(): { ok: boolean; reason: string } {
-		return this.text.trim() ? { ok: true, reason: '' } : { ok: false, reason: 'Пустое сообщение' };
+		return this.text.trim() ? { ok: true, reason: '' } : { ok: false, reason: 'Введите сообщение или прикрепите файл' };
 	}
 
 	typed(): void {

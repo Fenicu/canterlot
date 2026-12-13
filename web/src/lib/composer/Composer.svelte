@@ -13,7 +13,9 @@
   import { filesFromPayload, hasFileDrag } from '#lib/composer/intake.js';
   import { launch } from '#lib/composer/launch.js';
   import { ComposerModel, EMPTY_DRAFT_REASON, type Limits } from '#lib/composer/model.svelte.js';
-  import { composerPlaceholder, sendActionLabel } from '#lib/composer/copy.js';
+  import { compactPhonePlaceholder, composerPlaceholder, sendActionLabel } from '#lib/composer/copy.js';
+  import { restingCompact } from '#lib/composer/resting.js';
+  import { pane } from '#lib/shell/pane.svelte.js';
   import { takeAttachmentNotice } from '#lib/composer/attachmentNotice.js';
   import { imageSize } from '#lib/composer/imageEdit/decode.js';
   import { getEnterPref } from '#lib/composer/prefs.js';
@@ -42,7 +44,9 @@
   import type { Component } from 'svelte';
 
   // `hint` — подсказка пустого поля, когда у ленты свой адресат (вопрос в стороне).
-  let { chat, onside, hint }: { chat: ChatStore; onside?: (question: string) => boolean | void; hint?: string } = $props();
+  // `compactPhone` — покой одной строкой только в телефонной раскладке основного чата;
+  // боковая копия передаёт false и всегда стоит развёрнутой.
+  let { chat, onside, hint, compactPhone = true }: { chat: ChatStore; onside?: (question: string) => boolean | void; hint?: string; compactPhone?: boolean } = $props();
   // Сеанс карточек DIL ставит экран этого чата; боковая копия и чужие экраны его не получают.
   const dil = dilSession();
   const runtime = getRuntime();
@@ -125,6 +129,11 @@
 
   let node = $state<HTMLTextAreaElement | null>(null);
   let file = $state<HTMLInputElement | null>(null);
+  // Фокус внутри капсулы держит её развёрнутой до первого символа; нажатие, начавшееся
+  // в развёрнутом виде, не даёт ей сложиться под пальцем (см. обработчики капсулы ниже).
+  let focusedWithin = $state(false);
+  let pressing = $state(false);
+  let pointerActive = false;
   let later = $state(false);
   let snippetsOpen = $state(false);
   let SnippetsSheet = $state<Component<{ open: boolean; projectKey: string; text: string; onclose: () => void; oninsert: (body: string) => void }> | null>(null);
@@ -211,6 +220,11 @@
       .list(chat.id)
       .some((item) => item.phase !== 'cancelled' && item.phase !== 'failed' && item.phase !== 'ready');
   });
+  // Лоток виден при любом вложении, включая неудавшееся: покой обязан уступить ему место.
+  const hasAttachments = $derived.by(() => {
+    void ticker.now;
+    return uploads.list(chat.id).some((item) => item.phase !== 'cancelled');
+  });
   // Подсказка живёт только в placeholder: в черновик и в отправку она не попадает.
   const suggestion = $derived.by(() => {
     void ticker.now;
@@ -273,7 +287,31 @@
   // текст остаётся в описании для экранных читалок и у «Подставить».
   let fieldVersion = $state(0);
   let shownSuggestion = $state<string | null>(null);
-  const placeholder = $derived(composerPlaceholder(turnLive, shownSuggestion, hint));
+  // Покой возможен только в телефонной раскладке (`pane.mode`), не по одному сенсорному указателю:
+  // большой сенсорный стол остаётся развёрнутым, как раньше. Тот же textarea и модель не перемонтируются —
+  // компактность меняет только атрибут секции, а видимость строк переключает CSS.
+  const resting = $derived(
+    restingCompact({
+      enabled: compactPhone && pane.mode === 'phone',
+      focused: focusedWithin,
+      pressing,
+      hasText: model.text.length > 0,
+      composing,
+      dictating: !!dictationView || !!dictation,
+      hasAttachments,
+      suggestion: !!suggestion,
+      slashOpen,
+      snippetsOpen,
+      laterOpen: later,
+      editorOpen: !!editorFile,
+      receiving,
+      sending: model.sending,
+      warning: !!notice || !!dictationNotice
+    })
+  );
+  const placeholder = $derived(
+    resting ? compactPhonePlaceholder(turnLive, hint) : composerPlaceholder(turnLive, shownSuggestion, hint)
+  );
 
   $effect(() => {
     if (!node) return;
@@ -373,6 +411,17 @@
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
+    // Нажатие отпущено вне капсулы: страж фокуса отпускаем, но покой не складываем —
+    // клик ещё может идти к кнопке, и только он или отмена жеста снимают `pressing`.
+    const endPointer = () => {
+      pointerActive = false;
+    };
+    const cancelPointer = () => {
+      pointerActive = false;
+      pressing = false;
+    };
+    window.addEventListener('pointerup', endPointer);
+    window.addEventListener('pointercancel', cancelPointer);
     // Снимок мог смениться, пока грузился черновик: применяем его один раз после старта.
     const serialAtStart = chat.draftSerial;
     void model.startDraft(chat.draft ?? null).then(() => {
@@ -385,6 +434,8 @@
       dictationView = null;
       stopReturned();
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pointerup', endPointer);
+      window.removeEventListener('pointercancel', cancelPointer);
       window.removeEventListener('dragover', blockDrop);
       window.removeEventListener('drop', blockDrop);
       window.removeEventListener('dragend', endDrop);
@@ -673,6 +724,49 @@
     };
   }
 
+  /**
+   * Последовательность нажатия в капсуле. Покой складывается только в тишине:
+   * нажатие, начавшееся развёрнутым, держит вид до клика — иначе строка уедет из-под
+   * пальца раньше, чем `click` дойдёт до кнопки, и нажатие потеряется или уйдёт не туда.
+   * Само нажатие покой не раскрывает: кнопки покоя остаются на месте до своего клика,
+   * а касание поля раскрывает его по фокусу (поле в покое пустое, курсор не сдвигается).
+   */
+  function capsulePointerDown(event: PointerEvent) {
+    pointerActive = true;
+    if (!resting) pressing = true;
+    if (event.target === node) focusedWithin = true;
+  }
+
+  function capsulePointerUp() {
+    pointerActive = false;
+    // `pressing` снимает только клик (всплытие после обработчика кнопки) или отмена жеста:
+    // между pointerup и click перекомпоновка ещё способна увести цель.
+  }
+
+  function capsulePointerCancel() {
+    pointerActive = false;
+    pressing = false;
+  }
+
+  function capsuleClick() {
+    pressing = false;
+  }
+
+  function capsuleFocusIn(event: FocusEvent) {
+    // Фокус кнопки от самого нажатия не должен раскрывать покой под пальцем:
+    // раскроют последствия клика (диктовка, заготовки), а фокус с клавиатуры — сразу.
+    // Фокус скрытого входа файла тоже не раскрывает: отмена выбора не должна оставлять поле развёрнутым.
+    if (event.target === file) return;
+    if (pointerActive && event.target !== node) return;
+    focusedWithin = true;
+  }
+
+  function capsuleFocusOut(event: FocusEvent) {
+    const next = event.relatedTarget;
+    if (next instanceof Node && event.currentTarget instanceof Node && event.currentTarget.contains(next)) return;
+    focusedWithin = false;
+  }
+
   function dropped(event: DragEvent) {
     const files = filesFromPayload(event.dataTransfer);
     dropDepth = 0;
@@ -686,8 +780,11 @@
 <section
   class="composer"
   data-composer
+  data-compact-phone={resting ? '' : undefined}
   role="group"
   aria-label="Поле ввода"
+  onfocusin={capsuleFocusIn}
+  onfocusout={capsuleFocusOut}
   ondragenter={dragEnter}
   ondragover={dragOver}
   ondragleave={dragLeave}
@@ -698,7 +795,18 @@
   {:else}
     <p class="sr-only" id={reasonId}>{model.gate.ok ? '' : EMPTY_DRAFT_REASON}</p>
   {/if}
-  <div class="capsule" class:receiving class:dictating={dictationView}>
+  <!-- Капсула не интерактивна: обработчики только не дают ей сложиться под нажатием до клика кнопки. -->
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="capsule"
+    class:receiving
+    class:dictating={dictationView}
+    onpointerdown={capsulePointerDown}
+    onpointerup={capsulePointerUp}
+    onpointercancel={capsulePointerCancel}
+    onclick={capsuleClick}
+  >
     {#if dictationView}
       <DictationPanel
         view={dictationView}
@@ -934,4 +1042,19 @@
   .reason, .hint, .notice { margin: 0; padding-inline: var(--s5); color: var(--muted); font-size: var(--fs-sm); }
   .reason { color: var(--danger); }
   .capsule.dictating { grid-template-areas: 'dictation'; grid-template-columns: minmax(0, 1fr); padding: var(--s1); }
+  /* Покой телефонной капсулы: одна строка — скрепка, поле, остаток контекста, микрофон, отправка.
+     Остальное не удаляется из дерева, а убирается с глаз: фокус возвращает его на месте,
+     тот же textarea и модель не перемонтируются, черновик и курсор не страдают. */
+  .composer[data-compact-phone] .capsule {
+    grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+    grid-template-areas: 'attach input context mic send';
+  }
+  .composer[data-compact-phone] .tools,
+  .composer[data-compact-phone] .goal,
+  .composer[data-compact-phone] .steer { display: none; }
+  .composer[data-compact-phone] .hint { display: none; }
+  /* Раскрытые подробности контекста в покое встают второй строкой, а не теряются под строкой ввода. */
+  .composer[data-compact-phone] .capsule:has(:global([data-details])) {
+    grid-template-areas: 'attach input context mic send' 'details details details details details';
+  }
 </style>
