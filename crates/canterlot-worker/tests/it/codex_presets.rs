@@ -649,6 +649,48 @@ async fn developer_instructions_by_mode() {
 }
 
 #[tokio::test]
+async fn developer_instructions_include_the_dil_guidance_once_by_mode() {
+    use canterlot_worker::adapter::codex::thread::{
+        ChangeNote, compose_developer_instructions, owner_defaults_from,
+    };
+    let owner = owner_defaults_from(
+        &json!({"config": {"developer_instructions": "Отвечай кратко."}, "origins": {}}),
+    );
+    let guided = |text: &str| {
+        assert_eq!(
+            text.matches("<<<CANTERLOT-DIL-GUIDANCE>>>").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("<<<END-CANTERLOT-DIL-GUIDANCE>>>").count(),
+            1,
+            "{text}"
+        );
+    };
+
+    // Владелец: свой текст и блок сервера сохранены, подсказка — после них.
+    let owner_text =
+        compose_developer_instructions(&owner_spec(), &owner, "BLOCK", ChangeNote::None);
+    assert!(
+        owner_text.starts_with("Отвечай кратко.\n\nBLOCK"),
+        "{owner_text}"
+    );
+    guided(&owner_text);
+
+    // «Без инструкций»: подсказка одна перекрывает developer_instructions владельца.
+    let clean = compose_developer_instructions(&clean_spec(), &owner, "BLOCK", ChangeNote::None);
+    assert!(!clean.contains("Отвечай кратко."), "{clean}");
+    guided(&clean);
+
+    // Пресет: текст пресета дословно первым, подсказка после него.
+    let preset =
+        compose_developer_instructions(&preset_spec("текст"), &owner, "BLOCK", ChangeNote::None);
+    assert!(preset.starts_with("текст\n"), "{preset}");
+    guided(&preset);
+}
+
+#[tokio::test]
 async fn instructions_change_restarts_app_server_and_resumes_with_new_developer_instructions() {
     let mut h = PresetHarness::new().await;
     let out = h.transmit(None).await;

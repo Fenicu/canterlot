@@ -408,6 +408,24 @@ fn write_instructions_file_stores_preset_text_0600_and_removes_stale() {
     assert!(!path.exists());
 }
 
+#[test]
+fn write_instructions_file_appends_the_dil_guidance_once_after_the_preset() {
+    let td = TempDir::new().unwrap();
+    let exec = td.path().join("exec");
+    std::fs::create_dir_all(&exec).unwrap();
+
+    let path = write_instructions_file(&exec, &preset_spec("ПРЕСЕТ"))
+        .unwrap()
+        .expect("preset instructions file");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("ПРЕСЕТ"), "{text}");
+    assert_eq!(
+        text.matches("<<<CANTERLOT-DIL-GUIDANCE>>>").count(),
+        1,
+        "{text}"
+    );
+}
+
 // --- Двойник CLI для проверки перезапуска: логи по pid, init, ответ, usage. ---
 
 const RESTART_FAKE: &str = r#"#!/usr/bin/python3

@@ -264,6 +264,22 @@ mod tests {
     }
 
     #[test]
+    fn execution_layer_lists_the_dil_guidance_file_when_asked() {
+        let content: Value = serde_json::from_str(&config_content(
+            Path::new("/opt/relay"),
+            Path::new("/srv/execution"),
+            None,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            content["instructions"],
+            json!(["/srv/execution/dil-guidance.md"])
+        );
+        assert!(content.get("mcp").is_some(), "the relay layer stays");
+    }
+
+    #[test]
     fn probe_layer_has_only_the_plugin_removals() {
         let content: Value = serde_json::from_str(&probe_config_content()).unwrap();
         assert_eq!(

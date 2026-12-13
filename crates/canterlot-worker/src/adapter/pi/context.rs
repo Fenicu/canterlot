@@ -512,6 +512,38 @@ mod tests {
     }
 
     #[test]
+    fn prepare_appends_the_dil_guidance_once_after_context_and_preset() {
+        let td = TempDir::new().unwrap();
+        let home = td.path().join("home");
+        let repo = repo(&home);
+        write(&repo.join("AGENTS.md"), "ROOT_CANARY");
+        let exec = td.path().join("exec");
+        let spec = InstructionSpec {
+            mode: InstructionMode::Preset,
+            text: "PRESET_CANARY".into(),
+            preset_id: None,
+            revision: 1,
+            title: String::new(),
+        };
+
+        let prepared = prepare(&exec, &repo, &home, &spec).unwrap();
+        let text = fs::read_to_string(prepared.path.expect("instructions file")).unwrap();
+
+        assert!(text.contains("ROOT_CANARY"), "{text}");
+        assert!(text.contains("PRESET_CANARY"), "{text}");
+        assert_eq!(
+            text.matches("<<<CANTERLOT-DIL-GUIDANCE>>>").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.rfind("<<<CANTERLOT-DIL-GUIDANCE>>>").unwrap()
+                > text.find("PRESET_CANARY").unwrap(),
+            "the guidance follows the preserved preset text: {text}"
+        );
+    }
+
+    #[test]
     fn prepare_removes_the_file_in_owner_mode() {
         let td = TempDir::new().unwrap();
         let workdir = td.path().join("work");
