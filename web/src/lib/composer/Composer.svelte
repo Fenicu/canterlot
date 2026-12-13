@@ -46,7 +46,9 @@
   // `hint` — подсказка пустого поля, когда у ленты свой адресат (вопрос в стороне).
   // `compactPhone` — покой одной строкой только в телефонной раскладке основного чата;
   // боковая копия передаёт false и всегда стоит развёрнутой.
-  let { chat, onside, hint, compactPhone = true }: { chat: ChatStore; onside?: (question: string) => boolean | void; hint?: string; compactPhone?: boolean } = $props();
+  // `holdExpanded` — нажатие по нижнему ряду поверх поля ещё не отпущено: покой ждёт,
+  // иначе ряд уезжает из-под пальца до клика (см. ChatScreen).
+  let { chat, onside, hint, compactPhone = true, holdExpanded = false }: { chat: ChatStore; onside?: (question: string) => boolean | void; hint?: string; compactPhone?: boolean; holdExpanded?: boolean } = $props();
   // Сеанс карточек DIL ставит экран этого чата; боковая копия и чужие экраны его не получают.
   const dil = dilSession();
   const runtime = getRuntime();
@@ -311,7 +313,8 @@
       editorOpen: !!editorFile,
       receiving,
       sending: model.sending,
-      warning: !!notice || !!dictationNotice
+      warning: !!notice || !!dictationNotice,
+      hold: holdExpanded
     })
   );
   const placeholder = $derived(

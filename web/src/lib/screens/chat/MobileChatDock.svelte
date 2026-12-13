@@ -11,6 +11,7 @@
 		onopenTodo,
 		onopenPlan,
 		onopenQueue,
+		onpressstart = undefined,
 		// Локальные отказы полосы очереди одной фразой-счётчиком: ряд показывает предупреждение,
 		// не зная ни текстов сообщений, ни самих пометок.
 		localProblem = null
@@ -19,6 +20,9 @@
 		onopenTodo: () => void;
 		onopenPlan: () => void;
 		onopenQueue: () => void;
+		// Начало нажатия по ряду: экран чата держит поле развёрнутым до отпускания,
+		// иначе потеря фокуса складывает поле под пальцем (см. ChatScreen).
+		onpressstart?: () => void;
 		localProblem?: string | null;
 	} = $props();
 
@@ -55,7 +59,7 @@
 {#if todo || plan || queue.total > 0}
 	<!-- Один ряд над полем ввода: у каждого раздела своя зона касания, пустой раздел места не занимает.
 	     Отступ по краям держит внешняя обёртка: правило ширины экрана чата шире полей ряда. -->
-	<div class="dock" data-role="mobile-chat-dock">
+	<div class="dock" data-role="mobile-chat-dock" onpointerdown={onpressstart}>
 		<div class="dock-surface">
 		{#if todo}
 			<button

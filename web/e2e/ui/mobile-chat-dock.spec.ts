@@ -443,11 +443,16 @@ test('касание поля раскрывает ввод один раз: ф�
 	await page.locator('.tray').getByRole('button', { name: 'Убрать' }).click();
 	await expect(page.locator('.tray')).toBeHidden();
 
-	// Удержание отправки открывает «Отправить позже», но не ставит сообщение в очередь.
-	await page.getByRole('button', { name: /В очередь|Отправить/ }).dispatchEvent('pointerdown');
+	// Удержание отправки открывает «Отправить позже», но не ставит сообщение в очередь:
+	// настоящее нажатие мышью с удержанием, а не синтетическое событие.
+	const sendButton = page.getByRole('button', { name: /В очередь|Отправить/ });
+	const sendBox = await sendButton.boundingBox();
+	expect(sendBox).not.toBeNull();
+	await page.mouse.move(sendBox!.x + sendBox!.width / 2, sendBox!.y + sendBox!.height / 2);
+	await page.mouse.down();
 	const later = page.getByRole('dialog', { name: 'Отправить позже' });
 	await expect(later).toBeVisible({ timeout: 15_000 });
-	await page.getByRole('button', { name: /В очередь|Отправить/ }).dispatchEvent('pointerup');
+	await page.mouse.up();
 	await expect(page.locator('[data-dock="queue"]')).toContainText('3');
 	await later.getByRole('button', { name: 'Закрыть' }).click();
 	await expect(later).toBeHidden();
@@ -455,20 +460,27 @@ test('касание поля раскрывает ввод один раз: ф�
 
 	// Клавиатура (уменьшенная высота) не прячет поле и отправку.
 	await resizeViewport(page, { width: 384, height: 500 });
-	const sendBox = await page.getByRole('button', { name: /В очередь|Отправить/ }).boundingBox();
+	const sendBoxSmall = await page.getByRole('button', { name: /В очередь|Отправить/ }).boundingBox();
 	const fieldBox = await field.boundingBox();
-	expect(sendBox?.y ?? 9999).toBeLessThan(500);
+	expect(sendBoxSmall?.y ?? 9999).toBeLessThan(500);
 	expect(fieldBox?.y ?? 9999).toBeLessThan(500);
 	await resizeViewport(page, { width: 384, height: 800 });
 });
 
 test('отправка в очередь одна и вливание видно при живом ходе', async ({ page }, testInfo) => {
 	test.skip(!phoneOnly(testInfo), 'телефонная раскладка только в телефонном проекте');
-	await boot(page, { width: 384, height: 800 }, {
+	const booted = await boot(page, { width: 384, height: 800 }, {
 		queued: LONG_QUEUED.slice(0, 1),
 		todo: true,
 		plan: true,
 		context: { tokens: 64_000, window: 200_000 }
+	});
+	// Вливание: перехваченный запрос называет ровно то сообщение, чью кнопку нажали.
+	const steeredIds: string[] = [];
+	await page.route(/\/api\/v1\/conversations\/[^/]+\/inputs\/[^/]+\/send-now$/, async (route) => {
+		if (route.request().method() !== 'POST') return route.fallback();
+		steeredIds.push(new URL(route.request().url()).pathname.split('/').at(-2) ?? '');
+		await route.fulfill({ headers: { 'content-type': 'application/json' }, json: 'requested' });
 	});
 	const field = page.getByRole('textbox', { name: 'Сообщение' });
 	await field.tap();
@@ -478,36 +490,64 @@ test('отправка в очередь одна и вливание видно
 	await expect(field).toHaveValue('');
 	await expect(page.locator('[data-dock="queue"]')).toContainText('2', { timeout: 15_000 });
 
-	// Первое касание по ряду при пустом поле в фокусе не открывает лист: потеря фокуса
-	// складывает поле в покой, ряд уходит из-под точки касания, и клик достаётся экрану
-	// (отдельный ожидаемо падающий тест ниже). Второе касание уже в покое лист открывает.
-	await page.locator('[data-dock="queue"]').tap();
+	// Одно касание по ряду сразу после отправки (поле пусто и в фокусе) открывает лист:
+	// нажатие по ряду держит поле развёрнутым до отпускания, ряд не уезжает из-под пальца.
 	await page.locator('[data-dock="queue"]').tap();
 	const sheet = page.getByRole('dialog', { name: 'Очередь сообщений' });
 	await expect(sheet).toBeVisible();
 	await expect(sheet.getByText('Покажи заказы без оплаты за сегодня одной строкой')).toBeVisible();
+
+	const original = (booted.api.histories.get(booted.id) ?? []).find(
+		(item) => item.kind === 'input' && item.content.some((block) => block.type === 'text' && block.text === LONG_QUEUED[0])
+	);
+	expect(original?.kind).toBe('input');
+	const row = sheet.locator('.item').filter({ hasText: LONG_QUEUED[0]! }).first();
+	await row.getByRole('button', { name: new RegExp(`Влить.*${LONG_QUEUED[0]!.slice(0, 20)}`) }).click();
+	await expect.poll(() => steeredIds).toEqual([original!.id]);
+	await expect(sheet.getByText('Вливается в идущий ход')).toBeVisible();
+
 	await sheet.getByRole('button', { name: 'Закрыть' }).click();
 	await expect(sheet).toBeHidden();
 });
 
-test('касание зоны очереди при пустом поле в фокусе открывает лист с первого касания', async ({ page }, testInfo) => {
+test('касание каждой зоны ряда при пустом поле в фокусе открывает лист с первого касания', async ({ page }, testInfo) => {
 	test.skip(!phoneOnly(testInfo), 'нужен сенсорный телефонный проект');
-	// Дефект совмещения (подробности в NOTES задачи 234): касание по ряду сначала снимает
-	// фокус с пустого поля, поле складывается в покой и ряд сдвигается на высоту свёртки
-	// (~48 px) до отпускания пальца — клик уходит в экран, лист не открывается.
-	// Ожидаемое падение фиксирует дефект: починится — тест покраснеет наоборот.
-	test.fail();
+	// Регрессия совмещения: потеря фокуса по касанию не складывала поле под пальцем,
+	// и клик доставался экрану. Нажатие по ряду держит размер поля до отпускания.
 	await boot(page, { width: 384, height: 800 }, {
-		queued: LONG_QUEUED.slice(0, 1),
+		queued: LONG_QUEUED,
 		todo: true,
 		plan: true,
 		context: { tokens: 64_000, window: 200_000 }
 	});
 	const field = page.getByRole('textbox', { name: 'Сообщение' });
+	const composer = page.locator('[data-composer]');
+
 	await field.tap();
 	await expect(field).toBeFocused();
 	await page.locator('[data-dock="queue"]').tap();
-	await expect(page.getByRole('dialog', { name: 'Очередь сообщений' })).toBeVisible();
+	const queueSheet = page.getByRole('dialog', { name: 'Очередь сообщений' });
+	await expect(queueSheet).toBeVisible();
+	await queueSheet.getByRole('button', { name: 'Закрыть' }).click();
+	await expect(queueSheet).toBeHidden();
+	// После отпускания удержание снято: пустое поле вернулось в покой.
+	await expect(composer).toHaveAttribute('data-compact-phone', '');
+
+	await field.tap();
+	await expect(field).toBeFocused();
+	await page.locator('[data-dock="todo"]').tap();
+	const todoSheet = page.getByRole('dialog', { name: 'Задачи' });
+	await expect(todoSheet).toBeVisible();
+	await todoSheet.getByRole('button', { name: 'Закрыть' }).click();
+	await expect(todoSheet).toBeHidden();
+	await expect(composer).toHaveAttribute('data-compact-phone', '');
+
+	await field.tap();
+	await expect(field).toBeFocused();
+	await page.locator('[data-dock="plan"]').tap();
+	await expect(page.locator('[data-role="plan-tab"]')).toBeVisible({ timeout: 15_000 });
+	await page.keyboard.press('Escape');
+	await expect(page.locator('[data-role="plan-tab"]')).toBeHidden();
 });
 
 test('очередь: правка переживает закрытие, отмена меняет счётчик, отложенная правка уходит назад по Back', async ({ page }, testInfo) => {
