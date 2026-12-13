@@ -3196,11 +3196,11 @@ fn stream_start_requires_a_genuine_main_assistant_message() {
         json!({"role": "assistant", "model": "<synthetic>", "content": []}),
     ] {
         let mut parser = Parser::new();
-        let mut parsed = parser.feed(stream_frame(
+        let mut parsed = parser.feed(&stream_frame(
             json!({"type": "message_start", "message": message.clone()}),
             json!(null),
         ));
-        parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+        parsed.extend(parser.feed(&stream_frame(text_block_start(0), json!(null))));
         assert!(
             text_flags(&parsed).iter().all(|flag| !flag),
             "{message}: {parsed:?}"
@@ -3208,8 +3208,8 @@ fn stream_start_requires_a_genuine_main_assistant_message() {
     }
 
     let mut parser = Parser::new();
-    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
-    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+    let mut parsed = parser.feed(&stream_frame(main_message_start("m1"), json!(null)));
+    parsed.extend(parser.feed(&stream_frame(text_block_start(0), json!(null))));
     assert_eq!(text_flags(&parsed), [true], "{parsed:?}");
 
     for field in [
@@ -3223,7 +3223,7 @@ fn stream_start_requires_a_genuine_main_assistant_message() {
         frame[field] = json!({"command": "context"});
         let mut parser = Parser::new();
         let mut parsed = parser.feed(&frame.to_string());
-        parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+        parsed.extend(parser.feed(&stream_frame(text_block_start(0), json!(null))));
         assert!(
             text_flags(&parsed).iter().all(|flag| !flag),
             "{field}: {parsed:?}"
@@ -3234,34 +3234,34 @@ fn stream_start_requires_a_genuine_main_assistant_message() {
 #[test]
 fn child_stream_does_not_clear_or_replace_main_proof() {
     let mut parser = Parser::new();
-    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
-    parsed.extend(parser.feed(stream_frame(
+    let mut parsed = parser.feed(&stream_frame(main_message_start("m1"), json!(null)));
+    parsed.extend(parser.feed(&stream_frame(
         json!({"type": "message_start", "message": {
             "id": "c1", "role": "assistant", "model": "m", "content": []}}),
         json!("toolu_child"),
     )));
-    parsed.extend(parser.feed(stream_frame(
+    parsed.extend(parser.feed(&stream_frame(
         json!({"type": "message_stop"}),
         json!("toolu_child"),
     )));
-    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+    parsed.extend(parser.feed(&stream_frame(text_block_start(0), json!(null))));
     assert_eq!(text_flags(&parsed), [true], "{parsed:?}");
 
     // Чужая ветка с тем же номером блока не заменяет и не закрывает главный текст.
     let mut parser = Parser::new();
-    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
-    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
-    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!("toolu_child"))));
-    parsed.extend(parser.feed(stream_frame(
+    let mut parsed = parser.feed(&stream_frame(main_message_start("m1"), json!(null)));
+    parsed.extend(parser.feed(&stream_frame(text_block_start(0), json!(null))));
+    parsed.extend(parser.feed(&stream_frame(text_block_start(0), json!("toolu_child"))));
+    parsed.extend(parser.feed(&stream_frame(
         text_block_delta(0, "Child"),
         json!("toolu_child"),
     )));
-    parsed.extend(parser.feed(stream_frame(
+    parsed.extend(parser.feed(&stream_frame(
         json!({"type": "content_block_stop", "index": 0}),
         json!("toolu_child"),
     )));
-    parsed.extend(parser.feed(stream_frame(text_block_delta(0, "Main"), json!(null))));
-    parsed.extend(parser.feed(stream_frame(
+    parsed.extend(parser.feed(&stream_frame(text_block_delta(0, "Main"), json!(null))));
+    parsed.extend(parser.feed(&stream_frame(
         json!({"type": "content_block_stop", "index": 0}),
         json!(null),
     )));
@@ -3287,8 +3287,8 @@ fn child_stream_does_not_clear_or_replace_main_proof() {
 fn malformed_parent_is_never_main() {
     for parent in [json!(42), json!({}), json!(["toolu_child"])] {
         let mut parser = Parser::new();
-        let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
-        parsed.extend(parser.feed(stream_frame(text_block_start(0), parent.clone())));
+        let mut parsed = parser.feed(&stream_frame(main_message_start("m1"), json!(null)));
+        parsed.extend(parser.feed(&stream_frame(text_block_start(0), parent.clone())));
         assert!(
             text_flags(&parsed).iter().all(|flag| !flag),
             "{parent}: {parsed:?}"
@@ -3307,25 +3307,25 @@ fn malformed_parent_is_never_main() {
 #[test]
 fn result_and_compaction_boundaries_clear_stream_proof() {
     let mut parser = Parser::new();
-    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
+    let mut parsed = parser.feed(&stream_frame(main_message_start("m1"), json!(null)));
     parsed.extend(
         parser.feed(&json!({"type": "result", "is_error": false, "result": "done"}).to_string()),
     );
-    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+    parsed.extend(parser.feed(&stream_frame(text_block_start(0), json!(null))));
     assert!(text_flags(&parsed).iter().all(|flag| !flag), "{parsed:?}");
 
     let mut parser = Parser::new();
-    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
+    let mut parsed = parser.feed(&stream_frame(main_message_start("m1"), json!(null)));
     parsed.extend(
         parser.feed(
             &json!({"type": "system", "subtype": "status", "status": "compacting"}).to_string(),
         ),
     );
-    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+    parsed.extend(parser.feed(&stream_frame(text_block_start(0), json!(null))));
     assert!(text_flags(&parsed).iter().all(|flag| !flag), "{parsed:?}");
 
     let mut parser = Parser::new();
-    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
+    let mut parsed = parser.feed(&stream_frame(main_message_start("m1"), json!(null)));
     parsed.extend(
         parser.feed(
             &json!({"type": "system", "subtype": "compact_boundary", "uuid": "b1",
@@ -3333,7 +3333,7 @@ fn result_and_compaction_boundaries_clear_stream_proof() {
             .to_string(),
         ),
     );
-    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+    parsed.extend(parser.feed(&stream_frame(text_block_start(0), json!(null))));
     assert!(text_flags(&parsed).iter().all(|flag| !flag), "{parsed:?}");
 }
 
