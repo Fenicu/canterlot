@@ -561,6 +561,109 @@ async fn read_during_blocked_purge_then_after_commit() {
     assert_eq!(count, 1);
 }
 
+#[tokio::test]
+async fn writer_first_usage_update_archived_once_after_purge_blocks() {
+    let pool = testkit::db().await;
+    let f = Fx::new(pool).await;
+    let conv = f.own().await;
+    f.run(
+        conv,
+        f.machine,
+        at("2026-05-02T09:00:30Z"),
+        &[("prov/m", "main", 10, 1, 2, 0)],
+    )
+    .await;
+    let before = f.report(f.owner, None).await;
+    assert_row(&before, "prov/m", ("10", "1", "2", "0"));
+    // Писатель приёма держит курсор журнала, затем очередь — порядок
+    // `apply_sj_batch`: удаление берёт их в том же порядке и встанет на курсоре,
+    // не успев прочитать расход. Журнальный курсор хода нужен именно для этого замка.
+    let execution: Uuid = sqlx::query_scalar(
+        "select id from executions where conversation_id=$1 order by generation desc limit 1",
+    )
+    .bind(conv)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let journal = Uuid::now_v7();
+    sqlx::query(
+        "insert into journal_cursors(machine_id,journal_id,kind,committed_seq,execution_id)
+         values($1,$2,'sj',0,$3)",
+    )
+    .bind(f.machine)
+    .bind(journal)
+    .bind(execution)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut writer = f.pool.begin().await.unwrap();
+    sqlx::query("select journal_id from journal_cursors where journal_id=$1 for update")
+        .bind(journal)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    sqlx::query(
+        "select q.conversation_id from queue_state q where q.conversation_id=$1 for update",
+    )
+    .bind(conv)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    // Обновление расхода ещё не закоммичено: удаление обязано увидеть его после коммита.
+    sqlx::query(
+        "update run_model_usage set input_tokens=70,output_tokens=7,
+            cache_read_tokens=5,cache_write_tokens=3
+          where input_command_id=(select input_command_id from runs where conversation_id=$1)
+            and model='prov/m'",
+    )
+    .bind(conv)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let writer_pid = pid(&mut writer).await;
+    let pool2 = f.pool.clone();
+    let blobs = f.blobs.clone();
+    let owner = f.owner;
+    let task = tokio::spawn(async move {
+        deletion::delete(
+            &pool2,
+            &*blobs,
+            owner,
+            conv,
+            "delete-model-usage-writer-first",
+            Uuid::now_v7(),
+        )
+        .await
+    });
+    // Сигнал — не пауза: реальное удаление встало за курсором писателя.
+    waiting_behind(&f.pool, writer_pid, 1).await;
+    // Пока писатель не закоммичен, читатель видит прежние живые суммы.
+    assert_eq!(f.report(f.owner, None).await, before);
+    writer.commit().await.unwrap();
+    task.await.unwrap().unwrap();
+    // После коммита удаление архивирует именно обновлённые суммы, один раз.
+    let after = f.report(f.owner, None).await;
+    assert_row(&after, "prov/m", ("70", "7", "5", "3"));
+    assert!(!after.has_undated_usage);
+    let ranged = f
+        .report(
+            f.owner,
+            Some((at("2026-05-02T09:00:00Z"), at("2026-05-02T09:01:00Z"))),
+        )
+        .await;
+    assert_row(&ranged, "prov/m", ("70", "7", "5", "3"));
+    let archived: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+        "select input_tokens::bigint,output_tokens::bigint,
+                cache_read_tokens::bigint,cache_write_tokens::bigint
+           from model_usage_archive where owner_id=$1",
+    )
+    .bind(f.owner)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(archived, [(70, 7, 5, 3)]);
+}
+
 // ─── Миграция 0184 с частичной схемы ───────────────────────────────────
 
 async fn old_schema(pool: &PgPool) {
@@ -607,6 +710,13 @@ fn view(model: &str, input: i64, output: i64, cr: i64, cw: i64) -> Value {
            "cache_read_tokens": cr, "cache_write_tokens": cw, "cost_micro_usd": 0})
 }
 
+/// Историческая строка до поля цены: свёртки писали до 0118, и перенос обязан
+/// принять их без выдумывания стоимости.
+fn view_no_cost(model: &str, input: i64, output: i64, cr: i64, cw: i64) -> Value {
+    json!({"model": model, "input_tokens": input, "output_tokens": output,
+           "cache_read_tokens": cr, "cache_write_tokens": cw})
+}
+
 #[sqlx::test(migrations = false)]
 async fn migration_imports_nested_folds_once(pool: PgPool) {
     old_schema(&pool).await;
@@ -634,6 +744,15 @@ async fn migration_imports_nested_folds_once(pool: PgPool) {
         &[("prov/m", "main", 1000, 1, 0, 0)],
     )
     .await;
+    // Датированная активность живого ребёнка: после его очистки она обязана
+    // остаться в архивной минуте, а не исчезнуть вместе с недатированным переносом.
+    f.run(
+        child,
+        f.machine,
+        at("2026-01-01T10:02:30Z"),
+        &[("prov/m", "main", 200, 20, 2, 0)],
+    )
+    .await;
     // Удалённый ребёнок (в его сумме уже сидит удалённый внук) свёрнут в родителя,
     // удалённый внук живого ребёнка — в ребёнка. Источники — надгробия тех же владельцев.
     let deleted_child = Uuid::now_v7();
@@ -648,6 +767,7 @@ async fn migration_imports_nested_folds_once(pool: PgPool) {
             view("prov/m", 100, 10, 5, 1),
             view("", 0, 0, 3, 0),
             view("prov/zero", 0, 0, 0, 0),
+            view_no_cost("prov/legacy", 7, 2, 1, 0),
         ]),
     )
     .await;
@@ -693,9 +813,20 @@ async fn migration_imports_nested_folds_once(pool: PgPool) {
 
     let report = f.report(f.owner, None).await;
     assert!(report.has_undated_usage);
-    assert_row(&report, "prov/m", ("1150", "16", "5", "1"));
+    // Датированные 1200/21/2/0 живого родителя и ребёнка плюс недатированный
+    // перенос 150/15/5/1, пустой модели и исторической строки без цены.
+    assert_row(&report, "prov/m", ("1350", "36", "7", "1"));
     assert_row(&report, "", ("0", "0", "3", "0"));
+    assert_row(&report, "prov/legacy", ("7", "2", "1", "0"));
     assert!(row(&report, "prov/zero").is_none(), "{report:?}");
+    // Минутно выровненный диапазон видит только датированное: недатированный
+    // перенос в него не входит, но флаг его наличия сохраняется.
+    let dated_range = Some((at("2026-01-01T10:00:00Z"), at("2026-01-01T10:03:00Z")));
+    let dated = f.report(f.owner, dated_range).await;
+    assert!(dated.has_undated_usage);
+    assert_row(&dated, "prov/m", ("1200", "21", "2", "0"));
+    assert!(row(&dated, "prov/legacy").is_none(), "{dated:?}");
+    assert!(row(&dated, "").is_none(), "{dated:?}");
     // Пустой диапазон: моделей нет, флаг недатированного расхода остаётся.
     let empty = f
         .report(
@@ -718,6 +849,73 @@ async fn migration_imports_nested_folds_once(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(rolls_after, rolls_before);
+
+    // Очистка уже перенесённой семьи: сначала живой ребёнок, затем родитель.
+    // Архивация их собственных датированных ходов не должна ни потерять
+    // недатированный перенос, ни посчитать его второй раз.
+    let foreign_before = f.report(other_parent_owner, None).await;
+    f.delete(child).await;
+    assert_eq!(
+        f.report(f.owner, None).await,
+        report,
+        "all-time totals changed after child purge"
+    );
+    assert_eq!(
+        f.report(f.owner, dated_range).await,
+        dated,
+        "dated totals changed after child purge"
+    );
+    assert_eq!(f.report(other_parent_owner, None).await, foreign_before);
+    canterlot_hub::db::MIGRATOR.run(&pool).await.unwrap();
+    assert_eq!(f.report(f.owner, None).await, report);
+    assert_eq!(f.report(other_parent_owner, None).await, foreign_before);
+
+    f.delete(parent).await;
+    assert_eq!(
+        f.report(f.owner, None).await,
+        report,
+        "all-time totals changed after parent purge"
+    );
+    assert_eq!(
+        f.report(f.owner, dated_range).await,
+        dated,
+        "dated totals changed after parent purge"
+    );
+    assert_eq!(f.report(other_parent_owner, None).await, foreign_before);
+    canterlot_hub::db::MIGRATOR.run(&pool).await.unwrap();
+    assert_eq!(f.report(f.owner, None).await, report);
+    assert_eq!(f.report(other_parent_owner, None).await, foreign_before);
+
+    // В архиве владельца ровно перенесённые недатированные строки трёх моделей
+    // и датированные минуты родителя и ребёнка; у чужого владельца — только его перенос.
+    let owner_undated: i64 = sqlx::query_scalar(
+        "select count(*)::bigint from model_usage_archive
+          where owner_id=$1 and minute is null",
+    )
+    .bind(f.owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(owner_undated, 3);
+    let owner_dated: i64 = sqlx::query_scalar(
+        "select count(*)::bigint from model_usage_archive
+          where owner_id=$1 and minute is not null",
+    )
+    .bind(f.owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(owner_dated, 2);
+    let foreign_rows: (i64, i64) = sqlx::query_as(
+        "select count(*) filter (where minute is null)::bigint,
+                count(*) filter (where minute is not null)::bigint
+           from model_usage_archive where owner_id=$1",
+    )
+    .bind(other_parent_owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(foreign_rows, (1, 0));
 }
 
 async fn assert_bad_migration(pool: PgPool, source: Uuid, _fix: &str) {
