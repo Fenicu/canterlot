@@ -89,13 +89,19 @@ describe('shell card', () => {
     expect(resolveCard(made('Bash', { nothing: true }, 'out'), NOW)).toBeNull();
   });
 
-  it('only_a_whole_call_text_is_complete_for_copy', () => {
+  it('only_a_whole_call_text_copies_the_command_itself', () => {
     const call = made('Bash', { command: 'npm test', description: 'Run tests' }, 'ok');
-    expect(shell(call)!.data.complete).toBe(true);
+    expect(shell(call)!.data.copy).toBe('npm test');
     call.block.truncated = true;
-    expect(shell(call)!.data.complete).toBe(false);
+    expect(shell(call)!.data.copy).toBeNull();
     const cut = cardCall(callBlock('Bash', '{"command":"npm test","description":"Run tes'), resultBlock('ok'), { root: true });
-    expect(shell(cut)!.data.complete).toBe(false);
+    expect(shell(cut)!.data.copy).toBeNull();
+  });
+
+  it('keeps_the_leading_space_and_trailing_newline_of_the_copied_command', () => {
+    const call = made('Bash', { command: '  cargo test --all\n', description: 'Run tests' }, 'ok');
+    expect(shell(call)!.data.copy).toBe('  cargo test --all\n');
+    expect(shell(call)!.data.command).toBe('cargo test --all');
   });
 });
 
@@ -255,5 +261,31 @@ describe('shell card row cap', () => {
     const target = show(cut);
     expect(target.querySelector('[aria-label="Скопировать команду"]')).toBeNull();
   });
+
+  it('copies_the_command_without_its_edges_being_shaved', () => {
+    const command = '  npm run build 2>&1 | tail -40\n';
+    const writeText = clipboard();
+    const target = show(made('Bash', { command, description: 'Build' }, 'ok'));
+    target.querySelector<HTMLButtonElement>('[aria-label="Скопировать команду"]')!.click();
+    expect(writeText).toHaveBeenCalledWith(command);
+  });
+
+  // Сводка воркера — не команда: её видно, но копировать её как полную команду нельзя.
+  const summaries: { name: string; block: () => ReturnType<typeof callBlock> }[] = [
+    { name: 'a_running_call', block: () => callBlock('shell', '', { state: 'streaming', summary: 'npm run build' }) },
+    { name: 'a_stale_call', block: () => callBlock('shell', '', { state: 'stale', summary: 'npm run build' }) },
+    { name: 'an_incomplete_call', block: () => callBlock('Bash', '', { state: 'incomplete', summary: 'npm test -- --run' }) },
+    { name: 'an_empty_final_call', block: () => callBlock('Bash', '', { state: 'final', summary: 'npm test -- --run' }) }
+  ];
+  for (const state of summaries) {
+    it(`shows_but_does_not_copy_the_summary_of_${state.name}`, () => {
+      const call = cardCall(state.block(), null, { root: true, working: state.name === 'a_running_call' });
+      expect(shell(call)!.data.command).toContain('npm');
+      expect(shell(call)!.data.copy).toBeNull();
+      const target = show(call);
+      expect(target.querySelector('pre.code')?.textContent).toContain('npm');
+      expect(target.querySelector('[aria-label="Скопировать команду"]')).toBeNull();
+    });
+  }
 });
 

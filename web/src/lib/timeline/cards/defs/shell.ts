@@ -7,8 +7,10 @@ import { layoutCommand, type ShellRow } from '../shellLayout';
 import type { CardCall, CardLogic } from '../types';
 
 export interface ShellData {
-  /** Команда как её написал агент: её копирует кнопка. */
+  /** Команда для показа и сводки: края обрезаны. */
   command: string;
+  /** Точная команда из текста вызова для копирования; `null` — команда известна только сводкой воркера. */
+  copy: string | null;
   /** Команда для показа: длинная строка разложена по операторам. */
   formatted: string;
   /** Строки для показа с языком каждой: обёртки раскрыты, тела интерпретаторов размечены. */
@@ -18,18 +20,16 @@ export interface ShellData {
   cwd: string;
   /** Запущена в фоне: её вывод придёт позже отдельным инструментом. */
   background: boolean;
-  /** Текст вызова пришёл целиком: команду можно копировать как полную. */
-  complete: boolean;
   outcome: Outcome;
 }
 
 /**
- * Текст вызова известен целиком: история отдаёт только его начало, а поток — пришедшее.
- * По оборванному началу нельзя копировать команду как полную и нельзя связывать строку
- * с карточкой разрешения.
+ * Текст вызова известен целиком: блок завершён, история не оборвала и не обрезала текст,
+ * и в нём есть сама команда. Сводка воркера — не команда: по ней нельзя ни копировать,
+ * ни связывать строку с карточкой разрешения.
  */
 export function callTextWhole(call: Pick<CardCall, 'partial' | 'block'>): boolean {
-  return !call.partial && !call.block.truncated;
+  return call.block.state === 'final' && !call.partial && !call.block.truncated && call.block.text.trim().length > 0;
 }
 
 /** Codex старых версий передаёт команду списком: `["bash", "-lc", "…"]`. */
@@ -41,30 +41,43 @@ function commandOf(value: unknown): string {
 }
 
 /**
+ * Команда для показа (обрезанная по краям) и её точный исходный текст для копирования:
+ * ведущий пробел и хвостовой перевод строки в команде значат, поэтому копия их сохраняет.
+ */
+function commandSource(call: CardCall): { command: string; copy: string | null } {
+  const whole = callTextWhole(call);
+  if (call.hasInput) {
+    const raw = commandOf(call.input.command ?? call.input.cmd);
+    return { command: raw.trim(), copy: whole && raw.trim() ? raw : null };
+  }
+  const final = call.block.state === 'final' || call.block.state === 'incomplete';
+  const raw = final ? call.block.text : '';
+  if (raw.trim()) return { command: raw.trim(), copy: whole ? raw : null };
+  return { command: bareArgument(call.argument), copy: null };
+}
+
+/**
  * Codex и OpenCode кладут в текст вызова саму команду, Claude Code — вход JSON.
  * Пока вызов идёт, текста нет: команду даёт сводка воркера.
  */
 export function shellCommand(call: CardCall): string {
-  if (call.hasInput) return commandOf(call.input.command ?? call.input.cmd).trim();
-  const final = call.block.state === 'final' || call.block.state === 'incomplete';
-  const raw = final ? call.block.text.trim() : '';
-  return raw || bareArgument(call.argument);
+  return commandSource(call).command;
 }
 
 export const shell: CardLogic<ShellData> = {
   label: 'Команда',
   parse(call) {
-    const command = shellCommand(call);
+    const { command, copy } = commandSource(call);
     if (!command) return null;
     const input = call.hasInput ? call.input : {};
     return {
       command,
+      copy,
       formatted: formatCommand(command),
       rows: layoutCommand(command) ?? formatCommand(command).split('\n').map((text) => ({ text, lang: 'bash' })),
       description: str(input.description).trim(),
       cwd: str(input.cwd) || str(input.workdir) || str(input.workingDirectory),
       background: input.run_in_background === true,
-      complete: callTextWhole(call),
       outcome: callOutcome(call)
     };
   },
