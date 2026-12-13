@@ -1263,11 +1263,17 @@ impl Translator {
             .get("turnId")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        // Противоречивая фаза не закрывает доверенный блок: настоящий финал
+        // ещё может прийти. Отсутствие фазы завершение не отменяет.
         let owned = self.open.get(item_id).is_some_and(|block| {
             !block.trusted_text
                 || (block.thread_id == thread_id
                     && block.turn_id == turn_id
-                    && block.item_type == item_type)
+                    && block.item_type == item_type
+                    && matches!(
+                        item.get("phase").and_then(Value::as_str),
+                        None | Some("final_answer")
+                    ))
         });
         if !owned {
             return vec![Translated::Ignored];

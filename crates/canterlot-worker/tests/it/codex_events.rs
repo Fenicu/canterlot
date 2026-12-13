@@ -2924,6 +2924,53 @@ fn missing_item_id_does_not_create_or_close_trusted_text() {
 }
 
 #[test]
+fn contradictory_commentary_completion_does_not_finalize_trusted_text() {
+    let mut translator = main_translator();
+    let mut out = translator.feed("item/started", &main_item("m1", Some("final_answer")));
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN, "itemId": "m1", "delta": "Main "}),
+    ));
+    let events = events_of(&out);
+    let block = text_started(&events)[0].0;
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "agentMessage", "phase": "commentary",
+                "text": "Child"}}),
+    ));
+    assert!(finals_of(&events_of(&out), block).is_empty(), "{out:?}");
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN, "itemId": "m1", "delta": "answer."}),
+    ));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "agentMessage", "phase": "final_answer",
+                "text": "Main answer."}}),
+    ));
+    let events = events_of(&out);
+    let starts = text_started(&events);
+    assert_eq!(starts.len(), 1, "{events:?}");
+    assert!(starts[0].1, "{events:?}");
+    assert_eq!(joined_deltas(&events, block), "Main answer.", "{events:?}");
+    assert_eq!(finals_of(&events, block), ["Main answer."], "{events:?}");
+
+    // Завершение без фазы по-прежнему закрывает доверенный блок.
+    let mut translator = main_translator();
+    let mut out = translator.feed("item/started", &main_item("m1", Some("final_answer")));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "agentMessage", "text": "Main"}}),
+    ));
+    let events = events_of(&out);
+    let block = text_started(&events)[0].0;
+    assert_eq!(finals_of(&events, block), ["Main"], "{events:?}");
+}
+
+#[test]
 fn untrusted_child_completion_without_turn_still_finalizes() {
     let mut translator = main_translator();
     translator.feed(
