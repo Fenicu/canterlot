@@ -7,7 +7,10 @@
 //! и `aws-lc-rs`.
 
 use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::Once;
+
+use rustls::pki_types::pem::PemObject;
 
 static INSTALL: Once = Once::new();
 
@@ -15,6 +18,27 @@ static INSTALL: Once = Once::new();
 /// значение `public-v1`: неизвестное значение маркера разрешением не считается.
 const INSTALLER_ROOTS_ENV: &str = "CANTERLOT_INSTALLER_TLS_ROOTS";
 const INSTALLER_ROOTS_PUBLIC_V1: &str = "public-v1";
+
+/// Откуда исходящие HTTPS-клиенты хаба берут доверенные корни.
+#[derive(Debug, PartialEq)]
+enum TrustSource {
+    /// Прежнее поведение: корни собирает reqwest из системного хранилища.
+    Unchanged,
+    /// Встроенный набор публичных корней Mozilla из `webpki-roots`.
+    PublicBundle,
+    /// Только явно заданные `SSL_CERT_FILE` и `SSL_CERT_DIR`; пустой набор
+    /// означает отказ от доверия, а не возврат к системному хранилищу.
+    Explicit(CertPaths),
+}
+
+/// Пути явного хранилища. `dirs` разобраны так же, как в `rustls-native-certs`:
+/// разделитель списка платформенный, пустые записи отброшены. Присутствие
+/// переменной важно само по себе, поэтому пустое значение оставляет набор пустым.
+#[derive(Debug, PartialEq)]
+struct CertPaths {
+    file: Option<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
 
 /// Ставит `aws-lc-rs` провайдером процесса. Вызов безопасен и идемпотентен:
 /// поздний вызов не меняет уже выбранный провайдер.
@@ -28,7 +52,8 @@ pub fn install_crypto_provider() {
 /// у reqwest нет своего провайдера, и без установленного он паникует.
 ///
 /// С маркером `CANTERLOT_INSTALLER_TLS_ROOTS=public-v1` клиент доверяет только
-/// встроенному набору публичных корней; в остальных случаях поведение прежнее.
+/// встроенному набору публичных корней, а при явных `SSL_CERT_FILE`/`SSL_CERT_DIR` —
+/// только им; в остальных случаях поведение прежнее.
 pub fn client_builder() -> reqwest::ClientBuilder {
     client_builder_with_env(&|name| std::env::var_os(name))
 }
@@ -38,21 +63,42 @@ pub fn client_builder() -> reqwest::ClientBuilder {
 fn client_builder_with_env(env: &impl Fn(&str) -> Option<OsString>) -> reqwest::ClientBuilder {
     install_crypto_provider();
     let builder = reqwest::Client::builder();
-    match trust_roots_from_env(env) {
+    match roots_for(&trust_source_from_env(env)) {
         None => builder,
         Some(roots) => builder.use_preconfigured_tls(tls_config_with_roots(roots)),
     }
 }
 
-/// Корни доверия исходящих клиентов по окружению: `None` — прежнее системное
-/// хранилище со своими `SSL_CERT_FILE` и `SSL_CERT_DIR`.
-fn trust_roots_from_env(env: &impl Fn(&str) -> Option<OsString>) -> Option<rustls::RootCertStore> {
-    let marker = env(INSTALLER_ROOTS_ENV).as_deref() == Some(OsStr::new(INSTALLER_ROOTS_PUBLIC_V1));
-    // Явное ограничение доверия сильнее маркера: даже пустые `SSL_CERT_FILE` или
-    // `SSL_CERT_DIR` означают осознанно заданное хранилище, и публичные корни поверх
-    // него не добавляются. Непригодное хранилище не заменяется — запрос не пройдёт.
-    let constrained = env("SSL_CERT_FILE").is_some() || env("SSL_CERT_DIR").is_some();
-    (marker && !constrained).then(public_bundle_roots)
+/// Корни для источника: `None` — оставить сборку корней reqwest без изменений.
+fn roots_for(source: &TrustSource) -> Option<rustls::RootCertStore> {
+    match source {
+        TrustSource::Unchanged => None,
+        TrustSource::PublicBundle => Some(public_bundle_roots()),
+        TrustSource::Explicit(paths) => Some(explicit_roots(paths)),
+    }
+}
+
+/// Выбирает источник корней по окружению. Маркер без явных хранилищ — единственный
+/// повод добавить публичный набор. Присутствие `SSL_CERT_FILE` или `SSL_CERT_DIR`,
+/// даже с пустым значением, оставляет доверие только явному набору: непригодный
+/// набор даёт пустое хранилище, и запрос не проходит. Без маркера поведение прежнее.
+fn trust_source_from_env(env: &impl Fn(&str) -> Option<OsString>) -> TrustSource {
+    if env(INSTALLER_ROOTS_ENV).as_deref() != Some(OsStr::new(INSTALLER_ROOTS_PUBLIC_V1)) {
+        return TrustSource::Unchanged;
+    }
+    let file = env("SSL_CERT_FILE").map(PathBuf::from);
+    let dir_env = env("SSL_CERT_DIR");
+    let dirs: Vec<PathBuf> = match dir_env.as_deref() {
+        Some(value) => std::env::split_paths(value)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect(),
+        None => Vec::new(),
+    };
+    if file.is_none() && dir_env.is_none() {
+        TrustSource::PublicBundle
+    } else {
+        TrustSource::Explicit(CertPaths { file, dirs })
+    }
 }
 
 /// Встроенный набор публичных корней Mozilla из прямой зависимости `webpki-roots`.
@@ -61,6 +107,37 @@ fn trust_roots_from_env(env: &impl Fn(&str) -> Option<OsString>) -> Option<rustl
 /// набор один и тот же и не смешивается с системным хранилищем.
 fn public_bundle_roots() -> rustls::RootCertStore {
     rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+}
+
+/// Корни ровно из явных путей: PEM-файл и каталоги без рекурсии. Нечитаемые и
+/// непригодные файлы пропускаются, но не заменяются ни системным хранилищем, ни
+/// публичным набором: если не загрузилось ничего, доверия нет вовсе.
+fn explicit_roots(paths: &CertPaths) -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(file) = &paths.file {
+        add_pem_file(&mut roots, file);
+    }
+    for dir in &paths.dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                add_pem_file(&mut roots, &path);
+            }
+        }
+    }
+    roots
+}
+
+fn add_pem_file(roots: &mut rustls::RootCertStore, path: &Path) {
+    let Ok(certs) = rustls::pki_types::CertificateDer::pem_file_iter(path) else {
+        return;
+    };
+    for cert in certs.flatten() {
+        let _ = roots.add(cert);
+    }
 }
 
 /// Клиентская конфигурация rustls с заданным набором корней.
@@ -80,6 +157,7 @@ fn tls_config_with_roots(roots: rustls::RootCertStore) -> rustls::ClientConfig {
 mod tests {
     use std::collections::HashMap;
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use rcgen::{
@@ -131,6 +209,7 @@ mod tests {
     /// Синтетический УЦ и подписанный им серверный сертификат для `san`.
     struct TestPki {
         ca: CertificateDer<'static>,
+        ca_pem: String,
         cert: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
     }
@@ -142,6 +221,7 @@ mod tests {
             ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
             let ca_key = KeyPair::generate().expect("CA key");
             let ca = CertifiedIssuer::self_signed(ca_params, ca_key).expect("CA certificate");
+            let ca_pem = ca.pem();
             let key = KeyPair::generate().expect("server key");
             let mut params =
                 CertificateParams::new(vec![san.to_owned()]).expect("server parameters");
@@ -149,6 +229,7 @@ mod tests {
             let cert = params.signed_by(&key, &ca).expect("server certificate");
             Self {
                 ca: ca.der().clone(),
+                ca_pem,
                 cert: cert.der().clone(),
                 key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
             }
@@ -159,6 +240,12 @@ mod tests {
             roots.add(self.ca.clone()).expect("test CA certificate");
             roots
         }
+    }
+
+    fn write_pem(dir: &tempfile::TempDir, name: &str, pem: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, pem).expect("write PEM file");
+        path
     }
 
     /// Локальный TLS-сервер на одном ответе HTTP/1.1; имени не разрешает.
@@ -218,40 +305,79 @@ mod tests {
     }
 
     #[test]
-    fn marker_alone_selects_public_bundle() {
-        let roots = trust_roots_from_env(&env(&[("CANTERLOT_INSTALLER_TLS_ROOTS", "public-v1")]))
-            .expect("встроенный набор публичных корней");
+    fn marker_without_overrides_selects_public_bundle() {
+        let source =
+            trust_source_from_env(&env(&[(INSTALLER_ROOTS_ENV, INSTALLER_ROOTS_PUBLIC_V1)]));
+        assert_eq!(source, TrustSource::PublicBundle);
+        let roots = roots_for(&source).expect("встроенный набор публичных корней");
         assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len());
         assert!(roots.len() > 100);
     }
 
     #[test]
-    fn no_marker_keeps_native_roots() {
-        assert!(trust_roots_from_env(&env(&[])).is_none());
-    }
-
-    #[test]
-    fn unknown_marker_keeps_native_roots() {
+    fn unmarked_or_unknown_marker_keeps_reqwest_roots() {
+        assert_eq!(trust_source_from_env(&env(&[])), TrustSource::Unchanged);
         for value in ["", "public-v2", "PUBLIC-V1", "public-v1 ", "1"] {
-            assert!(
-                trust_roots_from_env(&env(&[("CANTERLOT_INSTALLER_TLS_ROOTS", value)])).is_none(),
+            assert_eq!(
+                trust_source_from_env(&env(&[(INSTALLER_ROOTS_ENV, value)])),
+                TrustSource::Unchanged,
                 "{value:?}"
             );
         }
+        // Без маркера явные переменные ведут себя как раньше: их читает reqwest.
+        assert_eq!(
+            trust_source_from_env(&env(&[("SSL_CERT_FILE", "/srv/ca.pem")])),
+            TrustSource::Unchanged
+        );
+        assert_eq!(
+            trust_source_from_env(&env(&[
+                (INSTALLER_ROOTS_ENV, "public-v2"),
+                ("SSL_CERT_FILE", "/srv/ca.pem"),
+            ])),
+            TrustSource::Unchanged
+        );
     }
 
     #[test]
-    fn explicit_trust_constraint_disables_public_bundle() {
-        for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
-            // Присутствие переменной важно само по себе, даже с пустым значением.
-            let pairs = [("CANTERLOT_INSTALLER_TLS_ROOTS", "public-v1"), (name, "")];
-            assert!(trust_roots_from_env(&env(&pairs)).is_none(), "{name}");
+    fn marker_with_explicit_paths_uses_only_them() {
+        let dir_list = std::env::join_paths(["/srv/certs", "/srv/more"]).expect("path list");
+        let dir_list = dir_list.to_str().expect("utf-8 path list");
+        assert_eq!(
+            trust_source_from_env(&env(&[
+                (INSTALLER_ROOTS_ENV, INSTALLER_ROOTS_PUBLIC_V1),
+                ("SSL_CERT_FILE", "/srv/ca.pem"),
+                ("SSL_CERT_DIR", dir_list),
+            ])),
+            TrustSource::Explicit(CertPaths {
+                file: Some(PathBuf::from("/srv/ca.pem")),
+                dirs: vec![PathBuf::from("/srv/certs"), PathBuf::from("/srv/more")],
+            })
+        );
+    }
+
+    #[test]
+    fn marker_with_empty_or_unusable_overrides_has_no_roots() {
+        let empty_entries = std::env::join_paths(["", ""])
+            .expect("path list")
+            .into_string()
+            .expect("utf-8 path list");
+        for (name, value) in [
+            ("SSL_CERT_FILE", ""),
+            ("SSL_CERT_DIR", ""),
+            ("SSL_CERT_DIR", empty_entries.as_str()),
+        ] {
+            let pairs = [
+                (INSTALLER_ROOTS_ENV, INSTALLER_ROOTS_PUBLIC_V1),
+                (name, value),
+            ];
+            let roots = roots_for(&trust_source_from_env(&env(&pairs))).expect("явные корни");
+            assert!(roots.is_empty(), "{name}={value:?}");
         }
     }
 
     #[test]
     fn public_bundle_client_builds() {
-        client_builder_with_env(&env(&[("CANTERLOT_INSTALLER_TLS_ROOTS", "public-v1")]))
+        client_builder_with_env(&env(&[(INSTALLER_ROOTS_ENV, INSTALLER_ROOTS_PUBLIC_V1)]))
             .build()
             .expect("reqwest client with public bundle");
     }
@@ -273,7 +399,7 @@ mod tests {
     async fn public_bundle_refuses_synthetic_ca() {
         let pki = TestPki::new("127.0.0.1");
         let server = TlsServer::start(&pki).await;
-        let marker = env(&[("CANTERLOT_INSTALLER_TLS_ROOTS", "public-v1")]);
+        let marker = env(&[(INSTALLER_ROOTS_ENV, INSTALLER_ROOTS_PUBLIC_V1)]);
         client_builder_with_env(&marker)
             .build()
             .expect("reqwest client with public bundle")
@@ -281,7 +407,7 @@ mod tests {
             .send()
             .await
             .expect_err("unknown CA must be refused");
-        let roots = trust_roots_from_env(&marker).expect("public bundle roots");
+        let roots = roots_for(&trust_source_from_env(&marker)).expect("public bundle roots");
         let error = handshake_error(tls_config_with_roots(roots), server.addr).await;
         assert!(
             matches!(
@@ -290,6 +416,120 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_cert_file_trusts_only_its_ca() {
+        let pki = TestPki::new("127.0.0.1");
+        let server = TlsServer::start(&pki).await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca = write_pem(&dir, "ca.pem", &pki.ca_pem);
+        let pairs = [
+            (INSTALLER_ROOTS_ENV, INSTALLER_ROOTS_PUBLIC_V1),
+            ("SSL_CERT_FILE", ca.to_str().expect("utf-8 path")),
+        ];
+        let vars = env(&pairs);
+        let client = client_builder_with_env(&vars)
+            .build()
+            .expect("reqwest client with explicit roots");
+        let response = client
+            .get(server.url())
+            .send()
+            .await
+            .expect("explicit CA must be trusted");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        // Корни ровно из файла: посторонний УЦ не доверен.
+        let other = TestPki::new("127.0.0.1");
+        let other_server = TlsServer::start(&other).await;
+        client
+            .get(other_server.url())
+            .send()
+            .await
+            .expect_err("other CA must be refused");
+        let roots = roots_for(&trust_source_from_env(&vars)).expect("explicit roots");
+        assert_eq!(roots.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn explicit_cert_dir_trusts_its_ca() {
+        let pki = TestPki::new("127.0.0.1");
+        let server = TlsServer::start(&pki).await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        write_pem(&dir, "ca.pem", &pki.ca_pem);
+        let pairs = [
+            (INSTALLER_ROOTS_ENV, INSTALLER_ROOTS_PUBLIC_V1),
+            ("SSL_CERT_DIR", dir.path().to_str().expect("utf-8 path")),
+        ];
+        let vars = env(&pairs);
+        let response = client_builder_with_env(&vars)
+            .build()
+            .expect("reqwest client with explicit roots")
+            .get(server.url())
+            .send()
+            .await
+            .expect("explicit directory CA must be trusted");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn explicit_unusable_overrides_fail_closed() {
+        let pki = TestPki::new("127.0.0.1");
+        let server = TlsServer::start(&pki).await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing_file = dir.path().join("missing.pem");
+        let missing_dir = dir.path().join("missing-dir");
+        let empty_file = write_pem(&dir, "empty.pem", "");
+        let empty_dir = dir.path().join("empty-dir");
+        std::fs::create_dir(&empty_dir).expect("empty cert dir");
+        let empty_entries = std::env::join_paths(["", ""])
+            .expect("path list")
+            .into_string()
+            .expect("utf-8 path list");
+        let cases = [
+            ("SSL_CERT_FILE", String::new()),
+            (
+                "SSL_CERT_FILE",
+                missing_file.to_str().expect("utf-8 path").to_owned(),
+            ),
+            (
+                "SSL_CERT_FILE",
+                empty_file.to_str().expect("utf-8 path").to_owned(),
+            ),
+            ("SSL_CERT_DIR", String::new()),
+            ("SSL_CERT_DIR", empty_entries),
+            (
+                "SSL_CERT_DIR",
+                missing_dir.to_str().expect("utf-8 path").to_owned(),
+            ),
+            (
+                "SSL_CERT_DIR",
+                empty_dir.to_str().expect("utf-8 path").to_owned(),
+            ),
+        ];
+        for (name, value) in cases {
+            let pairs = [
+                (INSTALLER_ROOTS_ENV, INSTALLER_ROOTS_PUBLIC_V1),
+                (name, value.as_str()),
+            ];
+            let vars = env(&pairs);
+            let refused = client_builder_with_env(&vars)
+                .build()
+                .expect("reqwest client without roots")
+                .get(server.url())
+                .send()
+                .await;
+            assert!(refused.is_err(), "{name}={value:?} must fail closed");
+            let roots = roots_for(&trust_source_from_env(&vars)).expect("explicit roots");
+            assert!(roots.is_empty(), "{name}={value:?}");
+            let error = handshake_error(tls_config_with_roots(roots), server.addr).await;
+            assert!(
+                matches!(
+                    certificate_error(&error),
+                    Some(rustls::CertificateError::UnknownIssuer)
+                ),
+                "{name}={value:?}: {error}"
+            );
+        }
     }
 
     #[tokio::test]
