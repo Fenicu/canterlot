@@ -4,6 +4,7 @@ import { utf8Length } from "#lib/stores/blocks.js";
 import type { BackgroundFact } from "#lib/stores/background.svelte.js";
 import type { BlockModel } from "#lib/stores/blocks.js";
 import { subagentVerb } from "#lib/stores/delegation.js";
+import { isObject, parseJson, str } from "#lib/timeline/cards/json.js";
 import type { InputUiState } from "#lib/stores/inputs.js";
 
 export const TOOL_PAGE_BYTES = 256 * 1024;
@@ -365,6 +366,14 @@ function mcpServer(raw: string): string {
   return plugin?.[1] ?? raw.replace(/^plugin_/, "");
 }
 
+/**
+ * Статус воркера после запятой: Pi пишет только `{name}, {status}`, OpenCode при завершении
+ * дописывает тот же хвост к сводке без аргумента. Форму с двоеточием разделяют Claude Code
+ * и чужие MCP, где хвост может быть настоящим текстом, — её здесь не трогаем.
+ */
+const SUMMARY_STATUS = /^(?:completed|failed|declined|interrupted|exit -?\d+)$/;
+const SUMMARY_STATUS_TAIL = /, (?:completed|failed|declined|interrupted|exit -?\d+)$/;
+
 /** Сводка воркера начинается с имени инструмента, а имя MCP несёт служебный префикс: в строке всё это по одному разу. */
 export function toolTitle(block: Pick<BlockModel, "toolName" | "summary">): ToolTitle {
   const raw = block.toolName ?? "";
@@ -373,10 +382,34 @@ export function toolTitle(block: Pick<BlockModel, "toolName" | "summary">): Tool
   const server = mcp ? mcpServer(mcp[1] ?? "") : "";
   let argument = block.summary ?? "";
   if (raw && argument === raw) argument = "";
-  for (const joint of [": ", ", "])
-    if (raw && argument.startsWith(raw + joint))
-      argument = argument.slice(raw.length + joint.length);
+  else if (raw && argument.startsWith(raw + ": ")) argument = argument.slice(raw.length + 2);
+  else if (raw && argument.startsWith(raw + ", ")) {
+    argument = argument.slice(raw.length + 2);
+    // Pi аргумент в сводку не кладёт: после запятой остаётся только статус, аргумента нет.
+    if (SUMMARY_STATUS.test(argument)) argument = "";
+  }
   return { name, server: name.includes(server) ? "" : server, argument };
+}
+
+/**
+ * Задача субагента из структурированного входа, когда он завершён и разобран. От fallback —
+ * только у OpenCode (`subagent`): его адаптер при завершении всегда дописывает `, {status}`
+ * к сводке, а у идущего вызова такого хвоста ещё нет. У остальных харнессов имя субагента
+ * другое, и текст сводки остаётся как есть.
+ */
+export function subagentTask(block: BlockModel): string {
+  if (block.state === "final" || block.state === "incomplete") {
+    const parsed = parseJson(block.text);
+    if (isObject(parsed.value)) {
+      const description = str(parsed.value.description).trim();
+      if (description) return description;
+      const prompt = str(parsed.value.prompt).trim();
+      if (prompt) return prompt.split("\n")[0]?.trim() ?? "";
+    }
+  }
+  const argument = toolTitle(block).argument;
+  if (block.toolName !== "subagent" || block.state === "streaming") return argument;
+  return argument.replace(SUMMARY_STATUS_TAIL, "");
 }
 
 /** Отчёт субагента без служебной рамки CLI: она адресована модели, а не владельцу. */
@@ -473,7 +506,7 @@ export function subagentCopy(
           : "stopped";
   const doing = action ? toolTitle(action) : null;
   const object = doing?.argument || doing?.name || "";
-  const task = toolTitle(call).argument;
+  const task = subagentTask(call);
   const verb = subagentVerb(action?.toolName ?? (lead || end.background ? null : call.toolName));
   const line =
     state === "running"

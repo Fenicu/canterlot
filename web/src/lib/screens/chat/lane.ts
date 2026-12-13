@@ -1,7 +1,7 @@
 import type { BackgroundFact } from "#lib/stores/background.svelte.js";
 import type { BlockModel } from "#lib/stores/blocks.js";
 import { harnessLabel, modelLabel } from "#lib/format/labels.js";
-import { isLaunchResult, isMainAgent, toolFailed, toolInterrupted, toolTitle } from "#lib/timeline/present.js";
+import { isLaunchResult, isMainAgent, subagentTask, toolFailed, toolInterrupted } from "#lib/timeline/present.js";
 
 export interface LaneModelResult {
   title: string;
@@ -33,7 +33,7 @@ export function laneModel(
   const agentName = lead?.agent ?? (root && !isMainAgent(root.agent) ? root.agent : "Субагент");
   const model = lead?.model || root?.model || "";
   const machine = opts?.machineName || "workstation";
-  const task = (root && toolTitle(root).argument) || null;
+  const task = (root && subagentTask(root)) || null;
 
   const title = task || agentName;
   const subtitle = ["Субагент", agentName === "Субагент" ? "" : agentName, model ? modelLabel(model) : "", machine]

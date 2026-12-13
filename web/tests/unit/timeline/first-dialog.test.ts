@@ -212,7 +212,8 @@ describe("first dialog: tool titles", () => {
     expect(toolTitle({ toolName: "ToolSearch", summary: "ToolSearch" }).argument).toBe("");
     expect(toolTitle({ toolName: "AskUserQuestion", summary: null }).argument).toBe("");
     expect(toolTitle({ toolName: "Read", summary: "src/lib/timeline" }).argument).toBe("src/lib/timeline");
-    expect(toolTitle({ toolName: "todo", summary: "todo, completed" }).argument).toBe("completed");
+    // Pi/OpenCode без аргумента: после имени остаётся только служебный статус воркера.
+    expect(toolTitle({ toolName: "todo", summary: "todo, completed" }).argument).toBe("");
   });
 
   it("a_generated_image_row_is_named_in_russian", () => {
