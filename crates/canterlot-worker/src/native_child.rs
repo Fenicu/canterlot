@@ -75,10 +75,13 @@ pub struct NativeChildStore {
     dir: OwnedFd,
 }
 
+/// Reservation существующей durable записи. Идентичность и рецепт
+/// неизменяемы снаружи: подменить их на живом объекте нельзя, только
+/// переоткрыть запись с явной сверкой рецепта.
 #[derive(Debug, Clone)]
 pub struct Reservation {
-    pub child: Uuid,
-    pub recipe_sha256: [u8; 32],
+    child: Uuid,
+    recipe_sha256: [u8; 32],
     store: Arc<NativeChildStore>,
 }
 
@@ -109,12 +112,21 @@ pub struct FirstSendBinding {
     pub payload_sha256: [u8; 32],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Разрешение на единственную первую передачу. Непрозрачно и не клонируется:
+/// полей наружу нет, конструктора нет, из `Inspection` его не собрать.
+/// Владение разрешением не заменяет грант хаба — оно лишь подтверждает, что
+/// локальная durable-запись первой передачи только что создана этим вызовом.
+#[derive(Debug)]
 pub struct FirstSendPermit {
-    pub child: Uuid,
-    pub recipe_sha256: [u8; 32],
-    pub binding: FirstSendBinding,
+    child: Uuid,
+    recipe_sha256: [u8; 32],
+    binding: FirstSendBinding,
 }
+
+/// Граница `dispatch_attempt`: в proto это uint32, в хабе — integer.
+pub const MAX_DISPATCH_ATTEMPT: u64 = i32::MAX as u64;
+/// Граница generation: в хабе это bigint.
+pub const MAX_GENERATION: u64 = i64::MAX as u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
@@ -142,9 +154,9 @@ pub struct Inspection {
 
 #[derive(Debug, Clone)]
 pub struct VerifiedChild {
-    pub child: Uuid,
-    pub recipe_sha256: [u8; 32],
-    pub evidence_sha256: [u8; 32],
+    child: Uuid,
+    recipe_sha256: [u8; 32],
+    evidence_sha256: [u8; 32],
     attempt: [u8; 32],
     store: Arc<NativeChildStore>,
 }
@@ -209,11 +221,17 @@ fn validate_binding(binding: &FirstSendBinding) -> Result<()> {
     if binding.dispatch_attempt == 0 {
         return Err(Error::InvalidInput("dispatch attempt must be positive"));
     }
+    if binding.dispatch_attempt > MAX_DISPATCH_ATTEMPT {
+        return Err(Error::InvalidInput("dispatch attempt out of range"));
+    }
     if binding.execution.is_nil() {
         return Err(Error::InvalidInput("execution uuid must be nonzero"));
     }
     if binding.generation == 0 {
         return Err(Error::InvalidInput("generation must be positive"));
+    }
+    if binding.generation > MAX_GENERATION {
+        return Err(Error::InvalidInput("generation out of range"));
     }
     validate_digest(binding.payload_sha256, "payload digest must be nonzero")
 }
@@ -282,6 +300,14 @@ fn parse_uuid(text: &str) -> Option<Uuid> {
 fn parse_positive(text: &str) -> Option<u64> {
     let value: u64 = text.parse().ok()?;
     if value == 0 || value.to_string() != text {
+        return None;
+    }
+    Some(value)
+}
+
+fn parse_positive_bounded(text: &str, max: u64) -> Option<u64> {
+    let value = parse_positive(text)?;
+    if value > max {
         return None;
     }
     Some(value)
@@ -370,9 +396,12 @@ fn parse_first_send(bytes: &[u8], child: Uuid) -> Option<(FirstSendRecord, [u8; 
     let evidence = hex_decode(field(&lines, 5, "evidence")?)?;
     let binding = FirstSendBinding {
         command: parse_uuid(field(&lines, 6, "command")?)?,
-        dispatch_attempt: parse_positive(field(&lines, 7, "dispatch")?)?,
+        dispatch_attempt: parse_positive_bounded(
+            field(&lines, 7, "dispatch")?,
+            MAX_DISPATCH_ATTEMPT,
+        )?,
         execution: parse_uuid(field(&lines, 8, "execution")?)?,
-        generation: parse_positive(field(&lines, 9, "generation")?)?,
+        generation: parse_positive_bounded(field(&lines, 9, "generation")?, MAX_GENERATION)?,
         payload_sha256: hex_decode(field(&lines, 10, "payload")?)?,
     };
     if attempt == [0; 32] || evidence == [0; 32] || binding.payload_sha256 == [0; 32] {
@@ -621,6 +650,14 @@ impl NativeChildStore {
 }
 
 impl Reservation {
+    pub fn child(&self) -> Uuid {
+        self.child
+    }
+
+    pub fn recipe_sha256(&self) -> [u8; 32] {
+        self.recipe_sha256
+    }
+
     /// Необратимо занять создание копии. Вызывать строго до любой мутации
     /// CLI: успешный возврат означает, что запись `c1` durable. Второй
     /// вызов (даже после потери ручки) — конфликт, а не новая попытка.
@@ -707,6 +744,18 @@ impl CreateHandle {
 }
 
 impl VerifiedChild {
+    pub fn child(&self) -> Uuid {
+        self.child
+    }
+
+    pub fn recipe_sha256(&self) -> [u8; 32] {
+        self.recipe_sha256
+    }
+
+    pub fn evidence_sha256(&self) -> [u8; 32] {
+        self.evidence_sha256
+    }
+
     /// Durable отметка перед первой передачей. Permit возвращается только
     /// после успешной no-clobber записи `f1`; повтор с той же или другой
     /// привязкой — конфликт, а не второе разрешение.
@@ -742,6 +791,27 @@ impl VerifiedChild {
             recipe_sha256: self.recipe_sha256,
             binding,
         })
+    }
+}
+
+impl FirstSendPermit {
+    pub fn child(&self) -> Uuid {
+        self.child
+    }
+
+    pub fn recipe_sha256(&self) -> [u8; 32] {
+        self.recipe_sha256
+    }
+
+    pub fn binding(&self) -> &FirstSendBinding {
+        &self.binding
+    }
+
+    /// Единственное потребление разрешения: будущая передача забирает
+    /// привязку этим вызовом, и разрешение после этого не существует.
+    /// Повторную выдачу после потери permit локально не восстановить.
+    pub fn into_binding(self) -> FirstSendBinding {
+        self.binding
     }
 }
 
@@ -800,7 +870,7 @@ mod tests {
         let creating = NativeChildStore::inspect(&dir, id, RECIPE).unwrap();
         assert!(matches!(creating.phase, Phase::Creating { .. }));
         let child_verified = handle.verify(EVIDENCE).unwrap();
-        assert_eq!(child_verified.evidence_sha256, EVIDENCE);
+        assert_eq!(child_verified.evidence_sha256(), EVIDENCE);
         assert!(matches!(
             NativeChildStore::inspect(&dir, id, RECIPE).unwrap().phase,
             Phase::Verified { .. }
@@ -810,11 +880,12 @@ mod tests {
         let reopened = NativeChildStore::open(&dir, id, RECIPE).unwrap();
         let reloaded = reopened.load_verified().unwrap();
         let permit = reloaded.begin_first_send(binding()).unwrap();
-        assert_eq!(permit.binding, binding());
+        assert_eq!(permit.binding(), &binding());
         assert!(matches!(
             NativeChildStore::inspect(&dir, id, RECIPE).unwrap().phase,
             Phase::FirstSend { .. }
         ));
+        assert_eq!(permit.into_binding(), binding());
         let _ = child_verified;
     }
 
@@ -838,6 +909,100 @@ mod tests {
         );
         assert_eq!(
             NativeChildStore::open(&dir, id, [8; 32]).unwrap_err(),
+            Error::Conflict
+        );
+    }
+
+    #[test]
+    fn out_of_range_counters_are_rejected_without_burning_the_attempt() {
+        let (_root, dir) = trusted_dir();
+        let v = verified(&dir, child(21));
+        for bad in [
+            FirstSendBinding {
+                dispatch_attempt: u64::from(u32::try_from(i32::MAX).unwrap()) + 1,
+                ..binding()
+            },
+            FirstSendBinding {
+                generation: u64::try_from(i64::MAX).unwrap() + 1,
+                ..binding()
+            },
+            FirstSendBinding {
+                dispatch_attempt: u64::MAX,
+                ..binding()
+            },
+            FirstSendBinding {
+                generation: u64::MAX,
+                ..binding()
+            },
+        ] {
+            assert!(
+                matches!(v.begin_first_send(bad).unwrap_err(), Error::InvalidInput(_)),
+                "out-of-range counter must be rejected before any durable record"
+            );
+        }
+        // Отказ ввода не сжигает попытку: валидная привязка проходит.
+        assert!(matches!(
+            NativeChildStore::inspect(&dir, child(21), RECIPE)
+                .unwrap()
+                .phase,
+            Phase::Verified { .. }
+        ));
+        let v = verified(&dir, child(22));
+        let _ = v
+            .begin_first_send(FirstSendBinding {
+                dispatch_attempt: u64::from(u32::try_from(i32::MAX).unwrap()),
+                generation: u64::try_from(i64::MAX).unwrap(),
+                ..binding()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn corrupted_first_send_record_with_impossible_counters_never_reissues() {
+        let (_root, dir) = trusted_dir();
+        for (id, from, to) in [
+            (child(23), "dispatch=2\n", "dispatch=3000000000\n"),
+            (
+                child(24),
+                "generation=1\n",
+                "generation=9999999999999999999\n",
+            ),
+        ] {
+            let v = verified(&dir, id);
+            let _permit = v.begin_first_send(binding()).unwrap();
+            let path = dir.join(file_name(id, "f1"));
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains(from), "record fixture: {text}");
+            fs::write(&path, text.replacen(from, to, 1)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(matches!(
+                NativeChildStore::inspect(&dir, id, RECIPE).unwrap_err(),
+                Error::Inconsistent(_)
+            ));
+            // Переоткрытие той же цепочки тоже неработоспособно: permit
+            // через load_verified/begin_first_send получить неоткуда.
+            assert!(matches!(
+                NativeChildStore::open(&dir, id, RECIPE).unwrap_err(),
+                Error::Inconsistent(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn dropped_permit_cannot_be_reissued_after_reopen() {
+        let (_root, dir) = trusted_dir();
+        let id = child(25);
+        let v = verified(&dir, id);
+        {
+            let _permit = v.begin_first_send(binding()).unwrap();
+        }
+        let reopened = NativeChildStore::open(&dir, id, RECIPE).unwrap();
+        assert_eq!(
+            reopened
+                .load_verified()
+                .unwrap()
+                .begin_first_send(binding())
+                .unwrap_err(),
             Error::Conflict
         );
     }
@@ -917,12 +1082,12 @@ mod tests {
         let ha = ra.begin_create().unwrap();
         let hb = rb.begin_create().unwrap();
         let va = ha.verify(EVIDENCE).unwrap();
-        assert_eq!(va.child, a);
+        assert_eq!(va.child(), a);
         assert_eq!(ha.verify(EVIDENCE).unwrap_err(), Error::HandleConsumed);
         // Ручка другой копии не подтверждает первую и работает только со своей.
         let vb = hb.verify([11; 32]).unwrap();
-        assert_eq!(vb.child, b);
-        assert_eq!(vb.evidence_sha256, [11; 32]);
+        assert_eq!(vb.child(), b);
+        assert_eq!(vb.evidence_sha256(), [11; 32]);
         assert_eq!(hb.verify(EVIDENCE).unwrap_err(), Error::HandleConsumed);
     }
 
@@ -971,7 +1136,7 @@ mod tests {
         assert_eq!(reservation.load_verified().unwrap_err(), Error::Missing);
         let v = verified(&dir, child(11));
         let permit = v.begin_first_send(binding()).unwrap();
-        assert_eq!(permit.child, child(11));
+        assert_eq!(permit.child(), child(11));
         assert_eq!(v.begin_first_send(binding()).unwrap_err(), Error::Conflict);
         let mut other = binding();
         other.execution = child(0x9999);
