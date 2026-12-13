@@ -928,6 +928,35 @@ mod tests {
     }
 
     #[test]
+    fn zero_priced_must_not_bypass_allowlist_or_go_quota() {
+        // RED: положительное нулевое доказательство не должно пропускать Zen.
+        let proof = zero_proof();
+        let mut zen = codex_input(&proof, None);
+        zen.harness = SuggestionHarness::Opencode;
+        zen.model = "opencode/some-zen-model-free";
+        assert!(
+            evaluate(&zen).is_err(),
+            "Zen under zero basis must be refused"
+        );
+        // RED: Go-free без строки квоты Go проходить не должен.
+        let mut go_free = codex_input(&proof, None);
+        go_free.harness = SuggestionHarness::Opencode;
+        go_free.model = "opencode-go/deepseek-v4.1-flash-free";
+        assert!(
+            evaluate(&go_free).is_err(),
+            "Go-free without Go quota must be refused"
+        );
+        // RED: произвольная модель Codex/Pi при нулевом доказательстве недопустима.
+        let mut arbitrary = codex_input(&proof, None);
+        arbitrary.harness = SuggestionHarness::Codex;
+        arbitrary.model = "gpt-6.1-sol";
+        assert!(
+            evaluate(&arbitrary).is_err(),
+            "zero basis outside opencode-go/*-free must be refused"
+        );
+    }
+
+    #[test]
     fn proof_denials_are_typed_and_fail_closed() {
         let proof = subscription_proof("codex");
         let state = quota("codex");
