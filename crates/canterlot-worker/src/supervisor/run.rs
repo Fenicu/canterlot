@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -333,6 +333,10 @@ struct Supervisor {
     share_jobs: mpsc::UnboundedSender<ShareJob>,
     /// Журнал исполнения не пишется: когда повторить запись.
     storage_retry: Option<Instant>,
+    /// Неподтверждённые решения, запросы которых адаптер может ещё держать
+    /// у себя: журнал их уже закрыл, но конец хода обязан снять их отказом,
+    /// как открытые. Живёт отдельно от SJ и переживает его чистку.
+    unconfirmed_cleanups: BTreeSet<String>,
 }
 
 /// Как часто повторяется запись журнала, пока хранилище отказывает.
@@ -560,6 +564,7 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         shares: ShareQueue::default(),
         share_jobs,
         storage_retry: None,
+        unconfirmed_cleanups: BTreeSet::new(),
     };
     if !recovered {
         supervisor.record(Body::JournalOpened(JournalOpened {
@@ -1473,7 +1478,11 @@ impl Supervisor {
         let outcome = match &body {
             Body::DecisionApplied(f) => Outcome::Applied(f.clone()),
             Body::DecisionNotApplied(f) => Outcome::NotApplied(f.clone()),
-            Body::DecisionUnconfirmed(f) => Outcome::Unconfirmed(f.clone()),
+            Body::DecisionUnconfirmed(f) => {
+                // Адаптер запрос ещё держит: конец хода снимет его отказом.
+                self.unconfirmed_cleanups.insert(f.request_id.clone());
+                Outcome::Unconfirmed(f.clone())
+            }
             _ => return Ok(()),
         };
         if !matches!(self.lifecycle, Lifecycle::Draining { .. }) {
@@ -1589,6 +1598,9 @@ impl Supervisor {
                 reason: reason.into(),
             }))?;
         }
+        // Прерывание и остановка снимают запросы внутри адаптера: повторно
+        // отказывать по концу хода некому. Конец хода забирает снимок раньше.
+        self.unconfirmed_cleanups.clear();
         Ok(())
     }
 
@@ -2930,6 +2942,8 @@ impl Supervisor {
                 }
             }
             AdapterEvent::RequestClosed { request_id, reason } => {
+                // Адаптер закрыл запрос у себя сам: отказ по концу хода не нужен.
+                self.unconfirmed_cleanups.remove(&request_id);
                 self.record(Body::RequestClosed(RequestClosed { request_id, reason }))?;
             }
             AdapterEvent::Phase {
@@ -3072,6 +3086,7 @@ impl Supervisor {
                 };
                 let git = self.turn_git_facts().await;
                 let open = self.sj.open_requests();
+                let unconfirmed = std::mem::take(&mut self.unconfirmed_cleanups);
                 self.close_blocks(reason)?;
                 self.close_requests(reason)?;
                 let started = if ours { self.turn_started.take() } else { None };
@@ -3159,10 +3174,17 @@ impl Supervisor {
                 }
                 self.complete_interrupts()?;
                 // Карточка закрыта, ответить на неё уже нельзя: фоновому субагенту нужен отказ.
+                // Неподтверждённые журнал уже закрыл, но адаптер их ещё держит:
+                // отказом снимается и их состояние, без повторной передачи решения.
                 if let Some(adapter) = self.adapter.as_mut() {
-                    for request in open {
+                    let mut refused: BTreeSet<String> = open
+                        .iter()
+                        .map(|request| request.request_id.clone())
+                        .collect();
+                    refused.extend(unconfirmed);
+                    for request_id in refused {
                         adapter
-                            .refuse_request(&request.request_id, "The turn has ended")
+                            .refuse_request(&request_id, "The turn has ended")
                             .await;
                     }
                 }
@@ -5174,6 +5196,7 @@ mod tests {
             shares: ShareQueue::default(),
             share_jobs,
             storage_retry: None,
+            unconfirmed_cleanups: BTreeSet::new(),
         };
         (dir, supervisor, state)
     }
