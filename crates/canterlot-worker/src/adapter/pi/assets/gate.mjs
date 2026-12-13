@@ -27,6 +27,19 @@ const RUNTIME_SEQ_GLOBAL = "__canterlotGateRuntimeSeq";
 /// Номер растёт в пределах процесса: запоздавший статус прежнего экземпляра
 /// приходит с меньшим номером и не возвращает гейт назад.
 const RUNTIME_STATUS = "canterlot-runtime";
+/// Наблюдение зарегистрированных MCP namespace: отдельный канал от готовности.
+/// Он не доказывает соединение и не задерживает старт: боковой чат может не
+/// иметь инструментов canterlot, и его отчёт остаётся честно пустым.
+const MCP_TOOLS_STATUS = "canterlot-mcp-tools";
+const MCP_TOOLS_PREFIX = "tools-visible:";
+/// Наблюдение принимает только инструменты встроенного MCP Pi: чужое
+/// расширение может назвать namespace так же, как разрешённый сервер.
+const OBSERVED_MCP_SOURCE = "builtin:mcp";
+/// Пределы наблюдения: имя сервера и runtime не растягивают statusText.
+const MAX_TOOLS_NAMESPACES = 256;
+const MAX_TOOLS_NAMESPACE_CHARS = 256;
+const MAX_TOOLS_RUNTIME_CHARS = 128;
+const MAX_TOOLS_STATUS_CHARS = 64 * 1024;
 /// Потолок полной карточки разрешения: запрос владельцу должен влезть в пакет хаба.
 const PERMISSION_PAYLOAD_LIMIT = 240_000;
 const MAX_QUESTIONS = 4;
@@ -314,6 +327,27 @@ function mcpNamespaces(pi) {
   return [...out].sort();
 }
 
+/// Наблюдение для сведений о сессии: только встроенный источник MCP и только
+/// namespace из допуска этого исполнения. Готовность и изоляция по-прежнему
+/// смотрят на `mcpNamespaces`, поэтому чужие namespace там видны как раньше.
+function observedMcpNamespaces(pi, control) {
+  const tools = pi.getAllTools();
+  if (!Array.isArray(tools)) return [];
+  const allowed = new Set(control.mcp_allowed);
+  const out = new Set();
+  for (const tool of tools) {
+    const source = tool && tool.sourceInfo && tool.sourceInfo.path;
+    if (source !== OBSERVED_MCP_SOURCE) continue;
+    const namespace = tool && tool.namespace && tool.namespace.name;
+    if (typeof namespace !== "string" || !namespace.startsWith("mcp__")) continue;
+    if (namespace.length > MAX_TOOLS_NAMESPACE_CHARS) continue;
+    if (!allowed.has(namespace)) continue;
+    out.add(namespace);
+    if (out.size >= MAX_TOOLS_NAMESPACES) break;
+  }
+  return [...out].sort();
+}
+
 function currentRuntime() {
   const shared = globalThis[RUNTIME_GLOBAL];
   return typeof shared === "string" && shared ? shared : null;
@@ -551,6 +585,8 @@ export default function gate(pi) {
   globalThis[RUNTIME_SEQ_GLOBAL] = runtimeSeq;
   let live = true;
   let mcp = null;
+  /// Последний отчёт о видимых MCP namespace: одинаковый снимок не повторяется.
+  let mcpTools = null;
 
   const stale = () => {
     if (!live) return true;
@@ -564,6 +600,31 @@ export default function gate(pi) {
     state.live = false;
     if (state.timer) clearInterval(state.timer);
     if (mcp === state) mcp = null;
+  };
+
+  /// Полный снимок namespace, у инструментов которых есть `namespace.name`.
+  /// Это последнее наблюдение, а не состояние соединения: сервер без
+  /// инструментов просто не попадает в список. Отказ чтения или отправки не
+  /// должен мешать готовности, ходу или таймеру готовности.
+  const reportMcpTools = (ctx, control) => {
+    if (!live || stale()) return;
+    try {
+      if (
+        typeof runtime !== "string"
+        || runtime.length === 0
+        || runtime.length > MAX_TOOLS_RUNTIME_CHARS
+      ) {
+        return;
+      }
+      const namespaces = observedMcpNamespaces(pi, control);
+      const text = JSON.stringify(namespaces);
+      const status = MCP_TOOLS_PREFIX + runtime + ":" + control.nonce + ":" + text;
+      if (status.length > MAX_TOOLS_STATUS_CHARS || status === mcpTools) return;
+      ctx.ui.setStatus(MCP_TOOLS_STATUS, status);
+      mcpTools = status;
+    } catch {
+      // Наблюдение необязательно: сырой текст ошибки не уходит владельцу.
+    }
   };
 
   /// Готовность canterlot: он зарегистрировал хотя бы один инструмент. Отчёт
@@ -631,18 +692,30 @@ export default function gate(pi) {
     live = true;
     runtime = currentRuntime() ?? runtime;
     stopMcp();
+    mcpTools = null;
     const control = readControl();
     if (!control) return;
     // Новый экземпляр рантайма: воркер закрывает карточки прежнего и не
     // принимает его подтверждения, хотя nonce и поколение те же.
     ctx.ui.setStatus(RUNTIME_STATUS, runtime + ":" + runtimeSeq);
     ctx.ui.setStatus("canterlot", "gate-ready:" + control.nonce);
+    reportMcpTools(ctx, control);
     startMcp(ctx, control);
   });
 
   pi.on("session_shutdown", async () => {
     live = false;
     stopMcp();
+    mcpTools = null;
+  });
+
+  // Граница хода — естественное обновление для серверов, чьи инструменты
+  // появились после старта. Отдельного опроса или таймера здесь нет.
+  pi.on("turn_end", async (_event, ctx) => {
+    if (!live || stale()) return;
+    const control = readControl();
+    if (!control) return;
+    reportMcpTools(ctx, control);
   });
 
   pi.on("tool_call", async (event, ctx) => {

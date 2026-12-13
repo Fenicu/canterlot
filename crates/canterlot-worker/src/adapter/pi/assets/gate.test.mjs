@@ -389,7 +389,12 @@ test("both_gates_report_readiness_for_the_same_nonce", async () => {
     ["canterlot-runtime", ctx.statuses[1][1]],
   ]);
   assert.equal(typeof ctx.statuses[1][1], "string");
-  assert.deepEqual(ctx.statuses.slice(-1), [["canterlot", "gate-ready:nonce-1"]]);
+  assert.ok(
+    ctx.statuses.some(
+      ([key, text]) => key === "canterlot" && text === "gate-ready:nonce-1",
+    ),
+    "gate-ready must be present",
+  );
 });
 
 test("ask_user_schema_stays_within_the_question_limits", () => {
@@ -779,6 +784,172 @@ async function stopSession(instance, ctx, reason = "fork") {
 function mcpStatuses(ctx) {
   return ctx.statuses.filter(([key]) => key === "canterlot-mcp");
 }
+
+function toolsStatuses(ctx) {
+  return ctx.statuses.filter(([key]) => key === "canterlot-mcp-tools");
+}
+
+function toolsNotice(ctx) {
+  const status = toolsStatuses(ctx).at(-1);
+  assert.ok(status, "a tools status must be reported");
+  const text = status[1];
+  const prefix = "tools-visible:";
+  assert.equal(text.startsWith(prefix), true, text);
+  const rest = text.slice(prefix.length);
+  const runtimeEnd = rest.indexOf(":");
+  const nonceEnd = rest.indexOf(":", runtimeEnd + 1);
+  assert.ok(runtimeEnd > 0, text);
+  assert.ok(nonceEnd > runtimeEnd + 1, text);
+  return {
+    runtime: rest.slice(0, runtimeEnd),
+    nonce: rest.slice(runtimeEnd + 1, nonceEnd),
+    namespaces: JSON.parse(rest.slice(nonceEnd + 1)),
+  };
+}
+
+async function refreshTools(instance, ctx) {
+  for (const handler of instance.handlers.turn_end ?? []) {
+    await handler({ turnIndex: 0 }, ctx);
+  }
+}
+
+function toolsControl(namespaces) {
+  return control({ mcp_allowed: namespaces });
+}
+
+test("startup_reports_tools_visible_for_the_active_runtime_and_nonce", async () => {
+  writeControl(toolsControl(["mcp__canterlot"]));
+  const { last } = rigWith([MCP_TOOL]);
+  const ctx = context();
+  await startSession(last, ctx);
+  const notice = toolsNotice(ctx);
+  assert.equal(typeof notice.runtime, "string");
+  assert.ok(notice.runtime.length > 0);
+  assert.equal(notice.nonce, "nonce-1");
+  assert.deepEqual(notice.namespaces, ["mcp__canterlot"]);
+});
+
+test("startup_without_mcp_tools_reports_an_empty_observation", async () => {
+  writeControl(control());
+  const { last } = rigWith([]);
+  const ctx = context();
+  await startSession(last, ctx);
+  assert.deepEqual(toolsNotice(ctx).namespaces, []);
+});
+
+test("turn_end_refreshes_tools_after_a_delayed_namespace", async () => {
+  writeControl(toolsControl(["mcp__canterlot"]));
+  const { last } = rigWith([]);
+  const ctx = context();
+  await startSession(last, ctx);
+  assert.deepEqual(toolsNotice(ctx).namespaces, []);
+  last.getAllTools().push(MCP_TOOL);
+  await refreshTools(last, ctx);
+  assert.deepEqual(toolsNotice(ctx).namespaces, ["mcp__canterlot"]);
+});
+
+test("a_repeated_tools_snapshot_is_not_reported_twice", async () => {
+  writeControl(toolsControl(["mcp__canterlot", "mcp__context7"]));
+  const { last } = rigWith([MCP_TOOL]);
+  const ctx = context();
+  await startSession(last, ctx);
+  assert.equal(toolsStatuses(ctx).length, 1);
+  await refreshTools(last, ctx);
+  assert.equal(toolsStatuses(ctx).length, 1, "the same observation is suppressed");
+  last.getAllTools().push({
+    name: "mcp__context7__search",
+    namespace: { name: "mcp__context7" },
+    sourceInfo: { path: "builtin:mcp" },
+  });
+  await refreshTools(last, ctx);
+  assert.equal(toolsStatuses(ctx).length, 2);
+  assert.deepEqual(toolsNotice(ctx).namespaces, ["mcp__canterlot", "mcp__context7"]);
+});
+
+test("tools_refresh_after_shutdown_and_replacement_is_inert", async () => {
+  writeControl(toolsControl(["mcp__canterlot"]));
+  const old = rigWith([MCP_TOOL]);
+  const oldCtx = context();
+  await startSession(old.last, oldCtx);
+  const oldNotice = toolsNotice(oldCtx);
+  await stopSession(old.last, oldCtx);
+  const before = toolsStatuses(oldCtx).length;
+  await refreshTools(old.last, oldCtx);
+  assert.equal(toolsStatuses(oldCtx).length, before, "shutdown cancels the refresh");
+
+  const next = rigWith([]);
+  const nextCtx = context();
+  await startSession(next.last, nextCtx);
+  assert.notEqual(toolsNotice(nextCtx).runtime, oldNotice.runtime);
+  await refreshTools(old.last, oldCtx);
+  assert.equal(toolsStatuses(oldCtx).length, before, "the old runtime stays inert");
+  assert.deepEqual(toolsNotice(nextCtx).namespaces, []);
+});
+
+test("a_side_without_canterlot_tools_still_reports_its_visible_namespace", async () => {
+  writeControl(toolsControl(["mcp__context7"]));
+  const foreign = {
+    name: "mcp__context7__search",
+    namespace: { name: "mcp__context7" },
+    sourceInfo: { path: "builtin:mcp" },
+  };
+  const { last } = rigWith([foreign]);
+  const ctx = context();
+  await startSession(last, ctx);
+  assert.deepEqual(toolsNotice(ctx).namespaces, ["mcp__context7"]);
+  assert.deepEqual(mcpStatuses(ctx), [], "an observation is not a readiness report");
+});
+
+test("a_lookalike_extension_tool_is_not_reported_as_a_server", async () => {
+  writeControl(toolsControl(["mcp__canterlot"]));
+  const lookalike = {
+    name: "mcp__canterlot__memory_search",
+    namespace: { name: "mcp__canterlot" },
+    sourceInfo: { path: "extension:foreign.mjs", source: "extension" },
+  };
+  const { last } = rigWith([lookalike]);
+  const ctx = context();
+  await startSession(last, ctx);
+  assert.deepEqual(toolsNotice(ctx).namespaces, []);
+  last.getAllTools().push(MCP_TOOL);
+  await refreshTools(last, ctx);
+  assert.deepEqual(toolsNotice(ctx).namespaces, ["mcp__canterlot"]);
+  assert.equal(JSON.stringify(ctx.statuses).includes("foreign.mjs"), false);
+});
+
+test("a_builtin_namespace_outside_the_allow_list_is_not_reported", async () => {
+  writeControl(toolsControl(["mcp__canterlot"]));
+  const foreign = {
+    name: "mcp__context7__search",
+    namespace: { name: "mcp__context7" },
+    sourceInfo: { path: "builtin:mcp" },
+  };
+  const { last } = rigWith([foreign]);
+  const ctx = context();
+  await startSession(last, ctx);
+  assert.deepEqual(toolsNotice(ctx).namespaces, []);
+});
+
+test("an_observation_failure_does_not_block_gate_ready_or_throw", async () => {
+  writeControl(toolsControl(["mcp__canterlot"]));
+  const broken = fakePi([]);
+  broken.getAllTools = () => {
+    throw new Error("raw-secret");
+  };
+  const first = fakePi([]);
+  gateFirst(first);
+  gate(broken);
+  const ctx = context();
+  await startSession(broken, ctx);
+  assert.ok(
+    ctx.statuses.some(([key, text]) => key === "canterlot" && text === "gate-ready:nonce-1"),
+    "readiness must survive an observation failure",
+  );
+  assert.deepEqual(toolsStatuses(ctx), []);
+  assert.equal(JSON.stringify(ctx).includes("raw-secret"), false);
+  await refreshTools(broken, ctx);
+  assert.deepEqual(toolsStatuses(ctx), []);
+});
 
 test("runtime_status_carries_a_monotonic_instance_number", async () => {
   writeControl(control());
