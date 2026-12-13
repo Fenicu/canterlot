@@ -1,4 +1,4 @@
-//! Durable immutable manifest for a native-branch checkpoint (#176 §2).
+//! Долговечный неизменяемый манифест нативного чекпоинта.
 //!
 //! Модуль хранит только метаданные уже переданного обычного ввода: строгую
 //! типизированную привязку машины, разговора, харнесса, нативного хранилища
@@ -40,7 +40,9 @@ const TRANSMITTED_KIND: &str = "plain-text-v1";
 const MAX_RECORD_BYTES: u64 = 2048;
 const MAX_DISPATCH_ATTEMPT: u64 = i32::MAX as u64;
 const MAX_GENERATION: u64 = i64::MAX as u64;
-const MAX_COUNT: u64 = i64::MAX as u64;
+/// Реальный предел числа нативных записей в префиксе у обоих харнессов:
+/// больше — отказ, не усечение.
+const MAX_COUNT: u64 = 4096;
 const MAX_TRANSMITTED_BYTES: u64 = MAX_INPUT_TEXT_BYTES as u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +111,13 @@ impl fmt::Debug for TransmittedRepresentation {
 }
 
 /// Упорядоченная граница префикса: отпечаток и число записей.
+///
+/// Единица счёта — нативные записи журнала (entries/records) префикса:
+/// заголовок вызывающий не включает, пары «сообщение/ответ» не считаются.
+/// Поэтому осевший префикс через якорь всегда минимум на две записи больше
+/// префикса до якоря: сама пользовательская запись якоря и запись ответа
+/// после неё; «+1» — только пользователь без осевшего ответа, и такое
+/// состояние для settled-границы невозможно.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PrefixBoundary {
     pub sha256: [u8; 32],
@@ -303,16 +312,10 @@ fn validate_binding(binding: &CheckpointBinding) -> Result<()> {
         byte_len,
     } = binding.transmitted;
     validate_digest(transmitted_sha256, "transmitted digest must be nonzero")?;
-    if byte_len > MAX_TRANSMITTED_BYTES {
+    // В plain-text-only версии файлов нет, а пустой обычный ввод якорём и
+    // переданным представлением быть не может: длина строго положительна.
+    if byte_len == 0 || byte_len > MAX_TRANSMITTED_BYTES {
         return Err(Error::InvalidInput("transmitted byte length out of range"));
-    }
-    if byte_len == 0 {
-        let empty: [u8; 32] = Sha256::digest(b"").into();
-        if transmitted_sha256 != empty {
-            return Err(Error::InvalidInput(
-                "empty transmitted digest must be sha256 of empty input",
-            ));
-        }
     }
     validate_digest(
         binding.user_anchor_sha256,
@@ -326,11 +329,13 @@ fn validate_binding(binding: &CheckpointBinding) -> Result<()> {
         &binding.prefix_through,
         "prefix-through digest must be nonzero",
     )?;
-    // Через якорь строго больше, чем до него: якорь — пользовательская запись,
-    // входящая в settled-through, и подменить её предком нельзя.
-    if binding.prefix_through.count <= binding.prefix_before.count {
+    // Через якорь минимум на две записи больше, чем до него: якорь — запись
+    // пользователя, а за ней в settled-through обязана быть запись ответа.
+    // «+1» означал бы только пользователя без осевшего ответа — невозможно
+    // для settled-границы, и подменить якорь предком тоже нельзя.
+    if binding.prefix_through.count < binding.prefix_before.count + 2 {
         return Err(Error::InvalidInput(
-            "prefix-through count must exceed prefix-before count",
+            "prefix-through count must exceed prefix-before count by at least two",
         ));
     }
     Ok(())
@@ -579,26 +584,46 @@ impl NativeCheckpointStore {
     /// манифест без перезаписи; файл с тем же именем, но другой привязкой
     /// или порчей — конфликт/несоответствие, а не замена.
     pub fn publish(dir: &Path, binding: &CheckpointBinding) -> Result<CheckpointManifest> {
+        Self::publish_inner(dir, binding, &sync_dir_real, &|| {})
+    }
+
+    /// Публикация с явным барьером каталога. Барьер обязан выполнить каждый
+    /// успешный путь, включая идемпотентное переоткрытие и проигранную гонку
+    /// rename: чужой rename ещё не означает, что его издатель успел сбросить
+    /// каталог, и сообщать durable-успех до своего fsync нельзя.
+    fn publish_inner(
+        dir: &Path,
+        binding: &CheckpointBinding,
+        sync_dir: &dyn Fn(&NativeCheckpointStore, &[u8; 32]) -> Result<()>,
+        before_write: &dyn Fn(),
+    ) -> Result<CheckpointManifest> {
         let token = binding.token()?;
         let store = open_trusted(dir)?;
         if let Some(existing) = read_manifest(&store, &token)? {
             if existing.binding == *binding {
+                sync_dir(&store, &token.digest)?;
                 return Ok(existing);
             }
             return Err(Error::Conflict);
         }
+        before_write();
         let content = record_content(binding, &token);
-        let published = write_record(&store, &token, &content);
+        let published = write_record(&store, &token, &content, sync_dir);
         match published {
             Ok(()) => Ok(CheckpointManifest {
                 binding: binding.clone(),
                 token,
             }),
             Err(Error::Conflict) => {
-                // Гонка с писателем того же токена: выигрывает только точно
-                // та же привязка, иначе файл не наш — конфликт.
+                // Гонка с писателем того же токена: rename без замены уже
+                // случился, но барьер каталога мог не выполниться. Сначала
+                // сверяем привязку, затем ставим собственный барьер — и
+                // только потом сообщаем успех.
                 match read_manifest(&store, &token)? {
-                    Some(existing) if existing.binding == *binding => Ok(existing),
+                    Some(existing) if existing.binding == *binding => {
+                        sync_dir(&store, &token.digest)?;
+                        Ok(existing)
+                    }
                     Some(_) => Err(Error::Conflict),
                     None => Err(Error::Io),
                 }
@@ -627,10 +652,15 @@ impl NativeCheckpointStore {
     }
 }
 
+fn sync_dir_real(store: &NativeCheckpointStore, _digest: &[u8; 32]) -> Result<()> {
+    nofollow::sync_dir(&store.dir).map_err(|_| Error::Io)
+}
+
 fn write_record(
     store: &NativeCheckpointStore,
     token: &CheckpointToken,
     content: &str,
+    sync_dir: &dyn Fn(&NativeCheckpointStore, &[u8; 32]) -> Result<()>,
 ) -> Result<()> {
     debug_assert!((content.len() as u64) <= MAX_RECORD_BYTES);
     for _ in 0..32 {
@@ -656,7 +686,10 @@ fn write_record(
         drop(file);
         match nofollow::rename_noreplace(&store.dir, &temporary, &file_name(token)) {
             Ok(()) => {
-                return nofollow::sync_dir(&store.dir).map_err(|_| Error::Io);
+                // Файл уже виден после rename, но durable он только после
+                // барьера каталога: ошибка здесь — не успех, файл не трогаем,
+                // повтор публикации пройдёт идемпотентным путём с барьером.
+                return sync_dir(store, &token.digest);
             }
             Err(error) if error == rustix::io::Errno::EXIST => {
                 nofollow::unlink_at(&store.dir, &temporary);
@@ -678,7 +711,10 @@ mod tests {
         fs,
         os::unix::{fs::DirBuilderExt, fs::PermissionsExt},
         path::PathBuf,
-        sync::Barrier,
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, AtomicU64},
+        },
     };
 
     const FIXTURE_TOKEN: &str =
@@ -766,6 +802,73 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
         let files: Vec<_> = fs::read_dir(&dir).unwrap().collect();
         assert_eq!(files.len(), 1);
+    }
+
+    #[test]
+    fn failed_directory_sync_after_rename_blocks_success_until_retry_barrier() {
+        let (_root, dir) = trusted_dir();
+        let calls = Arc::new(AtomicU64::new(0));
+        let fail_next = Arc::new(AtomicBool::new(true));
+        let sync = {
+            let calls = Arc::clone(&calls);
+            let fail_next = Arc::clone(&fail_next);
+            move |_: &NativeCheckpointStore, _: &[u8; 32]| -> Result<()> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if fail_next.swap(false, Ordering::SeqCst) {
+                    Err(Error::Io)
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        let fixture = binding();
+        let token = fixture.token().unwrap();
+        // Первый барьер каталога после rename падает: успех сообщать нельзя,
+        // хотя имя файла уже видно.
+        assert_eq!(
+            NativeCheckpointStore::publish_inner(&dir, &fixture, &sync, &|| {}).unwrap_err(),
+            Error::Io
+        );
+        assert!(stored_path(&dir, &token).exists());
+        // Повтор той же привязки проходит идемпотентным путём — но только
+        // после собственного барьера по существующей записи.
+        let manifest = NativeCheckpointStore::publish_inner(&dir, &fixture, &sync, &|| {}).unwrap();
+        assert_eq!(manifest.binding(), &fixture);
+        assert_eq!(manifest.token(), &token);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn eexist_path_establishes_own_directory_barrier_before_success() {
+        let (_root, dir) = trusted_dir();
+        let fixture = binding();
+        let token = fixture.token().unwrap();
+        let content = record_content(&fixture, &token);
+        let calls = Arc::new(AtomicU64::new(0));
+        let sync = {
+            let calls = Arc::clone(&calls);
+            move |_: &NativeCheckpointStore, _: &[u8; 32]| -> Result<()> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        };
+        // Гонщик успел сделать rename, но не барьер каталога: в точке между
+        // проверкой отсутствующего файла и записью появляется готовый файл.
+        // Дальше наш rename получает EEXIST — успех допустим только после
+        // собственного барьера сверенной записи, ровно один вызов здесь.
+        let dir_for_hook = dir.clone();
+        let before_write = move || {
+            let store = open_trusted(&dir_for_hook).unwrap();
+            let failed_sync =
+                |_: &NativeCheckpointStore, _: &[u8; 32]| -> Result<()> { Err(Error::Io) };
+            let _ = write_record(&store, &token, &content, &failed_sync);
+        };
+        let manifest =
+            NativeCheckpointStore::publish_inner(&dir, &fixture, &sync, &before_write).unwrap();
+        assert_eq!(manifest.binding(), &fixture);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[test]
@@ -930,10 +1033,10 @@ mod tests {
                 },
             ),
             (
-                "empty transmitted wrong digest",
+                "zero-length transmitted",
                 CheckpointBinding {
                     transmitted: TransmittedRepresentation::PlainText {
-                        sha256: [4; 32],
+                        sha256: empty_digest,
                         byte_len: 0,
                     },
                     ..binding()
@@ -977,6 +1080,16 @@ mod tests {
                 },
             ),
             (
+                "through is before plus one user entry only",
+                CheckpointBinding {
+                    prefix_through: PrefixBoundary {
+                        sha256: [7; 32],
+                        count: 3,
+                    },
+                    ..binding()
+                },
+            ),
+            (
                 "count overflow",
                 CheckpointBinding {
                     prefix_through: PrefixBoundary {
@@ -997,13 +1110,18 @@ mod tests {
             );
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        // Граничные валидные значения проходят, пустой текст — только с sha256("").
+        // Граничные валидные значения проходят: максимальная длина текста,
+        // предел записей 4096 и ровно две записи от before до through.
         let edge = CheckpointBinding {
             generation: MAX_GENERATION,
             dispatch_attempt: MAX_DISPATCH_ATTEMPT,
             transmitted: TransmittedRepresentation::PlainText {
-                sha256: empty_digest,
-                byte_len: 0,
+                sha256: [4; 32],
+                byte_len: MAX_TRANSMITTED_BYTES,
+            },
+            prefix_through: PrefixBoundary {
+                sha256: [7; 32],
+                count: MAX_COUNT,
             },
             ..binding()
         };
