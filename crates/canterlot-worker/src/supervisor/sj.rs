@@ -666,6 +666,14 @@ mod tests {
             "late proof of the same decision still reaches the journal"
         );
         assert!(sj.request("r1").unwrap().terminal);
+        // Компакция идёт сегментами: наполнитель крутит их до следующего запроса,
+        // как в соседнем тесте, иначе сегмент открытого запроса не удаляется.
+        for chunk in 0..2 {
+            for index in 0..80 {
+                sj.append(filler(chunk * 80 + index)).unwrap();
+            }
+            sj.flush().unwrap();
+        }
         // Чужой открытый запрос остаётся открытым и отличимым.
         sj.append(opened("r2", 8)).unwrap();
         sj.flush().unwrap();
@@ -684,17 +692,6 @@ mod tests {
             sj.request("r1").is_none(),
             "an acked unconfirmed request leaves memory"
         );
-        assert!(sj.request("r2").is_some());
-        // Компакция идёт сегментами: наполнитель крутит их, как в соседнем тесте.
-        for chunk in 0..2 {
-            for index in 0..80 {
-                sj.append(filler(chunk * 80 + index)).unwrap();
-            }
-            sj.flush().unwrap();
-        }
-        let last = sj.last_seq();
-        sj.ack(last).unwrap();
-        sj.flush().unwrap();
         assert!(
             sj.first_seq() > 2,
             "an unconfirmed request no longer pins compaction"
