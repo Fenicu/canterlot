@@ -1982,6 +1982,200 @@ async fn settings_model_mismatch_rejects_input_settings_not_applied() {
 }
 
 #[tokio::test]
+async fn unchanged_model_is_accepted_without_set_model() {
+    let mut bench = Bench::fixture("turn");
+    bench.start_ok().await;
+    let mut input = bench.input("Say hi");
+    input.settings = Some(SettingsChange {
+        model: Some("mock/m".into()),
+        effort: Some("low".into()),
+        ..SettingsChange::default()
+    });
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    bench.expect_awaiting_input().await;
+    let kinds: Vec<String> = bench
+        .requests()
+        .into_iter()
+        .filter_map(|frame| frame.get("type").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    assert!(!kinds.iter().any(|kind| kind == "set_model"), "{kinds:?}");
+    assert!(kinds.iter().any(|kind| kind == "prompt"), "{kinds:?}");
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn start_reporting_a_different_model_than_requested_fails_settings_not_applied() {
+    let mut bench = Bench::new(&evidence_path("turn"), &["--model-mismatch"]);
+    bench.spec.model = "other/x".into();
+    assert_eq!(bench.fail_reason().await, "settings_not_applied");
+    bench.close().await;
+}
+
+// Живого отказа `Model not found` хватает для перезапуска, но новый процесс
+// отвечает на `set_model` успехом прежней модели: ввод обязан отвергнуться,
+// а запасной запуск — вернуть последнюю подтверждённую модель с её уровнем.
+#[tokio::test]
+async fn a_restart_claiming_a_missing_model_falls_back_to_the_confirmed_model_and_effort() {
+    let mut bench = Bench::new(&evidence_path("turn"), &["--missing-model", "other/x"]);
+    let first = bench.start_ok().await;
+
+    let mut confirmed = bench.input("First");
+    confirmed.settings = Some(SettingsChange {
+        model: Some("mock/y".into()),
+        effort: Some("high".into()),
+        ..SettingsChange::default()
+    });
+    assert!(matches!(
+        bench.transmit(&confirmed).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    bench.expect_awaiting_input().await;
+
+    let mut rejected = bench.input("Rejected attempt");
+    rejected.settings = Some(SettingsChange {
+        model: Some("other/x".into()),
+        effort: Some("low".into()),
+        ..SettingsChange::default()
+    });
+    match bench.transmit(&rejected).await {
+        TransmitOutcome::Rejected(reason) => assert_eq!(reason, "settings_not_applied"),
+        other => panic!("{other:?}"),
+    }
+    // Перезапуск ради чужой модели не объявляется успешным: единственный
+    // `CliRestarted` — запасной процесс на подтверждённой модели.
+    match bench.event().await {
+        AdapterEvent::CliRestarted { cli_pid, .. } => {
+            assert_ne!(cli_pid, first.cli_pid);
+        }
+        other => panic!("expected the fallback CliRestarted, got {other:?}"),
+    }
+    assert_eq!(
+        bench.starts().len(),
+        3,
+        "start, restart attempt and fallback"
+    );
+
+    // Повтор того же выбора снова отвергается и не уходит прежней модели.
+    let mut retry = bench.input("Retry attempt");
+    retry.settings = Some(SettingsChange {
+        model: Some("other/x".into()),
+        effort: Some("low".into()),
+        ..SettingsChange::default()
+    });
+    match bench.transmit(&retry).await {
+        TransmitOutcome::Rejected(reason) => assert_eq!(reason, "settings_not_applied"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(bench.starts().len(), 3, "the retry must not restart again");
+
+    let prompts: Vec<String> = bench
+        .requests()
+        .into_iter()
+        .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("prompt"))
+        .filter_map(|frame| {
+            frame
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        ["First"],
+        "rejected inputs must not reach any process"
+    );
+    let levels: Vec<String> = bench
+        .requests()
+        .into_iter()
+        .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("set_thinking_level"))
+        .filter_map(|frame| {
+            frame
+                .get("level")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(
+        levels,
+        ["high", "high"],
+        "the fallback must restore the confirmed effort, not the requested one"
+    );
+
+    // Следующий обычный ход идёт в запасной процесс на подтверждённой модели.
+    assert!(matches!(
+        bench.transmit(&bench.input("Third")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    bench.expect_awaiting_input().await;
+    bench.close().await;
+}
+
+// Запасной запуск обязан подтвердить свою модель так же, как основной:
+// чужая модель в нём — остановка, а не ход в неверного провайдера.
+#[tokio::test]
+async fn a_wrong_model_on_the_fallback_restart_stops_the_execution() {
+    let mut bench = Bench::new(
+        &evidence_path("turn"),
+        &["--missing-model", "other/x", "--resumed-wrong-model"],
+    );
+    bench.start_ok().await;
+    let mut rejected = bench.input("Rejected attempt");
+    rejected.settings = Some(SettingsChange {
+        model: Some("other/x".into()),
+        ..SettingsChange::default()
+    });
+    match bench.transmit(&rejected).await {
+        TransmitOutcome::Rejected(reason) => assert_eq!(reason, "settings_not_applied"),
+        other => panic!("{other:?}"),
+    }
+    match bench.event().await {
+        AdapterEvent::Diagnostic {
+            kind: "restart_failed",
+            required: true,
+            ..
+        } => {}
+        other => panic!("expected restart_failed diagnostic, got {other:?}"),
+    }
+    assert_eq!(
+        bench.starts().len(),
+        3,
+        "start, restart attempt and fallback"
+    );
+    assert!(
+        matches!(
+            bench.transmit(&bench.input("After stop")).await,
+            TransmitOutcome::Undetermined
+        ),
+        "a stopped execution must not accept a prompt"
+    );
+    let prompts: Vec<String> = bench
+        .requests()
+        .into_iter()
+        .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("prompt"))
+        .filter_map(|frame| {
+            frame
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        prompts.is_empty(),
+        "no prompt may reach a wrong model: {prompts:?}"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
 async fn permission_mode_change_writes_control_file() {
     let mut bench = Bench::fixture("turn");
     bench.start_ok().await;
