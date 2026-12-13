@@ -8070,4 +8070,91 @@ mod tests {
             "{bodies:?}"
         );
     }
+
+    #[tokio::test]
+    async fn guarded_ipc_arms_are_ignored_without_ack_or_execution() {
+        use canterlot_proto::worker::ipc::{self, control_to_supervisor::Msg as Down};
+        use canterlot_proto::worker::v1::{
+            Command, GuardedInput, GuardedStart, NativeChildBinding, command,
+        };
+        let (_dir, mut supervisor, state) = test_supervisor();
+        let (tx, mut rx) = mpsc::channel(16);
+        supervisor.conns.insert(0, Conn { tx, attached: true });
+        supervisor.attached = Some(0);
+        let next = supervisor.sj.next_seq();
+        let binding = NativeChildBinding {
+            child_conversation_id: Uuid::now_v7().to_string(),
+            recipe_sha256: vec![1; 32],
+            payload_sha256: vec![2; 32],
+        };
+        let guarded_start = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: supervisor.spec.execution_id.to_string(),
+            execution_generation: supervisor.spec.generation,
+            kind: Some(command::Kind::GuardedStart(GuardedStart {
+                binding: Some(binding.clone()),
+                start: Some(canterlot_proto::worker::v1::StartExecution::default()),
+            })),
+        };
+        let guarded_input = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: supervisor.spec.execution_id.to_string(),
+            execution_generation: supervisor.spec.generation,
+            kind: Some(command::Kind::GuardedInput(GuardedInput {
+                binding: Some(binding),
+                input: Some(canterlot_proto::worker::v1::DeliverInput::default()),
+            })),
+        };
+        for message in [
+            Down::GuardedStart(ipc::GuardedStart {
+                command: Some(guarded_start.clone()),
+                grant_nonce: vec![9; 32],
+                start_cli: Some(ipc::StartCli::default()),
+            }),
+            Down::GuardedInput(ipc::GuardedInput {
+                command: Some(guarded_input.clone()),
+                grant_nonce: vec![9; 32],
+            }),
+        ] {
+            supervisor
+                .on_control(Control::Message(
+                    0,
+                    ControlToSupervisor { msg: Some(message) },
+                ))
+                .await
+                .unwrap();
+        }
+        assert_eq!(supervisor.sj.next_seq(), next, "no journal records");
+        assert!(supervisor.inputs.is_empty(), "no queued input");
+        assert!(!supervisor.start_attempted, "no CLI start");
+        assert!(rx.try_recv().is_err(), "no ack of any kind");
+        assert!(
+            state.lock().unwrap().transmit_calls.is_empty(),
+            "adapter never received input"
+        );
+
+        // Прежний конверт Deliver с защищённой командой внутри тоже не
+        // выполняется: адаптер ввода не находит текста и отказывает.
+        supervisor
+            .on_control(Control::Message(
+                0,
+                ControlToSupervisor {
+                    msg: Some(Down::Deliver(ipc::Deliver {
+                        command: Some(guarded_input),
+                        files: vec![],
+                    })),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(supervisor.inputs.is_empty());
+        let reply = rx.try_recv().unwrap().msg;
+        assert!(
+            matches!(reply, Some(up::Msg::DeliverAck(ack)) if ack.result == "invalid"),
+            "{reply:?}"
+        );
+        let _ = guarded_start;
+    }
 }

@@ -3220,3 +3220,493 @@ fn the_negotiated_fork_flag_is_start_execution_20_and_start_cli_23() {
     assert!(StartExecution::default().encode_to_vec().is_empty());
     assert!(ipc::StartCli::default().encode_to_vec().is_empty());
 }
+
+fn guarded_binding() -> canterlot_proto::worker::v1::NativeChildBinding {
+    canterlot_proto::worker::v1::NativeChildBinding {
+        child_conversation_id: "019a1b10-0000-7000-8000-000000000004".into(),
+        recipe_sha256: vec![1; 32],
+        payload_sha256: vec![2; 32],
+    }
+}
+
+fn guarded_start_command() -> Command {
+    Command {
+        command_id: "019a1b10-0000-7000-8000-000000000001".into(),
+        dispatch_attempt: 1,
+        execution_id: "019a1b10-0000-7000-8000-000000000002".into(),
+        execution_generation: 1,
+        kind: Some(command::Kind::GuardedStart(
+            canterlot_proto::worker::v1::GuardedStart {
+                binding: Some(guarded_binding()),
+                start: Some(StartExecution::default()),
+            },
+        )),
+    }
+}
+
+fn guarded_input_command() -> Command {
+    Command {
+        command_id: "019a1b10-0000-7000-8000-000000000001".into(),
+        dispatch_attempt: 1,
+        execution_id: "019a1b10-0000-7000-8000-000000000002".into(),
+        execution_generation: 1,
+        kind: Some(command::Kind::GuardedInput(
+            canterlot_proto::worker::v1::GuardedInput {
+                binding: Some(guarded_binding()),
+                input: Some(DeliverInput::default()),
+            },
+        )),
+    }
+}
+
+fn len_field(tag: u32, payload: &[u8]) -> Vec<u8> {
+    fn varint(mut value: u64, out: &mut Vec<u8>) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    let mut out = Vec::new();
+    varint(u64::from(tag) << 3 | 2, &mut out);
+    varint(payload.len() as u64, &mut out);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Замороженный прежний получатель `Command`: все прежние поля oneof как
+/// отдельные необязательные сообщения; незнакомые номера он пропускает.
+#[derive(Clone, PartialEq, Message)]
+struct OldCommand {
+    #[prost(string, tag = "1")]
+    command_id: String,
+    #[prost(uint32, tag = "2")]
+    dispatch_attempt: u32,
+    #[prost(string, tag = "3")]
+    execution_id: String,
+    #[prost(uint64, tag = "4")]
+    execution_generation: u64,
+    #[prost(message, optional, tag = "10")]
+    f10: Option<OldEmpty>,
+    #[prost(message, optional, tag = "11")]
+    f11: Option<OldEmpty>,
+    #[prost(message, optional, tag = "12")]
+    f12: Option<OldEmpty>,
+    #[prost(message, optional, tag = "13")]
+    f13: Option<OldEmpty>,
+    #[prost(message, optional, tag = "14")]
+    f14: Option<OldEmpty>,
+    #[prost(message, optional, tag = "15")]
+    f15: Option<OldEmpty>,
+    #[prost(message, optional, tag = "16")]
+    f16: Option<OldEmpty>,
+    #[prost(message, optional, tag = "17")]
+    f17: Option<OldEmpty>,
+    #[prost(message, optional, tag = "18")]
+    f18: Option<OldEmpty>,
+    #[prost(message, optional, tag = "19")]
+    f19: Option<OldEmpty>,
+    #[prost(message, optional, tag = "20")]
+    f20: Option<OldEmpty>,
+    #[prost(message, optional, tag = "21")]
+    f21: Option<OldEmpty>,
+    #[prost(message, optional, tag = "22")]
+    f22: Option<OldEmpty>,
+    #[prost(message, optional, tag = "23")]
+    f23: Option<OldEmpty>,
+    #[prost(message, optional, tag = "24")]
+    f24: Option<OldEmpty>,
+    #[prost(message, optional, tag = "25")]
+    f25: Option<OldEmpty>,
+    #[prost(message, optional, tag = "26")]
+    f26: Option<OldEmpty>,
+    #[prost(message, optional, tag = "27")]
+    f27: Option<OldEmpty>,
+    #[prost(message, optional, tag = "28")]
+    f28: Option<OldEmpty>,
+    #[prost(message, optional, tag = "29")]
+    f29: Option<OldEmpty>,
+    #[prost(message, optional, tag = "30")]
+    f30: Option<OldEmpty>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OldEmpty {}
+
+/// Замороженный прежний получатель `ControlToSupervisor`: поля 1–15.
+#[derive(Clone, PartialEq, Message)]
+struct OldControlToSupervisor {
+    #[prost(message, optional, tag = "1")]
+    f1: Option<OldEmpty>,
+    #[prost(message, optional, tag = "2")]
+    f2: Option<OldEmpty>,
+    #[prost(message, optional, tag = "3")]
+    f3: Option<OldEmpty>,
+    #[prost(message, optional, tag = "4")]
+    f4: Option<OldEmpty>,
+    #[prost(message, optional, tag = "5")]
+    f5: Option<OldEmpty>,
+    #[prost(message, optional, tag = "6")]
+    f6: Option<OldEmpty>,
+    #[prost(message, optional, tag = "7")]
+    f7: Option<OldEmpty>,
+    #[prost(message, optional, tag = "8")]
+    f8: Option<OldEmpty>,
+    #[prost(message, optional, tag = "9")]
+    f9: Option<OldEmpty>,
+    #[prost(message, optional, tag = "10")]
+    f10: Option<OldEmpty>,
+    #[prost(message, optional, tag = "11")]
+    f11: Option<OldEmpty>,
+    #[prost(message, optional, tag = "12")]
+    f12: Option<OldEmpty>,
+    #[prost(message, optional, tag = "13")]
+    f13: Option<OldEmpty>,
+    #[prost(message, optional, tag = "14")]
+    f14: Option<OldEmpty>,
+    #[prost(message, optional, tag = "15")]
+    f15: Option<OldEmpty>,
+}
+
+fn old_command_has(old: &OldCommand, tag: u32) -> bool {
+    match tag {
+        10 => old.f10.is_some(),
+        11 => old.f11.is_some(),
+        12 => old.f12.is_some(),
+        13 => old.f13.is_some(),
+        14 => old.f14.is_some(),
+        15 => old.f15.is_some(),
+        16 => old.f16.is_some(),
+        17 => old.f17.is_some(),
+        18 => old.f18.is_some(),
+        19 => old.f19.is_some(),
+        20 => old.f20.is_some(),
+        21 => old.f21.is_some(),
+        22 => old.f22.is_some(),
+        23 => old.f23.is_some(),
+        24 => old.f24.is_some(),
+        25 => old.f25.is_some(),
+        26 => old.f26.is_some(),
+        27 => old.f27.is_some(),
+        28 => old.f28.is_some(),
+        29 => old.f29.is_some(),
+        30 => old.f30.is_some(),
+        _ => false,
+    }
+}
+
+fn old_ipc_has(old: &OldControlToSupervisor, tag: u32) -> bool {
+    match tag {
+        1 => old.f1.is_some(),
+        2 => old.f2.is_some(),
+        3 => old.f3.is_some(),
+        4 => old.f4.is_some(),
+        5 => old.f5.is_some(),
+        6 => old.f6.is_some(),
+        7 => old.f7.is_some(),
+        8 => old.f8.is_some(),
+        9 => old.f9.is_some(),
+        10 => old.f10.is_some(),
+        11 => old.f11.is_some(),
+        12 => old.f12.is_some(),
+        13 => old.f13.is_some(),
+        14 => old.f14.is_some(),
+        15 => old.f15.is_some(),
+        _ => false,
+    }
+}
+
+#[test]
+fn frozen_old_command_decoder_sees_no_guarded_arms_but_sees_every_legacy_tag() {
+    // Новые номера 31 и 32 старый получатель пропускает целиком: ни один
+    // прежний вариант не заполняется, остальные поля читаются как раньше.
+    for command in [guarded_start_command(), guarded_input_command()] {
+        let old = OldCommand::decode(command.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(old.command_id, command.command_id);
+        assert_eq!(old.dispatch_attempt, command.dispatch_attempt);
+        assert_eq!(old.execution_id, command.execution_id);
+        assert_eq!(old.execution_generation, command.execution_generation);
+        for tag in 10..=30 {
+            assert!(!old_command_has(&old, tag), "tag {tag}");
+        }
+    }
+    // Контроль: каждый прежний номер старый получатель по-прежнему видит.
+    for tag in 10..=30 {
+        let old = OldCommand::decode(len_field(tag, &[]).as_slice()).unwrap();
+        assert!(old_command_has(&old, tag), "tag {tag}");
+    }
+    // Контроль обратного направления: прежние 10 и 14 новый получатель
+    // по-прежнему различает, а не читает как защищённые.
+    let legacy10 = Command::decode(len_field(10, &[]).as_slice()).unwrap();
+    assert!(matches!(
+        legacy10.kind,
+        Some(command::Kind::DeliverInput(_))
+    ));
+    let legacy14 = Command::decode(len_field(14, &[]).as_slice()).unwrap();
+    assert!(matches!(
+        legacy14.kind,
+        Some(command::Kind::StartExecution(_))
+    ));
+}
+
+#[test]
+fn frozen_old_ipc_decoder_sees_no_guarded_arms_but_sees_every_legacy_tag() {
+    use canterlot_proto::worker::ipc::{self, control_to_supervisor};
+    let start = ipc::ControlToSupervisor {
+        msg: Some(control_to_supervisor::Msg::GuardedStart(
+            ipc::GuardedStart {
+                command: Some(guarded_start_command()),
+                grant_nonce: vec![7; 32],
+                start_cli: Some(ipc::StartCli::default()),
+            },
+        )),
+    };
+    let start_bytes = start.encode_to_vec();
+    assert_eq!(&start_bytes[..2], &[0x82, 0x01], "IPC field 16");
+    let input = ipc::ControlToSupervisor {
+        msg: Some(control_to_supervisor::Msg::GuardedInput(
+            ipc::GuardedInput {
+                command: Some(guarded_input_command()),
+                grant_nonce: vec![7; 32],
+            },
+        )),
+    };
+    let input_bytes = input.encode_to_vec();
+    assert_eq!(&input_bytes[..2], &[0x8a, 0x01], "IPC field 17");
+    for bytes in [start_bytes, input_bytes] {
+        let old = OldControlToSupervisor::decode(bytes.as_slice()).unwrap();
+        for tag in 1..=15 {
+            assert!(!old_ipc_has(&old, tag), "tag {tag}");
+        }
+    }
+    for tag in 1..=15 {
+        let old = OldControlToSupervisor::decode(len_field(tag, &[]).as_slice()).unwrap();
+        assert!(old_ipc_has(&old, tag), "tag {tag}");
+    }
+    // Контроль: прежние StartCli (2) и Deliver (3) новый получатель видит.
+    let legacy2 = ipc::ControlToSupervisor::decode(len_field(2, &[]).as_slice()).unwrap();
+    assert!(matches!(
+        legacy2.msg,
+        Some(control_to_supervisor::Msg::StartCli(_))
+    ));
+    let legacy3 = ipc::ControlToSupervisor::decode(len_field(3, &[]).as_slice()).unwrap();
+    assert!(matches!(
+        legacy3.msg,
+        Some(control_to_supervisor::Msg::Deliver(_))
+    ));
+    // Свои круги тоже целы: защищённые конверты декодируются обратно.
+    assert_roundtrip(start);
+    assert_roundtrip(input);
+}
+
+#[test]
+fn guarded_command_wire_numbers_are_31_and_32() {
+    let mut start_only = guarded_start_command();
+    start_only.command_id.clear();
+    start_only.execution_id.clear();
+    start_only.dispatch_attempt = 0;
+    start_only.execution_generation = 0;
+    assert_eq!(&start_only.encode_to_vec()[..2], &[0xfa, 0x01]);
+    let mut input_only = guarded_input_command();
+    input_only.command_id.clear();
+    input_only.execution_id.clear();
+    input_only.dispatch_attempt = 0;
+    input_only.execution_generation = 0;
+    assert_eq!(&input_only.encode_to_vec()[..2], &[0x82, 0x02]);
+    assert_roundtrip(guarded_start_command());
+    assert_roundtrip(guarded_input_command());
+}
+
+#[test]
+fn guarded_limits_cover_nested_text_instructions_meta_and_message() {
+    use canterlot_proto::limits::MAX_PRESET_TEXT_BYTES;
+    use canterlot_proto::worker::v1::{GuardedInput, Instructions, SettingsOverride};
+    // Вложенный текст ввода: предел тот же, что у прежнего DeliverInput.
+    let mut command = guarded_input_command();
+    let Some(command::Kind::GuardedInput(GuardedInput { input, .. })) = &mut command.kind else {
+        unreachable!()
+    };
+    let input = input.as_mut().unwrap();
+    input.content = vec![ContentBlock {
+        block: Some(content_block::Block::Text(TextBlock {
+            text: "x".repeat(MAX_INPUT_TEXT_BYTES + 1),
+        })),
+    }];
+    assert_eq!(
+        check_deliver_input(&command),
+        Err(LimitError::InputText {
+            actual: MAX_INPUT_TEXT_BYTES + 1
+        })
+    );
+    // Инструкции внутри настроек ввода.
+    let mut command = guarded_input_command();
+    let Some(command::Kind::GuardedInput(GuardedInput { input, .. })) = &mut command.kind else {
+        unreachable!()
+    };
+    let input = input.as_mut().unwrap();
+    input.settings = Some(SettingsOverride {
+        instructions: Some(Instructions {
+            text: "y".repeat(MAX_PRESET_TEXT_BYTES + 1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(
+        check_deliver_input(&command),
+        Err(LimitError::InstructionsText {
+            actual: MAX_PRESET_TEXT_BYTES + 1
+        })
+    );
+    // Мета включает всю обёртку: привязку и конверт команды.
+    let mut command = guarded_input_command();
+    let Some(command::Kind::GuardedInput(guarded)) = &mut command.kind else {
+        unreachable!()
+    };
+    let text_len = 3;
+    guarded.input.as_mut().unwrap().content = vec![ContentBlock {
+        block: Some(content_block::Block::Text(TextBlock { text: "abc".into() })),
+    }];
+    guarded.binding.as_mut().unwrap().child_conversation_id = "c".repeat(MAX_INPUT_META_BYTES);
+    let actual = command.encoded_len() - text_len;
+    assert!(actual > MAX_INPUT_META_BYTES);
+    assert_eq!(
+        check_deliver_input(&command),
+        Err(LimitError::InputMeta { actual })
+    );
+    // Инструкции защищённого старта.
+    let mut command = guarded_start_command();
+    let Some(command::Kind::GuardedStart(guarded)) = &mut command.kind else {
+        unreachable!()
+    };
+    guarded.start.as_mut().unwrap().instructions = Some(Instructions {
+        text: "z".repeat(MAX_PRESET_TEXT_BYTES + 1),
+        ..Default::default()
+    });
+    assert_eq!(
+        check_deliver_input(&command),
+        Err(LimitError::InstructionsText {
+            actual: MAX_PRESET_TEXT_BYTES + 1
+        })
+    );
+    // Общий предел сообщения по всей защищённой команде.
+    let mut command = guarded_start_command();
+    let Some(command::Kind::GuardedStart(guarded)) = &mut command.kind else {
+        unreachable!()
+    };
+    guarded.start.as_mut().unwrap().workdir = "w".repeat(MAX_MESSAGE_BYTES);
+    let actual = command.encoded_len();
+    assert!(actual > MAX_MESSAGE_BYTES);
+    assert_eq!(
+        check_deliver_input(&command),
+        Err(LimitError::Message { actual })
+    );
+    // Маленькие защищённые предложения предел проходят.
+    assert_eq!(check_deliver_input(&guarded_start_command()), Ok(()));
+    assert_eq!(check_deliver_input(&guarded_input_command()), Ok(()));
+}
+
+#[test]
+fn guarded_debug_redacts_canaries_at_every_level() {
+    use canterlot_proto::limits::MAX_PRESET_TEXT_BYTES;
+    let _ = MAX_PRESET_TEXT_BYTES;
+    use canterlot_proto::worker::ipc::{self, control_to_supervisor};
+    use canterlot_proto::worker::v1::{GuardedInput, GuardedStart, Instructions};
+    let child = "GUARDED_CHILD_CANARY";
+    let digest = b"GUARDED_DIGEST_CANARY".to_vec();
+    let payload_digest = b"GUARDED_PAYLOAD_CANARY".to_vec();
+    let nonce = b"GUARDED_NONCE_CANARY".to_vec();
+    let text = "GUARDED_TEXT_CANARY";
+    let instructions = "GUARDED_INSTRUCTIONS_CANARY";
+    let workdir = "/private/GUARDED_WORKDIR_CANARY";
+    let profile = "GUARDED_PROFILE_CANARY";
+    let binding = canterlot_proto::worker::v1::NativeChildBinding {
+        child_conversation_id: child.into(),
+        recipe_sha256: digest.clone(),
+        payload_sha256: payload_digest.clone(),
+    };
+    let guarded_start = GuardedStart {
+        binding: Some(binding.clone()),
+        start: Some(StartExecution {
+            workdir: workdir.into(),
+            instructions: Some(Instructions {
+                text: instructions.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    let start_command = Command {
+        command_id: "019a1b10-0000-7000-8000-000000000001".into(),
+        kind: Some(command::Kind::GuardedStart(guarded_start.clone())),
+        ..Default::default()
+    };
+    let guarded_input = GuardedInput {
+        binding: Some(binding.clone()),
+        input: Some(DeliverInput {
+            content: vec![ContentBlock {
+                block: Some(content_block::Block::Text(TextBlock { text: text.into() })),
+            }],
+            settings: Some(canterlot_proto::worker::v1::SettingsOverride {
+                instructions: Some(Instructions {
+                    text: instructions.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    let input_command = Command {
+        command_id: "019a1b10-0000-7000-8000-000000000001".into(),
+        kind: Some(command::Kind::GuardedInput(guarded_input.clone())),
+        ..Default::default()
+    };
+    let ipc_start = ipc::GuardedStart {
+        command: Some(start_command.clone()),
+        grant_nonce: nonce.clone(),
+        start_cli: Some(ipc::StartCli {
+            profile: profile.into(),
+            workdir: workdir.into(),
+            ..Default::default()
+        }),
+    };
+    let ipc_envelope_start = ipc::ControlToSupervisor {
+        msg: Some(control_to_supervisor::Msg::GuardedStart(ipc_start.clone())),
+    };
+    let ipc_input = ipc::GuardedInput {
+        command: Some(input_command.clone()),
+        grant_nonce: nonce.clone(),
+    };
+    let ipc_envelope_input = ipc::ControlToSupervisor {
+        msg: Some(control_to_supervisor::Msg::GuardedInput(ipc_input.clone())),
+    };
+    let digest_debug = format!("{digest:?}");
+    let payload_debug = format!("{payload_digest:?}");
+    let nonce_debug = format!("{nonce:?}");
+    for debug in [
+        format!("{binding:?}"),
+        format!("{guarded_start:?}"),
+        format!("{guarded_input:?}"),
+        format!("{start_command:?}"),
+        format!("{input_command:?}"),
+        format!("{ipc_start:?}"),
+        format!("{ipc_input:?}"),
+        format!("{ipc_envelope_start:?}"),
+        format!("{ipc_envelope_input:?}"),
+    ] {
+        for canary in [child, text, instructions, workdir, profile, "GUARDED"] {
+            assert!(!debug.contains(canary), "{canary} leaked into {debug}");
+        }
+        assert!(!debug.contains(&digest_debug), "digest leaked into {debug}");
+        assert!(
+            !debug.contains(&payload_debug),
+            "payload digest leaked into {debug}"
+        );
+        assert!(!debug.contains(&nonce_debug), "nonce leaked into {debug}");
+        assert!(debug.contains("_bytes"), "lengths are shown in {debug}");
+    }
+}
