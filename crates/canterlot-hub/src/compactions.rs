@@ -60,12 +60,15 @@ pub(crate) async fn latest_context(
     .fetch_optional(&mut *conn)
     .await?;
     // Свежее исполнение без размера — это сжатие с неизвестным итогом: старое значение
-    // не возвращаем, иначе индикатор оживёт после перезагрузки.
+    // не возвращаем, иначе индикатор оживёт после перезагрузки. Ноль в легаси-строке —
+    // отсутствие измерения, а не расход; неположительное окно — неизвестное окно.
     Ok(row.and_then(|(tokens, window_tokens)| {
-        tokens.map(|tokens| ContextSnapshot {
-            tokens,
-            window_tokens,
-        })
+        tokens
+            .filter(|tokens| *tokens > 0)
+            .map(|tokens| ContextSnapshot {
+                tokens,
+                window_tokens: window_tokens.filter(|window| *window > 0),
+            })
     }))
 }
 
@@ -273,8 +276,9 @@ pub(crate) async fn close_open(
     Ok(())
 }
 
-/// Живой расход контекста: нулевой размер после сжатия гасит токены, окно при этом
-/// не трогаем (сжатие окно не меняет); нулевое окно в прогрессе оставляет прежнее.
+/// Живой расход контекста: измерение с токенами задаёт окно как есть — без окна оно
+/// неизвестно и прежнее окно другой модели не годится. Нулевой размер после сжатия
+/// гасит токены, окно при этом не трогаем (сжатие окно не меняет).
 pub async fn apply_progress(
     conn: &mut PgConnection,
     run: &ExecutionRef,
@@ -331,9 +335,11 @@ async fn store_context(
     window: Option<i64>,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // Гашение без токенов окно не трогает; новое измерение окно задаёт целиком.
     let row: (Option<i64>, Option<i64>) = sqlx::query_as(
         "update executions set context_tokens = $2,
-         context_window_tokens = coalesce($3, context_window_tokens),
+         context_window_tokens = case when $2::bigint is null
+           then coalesce($3, context_window_tokens) else $3 end,
          updated_at = now() where id = $1
          returning context_tokens, context_window_tokens",
     )
