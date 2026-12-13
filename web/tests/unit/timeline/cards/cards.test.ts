@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
 import { resolveCard, cardDef, cardIds, cardNoise, cardQuiet } from '../../../../src/lib/timeline/cards/registry';
+import AcceptCard from '../../../../src/lib/timeline/cards/AcceptCard.svelte';
+import { FeedFolds } from '../../../../src/lib/timeline/folds';
+import type { CardEnv } from '../../../../src/lib/timeline/cards/types';
 import { CANTERLOT_MCP_NAMES, toolId } from '../../../../src/lib/timeline/cards/toolId';
 import { spawnWord, queueLine, placeLine, type SpawnData, acceptFacts, acceptWord, type AcceptData } from '../../../../src/lib/timeline/cards/defs/sessions';
 import type { TodoData } from '../../../../src/lib/timeline/cards/defs/todo';
@@ -133,6 +137,64 @@ describe('accept', () => {
     expect(acceptWord(call, resolved.data).word).toBe('останавливается');
     live.state = 'stopped';
     expect(acceptWord(call, resolved.data).word).toBe('остановлена');
+  });
+
+  it('stopping_with_a_live_child_is_already_accepted_in_her_voice', () => {
+    const live = { ...rows[CHILD]!, state: 'working' };
+    const call = made('canterlot_session_accept', { session_id: CHILD }, hub({ status: 'stopping' }), { session: () => live });
+    const resolved = card<AcceptData>(call)!;
+    expect(resolved.line).toBe('Приняла «Карточки ленты»');
+    expect(acceptWord(call, resolved.data)).toEqual({ word: 'останавливается', tone: 'accent', live: true });
+  });
+
+  it('a_running_accept_without_an_answer_does_not_claim_completion', () => {
+    const call = cardCall(callBlock('canterlot_session_accept', { session_id: CHILD }), null, { root: true, working: true, session });
+    const resolved = card<AcceptData>(call)!;
+    expect(resolved.line).toBe('Принимает «Карточки ленты»');
+    expect(resolved.word).toMatchObject({ word: 'идёт', live: true });
+    expect(acceptWord(call, resolved.data)).toEqual({ word: 'принимается', tone: 'accent', live: true });
+
+    const neutral = cardCall(callBlock('canterlot_session_accept', { session_id: CHILD }), null, { root: false, working: true, session });
+    expect(resolveCard(neutral, NOW)!.line).toBe('Приёмка «Карточки ленты»');
+  });
+
+  it('an_interrupted_accept_says_so_and_an_error_keeps_its_word', () => {
+    const cutCall = cardCall(callBlock('canterlot_session_accept', { session_id: CHILD }, { state: 'incomplete' }), null, { root: true, session });
+    const cut = card<AcceptData>(cutCall)!;
+    expect(cut.line).toBe('Не успела принять «Карточки ленты»');
+    expect(cut.word).toMatchObject({ word: 'прервано', tone: 'warning' });
+    expect(acceptWord(cutCall, cut.data)).toEqual({ word: 'прервано', tone: 'warning', live: false });
+
+    const failedCall = cardCall(
+      callBlock('canterlot_session_accept', { session_id: CHILD }),
+      resultBlock('internal: accept is unavailable', { summary: 'error' }),
+      { root: true, session }
+    );
+    const failed = card<AcceptData>(failedCall)!;
+    expect(failed.line).toBe('Не приняла «Карточки ленты»');
+    expect(failed.word).toMatchObject({ word: 'ошибка', tone: 'danger' });
+    expect(acceptWord(failedCall, failed.data)).toEqual({ word: 'ошибка', tone: 'danger', live: false });
+  });
+});
+
+describe('accept card mounted', () => {
+  let instance: ReturnType<typeof mount> | undefined;
+
+  afterEach(() => {
+    if (instance) void unmount(instance);
+    instance = undefined;
+    document.body.textContent = '';
+  });
+
+  it('mounts_a_running_accept_title_that_agrees_with_its_status', () => {
+    const call = cardCall(callBlock('canterlot_session_accept', { session_id: CHILD }), null, { root: true, working: true, session });
+    const resolved = resolveCard(call, NOW)!;
+    const env = { open: false, onToggle: () => undefined, load: async () => ({ text: '', offset: 0, total: 0 }), now: NOW, working: false, links: new Map(), background: null, conversationId: 'conv-1', folds: new FeedFolds(), icon: null, requested: false } as unknown as CardEnv;
+    instance = mount(AcceptCard, { target: document.body, props: { call, data: resolved.data as AcceptData, line: resolved.line, link: resolved.link, word: resolved.word, grows: false, quiet: false, env } });
+    flushSync();
+    expect(document.body.textContent).toContain('Принимает «Карточки ленты»');
+    expect(document.body.textContent).toContain('принимается');
+    expect(document.body.textContent).not.toContain('Приняла «');
   });
 });
 

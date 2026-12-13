@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
 import { cardCall } from '../../../../src/lib/timeline/cards/call';
 import { cardQuiet, resolveCard } from '../../../../src/lib/timeline/cards/registry';
+import TaigaCard from '../../../../src/lib/timeline/cards/TaigaCard.svelte';
+import { FeedFolds } from '../../../../src/lib/timeline/folds';
+import type { CardEnv } from '../../../../src/lib/timeline/cards/types';
 import type { TaigaData } from '../../../../src/lib/timeline/cards/defs/tools';
 import { callBlock, hub, made, resultBlock } from './helpers';
 
@@ -59,10 +63,27 @@ describe('taiga get', () => {
 
   it('a_missing_answer_keeps_the_ref_line_and_does_not_throw', () => {
     const resolved = taiga(made('taiga_taiga_userstory_get', { project: 'sklad', ref: 123 }, null, { working: true }))!;
-    expect(resolved.line).toBe('Taiga · открыла историю #123');
+    expect(resolved.line).toBe('Taiga · история #123');
     expect(resolved.data.rows).toEqual([]);
     expect(resolved.link).toBeNull();
     expect(resolved.word).toMatchObject({ word: 'идёт' });
+  });
+
+  it('an_error_get_names_the_task_without_claiming_it_opened', () => {
+    const call = cardCall(
+      callBlock('mcp__taiga__taiga_task_get', { ref: 7 }),
+      resultBlock('taiga_error: not found', { summary: 'error' }),
+      { root: true }
+    );
+    const resolved = taiga(call)!;
+    expect(resolved.line).toBe('Taiga · задача #7');
+    expect(resolved.word).toMatchObject({ word: 'ошибка', tone: 'danger' });
+    expect(resolved.data.error).toBe('not found');
+
+    const interrupted = cardCall(callBlock('mcp__taiga__taiga_task_get', { ref: 7 }, { state: 'incomplete' }), null, { root: true });
+    const cut = taiga(interrupted)!;
+    expect(cut.line).toBe('Taiga · задача #7');
+    expect(cut.word).toMatchObject({ word: 'прервано', tone: 'warning' });
   });
 });
 
@@ -132,8 +153,10 @@ describe('taiga update', () => {
       { root: true }
     );
     const resolved = taiga(call)!;
+    expect(resolved.line).toBe('Taiga · обновление истории #123');
     expect(resolved.word).toMatchObject({ word: 'ошибка', tone: 'danger' });
     expect(resolved.data.error).toBe('"Спринт 9" is not a sprint in this project.');
+    expect(resolved.data.changes).toEqual([]);
   });
 });
 
@@ -284,5 +307,31 @@ describe('taiga fallbacks and name forms', () => {
     expect(taiga(made('taiga_taiga_wiki_get', { project: 'sklad', slug: 'home' }, hub({ id: 9, slug: 'home', modified_date: '2026-11-01', last_modifier: 'Анна Смирнова', permalink: 'https://taiga.example.com/project/sklad/wiki/home' })))!.line).toBe('Taiga · открыла страницу вики «home»');
     expect(taiga(made('taiga_taiga_wiki_create', { project: 'sklad', slug: 'release-notes', content: 'Текст' }, hub({ id: 10, slug: 'release-notes' })))!.line).toBe('Taiga · создала страницу вики «release-notes»');
     expect(taiga(made('taiga_taiga_wiki_update', { project: 'sklad', id: 10, content: 'Новый текст' }, hub({ id: 10, slug: 'release-notes' })))!.line).toBe('Taiga · обновила страницу вики «release-notes»');
+  });
+});
+
+describe('taiga card mounted', () => {
+  let instance: ReturnType<typeof mount> | undefined;
+
+  afterEach(() => {
+    if (instance) void unmount(instance);
+    instance = undefined;
+    document.body.textContent = '';
+  });
+
+  it('mounts_an_error_get_title_that_agrees_with_the_error_word', () => {
+    const call = cardCall(
+      callBlock('mcp__taiga__taiga_task_get', { ref: 7 }),
+      resultBlock('taiga_error: not found', { summary: 'error' }),
+      { root: true }
+    );
+    const resolved = resolveCard(call, NOW)!;
+    const env = { open: false, onToggle: () => undefined, load: async () => ({ text: '', offset: 0, total: 0 }), now: NOW, working: false, links: new Map(), background: null, conversationId: 'conv-1', folds: new FeedFolds(), icon: null, requested: false } as unknown as CardEnv;
+    instance = mount(TaigaCard, { target: document.body, props: { call, data: resolved.data as TaigaData, line: resolved.line, link: resolved.link, word: resolved.word, grows: false, quiet: false, env } });
+    flushSync();
+    expect(document.body.textContent).toContain('Taiga · задача #7');
+    expect(document.body.textContent).toContain('ошибка');
+    expect(document.body.textContent).toContain('not found');
+    expect(document.body.textContent).not.toContain('открыла');
   });
 });

@@ -263,9 +263,57 @@ describe('browser cards', () => {
   it('an_error_names_the_code_and_the_message', () => {
     const call = cardCall(callBlock('mcp__agent-f__click', { selector: "button:has-text('Manage')" }), resultBlock(BAD, { summary: 'error' }), { root: true });
     const resolved = resolveCard(call, NOW)!;
-    expect(resolved.line).toBe("Нажала «button:has-text('Manage')»");
+    expect(resolved.line).toBe("Не нажала «button:has-text('Manage')»");
     expect(resolved.word).toMatchObject({ word: 'ошибка', tone: 'danger' });
     expect(resolved.data).toMatchObject({ errorCode: 'bad_selector', error: "button:has-text('Manage') is not a valid CSS selector." });
+  });
+
+  it('an_error_click_says_so_in_both_voices_and_stays_mounted_truthful', () => {
+    const failure = [
+      '[blue7] tab 3 "Docs Page" https://example.com/docs',
+      'Effects:',
+      '- Focus moved to dialog "Save" [ref=e9].',
+      'Result:',
+      'Error (stale_ref): element is gone.',
+      '[since=x1]'
+    ].join('\n');
+    const she = cardCall(
+      callBlock('mcp__agent-f-blue7__click', { selector: "button:has-text('Save')" }),
+      resultBlock(failure, { summary: 'error' }),
+      { root: true }
+    );
+    const resolved = resolveCard(she, NOW)!;
+    expect(resolved.line).toBe("agent-f-blue7 · Не нажала «button:has-text('Save')»");
+    expect(resolved.word).toMatchObject({ word: 'ошибка', tone: 'danger' });
+    expect(resolved.data).toMatchObject({ errorCode: 'stale_ref', error: 'element is gone.' });
+
+    const neutral = cardCall(
+      callBlock('mcp__agent-f-blue7__click', { selector: "button:has-text('Save')" }),
+      resultBlock(failure, { summary: 'error' }),
+      { root: false }
+    );
+    expect(resolveCard(neutral, NOW)!.line).toBe("agent-f-blue7 · Нажатие «button:has-text('Save')»");
+
+    const hover = cardCall(
+      callBlock('mcp__agent-f__hover', { selector: '#card' }),
+      resultBlock(BAD, { summary: 'error' }),
+      { root: true }
+    );
+    expect(resolveCard(hover, NOW)!.line).toBe('Не навела на «#card»');
+
+    const failedType = cardCall(
+      callBlock('mcp__agent-f__type', { selector: 'input#q', text: 'synthetic-secret-123' }),
+      resultBlock(BAD, { summary: 'error' }),
+      { root: true }
+    );
+    const failedTypeLine = resolveCard(failedType, NOW)!.line;
+    expect(failedTypeLine).toBe('Не ввела в «input#q»');
+    expect(failedTypeLine).not.toContain('synthetic-secret-123');
+
+    const interrupted = cardCall(callBlock('mcp__agent-f-blue7__click', { selector: "button:has-text('Save')" }, { state: 'incomplete' }), null, { root: true });
+    const cut = resolveCard(interrupted, NOW)!;
+    expect(cut.line).toBe("agent-f-blue7 · Нажатие «button:has-text('Save')»");
+    expect(cut.word).toMatchObject({ word: 'прервано', tone: 'warning' });
   });
 });
 
@@ -302,6 +350,39 @@ describe('browser card mounted for genuine harness names', () => {
     instance = mount(BrowserCard, { target: document.body, props: { call, data: resolved.data, line: resolved.line, word: resolved.word, link: resolved.link, grows: false, quiet: false, env } });
     flushSync();
     expect(document.body.textContent).toContain(line);
+  });
+
+  it('mounts_an_error_click_title_that_agrees_with_the_error_word', () => {
+    const failure = [
+      '[blue7] tab 3 "Docs Page" https://example.com/docs',
+      'Result:',
+      'Error (stale_ref): element is gone.',
+      '[since=x1]'
+    ].join('\n');
+    const call = cardCall(
+      callBlock('mcp__agent-f-blue7__click', { selector: "button:has-text('Save')" }),
+      resultBlock(failure, { summary: 'error' }),
+      { root: true }
+    );
+    const resolved = card<BrowserData>(call)!;
+    const env: CardEnv = {
+      open: false,
+      onToggle: () => undefined,
+      load: async () => ({ text: '', offset: 0, total: 0 }) as never,
+      now: NOW,
+      working: false,
+      links: new Map() as never,
+      background: null,
+      conversationId: 'conv-1',
+      folds: new FeedFolds(),
+      icon: null,
+      requested: false
+    };
+    instance = mount(BrowserCard, { target: document.body, props: { call, data: resolved.data, line: resolved.line, word: resolved.word, link: resolved.link, grows: false, quiet: false, env } });
+    flushSync();
+    expect(document.body.textContent).toContain("agent-f-blue7 · Не нажала «button:has-text('Save')»");
+    expect(document.body.textContent).toContain('ошибка');
+    expect(document.body.textContent).not.toContain('· Нажала «');
   });
 });
 

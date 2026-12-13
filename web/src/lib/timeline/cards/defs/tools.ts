@@ -435,7 +435,8 @@ export const taiga: CardLogic<TaigaData> = {
       const created = mainRow(entity, input, answer, url);
       if (created.ref || created.subject) data.rows = [created];
     }
-    if (kind === 'update') data.changes = changesOf(input, answer);
+    // Список правок называет случившееся: у ходящего, сорванного и оборванного вызова его нет.
+    if (kind === 'update' && call.state === 'done') data.changes = changesOf(input, answer);
     if (kind === 'list') {
       const items = list(answer?.items).filter(isObject);
       data.rows = items.map((item) => rowOf(entity, item));
@@ -481,7 +482,8 @@ export const taiga: CardLogic<TaigaData> = {
     const forms = ENTITIES[data.entity];
     const ref = data.ref ? ` #${data.ref}` : '';
     const subject = data.subject ? ` «${clip(data.subject, 60)}»` : '';
-    const she = call.voice === 'she';
+    // Прошедшее время — только готовому вызову: ход, ошибка и обрыв называют запись безлично.
+    const she = call.voice === 'she' && call.state === 'done';
     let text: string;
     if (data.kind === 'list') {
       text = listSummary(call, data);

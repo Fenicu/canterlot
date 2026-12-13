@@ -12,7 +12,9 @@ export interface ImageData {
 
 /** Известную ошибку воркера показываем по-русски; исходная строка остаётся в `data.error`. */
 export function imageErrorText(error: string): string {
-  return error === 'Image generation limit reached' ? 'Лимит генерации картинок исчерпан' : error;
+  if (error === 'Image generation limit reached') return 'Лимит генерации картинок исчерпан';
+  if (error === 'image_generation failed: failed') return 'Генерация картинки не удалась';
+  return error;
 }
 
 export const image: CardLogic<ImageData> = {

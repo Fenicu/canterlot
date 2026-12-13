@@ -274,6 +274,9 @@ function query(input: CardCall['input']): string {
 /** Слово действия: идёт — своё, своя кончила — женское, делегат — безличное. */
 function verb(call: CardCall, running: string, done: string, neutral: string): string {
   if (call.state === 'running') return running;
+  // Ошибка и обрыв не состоялись: прошедшее время оставим только готовому вызову.
+  if (call.state === 'error') return call.voice === 'she' ? `Не ${done.charAt(0).toLowerCase()}${done.slice(1)}` : neutral;
+  if (call.state !== 'done') return neutral;
   return say(call.voice, done, neutral);
 }
 
@@ -407,7 +410,8 @@ function plainSummary(call: CardCall, data: BrowserData): string {
     case 'scroll':
       return verb(call, 'Прокручивает страницу', 'Прокрутила страницу', 'Прокрутка страницы');
     case 'type': {
-      const typed = data.typed ? `: ${data.typed}` : '';
+      // Набранный текст называет только готовый ввод: у сорванного и оборванного он в строку не идёт.
+      const typed = call.state === 'done' && data.typed ? `: ${data.typed}` : '';
       return data.name ? `${verb(call, 'Вводит', 'Ввела', 'Ввод')} в «${clip(data.name, 60)}»${typed}` : `${verb(call, 'Вводит', 'Ввела', 'Ввод')} текст${typed}`;
     }
     case 'press_key':
