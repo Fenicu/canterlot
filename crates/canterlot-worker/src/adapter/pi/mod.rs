@@ -3249,17 +3249,18 @@ mod tests {
     }
 
     #[test]
-    fn a_late_proof_during_finishing_is_refused() {
+    fn a_late_proof_after_the_turn_finished_is_refused() {
         let command = Uuid::now_v7();
         let (mut adapter, _root) = adapter_with_late(command, 1, false);
-        adapter.finishing = Some(Finishing {
-            input_command_id: command,
-            usage: Vec::new(),
-            end: RunEnd::Completed,
-            error_category: None,
-            stats_id: "canterlot_stats_0".into(),
-            deadline: Instant::now() + Duration::from_secs(1),
-        });
+        // Конец хода приходит раньше ответа: удержание отравлено поглощением
+        // конца, и запоздалый ответ не воскрешает закрытый ход.
+        adapter.handle_frame(json!({"type": "agent_settled", "aborted": false}));
+        let events = drain(&mut adapter);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == command
+        )));
+        assert!(adapter.late_prompt.is_none());
         adapter.on_response(late_frame(command, 1, json!({"disposition": "started"})));
         assert!(drain(&mut adapter).is_empty());
         assert!(adapter.late_prompt.is_none());
