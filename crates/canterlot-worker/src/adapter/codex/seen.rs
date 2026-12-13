@@ -5,8 +5,9 @@
 //! следующее исполнение сверяет инструкции хаба с этой записью и повторяет блок.
 //!
 //! Запись лежит рядом с общим домом canterlot (`<home>-threads/<thread>.json`) и
-//! хранит только режим, id пресета и версию; текст и название пресета на диск не
-//! попадают. Битая запись считается отсутствующей и перезаписывается следующей.
+//! хранит только режим, id пресета, версию и признак подсказки DIL; текст и
+//! название пресета на диск не попадают. Битая запись считается отсутствующей
+//! и перезаписывается следующей.
 
 use crate::adapter::{InstructionMode, InstructionSpec};
 use std::{
@@ -18,25 +19,38 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Что видел тред: то же сравнение, что `InstructionSpec::same_effect`.
+/// Что видел тред: то же сравнение, что `InstructionSpec::same_effect`, плюс
+/// подсказка DIL. Старые записи без поля читаются как «не видел» и получают
+/// подсказку блоком один раз при возобновлении.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Seen {
     pub mode: InstructionMode,
     pub preset_id: Option<Uuid>,
     pub revision: u64,
+    #[serde(default)]
+    pub dil_seen: bool,
 }
 
 impl Seen {
     pub fn of(spec: &InstructionSpec) -> Self {
+        Self::of_dil(spec, false)
+    }
+
+    pub fn of_dil(spec: &InstructionSpec, dil_hint: bool) -> Self {
         Self {
             mode: spec.mode,
             preset_id: spec.preset_id,
             revision: spec.revision,
+            dil_seen: dil_hint,
         }
     }
 
     pub fn matches(&self, spec: &InstructionSpec) -> bool {
-        *self == Self::of(spec)
+        self.matches_dil(spec, false)
+    }
+
+    pub fn matches_dil(&self, spec: &InstructionSpec, dil_hint: bool) -> bool {
+        *self == Self::of_dil(spec, dil_hint)
     }
 }
 
@@ -191,6 +205,7 @@ mod tests {
             mode: InstructionMode::Owner,
             preset_id: None,
             revision: 1,
+            dil_seen: false,
         }
     }
 

@@ -100,6 +100,7 @@ fn server_instructions_go_to_initialize_and_developer_instructions() {
         &owner,
         SERVER_INSTRUCTIONS,
         ChangeNote::None,
+        false,
     );
     assert!(dev.starts_with("Owner line."));
     assert!(dev.ends_with(SERVER_INSTRUCTIONS));

@@ -209,6 +209,8 @@ pub struct CodexAdapter {
     codex_home: Option<CodexHome>,
     /// Делегированная сессия: дом без конфига MCP владельца, без приложений и плагинов.
     isolate_mcp: bool,
+    /// Подсказка DIL положена этому разговору (обычный разговор владельца).
+    dil_hint: bool,
     /// `[execution].delegate_mcp_servers`: серверы владельца, разрешённые делегату.
     delegate_mcp: Vec<String>,
     /// Разрешённые серверы, оставленные в копии `config.toml` последнего запуска.
@@ -335,6 +337,7 @@ impl CodexAdapter {
             fork_at: false,
             ephemeral_thread: false,
             isolate_mcp: false,
+            dil_hint: false,
             delegate_mcp: Vec::new(),
             delegate_mcp_kept: Vec::new(),
             delegate_mcp_reported: Vec::new(),
@@ -1252,11 +1255,13 @@ impl CodexAdapter {
         // Эфемерный только боковой чат: нативная ветка живёт своим тредом и переживает
         // перезапуск.
         self.ephemeral_thread = spec.fork.as_ref().is_some_and(|fork| !fork.is_branch());
+        self.dil_hint = crate::adapter::dil_guidance::eligible(spec);
         let instructions = thread::compose_developer_instructions(
             &spec.instructions,
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
             thread::ChangeNote::None,
+            self.dil_hint,
         );
         let model = (!spec.model.is_empty()).then(|| spec.model.clone());
         // Боковой чат: эфемерный форк умирает вместе с процессом сервера, поэтому
@@ -1364,7 +1369,10 @@ impl CodexAdapter {
                     .observe_thread(&effective.approval_policy, &effective.sandbox);
             }
             // thread/start применил developerInstructions: тред видел их с начала.
-            self.record_seen(&effective.thread_id, Seen::of(&spec.instructions));
+            self.record_seen(
+                &effective.thread_id,
+                Seen::of_dil(&spec.instructions, self.dil_hint),
+            );
             (effective, false)
         };
         let mut translator = Translator::new(&effective.thread_id, &effective.model);
@@ -1503,6 +1511,7 @@ impl CodexAdapter {
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
             thread::change_note(&next),
+            self.dil_hint,
         );
         self.discard_server().await;
         let launch = ResumeLaunch {
@@ -1526,8 +1535,9 @@ impl CodexAdapter {
                 self.effort = effort;
                 // 0.172.0 применяет developerInstructions только на thread/start:
                 // новые инструкции доедут блоком в следующем ходе.
-                self.pending_instructions =
-                    Some(PendingInstructions::new(&dev).with_seen(Seen::of(&next)));
+                self.pending_instructions = Some(
+                    PendingInstructions::new(&dev).with_seen(Seen::of_dil(&next, self.dil_hint)),
+                );
                 self.instructions = next;
                 self.codex_home = new_home;
                 self.events.push_back(AdapterEvent::CliRestarted {
@@ -1648,6 +1658,7 @@ impl CodexAdapter {
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
             thread::ChangeNote::None,
+            self.dil_hint,
         );
         let launch = ResumeLaunch {
             mode,
@@ -1819,12 +1830,13 @@ impl CodexAdapter {
     /// Тред возобновляется или форкается, а `developerInstructions` на этих путях не
     /// применяются: если по записи тред видел другие инструкции, они доедут блоком в
     /// первом ходе. Нет записи (тред старше записей или создан вне canterlot) — блок
-    /// нужен только пресету: «Без инструкций» и «Как у владельца» тред и так видит.
+    /// нужен пресету и подсказке DIL: «Без инструкций» и «Как у владельца» тред и так
+    /// видит, а подсказку без записи мог не получить ни разу.
     fn queue_unseen_instructions(&mut self, thread_id: &str) {
         let seen = self.seen.as_ref().and_then(|store| store.read(thread_id));
         let stale = match seen {
-            Some(seen) => !seen.matches(&self.instructions),
-            None => self.instructions.mode == InstructionMode::Preset,
+            Some(seen) => !seen.matches_dil(&self.instructions, self.dil_hint),
+            None => self.instructions.mode == InstructionMode::Preset || self.dil_hint,
         };
         if !stale {
             return;
@@ -1842,9 +1854,12 @@ impl CodexAdapter {
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
             thread::change_note(&self.instructions),
+            self.dil_hint,
         );
-        self.pending_instructions =
-            Some(PendingInstructions::new(&dev).with_seen(Seen::of(&self.instructions)));
+        self.pending_instructions = Some(
+            PendingInstructions::new(&dev)
+                .with_seen(Seen::of_dil(&self.instructions, self.dil_hint)),
+        );
     }
 
     /// Запомнить, что тред видел эти инструкции. Эфемерный форк записей не оставляет;

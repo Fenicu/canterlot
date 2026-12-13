@@ -432,21 +432,21 @@ fn developer_instructions_by_mode() {
     };
     // Владелец: свой текст плюс блок; без текста — один блок.
     assert_eq!(
-        compose_developer_instructions(&owner_spec, &owner, "BLOCK", ChangeNote::None),
+        compose_developer_instructions(&owner_spec, &owner, "BLOCK", ChangeNote::None, false),
         "Отвечай кратко.\n\nBLOCK"
     );
     assert_eq!(
-        compose_developer_instructions(&owner_spec, &bare, "BLOCK", ChangeNote::None),
+        compose_developer_instructions(&owner_spec, &bare, "BLOCK", ChangeNote::None, false),
         "BLOCK"
     );
     // «Без инструкций»: пусто, перекрывает developer_instructions владельца.
     assert_eq!(
-        compose_developer_instructions(&clean_spec, &owner, "BLOCK", ChangeNote::None),
+        compose_developer_instructions(&clean_spec, &owner, "BLOCK", ChangeNote::None, false),
         ""
     );
     // Пресет: только его текст.
     assert_eq!(
-        compose_developer_instructions(&preset_spec, &owner, "BLOCK", ChangeNote::None),
+        compose_developer_instructions(&preset_spec, &owner, "BLOCK", ChangeNote::None, false),
         "текст"
     );
     // Примечание о смене — первой строкой.
@@ -458,14 +458,15 @@ fn developer_instructions_by_mode() {
             title: "T",
             revision: 3,
         },
+        false,
     );
     assert!(noted.starts_with("[canterlot]"), "{noted}");
     assert!(noted.contains("T") && noted.contains('3') && noted.ends_with("текст"));
     let to_clean =
-        compose_developer_instructions(&clean_spec, &owner, "BLOCK", ChangeNote::ToClean);
+        compose_developer_instructions(&clean_spec, &owner, "BLOCK", ChangeNote::ToClean, false);
     assert!(to_clean.starts_with("[canterlot]"), "{to_clean}");
     let to_owner =
-        compose_developer_instructions(&owner_spec, &owner, "BLOCK", ChangeNote::ToOwner);
+        compose_developer_instructions(&owner_spec, &owner, "BLOCK", ChangeNote::ToOwner, false);
     assert!(to_owner.starts_with("[canterlot]"), "{to_owner}");
 }
 

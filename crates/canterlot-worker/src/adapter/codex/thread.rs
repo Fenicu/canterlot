@@ -193,12 +193,15 @@ pub fn change_note(spec: &InstructionSpec) -> ChangeNote<'_> {
 
 /// Текст инструкций по режиму пресета: владелец хранит свой текст и блок сервера,
 /// «Без инструкций» — пусто (перекрывает owner developer_instructions из конфига),
-/// пресет — его текст. Примечание о смене идёт первой строкой.
+/// пресет — его текст. Примечание о смене идёт первой строкой. Подсказка DIL
+/// (`dil_hint`, только обычные разговоры владельца) дописывается один раз
+/// после собранного текста; пустой «Без инструкций» с подсказкой её и несёт.
 pub fn compose_developer_instructions(
     spec: &InstructionSpec,
     owner: &OwnerDefaults,
     server_block: &str,
     note: ChangeNote<'_>,
+    dil_hint: bool,
 ) -> String {
     // Текст пресета — данные сообщения: в логи и Debug не попадает.
     let mut body = match spec.mode {
@@ -225,7 +228,7 @@ pub fn compose_developer_instructions(
             body = format!("{prefix}\n{body}");
         }
     }
-    body
+    crate::adapter::dil_guidance::append_to(&body, dil_hint)
 }
 
 fn thread_policy(mode: PermissionMode) -> (Option<&'static str>, Option<&'static str>) {
