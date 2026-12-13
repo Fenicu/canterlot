@@ -19,7 +19,7 @@ use crate::{
     error::CtlError,
     fsx,
     identity::{check_identity, db_identity, db_identity_of},
-    install::Host,
+    install::{self, Host},
     layout::Layout,
     ops::{self, DbIdentity, OpKind, OpRecord, OpResult, Traffic},
     release::{self, ReleaseSource, Staged},
@@ -547,21 +547,56 @@ impl Job<'_> {
         CtlError::Ambiguous(rec)
     }
 
-    /// Сверка с прежним compose установщика: явное доверие оператора не заменяется
-    /// встроенными корнями. Читается только собственный файл установщика, а не
-    /// окружение процесса или чужие пути.
-    fn check_trust_transition(&self, target: &Version) -> Result<(), CtlError> {
-        if !render::installer_public_roots(target) {
-            return Ok(());
-        }
+    /// Прежний compose обязан быть точным рендером установленной версии: иначе явное
+    /// доверие оператора не отличить от нашего, и режим публичных корней не включается.
+    fn compose_before_window(&self, previous: &Version) -> Result<(), CtlError> {
         let path = self.layout.compose_dir().join("compose.yaml");
-        let text = fs::read_to_string(&path).map_err(|err| {
-            CtlError::Other(format!(
-                "tls_trust_evidence_unavailable: the installed compose {} cannot be read ({err}); the target {target} enables the installer's public roots and the previous trust cannot be checked, so nothing was stopped",
+        match install::compose_evidence(self.layout, &self.state, std::slice::from_ref(previous))? {
+            install::ComposeEvidence::Matches => Ok(()),
+            install::ComposeEvidence::Missing => Err(CtlError::Other(format!(
+                "tls_trust_evidence_unavailable: {} is missing, so the trust of the installed version {previous} cannot be checked before switching the hub to the installer's public roots; nothing was stopped",
                 path.display()
-            ))
-        })?;
-        render::check_public_roots_transition(&text, target)
+            ))),
+            install::ComposeEvidence::Altered => Err(CtlError::Other(format!(
+                "compose_trust_unverified: {} is not the file the installer rendered for the installed version {previous}; it was edited after install, so an explicit TLS trust override cannot be ruled out. Nothing was stopped: remove the edit and retry, or keep the private trust and stay on {previous}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Сверка файлов в уже открытом окне: расхождение не двигает операцию и не запускает
+    /// ни одной команды compose; запись остаётся незавершённой с ручными шагами.
+    fn window_evidence(&self, rec: &mut OpRecord, accepted: &[Version]) -> Result<(), CtlError> {
+        match install::compose_evidence(self.layout, &self.state, accepted)? {
+            install::ComposeEvidence::Matches => Ok(()),
+            install::ComposeEvidence::Missing | install::ComposeEvidence::Altered => {
+                Err(self.compose_ambiguous(rec, accepted))
+            }
+        }
+    }
+
+    fn compose_ambiguous(&self, rec: &mut OpRecord, accepted: &[Version]) -> CtlError {
+        let path = self.layout.compose_dir().join("compose.yaml");
+        let wanted: Vec<String> = accepted.iter().map(|version| version.to_string()).collect();
+        let dump = rec
+            .dump
+            .as_ref()
+            .map(|dump| dump.display().to_string())
+            .unwrap_or_else(|| "none taken yet".into());
+        self.ambiguous(
+            rec,
+            vec![
+                format!(
+                    "compose_trust_unverified: {} is not the installer's render of {}; the operation is not advanced and no compose command was run",
+                    path.display(),
+                    wanted.join(" or ")
+                ),
+                format!(
+                    "Maintenance, the running hub, the database and the pre-update dump ({dump}) are left as they are."
+                ),
+                "Restore the installer's render and run `canterlot update` again to continue from this phase; keep an intended private trust only by finishing the window by hand (docs/deploy/release-archives.md)".into(),
+            ],
+        )
     }
 
     /// Записывает ручную проверку в запись (она остаётся незавершённой) и отказывает.
@@ -673,9 +708,11 @@ impl Job<'_> {
 
     async fn prepare_inner(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let target = self.target(rec)?;
-        // Переход на встроенные публичные корни проверяется до первой записи: явное
-        // доверие оператора в прежнем compose не должно исчезнуть с перерисовкой.
-        self.check_trust_transition(&target)?;
+        // Переход на встроенные публичные корни проверяется до первой записи: прежний
+        // compose обязан быть точным рендером установленной версии.
+        if render::installer_public_roots(&target) {
+            self.compose_before_window(&self.previous(rec)?)?;
+        }
         let assets = release::asset_names(&target);
         let names = [
             assets.hub.as_str(),
@@ -872,6 +909,13 @@ impl Job<'_> {
     // ---- fence, dump, unfence --------------------------------------------------------
 
     async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let target = self.target(rec)?;
+        // Повторная сверка до обслуживания и остановки: файл мог измениться после
+        // подготовки, а на продолжении окна записанная фаза уже указывает сюда.
+        if render::installer_public_roots(&target) {
+            let previous = self.previous(rec)?;
+            self.window_evidence(rec, std::slice::from_ref(&previous))?;
+        }
         let result = async {
             web::set_maintenance(self.layout)?;
             self.stop_hub().await
@@ -951,13 +995,12 @@ impl Job<'_> {
 
     async fn candidate(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let target = self.target(rec)?;
-        // Окно открыто, но прежний compose ещё не переписан: правка доверия после
-        // подготовки не должна исчезнуть. Возврат идёт тем же путём, что и сбой до
-        // кандидата: прежний выпуск снова работает, обслуживание снимается.
-        if let Err(err) = self.check_trust_transition(&target) {
-            rec.details.reason = Some(format!("candidate refused: {err}"));
-            self.advance(rec, "unfence")?;
-            return Ok(());
+        // Кандидат уже мог поднять контейнер и применить миграции: правка compose здесь
+        // не ведёт ни в прежний выпуск, ни в восстановление базы, а остаётся на ручную
+        // проверку. Принимаются ровно два состояния: до записи цели и после неё.
+        if render::installer_public_roots(&target) {
+            let previous = self.previous(rec)?;
+            self.window_evidence(rec, &[previous, target.clone()])?;
         }
         match &rec.dump {
             Some(dump) if dump.is_file() => {}
@@ -1286,6 +1329,9 @@ impl Job<'_> {
     async fn admit(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let target = self.target(rec)?;
         let previous = self.previous(rec)?;
+        if render::installer_public_roots(&target) {
+            self.window_evidence(rec, std::slice::from_ref(&target))?;
+        }
         let result = async {
             let hub_parent = self.layout.root.join("opt/canterlot/hub");
             fsx::replace_symlink(

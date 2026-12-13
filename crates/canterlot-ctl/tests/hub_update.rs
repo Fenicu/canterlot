@@ -738,10 +738,18 @@ async fn an_edit_after_the_candidate_started_is_ambiguous() {
     );
     assert_eq!(fx.world().hub.as_deref(), Some("1.76.0"));
     assert!(
-        fx.world().migrations["canterlot"]
+        fx.events()
             .iter()
-            .any(|row| row.starts_with("3 "))
+            .any(|event| event == "up hub 1.76.0 fenced"),
+        "the candidate container was started: {:#?}",
+        fx.events()
     );
+    // Кандидат мог применить миграции: продолжение обязано их сохранить.
+    fx.world()
+        .migrations
+        .get_mut("canterlot")
+        .unwrap()
+        .push("3 cc 1".into());
     let compose = fx.layout.compose_dir().join("compose.yaml");
     let text = fs::read_to_string(&compose).unwrap();
     let edited = text.replace("      CANTERLOT_INSTALLER_TLS_ROOTS: \"public-v1\"\n", "");
@@ -784,6 +792,11 @@ async fn a_compose_missing_after_the_candidate_started_is_ambiguous() {
         })
         .await
     );
+    fx.world()
+        .migrations
+        .get_mut("canterlot")
+        .unwrap()
+        .push("3 cc 1".into());
     let compose = fx.layout.compose_dir().join("compose.yaml");
     fs::remove_file(&compose).unwrap();
 
@@ -794,6 +807,12 @@ async fn a_compose_missing_after_the_candidate_started_is_ambiguous() {
     assert_eq!(rec.phase, "candidate");
     assert!(web::maintenance_flag(&fx.layout).exists());
     assert_eq!(fx.world().hub.as_deref(), Some("1.76.0"));
+    assert!(
+        fx.world().migrations["canterlot"]
+            .iter()
+            .any(|row| row.starts_with("3 ")),
+        "the migrated database is neither restored nor swapped"
+    );
     assert_eq!(fx.count("up hub 1.2.3"), 0);
     assert!(!compose.exists(), "a missing file is not recreated");
 }

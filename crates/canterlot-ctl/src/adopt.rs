@@ -890,27 +890,34 @@ impl Job<'_> {
             .ok_or_else(|| CtlError::Other("adopt record without a target version".into()))
     }
 
-    /// Явное доверие в прежнем compose установщика нельзя заменить встроенными
-    /// публичными корнями молча. Читается только собственный файл установщика;
-    /// отсутствие файла — не потеря. Доверие нативной установки здесь не проверяется:
-    /// его настройки в ctl не видны.
-    fn refuse_public_roots_transition(&self, rec: &OpRecord) -> Result<(), CtlError> {
+    /// Compose установщика обязан быть точным рендером цели: чужое доверие в нём не
+    /// отличить от нашего, поэтому такой файл не переписывается. Состояние берётся с
+    /// диска — подготовка сохраняет именно его.
+    fn compose_evidence(&self, rec: &OpRecord) -> Result<install::ComposeEvidence, CtlError> {
         let target = self.target(rec)?;
         if !render::installer_public_roots(&target) {
-            return Ok(());
+            return Ok(install::ComposeEvidence::Matches);
         }
-        let path = self.layout.compose_dir().join("compose.yaml");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(CtlError::Other(format!(
-                    "tls_trust_evidence_unavailable: {} cannot be read ({err}); the target {target} enables the installer's public roots and the previous trust cannot be checked",
-                    path.display()
-                )));
-            }
-        };
-        render::check_public_roots_transition(&text, &target)
+        let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
+        install::compose_evidence(self.layout, &state, std::slice::from_ref(&target))
+    }
+
+    fn compose_ambiguous(&self, rec: &mut OpRecord) -> CtlError {
+        let target = self
+            .target(rec)
+            .map(|target| target.to_string())
+            .unwrap_or_else(|_| "?".into());
+        self.ambiguous(
+            rec,
+            vec![
+                format!(
+                    "compose_trust_unverified: {} is not the installer's render of {target}; the window is not advanced and no compose command was run",
+                    self.layout.compose_dir().join("compose.yaml").display()
+                ),
+                "The maintenance flag, the fence drop-in, the native units and the database are left as they are.".into(),
+                "Restore the installer's file (remove the edit), or keep the intended trust and finish by hand; `sudo canterlot adopt status` prints the next steps.".into(),
+            ],
+        )
     }
 
     fn window_started(&self, rec: &OpRecord) -> bool {
@@ -2678,12 +2685,26 @@ impl Job<'_> {
     }
 
     async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
-        // Явное доверие в прежнем compose не заменяется молча: отказ до обслуживания
-        // и остановки нативного хаба, возврат — тем же путём, что и сбой окна.
-        if let Err(err) = self.refuse_public_roots_transition(rec) {
-            self.to_native(rec, format!("the switch was refused: {err}"))
-                .await?;
-            return Err(err);
+        // Файл подготовки сверяется до обслуживания и остановки нативного хаба. После
+        // прерванного окна его правка — ручная неоднозначность без переписывания и без
+        // `to_native`: возврат через него удалил бы или заменил файл оператора.
+        if render::installer_public_roots(&self.target(rec)?) {
+            match self.compose_evidence(rec)? {
+                install::ComposeEvidence::Matches => {}
+                install::ComposeEvidence::Missing | install::ComposeEvidence::Altered => {
+                    if rec.traffic == Traffic::Fenced || web::maintenance_flag(self.layout).exists()
+                    {
+                        return Err(self.compose_ambiguous(rec));
+                    }
+                    let err = CtlError::Other(format!(
+                        "compose_trust_unverified: {} is not the render of the target {}; the switch does not start and nothing native was touched. Check it and move it aside by hand, then retry",
+                        self.layout.compose_dir().join("compose.yaml").display(),
+                        self.target(rec)?
+                    ));
+                    self.fail_before_change(rec, err.to_string())?;
+                    return Err(err);
+                }
+            }
         }
         let source = self.source_identity(rec)?;
         // Источник ключа перечитывается прямо перед окном. Изменение или пропажа —
@@ -3455,37 +3476,46 @@ impl Job<'_> {
         match self.prepare_inner(rec).await {
             Ok(()) => self.advance(rec, "fence"),
             Err(err) => {
-                if let Err(cleanup) = self.retire_cloud_key(rec) {
-                    rec.details.warnings.push(format!(
-                        "cloud key cleanup after a failed prepare: {cleanup}"
-                    ));
-                }
-                if let Err(cleanup) = self.retire_notify_token(rec) {
-                    rec.details.warnings.push(format!(
-                        "notify token cleanup after a failed prepare: {cleanup}"
-                    ));
-                }
-                if let Err(cleanup) = self.retire_model_benchmarks_key(rec) {
-                    rec.details.warnings.push(format!(
-                        "model benchmarks key cleanup after a failed prepare: {cleanup}"
-                    ));
-                }
-                self.finish(
-                    rec,
-                    OpResult::FailedBeforeChange {
-                        reason: err.to_string(),
-                    },
-                )?;
+                self.fail_before_change(rec, err.to_string())?;
                 Err(err)
             }
         }
     }
 
+    /// Отказ до окна: убирает только собственные подготовленные копии секретов и
+    /// закрывает запись, не возвращаясь через `to_native`.
+    fn fail_before_change(&self, rec: &mut OpRecord, reason: String) -> Result<(), CtlError> {
+        if let Err(cleanup) = self.retire_cloud_key(rec) {
+            rec.details.warnings.push(format!(
+                "cloud key cleanup after a failed prepare: {cleanup}"
+            ));
+        }
+        if let Err(cleanup) = self.retire_notify_token(rec) {
+            rec.details.warnings.push(format!(
+                "notify token cleanup after a failed prepare: {cleanup}"
+            ));
+        }
+        if let Err(cleanup) = self.retire_model_benchmarks_key(rec) {
+            rec.details.warnings.push(format!(
+                "model benchmarks key cleanup after a failed prepare: {cleanup}"
+            ));
+        }
+        self.finish(rec, OpResult::FailedBeforeChange { reason })
+    }
+
     async fn prepare_inner(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         self.check_explicit_release_args(rec)?;
         // Прежний compose установщика — единственное доказательство его доверия,
-        // доступное ctl. Проверка идёт до первой записи установщика.
-        self.refuse_public_roots_transition(rec)?;
+        // доступное ctl. Чужой файл не переписывается: проверка идёт до первой записи.
+        if render::installer_public_roots(&self.target(rec)?)
+            && self.compose_evidence(rec)? == install::ComposeEvidence::Altered
+        {
+            return Err(CtlError::Other(format!(
+                "compose_trust_unverified: {} is not the render of the target {}; it is left untouched and nothing native was changed. Check it and move it aside by hand, then retry",
+                self.layout.compose_dir().join("compose.yaml").display(),
+                self.target(rec)?
+            )));
+        }
         let native = self.require_native(rec)?;
         // 1. Отпечаток нативных настроек фиксируется до первой записи.
         let fingerprint = native.fingerprint();

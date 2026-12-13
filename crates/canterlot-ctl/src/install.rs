@@ -551,6 +551,69 @@ struct HubFiles {
     ca_pem: String,
 }
 
+/// Что показывает compose на диске против точных рендеров установщика.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ComposeEvidence {
+    /// Файлов установщика ещё нет: терять нечего.
+    Missing,
+    /// Байты совпадают с известным рендером базы и файлом ограждения.
+    Matches,
+    /// Файл есть, но установщик его таким не писал.
+    Altered,
+}
+
+/// Предел чтения compose: файл установщика — килобайты, чужой гигант не читается.
+const COMPOSE_LIMIT: u64 = 1024 * 1024;
+
+/// Сверяет файлы compose с побайтными рендерами установщика. Разбора YAML нет: любой
+/// байт, которого установщик не писал (текст, отступы, лишнее монтирование), — расхождение.
+pub(crate) fn compose_evidence(
+    layout: &Layout,
+    state: &InstallState,
+    accepted: &[Version],
+) -> Result<ComposeEvidence, CtlError> {
+    let dir = layout.compose_dir();
+    let Some(base) = read_compose(&dir.join("compose.yaml"))? else {
+        return Ok(ComposeEvidence::Missing);
+    };
+    if !accepted
+        .iter()
+        .any(|version| render::render_compose(state, version).as_bytes() == base.as_slice())
+    {
+        return Ok(ComposeEvidence::Altered);
+    }
+    let fenced = render::render_compose_fenced();
+    if read_compose(&dir.join("compose.fenced.yaml"))?.as_deref() != Some(fenced.as_bytes()) {
+        return Ok(ComposeEvidence::Altered);
+    }
+    Ok(ComposeEvidence::Matches)
+}
+
+fn read_compose(path: &Path) -> Result<Option<Vec<u8>>, CtlError> {
+    match fsx::read_regular_bounded(path, COMPOSE_LIMIT) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CtlError::Other(format!(
+            "compose_unreadable: {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Версия, чей рендер мог остаться в compose: последняя завершённая операция, которая
+/// файл писала. Нужна повторной установке после `uninstall` без `--purge`.
+fn last_render_version(layout: &Layout) -> Option<Version> {
+    ops::all(&layout.ops_dir())
+        .ok()?
+        .into_iter()
+        .rev()
+        .find(|rec| {
+            rec.result == Some(OpResult::Done)
+                && matches!(rec.kind, OpKind::Install | OpKind::Update | OpKind::Adopt)
+        })
+        .and_then(|rec| rec.target)
+}
+
 fn write_hub_files(
     layout: &Layout,
     state: &mut InstallState,
@@ -560,6 +623,21 @@ fn write_hub_files(
     owners: &mut Owners,
 ) -> Result<HubFiles, CtlError> {
     let root = &layout.root;
+    // Оставшийся от прежней установки compose не перезаписывается, если не совпадает
+    // с точным рендером: явное доверие в нём не должно исчезнуть молча.
+    if render::installer_public_roots(version) {
+        let mut accepted = vec![version.clone()];
+        accepted.extend(last_render_version(layout));
+        match compose_evidence(layout, state, &accepted)? {
+            ComposeEvidence::Missing | ComposeEvidence::Matches => {}
+            ComposeEvidence::Altered => {
+                return Err(CtlError::Other(format!(
+                    "compose_trust_unverified: {} exists but is not a file the installer rendered for {version} or the previous installation; it is left untouched and the install does not start. Check it and move it aside by hand, then run the install again",
+                    layout.compose_dir().join("compose.yaml").display()
+                )));
+            }
+        }
+    }
     let assets = release::asset_names(version);
     for (dir, mode) in [
         (root.join("etc/canterlot"), 0o755),
