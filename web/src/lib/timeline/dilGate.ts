@@ -9,6 +9,7 @@ const DIL_HARNESSES = new Set(["claude_code", "codex", "opencode", "pi"]);
 export interface DilChatDetail {
   readonly parent_id?: unknown;
   readonly side_of?: unknown;
+  readonly spawn_depth?: unknown;
   readonly harness?: { readonly id?: unknown } | null;
 }
 
@@ -17,7 +18,9 @@ export interface DilChatDetail {
  * Снимок без подтверждённого поддерживаемого харнесса карточкам не доверяется.
  */
 export function dilChatContext(detail: DilChatDetail | null | undefined, blocked: boolean): boolean {
+  // Положительная глубина остаётся у осиротевшего делегата после обнуления родителя.
   if (blocked || !detail || detail.parent_id || detail.side_of) return false;
+  if (typeof detail.spawn_depth === "number" && detail.spawn_depth > 0) return false;
   const id = detail.harness?.id;
   return typeof id === "string" && DIL_HARNESSES.has(id);
 }
