@@ -375,19 +375,21 @@ mod tests {
     }
 
     fn page_body(data: &[Value], next: Option<&str>) -> String {
-        match next {
-            Some(next) => json!({"data": data, "cursor": {"next": next}}).to_string(),
-            None => json!({"data": data}).to_string(),
+        if data.is_empty() {
+            // Терминатор по протоколу 2.4.6: пустая страница и оба значения null.
+            json!({"data": [], "cursor": {"previous": null, "next": null}}).to_string()
+        } else {
+            let next = next.expect("nonempty page must carry next");
+            json!({"data": data, "cursor": {"previous": "opaque-previous", "next": next}})
+                .to_string()
         }
     }
 
-    /// Страницы сверху вниз; после полной последней страницы — пустая завершающая.
+    /// Страницы сверху вниз и обязательная завершающая пустая страница.
     fn desc_scripts(records: &[Value], size: usize, cursors: &[&str]) -> Vec<Script> {
         let wire: Vec<Value> = records.iter().rev().cloned().collect();
         let mut chunks: Vec<Vec<Value>> = wire.chunks(size).map(<[Value]>::to_vec).collect();
-        if chunks.is_empty() || chunks.last().is_some_and(|chunk| chunk.len() == size) {
-            chunks.push(Vec::new());
-        }
+        chunks.push(Vec::new());
         assert_eq!(chunks.len(), cursors.len() + 1);
         chunks
             .iter()
@@ -431,7 +433,13 @@ mod tests {
     #[tokio::test]
     async fn desc_pages_beyond_second_idle_with_escaped_cursors_resolve_exact_cut_and_child() {
         let records = three_turns(PARENT);
-        let cursors = ["cu rsor+0/=&?#%one", "cursor-1:~", "cursor-2", "cursor-3"];
+        let cursors = [
+            "cu rsor+0/=&?#%one",
+            "cursor-1:~",
+            "cursor-2",
+            "cursor-3",
+            "cursor-4",
+        ];
         let mock = start_mock(desc_scripts(&records, 2, &cursors)).await;
         // Детская копия пишется вторым сервером ниже; здесь только родитель.
         let http = Http::new(mock.base.clone(), "password".into())
@@ -453,7 +461,7 @@ mod tests {
 
         let requests = mock.requests();
         mock.stop();
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 6);
         for request in &requests {
             assert!(
                 request.starts_with("GET /api/session/ses_parent/message?"),
@@ -495,7 +503,7 @@ mod tests {
             record["id"] = json!(format!("child-{index}"));
             record["sessionID"] = json!(CHILD);
         }
-        let child_mock = start_mock(desc_scripts(&child_records, 100, &[])).await;
+        let child_mock = start_mock(desc_scripts(&child_records, 100, &["c0"])).await;
         let child_http = Http::new(child_mock.base.clone(), "password".into())
             .await
             .unwrap();
@@ -522,8 +530,8 @@ mod tests {
     #[tokio::test]
     async fn stable_read_succeeds_on_identical_scans_and_rejects_changed_second_scan() {
         let records = three_turns(PARENT);
-        let mut scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3"]);
-        scripts.extend(desc_scripts(&records, 2, &["c0", "c1", "c2", "c3"]));
+        let mut scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3", "c4"]);
+        scripts.extend(desc_scripts(&records, 2, &["c0", "c1", "c2", "c3", "c4"]));
         let mock = start_mock(scripts).await;
         let http = Http::new(mock.base.clone(), "password".into())
             .await
@@ -538,13 +546,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(history.records().len(), 9);
-        assert_eq!(mock.requests().len(), 10);
+        assert_eq!(mock.requests().len(), 12);
         mock.stop();
 
         let mut changed = records.clone();
         changed[1]["content"][0]["text"] = json!("changed answer");
-        let mut scripts = desc_scripts(&records, 100, &[]);
-        scripts.extend(desc_scripts(&changed, 100, &[]));
+        let mut scripts = desc_scripts(&records, 100, &["c0"]);
+        scripts.extend(desc_scripts(&changed, 100, &["c0"]));
         let mock = start_mock(scripts).await;
         let http = Http::new(mock.base.clone(), "password".into())
             .await
@@ -588,8 +596,12 @@ mod tests {
         assert_eq!(mock.requests().len(), 2);
         mock.stop();
 
-        // Полная страница без курсора: конец не доказан, частичная история не принимается.
-        let terminal = page_body(&wire[..2], None);
+        // Полная страница без next: конец не доказан, частичная история не принимается.
+        let terminal = json!({
+            "data": wire[..2].to_vec(),
+            "cursor": {"previous": "opaque-previous"},
+        })
+        .to_string();
         let mock = start_mock(vec![Script::Reply(terminal)]).await;
         let http = Http::new(mock.base.clone(), "password".into())
             .await
@@ -684,7 +696,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_and_truncated_bodies_fail_without_partial_history() {
         let records = three_turns(PARENT);
-        let scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3"]);
+        let scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3", "c4"]);
         let mock = start_mock(scripts).await;
         let http = Http::new(mock.base.clone(), "password".into())
             .await
@@ -728,7 +740,7 @@ mod tests {
     #[tokio::test]
     async fn max_pages_one_never_dispatches_second_page() {
         let records = three_turns(PARENT);
-        let scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3"]);
+        let scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3", "c4"]);
         let mock = start_mock(scripts).await;
         let http = Http::new(mock.base.clone(), "password".into())
             .await
@@ -819,7 +831,7 @@ mod tests {
 
     #[tokio::test]
     async fn strict_json_rejects_unpaired_surrogate_but_tail_decode_repairs_it() {
-        let valid = page_body(&three_turns(PARENT), None);
+        let valid = page_body(&three_turns(PARENT), Some("c0"));
         let broken = valid.replacen("\"same text\"", "\"bad \\ud83d text\"", 1);
         assert_ne!(broken, valid);
         // Обычный путь хвоста по-прежнему ремонтирует суррогат; доказательство — нет.
@@ -846,7 +858,7 @@ mod tests {
 
     #[tokio::test]
     async fn redirect_partial_and_content_range_never_prove_history() {
-        let valid = page_body(&three_turns(PARENT), None);
+        let valid = page_body(&three_turns(PARENT), Some("c0"));
         let cases: Vec<(Script, u16)> = vec![
             (
                 Script::Status(
@@ -922,16 +934,21 @@ mod tests {
             .unwrap()
             .iter()
             .map(|(name, scan)| {
-                assert_eq!(scan["order"].as_str(), Some("desc"), "{name}");
-                let pages = scan["pages"]
-                    .as_array()
+                assert_eq!(
+                    scan.get("order").and_then(Value::as_str),
+                    Some("desc"),
+                    "{name}"
+                );
+                let pages = scan
+                    .get("pages")
+                    .and_then(Value::as_array)
                     .unwrap()
                     .iter()
                     .map(Value::to_string)
                     .collect();
                 Scan {
                     name: name.clone(),
-                    limit: scan["limit"].as_u64().unwrap() as usize,
+                    limit: scan.get("limit").and_then(Value::as_u64).unwrap() as usize,
                     pages,
                 }
             })
@@ -1127,11 +1144,11 @@ mod tests {
             verified.mapping,
             vec![
                 (
-                    "msg_01900000221070008000000000000001".into(),
-                    "msg_synth0010".into()
+                    "msg_01900000221070008000000000000001".to_owned(),
+                    "msg_synth0010".to_owned()
                 ),
-                ("msg_synth0002".into(), "msg_synth0011".into()),
-                ("msg_synth0003".into(), "msg_synth0012".into()),
+                ("msg_synth0002".to_owned(), "msg_synth0011".to_owned()),
+                ("msg_synth0003".to_owned(), "msg_synth0012".to_owned()),
             ]
         );
     }
