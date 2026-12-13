@@ -81,7 +81,25 @@ impl Bench {
         Self::with_root(root, &path, flags)
     }
 
+    /// Сценарий с коротким сроком адаптера: ответ двойника можно удержать
+    /// дольше срока, не дожидаясь производственного таймера.
+    fn scripted_with_deadline(script: &str, flags: &[&str], deadline: Duration) -> Self {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("script.jsonl");
+        fs::write(&path, script).unwrap();
+        Self::with_root_deadline(root, &path, flags, deadline)
+    }
+
     fn with_root(root: TempDir, script: &Path, flags: &[&str]) -> Self {
+        Self::with_root_deadline(root, script, flags, Duration::from_secs(10))
+    }
+
+    fn with_root_deadline(
+        root: TempDir,
+        script: &Path,
+        flags: &[&str],
+        deadline: Duration,
+    ) -> Self {
         let data = root.path().join("data");
         let exec = data.join("executions/one");
         let work = root.path().join("work");
@@ -118,7 +136,7 @@ impl Bench {
             node: Some(wrapper),
             ..PiConfig::default()
         };
-        let adapter = PiAdapter::new(cfg.clone(), exec.clone(), Duration::from_secs(10))
+        let adapter = PiAdapter::new(cfg.clone(), exec.clone(), deadline)
             .with_ready_wait(WAIT)
             .with_data_dir(data.clone())
             .with_env(vec![("HOME".into(), home.clone().into_os_string())]);
@@ -2848,6 +2866,348 @@ async fn image_in_a_tool_result_becomes_media() {
             ..
         }) if data == "aW1hZ2U="
     ));
+    bench.close().await;
+}
+
+/// Дождаться метки двойника удержанного кадра `prompt`, не теряя готовые события.
+async fn await_prompt_requested(bench: &mut Bench, requested: &Path, seen: &mut Vec<AdapterEvent>) {
+    let mut attempts = 0;
+    while !requested.exists() {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            seen.push(event);
+        }
+        attempts += 1;
+        assert!(
+            attempts < 100_000,
+            "the fake never held the prompt response"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+fn positions<F: Fn(&AdapterEvent) -> bool>(events: &[AdapterEvent], f: F) -> Vec<usize> {
+    events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| f(event).then_some(index))
+        .collect()
+}
+
+fn accepted_positions(events: &[AdapterEvent], command: Uuid) -> Vec<usize> {
+    positions(
+        events,
+        |event| matches!(event, AdapterEvent::InputAccepted { command_id } if *command_id == command),
+    )
+}
+
+fn finished_positions(events: &[AdapterEvent]) -> Vec<usize> {
+    positions(events, |event| {
+        matches!(event, AdapterEvent::RunFinished { .. })
+    })
+}
+
+/// Запоздалое подтверждение `started` после срока: приём доказан ровно один
+/// раз и раньше конца хода, ввод не отправляется повторно, следующий ход с тем
+/// же текстом не путается с первым.
+#[tokio::test]
+async fn late_started_response_after_timeout_proves_acceptance_once() {
+    let started = json!({"type": "response", "command": "prompt", "success": true,
+                         "data": {"disposition": "started"}});
+    let outputs = vec![
+        started.clone(),
+        json!({"type": "agent_start"}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ];
+    let script = prompt_script(&[
+        (
+            json!({"type": "prompt", "message": "Say hi"}),
+            outputs.clone(),
+        ),
+        (json!({"type": "prompt", "message": "Say hi"}), outputs),
+    ]);
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::scripted_with_deadline(
+        &script,
+        &["--prompt-gate", gate.as_str()],
+        Duration::from_secs(2),
+    );
+    bench.start_ok().await;
+    let input = bench.input("Say hi");
+    let command_id = input.command_id;
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Undetermined
+    ));
+    let mut seen = Vec::new();
+    await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
+    fs::write(hold.path().join("prompt-release"), b"").unwrap();
+    let (end, events) = bench.until_finished().await;
+    seen.extend(events);
+    assert_eq!(end, RunEnd::Completed);
+    let accepted = accepted_positions(&seen, command_id);
+    let finished = finished_positions(&seen);
+    assert_eq!(accepted.len(), 1, "{seen:?}");
+    assert_eq!(finished.len(), 1, "{seen:?}");
+    assert!(
+        accepted[0] < finished[0],
+        "acceptance must precede the run end: {seen:?}"
+    );
+    bench.expect_awaiting_input().await;
+    let proof = format!("c_{command_id}_1");
+    let sent: Vec<_> = bench
+        .requests()
+        .into_iter()
+        .filter(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("prompt")
+                && frame.get("id").and_then(Value::as_str) == Some(proof.as_str())
+        })
+        .collect();
+    assert_eq!(sent.len(), 1, "the prompt must be transmitted exactly once");
+    // Следующий ход с тем же текстом идёт обычным путём и не наследует приём.
+    let second = bench.input("Say hi");
+    let second_id = second.command_id;
+    assert!(matches!(
+        bench.transmit(&second).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == second_id
+        )),
+        "{events:?}"
+    );
+    assert!(
+        accepted_positions(&events, command_id).is_empty(),
+        "{events:?}"
+    );
+    bench.expect_awaiting_input().await;
+    bench.close().await;
+}
+
+/// Запоздалое `handled` с ошибкой команды до срока: явный отказ той же команды
+/// виден только в диагностике, ход закрывается отказом ровно один раз.
+#[tokio::test]
+async fn late_handled_with_command_error_before_timeout_fails_once() {
+    let error = command_error_frame(
+        "command:boom",
+        "command",
+        json!("BOOM_SYNTHETIC_125 secret-arg-125"),
+    );
+    let script = prompt_script(&[(
+        json!({"type": "prompt", "message": "/boom secret-arg-125"}),
+        vec![error, handled_response()],
+    )]);
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::scripted_with_deadline(
+        &script,
+        &["--prompt-gate", gate.as_str()],
+        Duration::from_secs(2),
+    );
+    bench.start_ok().await;
+    let input = bench.input("/boom secret-arg-125");
+    let command_id = input.command_id;
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Undetermined
+    ));
+    let mut seen = Vec::new();
+    await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
+    fs::write(hold.path().join("prompt-release"), b"").unwrap();
+    let (end, events) = bench.until_finished().await;
+    seen.extend(events);
+    assert_eq!(end, RunEnd::Failed);
+    let accepted = accepted_positions(&seen, command_id);
+    let finished = finished_positions(&seen);
+    assert_eq!(accepted.len(), 1, "{seen:?}");
+    assert_eq!(finished.len(), 1, "{seen:?}");
+    assert!(accepted[0] < finished[0], "{seen:?}");
+    bench.expect_awaiting_input().await;
+    // Диагностика кадра ошибки сохраняется, но её текст наружу не уходит.
+    let mut attempts = 0;
+    loop {
+        if seen.iter().any(|event| {
+            matches!(event, AdapterEvent::Diagnostic { kind, .. } if *kind == "extension_error")
+        }) {
+            break;
+        }
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            seen.push(event);
+        } else {
+            attempts += 1;
+            assert!(
+                attempts < 100_000,
+                "the extension_error diagnostic was lost: {seen:?}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(
+        !format!("{seen:?}").contains("BOOM_SYNTHETIC_125"),
+        "{seen:?}"
+    );
+    bench.close().await;
+}
+
+/// Запоздалое `handled` с ошибкой команды после срока: кадр ошибки приходит
+/// раньше запоздалого ответа и так же закрывает ход отказом.
+#[tokio::test]
+async fn late_handled_with_command_error_after_timeout_fails_once() {
+    let error = command_error_frame(
+        "command:boom",
+        "command",
+        json!("BOOM_SYNTHETIC_125 secret-arg-125"),
+    );
+    let script = prompt_script(&[(
+        json!({"type": "prompt", "message": "/boom secret-arg-125"}),
+        vec![error, handled_response()],
+    )]);
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::scripted_with_deadline(
+        &script,
+        &["--prompt-gate-all", gate.as_str()],
+        Duration::from_secs(2),
+    );
+    bench.start_ok().await;
+    let input = bench.input("/boom secret-arg-125");
+    let command_id = input.command_id;
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Undetermined
+    ));
+    let mut seen = Vec::new();
+    await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
+    fs::write(hold.path().join("prompt-release"), b"").unwrap();
+    let (end, events) = bench.until_finished().await;
+    seen.extend(events);
+    assert_eq!(end, RunEnd::Failed);
+    let accepted = accepted_positions(&seen, command_id);
+    let finished = finished_positions(&seen);
+    assert_eq!(accepted.len(), 1, "{seen:?}");
+    assert_eq!(finished.len(), 1, "{seen:?}");
+    assert!(accepted[0] < finished[0], "{seen:?}");
+    bench.expect_awaiting_input().await;
+    bench.close().await;
+}
+
+/// Запоздалый явный отказ по тому же id ничего не доказывает: следующий за ним
+/// успех по тому же id не воскрешает приём, а следующий ввод идёт чисто.
+#[tokio::test]
+async fn late_refusal_after_timeout_poisons_the_proof() {
+    let refused = json!({"type": "response", "command": "prompt", "success": false,
+                         "error": "late refusal"});
+    let started = json!({"type": "response", "command": "prompt", "success": true,
+                         "data": {"disposition": "started"}});
+    let script = prompt_script(&[
+        (
+            json!({"type": "prompt", "message": "Say hi"}),
+            vec![
+                refused,
+                started.clone(),
+                json!({"type": "agent_start"}),
+                json!({"type": "agent_settled", "aborted": false}),
+            ],
+        ),
+        (
+            json!({"type": "prompt", "message": "again"}),
+            vec![
+                started,
+                json!({"type": "agent_start"}),
+                json!({"type": "agent_settled", "aborted": false}),
+            ],
+        ),
+    ]);
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::scripted_with_deadline(
+        &script,
+        &["--prompt-gate", gate.as_str()],
+        Duration::from_secs(2),
+    );
+    bench.start_ok().await;
+    let input = bench.input("Say hi");
+    let command_id = input.command_id;
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Undetermined
+    ));
+    let mut seen = Vec::new();
+    await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
+    fs::write(hold.path().join("prompt-release"), b"").unwrap();
+    let (_, events) = bench.until_finished().await;
+    seen.extend(events);
+    assert!(
+        accepted_positions(&seen, command_id).is_empty(),
+        "a late refusal must not prove acceptance: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|event| matches!(
+            event,
+            AdapterEvent::InputRejected { command_id: rejected } if *rejected == command_id
+        )),
+        "a late refusal must not silently resolve the pause: {seen:?}"
+    );
+    bench.expect_awaiting_input().await;
+    let second = bench.input("again");
+    let second_id = second.command_id;
+    assert!(matches!(
+        bench.transmit(&second).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == second_id
+    )));
+    bench.expect_awaiting_input().await;
+    bench.close().await;
+}
+
+/// Ответ, пришедший после конца хода, приём не воскрешает и ход не переоткрывает.
+#[tokio::test]
+async fn late_response_after_the_turn_finished_is_ignored() {
+    let started = json!({"type": "response", "command": "prompt", "success": true,
+                         "data": {"disposition": "started"}});
+    let script = prompt_script(&[(
+        json!({"type": "prompt", "message": "Say hi"}),
+        vec![
+            started,
+            json!({"type": "agent_start"}),
+            json!({"type": "agent_settled", "aborted": false}),
+        ],
+    )]);
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::scripted_with_deadline(
+        &script,
+        &["--prompt-response-late", gate.as_str()],
+        Duration::from_secs(2),
+    );
+    bench.start_ok().await;
+    let input = bench.input("Say hi");
+    let command_id = input.command_id;
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Undetermined
+    ));
+    let mut seen = Vec::new();
+    await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
+    fs::write(hold.path().join("prompt-release"), b"").unwrap();
+    let (end, events) = bench.until_finished().await;
+    seen.extend(events);
+    assert_eq!(end, RunEnd::Completed);
+    assert_eq!(finished_positions(&seen).len(), 1, "{seen:?}");
+    assert!(
+        accepted_positions(&seen, command_id).is_empty(),
+        "a proof after the turn end must not reopen it: {seen:?}"
+    );
+    bench.expect_awaiting_input().await;
     bench.close().await;
 }
 

@@ -73,6 +73,23 @@ const DECISION_WAIT: Duration = Duration::from_secs(10);
 /// Сколько ждать, пока Pi пришлёт кадр подтверждения для уже открытой карточки.
 const CONFIRM_WAIT: Duration = Duration::from_secs(5);
 
+/// Единственный просроченный `prompt` этого процесса, чей запоздалый ответ
+/// ещё может доказать приём: ровно один, только пока жив исходный ход.
+/// Вторая попытка той же команды в этом процессе не появляется: приёмник
+/// супервизора ведёт передачи по одному `command_id`, а новый `begin_run`
+/// здесь отравляет прежнее удержание, а не делит его.
+#[derive(Clone)]
+struct LatePrompt {
+    proof_id: String,
+    command_id: Uuid,
+    attempt: u32,
+    /// Путь команды расширения из отправленного текста, если ввод — команда.
+    watch: Option<String>,
+    /// Явная ошибка той же команды, замеченная до запоздалого ответа: `handled`
+    /// с ней закрывается отказом, как при ответе в срок.
+    command_failed: bool,
+}
+
 /// Переведённый конец хода, ждущий ответа `get_session_stats`. Живёт в адаптере,
 /// а не в будущем `next_event`: отмена будущего не должна терять конец хода.
 struct Finishing {
@@ -160,6 +177,8 @@ pub struct PiAdapter {
     stats_seq: u64,
     /// Статус вышедшего процесса: ждём один раз и не теряем при отмене ожидания.
     exit_status: Option<Option<std::process::ExitStatus>>,
+    /// Просроченный `prompt` в ожидании запоздалого доказательства приёма.
+    late_prompt: Option<LatePrompt>,
 }
 
 impl PiAdapter {
@@ -209,6 +228,7 @@ impl PiAdapter {
             finishing: None,
             stats_seq: 0,
             exit_status: None,
+            late_prompt: None,
         }
     }
 
@@ -283,6 +303,16 @@ impl PiAdapter {
                 _ => self.exec_dir.clone(),
             }
         })
+    }
+
+    /// Отравление запоздалого доказательства: и свой снимок, и удержание в
+    /// канале снимаются вместе, иначе канал продолжит сохранять кадры,
+    /// которым адаптер уже не поверит.
+    fn clear_late_prompt(&mut self) {
+        self.late_prompt = None;
+        if let Some(proc) = self.proc.as_mut() {
+            proc.channel().clear_late_prompt();
+        }
     }
 
     fn diagnostic(&mut self, kind: &'static str, required: bool) {
@@ -798,6 +828,8 @@ impl PiAdapter {
         spec: &StartSpec,
         group: &dyn Containment,
     ) -> Result<Started, AdapterError> {
+        // Новый процесс: удержание прошлого канала уже не доказательство.
+        self.clear_late_prompt();
         let started_at = Instant::now();
         let home = self
             .env("HOME")
@@ -1086,6 +1118,7 @@ impl PiAdapter {
     /// Остановить процесс перед перезапуском: EOF stdin, срок, TERM, KILL; брокер
     /// этого процесса больше не нужен, сокет освобождается для нового.
     async fn stop_for_restart(&mut self) {
+        self.clear_late_prompt();
         self.running = false;
         if let Some(proc) = self.proc.take() {
             let _ = proc.close(CloseMode::Graceful, self.stop_grace).await;
@@ -1368,6 +1401,9 @@ impl PiAdapter {
         input: &Transmission,
         group: &dyn Containment,
     ) -> TransmitOutcome {
+        // Новый ввод отравляет удержание прежнего: два доказательства в одном
+        // процессе не делят ни ход, ни ответ с тем же положением в канале.
+        self.clear_late_prompt();
         if let Err(reason) = self.apply_settings(input.settings.as_ref(), group).await {
             return TransmitOutcome::Rejected(reason.into());
         }
@@ -1443,8 +1479,29 @@ impl PiAdapter {
                 TransmitOutcome::Rejected(text)
             }
             Err(rpc::RpcError::Timeout) => {
-                // Ввод мог быть принят, но ответ потерян: живого доказательства нет.
+                // Кадр `prompt` уже полностью записан: срок ждёт только ответ,
+                // а ошибки записи и закрытие канала сюда не попадают. Ввод мог
+                // быть принят, но живого доказательства пока нет; исходный ход
+                // остаётся открытым у переводчика, и ровно его запоздалый ответ
+                // по точному id сможет доказать приём до конца этого хода.
                 self.running = true;
+                let still_open = self.finishing.is_none()
+                    && self
+                        .translator
+                        .as_ref()
+                        .is_some_and(|translator| translator.command() == Some(input.command_id));
+                if still_open {
+                    self.late_prompt = Some(LatePrompt {
+                        proof_id: id.clone(),
+                        command_id: input.command_id,
+                        attempt: input.attempt,
+                        watch: watch.clone(),
+                        command_failed: false,
+                    });
+                    if let Some(proc) = self.proc.as_mut() {
+                        proc.channel().retain_late_prompt(&id);
+                    }
+                }
                 TransmitOutcome::Undetermined
             }
             Err(_) => {
@@ -1494,6 +1551,9 @@ impl PiAdapter {
         end: RunEnd,
         error_category: Option<&'static str>,
     ) {
+        // Конец исходного хода закрывает удержание: доказательство после
+        // него ход не переоткрывает.
+        self.clear_late_prompt();
         // Незакрытый прошлый конец не должен зависнуть: отдаём его без чисел.
         if self.finishing.is_some() {
             self.finish_run(0, 0, true);
@@ -1521,6 +1581,7 @@ impl PiAdapter {
     /// контекста из ответа или нули, если ответа нет. `ready` ложно, когда
     /// процесс уходит: готовность к вводу тогда не наступает.
     fn finish_run(&mut self, context_tokens: u64, context_window_tokens: u64, ready: bool) {
+        self.clear_late_prompt();
         let Some(finishing) = self.finishing.take() else {
             return;
         };
@@ -1560,6 +1621,17 @@ impl PiAdapter {
         if kind == Some("response") {
             self.on_response(frame);
             return;
+        }
+        // Явная ошибка именно отправленной команды: для запоздалого `handled`
+        // она решает исход, и кадр может прийти с любой стороны срока.
+        if let Some(watch) = self
+            .late_prompt
+            .as_ref()
+            .and_then(|armed| armed.watch.clone())
+            && rpc::command_error_matches(&frame, &watch)
+            && let Some(armed) = self.late_prompt.as_mut()
+        {
+            armed.command_failed = true;
         }
         if kind == Some("extension_ui_request") {
             if let Some((runtime, seq)) = Self::runtime_status(&frame) {
@@ -1742,9 +1814,85 @@ impl PiAdapter {
         self.absorb(events);
     }
 
+    /// Запоздалое доказательство просроченного `prompt`, пока исходный ход
+    /// ещё открыт. Совпадение только по точному id этого удержания, команде
+    /// `prompt`, явному успеху и известному расположению; совпавший, но
+    /// неверный кадр удержание отравляет и ничего не доказывает — пауза
+    /// «приём не подтверждён» при этом не снимается молча.
+    fn try_late_prompt(&mut self, frame: &Value) -> bool {
+        let Some(armed) = self.late_prompt.clone() else {
+            return false;
+        };
+        let frame_id = frame.get("id").and_then(Value::as_str);
+        if frame_id != Some(armed.proof_id.as_str()) {
+            return false;
+        }
+        let disposition = frame
+            .get("data")
+            .and_then(|data| data.get("disposition"))
+            .and_then(Value::as_str);
+        let still_open = self.finishing.is_none()
+            && self
+                .translator
+                .as_ref()
+                .is_some_and(|translator| translator.command() == Some(armed.command_id));
+        let valid = frame.get("type").and_then(Value::as_str) == Some("response")
+            && frame.get("command").and_then(Value::as_str) == Some("prompt")
+            && frame.get("success").and_then(Value::as_bool) == Some(true)
+            && matches!(disposition, Some("started" | "queued" | "handled"))
+            && still_open
+            && input::proof_id(armed.command_id, armed.attempt) == armed.proof_id;
+        self.clear_late_prompt();
+        if !valid {
+            if self
+                .translator
+                .as_ref()
+                .is_some_and(|translator| translator.command() == Some(armed.command_id))
+                && let Some(translator) = self.translator.as_mut()
+            {
+                translator.abandon_run();
+            }
+            return true;
+        }
+        self.events.push_back(AdapterEvent::InputAccepted {
+            command_id: armed.command_id,
+        });
+        match disposition {
+            Some("handled") => {
+                // Ошибка той же команды могла прийти до срока — тогда её
+                // кадр ещё лежит в очереди канала — или после него, но раньше
+                // этого ответа; в обоих случаях `handle_frame` успел отметить
+                // её до сюда, потому что канал сохраняет порядок кадров.
+                self.running = false;
+                let events = match self.translator.as_mut() {
+                    Some(translator) if armed.command_failed => {
+                        translator.handled_failed(armed.command_id)
+                    }
+                    Some(translator) => translator.handled(armed.command_id),
+                    None => Vec::new(),
+                };
+                for event in events {
+                    if matches!(event, AdapterEvent::RunFinished { .. }) {
+                        self.push_run_finished(event, true);
+                    } else {
+                        self.events.push_back(event);
+                    }
+                }
+            }
+            Some("queued") => {
+                self.diagnostic("prompt_queued", false);
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// Ответ на запрос, пришедший без ожидающего `request`: так приходит
     /// статистика конца хода. Остальные ответы (просроченные) отбрасываются.
     fn on_response(&mut self, frame: Value) {
+        if self.try_late_prompt(&frame) {
+            return;
+        }
         let Some(finishing) = self.finishing.as_ref() else {
             return;
         };
@@ -1770,6 +1918,7 @@ impl PiAdapter {
                     error_category,
                     ..
                 } => {
+                    self.clear_late_prompt();
                     self.running = false;
                     self.compacting = false;
                     self.gate.end_abort();
@@ -1920,6 +2069,7 @@ impl PiAdapter {
     /// Прерывание по нарушению протокола: итог никто не читает, поэтому кадры
     /// только буферизуются и не появляется ожидания, которое можно отменить.
     fn interrupt_now(&mut self) {
+        self.clear_late_prompt();
         self.aborting.store(true, Ordering::Relaxed);
         if self.write_invalidate(true).is_err() {
             self.stop_process();
@@ -2379,6 +2529,9 @@ impl Adapter for PiAdapter {
         if self.is_idle() || self.proc.is_none() || self.exited {
             return InterruptOutcome::NotApplicable;
         }
+        // Прерывание закрывает удержание: доказательство, пришедшее после
+        // прерывания, уже не перед концом этого хода.
+        self.clear_late_prompt();
         // Сначала отказ открытым и будущим подтверждениям гейта, затем `abort`:
         // Pi разрешает confirm отменой, а новый confirm до `agent_settled` тоже
         // должен получить отмену, а не ждать владельца. Карточки закрывает
@@ -2610,6 +2763,7 @@ impl Adapter for PiAdapter {
                     continue;
                 }
                 if !self.exited {
+                    self.clear_late_prompt();
                     self.exited = true;
                     let stderr = self
                         .proc
@@ -2662,6 +2816,7 @@ impl Adapter for PiAdapter {
         mode: CloseMode,
         _group: &dyn Containment,
     ) -> Result<(), AdapterError> {
+        self.clear_late_prompt();
         let Some(proc) = self.proc.take() else {
             return Ok(());
         };
@@ -2977,5 +3132,227 @@ mod tests {
         let rows = mcp_events(&mut adapter);
         assert_eq!(rows.len(), 2);
         assert!(rows[1].is_empty());
+    }
+
+    fn adapter_with_late(
+        command: Uuid,
+        attempt: u32,
+        failed: bool,
+    ) -> (PiAdapter, tempfile::TempDir) {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut adapter = PiAdapter::new(
+            PiConfig::default(),
+            root.path().join("exec"),
+            Duration::from_secs(1),
+        );
+        let mut translator = Translator::new("session", Uuid::now_v7(), "mock/m");
+        translator.begin_run(command);
+        adapter.translator = Some(translator);
+        adapter.running = true;
+        adapter.late_prompt = Some(LatePrompt {
+            proof_id: input::proof_id(command, attempt),
+            command_id: command,
+            attempt,
+            watch: Some("command:boom".into()),
+            command_failed: failed,
+        });
+        (adapter, root)
+    }
+
+    fn late_frame(command: Uuid, attempt: u32, data: Value) -> Value {
+        json!({
+            "type": "response",
+            "id": input::proof_id(command, attempt),
+            "command": "prompt",
+            "success": true,
+            "data": data,
+        })
+    }
+
+    fn drain(adapter: &mut PiAdapter) -> Vec<AdapterEvent> {
+        std::mem::take(&mut adapter.events).into_iter().collect()
+    }
+
+    #[test]
+    fn a_late_started_proves_once_and_a_wrong_attempt_does_not_poison() {
+        let command = Uuid::now_v7();
+        let (mut adapter, _root) = adapter_with_late(command, 1, false);
+        adapter.on_response(late_frame(command, 2, json!({"disposition": "started"})));
+        assert!(drain(&mut adapter).is_empty());
+        assert!(
+            adapter.late_prompt.is_some(),
+            "a foreign id is not a refusal"
+        );
+        adapter.on_response(late_frame(command, 1, json!({"disposition": "started"})));
+        let events = drain(&mut adapter);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(
+            events[0],
+            AdapterEvent::InputAccepted { command_id } if command_id == command
+        ));
+        assert!(adapter.late_prompt.is_none());
+        adapter.on_response(late_frame(command, 1, json!({"disposition": "started"})));
+        assert!(
+            drain(&mut adapter).is_empty(),
+            "a duplicate proves nothing more"
+        );
+    }
+
+    #[test]
+    fn an_invalid_matched_late_response_poisons_without_proof() {
+        let command = Uuid::now_v7();
+        let mut frames = vec![
+            json!({"type": "response", "id": input::proof_id(command, 1), "command": "prompt",
+                   "success": false, "error": "late refusal"}),
+            json!({"type": "response", "id": input::proof_id(command, 1), "command": "steer",
+                   "success": true, "data": {"disposition": "queued"}}),
+            late_frame(command, 1, json!({"disposition": "bogus"})),
+            late_frame(command, 1, json!({})),
+            late_frame(command, 1, json!({"disposition": 125})),
+            json!({"type": "event", "id": input::proof_id(command, 1), "command": "prompt",
+                   "success": true, "data": {"disposition": "started"}}),
+        ];
+        for frame in frames.drain(..) {
+            let (mut adapter, _root) = adapter_with_late(command, 1, false);
+            adapter.on_response(frame);
+            assert!(
+                drain(&mut adapter).is_empty(),
+                "an invalid matched response proves nothing"
+            );
+            assert!(adapter.late_prompt.is_none(), "the retention is poisoned");
+            assert_eq!(
+                adapter.translator.as_ref().and_then(Translator::command),
+                None,
+                "the refused run is abandoned"
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_proof_for_a_changed_run_is_refused() {
+        let command = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let (mut adapter, _root) = adapter_with_late(command, 1, false);
+        adapter
+            .translator
+            .as_mut()
+            .expect("translator")
+            .begin_run(other);
+        adapter.on_response(late_frame(command, 1, json!({"disposition": "started"})));
+        assert!(drain(&mut adapter).is_empty());
+        assert!(adapter.late_prompt.is_none());
+        assert_eq!(
+            adapter.translator.as_ref().and_then(Translator::command),
+            Some(other),
+            "the new run is not abandoned for the stale proof"
+        );
+    }
+
+    #[test]
+    fn a_late_proof_during_finishing_is_refused() {
+        let command = Uuid::now_v7();
+        let (mut adapter, _root) = adapter_with_late(command, 1, false);
+        adapter.finishing = Some(Finishing {
+            input_command_id: command,
+            usage: Vec::new(),
+            end: RunEnd::Completed,
+            error_category: None,
+            stats_id: "canterlot_stats_0".into(),
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        adapter.on_response(late_frame(command, 1, json!({"disposition": "started"})));
+        assert!(drain(&mut adapter).is_empty());
+        assert!(adapter.late_prompt.is_none());
+    }
+
+    #[test]
+    fn a_late_handled_ends_exactly_once_after_acceptance() {
+        for (failed, end) in [(false, RunEnd::Completed), (true, RunEnd::Failed)] {
+            let command = Uuid::now_v7();
+            let (mut adapter, _root) = adapter_with_late(command, 1, failed);
+            adapter.on_response(late_frame(command, 1, json!({"disposition": "handled"})));
+            let events = drain(&mut adapter);
+            assert_eq!(events.len(), 3, "{events:?}");
+            assert!(matches!(
+                events[0],
+                AdapterEvent::InputAccepted { command_id } if command_id == command
+            ));
+            assert!(matches!(
+                &events[1],
+                AdapterEvent::RunFinished { input_command_id, end: actual, .. }
+                    if *input_command_id == command && *actual == end
+            ));
+            assert!(matches!(
+                events[2],
+                AdapterEvent::Phase {
+                    phase: Phase::AwaitingInput,
+                    ..
+                }
+            ));
+            adapter.on_response(late_frame(command, 1, json!({"disposition": "handled"})));
+            assert!(
+                drain(&mut adapter).is_empty(),
+                "a duplicate handled ends nothing twice"
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_queued_proves_and_notes_the_queue() {
+        let command = Uuid::now_v7();
+        let (mut adapter, _root) = adapter_with_late(command, 3, false);
+        adapter.on_response(late_frame(command, 3, json!({"disposition": "queued"})));
+        let events = drain(&mut adapter);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(
+            events[0],
+            AdapterEvent::InputAccepted { command_id } if command_id == command
+        ));
+    }
+
+    #[test]
+    fn a_command_error_frame_marks_the_late_handled_before_the_response() {
+        let command = Uuid::now_v7();
+        let (mut adapter, _root) = adapter_with_late(command, 1, false);
+        adapter.handle_frame(json!({
+            "type": "extension_error",
+            "extensionPath": "command:other",
+            "event": "command",
+            "error": "BOOM_SYNTHETIC_125",
+        }));
+        assert!(
+            !adapter.late_prompt.as_ref().expect("armed").command_failed,
+            "another command's error must not fail this prompt"
+        );
+        adapter.handle_frame(json!({
+            "type": "extension_error",
+            "extensionPath": "command:boom",
+            "event": "command",
+            "error": "BOOM_SYNTHETIC_125",
+        }));
+        assert!(adapter.late_prompt.as_ref().expect("armed").command_failed);
+        adapter.on_response(late_frame(command, 1, json!({"disposition": "handled"})));
+        let events = drain(&mut adapter);
+        assert!(
+            !format!("{events:?}").contains("BOOM_SYNTHETIC_125"),
+            "{events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::RunFinished {
+                end: RunEnd::Failed,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_restart_poisons_the_late_retention() {
+        let command = Uuid::now_v7();
+        let (mut adapter, _root) = adapter_with_late(command, 1, false);
+        adapter.stop_for_restart().await;
+        assert!(adapter.late_prompt.is_none());
+        adapter.on_response(late_frame(command, 1, json!({"disposition": "started"})));
+        assert!(drain(&mut adapter).is_empty());
     }
 }

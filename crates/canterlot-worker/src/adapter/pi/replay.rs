@@ -105,6 +105,13 @@ struct Options {
     /// `stats-requested` и ждёт `stats-release`, чтобы тест успел бросить
     /// `next_event` на ожидании ответа.
     stats_gate: Option<PathBuf>,
+    /// Каталог ручного пропуска ответа `prompt`: двойник пишет
+    /// `prompt-requested` и ждёт `prompt-release`, чтобы тест успел получить
+    /// срок адаптера раньше ответа. Режим `prompt_gate_all` держит все кадры
+    /// шага, `prompt_response_late` — только кадры ответа, остальные идут сразу.
+    prompt_gate: Option<PathBuf>,
+    prompt_gate_all: bool,
+    prompt_response_late: Option<PathBuf>,
     /// Чужой диалог приходит до ответа на первый `get_state`: старт обязан
     /// погасить его отменой, иначе Pi не ответит.
     foreign_during_start: bool,
@@ -137,6 +144,12 @@ fn parse_options(args: &[String]) -> Options {
             "--no-relay" => options.no_relay = true,
             "--fail-once" => options.fail_once = Some(value(index).into()),
             "--stats-gate" => options.stats_gate = Some(value(index).into()),
+            "--prompt-gate" => options.prompt_gate = Some(value(index).into()),
+            "--prompt-gate-all" => {
+                options.prompt_gate_all = true;
+                options.prompt_gate = Some(value(index).into());
+            }
+            "--prompt-response-late" => options.prompt_response_late = Some(value(index).into()),
             "--foreign-during-start" => options.foreign_during_start = true,
             // Значения аргументов загрузчика пропускаем вместе с флагом.
             "--agent-dir" | "--fork" | "--append-system-prompt" => index += 1,
@@ -306,6 +319,62 @@ impl Fake {
         }
     }
 
+    /// Метка и ожидание пропуска кадра `prompt`: тест создаёт `prompt-release`,
+    /// когда срок адаптера уже вышел.
+    async fn hold_prompt(&self, dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join("prompt-requested"), b"");
+        while !dir.join("prompt-release").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Шаг `prompt` с ручным пропуском: обычный режим держит ответ и всё после
+    /// него последним кадром шага, `prompt_response_late` — только ответы.
+    async fn emit_gated_prompt(&mut self, step: Step, id: &str) {
+        let is_response =
+            |frame: &Value| frame.get("type").and_then(Value::as_str) == Some("response");
+        if let Some(dir) = self.options.prompt_response_late.clone() {
+            let mut held = Vec::new();
+            for frame in step.outputs {
+                if self.stop {
+                    return;
+                }
+                if is_response(&frame) {
+                    held.push(frame);
+                } else if !self.send(self.rewrite(frame, id)).await {
+                    return;
+                }
+            }
+            self.hold_prompt(&dir).await;
+            for frame in held {
+                if self.stop || !self.send(self.rewrite(frame, id)).await {
+                    return;
+                }
+            }
+            return;
+        }
+        let Some(dir) = self.options.prompt_gate.clone() else {
+            self.emit_step(step, id).await;
+            return;
+        };
+        let mut outputs = step.outputs.into_iter().peekable();
+        if self.options.prompt_gate_all {
+            self.hold_prompt(&dir).await;
+        }
+        while let Some(frame) = outputs.next() {
+            if self.stop {
+                return;
+            }
+            if is_response(&frame) && !self.options.prompt_gate_all {
+                self.hold_prompt(&dir).await;
+            }
+            if !self.send(self.rewrite(frame, id)).await {
+                return;
+            }
+        }
+    }
+
     async fn refuse(&mut self, id: &str, command: &str, error: &str) {
         let frame = json!({
             "id": id,
@@ -362,7 +431,13 @@ impl Fake {
                     return true;
                 }
                 if let Some(step) = self.scenario.take("prompt") {
-                    self.emit_step(step, &id).await;
+                    if self.options.prompt_gate.is_some()
+                        || self.options.prompt_response_late.is_some()
+                    {
+                        self.emit_gated_prompt(step, &id).await;
+                    } else {
+                        self.emit_step(step, &id).await;
+                    }
                 } else {
                     self.respond(&id, "prompt", json!({"disposition": "started"}))
                         .await;
