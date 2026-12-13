@@ -83,10 +83,9 @@ struct LatePrompt {
     proof_id: String,
     command_id: Uuid,
     attempt: u32,
-    /// Путь команды расширения из отправленного текста, если ввод — команда.
-    watch: Option<String>,
-    /// Явная ошибка той же команды, замеченная до запоздалого ответа: `handled`
-    /// с ней закрывается отказом, как при ответе в срок.
+    /// Явная ошибка той же команды за время исходного ожидания, которую срок
+    /// унёс из канала: `handled` с ней закрывается отказом, как при ответе в
+    /// срок. После удержания ошибки той же команды считает сам канал.
     command_failed: bool,
 }
 
@@ -1478,7 +1477,7 @@ impl PiAdapter {
                 }
                 TransmitOutcome::Rejected(text)
             }
-            Err(rpc::RpcError::Timeout) => {
+            Err(rpc::RpcError::Timeout(command_failed)) => {
                 // Кадр `prompt` уже полностью записан: срок ждёт только ответ,
                 // а ошибки записи и закрытие канала сюда не попадают. Ввод мог
                 // быть принят, но живого доказательства пока нет; исходный ход
@@ -1495,11 +1494,11 @@ impl PiAdapter {
                         proof_id: id.clone(),
                         command_id: input.command_id,
                         attempt: input.attempt,
-                        watch: watch.clone(),
-                        command_failed: false,
+                        command_failed,
                     });
                     if let Some(proc) = self.proc.as_mut() {
-                        proc.channel().retain_late_prompt(&id);
+                        proc.channel()
+                            .retain_late_prompt(&id, watch.as_deref(), command_failed);
                     }
                 }
                 TransmitOutcome::Undetermined
@@ -1621,17 +1620,6 @@ impl PiAdapter {
         if kind == Some("response") {
             self.on_response(frame);
             return;
-        }
-        // Явная ошибка именно отправленной команды: для запоздалого `handled`
-        // она решает исход, и кадр может прийти с любой стороны срока.
-        if let Some(watch) = self
-            .late_prompt
-            .as_ref()
-            .and_then(|armed| armed.watch.clone())
-            && rpc::command_error_matches(&frame, &watch)
-            && let Some(armed) = self.late_prompt.as_mut()
-        {
-            armed.command_failed = true;
         }
         if kind == Some("extension_ui_request") {
             if let Some((runtime, seq)) = Self::runtime_status(&frame) {
@@ -1842,16 +1830,21 @@ impl PiAdapter {
             && matches!(disposition, Some("started" | "queued" | "handled"))
             && still_open
             && input::proof_id(armed.command_id, armed.attempt) == armed.proof_id;
+        // Отказ команды после удержания канал уже посчитал при приёме кадра;
+        // свой флаг добавляет отказ за время исходного ожидания.
+        let channel_failed = match self.proc.as_mut() {
+            Some(proc) => proc.channel().late_prompt_failed(),
+            None => false,
+        };
+        let command_failed = armed.command_failed || channel_failed;
         self.clear_late_prompt();
         if !valid {
-            if self
-                .translator
-                .as_ref()
-                .is_some_and(|translator| translator.command() == Some(armed.command_id))
-                && let Some(translator) = self.translator.as_mut()
-            {
-                translator.abandon_run();
-            }
+            // Отравлено только доказательство, не владение ходом: переводчик
+            // остаётся привязан к команде, и настоящие события Pi (вплоть до
+            // `agent_settled`) придут с этим же `command_id`, а не с `nil`.
+            // Если явный отказ — последнее событие и больше ничего не
+            // придёт, ввод остаётся неподтверждённым как есть: пауза не
+            // снимается, успех не синтезируется, повторной отправки нет.
             return true;
         }
         self.events.push_back(AdapterEvent::InputAccepted {
@@ -1859,13 +1852,13 @@ impl PiAdapter {
         });
         match disposition {
             Some("handled") => {
-                // Ошибка той же команды могла прийти до срока — тогда её
-                // кадр ещё лежит в очереди канала — или после него, но раньше
-                // этого ответа; в обоих случаях `handle_frame` успел отметить
-                // её до сюда, потому что канал сохраняет порядок кадров.
+                // Исход решает явная ошибка именно этой команды: за исходное
+                // ожидание её принёс срок (`Timeout(bool)`), после удержания
+                // канал посчитал её при приёме. Чужие и прежние кадры сюда
+                // не попадают ни с той, ни с другой стороны.
                 self.running = false;
                 let events = match self.translator.as_mut() {
-                    Some(translator) if armed.command_failed => {
+                    Some(translator) if command_failed => {
                         translator.handled_failed(armed.command_id)
                     }
                     Some(translator) => translator.handled(armed.command_id),
@@ -3153,7 +3146,6 @@ mod tests {
             proof_id: input::proof_id(command, attempt),
             command_id: command,
             attempt,
-            watch: Some("command:boom".into()),
             command_failed: failed,
         });
         (adapter, root)
@@ -3222,8 +3214,8 @@ mod tests {
             assert!(adapter.late_prompt.is_none(), "the retention is poisoned");
             assert_eq!(
                 adapter.translator.as_ref().and_then(Translator::command),
-                None,
-                "the refused run is abandoned"
+                Some(command),
+                "only the proof is poisoned, the run stays attributed"
             );
         }
     }
@@ -3312,39 +3304,39 @@ mod tests {
     }
 
     #[test]
-    fn a_command_error_frame_marks_the_late_handled_before_the_response() {
+    fn a_malformed_late_response_then_real_events_finish_the_same_command() {
         let command = Uuid::now_v7();
         let (mut adapter, _root) = adapter_with_late(command, 1, false);
-        adapter.handle_frame(json!({
-            "type": "extension_error",
-            "extensionPath": "command:other",
-            "event": "command",
-            "error": "BOOM_SYNTHETIC_125",
-        }));
+        adapter.handle_frame(late_frame(command, 1, json!({"disposition": "bogus"})));
         assert!(
-            !adapter.late_prompt.as_ref().expect("armed").command_failed,
-            "another command's error must not fail this prompt"
+            drain(&mut adapter).is_empty(),
+            "a malformed reply proves nothing"
         );
-        adapter.handle_frame(json!({
-            "type": "extension_error",
-            "extensionPath": "command:boom",
-            "event": "command",
-            "error": "BOOM_SYNTHETIC_125",
-        }));
-        assert!(adapter.late_prompt.as_ref().expect("armed").command_failed);
-        adapter.on_response(late_frame(command, 1, json!({"disposition": "handled"})));
+        assert!(adapter.late_prompt.is_none(), "the retention is poisoned");
+        assert_eq!(
+            adapter.translator.as_ref().and_then(Translator::command),
+            Some(command),
+            "the run is not abandoned for a malformed reply"
+        );
+        // Хороший дубликат того же id доказательство не воскрешает.
+        adapter.handle_frame(late_frame(command, 1, json!({"disposition": "started"})));
+        assert!(drain(&mut adapter).is_empty());
+        // Настоящие события хода приходят с тем же command_id, а не с nil.
+        adapter.handle_frame(json!({"type": "agent_settled", "aborted": false}));
         let events = drain(&mut adapter);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            AdapterEvent::RunFinished { input_command_id, end: RunEnd::Completed, .. }
+                if *input_command_id == command
+        ));
         assert!(
-            !format!("{events:?}").contains("BOOM_SYNTHETIC_125"),
-            "{events:?}"
+            !events.iter().any(|event| matches!(
+                event,
+                AdapterEvent::InputAccepted { .. } | AdapterEvent::InputRejected { .. }
+            )),
+            "no receipt is manufactured from an invalid reply: {events:?}"
         );
-        assert!(events.iter().any(|event| matches!(
-            event,
-            AdapterEvent::RunFinished {
-                end: RunEnd::Failed,
-                ..
-            }
-        )));
     }
 
     #[tokio::test]

@@ -2885,6 +2885,14 @@ async fn await_prompt_requested(bench: &mut Bench, requested: &Path, seen: &mut 
     }
 }
 
+/// Пропуск удержанного ответа `prompt` одним подключением к сокету двойника:
+/// слушатель связан до метки, поэтому connect после метки не гоняется за файлом.
+async fn release_prompt_gate(hold: &TempDir) {
+    UnixStream::connect(hold.path().join("prompt-release.sock"))
+        .await
+        .expect("prompt gate socket");
+}
+
 fn positions<F: Fn(&AdapterEvent) -> bool>(events: &[AdapterEvent], f: F) -> Vec<usize> {
     events
         .iter()
@@ -2941,7 +2949,7 @@ async fn late_started_response_after_timeout_proves_acceptance_once() {
     ));
     let mut seen = Vec::new();
     await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
-    fs::write(hold.path().join("prompt-release"), b"").unwrap();
+    release_prompt_gate(&hold).await;
     let (end, events) = bench.until_finished().await;
     seen.extend(events);
     assert_eq!(end, RunEnd::Completed);
@@ -3017,7 +3025,7 @@ async fn late_handled_with_command_error_before_timeout_fails_once() {
     ));
     let mut seen = Vec::new();
     await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
-    fs::write(hold.path().join("prompt-release"), b"").unwrap();
+    release_prompt_gate(&hold).await;
     let (end, events) = bench.until_finished().await;
     seen.extend(events);
     assert_eq!(end, RunEnd::Failed);
@@ -3082,7 +3090,7 @@ async fn late_handled_with_command_error_after_timeout_fails_once() {
     ));
     let mut seen = Vec::new();
     await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
-    fs::write(hold.path().join("prompt-release"), b"").unwrap();
+    release_prompt_gate(&hold).await;
     let (end, events) = bench.until_finished().await;
     seen.extend(events);
     assert_eq!(end, RunEnd::Failed);
@@ -3138,9 +3146,18 @@ async fn late_refusal_after_timeout_poisons_the_proof() {
     ));
     let mut seen = Vec::new();
     await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
-    fs::write(hold.path().join("prompt-release"), b"").unwrap();
-    let (_, events) = bench.until_finished().await;
+    release_prompt_gate(&hold).await;
+    let (end, events) = bench.until_finished().await;
     seen.extend(events);
+    assert_eq!(end, RunEnd::Completed);
+    assert!(
+        seen.iter().any(|event| matches!(
+            event,
+            AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == command_id
+        )),
+        "the real turn still finishes under the original command, not nil: {seen:?}"
+    );
+    assert_eq!(finished_positions(&seen).len(), 1, "{seen:?}");
     assert!(
         accepted_positions(&seen, command_id).is_empty(),
         "a late refusal must not prove acceptance: {seen:?}"
@@ -3166,6 +3183,158 @@ async fn late_refusal_after_timeout_poisons_the_proof() {
         AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == second_id
     )));
     bench.expect_awaiting_input().await;
+    bench.close().await;
+}
+
+/// Испорченный запоздалый ответ отравляет только доказательство: хороший
+/// дубликат следом приём не воскрешает, а настоящий ход завершается ровно
+/// один раз под исходной командой; следующий ввод идёт чисто.
+#[tokio::test]
+async fn malformed_late_response_then_real_turn_finishes_under_the_same_command() {
+    let malformed = json!({"type": "response", "command": "prompt", "success": true,
+                           "data": {"disposition": "bogus"}});
+    let started = json!({"type": "response", "command": "prompt", "success": true,
+                         "data": {"disposition": "started"}});
+    let script = prompt_script(&[
+        (
+            json!({"type": "prompt", "message": "Say hi"}),
+            vec![
+                malformed,
+                started.clone(),
+                json!({"type": "agent_start"}),
+                json!({"type": "agent_settled", "aborted": false}),
+            ],
+        ),
+        (
+            json!({"type": "prompt", "message": "again"}),
+            vec![
+                started,
+                json!({"type": "agent_start"}),
+                json!({"type": "agent_settled", "aborted": false}),
+            ],
+        ),
+    ]);
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::scripted_with_deadline(
+        &script,
+        &["--prompt-gate", gate.as_str()],
+        Duration::from_secs(2),
+    );
+    bench.start_ok().await;
+    let input = bench.input("Say hi");
+    let command_id = input.command_id;
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Undetermined
+    ));
+    let mut seen = Vec::new();
+    await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
+    release_prompt_gate(&hold).await;
+    let (end, events) = bench.until_finished().await;
+    seen.extend(events);
+    assert_eq!(end, RunEnd::Completed);
+    assert_eq!(finished_positions(&seen).len(), 1, "{seen:?}");
+    assert!(
+        seen.iter().any(|event| matches!(
+            event,
+            AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == command_id
+        )),
+        "the finish belongs to the original command, not nil: {seen:?}"
+    );
+    assert!(
+        accepted_positions(&seen, command_id).is_empty(),
+        "a malformed reply must not prove acceptance: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|event| matches!(
+            event,
+            AdapterEvent::InputRejected { command_id: rejected, .. } if *rejected == command_id
+        )),
+        "a malformed reply must not manufacture a rejection either: {seen:?}"
+    );
+    bench.expect_awaiting_input().await;
+    let second = bench.input("again");
+    let second_id = second.command_id;
+    assert!(matches!(
+        bench.transmit(&second).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == second_id
+    )));
+    bench.expect_awaiting_input().await;
+    bench.close().await;
+}
+
+/// Явный отказ — последнее слово Pi: ни приёма, ни отказа, ни конца хода
+/// адаптер не синтезирует. Ввод остаётся неподтверждённым у супервизора,
+/// пауза стоит, повторной отправки нет; свидетель-кадр после отказа в том
+/// же потоке доказывает, что отказ уже разобран.
+#[tokio::test]
+async fn late_refusal_as_the_last_event_leaves_the_input_unconfirmed() {
+    let refused = json!({"type": "response", "command": "prompt", "success": false,
+                         "error": "late refusal"});
+    let script = prompt_script(&[(
+        json!({"type": "prompt", "message": "Say hi"}),
+        vec![refused, json!({"type": "canterlot_witness"})],
+    )]);
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::scripted_with_deadline(
+        &script,
+        &["--prompt-gate", gate.as_str()],
+        Duration::from_secs(2),
+    );
+    bench.start_ok().await;
+    let input = bench.input("Say hi");
+    let command_id = input.command_id;
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Undetermined
+    ));
+    let mut seen = Vec::new();
+    await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
+    release_prompt_gate(&hold).await;
+    let mut attempts = 0;
+    loop {
+        if seen.iter().any(|event| {
+            matches!(
+                event,
+                AdapterEvent::Diagnostic { kind, .. } if kind == "unknown_event"
+            )
+        }) {
+            break;
+        }
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            seen.push(event);
+        } else {
+            attempts += 1;
+            assert!(
+                attempts < 100_000,
+                "the witness frame after the refusal never arrived: {seen:?}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(
+        accepted_positions(&seen, command_id).is_empty(),
+        "a late refusal proves no acceptance: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|event| matches!(
+            event,
+            AdapterEvent::InputRejected { command_id: rejected, .. } if *rejected == command_id
+        )),
+        "a late refusal is not turned into a rejection: {seen:?}"
+    );
+    assert!(
+        finished_positions(&seen).is_empty(),
+        "no completion is synthesized from a refusal: {seen:?}"
+    );
     bench.close().await;
 }
 
@@ -3198,7 +3367,7 @@ async fn late_response_after_the_turn_finished_is_ignored() {
     ));
     let mut seen = Vec::new();
     await_prompt_requested(&mut bench, &hold.path().join("prompt-requested"), &mut seen).await;
-    fs::write(hold.path().join("prompt-release"), b"").unwrap();
+    release_prompt_gate(&hold).await;
     let (end, events) = bench.until_finished().await;
     seen.extend(events);
     assert_eq!(end, RunEnd::Completed);

@@ -32,8 +32,10 @@ pub enum RpcError {
     Io(io::Error),
     /// Процесс закрыл stdout или stdin: ответа уже не будет.
     Closed,
-    /// Срок ожидания ответа вышел; поздний ответ отбрасывается.
-    Timeout,
+    /// Срок ожидания ответа вышел; поздний ответ отбрасывается, если его никто
+    /// не удержал. Значение — был ли за это ожидание явный отказ наблюдаемой
+    /// команды (`watch`): срок не должен терять уже увиденное доказательство.
+    Timeout(bool),
     /// Pi ответил `success:false`.
     Refused(String),
     /// Тело запроса не объект: у команд Pi поля лежат в объекте.
@@ -45,7 +47,7 @@ impl fmt::Display for RpcError {
         match self {
             Self::Io(error) => write!(f, "pi rpc i/o failed: {error}"),
             Self::Closed => f.write_str("pi rpc closed"),
-            Self::Timeout => f.write_str("pi rpc request timed out"),
+            Self::Timeout(_) => f.write_str("pi rpc request timed out"),
             Self::Refused(error) => write!(f, "pi refused the request: {error}"),
             Self::Invalid(reason) => write!(f, "pi rpc request is invalid: {reason}"),
         }
@@ -86,7 +88,7 @@ fn parse_line(line: &[u8]) -> Incoming {
 /// Известная форма отказа команды расширения: `extensionPath` ровно равен
 /// ожидаемому пути, событие — `command`, а `error` — непустая строка. Текст
 /// ошибки здесь не читается дальше самой проверки: наружу он не идёт.
-pub(crate) fn command_error_matches(frame: &Value, extension_path: &str) -> bool {
+fn command_error_matches(frame: &Value, extension_path: &str) -> bool {
     frame.get("type").and_then(Value::as_str) == Some("extension_error")
         && frame.get("extensionPath").and_then(Value::as_str) == Some(extension_path)
         && frame.get("event").and_then(Value::as_str) == Some("command")
@@ -174,6 +176,15 @@ pub struct RpcChannel {
     /// а встаёт в очередь по месту прихода. Один кадр на одно удержание.
     late_prompt_id: Option<String>,
     late_prompt_parked: bool,
+    /// Наблюдаемая команда удержанного `prompt` и явный отказ именно её:
+    /// засчитываются только кадры, принятые каналом уже после удержания.
+    /// Кадры, принятые раньше (в том числе давно лежащие в `pending` от
+    /// прежних запросов), сюда не попадают — их учитывал тот запрос.
+    late_prompt_watch: Option<String>,
+    late_prompt_failed: bool,
+    /// Видел ли текущий запрос отказ наблюдаемой команды: живёт в канале,
+    /// чтобы срок ожидания не терял уже увиденное вместе с будущим ожидания.
+    watch_seen: bool,
     prefix: String,
     counter: u64,
     service: Option<FrameService>,
@@ -196,6 +207,9 @@ impl RpcChannel {
             pending: VecDeque::new(),
             late_prompt_id: None,
             late_prompt_parked: false,
+            late_prompt_watch: None,
+            late_prompt_failed: false,
+            watch_seen: false,
             prefix: prefix.into(),
             counter: 0,
             service: None,
@@ -211,9 +225,11 @@ impl RpcChannel {
     /// Удержать запоздалый ответ ровно этого просроченного `prompt`: пока
     /// адаптер ждёт посторонний ответ, кадр с этим id встанет в очередь,
     /// а не будет отброшен как ответ давно просроченного запроса.
-    pub fn retain_late_prompt(&mut self, id: &str) {
+    pub fn retain_late_prompt(&mut self, id: &str, watch: Option<&str>, command_failed: bool) {
         self.late_prompt_id = Some(id.to_owned());
         self.late_prompt_parked = false;
+        self.late_prompt_watch = watch.map(str::to_owned);
+        self.late_prompt_failed = command_failed;
     }
 
     /// Снять удержание: доказательство уже решено, ход закрыт или процесс
@@ -221,6 +237,14 @@ impl RpcChannel {
     pub fn clear_late_prompt(&mut self) {
         self.late_prompt_id = None;
         self.late_prompt_parked = false;
+        self.late_prompt_watch = None;
+        self.late_prompt_failed = false;
+    }
+
+    /// Явный отказ именно удержанной команды, принятый каналом после
+    /// удержания (начальное значение — отказ за время исходного ожидания).
+    pub fn late_prompt_failed(&self) -> bool {
+        self.late_prompt_failed
     }
 
     /// Поставить кадр в буфер. Ошибку ввода-вывода видит ближайший `flush`.
@@ -318,15 +342,15 @@ impl RpcChannel {
         fields.insert("type".into(), Value::String(kind.to_owned()));
         self.write_raw(&Value::Object(fields))?;
         self.flush().await?;
+        self.watch_seen = false;
         let wait = async {
-            let mut seen = false;
             loop {
                 let Some(frame) = self.recv().await else {
                     return Err(RpcError::Closed);
                 };
                 if frame.get("type").and_then(Value::as_str) != Some("response") {
                     if watch.is_some_and(|path| command_error_matches(&frame, path)) {
-                        seen = true;
+                        self.watch_seen = true;
                     }
                     let response = self.service.as_mut().and_then(|service| service(&frame));
                     if let Some(response) = response {
@@ -353,7 +377,10 @@ impl RpcChannel {
                     continue;
                 }
                 if frame.get("success").and_then(Value::as_bool) == Some(true) {
-                    return Ok((frame.get("data").cloned().unwrap_or(Value::Null), seen));
+                    return Ok((
+                        frame.get("data").cloned().unwrap_or(Value::Null),
+                        self.watch_seen,
+                    ));
                 }
                 let error = frame
                     .get("error")
@@ -363,9 +390,10 @@ impl RpcChannel {
                 return Err(RpcError::Refused(error));
             }
         };
-        match tokio::time::timeout(deadline, wait).await {
+        let result = tokio::time::timeout(deadline, wait).await;
+        match result {
             Ok(result) => result,
-            Err(_) => Err(RpcError::Timeout),
+            Err(_) => Err(RpcError::Timeout(self.watch_seen)),
         }
     }
 
@@ -383,7 +411,20 @@ impl RpcChannel {
 
     async fn recv(&mut self) -> Option<Value> {
         match self.frames.recv().await? {
-            Incoming::Frame(frame) => Some(frame),
+            Incoming::Frame(frame) => {
+                // Здесь, в единственной точке приёма, решается принадлежность
+                // отказа команды удержанию: посчитан только кадр, принятый
+                // уже после удержания. Кадры из `pending` сюда не попадают —
+                // они были приняты раньше и свой счёт уже получили у запроса.
+                if self
+                    .late_prompt_watch
+                    .as_deref()
+                    .is_some_and(|watch| command_error_matches(&frame, watch))
+                {
+                    self.late_prompt_failed = true;
+                }
+                Some(frame)
+            }
             Incoming::Oversized(bytes) => Some(diagnostic(
                 format!("stdout line over {MAX_LINE} bytes skipped"),
                 Some(bytes),
@@ -578,7 +619,7 @@ mod tests {
         channel
             .write_raw(&json!({"id": "c_cmd_1", "type": "prompt", "message": "hi"}))
             .unwrap();
-        channel.retain_late_prompt("c_cmd_1");
+        channel.retain_late_prompt("c_cmd_1", None, false);
         let data = channel
             .request("get_state", json!({}), Duration::from_secs(5))
             .await
@@ -607,7 +648,7 @@ mod tests {
                 .write_raw(&json!({"id": "c_cmd_1", "type": "prompt", "message": "hi"}))
                 .unwrap();
             if let Some(id) = retain {
-                channel.retain_late_prompt(id);
+                channel.retain_late_prompt(id, None, false);
                 if id == "c_cmd_1" {
                     channel.clear_late_prompt();
                 }
@@ -622,6 +663,64 @@ mod tests {
             assert!(channel.next_event().await.is_none());
             server.await.unwrap();
         }
+    }
+
+    /// Отказ команды прежнего запроса, уже лежащий в `pending`, удержание не
+    /// отравляет: засчитывается только кадр, принятый после удержания.
+    #[tokio::test]
+    async fn late_watch_counts_only_errors_received_after_retention() {
+        let (channel_write, test_read) = duplex(4096);
+        let (test_write, channel_read) = duplex(4096);
+        let mut channel = channel(channel_write, channel_read);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(test_read);
+            let mut write = test_write;
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                    break;
+                };
+                let id = request["id"].clone();
+                let text = format!(
+                    "{{\"type\":\"extension_error\",\"extensionPath\":\"command:boom\",\"event\":\"command\",\"error\":\"x\"}}\n{{\"type\":\"response\",\"id\":{id},\"command\":\"get_state\",\"success\":true,\"data\":{{\"ok\":true}}}}\n"
+                );
+                if write.write_all(text.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        channel
+            .write_raw(&json!({"id": "c_cmd_1", "type": "prompt", "message": "hi"}))
+            .unwrap();
+        let data = channel
+            .request("get_state", json!({}), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(data["ok"], true);
+        channel.retain_late_prompt("c_cmd_1", Some("command:boom"), false);
+        let drained = channel.next_event().await.unwrap();
+        assert_eq!(drained["type"], "extension_error");
+        assert!(
+            !channel.late_prompt_failed(),
+            "a queued error from before the retention must not count"
+        );
+        let data = channel
+            .request("get_state", json!({}), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(data["ok"], true);
+        assert!(
+            channel.late_prompt_failed(),
+            "an error received after the retention must count"
+        );
+        channel.clear_late_prompt();
+        assert!(!channel.late_prompt_failed());
+        drop(channel);
+        server.await.unwrap();
     }
 
     #[tokio::test]

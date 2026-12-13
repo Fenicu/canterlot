@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 use uuid::Uuid;
 
 const START_WAIT: Duration = Duration::from_millis(50);
@@ -177,6 +177,8 @@ struct Fake {
     /// Соединение relay, как у настоящего Pi: готовность старта ждёт его.
     _relay: Option<UnixStream>,
     foreign_started: bool,
+    /// Пропуск `prompt` уже дан один раз: следующие шаги идут без ожидания.
+    prompt_gate_released: bool,
 }
 
 impl Fake {
@@ -319,14 +321,24 @@ impl Fake {
         }
     }
 
-    /// Метка и ожидание пропуска кадра `prompt`: тест создаёт `prompt-release`,
-    /// когда срок адаптера уже вышел.
-    async fn hold_prompt(&self, dir: &Path) {
-        let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::write(dir.join("prompt-requested"), b"");
-        while !dir.join("prompt-release").exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    /// Метка и ожидание пропуска кадра `prompt`: слушатель связывается до
+    /// метки, поэтому тест, увидев метку, может подключиться сразу; одно
+    /// подключение — пропуск, дальше шаги идут без ожидания. Никаких
+    /// опросов готовности: готовность — это само подключение.
+    async fn hold_prompt(&mut self, dir: &Path) {
+        if self.prompt_gate_released {
+            return;
         }
+        let _ = std::fs::create_dir_all(dir);
+        let socket = dir.join("prompt-release.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket);
+        let _ = std::fs::write(dir.join("prompt-requested"), b"");
+        if let Ok(listener) = listener {
+            let _ = listener.accept().await;
+            let _ = std::fs::remove_file(&socket);
+        }
+        self.prompt_gate_released = true;
     }
 
     /// Шаг `prompt` с ручным пропуском: обычный режим держит ответ и всё после
@@ -731,6 +743,7 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         stop: false,
         _relay: None,
         foreign_started: false,
+        prompt_gate_released: false,
     };
     let replaced = project_replaces_canterlot();
     if !fake.options.no_relay && !replaced {
