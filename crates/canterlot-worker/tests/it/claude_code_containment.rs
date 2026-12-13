@@ -13,12 +13,18 @@ async fn close_kills_detached_grandchild() {
     let td = TempDir::new().unwrap();
     let script = td.path().join("fake.sh");
     let pidfile = td.path().join("grandchild.pid");
+    // PID публикуется целиком: готовый сосед того же каталога переименовывается
+    // по месту, поэтому читатель никогда не видит пустой файл при создании.
     let cmd = format!(
         "#!/bin/sh
 setsid sleep 600 &
-echo $! > {}
+child=$!
+tmp=\"{}.$$\"
+printf '%s\\n' \"$child\" > \"$tmp\"
+mv \"$tmp\" {}
 sleep 60
 ",
+        pidfile.display(),
         pidfile.display()
     );
     fake_exec::write_executable(&script, cmd, 0o755);
