@@ -453,6 +453,151 @@ async fn first_turn_is_compared_with_the_machine_alias(pool: PgPool) {
     assert_eq!(detail_change(&pool, &fresh).await, expected);
 }
 
+fn started_block(
+    block_id: Uuid,
+    kind: &str,
+    agent: &str,
+    model: &str,
+    parent: Option<Uuid>,
+) -> Body {
+    Body::BlockStarted(BlockStarted {
+        block_id: block_id.to_string(),
+        kind: kind.into(),
+        agent: agent.into(),
+        model: model.into(),
+        parent_block_id: parent.map(|id| id.to_string()).unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
+type ExecutionPair = (Option<String>, Option<String>, Option<i64>, Option<i64>);
+
+async fn execution_pair(pool: &PgPool, execution_id: Uuid) -> ExecutionPair {
+    sqlx::query_as(
+        "select model_requested, model_resolved, context_tokens, context_window_tokens \
+         from executions where id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn model_event_counts(pool: &PgPool, conversation_id: Uuid) -> (i64, i64) {
+    let changed: i64 = sqlx::query_scalar(
+        "select count(*) from events where kind='session_model_changed' and conversation_id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let context: i64 = sqlx::query_scalar(
+        "select count(*) from events where kind='context_changed' and conversation_id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (changed, context)
+}
+
+/// Результат инструмента — вывод, а не порождённый моделью текст: модель
+/// ребёнка в нём не доказывает смену модели основного агента.
+#[tokio::test]
+async fn child_tool_result_does_not_switch_main_model() {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = opus_session(&pool).await;
+    let execution = executions::start(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
+        .await
+        .unwrap();
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        executions::set_state(&pool, execution.execution_id, state, None, Uuid::now_v7())
+            .await
+            .unwrap();
+    }
+    let mut journal = Journal {
+        execution_id: execution.execution_id,
+        journal_id: Uuid::now_v7(),
+        next_seq: 1,
+    };
+    let a = "claude-opus-5-5";
+    let b = "claude-opus-4-8";
+    let call = Uuid::now_v7();
+    send(
+        &pool,
+        &seed,
+        &mut journal,
+        vec![
+            Body::JournalOpened(JournalOpened {
+                execution_id: execution.execution_id.to_string(),
+                generation: execution.generation as u64,
+                supervisor_protocol_version: 1,
+            }),
+            started_block(Uuid::now_v7(), "text", "main", a, None),
+            Body::ContextProgress(ContextProgress {
+                execution_id: execution.execution_id.to_string(),
+                generation: execution.generation as u64,
+                context_tokens: 180_000,
+                context_window_tokens: 1_000_000,
+            }),
+            started_block(call, "tool_call", "main", a, None),
+            started_block(Uuid::now_v7(), "text", "Explore", b, Some(call)),
+        ],
+    )
+    .await;
+
+    let before = execution_pair(&pool, execution.execution_id).await;
+    assert_eq!(
+        before,
+        (
+            Some("opus".into()),
+            Some(a.into()),
+            Some(180_000),
+            Some(1_000_000)
+        )
+    );
+    let before_events = model_event_counts(&pool, seed.conversation_id).await;
+
+    send(
+        &pool,
+        &seed,
+        &mut journal,
+        vec![
+            started_block(Uuid::now_v7(), "tool_result", "main", b, Some(call)),
+            started_block(Uuid::now_v7(), "tool_result", "orchestrator", b, Some(call)),
+            started_block(Uuid::now_v7(), "tool_result", "orchestrator", b, None),
+        ],
+    )
+    .await;
+    assert_eq!(
+        execution_pair(&pool, execution.execution_id).await,
+        before,
+        "результат ребёнка не меняет разрешение и расход основного агента"
+    );
+    assert_eq!(
+        model_event_counts(&pool, seed.conversation_id).await,
+        before_events
+    );
+    assert!(model_lines(&pool, &seed).await.is_empty());
+
+    // Настоящий основной текст новой модели смену доказывает и гасит расход.
+    send(
+        &pool,
+        &seed,
+        &mut journal,
+        vec![started_block(Uuid::now_v7(), "text", "main", b, None)],
+    )
+    .await;
+    let after = execution_pair(&pool, execution.execution_id).await;
+    assert_eq!(after.1.as_deref(), Some(b));
+    assert_eq!((after.2, after.3), (None, None));
+    let (changed, context) = model_event_counts(&pool, seed.conversation_id).await;
+    assert_eq!(
+        (changed, context),
+        (before_events.0 + 1, before_events.1 + 1)
+    );
+}
+
 #[tokio::test]
 async fn model_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
