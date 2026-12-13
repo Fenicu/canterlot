@@ -1043,8 +1043,110 @@ fn image_generation_usage_limit_failure_has_no_media() {
     assert!(events.iter().any(|e| matches!(
         e,
         AdapterEvent::BlockFinal { block_id, text, .. }
-        if *block_id == block && text == "Image generation limit reached"
+        if *block_id == block && text == "кот"
     )));
+    let (text, summary, _) = spawn_result(&events, block).expect("failed result");
+    assert_eq!(text, "Image generation limit reached");
+    assert_eq!(summary.as_deref(), Some("error"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                AdapterEvent::BlockStarted { kind: BlockKind::ToolResult, parent: Some(parent), .. }
+                if *parent == block
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |e| matches!(e, AdapterEvent::BlockFinal { block_id, .. } if *block_id == block)
+            )
+            .count(),
+        1,
+        "the call ends once: {events:?}"
+    );
+}
+
+#[test]
+fn image_generation_failed_status_reports_an_error_result_and_keeps_the_prompt() {
+    let item = |status: &str| {
+        json!({"id": "img-gen", "type": "imageGeneration", "status": status,
+            "revisedPrompt": "кот на подоконнике"})
+    };
+    let out = image_generation(item("inProgress"), item("failed"));
+    let events = events_of(&out);
+    let (block, _) = image_generation_block(&events);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AdapterEvent::Media { .. }))
+    );
+    assert_eq!(block_final(&events, block), "кот на подоконнике");
+    let (text, summary, _) = spawn_result(&events, block).expect("failed result");
+    assert_eq!(text, "image_generation failed: failed");
+    assert_eq!(summary.as_deref(), Some("error"));
+}
+
+#[test]
+fn image_generation_failure_words_in_a_successful_prompt_are_not_a_failure() {
+    let prompt = "image_generation failed: failed, Image generation limit reached";
+    let item = |status: &str, saved_path: Option<&str>| {
+        json!({"id": "img-gen", "type": "imageGeneration", "status": status,
+            "savedPath": saved_path, "revisedPrompt": prompt})
+    };
+    let out = image_generation(
+        item("inProgress", None),
+        item("completed", Some("/tmp/cat.png")),
+    );
+    let events = events_of(&out);
+    let (block, _) = image_generation_block(&events);
+    assert_eq!(block_final(&events, block), prompt);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AdapterEvent::Media { .. }))
+            .count(),
+        1
+    );
+    assert!(spawn_result(&events, block).is_none(), "{events:?}");
+}
+
+#[test]
+fn image_generation_duplicate_completion_does_not_repeat_the_failure() {
+    let mut translator = Translator::new("thread-main", "gpt-6-luna");
+    translator.begin_turn("turn-main", command_id());
+    let item = json!({"id": "img-gen", "type": "imageGeneration", "status": "failed",
+        "revisedPrompt": "кот"});
+    translator.feed(
+        "item/started",
+        &json!({"threadId": "thread-main", "turnId": "turn-main", "item": item}),
+    );
+    let completed = json!({"threadId": "thread-main", "turnId": "turn-main",
+        "completedAtMs": 2, "item": item});
+    let first = translator.feed("item/completed", &completed);
+    let second = translator.feed("item/completed", &completed);
+    assert!(
+        events_of(&second).is_empty(),
+        "duplicate completion: {second:?}"
+    );
+    let events = events_of(&first);
+    let (block, _) = image_generation_block(&events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                AdapterEvent::BlockStarted { kind: BlockKind::ToolResult, parent: Some(parent), .. }
+                if *parent == block
+            ))
+            .count(),
+        1,
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -1069,6 +1171,7 @@ fn image_generation_with_only_file_id_notes_it_is_unavailable() {
         .expect("final of the block");
     assert!(text.contains("file_42"), "the file id is named: {text:?}");
     assert!(text.to_lowercase().contains("unavailable"), "{text:?}");
+    assert!(spawn_result(&events, block).is_none(), "{events:?}");
 }
 
 /// item/started и item/completed одного элемента главного хода.

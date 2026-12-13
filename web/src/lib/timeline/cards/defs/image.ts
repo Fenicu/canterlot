@@ -18,7 +18,9 @@ export const image: CardLogic<ImageData> = {
     // У Codex подсказка — текст вызова, а не JSON; история может отдать только начало.
     const raw = call.block.state === 'final' || call.block.state === 'incomplete' ? call.block.text.trim() : '';
     const text = call.hasInput ? '' : raw;
-    const prompt = (call.state === 'error' ? '' : text) || call.argument.trim() || str(call.input.prompt).trim();
+    // У воркера подсказка всегда в тексте вызова, а ошибка — в связанном результате;
+    // состояние ошибки не должно стирать подсказку. Старые блоки без результата остаются `done`.
+    const prompt = text || call.argument.trim() || str(call.input.prompt).trim();
     if (!prompt && call.block.media.length === 0) return null;
     return {
       prompt,

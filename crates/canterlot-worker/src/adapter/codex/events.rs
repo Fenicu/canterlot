@@ -1497,10 +1497,28 @@ impl Translator {
                     .get("failure")
                     .and_then(|failure| failure.get("type"))
                     .and_then(Value::as_str);
-                let text = if failure == Some("usageLimitExceeded") {
-                    "Image generation limit reached".to_owned()
+                // Отказ определяет только тип исхода, не текст подсказки: подсказка остаётся
+                // текстом вызова, а отказ уходит в один связанный результат с сводкой ошибки.
+                let failure_text = if failure == Some("usageLimitExceeded") {
+                    Some("Image generation limit reached".to_owned())
                 } else if status != "completed" {
-                    format!("image_generation failed: {status}")
+                    Some(format!("image_generation failed: {status}"))
+                } else {
+                    None
+                };
+                if let Some(failure_text) = failure_text {
+                    out.push(Translated::Event(AdapterEvent::BlockFinal {
+                        block_id: block.block_id,
+                        text: prompt.to_owned(),
+                        summary: None,
+                    }));
+                    out.extend(self.spawn_result(
+                        block.block_id,
+                        &block.agent,
+                        &block.model,
+                        failure_text,
+                        Some(RESULT_FAILED),
+                    ));
                 } else {
                     let saved = item
                         .get("savedPath")
@@ -1511,7 +1529,7 @@ impl Translator {
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     // Картинка идёт до финала: сопровождение принимает её только вместе с блоком.
-                    if !saved.is_empty() {
+                    let text = if !saved.is_empty() {
                         out.push(Translated::Event(AdapterEvent::Media {
                             block_id: block.block_id,
                             source: MediaSource::Path(PathBuf::from(saved)),
@@ -1528,13 +1546,13 @@ impl Translator {
                         format!("image_generation: file {file_id} unavailable")
                     } else {
                         prompt.to_owned()
-                    }
-                };
-                out.push(Translated::Event(AdapterEvent::BlockFinal {
-                    block_id: block.block_id,
-                    text,
-                    summary: None,
-                }));
+                    };
+                    out.push(Translated::Event(AdapterEvent::BlockFinal {
+                        block_id: block.block_id,
+                        text,
+                        summary: None,
+                    }));
+                }
                 self.phase = Phase::Generating;
                 out.push(Translated::Event(AdapterEvent::Phase {
                     phase: Phase::Generating,
