@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use sha2::{Digest as _, Sha256};
 use url::Url;
 use uuid::Uuid;
 
@@ -565,6 +566,30 @@ pub(crate) enum ComposeEvidence {
 /// Предел чтения compose: файл установщика — килобайты, чужой гигант не читается.
 const COMPOSE_LIMIT: u64 = 1024 * 1024;
 
+/// Отпечаток сгенерированного compose: доказательство «этот файл написал установщик».
+pub(crate) fn render_digest(compose: &str) -> String {
+    digest_of(compose.as_bytes())
+}
+
+fn digest_of(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Отпечатки всех compose, записанных операциями этого хоста: запись переживает
+/// смену состояния установки и выпуска, поэтому правка файла видна и после `abort`.
+fn known_digests(layout: &Layout) -> Vec<String> {
+    ops::all(&layout.ops_dir())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|rec| rec.details.compose_digest)
+        .collect()
+}
+
 /// Сверяет файлы compose с побайтными рендерами установщика. Разбора YAML нет: любой
 /// байт, которого установщик не писал (текст, отступы, лишнее монтирование), — расхождение.
 pub(crate) fn compose_evidence(
@@ -576,10 +601,13 @@ pub(crate) fn compose_evidence(
     let Some(base) = read_compose(&dir.join("compose.yaml"))? else {
         return Ok(ComposeEvidence::Missing);
     };
-    if !accepted
+    let known = known_digests(layout);
+    let digest = digest_of(&base);
+    let matches_digest = known.iter().any(|known| known == &digest);
+    let matches_render = accepted
         .iter()
-        .any(|version| render::render_compose(state, version).as_bytes() == base.as_slice())
-    {
+        .any(|version| render::render_compose(state, version).as_bytes() == base.as_slice());
+    if !matches_digest && !matches_render {
         return Ok(ComposeEvidence::Altered);
     }
     let fenced = render::render_compose_fenced();
@@ -743,9 +771,11 @@ fn write_hub_files(
         render::render_caddyfile(state, &csp).as_bytes(),
         0o644,
     )?;
+    let compose = render::render_compose(state, version);
+    rec.details.compose_digest = Some(render_digest(&compose));
     fsx::write_atomic_mode(
         &layout.compose_dir().join("compose.yaml"),
-        render::render_compose(state, version).as_bytes(),
+        compose.as_bytes(),
         0o600,
     )?;
     fsx::write_atomic_mode(
@@ -753,6 +783,7 @@ fn write_hub_files(
         render::render_compose_fenced().as_bytes(),
         0o600,
     )?;
+    ops::checkpoint(&layout.ops_dir(), rec)?;
     Ok(HubFiles {
         ca_pem: ca.cert_pem,
     })

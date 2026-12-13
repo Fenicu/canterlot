@@ -236,6 +236,10 @@ pub struct OpDetails {
     /// знал, что можно удалить `--purge`.
     #[serde(default)]
     pub created_paths: Vec<PathBuf>,
+    /// Отпечаток сгенерированного `compose.yaml`: доказательство, что файл написал
+    /// установщик, а не оператор после него.
+    #[serde(default)]
+    pub compose_digest: Option<String>,
     /// Перенос нативной установки: источник, перенесённая база, маркер восстановления.
     #[serde(default)]
     pub adopt: AdoptDetails,

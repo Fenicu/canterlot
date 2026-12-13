@@ -2262,9 +2262,10 @@ async fn an_altered_rendered_compose_mount_is_refused_before_fence() {
     )
     .unwrap();
 
+    // Правка compose видна побайтной сверке и отказывает ещё до `verify_precommit_state`.
     let err = fx.run_err(AdoptPhase::Switch).await;
     assert!(
-        err.to_string().contains("rendered_config_unverified"),
+        err.to_string().contains("compose_trust_unverified"),
         "{err}"
     );
     assert!(!fx.world().maint());

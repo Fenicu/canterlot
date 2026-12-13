@@ -2663,9 +2663,11 @@ impl Job<'_> {
                 state.hub_gid
             )));
         }
+        let compose = render::render_compose(&state, &target);
+        rec.details.compose_digest = Some(install::render_digest(&compose));
         fsx::write_atomic_mode(
             &self.layout.compose_dir().join("compose.yaml"),
-            render::render_compose(&state, &target).as_bytes(),
+            compose.as_bytes(),
             0o600,
         )?;
         for (label, command) in [
@@ -2688,7 +2690,10 @@ impl Job<'_> {
         // Файл подготовки сверяется до обслуживания и остановки нативного хаба. После
         // прерванного окна его правка — ручная неоднозначность без переписывания и без
         // `to_native`: возврат через него удалил бы или заменил файл оператора.
-        if render::installer_public_roots(&self.target(rec)?) {
+        // Запись прежней версии ещё перепишет compose целиком (перенос ключа Gotify):
+        // её файл — не действующее доверие, а остаток незавершённой подготовки.
+        let legacy_conversion = !rec.details.adopt.notify_token_layout_migrated;
+        if !legacy_conversion && render::installer_public_roots(&self.target(rec)?) {
             match self.compose_evidence(rec)? {
                 install::ComposeEvidence::Matches => {}
                 install::ComposeEvidence::Missing | install::ComposeEvidence::Altered => {
@@ -3893,7 +3898,7 @@ impl Job<'_> {
 
     fn stage(
         &self,
-        rec: &OpRecord,
+        rec: &mut OpRecord,
         state: &InstallState,
         target: &Version,
         plan: &ReleasePlan,
@@ -3992,9 +3997,11 @@ impl Job<'_> {
             render::render_caddyfile(state, &plan.selected.rendered_csp).as_bytes(),
             0o644,
         )?;
+        let compose = render::render_compose(state, target);
+        rec.details.compose_digest = Some(install::render_digest(&compose));
         fsx::write_atomic_mode(
             &self.layout.compose_dir().join("compose.yaml"),
-            render::render_compose(state, target).as_bytes(),
+            compose.as_bytes(),
             0o600,
         )?;
         fsx::write_atomic_mode(
@@ -4002,6 +4009,7 @@ impl Job<'_> {
             render::render_compose_fenced().as_bytes(),
             0o600,
         )?;
+        self.checkpoint(rec)?;
         fsx::replace_symlink(
             &Path::new("releases").join(target.as_str()),
             &self.layout.web_parent().join("build"),

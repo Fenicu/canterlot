@@ -642,18 +642,17 @@ impl Job<'_> {
         }
     }
 
-    fn write_compose(&self, v: &Version) -> Result<(), CtlError> {
+    fn write_compose(&self, rec: &mut OpRecord, v: &Version) -> Result<(), CtlError> {
         let dir = self.layout.compose_dir();
-        fsx::write_atomic_mode(
-            &dir.join("compose.yaml"),
-            render::render_compose(&self.state, v).as_bytes(),
-            0o600,
-        )?;
+        let compose = render::render_compose(&self.state, v);
+        rec.details.compose_digest = Some(install::render_digest(&compose));
+        fsx::write_atomic_mode(&dir.join("compose.yaml"), compose.as_bytes(), 0o600)?;
         fsx::write_atomic_mode(
             &dir.join("compose.fenced.yaml"),
             render::render_compose_fenced().as_bytes(),
             0o600,
-        )
+        )?;
+        ops::checkpoint(&self.ops_dir, rec)
     }
 
     /// `docker compose` с добавкой, снимающей публикацию gRPC.
@@ -973,7 +972,7 @@ impl Job<'_> {
     /// Сбой до кандидата: база не тронута, поднимаем прежний хаб и снимаем обслуживание.
     async fn unfence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let previous = self.previous(rec)?;
-        self.write_compose(&previous)?;
+        self.write_compose(rec, &previous)?;
         run_ok(
             self.runner,
             "compose up hub",
@@ -1013,7 +1012,7 @@ impl Job<'_> {
             }
         }
         let result = async {
-            self.write_compose(&target)?;
+            self.write_compose(rec, &target)?;
             run_ok(
                 self.runner,
                 "compose up candidate",
@@ -1062,8 +1061,8 @@ impl Job<'_> {
         extra: Vec<String>,
     ) -> Result<(), CtlError> {
         let previous = opt_version(&rec.previous);
-        if let Some(v) = &rec.previous {
-            self.write_compose(v)?;
+        if let Some(v) = rec.previous.clone() {
+            self.write_compose(rec, &v)?;
         }
         let dc = self.dc();
         let dump = rec
@@ -1284,7 +1283,7 @@ impl Job<'_> {
                 return self.needs_owner(rec, problem, Vec::new());
             }
         }
-        self.write_compose(&previous)?;
+        self.write_compose(rec, &previous)?;
         let started = async {
             run_ok(
                 self.runner,

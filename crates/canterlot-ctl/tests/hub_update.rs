@@ -740,7 +740,7 @@ async fn an_edit_after_the_candidate_started_is_ambiguous() {
     assert!(
         fx.events()
             .iter()
-            .any(|event| event == "up hub 1.76.0 fenced"),
+            .any(|event| event.starts_with("up hub 1.76.0 fenced")),
         "the candidate container was started: {:#?}",
         fx.events()
     );
