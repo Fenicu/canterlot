@@ -8,6 +8,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .build_server(false)
         .build_client(false)
+        // Защищённые конверты: Debug пишется вручную в redacted_debug.rs,
+        // сырой nonce и вложенные пути в отладочный вывод не попадают.
         .skip_debug([
             ".canterlot.worker.ipc.v1.Deliver",
             ".canterlot.worker.ipc.v1.LocalFile",
