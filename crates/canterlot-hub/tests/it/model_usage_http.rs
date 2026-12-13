@@ -244,6 +244,9 @@ async fn strict_query_rejects_unknown_duplicate_half_and_bad_ranges() {
         "/api/v1/model-usage?from=2026-01-01T00:00:30Z&to=2026-01-02T00:00:00Z",
         "/api/v1/model-usage?from=2026-01-01T00:00:00.500Z&to=2026-01-02T00:00:00Z",
         "/api/v1/model-usage?from=2026-01-01T00:00:00Z&to=2026-01-02T00:00:00.001Z",
+        // Длинная ненулевая дробь за точностью chrono на любой границе.
+        "/api/v1/model-usage?from=2026-01-01T00:00:00.0000000001Z&to=2026-01-02T00:00:00Z",
+        "/api/v1/model-usage?from=2026-01-01T00:00:00Z&to=2026-01-02T00:00:00.0000000001Z",
         // Пустой и обратный интервалы, длиннее 32 дней.
         "/api/v1/model-usage?from=2026-01-01T00:00:00Z&to=2026-01-01T00:00:00Z",
         "/api/v1/model-usage?from=2026-01-02T00:00:00Z&to=2026-01-01T00:00:00Z",
@@ -261,6 +264,7 @@ async fn strict_query_rejects_unknown_duplicate_half_and_bad_ranges() {
         "/api/v1/model-usage?from=2026-01-01T00%3A00%3A00Z&to=2026-01-02T00%3A00%3A00Z",
         "/api/v1/model-usage?from=2026-01-01T00:00:00.000Z&to=2026-01-02T00:00:00Z",
         "/api/v1/model-usage?from=2026-01-01T03:00:00%2B03:00&to=2026-01-02T00:00:00Z",
+        "/api/v1/model-usage?from=2026-01-01T00:00:00.0000000000Z&to=2026-01-02T00:00:00Z",
         "/api/v1/model-usage?from=2026-01-01T00:00:00Z&to=2026-02-02T00:00:00Z",
     ] {
         let read = app.get(path).await;
