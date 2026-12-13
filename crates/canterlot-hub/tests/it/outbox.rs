@@ -651,6 +651,9 @@ fn to_proto_maps_all_command_variants_and_rejects_unknown_kinds() {
             | command::Kind::CleanupSource(_)
             | command::Kind::OwnerJobFinished(_)
             | command::Kind::AttachRunner(_) => panic!("unexpected carrier command"),
+            command::Kind::GuardedStart(_) | command::Kind::GuardedInput(_) => {
+                panic!("unexpected guarded command")
+            }
         }
     }
     assert!(matches!(

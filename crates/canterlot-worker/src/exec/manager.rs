@@ -1450,6 +1450,11 @@ pub(super) async fn answer_without_execution(
             };
             goal_rejected(shared, command, reason).await
         }
+        // Защищённые команды пока не поддерживаются: прямой ответ без
+        // исполнения, а не молчаливое погашение общим путём ниже.
+        Some(Kind::GuardedStart(_)) | Some(Kind::GuardedInput(_)) => {
+            reject_invalid(shared, command).await
+        }
         _ => shared.cj(vec![], terminal_self(command)).await,
     }
 }
@@ -2833,7 +2838,14 @@ impl Actor {
             && !self.finished
             && !matches!(
                 command.kind,
-                Some(Kind::CancelInput(_) | Kind::WithdrawInput(_) | Kind::StopExecution(_))
+                Some(
+                    Kind::CancelInput(_)
+                        | Kind::WithdrawInput(_)
+                        | Kind::StopExecution(_)
+                        // Защищённые команды не ждут связи: они отклоняются ниже.
+                        | Kind::GuardedStart(_)
+                        | Kind::GuardedInput(_)
+                )
             )
         {
             self.waiting.push_back(command);
@@ -3044,6 +3056,11 @@ impl Actor {
                     self.waiting.push_back(command);
                 }
                 Ok(())
+            }
+            // Защищённые команды пока не поддерживаются: отказ без запуска,
+            // передачи или молчаливого успеха.
+            Some(Kind::GuardedStart(_)) | Some(Kind::GuardedInput(_)) => {
+                reject_invalid(&self.shared, &command).await
             }
             None => Ok(()),
         }
@@ -5018,6 +5035,90 @@ mod tests {
             .unwrap();
         assert_eq!(rejected.as_deref(), Some("storage_unavailable"));
         drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn guarded_commands_are_refused_by_route_without_reaching_an_actor() {
+        use canterlot_proto::worker::v1::{GuardedInput, GuardedStart, NativeChildBinding};
+        let root = tempfile::tempdir().unwrap();
+        let store = WorkerStore::open(&root.path().join("store")).unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let execution = Uuid::now_v7();
+        let binding = || NativeChildBinding {
+            child_conversation_id: Uuid::now_v7().to_string(),
+            recipe_sha256: vec![1; 32],
+            payload_sha256: vec![2; 32],
+        };
+        for kind in [
+            Kind::GuardedStart(GuardedStart {
+                binding: Some(binding()),
+                start: Some(StartExecution::default()),
+            }),
+            Kind::GuardedInput(GuardedInput {
+                binding: Some(binding()),
+                input: Some(DeliverInput::default()),
+            }),
+        ] {
+            let command = Command {
+                command_id: Uuid::now_v7().to_string(),
+                dispatch_attempt: 1,
+                execution_id: execution.to_string(),
+                execution_generation: 1,
+                kind: Some(kind),
+            };
+            manager
+                .handle(command.clone(), crate::store::Accept::Stored { cj_seq: 0 })
+                .await
+                .unwrap();
+            assert!(
+                !manager
+                    .shared
+                    .actors
+                    .lock()
+                    .expect("actors lock")
+                    .contains_key(&execution),
+                "no actor is created for a guarded command"
+            );
+            let command_id = command.command_id.clone();
+            let (rejected, last_seq) = thread
+                .client()
+                .call(move |slot| {
+                    let store = open(slot)?;
+                    let rejected = store.cj_records_from(1, usize::MAX)?.iter().any(|record| {
+                        matches!(
+                            record.body.as_ref().and_then(|b| b.body.as_ref()),
+                            Some(Body::CommandRejected(fact))
+                                if fact.command_id == command_id
+                                    && fact.dispatch_attempt == 1
+                                    && fact.reason == "unsupported_command"
+                        )
+                    });
+                    Ok((rejected, store.cj_cursor()?.last_seq))
+                })
+                .await
+                .unwrap();
+            assert!(rejected, "route answers a guarded command as unsupported");
+            // Дубликат уже погашенной команды маршрут не трогает вовсе.
+            manager
+                .handle(command, crate::store::Accept::Duplicate)
+                .await
+                .unwrap();
+            let after = thread
+                .client()
+                .call(move |slot| Ok(open(slot)?.cj_cursor()?.last_seq))
+                .await
+                .unwrap();
+            assert_eq!(after, last_seq);
+        }
         manager.shutdown().await;
         thread.close().await.unwrap();
     }

@@ -1646,6 +1646,11 @@ impl ExecutionManager {
         let Some(kind) = &command.kind else {
             return Ok(());
         };
+        // Защищённые команды сейчас не поддерживаются: сохранённую или
+        // повторную копию нельзя пустить прежним путём запуска или ввода.
+        if matches!(kind, Kind::GuardedStart(_) | Kind::GuardedInput(_)) {
+            return manager::reject_invalid(&self.shared, &command).await;
+        }
         if let Kind::StartExecution(start) = kind {
             if self.shared.machine_shutdown.load(Ordering::SeqCst) {
                 tracing::info!(

@@ -84,7 +84,96 @@ impl fmt::Debug for command::Kind {
             Self::ForgetConversation(input) => {
                 f.debug_tuple("ForgetConversation").field(input).finish()
             }
+            Self::GuardedStart(input) => f.debug_tuple("GuardedStart").field(input).finish(),
+            Self::GuardedInput(input) => f.debug_tuple("GuardedInput").field(input).finish(),
         }
+    }
+}
+
+// Привязка защищённой команды: сырых дайджестов и идентификатора ребёнка в
+// отладочный вывод не идёт, только длины.
+impl fmt::Debug for crate::worker::v1::NativeChildBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeChildBinding")
+            .field(
+                "child_conversation_id_bytes",
+                &self.child_conversation_id.len(),
+            )
+            .field("recipe_sha256_bytes", &self.recipe_sha256.len())
+            .field("payload_sha256_bytes", &self.payload_sha256.len())
+            .finish()
+    }
+}
+
+// Вложенный запуск несёт пути и текст инструкций: в вывод идут только
+// присутствие и длины, а не значения производного Debug запуска.
+impl fmt::Debug for crate::worker::v1::GuardedStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardedStart")
+            .field("binding", &self.binding)
+            .field("start_present", &self.start.is_some())
+            .field(
+                "workdir_bytes",
+                &self.start.as_ref().map_or(0, |start| start.workdir.len()),
+            )
+            .field(
+                "instructions_text_bytes",
+                &self
+                    .start
+                    .as_ref()
+                    .and_then(|start| start.instructions.as_ref())
+                    .map_or(0, |instructions| instructions.text.len()),
+            )
+            .finish()
+    }
+}
+
+// Вложенный ввод описывает только свой вручную закрытый Debug: текст и
+// инструкции в вывод не попадают, сырая привязка — только длинами.
+impl fmt::Debug for crate::worker::v1::GuardedInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardedInput")
+            .field("binding", &self.binding)
+            .field("input", &self.input)
+            .finish()
+    }
+}
+
+// Конверт защищённого запуска: ни nonce, ни дайджестов внутри команды, ни
+// путей локальных параметров в вывод не идёт, только размеры.
+impl fmt::Debug for crate::worker::ipc::GuardedStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use prost::Message;
+        f.debug_struct("GuardedStart")
+            .field(
+                "command_bytes",
+                &self.command.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .field("grant_nonce_bytes", &self.grant_nonce.len())
+            .field("start_cli_present", &self.start_cli.is_some())
+            .field(
+                "start_cli_workdir_bytes",
+                &self
+                    .start_cli
+                    .as_ref()
+                    .map_or(0, |start_cli| start_cli.workdir.len()),
+            )
+            .finish()
+    }
+}
+
+// Конверт защищённого ввода: ни nonce, ни дайджестов внутри команды в вывод
+// не идёт, только размеры.
+impl fmt::Debug for crate::worker::ipc::GuardedInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use prost::Message;
+        f.debug_struct("GuardedInput")
+            .field(
+                "command_bytes",
+                &self.command.as_ref().map(Message::encoded_len).unwrap_or(0),
+            )
+            .field("grant_nonce_bytes", &self.grant_nonce.len())
+            .finish()
     }
 }
 

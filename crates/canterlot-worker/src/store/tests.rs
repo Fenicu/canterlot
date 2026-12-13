@@ -1001,3 +1001,88 @@ fn bulk_forgetting_rewrites_many_tombstones_and_restart_cleans_them_up() {
     assert!(store.forgotten.is_empty());
     assert_eq!(store.receipts.last_seq(), 0);
 }
+
+#[test]
+fn guarded_commands_are_rejected_as_unsupported_before_the_inbox() {
+    use canterlot_proto::worker::v1::{
+        DeliverInput, GuardedInput, GuardedStart, NativeChildBinding, StartExecution,
+    };
+    let binding = || NativeChildBinding {
+        child_conversation_id: Uuid::now_v7().to_string(),
+        recipe_sha256: vec![1; 32],
+        payload_sha256: vec![2; 32],
+    };
+    for kind in [
+        command::Kind::GuardedStart(GuardedStart {
+            binding: Some(binding()),
+            start: Some(StartExecution::default()),
+        }),
+        command::Kind::GuardedInput(GuardedInput {
+            binding: Some(binding()),
+            input: Some(DeliverInput::default()),
+        }),
+    ] {
+        let dir = private_dir();
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        let cmd = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: Uuid::now_v7().to_string(),
+            execution_generation: 1,
+            kind: Some(kind),
+        };
+        let accepted = store.accept_command(&cmd).unwrap();
+        assert!(
+            matches!(
+                accepted,
+                Accept::Rejected {
+                    reason: "unsupported_command",
+                    ..
+                }
+            ),
+            "{accepted:?}"
+        );
+        // В inbox действующей команды нет: ни записи, ни сохранённого списка,
+        // ни читаемого payload; в CJ — только факт отказа.
+        assert_eq!(store.inbox.last_seq(), 0);
+        assert!(store.stored_commands().unwrap().is_empty());
+        assert!(
+            store
+                .inbox_command(&cmd.command_id, cmd.dispatch_attempt)
+                .unwrap()
+                .is_none()
+        );
+        let state = store.command_state(&cmd.command_id).unwrap().unwrap();
+        assert!(state.terminal);
+        assert_eq!(state.class, ReceiptClass::Rejected);
+        let facts = store.cj_records_from(1, usize::MAX).unwrap();
+        assert!(facts.iter().any(|record| matches!(
+            &record.body.as_ref().and_then(|b| b.body.as_ref()),
+            Some(record_body::Body::CommandRejected(fact))
+                if fact.command_id == cmd.command_id
+                    && fact.dispatch_attempt == cmd.dispatch_attempt
+                    && fact.reason == "unsupported_command"
+        )));
+        assert!(!facts.iter().any(|record| matches!(
+            &record.body.as_ref().and_then(|b| b.body.as_ref()),
+            Some(record_body::Body::CommandStored(_))
+        )));
+        // Повтор той же попытки — дубликат без новых записей; следующая
+        // попытка снова отклоняется, а не становится действующей.
+        let cj_after = store.cj.last_seq();
+        assert_eq!(store.accept_command(&cmd).unwrap(), Accept::Duplicate);
+        assert_eq!(store.cj.last_seq(), cj_after);
+        assert_eq!(store.inbox.last_seq(), 0);
+        let mut next = cmd.clone();
+        next.dispatch_attempt += 1;
+        assert!(matches!(
+            store.accept_command(&next).unwrap(),
+            Accept::Rejected {
+                reason: "unsupported_command",
+                ..
+            }
+        ));
+        assert_eq!(store.inbox.last_seq(), 0);
+        assert!(store.stored_commands().unwrap().is_empty());
+    }
+}
