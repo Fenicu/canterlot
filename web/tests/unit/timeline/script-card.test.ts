@@ -156,6 +156,16 @@ describe("codemode script card", () => {
     expect(text).not.toContain("script.run");
   });
 
+  it("a_pi_read_child_shows_its_one_based_line_window", () => {
+    const read = (parent: string) => step("read", { path: "/srv/proj/src/app.ts", offset: 120, limit: 40 }, "ok", { parent });
+    const target = render(script(read));
+
+    expect(cards(target)).toEqual(["file.read"]);
+    expect(target.textContent).toContain("app.ts");
+    expect(target.textContent).toContain("стр. 120–159");
+    expect(target.textContent).not.toContain("121–160");
+  });
+
   it("context7_source_children_stand_as_individual_read_and_search_cards", () => {
     const child = (tool: string, input: Record<string, unknown>, output: string) => (parent: string) => {
       const entries = step(tool, input, output, { parent });

@@ -16,15 +16,20 @@ export interface ReadData {
 }
 
 /**
- * Окно чтения. У Claude Code `offset` — номер первой строки, у OpenCode — сколько строк
- * пропустить (с нуля). Без `limit` конец неизвестен: «с стр. 120».
+ * Окно чтения. Pi (`path`), Claude Code (`file_path`) и поддерживаемый OpenCode (`path`)
+ * считают `offset` от единицы: 120 с лимитом 40 — строки 120–159, а ноль начинает с первой.
+ * Старый OpenCode 1.0–1.1 с полем `filePath` считал с нуля; без явного харнесса такую форму
+ * держим в старой семантике, с известным харнессом — в современной.
  */
 export function readRange(call: CardCall): string {
   const input = call.input;
   const offset = num(input.offset);
   const limit = num(input.limit);
-  const zeroBased = call.name === 'read';
-  const first = offset === null ? 1 : zeroBased ? offset + 1 : Math.max(1, offset);
+  const modernPath = Boolean(str(input.path) || str(input.file_path));
+  const legacyPath = Boolean(str(input.filePath));
+  const knownHarness = ['claude', 'claude_code', 'codex', 'opencode', 'pi'].includes(call.harness);
+  const zeroBased = !modernPath && legacyPath && !knownHarness;
+  const first = offset === null ? 1 : Math.max(1, zeroBased ? offset + 1 : offset);
   if (limit !== null && limit > 0) return `стр. ${first}–${first + limit - 1}`;
   if (offset !== null) return `с стр. ${first}`;
   const pages = str(input.pages);
