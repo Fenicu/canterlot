@@ -472,7 +472,7 @@ pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
             if proof.endpoint != EndpointKind::Subscription {
                 return Err(Refusal::EndpointBasisMismatch);
             }
-            let Some(subscription) = crate::subscription_registry::by_id(provider) else {
+            let Some(subscription) = crate::subscription_registry::by_id(*provider) else {
                 return Err(Refusal::UnsupportedProvider);
             };
             if *provider != "codex" && *provider != "opencode" {
@@ -482,23 +482,21 @@ pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
                 "codex" => match input.harness {
                     SuggestionHarness::Codex => {}
                     SuggestionHarness::Pi => {
-                        let rest = input
+                        input
                             .model
                             .strip_prefix("openai-codex/")
                             .filter(|rest| !rest.is_empty())
                             .ok_or(Refusal::WrongModel)?;
-                        let _ = rest;
                     }
                     SuggestionHarness::Opencode => return Err(Refusal::UnsupportedPath),
                 },
                 _ => match input.harness {
                     SuggestionHarness::Opencode => {
-                        let rest = input
+                        input
                             .model
                             .strip_prefix("opencode-go/")
                             .filter(|rest| !rest.is_empty())
                             .ok_or(Refusal::WrongModel)?;
-                        let _ = rest;
                     }
                     _ => return Err(Refusal::UnsupportedPath),
                 },
@@ -561,7 +559,9 @@ pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
                 check_reading(reading, window, quota, input.settings, now, input.fresh_for)?;
             }
             Ok(Admission {
-                basis: AdmittedBasis::Subscription { provider },
+                basis: AdmittedBasis::Subscription {
+                    provider: *provider,
+                },
                 account: input.effective_account.to_owned(),
             })
         }
@@ -1144,7 +1144,8 @@ mod tests {
             Refusal::WeeklyReserveActive,
         );
 
-        let mut exhausted_input = codex_input(&proof, Some(&quota("codex")));
+        let valid_state = quota("codex");
+        let mut exhausted_input = codex_input(&proof, Some(&valid_state));
         exhausted_input.free_tier_exhausted = true;
         assert_refusal(&exhausted_input, Refusal::FreeTierExhausted);
     }
@@ -1207,7 +1208,8 @@ mod tests {
         );
 
         // Порог владельца выше минимума: 20% → 201 проходит, 200 отказывает.
-        let mut danger20 = codex_input(&proof, Some(&quota("codex")));
+        let danger_state = quota("codex");
+        let mut danger20 = codex_input(&proof, Some(&danger_state));
         danger20.settings.danger_remaining_pct = 20;
         let mut state = quota("codex");
         state.weekly = Some(reading(799));
@@ -1225,7 +1227,8 @@ mod tests {
 
         // Недельный резерв владельца выше красного порога: остаток 200 при резерве 20% отказывает,
         // 201 проходит; пятичасовое окно резервом не затрагивается.
-        let mut reserve_input = codex_input(&proof, Some(&quota("codex")));
+        let reserve_state = quota("codex");
+        let mut reserve_input = codex_input(&proof, Some(&reserve_state));
         reserve_input.settings.reserve_remaining_pct = 20;
         let mut state = quota("codex");
         state.weekly = Some(reading(800));
