@@ -14,6 +14,7 @@ pub mod rpc;
 pub mod sandbox;
 pub mod seen;
 pub mod skills;
+pub mod suggestion_auth;
 pub mod thread;
 pub mod version;
 
