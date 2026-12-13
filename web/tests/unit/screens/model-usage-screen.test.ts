@@ -143,7 +143,9 @@ describe("screens/model-usage screen", () => {
     second.resolve({ models: [ROW_B], has_undated_usage: false });
     await vi.waitFor(() => expect(target.textContent).toContain("GPT-5.5"));
     first.resolve(REPORT);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    // Микрозадачи, а не таймер: ход загрузчика уложен двумя поворотами очереди.
+    await Promise.resolve();
+    await Promise.resolve();
     flushSync();
     expect(target.textContent).not.toContain("Opus 4.5");
     expect(target.textContent).toContain("GPT-5.5");
