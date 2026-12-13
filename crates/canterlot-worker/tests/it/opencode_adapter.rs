@@ -7909,6 +7909,58 @@ async fn side_start_resumes_the_live_session_without_forking() {
     bench.close(CloseMode::Graceful).await;
 }
 
+/// OpenCode не умеет резать нативную ветку: рецепт с точкой разреза обязан упереться
+/// в типизированный отказ до запуска сервера, а не скопировать всю историю.
+async fn assert_opencode_cut_is_rejected(cut: Option<String>, resumed: bool, side_mcp: bool) {
+    let parent = "ses_11112222333344445555666677778888";
+    let child = "ses_99990000111122223333444455556666";
+    let mut bench = Bench::new(fork_script(parent, child, resumed.then_some(true)));
+    bench.spec.native_conversation_id = resumed.then(|| child.to_owned());
+    bench.spec.permission_mode = "read_only".into();
+    bench.spec.fork = Some(ForkSpec {
+        parent_native_id: parent.into(),
+        cut,
+        side_mcp,
+    });
+    let error = bench
+        .start()
+        .await
+        .expect_err("a branch cut must be rejected");
+    assert!(matches!(error, AdapterError::ForkFailed), "{error:?}");
+    assert!(
+        bench.fake.entries().is_empty(),
+        "CLI must not boot: {:?}",
+        bench.fake.entries()
+    );
+    assert!(
+        bench.fake.requests().is_empty(),
+        "no fork, full copy or session request may be sent"
+    );
+    assert_eq!(
+        std::fs::read_dir(&bench.exec_dir).unwrap().count(),
+        0,
+        "adapter wrote execution files before rejecting the cut"
+    );
+}
+
+#[tokio::test]
+async fn fresh_opencode_fork_with_any_cut_is_rejected_before_effects() {
+    for cut in [Some("parent-turn".to_owned()), Some(String::new())] {
+        for side_mcp in [false, true] {
+            assert_opencode_cut_is_rejected(cut.clone(), false, side_mcp).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn resumed_opencode_fork_with_any_cut_is_rejected_before_effects() {
+    for cut in [Some("parent-turn".to_owned()), Some(String::new())] {
+        for side_mcp in [false, true] {
+            assert_opencode_cut_is_rejected(cut.clone(), true, side_mcp).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn side_start_reforks_when_the_side_session_is_gone() {
     let parent = "ses_11112222333344445555666677778888";

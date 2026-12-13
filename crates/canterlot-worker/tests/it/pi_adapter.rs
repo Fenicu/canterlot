@@ -2998,6 +2998,70 @@ async fn side_restart_resumes_the_side_file_and_a_missing_one_is_reforked() {
     refork.close().await;
 }
 
+/// Pi не умеет резать нативную ветку: рецепт с точкой разреза обязан упереться в
+/// типизированный отказ до запуска CLI, а не молча скопировать всю историю.
+async fn assert_pi_cut_is_rejected(cut: Option<String>, resumed: bool, side_mcp: bool) {
+    let mut bench = Bench::fixture("turn");
+    let parent = bench.data.join("parent-session.jsonl");
+    fs::write(&parent, "parent session canary\n").unwrap();
+    let child = bench.data.join("child-session.jsonl");
+    if resumed {
+        fs::write(&child, "child session canary\n").unwrap();
+    }
+    bench.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
+        parent_native_id: parent.to_string_lossy().into_owned(),
+        cut,
+        side_mcp,
+    });
+    bench.spec.native_conversation_id = resumed.then(|| child.to_string_lossy().into_owned());
+    let error = bench
+        .start()
+        .await
+        .expect_err("a branch cut must be rejected");
+    assert!(matches!(error, AdapterError::ForkFailed), "{error:?}");
+    assert!(
+        bench.log_frames().is_empty(),
+        "CLI must not start: {:?}",
+        bench.log_frames()
+    );
+    assert!(bench.starts().is_empty(), "no fork or full copy may start");
+    assert_eq!(
+        fs::read_dir(&bench.exec).unwrap().count(),
+        0,
+        "adapter wrote execution files before rejecting the cut"
+    );
+    assert_eq!(
+        fs::read_to_string(&parent).unwrap(),
+        "parent session canary\n"
+    );
+    if resumed {
+        assert_eq!(
+            fs::read_to_string(&child).unwrap(),
+            "child session canary\n"
+        );
+    } else {
+        assert!(!child.exists());
+    }
+}
+
+#[tokio::test]
+async fn fresh_pi_fork_with_any_cut_is_rejected_before_effects() {
+    for cut in [Some("parent-turn".to_owned()), Some(String::new())] {
+        for side_mcp in [false, true] {
+            assert_pi_cut_is_rejected(cut.clone(), false, side_mcp).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn resumed_pi_fork_with_any_cut_is_rejected_before_effects() {
+    for cut in [Some("parent-turn".to_owned()), Some(String::new())] {
+        for side_mcp in [false, true] {
+            assert_pi_cut_is_rejected(cut.clone(), true, side_mcp).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn side_chat_start_is_read_only_isolated_and_no_approve() {
     let mut bench = Bench::fixture("turn");

@@ -2135,6 +2135,10 @@ impl Adapter for PiAdapter {
         spec: &StartSpec,
         group: &dyn Containment,
     ) -> Result<Started, AdapterError> {
+        // Pi не умеет резать нативную ветку: рецепт с точкой разреза — не полный форк.
+        if spec.fork.as_ref().is_some_and(|fork| fork.is_branch()) {
+            return Err(AdapterError::ForkFailed);
+        }
         if self.start_attempted {
             return Err(AdapterError::AlreadyStarted);
         }
