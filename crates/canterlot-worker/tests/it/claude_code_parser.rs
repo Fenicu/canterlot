@@ -2472,6 +2472,176 @@ fn context_progress_after_model_switch_waits_for_whole_root_block() {
     );
 }
 
+fn child_c_frames() -> Vec<String> {
+    [
+        json!({"type":"stream_event","parent_tool_use_id":"toolu_task","event":{"type":"message_start","message":{"id":"msg_c","role":"assistant","model":"claude-haiku-5-5","usage":{"input_tokens":99999}}}}),
+        json!({"type":"stream_event","parent_tool_use_id":"toolu_task","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}),
+    ]
+    .into_iter()
+    .map(|frame| frame.to_string())
+    .collect()
+}
+
+fn block_model_index(parsed: &[Parsed], model: &str, kind: &BlockKind) -> Option<usize> {
+    parsed.iter().position(|p| {
+        matches!(p, Parsed::Event(AdapterEvent::BlockStarted {
+            parent: None,
+            model: block_model,
+            kind: block_kind,
+            ..
+        }) if block_model == model && block_kind == kind)
+    })
+}
+
+#[test]
+fn child_model_interleave_does_not_reattribute_main_root() {
+    let model_a = "claude-opus-5-5";
+    let model_b = "claude-opus-5-6";
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    stream_text_turn(&mut parser, command_id(), model_a, "msg_a", 1_000);
+
+    parser.set_input_command(command_b);
+    let mut b_parsed = parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_b","role":"assistant","model":model_b,"usage":{"input_tokens":50000}}}})
+            .to_string(),
+    );
+    for frame in child_c_frames() {
+        b_parsed.extend(parser.feed(&frame));
+    }
+    // Ребёнок C назван своей моделью и замер главного агента не освобождает.
+    assert!(
+        b_parsed.iter().any(|p| matches!(
+            p,
+            Parsed::Event(AdapterEvent::BlockStarted { model, agent, .. })
+                if model == "claude-haiku-5-5" && agent != "orchestrator"
+        )),
+        "child block keeps its own model: {b_parsed:?}"
+    );
+    assert_eq!(progress_tokens(&b_parsed), Vec::<u64>::new());
+    b_parsed.extend(parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}})
+            .to_string(),
+    ));
+    let root = block_model_index(&b_parsed, model_b, &BlockKind::Text)
+        .expect("main root must be attributed to B, not to the child model C");
+    assert_eq!(progress_tokens(&b_parsed), vec![50_000]);
+    assert!(root < progress_index(&b_parsed, 50_000).unwrap());
+}
+
+#[test]
+fn child_model_interleave_does_not_reattribute_main_tool_root() {
+    let model_a = "claude-opus-5-5";
+    let model_b = "claude-opus-5-6";
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    stream_text_turn(&mut parser, command_id(), model_a, "msg_a", 1_000);
+
+    parser.set_input_command(command_b);
+    let mut b_parsed = parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_b","role":"assistant","model":model_b,"usage":{"input_tokens":50000}}}})
+            .to_string(),
+    );
+    for frame in child_c_frames() {
+        b_parsed.extend(parser.feed(&frame));
+    }
+    b_parsed.extend(parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_b","name":"Bash","input":{}}}})
+            .to_string(),
+    ));
+    let root = block_model_index(&b_parsed, model_b, &BlockKind::ToolCall)
+        .expect("main tool root must be attributed to B, not to C");
+    assert_eq!(progress_tokens(&b_parsed), vec![50_000]);
+    assert!(root < progress_index(&b_parsed, 50_000).unwrap());
+}
+
+#[test]
+fn error_block_does_not_release_new_model_progress() {
+    let model_a = "claude-opus-5-5";
+    let model_b = "claude-opus-5-6";
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let mut parser = Parser::new();
+    stream_text_turn(&mut parser, command_id(), model_a, "msg_a", 1_000);
+
+    parser.set_input_command(command_b);
+    let mut b_parsed = parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_b","role":"assistant","model":model_b,"usage":{"input_tokens":50000}}}})
+            .to_string(),
+    );
+    // Битый ввод дочернего вызова даёт корневой по форме блок ошибки: он не доказывает модель.
+    for frame in [
+        json!({"type":"stream_event","parent_tool_use_id":"toolu_task","event":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_child_tool","name":"Bash","input":{}}}}),
+        json!({"type":"stream_event","parent_tool_use_id":"toolu_task","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{"}}}),
+        json!({"type":"stream_event","parent_tool_use_id":"toolu_task","event":{"type":"content_block_stop","index":2}}),
+    ] {
+        b_parsed.extend(parser.feed(&frame.to_string()));
+    }
+    assert!(
+        b_parsed.iter().any(|p| matches!(
+            p,
+            Parsed::Event(AdapterEvent::BlockStarted {
+                kind: BlockKind::Error,
+                ..
+            })
+        )),
+        "the error block must exist: {b_parsed:?}"
+    );
+    assert_eq!(
+        progress_tokens(&b_parsed),
+        Vec::<u64>::new(),
+        "an error block must not release the measurement: {b_parsed:?}"
+    );
+    b_parsed.extend(parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}})
+            .to_string(),
+    ));
+    let root = block_model_index(&b_parsed, model_b, &BlockKind::Text).expect("B root");
+    assert_eq!(progress_tokens(&b_parsed), vec![50_000]);
+    assert!(root < progress_index(&b_parsed, 50_000).unwrap());
+}
+
+#[test]
+fn pending_progress_discarded_at_turn_end_never_releases_later() {
+    let model_a = "claude-opus-5-5";
+    let model_b = "claude-opus-5-6";
+    let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let command_c = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+    let mut parser = Parser::new();
+    stream_text_turn(&mut parser, command_id(), model_a, "msg_a", 1_000);
+
+    // Ход B кончается без единого блока модели B: замер гасится вместе с ходом.
+    parser.set_input_command(command_b);
+    let mut b_parsed = parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_b","role":"assistant","model":model_b,"usage":{"input_tokens":50000}}}})
+            .to_string(),
+    );
+    b_parsed.extend(parser.feed(
+        &json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":[command_b.to_string()],"modelUsage":{model_b:{"contextWindow":200000}}})
+            .to_string(),
+    ));
+    assert_eq!(progress_tokens(&b_parsed), Vec::<u64>::new());
+
+    // Следующий ход того же B ниже порога: старый замер его корнем не выходит.
+    parser.set_input_command(command_c);
+    let mut c_parsed = parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_c2","role":"assistant","model":model_b,"usage":{"input_tokens":5000}}}})
+            .to_string(),
+    );
+    c_parsed.extend(parser.feed(
+        &json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}})
+            .to_string(),
+    ));
+    assert!(
+        block_model_index(&c_parsed, model_b, &BlockKind::Text).is_some(),
+        "the later B root exists: {c_parsed:?}"
+    );
+    assert_eq!(
+        progress_tokens(&c_parsed),
+        Vec::<u64>::new(),
+        "a discarded sample must not cross the turn: {c_parsed:?}"
+    );
+}
+
 #[test]
 fn duplicate_compact_boundary_is_dropped_by_frame_identity() {
     let mut parser = Parser::new();

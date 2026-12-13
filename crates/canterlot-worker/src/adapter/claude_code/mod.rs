@@ -2578,4 +2578,139 @@ mod context_progress_order_tests {
             "root, then progress, then tool result: {flushed:?}"
         );
     }
+
+    fn adapter_after_a_turn() -> ClaudeCodeAdapter {
+        let model_a = "claude-opus-5-5";
+        let command_a = Uuid::parse_str("f9ec973c-53f4-4369-9109-786f38fcb361").unwrap();
+        let mut adapter = ClaudeCodeAdapter::new(
+            ClaudeCodeConfig::default(),
+            PathBuf::from("/tmp/exec"),
+            Duration::from_secs(1),
+        );
+        adapter.parser.set_input_command(command_a);
+        for frame in [
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_a","role":"assistant","model":model_a,"usage":{"input_tokens":1000}}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+            json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":[command_a.to_string()],"modelUsage":{model_a:{"contextWindow":200000}}}),
+        ] {
+            feed(&mut adapter, frame);
+        }
+        drain(&mut adapter);
+        adapter
+    }
+
+    #[test]
+    fn text_root_before_buffered_tool_flush_releases_progress() {
+        let model_b = "claude-opus-5-6";
+        let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        let mut adapter = adapter_after_a_turn();
+        adapter.parser.set_input_command(command_b);
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_b","role":"assistant","model":model_b,"usage":{"input_tokens":50000}}}}),
+        );
+        drain(&mut adapter);
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_b","name":"Bash","input":{}}}}),
+        );
+        assert!(progress_at(&drain(&mut adapter), 50_000).is_none());
+        // Текстовый корень B доходит до вывода раньше сброса вызова: замер — за ним.
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}),
+        );
+        let events = drain(&mut adapter);
+        let text_at = events
+            .iter()
+            .position(|event| {
+                matches!(event, AdapterEvent::BlockStarted {
+                    kind: BlockKind::Text,
+                    parent: None,
+                    model,
+                    ..
+                } if model == model_b)
+            })
+            .expect("B text root reaches output before the tool flush");
+        let progress = progress_at(&events, 50_000)
+            .expect("progress released right after the first actual B root");
+        assert!(text_at < progress, "text root, then progress: {events:?}");
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AdapterEvent::BlockStarted { kind: BlockKind::ToolCall, model, .. } if model == model_b
+            )),
+            "the tool root is still buffered: {events:?}"
+        );
+        for frame in [
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+            json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_b","content":"ok"}]}}),
+        ] {
+            feed(&mut adapter, frame);
+        }
+        let flushed = drain(&mut adapter);
+        assert!(
+            flushed.iter().any(|event| matches!(
+                event,
+                AdapterEvent::BlockStarted { kind: BlockKind::ToolCall, model, .. } if model == model_b
+            )),
+            "the tool root flushes on its result: {flushed:?}"
+        );
+        assert!(
+            progress_at(&flushed, 50_000).is_none(),
+            "the sample is emitted exactly once: {flushed:?}"
+        );
+    }
+
+    #[test]
+    fn compaction_clears_the_buffered_anchor_for_new_samples() {
+        let model_b = "claude-opus-5-6";
+        let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        let mut adapter = adapter_after_a_turn();
+        adapter.parser.set_input_command(command_b);
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_b","role":"assistant","model":model_b,"usage":{"input_tokens":50000}}}}),
+        );
+        drain(&mut adapter);
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_b","name":"Bash","input":{}}}}),
+        );
+        assert!(progress_at(&drain(&mut adapter), 50_000).is_none());
+        feed(
+            &mut adapter,
+            json!({"type":"system","subtype":"compact_boundary","uuid":"b1","compact_metadata":{"trigger":"auto","pre_tokens":50000,"post_tokens":10000}}),
+        );
+        let boundary = drain(&mut adapter);
+        assert!(
+            progress_at(&boundary, 50_000).is_none(),
+            "the held sample must not survive compaction: {boundary:?}"
+        );
+        // Новый замер после границы не захватывается якорем до сжатия.
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_delta","usage":{"input_tokens":15000}}}),
+        );
+        let after = drain(&mut adapter);
+        assert!(
+            progress_at(&after, 15_000).is_some(),
+            "a post-compaction sample must not be captured by the stale anchor: {after:?}"
+        );
+        for frame in [
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+            json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_b","content":"ok"}]}}),
+        ] {
+            feed(&mut adapter, frame);
+        }
+        let flushed = drain(&mut adapter);
+        assert!(
+            progress_at(&flushed, 50_000).is_none() && progress_at(&flushed, 15_000).is_none(),
+            "no stale sample on the later flush: {flushed:?}"
+        );
+    }
 }
