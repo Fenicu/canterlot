@@ -98,20 +98,29 @@ pub fn valid_session_catalog_name(name: &str) -> bool {
         })
 }
 
+// Невидимые заполнители: хангыльские U+115F/U+1160/U+3164/U+FFA0,
+// кхмерские U+17B4/U+17B5 и прочие форматные знаки не различаются для глаза,
+// хотя часть из них проходит проверку alphanumeric.
 fn session_catalog_visually_unsafe(ch: char) -> bool {
     let code = ch as u32;
     matches!(code,
         0x00AD
         | 0x0300..=0x036F
         | 0x0483..=0x0489
+        | 0x115F..=0x1160
+        | 0x17B4..=0x17B5
+        | 0x180E
         | 0x200B..=0x200F
         | 0x202A..=0x202E
         | 0x2060..=0x2064
         | 0x20D0..=0x20F0
+        | 0x3164
         | 0xFE00..=0xFE0F
         | 0xFEFF
+        | 0xFFA0
         | 0xFFF9..=0xFFFB
-        | 0xFDD0..=0xFDEF)
+        | 0xFDD0..=0xFDEF
+        | 0x1BCA0..=0x1BCAF)
         || (code & 0xFFFE) == 0xFFFE
 }
 

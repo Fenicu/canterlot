@@ -780,7 +780,7 @@ impl fmt::Debug for crate::worker::v1::RequestSessionCatalog {
             .field("conversation_id_bytes", &self.conversation_id.len())
             .field("execution_id_bytes", &self.execution_id.len())
             .field("execution_generation", &self.execution_generation)
-            .field("harness", &self.harness)
+            .field("harness_bytes", &self.harness.len())
             .finish()
     }
 }

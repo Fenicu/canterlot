@@ -1701,18 +1701,19 @@ fn session_catalog_messages_roundtrip_and_hide_names_and_ids() {
     let canary_name = "canary-skill-name";
     let canary_selection = "11111111-1111-4111-8111-111111111111";
     let canary_snapshot = "22222222-2222-4222-8222-222222222222";
+    let canary_harness = "canary-harness-value";
     let request = RequestSessionCatalog {
         request_id: "33333333-3333-4333-8333-333333333333".into(),
         conversation_id: "44444444-4444-4444-8444-444444444444".into(),
         execution_id: "55555555-5555-4555-8555-555555555555".into(),
         execution_generation: 7,
-        harness: "codex".into(),
+        harness: canary_harness.into(),
     };
     let down = ControlDown {
         msg: Some(control_down::Msg::RequestSessionCatalog(request.clone())),
     };
     assert_eq!(&down.encode_to_vec()[..2], &[0xD2, 0x01]);
-    assert_roundtrip(down);
+    assert_roundtrip(down.clone());
     let reply = SessionCatalogReply {
         request: Some(request),
         status: SessionCatalogStatus::Ready as i32,
@@ -1726,6 +1727,8 @@ fn session_catalog_messages_roundtrip_and_hide_names_and_ids() {
     for debug in [
         format!("{reply:?}"),
         format!("{:?}", reply.entries[0]),
+        format!("{:?}", reply.request.as_ref().expect("request")),
+        format!("{down:?}"),
         format!(
             "{:?}",
             ControlUp {
@@ -1736,6 +1739,7 @@ fn session_catalog_messages_roundtrip_and_hide_names_and_ids() {
         assert!(!debug.contains(canary_name), "{debug}");
         assert!(!debug.contains(canary_selection), "{debug}");
         assert!(!debug.contains(canary_snapshot), "{debug}");
+        assert!(!debug.contains(canary_harness), "{debug}");
     }
     let up = ControlUp {
         msg: Some(control_up::Msg::SessionCatalog(reply)),
