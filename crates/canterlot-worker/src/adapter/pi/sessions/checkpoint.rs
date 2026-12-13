@@ -1,7 +1,26 @@
 //! Проверенный снимок сессии Pi: чистая проверка байтов журнала без запуска Pi.
 //! Доверенные ожидания (id/cwd, лист, курсор, якорь, отпечаток) даёт вызывающий:
 //! байты сами по себе активную границу и покой процесса не доказывают.
+//!
+//! Применение следующим этапом: издатель на покое хода вызывает
+//! [`validate_settled_snapshot`] или [`derive_prefix_before`], а [`verify_snapshot_again`]
+//! и [`verify_prefix_again`] — повторно на тех же байтах копии перед публикацией.
+//! Только после повторной проверки издатель копирует файл и запускает ребёнка:
+//! для полного снимка — `--fork <снимок>`, для среза — RPC `fork` с
+//! `anchor_entry_id` из [`PrefixCut`], затем сверяет заголовок и лист ребёнка до
+//! первого ввода. Этот модуль файловых операций, RPC и рекламы возможностей не делает.
+//!
+//! Отказ без доказательства: неверная версия заголовка, сжатие и прочие типы
+//! записей, не текстовые блоки (инструменты, карты, размышления), незавершённые
+//! пары пользователь/ассистент, несколько цепочек, разрыв родительских связей,
+//! чужой лист, неоднозначный курсор. Разрешённые доброкачественные записи — только
+//! `model_change` и `thinking_level_change` с их полями, плюс системное сообщение
+//! строго до первого ввода; прочие поля метаданных ассистента не проверяются,
+//! но `stopReason` обязан быть чистым завершением.
 
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fmt;
 
 /// Предел размера журнала снимка: больше — отказ, не усечение.
@@ -16,8 +35,15 @@ pub const SUPPORTED_HEADER_VERSION: u64 = 3;
 pub struct UserInputFingerprint(pub [u8; 32]);
 
 /// Отпечаток именно переданного текста; сверка идёт по записи якоря, не поиском по тексту.
-pub fn user_input_fingerprint(_text: &str) -> UserInputFingerprint {
-    UserInputFingerprint([0; 32])
+pub fn user_input_fingerprint(text: &str) -> UserInputFingerprint {
+    UserInputFingerprint(digest_of(text.as_bytes()))
+}
+
+fn digest_of(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
 }
 
 /// Курсор добавления до целевого хода, захваченный на предыдущем покое.
@@ -140,42 +166,450 @@ impl fmt::Display for CheckpointError {
 
 impl std::error::Error for CheckpointError {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    User(UserInputFingerprint),
+    Assistant,
+    System,
+    Benign,
+}
+
+struct ParsedEntry {
+    start: usize,
+    id: String,
+    parent_id: Option<String>,
+    kind: EntryKind,
+}
+
+struct ParsedSnapshot {
+    session_id: String,
+    cwd: String,
+    leaf_id: String,
+    entries: Vec<ParsedEntry>,
+    pair_count: usize,
+}
+
+fn object_of(value: &Value) -> Result<&Map<String, Value>, CheckpointError> {
+    value.as_object().ok_or(CheckpointError::MalformedLine)
+}
+
+fn non_empty_str<'a>(
+    map: &'a Map<String, Value>,
+    key: &str,
+    error: CheckpointError,
+) -> Result<&'a str, CheckpointError> {
+    let text = map
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or(error)?;
+    Ok(text)
+}
+
+fn check_keys(
+    map: &Map<String, Value>,
+    allowed: &[&str],
+    error: CheckpointError,
+) -> Result<(), CheckpointError> {
+    if map.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Текст из строки или текстовых блоков; любой иной вид содержимого — отказ.
+fn text_of_content(content: &Value, allow_string: bool) -> Result<String, CheckpointError> {
+    if allow_string {
+        if let Some(text) = content.as_str() {
+            return Ok(text.to_owned());
+        }
+    }
+    let blocks = content.as_array().ok_or(CheckpointError::NotTextOnly)?;
+    if blocks.is_empty() {
+        return Err(CheckpointError::NotTextOnly);
+    }
+    let mut text = String::new();
+    for block in blocks {
+        let block = block.as_object().ok_or(CheckpointError::NotTextOnly)?;
+        check_keys(block, &["type", "text"], CheckpointError::NotTextOnly)?;
+        if block.get("type").and_then(Value::as_str) != Some("text") {
+            return Err(CheckpointError::NotTextOnly);
+        }
+        let part = block
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or(CheckpointError::NotTextOnly)?;
+        text.push_str(part);
+    }
+    Ok(text)
+}
+
+fn check_header(
+    header: &Value,
+    expected: &SnapshotExpectation<'_>,
+) -> Result<(String, String), CheckpointError> {
+    let map = object_of(header)?;
+    check_keys(
+        map,
+        &["type", "version", "id", "timestamp", "cwd", "parentSession"],
+        CheckpointError::BadHeader,
+    )?;
+    if map.get("type").and_then(Value::as_str) != Some("session") {
+        return Err(CheckpointError::BadHeader);
+    }
+    let version = map
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or(CheckpointError::BadHeader)?;
+    if version != SUPPORTED_HEADER_VERSION {
+        return Err(CheckpointError::UnsupportedHeaderVersion);
+    }
+    let session_id = non_empty_str(map, "id", CheckpointError::BadHeader)?;
+    if session_id != expected.session_id {
+        return Err(CheckpointError::SessionMismatch);
+    }
+    let cwd = non_empty_str(map, "cwd", CheckpointError::BadHeader)?;
+    if cwd != expected.cwd {
+        return Err(CheckpointError::CwdMismatch);
+    }
+    non_empty_str(map, "timestamp", CheckpointError::BadHeader)?;
+    if map.contains_key("parentSession") {
+        non_empty_str(map, "parentSession", CheckpointError::BadHeader)?;
+    }
+    if expected.session_id.is_empty() || expected.cwd.is_empty() {
+        return Err(CheckpointError::BadHeader);
+    }
+    Ok((session_id.to_owned(), cwd.to_owned()))
+}
+
+fn message_kind(entry: &Map<String, Value>) -> Result<EntryKind, CheckpointError> {
+    check_keys(
+        entry,
+        &["type", "id", "parentId", "timestamp", "message"],
+        CheckpointError::MalformedLine,
+    )?;
+    let message = entry.get("message").ok_or(CheckpointError::MalformedLine)?;
+    let message = object_of(message)?;
+    let role = message
+        .get("role")
+        .and_then(Value::as_str)
+        .ok_or(CheckpointError::UnsupportedRole)?;
+    let content = message
+        .get("content")
+        .ok_or(CheckpointError::MalformedLine)?;
+    match role {
+        "user" | "system" => {
+            check_keys(
+                message,
+                &["role", "content", "timestamp"],
+                CheckpointError::MalformedLine,
+            )?;
+            let text = text_of_content(content, true)?;
+            Ok(if role == "user" {
+                EntryKind::User(UserInputFingerprint(digest_of(text.as_bytes())))
+            } else {
+                EntryKind::System
+            })
+        }
+        "assistant" => {
+            for forbidden in ["toolCalls", "tool_calls", "images"] {
+                if message.contains_key(forbidden) {
+                    return Err(CheckpointError::NotTextOnly);
+                }
+            }
+            text_of_content(content, false)?;
+            if message
+                .get("stopReason")
+                .is_some_and(|stop| stop.as_str() != Some("stop"))
+            {
+                return Err(CheckpointError::AssistantNotStopped);
+            }
+            if message
+                .get("errorMessage")
+                .and_then(Value::as_str)
+                .is_some_and(|error| !error.is_empty())
+            {
+                return Err(CheckpointError::AssistantNotStopped);
+            }
+            Ok(EntryKind::Assistant)
+        }
+        _ => Err(CheckpointError::UnsupportedRole),
+    }
+}
+
+fn parse_snapshot(
+    bytes: &[u8],
+    expected: &SnapshotExpectation<'_>,
+) -> Result<ParsedSnapshot, CheckpointError> {
+    if bytes.is_empty() {
+        return Err(CheckpointError::EmptyInput);
+    }
+    if bytes.len() > MAX_CHECKPOINT_BYTES {
+        return Err(CheckpointError::OversizedInput);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| CheckpointError::MalformedLine)?;
+    if !text.ends_with('\n') {
+        return Err(CheckpointError::MalformedLine);
+    }
+    let mut values: Vec<Value> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            return Err(CheckpointError::MalformedLine);
+        }
+        let value: Value =
+            serde_json::from_str(line).map_err(|_| CheckpointError::MalformedLine)?;
+        if !value.is_object() {
+            return Err(CheckpointError::MalformedLine);
+        }
+        values.push(value);
+        starts.push(offset);
+        offset += chunk.len();
+    }
+    let (session_id, cwd) = check_header(&values[0], expected)?;
+    let raw_entries = &values[1..];
+    if raw_entries.len() > MAX_CHECKPOINT_ENTRIES {
+        return Err(CheckpointError::TooManyEntries);
+    }
+
+    let mut entries: Vec<ParsedEntry> = Vec::with_capacity(raw_entries.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(raw_entries.len());
+    for (index, raw) in raw_entries.iter().enumerate() {
+        let map = object_of(raw)?;
+        let entry_type = map
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .ok_or(CheckpointError::MalformedLine)?;
+        let id = non_empty_str(map, "id", CheckpointError::MissingEntryId)?.to_owned();
+        non_empty_str(map, "timestamp", CheckpointError::MalformedLine)?;
+        if !map.contains_key("parentId") {
+            return Err(CheckpointError::MalformedLine);
+        }
+        let parent_id = match map.get("parentId") {
+            Some(Value::Null) => None,
+            Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+            _ => return Err(CheckpointError::MalformedLine),
+        };
+        if !seen.insert(id.clone()) {
+            return Err(CheckpointError::DuplicateEntryId);
+        }
+        // Одна цепочка в порядке добавления: родитель — ровно предыдущая запись.
+        let expected_parent = entries.last().map(|entry: &ParsedEntry| entry.id.as_str());
+        if parent_id.as_deref() != expected_parent {
+            return Err(CheckpointError::ChainBroken);
+        }
+        let kind = match entry_type {
+            "message" => message_kind(map)?,
+            "model_change" => {
+                check_keys(
+                    map,
+                    &["type", "id", "parentId", "timestamp", "provider", "modelId"],
+                    CheckpointError::MalformedLine,
+                )?;
+                non_empty_str(map, "provider", CheckpointError::MalformedLine)?;
+                non_empty_str(map, "modelId", CheckpointError::MalformedLine)?;
+                EntryKind::Benign
+            }
+            "thinking_level_change" => {
+                check_keys(
+                    map,
+                    &["type", "id", "parentId", "timestamp", "thinkingLevel"],
+                    CheckpointError::MalformedLine,
+                )?;
+                non_empty_str(map, "thinkingLevel", CheckpointError::MalformedLine)?;
+                EntryKind::Benign
+            }
+            _ => return Err(CheckpointError::UnsupportedEntryType),
+        };
+        entries.push(ParsedEntry {
+            start: starts[index + 1],
+            id,
+            parent_id,
+            kind,
+        });
+    }
+
+    if entries.is_empty() {
+        return Err(CheckpointError::IncompletePair);
+    }
+    let leaf_id = entries[entries.len() - 1].id.clone();
+    if leaf_id != expected.leaf_id {
+        return Err(CheckpointError::LeafMismatch);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        Preamble,
+        OpenUser,
+        ClosedPair,
+    }
+    let mut phase = Phase::Preamble;
+    let mut pair_count = 0usize;
+    for entry in &entries {
+        match entry.kind {
+            EntryKind::Benign => {}
+            EntryKind::System => {
+                if phase != Phase::Preamble {
+                    return Err(CheckpointError::MisplacedSystemMessage);
+                }
+            }
+            EntryKind::User(_) => {
+                if phase == Phase::OpenUser {
+                    return Err(CheckpointError::IncompletePair);
+                }
+                phase = Phase::OpenUser;
+            }
+            EntryKind::Assistant => {
+                if phase != Phase::OpenUser {
+                    return Err(CheckpointError::IncompletePair);
+                }
+                pair_count += 1;
+                phase = Phase::ClosedPair;
+            }
+        }
+    }
+    if phase == Phase::OpenUser || pair_count == 0 {
+        return Err(CheckpointError::IncompletePair);
+    }
+
+    Ok(ParsedSnapshot {
+        session_id,
+        cwd,
+        leaf_id,
+        entries,
+        pair_count,
+    })
+}
+
 /// Проверить снимок завершённого хода: одна активная цепочка, только текст, пары завершены.
+/// Полный снимок тем самым годен как контрольная точка бокового хода.
 pub fn validate_settled_snapshot(
-    _bytes: &[u8],
-    _expected: &SnapshotExpectation<'_>,
+    bytes: &[u8],
+    expected: &SnapshotExpectation<'_>,
 ) -> Result<SettledSnapshot, CheckpointError> {
-    Err(CheckpointError::MalformedLine)
+    let parsed = parse_snapshot(bytes, expected)?;
+    Ok(SettledSnapshot {
+        session_id: parsed.session_id,
+        cwd: parsed.cwd,
+        leaf_id: parsed.leaf_id,
+        entry_count: parsed.entries.len(),
+        pair_count: parsed.pair_count,
+        byte_len: bytes.len(),
+        sha256: digest_of(bytes),
+    })
 }
 
 /// Вывести исключающий префикс до якоря из проверенного снимка.
 pub fn derive_prefix_before(
-    _bytes: &[u8],
-    _expected: &SnapshotExpectation<'_>,
-    _cursor: AppendCursor<'_>,
-    _anchor: &UserAnchor<'_>,
+    bytes: &[u8],
+    expected: &SnapshotExpectation<'_>,
+    cursor: AppendCursor<'_>,
+    anchor: &UserAnchor<'_>,
 ) -> Result<PrefixCut, CheckpointError> {
-    Err(CheckpointError::MalformedLine)
+    let parsed = parse_snapshot(bytes, expected)?;
+    let anchor_index = parsed
+        .entries
+        .iter()
+        .position(|entry| entry.id == anchor.entry_id)
+        .ok_or(CheckpointError::AnchorNotFound)?;
+    let anchor_entry = &parsed.entries[anchor_index];
+    let fingerprint = match anchor_entry.kind {
+        EntryKind::User(fingerprint) => fingerprint,
+        _ => return Err(CheckpointError::AnchorNotUser),
+    };
+    if anchor_entry.parent_id.as_deref() != anchor.parent_id {
+        return Err(CheckpointError::AnchorParentMismatch);
+    }
+    if fingerprint != anchor.fingerprint {
+        return Err(CheckpointError::AnchorFingerprintMismatch);
+    }
+    match cursor {
+        AppendCursor::FirstInput => {
+            let has_earlier_user = parsed.entries[..anchor_index]
+                .iter()
+                .any(|entry| matches!(entry.kind, EntryKind::User(_)));
+            if has_earlier_user {
+                return Err(CheckpointError::DoubleCandidateAfterCursor);
+            }
+        }
+        AppendCursor::After(cursor_id) => {
+            let cursor_index = parsed
+                .entries
+                .iter()
+                .position(|entry| entry.id == cursor_id)
+                .ok_or(CheckpointError::CursorNotFound)?;
+            if cursor_index >= anchor_index {
+                return Err(CheckpointError::CursorAfterAnchor);
+            }
+            let has_other_user = parsed.entries[cursor_index + 1..anchor_index]
+                .iter()
+                .any(|entry| matches!(entry.kind, EntryKind::User(_)));
+            if has_other_user {
+                return Err(CheckpointError::DoubleCandidateAfterCursor);
+            }
+        }
+    }
+
+    let prefix_entry_count = anchor_index;
+    let prefix_pair_count = parsed.entries[..anchor_index]
+        .iter()
+        .filter(|entry| matches!(entry.kind, EntryKind::User(_)))
+        .count();
+    let prefix_byte_len = anchor_entry.start;
+    Ok(PrefixCut {
+        session_id: parsed.session_id,
+        cwd: parsed.cwd,
+        leaf_id: parsed.leaf_id,
+        anchor_entry_id: anchor_entry.id.clone(),
+        anchor_parent_id: anchor_entry.parent_id.clone(),
+        prefix_leaf_id: anchor_entry.parent_id.clone(),
+        prefix_entry_count,
+        prefix_pair_count,
+        prefix_byte_len,
+        prefix_sha256: digest_of(&bytes[..prefix_byte_len]),
+    })
 }
 
-/// Полная SettledSnapshot уже есть полный контрольный снимок для бокового хода:
-/// издатель повторно проверяет её этими байтами сразу перед публикацией и запуском.
+/// Издатель повторно проверяет снимок этими байтами сразу перед публикацией и запуском.
 pub fn verify_snapshot_again(
-    _bytes: &[u8],
-    _snapshot: &SettledSnapshot,
+    bytes: &[u8],
+    snapshot: &SettledSnapshot,
 ) -> Result<(), CheckpointError> {
-    Err(CheckpointError::DigestMismatch)
+    let expected = SnapshotExpectation {
+        session_id: &snapshot.session_id,
+        cwd: &snapshot.cwd,
+        leaf_id: &snapshot.leaf_id,
+    };
+    let revalidated = validate_settled_snapshot(bytes, &expected)?;
+    if revalidated.sha256 != snapshot.sha256 {
+        return Err(CheckpointError::DigestMismatch);
+    }
+    if revalidated != *snapshot {
+        return Err(CheckpointError::CutMismatch);
+    }
+    Ok(())
 }
 
 /// Повторно вывести префикс и сверить все поля с ранее выведенным срезом.
 pub fn verify_prefix_again(
-    _bytes: &[u8],
-    _expected: &SnapshotExpectation<'_>,
-    _cursor: AppendCursor<'_>,
-    _anchor: &UserAnchor<'_>,
-    _cut: &PrefixCut,
+    bytes: &[u8],
+    expected: &SnapshotExpectation<'_>,
+    cursor: AppendCursor<'_>,
+    anchor: &UserAnchor<'_>,
+    cut: &PrefixCut,
 ) -> Result<(), CheckpointError> {
-    Err(CheckpointError::DigestMismatch)
+    let rederived = derive_prefix_before(bytes, expected, cursor, anchor)?;
+    if rederived.prefix_sha256 != cut.prefix_sha256 {
+        return Err(CheckpointError::DigestMismatch);
+    }
+    if rederived != *cut {
+        return Err(CheckpointError::CutMismatch);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
