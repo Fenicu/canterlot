@@ -580,16 +580,50 @@ fn digest_of(bytes: &[u8]) -> String {
     out
 }
 
-/// Последняя операция, которая писала compose. Только она доказывает версию файла:
-/// более ранние записи могла переписать следующая операция, поэтому их отпечатки и
-/// версии не принимаются.
+/// Операция, которая действительно писала compose, и версия, на которую файл указывает.
+pub(crate) struct ComposeWriter {
+    pub kind: OpKind,
+    pub version: Version,
+    pub digest: Option<String>,
+}
+
+/// Последняя операция, которая действительно писала compose. Завершённая неудачей
+/// подготовка, не тронувшая файл, пропускается; откат доказывает прежнюю версию, а не
+/// цель. Если запись явно писала файл, но версию доказать нельзя, более старые записи
+/// не подставляются.
 pub(crate) fn last_writer(
     layout: &Layout,
     current: &OpRecord,
-) -> Result<Option<OpRecord>, CtlError> {
-    Ok(ops::all(&layout.ops_dir())?.into_iter().rev().find(|rec| {
-        rec.id != current.id && matches!(rec.kind, OpKind::Install | OpKind::Update | OpKind::Adopt)
-    }))
+) -> Result<Option<ComposeWriter>, CtlError> {
+    for rec in ops::all(&layout.ops_dir())?.into_iter().rev() {
+        if rec.id == current.id
+            || !matches!(rec.kind, OpKind::Install | OpKind::Update | OpKind::Adopt)
+        {
+            continue;
+        }
+        let digest = rec.details.compose_digest;
+        let wrote = digest.is_some()
+            || matches!(
+                rec.result,
+                Some(OpResult::Done | OpResult::RolledBack { .. } | OpResult::Aborted { .. })
+            );
+        if !wrote {
+            continue;
+        }
+        let version = match &rec.result {
+            Some(OpResult::Done | OpResult::Aborted { .. }) => rec.target.clone(),
+            _ => rec.previous.clone(),
+        };
+        let Some(version) = version else {
+            return Ok(None);
+        };
+        return Ok(Some(ComposeWriter {
+            kind: rec.kind,
+            version,
+            digest,
+        }));
+    }
+    Ok(None)
 }
 
 /// Сверяет файлы compose с побайтными рендерами установщика. Разбора YAML нет: любой
@@ -602,7 +636,20 @@ pub(crate) fn compose_evidence(
 ) -> Result<ComposeEvidence, CtlError> {
     let dir = layout.compose_dir();
     let Some(base) = read_compose(&dir.join("compose.yaml"))? else {
-        return Ok(ComposeEvidence::Missing);
+        // Базы нет: точный оставшийся файл ограждения терять нечего, а чужой или
+        // нечитаемый — не «чистая» пара, его нельзя перезаписать как новую установку.
+        let fenced = dir.join("compose.fenced.yaml");
+        return match read_compose(&fenced)? {
+            None => Ok(ComposeEvidence::Missing),
+            Some(bytes) if bytes == render::render_compose_fenced().as_bytes() => {
+                Ok(ComposeEvidence::Missing)
+            }
+            Some(_) => Err(CtlError::Other(format!(
+                "compose_fenced_unverified: {} is not the installer's fenced render and {} is missing; the files are left untouched",
+                fenced.display(),
+                dir.join("compose.yaml").display()
+            ))),
+        };
     };
     let matches_digest = digest.is_some_and(|digest| digest == digest_of(&base));
     let matches_render = accepted
@@ -642,12 +689,12 @@ fn write_hub_files(
     // с точным рендером: явное доверие в нём не должно исчезнуть молча.
     if render::installer_public_roots(version) {
         let mut accepted = vec![version.clone()];
-        if let Some(writer) = last_writer(layout, rec)?
-            && let Some(previous) = writer.target
-        {
-            accepted.push(previous);
+        let mut digest = None;
+        if let Some(writer) = last_writer(layout, rec)? {
+            accepted.push(writer.version);
+            digest = writer.digest;
         }
-        match compose_evidence(layout, state, &accepted, None)? {
+        match compose_evidence(layout, state, &accepted, digest.as_deref())? {
             ComposeEvidence::Missing | ComposeEvidence::Matches => {}
             ComposeEvidence::Altered => {
                 return Err(CtlError::Other(format!(

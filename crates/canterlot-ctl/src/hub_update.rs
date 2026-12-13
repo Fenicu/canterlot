@@ -571,27 +571,57 @@ impl Job<'_> {
 
     /// Точные рендеры, которые шаг обновления вправе увидеть в compose. Прерванная
     /// перерисовка оставляет ровно прежнюю или целевую версию: других доказательств нет.
-    fn phase_evidence(&self, rec: &OpRecord) -> Option<Vec<Version>> {
-        let target = rec.target.clone()?;
-        if !render::installer_public_roots(&target) {
-            return None;
+    /// Защищённая фаза без записанных версий — не старая цель, а отказ: проверку
+    /// выключить нельзя.
+    fn phase_evidence(&self, rec: &OpRecord) -> Result<Option<Vec<Version>>, CtlError> {
+        let phase = rec.phase.as_str();
+        let protected = matches!(
+            phase,
+            "fence"
+                | "dump"
+                | "unfence"
+                | "candidate"
+                | "rollback_restore"
+                | "rollback_swap"
+                | "rollback_start"
+                | "admit"
+                | "post"
+        );
+        if !protected {
+            return Ok(None);
         }
-        let previous = rec.previous.clone()?;
-        Some(match rec.phase.as_str() {
-            "fence" | "dump" | "unfence" => vec![previous],
-            "candidate" | "rollback_restore" | "rollback_swap" | "rollback_start" => {
-                vec![previous, target]
-            }
+        let Some(target) = rec.target.clone() else {
+            return Err(self.ambiguous_err(
+                rec,
+                "the record has no target version, so compose cannot be verified for this phase",
+            ));
+        };
+        if !render::installer_public_roots(&target) {
+            return Ok(None);
+        }
+        let needs_previous = !matches!(phase, "admit" | "post");
+        let previous = if needs_previous {
+            Some(rec.previous.clone().ok_or_else(|| {
+                self.ambiguous_err(
+                    rec,
+                    "the record has no previous version, so compose cannot be verified for this phase",
+                )
+            })?)
+        } else {
+            None
+        };
+        Ok(Some(match phase {
+            "fence" | "dump" | "unfence" => vec![previous.expect("required above")],
             "admit" | "post" => vec![target],
-            _ => return None,
-        })
+            _ => vec![previous.expect("required above"), target],
+        }))
     }
 
     /// Общая сверка в начале шага: файлы, которые шаг может использовать или
     /// переписать, обязаны быть точными рендерами фазы. В окне расхождение — ручная
     /// неоднозначность, а не догадка; ни одна команда не запускается.
     fn check_phase_evidence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
-        let Some(accepted) = self.phase_evidence(rec) else {
+        let Some(accepted) = self.phase_evidence(rec)? else {
             return Ok(());
         };
         match install::compose_evidence(self.layout, &self.state, &accepted, None) {

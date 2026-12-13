@@ -918,8 +918,8 @@ impl Job<'_> {
         let Some(writer) = install::last_writer(self.layout, rec)? else {
             return Ok(None);
         };
-        if writer.kind == OpKind::Adopt && writer.target.as_ref() == Some(target) {
-            return Ok(writer.details.compose_digest);
+        if writer.kind == OpKind::Adopt && writer.version == *target {
+            return Ok(writer.digest);
         }
         Ok(None)
     }
