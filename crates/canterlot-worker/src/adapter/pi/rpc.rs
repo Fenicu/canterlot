@@ -83,6 +83,19 @@ fn parse_line(line: &[u8]) -> Incoming {
     }
 }
 
+/// Известная форма отказа команды расширения: `extensionPath` ровно равен
+/// ожидаемому пути, событие — `command`, а `error` — непустая строка. Текст
+/// ошибки здесь не читается дальше самой проверки: наружу он не идёт.
+fn command_error_matches(frame: &Value, extension_path: &str) -> bool {
+    frame.get("type").and_then(Value::as_str) == Some("extension_error")
+        && frame.get("extensionPath").and_then(Value::as_str) == Some(extension_path)
+        && frame.get("event").and_then(Value::as_str) == Some("command")
+        && frame
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|error| error.chars().any(|c| !c.is_whitespace()))
+}
+
 fn diagnostic(message: String, bytes: Option<usize>) -> Value {
     json!({
         "type": DIAGNOSTIC_TYPE,
@@ -255,6 +268,26 @@ impl RpcChannel {
         body: Value,
         deadline: Duration,
     ) -> Result<Value, RpcError> {
+        Ok(self
+            .request_with_id_watching(id, kind, body, deadline, None)
+            .await?
+            .0)
+    }
+
+    /// Тот же запрос с наблюдением только за кадрами этого ожидания: второй
+    /// элемент результата — был ли среди них явный отказ команды с путём
+    /// `watch` (например, `command:boom`). Кадры, уже лежащие в очереди
+    /// `pending` до запроса, не смотрятся: старый кадр не должен помечать
+    /// следующий ввод. Совпавшие кадры, как и все остальные, всё равно
+    /// встают в очередь для перевода в диагностику.
+    pub async fn request_with_id_watching(
+        &mut self,
+        id: &str,
+        kind: &str,
+        body: Value,
+        deadline: Duration,
+        watch: Option<&str>,
+    ) -> Result<(Value, bool), RpcError> {
         let Value::Object(mut fields) = body else {
             return Err(RpcError::Invalid("body must be an object"));
         };
@@ -264,11 +297,15 @@ impl RpcChannel {
         self.write_raw(&Value::Object(fields))?;
         self.flush().await?;
         let wait = async {
+            let mut seen = false;
             loop {
                 let Some(frame) = self.recv().await else {
                     return Err(RpcError::Closed);
                 };
                 if frame.get("type").and_then(Value::as_str) != Some("response") {
+                    if watch.is_some_and(|path| command_error_matches(&frame, path)) {
+                        seen = true;
+                    }
                     let response = self.service.as_mut().and_then(|service| service(&frame));
                     if let Some(response) = response {
                         self.write_raw(&response)?;
@@ -283,7 +320,7 @@ impl RpcChannel {
                     continue;
                 }
                 if frame.get("success").and_then(Value::as_bool) == Some(true) {
-                    return Ok(frame.get("data").cloned().unwrap_or(Value::Null));
+                    return Ok((frame.get("data").cloned().unwrap_or(Value::Null), seen));
                 }
                 let error = frame
                     .get("error")
