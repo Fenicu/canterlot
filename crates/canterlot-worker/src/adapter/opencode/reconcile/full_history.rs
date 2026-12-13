@@ -10,7 +10,7 @@ use super::prefix::{
 use std::{fmt, time::Duration};
 use tokio::time::Instant;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FullHistoryError {
     InvalidSession,
     DeadlineExceeded,
@@ -31,6 +31,13 @@ impl FullHistoryError {
             Self::Http(HttpError::Status { .. }) => "http_status".into(),
             Self::Prefix(error) => error.code().into(),
         }
+    }
+}
+
+// В ошибку доказательства не попадает ни тело ответа, ни его тег: только стабильный код.
+impl fmt::Debug for FullHistoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FullHistoryError({})", self.code())
     }
 }
 
@@ -60,6 +67,29 @@ impl From<PrefixError> for FullHistoryError {
 /// Абсолютный срок общего сканирования от текущего момента.
 pub fn deadline_from_now(timeout: Duration) -> Instant {
     Instant::now() + timeout
+}
+
+/// Вызывающий может только ужать бюджеты: жёсткие потолки доказательства не повышаются.
+fn clamp_budgets(budgets: HistoryBudgets) -> HistoryBudgets {
+    let hard = HistoryBudgets::default();
+    HistoryBudgets {
+        max_bytes: budgets.max_bytes.min(hard.max_bytes),
+        max_items: budgets.max_items.min(hard.max_items),
+        max_pages: budgets.max_pages.min(hard.max_pages),
+    }
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, FullHistoryError> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(FullHistoryError::DeadlineExceeded)
+    } else {
+        Ok(left)
+    }
+}
+
+fn check_deadline(deadline: Instant) -> Result<(), FullHistoryError> {
+    remaining(deadline).map(|_| ())
 }
 
 fn check_args(
@@ -111,14 +141,16 @@ pub async fn read_full_history(
     budgets: HistoryBudgets,
     page_size: usize,
 ) -> Result<FullHistory, FullHistoryError> {
+    let budgets = clamp_budgets(budgets);
     check_args(session_id, budgets, page_size)?;
     let mut accumulator = HistoryAccumulator::new(session_id, budgets, PageOrder::Descending);
     let mut cursor: Option<String> = None;
     let mut spent: usize = 0;
+    let mut pages: usize = 0;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(FullHistoryError::DeadlineExceeded);
+        // Число страниц проверяется до отправки: лишнего GET доказательство не делает.
+        if pages >= budgets.max_pages {
+            return Err(FullHistoryError::BudgetExceeded);
         }
         let Some(cap) = budgets.max_bytes.checked_sub(spent).filter(|cap| *cap > 0) else {
             return Err(FullHistoryError::BudgetExceeded);
@@ -130,7 +162,9 @@ pub async fn read_full_history(
             ),
             None => format!("/api/session/{session_id}/message?limit={page_size}&order=desc"),
         };
-        let fetched = http.get_bounded(&path, remaining, cap).await;
+        // Остаток срока считается последним перед отправкой: подготовка запрос не растягивает.
+        let left = remaining(deadline)?;
+        let fetched = http.get_bounded(&path, left, cap).await;
         let (reply, bytes) = match fetched {
             Ok(found) => found,
             Err(error) => {
@@ -144,6 +178,9 @@ pub async fn read_full_history(
                 return Err(error);
             }
         };
+        // Успех, завершившийся после срока (обмен, разбор, счётчик), успехом не выходит.
+        check_deadline(deadline)?;
+        pages += 1;
         spent = spent
             .checked_add(bytes)
             .ok_or(FullHistoryError::BudgetExceeded)?;
@@ -154,13 +191,16 @@ pub async fn read_full_history(
             using_cursor: cursor.as_deref(),
             order: PageOrder::Descending,
         })?;
+        check_deadline(deadline)?;
         if accumulator.is_complete() {
             break;
         }
         // Накопитель уже доказал, что неполная страница обязана нести курсор.
         cursor = Some(next_cursor(&reply).ok_or(PrefixError::MissingCursor)?);
     }
-    Ok(accumulator.finish()?)
+    let history = accumulator.finish()?;
+    check_deadline(deadline)?;
+    Ok(history)
 }
 
 /// Два полных чтения под одним абсолютным сроком; возвращается первое, неизменное.
@@ -174,6 +214,7 @@ pub async fn read_stable_full_history(
     let first = read_full_history(http, session_id, deadline, budgets, page_size).await?;
     let second = read_full_history(http, session_id, deadline, budgets, page_size).await?;
     super::prefix::assert_stable(&first, &second)?;
+    check_deadline(deadline)?;
     Ok(first)
 }
 
@@ -196,6 +237,7 @@ mod tests {
         Reply(String),
         Hang,
         Truncated(String),
+        Status(u16, Vec<(String, String)>, String),
     }
 
     struct Mock {
@@ -252,6 +294,17 @@ mod tests {
                         let _ = stream.write_all(head.as_bytes()).await;
                         let _ = stream.write_all(body.as_bytes()).await;
                         let _ = stream.shutdown().await;
+                    }
+                    Some(Script::Status(status, headers, body)) => {
+                        let mut reply = format!("HTTP/1.1 {status} Status\r\n");
+                        for (name, value) in headers {
+                            reply.push_str(&format!("{name}: {value}\r\n"));
+                        }
+                        reply.push_str(&format!(
+                            "content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        ));
+                        let _ = stream.write_all(reply.as_bytes()).await;
                     }
                     other => {
                         let body = match other {
@@ -669,6 +722,208 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, FullHistoryError::Http(HttpError::Lost));
         assert_eq!(mock.requests().len(), 1);
+        mock.stop();
+    }
+
+    #[tokio::test]
+    async fn max_pages_one_never_dispatches_second_page() {
+        let records = three_turns(PARENT);
+        let scripts = desc_scripts(&records, 2, &["c0", "c1", "c2", "c3"]);
+        let mock = start_mock(scripts).await;
+        let http = Http::new(mock.base.clone(), "password".into())
+            .await
+            .unwrap();
+        let budgets = HistoryBudgets {
+            max_pages: 1,
+            ..HistoryBudgets::default()
+        };
+        let error = read_full_history(
+            &http,
+            PARENT,
+            deadline_from_now(Duration::from_secs(30)),
+            budgets,
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, FullHistoryError::BudgetExceeded);
+        assert_eq!(mock.requests().len(), 1);
+        mock.stop();
+    }
+
+    #[tokio::test]
+    async fn second_body_is_bounded_by_shrinking_remaining_bytes() {
+        let records = three_turns(PARENT);
+        let wire: Vec<Value> = records.iter().rev().cloned().collect();
+        let first = page_body(&wire[..2], Some("c0"));
+        let second = page_body(&wire[2..4], Some("c1"));
+        let budgets = HistoryBudgets {
+            max_bytes: first.len() + second.len() - 1,
+            ..HistoryBudgets::default()
+        };
+        let mock = start_mock(vec![Script::Reply(first), Script::Reply(second)]).await;
+        let http = Http::new(mock.base.clone(), "password".into())
+            .await
+            .unwrap();
+        let error = read_full_history(
+            &http,
+            PARENT,
+            deadline_from_now(Duration::from_secs(30)),
+            budgets,
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, FullHistoryError::BudgetExceeded);
+        assert_eq!(mock.requests().len(), 2);
+        mock.stop();
+    }
+
+    #[tokio::test]
+    async fn raised_budgets_are_clamped_to_hard_ceilings() {
+        let mut records = Vec::new();
+        for index in 0..70u64 {
+            records.extend(turn(
+                PARENT,
+                &format!("m{index}"),
+                "text",
+                &format!("cmd-{index:04}"),
+                10 + index * 10,
+            ));
+        }
+        let owned: Vec<String> = (0..210).map(|index| format!("c{index}")).collect();
+        let cursors: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mock = start_mock(desc_scripts(&records, 1, &cursors)).await;
+        let http = Http::new(mock.base.clone(), "password".into())
+            .await
+            .unwrap();
+        let budgets = HistoryBudgets {
+            max_bytes: usize::MAX,
+            max_items: usize::MAX,
+            max_pages: usize::MAX,
+        };
+        let error = read_full_history(
+            &http,
+            PARENT,
+            deadline_from_now(Duration::from_secs(30)),
+            budgets,
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, FullHistoryError::BudgetExceeded);
+        // Потолок в 64 страницы действует до отправки 65-й, несмотря на запрос вызывающего.
+        assert_eq!(mock.requests().len(), 64);
+        mock.stop();
+    }
+
+    #[tokio::test]
+    async fn strict_json_rejects_unpaired_surrogate_but_tail_decode_repairs_it() {
+        let valid = page_body(&three_turns(PARENT), None);
+        let broken = valid.replacen("\"same text\"", "\"bad \\ud83d text\"", 1);
+        assert_ne!(broken, valid);
+        // Обычный путь хвоста по-прежнему ремонтирует суррогат; доказательство — нет.
+        let repaired = crate::adapter::opencode::http::decode_json(broken.as_bytes()).unwrap();
+        assert!(repaired.to_string().contains('\u{fffd}'));
+
+        let mock = start_mock(vec![Script::Reply(broken)]).await;
+        let http = Http::new(mock.base.clone(), "password".into())
+            .await
+            .unwrap();
+        let error = read_full_history(
+            &http,
+            PARENT,
+            deadline_from_now(Duration::from_secs(30)),
+            HistoryBudgets::default(),
+            100,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, FullHistoryError::Http(HttpError::Decode));
+        assert_eq!(mock.requests().len(), 1);
+        mock.stop();
+    }
+
+    #[tokio::test]
+    async fn redirect_partial_and_content_range_never_prove_history() {
+        let valid = page_body(&three_turns(PARENT), None);
+        let cases: Vec<(Script, u16)> = vec![
+            (
+                Script::Status(
+                    302,
+                    vec![(
+                        "location".to_owned(),
+                        "/api/session/ses_parent/message?limit=100".to_owned(),
+                    )],
+                    String::new(),
+                ),
+                302,
+            ),
+            (
+                Script::Status(
+                    206,
+                    vec![("content-range".to_owned(), "bytes 0-10/100".to_owned())],
+                    valid.clone(),
+                ),
+                206,
+            ),
+            (
+                Script::Status(
+                    200,
+                    vec![("content-range".to_owned(), "bytes 0-10/100".to_owned())],
+                    valid,
+                ),
+                200,
+            ),
+        ];
+        for (script, status) in cases {
+            let mock = start_mock(vec![script]).await;
+            let http = Http::new(mock.base.clone(), "password".into())
+                .await
+                .unwrap();
+            let error = read_full_history(
+                &http,
+                PARENT,
+                deadline_from_now(Duration::from_secs(30)),
+                HistoryBudgets::default(),
+                100,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                FullHistoryError::Http(HttpError::Status {
+                    status,
+                    tag: "UnknownError".to_owned(),
+                    locked: false,
+                }),
+                "status {status}"
+            );
+            assert_eq!(mock.requests().len(), 1, "status {status}");
+            mock.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn server_error_tag_and_body_never_reach_reader_error() {
+        let body = r#"{"_tag":"SecretTagFromBody","message":"secret body text"}"#;
+        let mock = start_mock(vec![Script::Status(500, vec![], body.to_owned())]).await;
+        let http = Http::new(mock.base.clone(), "password".into())
+            .await
+            .unwrap();
+        let error = read_full_history(
+            &http,
+            PARENT,
+            deadline_from_now(Duration::from_secs(30)),
+            HistoryBudgets::default(),
+            100,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "http_status");
+        assert!(!format!("{error:?}").contains("SecretTagFromBody"));
+        assert!(!format!("{error:?}").contains("secret body text"));
+        assert!(!format!("{error}").contains("SecretTagFromBody"));
         mock.stop();
     }
 }
