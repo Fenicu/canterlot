@@ -86,6 +86,13 @@ struct Options {
     exit_on: Option<String>,
     queued_prompt: bool,
     model_mismatch: bool,
+    /// Модель, которой нет в живом реестре свежего процесса: `set_model` для
+    /// неё отказывает, а на возобновлённом — отвечает успехом, не меняя модель.
+    missing_model: Option<String>,
+    /// Возобновлённый процесс стартует с чужой моделью и не меняет её по `set_model`.
+    resumed_wrong_model: bool,
+    /// Процесс поднят с `--session`: продолжение прежнего файла.
+    resumed: bool,
     clear_steer: Option<String>,
     compact_refused: bool,
     prompt_refused: bool,
@@ -111,13 +118,18 @@ fn parse_options(args: &[String]) -> Options {
         match args[index].as_str() {
             "--script" => options.script = Some(value(index).into()),
             "--log" => options.log = Some(value(index).into()),
-            "--session" => options.session = Some(value(index).into()),
+            "--session" => {
+                options.session = Some(value(index).into());
+                options.resumed = true;
+            }
             "--session-dir" => options.session_dir = Some(value(index).into()),
             "--control" => options.control = Some(value(index).into()),
             "--exit-on" => options.exit_on = Some(value(index)),
             "--exit-on-delta" => options.exit_on_delta = true,
             "--queued-prompt" => options.queued_prompt = true,
             "--model-mismatch" => options.model_mismatch = true,
+            "--missing-model" => options.missing_model = Some(value(index)),
+            "--resumed-wrong-model" => options.resumed_wrong_model = true,
             "--clear-steer" => options.clear_steer = Some(value(index)),
             "--compact-refused" => options.compact_refused = true,
             "--prompt-refused" => options.prompt_refused = true,
@@ -423,7 +435,19 @@ impl Fake {
                     .and_then(Value::as_str)
                     .unwrap_or("m")
                     .to_owned();
-                if !self.options.model_mismatch {
+                let requested = format!("{provider}/{model_id}");
+                if self.options.missing_model.as_deref() == Some(requested.as_str())
+                    && !self.options.resumed
+                {
+                    self.refuse(&id, "set_model", &format!("Model not found: {requested}"))
+                        .await;
+                    return true;
+                }
+                let claim_only = self.options.model_mismatch
+                    || (self.options.resumed && self.options.resumed_wrong_model)
+                    || (self.options.resumed
+                        && self.options.missing_model.as_deref() == Some(requested.as_str()));
+                if !claim_only {
                     self.model_provider = provider.clone();
                     self.model_id = model_id.clone();
                 }
@@ -615,14 +639,19 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         let _ = std::fs::remove_file(path);
         return ExitCode::from(1);
     }
+    let (model_provider, model_id) = if options.resumed && options.resumed_wrong_model {
+        ("wrong".into(), "x".into())
+    } else {
+        ("mock".into(), "m".into())
+    };
     let mut fake = Fake {
         options,
         scenario,
         session,
         session_id,
         nonce: nonce.clone(),
-        model_provider: "mock".into(),
-        model_id: "m".into(),
+        model_provider,
+        model_id,
         thinking: "low".into(),
         out: tokio::io::stdout(),
         stop: false,
