@@ -570,11 +570,11 @@ mod tests {
     /// посторонний ответ: он встаёт в очередь по месту прихода, один раз.
     #[tokio::test]
     async fn late_prompt_response_is_parked_once_during_an_unrelated_request() {
-        let (channel_write, mut test_read) = duplex(4096);
-        let (mut test_write, channel_read) = duplex(4096);
+        let (channel_write, test_read) = duplex(4096);
+        let (test_write, channel_read) = duplex(4096);
         let mut channel = channel(channel_write, channel_read);
         let late = "{\"type\":\"response\",\"id\":\"c_cmd_1\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}".to_owned();
-        let server = serve_unrelated(&mut test_read, &mut test_write, vec![late.clone(), late]);
+        let server = serve_unrelated(test_read, test_write, vec![late.clone(), late]);
         channel
             .write_raw(&json!({"id": "c_cmd_1", "type": "prompt", "message": "hi"}))
             .unwrap();
@@ -598,11 +598,11 @@ mod tests {
     #[tokio::test]
     async fn unretained_late_responses_are_still_dropped() {
         for retain in [None, Some("c_other_1"), Some("c_cmd_1")] {
-            let (channel_write, mut test_read) = duplex(4096);
-            let (mut test_write, channel_read) = duplex(4096);
+            let (channel_write, test_read) = duplex(4096);
+            let (test_write, channel_read) = duplex(4096);
             let mut channel = channel(channel_write, channel_read);
             let late = "{\"type\":\"response\",\"id\":\"c_cmd_1\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}".to_owned();
-            let server = serve_unrelated(&mut test_read, &mut test_write, vec![late]);
+            let server = serve_unrelated(test_read, test_write, vec![late]);
             channel
                 .write_raw(&json!({"id": "c_cmd_1", "type": "prompt", "message": "hi"}))
                 .unwrap();

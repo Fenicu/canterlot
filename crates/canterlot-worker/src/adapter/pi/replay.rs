@@ -358,11 +358,10 @@ impl Fake {
             self.emit_step(step, id).await;
             return;
         };
-        let mut outputs = step.outputs.into_iter().peekable();
         if self.options.prompt_gate_all {
             self.hold_prompt(&dir).await;
         }
-        while let Some(frame) = outputs.next() {
+        for frame in step.outputs {
             if self.stop {
                 return;
             }

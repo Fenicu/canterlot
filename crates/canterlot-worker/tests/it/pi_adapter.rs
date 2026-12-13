@@ -3148,7 +3148,7 @@ async fn late_refusal_after_timeout_poisons_the_proof() {
     assert!(
         !seen.iter().any(|event| matches!(
             event,
-            AdapterEvent::InputRejected { command_id: rejected } if *rejected == command_id
+            AdapterEvent::InputRejected { command_id: rejected, .. } if *rejected == command_id
         )),
         "a late refusal must not silently resolve the pause: {seen:?}"
     );
