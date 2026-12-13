@@ -2,9 +2,16 @@ import { quoted } from './copy';
 import { sessionTitle } from './defs/sessions';
 import type { CardCall, CardLink } from './types';
 
+/**
+ * Id сессии в адресе ленты: буквы, цифры, дефис и подчёркивание. Слэш или точка-сегмент увели бы
+ * из ленты, `?` и `#` отрезали бы остаток адреса, управляющие байты его сломали бы. Такой id
+ * модель могла прислать сама, поэтому строкой он остаётся текстом, а не ссылкой.
+ */
+const SESSION_ID = /^[0-9A-Za-z][0-9A-Za-z_-]*$/;
+
 /** Ссылка на сессию из строки карточки: заголовок в кавычках ведёт в её ленту. */
 export function sessionLink(call: CardCall, id: string, fallback = ''): CardLink | null {
-  if (!id) return null;
+  if (!SESSION_ID.test(id)) return null;
   return { text: quoted(sessionTitle(call, id, fallback)), href: `/c/${id}` };
 }
 

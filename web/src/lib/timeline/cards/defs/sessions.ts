@@ -285,6 +285,8 @@ export const send: CardLogic<SendData> = {
   },
   summary(call, data) {
     const title = quoted(sessionTitle(call, data.sessionId));
+    if (call.state === 'running') return say(call.voice, `Пишет ${title}`, `Сообщение ${title}`);
+    if (call.state === 'error') return say(call.voice, `Не написала ${title}`, `Сообщение ${title} не отправлено`);
     return say(call.voice, `Написала ${title}`, `Сообщение ${title}`);
   }
 };
@@ -315,6 +317,13 @@ export const inspect: CardLogic<InspectData> = {
   },
   summary(call, data) {
     const title = quoted(sessionTitle(call, data.sessionId, data.title));
+    if (call.state === 'running') return say(call.voice, `Смотрит ${data.page ? `ответ ${title}` : title}`, data.page ? `Ответ ${title}` : `Просмотр ${title}`);
+    if (call.state === 'error') {
+      const why = hubError(call.output) || 'ошибка';
+      return data.page
+        ? say(call.voice, `Не посмотрела ответ ${title}: ${why}`, `Ответ ${title} не прочитан: ${why}`)
+        : say(call.voice, `Не посмотрела ${title}: ${why}`, `Просмотр ${title} не удался: ${why}`);
+    }
     if (data.page) return say(call.voice, `Прочитала ответ ${title}`, `Ответ ${title}`);
     const word = data.state ? ` · ${sessionWord(data.state).word}` : '';
     return say(call.voice, `Посмотрела ${title}${word}`, `Просмотр ${title}${word}`);
@@ -331,6 +340,8 @@ export interface ListData {
   sessions: ListedSession[];
   counts: { state: string; count: number }[];
   queued: number;
+  /** Отказ хаба: список не прочитан, и это не «других нет». */
+  error: string;
 }
 
 const COUNT_ORDER = ['working', 'waiting_for_user', 'stalled', 'quota_paused', 'failed', 'idle', 'stopped'];
@@ -338,7 +349,9 @@ const COUNT_ORDER = ['working', 'waiting_for_user', 'stalled', 'quota_paused', '
 export const sessionsList: CardLogic<ListData> = {
   label: 'Сессии',
   parse(call) {
-    if (!call.answer || !Array.isArray(call.answer.sessions)) return call.state === 'running' ? { sessions: [], counts: [], queued: 0 } : null;
+    const failed = call.state === 'error' ? hubError(call.output) || 'ошибка' : '';
+    if (failed) return { sessions: [], counts: [], queued: 0, error: failed };
+    if (!call.answer || !Array.isArray(call.answer.sessions)) return call.state === 'running' ? { sessions: [], counts: [], queued: 0, error: '' } : null;
     const sessions = list(call.answer.sessions)
       .filter(isObject)
       .filter((row) => bool(row.is_self) !== true)
@@ -348,9 +361,11 @@ export const sessionsList: CardLogic<ListData> = {
     const counts = [...tally]
       .map(([state, count]) => ({ state, count }))
       .sort((a, b) => rank(a.state) - rank(b.state));
-    return { sessions, counts, queued: num(obj(call.answer.queued_spawns).count) ?? 0 };
+    return { sessions, counts, queued: num(obj(call.answer.queued_spawns).count) ?? 0, error: '' };
   },
-  summary(_call, data) {
+  summary(call, data) {
+    if (data.error) return `Сессии: ${data.error}`;
+    if (call.state === 'running') return 'Сессии: список';
     if (data.sessions.length === 0) return 'Сессии: других нет';
     const parts = data.counts.map((item) => stateCountWord(item.state, item.count));
     if (data.queued > 0) parts.push(`${data.queued} в очереди запуска`);
@@ -380,6 +395,10 @@ export const wait: CardLogic<WaitData> = {
   summary(call, data) {
     const title = quoted(sessionTitle(call, data.sessionId));
     if (call.state === 'running') return say(call.voice, `Ждёт ${title}`, `Ожидание ${title}`);
+    if (call.state === 'error') {
+      const why = hubError(call.output) || 'ошибка';
+      return say(call.voice, `Не дождалась ${title}: ${why}`, `Ожидание ${title} не удалось: ${why}`);
+    }
     if (data.timedOut) return say(call.voice, `Не дождалась ${title}`, `Ожидание ${title}: срок вышел`);
     const word = data.state ? ` · ${sessionWord(data.state).word}` : '';
     return say(call.voice, `Дождалась ${title}${word}`, `Ожидание ${title}${word}`);
@@ -400,34 +419,58 @@ function line(text: string, sessionId = '', word = '', tone: Tone = 'muted'): Li
   return { text, sessionId, word, tone };
 }
 
-function control(build: (call: CardCall, sessionId: string, title: string) => LineData | null, label: string): CardLogic<LineData> {
+function control(
+  build: (call: CardCall, sessionId: string, title: string) => LineData | null,
+  label: string,
+  running?: (call: CardCall, sessionId: string, title: string) => LineData | null
+): CardLogic<LineData> {
   return {
     label,
     parse(call) {
       const sessionId = str(call.input.session_id);
       const title = sessionId ? quoted(sessionTitle(call, sessionId)) : '';
       if (call.state === 'error') return line(`${label}: ${hubError(call.output) || 'ошибка'}`, sessionId, 'ошибка', 'danger');
+      if (call.state === 'running' && running) return running(call, sessionId, title);
       return build(call, sessionId, title);
     },
     summary: (_call, data) => data.text
   };
 }
 
-export const stop = control((call, id, title) => {
-  if (!id) return null;
-  const status = str(call.answer?.status);
-  const word = status === 'nothing_running' ? 'не работала' : status === 'already_stopping' ? 'уже останавливается' : status ? 'копия сохранена' : '';
-  return line(say(call.voice, `Остановила ${title}`, `Остановка ${title}`), id, word);
-}, 'Остановка');
+export const stop = control(
+  (call, id, title) => {
+    if (!id) return null;
+    const status = str(call.answer?.status);
+    // Ход не шёл или владельца нет: остановки не было, и строка не может её утверждать.
+    if (status === 'nothing_running') return line(say(call.voice, `Останавливать было нечего: ${title}`, `Остановка ${title}: ход не шёл`), id, 'не работала');
+    if (status === 'owner_lost') return line(say(call.voice, `Не остановила ${title}`, `Остановка ${title} не удалась`), id, 'не удалась', 'danger');
+    const word = status === 'already_stopping' ? 'уже останавливается' : status ? 'копия сохранена' : '';
+    return line(say(call.voice, `Остановила ${title}`, `Остановка ${title}`), id, word);
+  },
+  'Остановка',
+  (call, id, title) => (id ? line(say(call.voice, `Останавливает ${title}`, `Остановка ${title}`), id) : null)
+);
 
-export const interrupt = control((call, id, title) => {
-  if (!id) return null;
-  const status = str(call.answer?.status);
-  return line(say(call.voice, `Прервала ход ${title}`, `Прерывание хода ${title}`), id, status === 'nothing_running' ? 'ход не шёл' : '');
-}, 'Прерывание');
+export const interrupt = control(
+  (call, id, title) => {
+    if (!id) return null;
+    if (str(call.answer?.status) === 'nothing_running') return line(say(call.voice, `Прерывать было нечего: ${title}`, `Прерывание ${title}: ход не шёл`), id, 'ход не шёл');
+    return line(say(call.voice, `Прервала ход ${title}`, `Прерывание хода ${title}`), id);
+  },
+  'Прерывание',
+  (call, id, title) => (id ? line(say(call.voice, `Прерывает ход ${title}`, `Прерывание хода ${title}`), id) : null)
+);
 
-export const subscribe = control((call, id, title) => (id ? line(say(call.voice, `Подписалась на ${title}`, `Подписка на ${title}`), id) : null), 'Подписка');
-export const unsubscribe = control((call, id, title) => (id ? line(say(call.voice, `Отписалась от ${title}`, `Отписка от ${title}`), id) : null), 'Отписка');
+export const subscribe = control(
+  (call, id, title) => (id ? line(say(call.voice, `Подписалась на ${title}`, `Подписка на ${title}`), id) : null),
+  'Подписка',
+  (call, id, title) => (id ? line(say(call.voice, `Подписывается на ${title}`, `Подписка на ${title}`), id) : null)
+);
+export const unsubscribe = control(
+  (call, id, title) => (id ? line(say(call.voice, `Отписалась от ${title}`, `Отписка от ${title}`), id) : null),
+  'Отписка',
+  (call, id, title) => (id ? line(say(call.voice, `Отписывается от ${title}`, `Отписка от ${title}`), id) : null)
+);
 
 export const nudgeSet = control((call, id, title) => {
   if (!id) return null;
@@ -445,11 +488,23 @@ export const nudgeClear = control((call, id, title) => {
   return line(none ? `Подталкивания у ${title} не было` : `Подталкивание ${title} снято`, id);
 }, 'Подталкивание');
 
-export const spawnCancel = control((call) => {
-  const status = str(call.answer?.status);
-  const word = status === 'already_started' ? 'уже запущен' : status === 'already_cancelled' ? 'уже отменён' : status === 'expired' ? 'истёк' : '';
-  return line(say(call.voice, 'Отменила запуск из очереди', 'Отмена запуска из очереди'), str(call.answer?.session_id), word);
-}, 'Отмена запуска');
+export const spawnCancel = control(
+  (call) => {
+    const status = str(call.answer?.status);
+    const id = str(call.answer?.session_id);
+    // «Уже запущен» — не отмена: строка называет то, что случилось, и ведёт в живого ребёнка.
+    if (status === 'already_started') {
+      const child = id ? `: ${quoted(sessionTitle(call, id))}` : '';
+      return line(`Запуск уже стартовал${child}`, id, 'уже запущен');
+    }
+    if (status === 'already_cancelled') return line('Запуск уже отменён', '', 'уже отменён');
+    if (status === 'expired') return line('Запуск уже истёк', '', 'истёк');
+    if (status === 'failed') return line('Запуск сорвался', '', 'сорвался', 'danger');
+    return line(say(call.voice, 'Отменила запуск из очереди', 'Отмена запуска из очереди'));
+  },
+  'Отмена запуска',
+  (call) => line(say(call.voice, 'Отменяет запуск из очереди', 'Отмена запуска из очереди'))
+);
 
 export const routePreview = control((call) => {
   const task = str(call.input.task_type);
@@ -472,17 +527,29 @@ export const presetsList = control((call) => {
   return line(`Пресеты инструкций${presets ? `: ${presets}` : ''}${applied ? ` · сейчас «${applied}»` : ''}`);
 }, 'Пресеты');
 
-export const presetSave = control((call) => {
-  const title = str(call.input.title);
-  const revision = num(call.answer?.revision);
-  return line(say(call.voice, `Сохранила пресет «${title}»`, `Пресет «${title}» сохранён`), '', revision !== null ? `версия ${revision}` : '');
-}, 'Пресет');
+export const presetSave = control(
+  (call) => {
+    const title = str(call.input.title);
+    const revision = num(call.answer?.revision);
+    return line(say(call.voice, `Сохранила пресет «${title}»`, `Пресет «${title}» сохранён`), '', revision !== null ? `версия ${revision}` : '');
+  },
+  'Пресет',
+  (call) => line(say(call.voice, `Сохраняет пресет «${str(call.input.title)}»`, `Пресет «${str(call.input.title)}»`))
+);
 
-export const presetApply = control((call) => {
-  const id = str(call.input.id);
-  const name = PRESET_NAMES[id] ?? id;
-  return line(say(call.voice, `Применила пресет «${name}»`, `Пресет «${name}»`), '', 'со следующего хода');
-}, 'Пресет');
+export const presetApply = control(
+  (call) => {
+    const id = str(call.input.id);
+    const name = PRESET_NAMES[id] ?? id;
+    return line(say(call.voice, `Применила пресет «${name}»`, `Пресет «${name}»`), '', 'со следующего хода');
+  },
+  'Пресет',
+  (call) => {
+    const id = str(call.input.id);
+    const name = PRESET_NAMES[id] ?? id;
+    return line(say(call.voice, `Применяет пресет «${name}»`, `Пресет «${name}»`));
+  }
+);
 
 const PRESET_NAMES: Record<string, string> = { clean: 'Без инструкций', owner: 'Как у владельца' };
 

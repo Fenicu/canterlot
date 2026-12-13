@@ -46,6 +46,7 @@ export const share: CardLogic<ShareData> = {
   },
   summary(call, data) {
     const name = data.title || data.files[0]?.name || baseName(data.path) || call.argument;
+    if (call.state === 'running') return say(call.voice, `Передаёт файл ${quoted(name)}`, `Файл для владельца ${quoted(name)}`);
     if (data.error) return say(call.voice, `Не передала файл ${quoted(name)}`, `Файл ${quoted(name)} не передан`);
     return say(call.voice, `Передала файл ${quoted(name)}`, `Файл для владельца ${quoted(name)}`);
   }
