@@ -2245,6 +2245,62 @@ async fn an_edited_compose_during_a_resumed_fence_is_ambiguous() {
     );
 }
 
+/// Запись без незавершённой конверсии Gotify не перерисовывает compose: изменённый
+/// файл нельзя молча пометить сконвертированным и пустить в окно.
+#[tokio::test]
+async fn an_unmarked_no_notify_record_with_edited_compose_is_refused_before_the_window() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    make_unmarked_no_notify(&fx);
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = fs::read_to_string(&compose).unwrap();
+    let edited = format!("{text}# operator edit\n");
+    fs::write(&compose, &edited).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    assert!(
+        err.to_string().contains("compose_trust_unverified"),
+        "{err}"
+    );
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+    assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
+}
+
+/// Продолжение окна на фазе запуска ограждённого хаба с изменённым compose —
+/// ручная неоднозначность до любой команды compose.
+#[tokio::test]
+async fn an_edit_after_the_fence_stops_a_resumed_adopt_before_compose_runs() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["up"])
+                    && cmd.args.iter().any(|a| a == "hub")
+                    && cmd.args.iter().any(|a| a.ends_with("compose.fenced.yaml"))
+            }),
+        )
+        .await;
+    assert!(crashed, "the run must stop before the fenced hub starts");
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = fs::read_to_string(&compose).unwrap();
+    let edited = format!("{text}# operator edit\n");
+    fs::write(&compose, &edited).unwrap();
+    let events = fx.events().len();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    let text = err.to_string();
+    assert!(text.contains("compose_trust_unverified"), "{text}");
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.phase, "probe");
+    assert!(rec.result.is_none());
+    assert_eq!(fx.events().len(), events, "no compose command on resume");
+    assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
+    assert_abort_still_works(&fx).await;
+}
+
 #[tokio::test]
 async fn an_altered_rendered_compose_mount_is_refused_before_fence() {
     let fx = Fixture::new();

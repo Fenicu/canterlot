@@ -14,10 +14,13 @@ use canterlot_ctl::{
     error::CtlError,
     hub_update::{UpdateReport, probe, update_hub},
     ops::{self, OpDetails, OpKind, OpRecord, OpResult, Traffic},
+    render,
     runner::{Cmd, FakeRunner, Output},
+    state::InstallState,
     web,
 };
 use hub_support::*;
+use sha2::{Digest, Sha256};
 
 fn finished(report: UpdateReport) -> OpRecord {
     match report {
@@ -863,4 +866,139 @@ async fn a_legacy_target_ignores_the_compose_evidence() {
             .unwrap()
             .contains("CANTERLOT_INSTALLER_TLS_ROOTS")
     );
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Прежний легитимный рендер, восстановленный перед фиксацией, не должен пройти
+/// проверку admit по чужому историческому отпечатку: цель обязана быть точной.
+#[tokio::test]
+async fn a_restored_previous_render_does_not_pass_admit() {
+    let fx = Fixture::new();
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let previous = render::render_compose(&state, &v(OLD));
+    let mut prior = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    prior.details.compose_digest = Some(sha256_hex(previous.as_bytes()));
+    ops::checkpoint(&fx.layout.ops_dir(), &prior).unwrap();
+
+    let dir = fx.release("1.76.0");
+    assert!(
+        fx.update_crashing_from(dir.clone(), |_, cmd| has(cmd, &["exec", "-T", "caddy"]))
+            .await,
+        "the first run must crash before admit publishes traffic"
+    );
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    fs::write(&compose, &previous).unwrap();
+    let events = fx.events().len();
+
+    let err = fx.update_from(&dir).await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous record, got {err}");
+    };
+    assert_eq!(rec.phase, "admit");
+    assert!(rec.result.is_none());
+    assert!(web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(fx.events().len(), events, "no command after the refusal");
+    assert_eq!(fs::read_to_string(&compose).unwrap(), previous);
+    assert_eq!(fx.world().hub.as_deref(), Some("1.76.0"));
+}
+
+/// Продолжение после остановки хаба: правка compose не даёт снять второй дамп и не
+/// останавливает хаб ещё раз.
+#[tokio::test]
+async fn an_edit_after_the_hub_stopped_stops_the_dump_on_resume() {
+    let fx = Fixture::new();
+    let dir = fx.release("1.76.0");
+    assert!(
+        fx.update_crashing_from(dir.clone(), |_, cmd| {
+            cmd.program == "sh" && cmd.args.iter().any(|a| a == "pg_dump")
+        })
+        .await,
+        "the first run must crash before the dump"
+    );
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = fs::read_to_string(&compose).unwrap();
+    let edited = format!("{text}# operator edit\n");
+    fs::write(&compose, &edited).unwrap();
+    let stops = fx.count("stop hub");
+    let dumps = fx.count("pg_dump");
+
+    let err = fx.update_from(&dir).await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous record, got {err}");
+    };
+    assert_eq!(rec.phase, "dump");
+    assert!(rec.result.is_none());
+    assert!(web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(fx.count("stop hub"), stops, "no second stop");
+    assert_eq!(fx.count("pg_dump"), dumps, "no dump on resume");
+    assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
+}
+
+/// Продолжение отката с изменённым compose не трогает базы и не переписывает файл.
+#[tokio::test]
+async fn an_edit_during_rollback_is_ambiguous_without_db_changes() {
+    let fx = Fixture::new();
+    fx.world().fail.insert("candidate");
+    let dir = fx.release("1.76.0");
+    assert!(
+        fx.update_crashing_from(dir.clone(), |_, cmd| {
+            cmd.program == "sh" && cmd.args.iter().any(|a| a == "--exit-on-error")
+        })
+        .await,
+        "the first run must crash inside the restore"
+    );
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = fs::read_to_string(&compose).unwrap();
+    let edited = format!("{text}# operator edit\n");
+    fs::write(&compose, &edited).unwrap();
+    let events = fx.events().len();
+
+    let err = fx.update_from(&dir).await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous record, got {err}");
+    };
+    assert_eq!(rec.phase, "rollback_restore");
+    assert!(rec.result.is_none());
+    assert!(web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(fx.events().len(), events, "{:#?}", fx.events());
+    assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
+}
+
+/// Сбой дампа уводит запись на возврат; правка compose перед подъёмом не должна
+/// запускать прежний хаб и не должна её затирать.
+#[tokio::test]
+async fn an_edit_before_unfence_does_not_start_the_old_hub() {
+    let fx = Fixture::new();
+    fx.world().fail.insert("dump");
+    let dir = fx.release("1.76.0");
+    assert!(
+        fx.update_crashing_from(dir.clone(), |_, cmd| has(
+            cmd,
+            &["up", "-d", "--no-deps", "hub"]
+        ))
+        .await,
+        "the first run must crash before the old hub starts"
+    );
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = fs::read_to_string(&compose).unwrap();
+    let edited = format!("{text}# operator edit\n");
+    fs::write(&compose, &edited).unwrap();
+    let ups = fx.count("up hub 1.2.3");
+
+    let err = fx.update_from(&dir).await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous record, got {err}");
+    };
+    assert_eq!(rec.phase, "unfence");
+    assert!(rec.result.is_none());
+    assert!(web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(fx.count("up hub 1.2.3"), ups, "no old hub start");
+    assert_eq!(fs::read_to_string(&compose).unwrap(), edited);
 }
