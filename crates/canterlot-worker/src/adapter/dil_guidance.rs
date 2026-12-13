@@ -8,7 +8,7 @@
 
 use crate::adapter::StartSpec;
 use std::io;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 /// Текст подсказки целиком, включая delimiters; единственный источник правды.
@@ -34,6 +34,27 @@ pub(crate) fn framed_for(text: &str, eligible: bool) -> &'static str {
     }
 }
 
+/// Как [`append_to`], но подсказка добавляется только целиком внутри предела
+/// в байтах: собранный текст не урезается и не выходит за предел из-за подсказки.
+pub(crate) fn append_to_within(text: &str, eligible: bool, limit: usize) -> String {
+    let framed = framed_for(text, eligible);
+    if framed.is_empty() {
+        return text.to_owned();
+    }
+    let separator = if text.is_empty() {
+        0
+    } else if text.ends_with('\n') {
+        1
+    } else {
+        2
+    };
+    if text.len() + separator + framed.len() <= limit {
+        append_to(text, true)
+    } else {
+        text.to_owned()
+    }
+}
+
 /// Дописать подсказку к уже собранному тексту, сохранив его дословно первым.
 pub(crate) fn append_to(text: &str, eligible: bool) -> String {
     let framed = framed_for(text, eligible);
@@ -49,14 +70,34 @@ pub(crate) fn append_to(text: &str, eligible: bool) -> String {
 }
 
 /// Файл подсказки для OpenCode (`instructions` в слое конфигурации):
-/// `<exec_dir>/dil-guidance.md`, 0600, целиком из актива.
+/// `<exec_dir>/dil-guidance.md`, целиком из актива. Временный файл создаётся
+/// заново (`create_new`, 0600 с рождения, непредсказуемое имя) и ставится на
+/// место одним `rename`: готовый файл никогда не пишется по чужой ссылке.
 pub(crate) fn write_hint_file(exec_dir: &Path) -> io::Result<std::path::PathBuf> {
+    use std::io::Write as _;
     std::fs::create_dir_all(exec_dir)?;
-    let path = exec_dir.join("dil-guidance.md");
-    let temporary = exec_dir.join(format!(".dil-guidance.md.tmp-{}", std::process::id()));
-    std::fs::write(&temporary, DIL_GUIDANCE.as_bytes())?;
-    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&temporary, &path)?;
+    let path = hint_path(exec_dir);
+    let temporary = exec_dir.join(format!(
+        ".dil-guidance.md.{}.tmp",
+        uuid::Uuid::now_v7().simple()
+    ));
+    let written = (|| -> io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(DIL_GUIDANCE.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     Ok(path)
 }
 
@@ -153,6 +194,46 @@ mod tests {
         assert!(asset.starts_with(OPEN), "{asset}");
         assert!(asset.ends_with(CLOSE), "{asset}");
         assert!(asset.len() <= 2048, "hint is {} bytes", asset.len());
+    }
+
+    #[test]
+    fn append_within_skips_the_hint_rather_than_exceeding_or_truncating() {
+        let framed = DIL_GUIDANCE.trim_end_matches('\n');
+        let base = "x".repeat(64);
+        let fits = append_to_within(&base, true, 64 + 2 + framed.len());
+        assert_eq!(fits.matches(OPEN).count(), 1, "{fits}");
+        assert!(fits.starts_with(&base), "{fits}");
+
+        let short = append_to_within(&base, true, 64 + 2 + framed.len() - 1);
+        assert_eq!(short, base, "one byte short: hint skipped, base untouched");
+
+        assert_eq!(append_to_within(&base, false, 0), base);
+        assert_eq!(append_to_within("", true, 0), "");
+    }
+
+    #[test]
+    fn hint_file_replaces_a_symlink_without_writing_through_it() {
+        use std::os::unix::fs::symlink;
+        let td = tempfile::TempDir::new().unwrap();
+        let victim = td.path().join("victim.txt");
+        std::fs::write(&victim, "VICTIM").unwrap();
+        symlink(&victim, hint_path(td.path())).unwrap();
+
+        let path = write_hint_file(td.path()).unwrap();
+
+        assert!(!path.is_symlink(), "the link itself is replaced");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DIL_GUIDANCE);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "VICTIM");
+        let leftovers: Vec<_> = std::fs::read_dir(td.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            2,
+            "no temporary file is left: {leftovers:?}"
+        );
     }
 
     #[test]

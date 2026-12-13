@@ -248,7 +248,9 @@ pub fn prepare(
         let (text, mut problems) = bounded(selection.files, preset);
         problems.extend(selection.problems);
         (
-            crate::adapter::dil_guidance::append_to(&text, dil_hint),
+            // Подсказка занимает место в общем пределе и не вытесняет текст:
+            // не влезает целиком — пропускается, собранное не урезается.
+            crate::adapter::dil_guidance::append_to_within(&text, dil_hint, MAX_TOTAL_BYTES),
             problems,
         )
     };
@@ -557,6 +559,58 @@ mod tests {
                 > text.find("PRESET_CANARY").unwrap(),
             "the guidance follows the preserved preset text: {text}"
         );
+    }
+
+    #[test]
+    fn prepare_skips_the_hint_when_it_would_exceed_the_total_limit() {
+        let td = TempDir::new().unwrap();
+        let workdir = td.path().join("work");
+        fs::create_dir_all(&workdir).unwrap();
+        let exec = td.path().join("exec");
+        // Пресет ровно в пределе: подсказка целиком не влезает и не урезает его.
+        let spec = InstructionSpec {
+            mode: InstructionMode::Preset,
+            text: "a".repeat(MAX_TOTAL_BYTES),
+            preset_id: None,
+            revision: 1,
+            title: String::new(),
+        };
+
+        let prepared = prepare(&exec, &workdir, &workdir, &spec, true).unwrap();
+        let text = fs::read_to_string(prepared.path.expect("instructions file")).unwrap();
+
+        assert!(text.len() <= MAX_TOTAL_BYTES, "{}", text.len());
+        assert!(
+            !text.contains("CANTERLOT-DIL-GUIDANCE"),
+            "the hint is skipped whole rather than truncated or overflowing"
+        );
+        assert!(text.starts_with('a'), "the preset text is preserved");
+    }
+
+    #[test]
+    fn prepare_appends_the_hint_when_it_fits_the_total_limit() {
+        let td = TempDir::new().unwrap();
+        let workdir = td.path().join("work");
+        fs::create_dir_all(&workdir).unwrap();
+        let exec = td.path().join("exec");
+        let framed = crate::adapter::dil_guidance::DIL_GUIDANCE.trim_end_matches('\n');
+        let spec = InstructionSpec {
+            mode: InstructionMode::Preset,
+            text: "a".repeat(MAX_TOTAL_BYTES - framed.len() - 4),
+            preset_id: None,
+            revision: 1,
+            title: String::new(),
+        };
+
+        let prepared = prepare(&exec, &workdir, &workdir, &spec, true).unwrap();
+        let text = fs::read_to_string(prepared.path.expect("instructions file")).unwrap();
+
+        assert_eq!(
+            text.matches("<<<CANTERLOT-DIL-GUIDANCE>>>").count(),
+            1,
+            "the hint fits whole"
+        );
+        assert!(text.len() <= MAX_TOTAL_BYTES, "{}", text.len());
     }
 
     #[test]
