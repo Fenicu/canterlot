@@ -384,10 +384,12 @@ test("both_gates_report_readiness_for_the_same_nonce", async () => {
   for (const handler of rigged.last.handlers.session_start) {
     await handler({}, ctx);
   }
-  assert.deepEqual(ctx.statuses, [
+  assert.deepEqual(ctx.statuses.slice(0, 2), [
     ["canterlot-first", "ready:nonce-1"],
-    ["canterlot", "gate-ready:nonce-1"],
+    ["canterlot-runtime", ctx.statuses[1][1]],
   ]);
+  assert.equal(typeof ctx.statuses[1][1], "string");
+  assert.deepEqual(ctx.statuses.slice(-1), [["canterlot", "gate-ready:nonce-1"]]);
 });
 
 test("ask_user_schema_stays_within_the_question_limits", () => {
@@ -443,6 +445,7 @@ test("ask_user_select_and_input_titles_carry_the_nonce", async () => {
     ["input", "canterlot.question:nonce-1"],
   ]);
   assert.equal(notices[0].marker, "canterlot.question");
+  assert.equal(typeof notices[0].runtime, "string");
   assert.equal(notices[0].questions[0].id, "q0");
   assert.equal(notices[0].questions[1].id, "q1");
   assert.equal(notices[1].marker, "canterlot.answer");
@@ -619,6 +622,7 @@ test("a_valid_todo_list_is_sent_once_with_the_nonce", async () => {
   assert.equal(result.details.count, 3);
   assert.equal(notices.length, 1);
   assert.equal(notices[0].marker, "canterlot.todo");
+  assert.equal(typeof notices[0].runtime, "string");
   assert.equal(notices[0].nonce, "nonce-1");
   assert.equal(notices[0].toolName, "todo_write");
   assert.equal(notices[0].toolCallId, "call-todo");
@@ -737,6 +741,265 @@ test("a_todo_write_from_another_extension_is_not_free_by_name", async () => {
   assert.equal(result.block, true);
   assert.match(result.reason, /read-only/);
   assert.equal(ctx.notices[0].decision, "deny");
+});
+
+
+function captureIntervals() {
+  const real = { set: globalThis.setInterval, clear: globalThis.clearInterval };
+  const timers = [];
+  globalThis.setInterval = (fn, ms) => {
+    const timer = { fn, ms, cleared: false };
+    timers.push(timer);
+    return timer;
+  };
+  globalThis.clearInterval = (timer) => {
+    if (timer) timer.cleared = true;
+  };
+  return {
+    timers,
+    restore() {
+      globalThis.setInterval = real.set;
+      globalThis.clearInterval = real.clear;
+    },
+  };
+}
+
+async function startSession(instance, ctx, reason = "startup") {
+  for (const handler of instance.handlers.session_start ?? []) {
+    await handler({ reason }, ctx);
+  }
+}
+
+async function stopSession(instance, ctx, reason = "fork") {
+  for (const handler of instance.handlers.session_shutdown ?? []) {
+    await handler({ reason }, ctx);
+  }
+}
+
+function mcpStatuses(ctx) {
+  return ctx.statuses.filter(([key]) => key === "canterlot-mcp");
+}
+
+test("runtime_status_carries_a_monotonic_instance_number", async () => {
+  writeControl(control());
+  const first = fakePi([]);
+  const firstGate = fakePi([]);
+  gateFirst(firstGate);
+  gate(first);
+  const firstCtx = context();
+  await startSession(firstGate, firstCtx);
+  await startSession(first, firstCtx);
+  await stopSession(firstGate, firstCtx);
+  await stopSession(first, firstCtx);
+  const second = fakePi([]);
+  const secondGate = fakePi([]);
+  gateFirst(secondGate);
+  gate(second);
+  const secondCtx = context();
+  await startSession(secondGate, secondCtx);
+  await startSession(second, secondCtx);
+
+  const status = (ctx) =>
+    ctx.statuses.find(([key]) => key === "canterlot-runtime")?.[1] ?? "";
+  const firstStatus = status(firstCtx);
+  const secondStatus = status(secondCtx);
+  const seqOf = (text) => Number(text.slice(text.lastIndexOf(":") + 1));
+  assert.equal(seqOf(secondStatus), seqOf(firstStatus) + 1);
+  assert.notEqual(
+    firstStatus.slice(0, firstStatus.lastIndexOf(":")),
+    secondStatus.slice(0, secondStatus.lastIndexOf(":")),
+  );
+});
+
+test("mcp_readiness_timer_is_cancelled_at_session_shutdown", async () => {
+  writeControl(control());
+  const clock = captureIntervals();
+  try {
+    const last = fakePi([]);
+    gate(last);
+    const ctx = context();
+    await startSession(last, ctx);
+    assert.equal(clock.timers.length, 1, "one readiness timer");
+    const timer = clock.timers[0];
+
+    last.getAllTools().push(MCP_TOOL);
+    await stopSession(last, ctx);
+    assert.equal(timer.cleared, true, "the timer must be cleared on shutdown");
+    timer.fn();
+    timer.fn();
+    assert.deepEqual(mcpStatuses(ctx), [], "a late callback must not report readiness");
+  } finally {
+    clock.restore();
+  }
+});
+
+test("mcp_readiness_requires_canterlot_and_two_checks_and_stops_after_report", async () => {
+  writeControl(control());
+  const clock = captureIntervals();
+  try {
+    const last = fakePi([]);
+    gate(last);
+    const ctx = context();
+    await startSession(last, ctx);
+    const timer = clock.timers[0];
+
+    timer.fn();
+    timer.fn();
+    assert.deepEqual(mcpStatuses(ctx), [], "an empty side set is not readiness");
+
+    last.getAllTools().push(MCP_TOOL);
+    timer.fn();
+    assert.deepEqual(mcpStatuses(ctx), [], "one check is not enough");
+    timer.fn();
+    assert.deepEqual(mcpStatuses(ctx), [
+      [
+        "canterlot-mcp",
+        'mcp-ready:nonce-1:["mcp__canterlot"]',
+      ],
+    ]);
+    timer.fn();
+    assert.equal(mcpStatuses(ctx).length, 1, "the report is sent once");
+  } finally {
+    clock.restore();
+  }
+});
+
+test("a_late_callback_from_the_previous_runtime_is_inert_with_the_same_nonce", async () => {
+  writeControl(control());
+  const clock = captureIntervals();
+  try {
+    const old = fakePi([]);
+    gate(old);
+    const oldCtx = context();
+    await startSession(old, oldCtx);
+    const oldTimer = clock.timers[0];
+    await stopSession(old, oldCtx);
+
+    const next = fakePi([]);
+    gate(next);
+    const nextCtx = context();
+    next.getAllTools().push(MCP_TOOL);
+    await startSession(next, nextCtx);
+    const nextTimer = clock.timers[1];
+
+    oldTimer.fn();
+    oldTimer.fn();
+    assert.deepEqual(mcpStatuses(oldCtx), []);
+    assert.deepEqual(mcpStatuses(nextCtx), []);
+
+    nextTimer.fn();
+    nextTimer.fn();
+    assert.equal(mcpStatuses(nextCtx).length, 1);
+    assert.equal(mcpStatuses(nextCtx)[0][1].startsWith("mcp-ready:nonce-1:"), true);
+  } finally {
+    clock.restore();
+  }
+});
+
+test("gate_first_restores_dialogs_after_two_starts_before_the_immediate", async () => {
+  writeControl(control());
+  const first = fakePi();
+  gateFirst(first);
+  const ui = {
+    setStatus() {},
+    confirm: async () => "original-confirm",
+    select: async () => "original-select",
+    input: async () => "original-input",
+    editor: async () => "original-editor",
+  };
+  const ctx = { ui };
+  const original = { ...ui };
+  await startSession(first, ctx);
+  assert.notEqual(ui.confirm, original.confirm);
+  await startSession(first, ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const name of ["confirm", "select", "input", "editor"]) {
+    assert.equal(ui[name], original[name], `${name} must be restored`);
+  }
+});
+
+test("a_late_first_gate_cleanup_does_not_remove_the_next_runtime_input", async () => {
+  writeControl(control());
+  const oldFirst = fakePi();
+  gateFirst(oldFirst);
+  const oldCtx = context();
+  await startSession(oldFirst, oldCtx);
+  const oldEvent = {
+    toolName: "read",
+    toolCallId: "call-1",
+    input: { path: join(root, "outside.txt") },
+  };
+  for (const handler of oldFirst.handlers.tool_call ?? []) await handler(oldEvent, oldCtx);
+
+  const first = fakePi();
+  const last = fakePi();
+  gateFirst(first);
+  gate(last);
+  const ctx = context();
+  await startSession(first, ctx);
+  await startSession(last, ctx);
+  const event = {
+    toolName: "read",
+    toolCallId: "call-1",
+    input: { path: join(root, "outside.txt") },
+  };
+  for (const handler of first.handlers.tool_call ?? []) await handler(event, ctx);
+  // Поздняя очистка прежнего рантайма приходит после нового входа.
+  for (const handler of oldFirst.handlers.tool_execution_end ?? []) {
+    await handler({ toolCallId: "call-1" }, oldCtx);
+  }
+  const result = await runTool({ first, last }, event, ctx);
+  assert.equal(result, undefined);
+  assert.equal(ctx.notices[0].decision, "free");
+});
+
+test("a_confirmation_resolving_after_replacement_does_not_allow_the_call", async () => {
+  writeControl(control());
+  const first = fakePi();
+  const last = fakePi();
+  gateFirst(first);
+  gate(last);
+  const pending = deferred();
+  const oldCtx = context(() => pending.promise);
+  oldCtx.signal = undefined;
+  await startSession(first, oldCtx);
+  await startSession(last, oldCtx);
+  // Первый гейт гасит диалоги до привязки stdin и восстанавливает их на
+  // следующем обороте цикла; вызов приходит уже после этого.
+  await new Promise((resolve) => setImmediate(resolve));
+  const running = runTool({ first, last }, bash("printf ORIGINAL"), oldCtx);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(oldCtx.notices.at(-1).decision, "ask");
+
+  await stopSession(first, oldCtx);
+  await stopSession(last, oldCtx);
+  pending.resolve(true);
+  const result = await running;
+  assert.equal(result.block, true);
+  assert.match(result.reason, /session replaced/);
+  assert.equal(
+    oldCtx.notices.some((notice) => notice.marker === "canterlot.decision"),
+    false,
+    "the old runtime must not acknowledge a decision",
+  );
+
+  const nextFirst = fakePi();
+  const nextLast = fakePi();
+  gateFirst(nextFirst);
+  gate(nextLast);
+  const nextCtx = context(async () => true);
+  await startSession(nextFirst, nextCtx);
+  await startSession(nextLast, nextCtx);
+  await new Promise((resolve) => setImmediate(resolve));
+  const allowed = await runTool(
+    { first: nextFirst, last: nextLast },
+    bash("printf ORIGINAL"),
+    nextCtx,
+  );
+  assert.equal(allowed, undefined);
+  const decision = nextCtx.notices.find((notice) => notice.marker === "canterlot.decision");
+  assert.ok(decision, "the new runtime acknowledges its own decision");
+  assert.notEqual(decision.runtime, oldCtx.notices.at(-1)?.runtime);
 });
 
 let failed = 0;

@@ -476,6 +476,175 @@ async fn decide(bench: &mut Bench, request_id: &str, decision: DecisionPayload) 
         .expect("decision must finish")
 }
 
+fn gate_notice_message(tool_call_id: &str, runtime: &str, dialog_id: &str) -> String {
+    json!({
+        "marker": "canterlot.gate",
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "generation": 1,
+        "runtime": runtime,
+        "mode": "ask",
+        "toolCallId": tool_call_id,
+        "parentToolCallId": null,
+        "toolName": "bash",
+        "input": {"command": "printf GATED"},
+        "decision": "ask",
+        "dialogId": dialog_id,
+    })
+    .to_string()
+}
+
+fn prompt_step(runtime: &str, seq: u64, dialog_id: &str, answer: bool, stale: bool) -> String {
+    let message = gate_notice_message("call_1", runtime, dialog_id);
+    let mut frames = vec![
+        json!({"type": "response", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "extension_ui_request", "id": format!("runtime-{runtime}"),
+               "method": "setStatus", "statusKey": "canterlot-runtime",
+               "statusText": format!("{runtime}:{seq}")}),
+        json!({"type": "agent_start"}),
+        json!({"type": "tool_execution_start", "toolCallId": "call_1",
+               "toolName": "bash", "args": {"command": "printf GATED"}}),
+        json!({"type": "extension_ui_request", "id": "note-1", "method": "notify",
+               "message": message, "notifyType": "info"}),
+        json!({"type": "extension_ui_request", "id": format!("ui-{dialog_id}"),
+               "method": "confirm",
+               "title": "canterlot.permission:0123456789abcdef0123456789abcdef",
+               "message": message}),
+    ];
+    if stale {
+        let old = gate_notice_message("call_1", "runtime-test", "dialog-1");
+        frames.push(json!({"type": "extension_ui_request", "id": "old-runtime",
+               "method": "setStatus", "statusKey": "canterlot-runtime",
+               "statusText": "runtime-test:1"}));
+        frames.push(json!({"type": "extension_ui_request", "id": "old-note",
+               "method": "notify", "message": old, "notifyType": "info"}));
+        frames.push(json!({"type": "extension_ui_request", "id": "old-ack",
+               "method": "notify",
+               "message": json!({
+                   "marker": "canterlot.decision",
+                   "nonce": "0123456789abcdef0123456789abcdef",
+                   "generation": 1,
+                   "runtime": "runtime-test",
+                   "dialogId": "dialog-1",
+                   "toolCallId": "call_1",
+                   "allowed": false,
+               }).to_string(),
+               "notifyType": "info"}));
+        frames.push(json!({"type": "extension_ui_request", "id": "old-todo",
+               "method": "notify",
+               "message": json!({
+                   "marker": "canterlot.todo",
+                   "nonce": "0123456789abcdef0123456789abcdef",
+                   "runtime": "runtime-test",
+                   "toolName": "todo_write",
+                   "toolCallId": "call_1",
+                   "items": [{"content": "STALE", "status": "pending"}],
+               }).to_string(),
+               "notifyType": "info"}));
+    }
+    if !answer {
+        frames.push(json!({"type": "agent_settled", "aborted": false}));
+    }
+    frames
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn decision_step(runtime: &str, dialog_id: &str) -> String {
+    [
+        json!({"type": "extension_ui_request", "id": "ack-1", "method": "notify",
+               "message": json!({
+                   "marker": "canterlot.decision",
+                   "nonce": "0123456789abcdef0123456789abcdef",
+                   "generation": 1,
+                   "runtime": runtime,
+                   "dialogId": dialog_id,
+                   "toolCallId": "call_1",
+                   "allowed": true,
+               }).to_string(),
+               "notifyType": "info"}),
+        json!({"type": "tool_execution_end", "toolCallId": "call_1",
+               "toolName": "bash",
+               "result": {"content": [], "details": {}}, "isError": false}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+#[tokio::test]
+async fn a_new_runtime_closes_the_old_request_and_reopens_a_reused_call_id() {
+    let script = format!(
+        "> {}\n{}\n> {}\n{}\n> {}\n{}\n",
+        json!({"id": "c0", "type": "prompt", "message": "first"}),
+        prompt_step("runtime-test", 1, "dialog-1", false, false),
+        json!({"id": "c1", "type": "prompt", "message": "second"}),
+        prompt_step("runtime-test-2", 2, "dialog-2", true, true),
+        json!({"type": "extension_ui_response", "id": "ui-dialog-2", "confirmed": true}),
+        decision_step("runtime-test-2", "dialog-2"),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+
+    let input = bench.input("first");
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (_, events) = bench.until_finished().await;
+    let first = events
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::RequestOpened { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("the first turn opens a permission card");
+
+    let input = bench.input("second");
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let mut closed = false;
+    let mut reopened = None;
+    loop {
+        match bench.event().await {
+            AdapterEvent::RequestClosed { request_id, reason } => {
+                assert_eq!(request_id, first);
+                assert_eq!(reason, "session_replaced");
+                closed = true;
+            }
+            AdapterEvent::RequestOpened { request_id, .. } => {
+                reopened = Some(request_id);
+                break;
+            }
+            AdapterEvent::RunFinished { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(closed, "the pending card of the old runtime must close");
+    let reopened = reopened.expect("a reused call id opens a new card");
+    assert_ne!(reopened, first);
+
+    assert!(matches!(
+        decide(&mut bench, &reopened, allow()).await,
+        DecisionOutcome::Applied(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::TodoUpdated { .. })),
+        "a stale todo notice reached the translator: {events:?}"
+    );
+    bench.close().await;
+}
+
 #[tokio::test]
 async fn ask_allow_opens_a_card_and_applies_the_decision() {
     let mut bench = Bench::fixture("gate_ask_allow");
@@ -678,6 +847,80 @@ async fn todo_write_full_snapshot_gives_one_update_in_the_main_lane() {
     assert_eq!(items[1].status, TodoStatus::InProgress);
     assert_eq!(items[2].status, TodoStatus::Cancelled);
     assert_eq!(items[3].status, TodoStatus::Pending);
+    bench.close().await;
+}
+
+// Неподтверждённая отрицательная квитанция с тем же id вызова не должна
+// помечать новый вызов отказанным до проверки гейта: иначе доверенный
+// todo_write теряет список, хотя вызов успешен.
+#[tokio::test]
+async fn an_unmatched_negative_ack_does_not_suppress_a_trusted_todo() {
+    let stale = json!({
+        "type": "extension_ui_request",
+        "id": "stale-ack",
+        "method": "notify",
+        "message": json!({
+            "marker": "canterlot.decision",
+            "nonce": "0123456789abcdef0123456789abcdef",
+            "generation": 1,
+            "runtime": "runtime-test",
+            "dialogId": "dialog-stale",
+            "toolCallId": "call_todo",
+            "allowed": false,
+        })
+        .to_string(),
+        "notifyType": "info",
+    });
+    let todo = json!({
+        "type": "extension_ui_request",
+        "id": "todo",
+        "method": "notify",
+        "message": json!({
+            "marker": "canterlot.todo",
+            "nonce": "0123456789abcdef0123456789abcdef",
+            "runtime": "runtime-test",
+            "toolName": "todo_write",
+            "toolCallId": "call_todo",
+            "items": [{"content": "TRUSTED", "status": "pending"}],
+        })
+        .to_string(),
+        "notifyType": "info",
+    });
+    let script = [
+        r#"> {"id":"c0","type":"prompt","message":"todo"}"#.to_owned(),
+        json!({"type": "response", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}})
+        .to_string(),
+        json!({"type": "agent_start"}).to_string(),
+        json!({"type": "tool_execution_start", "toolCallId": "call_todo",
+               "toolName": "todo_write", "args": {"todos": []}})
+        .to_string(),
+        stale.to_string(),
+        todo.to_string(),
+        json!({"type": "tool_execution_end", "toolCallId": "call_todo",
+               "toolName": "todo_write", "durationMs": 1,
+               "result": {"content": [], "details": {}}, "isError": false})
+        .to_string(),
+        json!({"type": "agent_settled", "aborted": false}).to_string(),
+    ]
+    .join("\n");
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    let input = bench.input("todo");
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let items = events
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::TodoUpdated { items, .. } => Some(items.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("a trusted todo survives an unmatched negative ack: {events:?}"));
+    assert_eq!(items[0].text, "TRUSTED");
     bench.close().await;
 }
 

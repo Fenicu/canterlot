@@ -14,8 +14,8 @@ use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, CloseMode, CompactOutcome,
         DecisionOutcome, ForkSpec, InstructionMode, InstructionSpec, InterruptOutcome, LimitFact,
-        LocalFile, RunEnd, SettingsChange, StartSpec, SteerOutcome, TodoStatus, Transmission,
-        TransmitOutcome, pi::PiAdapter,
+        LocalFile, Phase, RunEnd, SettingsChange, StartSpec, SteerOutcome, TodoStatus,
+        Transmission, TransmitOutcome, pi::PiAdapter,
     },
     config::PiConfig,
     containment::TreeContainment,
@@ -29,7 +29,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::opencode_stub::Reply;
-use crate::pi_lab::Lab;
+use crate::pi_lab::{Lab, Session, only_session};
 
 const WAIT: Duration = Duration::from_secs(90);
 
@@ -163,17 +163,24 @@ for line in sys.stdin:
 
 /// Дождаться подключения сервера к гейту и отпустить `initialize`.
 async fn release_mcp_gate(listener: UnixListener) {
-    let (mut stream, _) = tokio::time::timeout(WAIT, listener.accept())
-        .await
-        .expect("mcp gate: the server did not connect")
-        .expect("mcp gate accept");
-    let mut ready = [0u8; 5];
-    tokio::time::timeout(WAIT, stream.read_exact(&mut ready))
-        .await
-        .expect("mcp gate: the server did not report ready")
-        .expect("mcp gate read");
-    assert_eq!(&ready, b"ready", "mcp gate handshake");
-    stream.write_all(b"go").await.expect("mcp gate release");
+    loop {
+        let (mut stream, _) = tokio::time::timeout(WAIT, listener.accept())
+            .await
+            .expect("mcp gate: the server did not connect")
+            .expect("mcp gate accept");
+        let mut ready = [0u8; 5];
+        let read = tokio::time::timeout(WAIT, stream.read_exact(&mut ready)).await;
+        let Ok(Ok(_)) = read else {
+            continue;
+        };
+        if &ready != b"ready" {
+            continue;
+        }
+        // Замена сессии могла снять прежнее соединение; ждём следующего.
+        if stream.write_all(b"go").await.is_ok() {
+            return;
+        }
+    }
 }
 
 /// Дочитать события до вызова `codemode`. Если это уже карточка разрешения,
@@ -297,6 +304,20 @@ impl Bench {
             events.push(event);
             if done {
                 return events;
+            }
+        }
+    }
+
+    /// Дождаться готовности к следующему вводу, как сопровождение: конец хода
+    /// приходит раньше, чем процесс перестаёт считать себя занятым.
+    async fn await_input(&mut self) {
+        loop {
+            if let AdapterEvent::Phase {
+                phase: Phase::AwaitingInput,
+                ..
+            } = self.event().await
+            {
+                return;
             }
         }
     }
@@ -427,6 +448,39 @@ impl Bench {
             .expect("close")
             .expect("close");
     }
+}
+
+fn set_permission_mode(lab: &Lab, mode: &str) {
+    let control = json!({
+        "version": 1,
+        "generation": 2,
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "mode": mode,
+        "isolated": true,
+        "mcp_allowed": [],
+        "free_tools": [],
+        "protected_paths": [],
+    });
+    fs::write(&lab.assets.control, control.to_string()).unwrap();
+}
+
+async fn fork_message(session: &mut Session) -> String {
+    let reply = session.request(json!({"type": "get_fork_messages"})).await;
+    assert_eq!(reply["success"], true, "{reply:?}");
+    reply["data"]["messages"]
+        .as_array()
+        .and_then(|messages| messages.first())
+        .and_then(|message| message["entryId"].as_str())
+        .expect("a user entry to fork at")
+        .to_owned()
+}
+
+async fn prompt_and_settle(session: &mut Session, text: &str) {
+    let reply = session
+        .request(json!({"type": "prompt", "message": text}))
+        .await;
+    assert_eq!(reply["success"], true, "{reply:?}");
+    session.wait_settled().await.expect("agent settled");
 }
 
 #[tokio::test]
@@ -2087,6 +2141,396 @@ stream.close()
         ),
         "{result:?}"
     );
+}
+
+// Пустой MCP и RPC fork до готовности: таймер готовности прежнего экземпляра
+// расширения не должен падать на захваченном `ctx`. Следующий ход остаётся под
+// гейтом: read_only закрывает bash.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn rpc_fork_before_mcp_readiness_keeps_the_next_turn_gated() {
+    let marker = std::env::temp_dir().join(format!("pi-fork-bash-{}", Uuid::now_v7()));
+    let bash = format!("printf FORKED > {}", marker.display());
+    let lab = Lab::start(vec![
+        Reply::text("FIRST"),
+        Reply::tool("bash", json!({"command": bash})),
+        Reply::text("BLOCKED"),
+    ])
+    .await;
+    let mut session = lab.spawn(&[]);
+    let state = session.request(json!({"type": "get_state"})).await;
+    assert_eq!(state["success"], true, "{state:?}");
+    prompt_and_settle(&mut session, "first").await;
+
+    let entry = fork_message(&mut session).await;
+    let forked = session
+        .request(json!({"type": "fork", "entryId": entry}))
+        .await;
+    assert_eq!(forked["success"], true, "{forked:?}");
+
+    set_permission_mode(&lab, "read_only");
+    prompt_and_settle(&mut session, "bash after fork").await;
+    assert!(!marker.exists(), "bash ran after RPC fork in read_only");
+    let seen = session.events.join("\n");
+    assert!(
+        seen.contains("read-only mode: bash is not allowed"),
+        "{seen}"
+    );
+    let status = session.finish().await;
+    assert!(status.success(), "pi exited after RPC fork: {status:?}");
+}
+
+// MCP подключается с задержкой, RPC fork приходит до готовности; после замены
+// codemode всё равно закрыт read_only до запуска вложенного скрипта.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn rpc_fork_with_delayed_mcp_blocks_codemode_in_read_only() {
+    let marker = std::env::temp_dir().join(format!("pi-fork-code-{}", Uuid::now_v7()));
+    let code = format!(
+        "await tools.bash({{command: 'printf CODE > {}'}}); text('ran');",
+        marker.display()
+    );
+    let lab = Lab::start(vec![
+        Reply::text("FIRST"),
+        Reply::tool("codemode", json!({"code": code})),
+        Reply::text("BLOCKED"),
+    ])
+    .await;
+    let gate = lab.root.path().join("mcp-gate.sock");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let server = mcp_server_full(lab.root.path(), "scripted", None, None, Some(&gate));
+    lab.write_agent_file(
+        "mcp.json",
+        &json!({"mcpServers": {
+            "scripted": {"command": "python3", "args": [server], "exposure": "codemode"}
+        }})
+        .to_string(),
+    );
+    let mut session = lab.spawn_with_args(vec![
+        OsString::from("--agent-dir"),
+        lab.agent.clone().into_os_string(),
+        OsString::from("--session-dir"),
+        lab.sessions.clone().into_os_string(),
+        OsString::from("--no-approve"),
+        OsString::from("-e"),
+        lab.assets.first_gate.clone().into_os_string(),
+    ]);
+    let state = session.request(json!({"type": "get_state"})).await;
+    assert_eq!(state["success"], true, "{state:?}");
+    prompt_and_settle(&mut session, "first").await;
+
+    let entry = fork_message(&mut session).await;
+    let forked = session
+        .request(json!({"type": "fork", "entryId": entry}))
+        .await;
+    assert_eq!(forked["success"], true, "{forked:?}");
+    release_mcp_gate(listener).await;
+
+    set_permission_mode(&lab, "read_only");
+    prompt_and_settle(&mut session, "codemode after fork").await;
+    assert!(!marker.exists(), "codemode ran after RPC fork in read_only");
+    let seen = session.events.join("\n");
+    assert!(
+        seen.contains("read-only mode: codemode is not allowed"),
+        "{seen}"
+    );
+    let status = session.finish().await;
+    assert!(status.success(), "pi exited after RPC fork: {status:?}");
+}
+
+// Стартовый `--fork` — отдельный процесс: таймера прежнего экземпляра нет, но
+// гейт нового процесса обязан закрыть следующий ход так же.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn startup_fork_before_mcp_readiness_keeps_the_next_turn_gated() {
+    let marker = std::env::temp_dir().join(format!("pi-start-fork-{}", Uuid::now_v7()));
+    let lab = Lab::start(vec![
+        Reply::text("PARENT"),
+        Reply::tool(
+            "bash",
+            json!({"command": format!("printf START > {}", marker.display())}),
+        ),
+        Reply::text("BLOCKED"),
+    ])
+    .await;
+    let mut parent = lab.spawn(&[]);
+    prompt_and_settle(&mut parent, "parent").await;
+    let status = parent.finish().await;
+    assert!(status.success(), "{status:?}");
+    let session_file = only_session(&lab.sessions);
+
+    let mut forked = lab.spawn(&[OsString::from("--fork"), session_file.into_os_string()]);
+    let state = forked.request(json!({"type": "get_state"})).await;
+    assert_eq!(state["success"], true, "{state:?}");
+    set_permission_mode(&lab, "read_only");
+    prompt_and_settle(&mut forked, "bash after startup fork").await;
+    assert!(
+        !marker.exists(),
+        "bash ran after startup --fork in read_only"
+    );
+    let status = forked.finish().await;
+    assert!(
+        status.success(),
+        "pi exited after startup --fork: {status:?}"
+    );
+}
+
+fn model_entry(id: &str, name: &str) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "reasoning": true,
+        "input": ["text"],
+        "contextWindow": 32000,
+        "maxTokens": 100,
+    })
+}
+
+fn add_mock_model(lab: &Lab, id: &str, name: &str) {
+    let mut models: Value =
+        serde_json::from_slice(&fs::read(lab.agent.join("models.json")).unwrap()).unwrap();
+    models["providers"]["mock"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(model_entry(id, name));
+    fs::write(lab.agent.join("models.json"), models.to_string()).unwrap();
+}
+
+// Явная смена на модель, добавленную в связанный models.json после старта:
+// живой реестр её не знает, поэтому между ходами поднимается новый процесс на
+// том же файле сессии, и только get_state подтверждает применение.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn model_added_to_linked_models_is_applied_after_a_restart() {
+    let lab = Lab::start(vec![Reply::text("first"), Reply::text("second")]).await;
+    // Кэш динамического каталога не должен скрывать модель из models.json.
+    fs::write(
+        lab.agent.join("models-store.json"),
+        json!({"mock": {"fetchedAt": 0, "models": []}}).to_string(),
+    )
+    .unwrap();
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    let started = bench.start().await;
+    let session = started.native_conversation_id.clone();
+    bench.transmit("first").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    bench.await_input().await;
+
+    add_mock_model(&bench.lab, "y", "New model");
+    bench
+        .transmit_with(
+            "second",
+            Some(SettingsChange {
+                model: Some("mock/y".into()),
+                effort: Some("high".into()),
+                ..SettingsChange::default()
+            }),
+        )
+        .await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::CliRestarted { .. })),
+        "{events:?}"
+    );
+    assert!(PathBuf::from(&session).is_file(), "{session}");
+
+    let requests = bench.lab.stub.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[1]["model"], "y");
+    assert!(
+        serde_json::to_string(&requests[1])
+            .unwrap()
+            .contains("\"high\""),
+        "the requested effort must reach the provider: {}",
+        requests[1]
+    );
+    bench.close().await;
+
+    // Повторное открытие того же файла: модель, история и гейт на месте.
+    let marker = std::env::temp_dir().join(format!("pi-reopen-{}", Uuid::now_v7()));
+    let lab = bench.lab;
+    lab.stub.push(Reply::tool(
+        "bash",
+        json!({"command": format!("printf REOPEN > {}", marker.display())}),
+    ));
+    lab.stub.push(Reply::text("blocked"));
+    let mut reopen = Bench::new(lab, Uuid::now_v7());
+    reopen.spec.native_conversation_id = Some(session.clone());
+    reopen.spec.model = "mock/y".into();
+    reopen.spec.effort = "high".into();
+    reopen.spec.permission_mode = "read_only".into();
+    let resumed = reopen.start().await;
+    assert_eq!(resumed.native_conversation_id, session);
+    reopen.transmit("reopen tool").await;
+    let events = reopen.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        !marker.exists(),
+        "read_only did not close the tool after reopen"
+    );
+    assert_eq!(
+        reopen.lab.stub.requests().last().unwrap()["model"],
+        "y",
+        "the resumed process kept the requested model"
+    );
+    reopen.close().await;
+}
+
+// После обычной смены A -> B без перезапуска отказ для C возвращает запасной
+// запуск на последнюю подтверждённую B с её уровнем, а не на стартовую A.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_rejected_model_after_a_confirmed_switch_falls_back_to_the_latest_model() {
+    let lab = Lab::start(vec![
+        Reply::text("first"),
+        Reply::text("second"),
+        Reply::text("third"),
+    ])
+    .await;
+    add_mock_model(&lab, "y", "Confirmed model");
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("first").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    bench.await_input().await;
+
+    bench
+        .transmit_with(
+            "second",
+            Some(SettingsChange {
+                model: Some("mock/y".into()),
+                effort: Some("high".into()),
+                ..SettingsChange::default()
+            }),
+        )
+        .await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::CliRestarted { .. })),
+        "a model already in the live registry must not restart: {events:?}"
+    );
+    bench.await_input().await;
+    assert_eq!(bench.lab.stub.requests().last().unwrap()["model"], "y");
+
+    let mut input = bench.input("rejected");
+    input.settings = Some(SettingsChange {
+        model: Some("mock/missing".into()),
+        ..SettingsChange::default()
+    });
+    let outcome = tokio::time::timeout(WAIT, bench.adapter.transmit(&input, &bench.group))
+        .await
+        .expect("transmit");
+    assert!(
+        matches!(outcome, TransmitOutcome::Rejected(ref reason) if reason == "settings_not_applied"),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        bench.lab.stub.requests().len(),
+        2,
+        "the rejected input must not reach the provider"
+    );
+
+    bench.transmit("third").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    let requests = bench.lab.stub.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(requests[2]["model"], "y");
+    assert!(
+        serde_json::to_string(&requests[2])
+            .unwrap()
+            .contains("\"high\""),
+        "the confirmed effort must survive the fallback: {}",
+        requests[2]
+    );
+    bench.close().await;
+}
+
+// Отказ для несуществующей модели не выбирает другую молча: проход отвергнут,
+// процесс возвращён на прежнюю модель, следующий ход работает.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_rejected_model_change_keeps_the_previous_model() {
+    let lab = Lab::start(vec![Reply::text("first"), Reply::text("second")]).await;
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("first").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    bench.await_input().await;
+
+    let mut input = bench.input("rejected");
+    input.settings = Some(SettingsChange {
+        model: Some("mock/missing".into()),
+        ..SettingsChange::default()
+    });
+    let outcome = tokio::time::timeout(WAIT, bench.adapter.transmit(&input, &bench.group))
+        .await
+        .expect("transmit");
+    assert!(
+        matches!(outcome, TransmitOutcome::Rejected(ref reason) if reason == "settings_not_applied"),
+        "{outcome:?}"
+    );
+
+    bench.transmit("second").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    let requests = bench.lab.stub.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[1]["model"], "m");
+    bench.close().await;
+}
+
+// Смена модели не перезапускает занятый ход и не теряет очередь.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_model_change_does_not_restart_a_busy_turn() {
+    let lab = Lab::start(vec![
+        Reply::Paced {
+            chunks: vec!["A".into(), "B".into()],
+            pause_ms: 800,
+        },
+        Reply::text("done"),
+    ])
+    .await;
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("busy").await;
+    // Первая дельта доказывает, что запрос уже ушёл провайдеру и ход идёт.
+    loop {
+        if matches!(
+            bench.event().await,
+            AdapterEvent::BlockDelta { .. } | AdapterEvent::BlockFinal { .. }
+        ) {
+            break;
+        }
+    }
+    let before = bench.lab.stub.requests().len();
+    add_mock_model(&bench.lab, "y", "New model");
+
+    let mut input = bench.input("change");
+    input.settings = Some(SettingsChange {
+        model: Some("mock/y".into()),
+        ..SettingsChange::default()
+    });
+    let outcome = tokio::time::timeout(WAIT, bench.adapter.transmit(&input, &bench.group))
+        .await
+        .expect("transmit");
+    assert!(
+        matches!(outcome, TransmitOutcome::Rejected(ref reason) if reason == "settings_not_applied"),
+        "{outcome:?}"
+    );
+    assert_eq!(bench.lab.stub.requests().len(), before);
+    assert_eq!(bench.lab.stub.requests()[0]["model"], "m");
+    bench.close().await;
 }
 
 // S4: контекстные файлы читаются только при старте, поэтому смена пресета
