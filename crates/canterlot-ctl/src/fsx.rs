@@ -4,8 +4,8 @@
 use std::{
     fmt::Write as _,
     fs,
-    io::{self, Write as _},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    io::{self, Read as _, Write as _},
+    os::unix::fs::{DirBuilderExt, MetadataExt as _, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -49,6 +49,31 @@ pub fn ensure_dir(base: &Path, path: &Path, mode: u32) -> Result<Vec<PathBuf>, C
         }
     }
     Ok(created)
+}
+
+/// Читает небольшой обычный файл, не следуя символическим ссылкам и не блокируясь на
+/// FIFO. Сгенерированный файл пишет установщик, но чужой файл на его месте не должен
+/// попасть в сверку. Отсутствие файла — `NotFound`, остальное — ошибка чтения.
+pub fn read_regular_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file with one link",
+        ));
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+    }
+    Ok(bytes)
 }
 
 /// Атомарная запись с правами с момента создания: секрет ни на миг не читается другими.
@@ -158,6 +183,23 @@ mod tests {
         std::os::unix::fs::symlink(&outside, home.join(".config")).unwrap();
         assert!(ensure_dir(&home, &home.join(".config/canterlot"), 0o700).is_err());
         assert!(!outside.join("canterlot").exists());
+    }
+
+    #[test]
+    fn read_regular_bounded_refuses_links_and_oversize() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compose.yaml");
+        fs::write(&path, b"one\n").unwrap();
+        assert_eq!(read_regular_bounded(&path, 16).unwrap(), b"one\n");
+        assert!(read_regular_bounded(&path, 2).is_err());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_regular_bounded(&link, 16).is_err());
+        let missing = dir.path().join("missing");
+        assert_eq!(
+            read_regular_bounded(&missing, 16).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]

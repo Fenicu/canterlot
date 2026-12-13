@@ -890,6 +890,58 @@ impl Job<'_> {
             .ok_or_else(|| CtlError::Other("adopt record without a target version".into()))
     }
 
+    /// Compose установщика обязан быть точным рендером цели: чужое доверие в нём не
+    /// отличить от нашего, поэтому такой файл не переписывается. Состояние берётся с
+    /// диска — подготовка сохраняет именно его.
+    fn compose_evidence(&self, rec: &OpRecord) -> Result<install::ComposeEvidence, CtlError> {
+        let target = self.target(rec)?;
+        if !render::installer_public_roots(&target) {
+            return Ok(install::ComposeEvidence::Matches);
+        }
+        let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
+        let digest = self.compose_digest(rec, &target)?;
+        install::compose_evidence(
+            self.layout,
+            &state,
+            std::slice::from_ref(&target),
+            digest.as_deref(),
+        )
+    }
+
+    /// Чем доказан compose этой операции: отпечаток, записанный ею самой, или последней
+    /// переносившей операцией с той же целью. Более старые записи и чужие цели не
+    /// принимаются: следующая операция могла переписать файл.
+    fn compose_digest(&self, rec: &OpRecord, target: &Version) -> Result<Option<String>, CtlError> {
+        if let Some(digest) = &rec.details.compose_digest {
+            return Ok(Some(digest.clone()));
+        }
+        let Some(writer) = install::last_writer(self.layout, rec)? else {
+            return Ok(None);
+        };
+        if writer.kind == OpKind::Adopt && writer.version == *target {
+            return Ok(writer.digest);
+        }
+        Ok(None)
+    }
+
+    fn compose_ambiguous(&self, rec: &mut OpRecord) -> CtlError {
+        let target = self
+            .target(rec)
+            .map(|target| target.to_string())
+            .unwrap_or_else(|_| "?".into());
+        self.ambiguous(
+            rec,
+            vec![
+                format!(
+                    "compose_trust_unverified: {} is not the installer's render of {target}; the window is not advanced and no compose command was run",
+                    self.layout.compose_dir().join("compose.yaml").display()
+                ),
+                "The maintenance flag, the fence drop-in, the native units and the database are left as they are.".into(),
+                "Restore the installer's file (remove the edit), or keep the intended trust and finish by hand; `sudo canterlot adopt status` prints the next steps.".into(),
+            ],
+        )
+    }
+
     fn window_started(&self, rec: &OpRecord) -> bool {
         rec.details.adopt.fence_dropin
             || rec.traffic == Traffic::Fenced
@@ -1730,6 +1782,19 @@ impl Job<'_> {
             {
                 self.ensure_release_evidence(rec)?;
                 release_checked = true;
+            }
+            // Каждый шаг после ограждения, который может запустить или переписать
+            // compose, требует точного рендера цели. `abort` не блокируется.
+            if !matches!(
+                rec.phase.as_str(),
+                "begin" | "prepare" | "fence" | "abort" | "aborted" | "admitted" | "done"
+            ) && render::installer_public_roots(&self.target(rec)?)
+            {
+                match self.compose_evidence(rec) {
+                    Ok(install::ComposeEvidence::Matches) => {}
+                    Ok(install::ComposeEvidence::Missing | install::ComposeEvidence::Altered)
+                    | Err(_) => return Err(self.compose_ambiguous(rec)),
+                }
             }
             // С фазы postgres окно опирается на снятый дамп: поднявшийся снова нативный
             // хаб мог записать в базу после него, и тогда копия в compose устарела.
@@ -2633,9 +2698,11 @@ impl Job<'_> {
                 state.hub_gid
             )));
         }
+        let compose_text = render::render_compose(&state, &target);
+        rec.details.compose_digest = Some(install::render_digest(&compose_text));
         fsx::write_atomic_mode(
             &self.layout.compose_dir().join("compose.yaml"),
-            render::render_compose(&state, &target).as_bytes(),
+            compose_text.as_bytes(),
             0o600,
         )?;
         for (label, command) in [
@@ -2655,6 +2722,41 @@ impl Job<'_> {
     }
 
     async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        // Файл подготовки сверяется до обслуживания и остановки нативного хаба. После
+        // прерванного окна его правка — ручная неоднозначность без переписывания и без
+        // `to_native`: возврат через него удалил бы или заменил файл оператора.
+        // Запись прежней версии переписывает compose целиком только при переносе ключа
+        // Gotify: без нативного ключа и без старого поля конверсия лишь ставит флаг и
+        // файл не трогает, поэтому такой файл всё равно нужно доказать.
+        let conversion_rewrites = !rec.details.adopt.notify_token_layout_migrated
+            && (self
+                .native
+                .as_ref()
+                .is_some_and(|native| native.notify_token.is_some())
+                || InstallState::load(self.layout)?
+                    .is_some_and(|state| state.notify_token_file.is_some()));
+        if !conversion_rewrites && render::installer_public_roots(&self.target(rec)?) {
+            let evidence = match self.compose_evidence(rec) {
+                Ok(evidence) => evidence,
+                Err(_) if self.window_started(rec) => return Err(self.compose_ambiguous(rec)),
+                Err(err) => {
+                    self.fail_before_change(rec, err.to_string())?;
+                    return Err(err);
+                }
+            };
+            if evidence != install::ComposeEvidence::Matches {
+                if self.window_started(rec) {
+                    return Err(self.compose_ambiguous(rec));
+                }
+                let err = CtlError::Other(format!(
+                    "compose_trust_unverified: {} is not the render of the target {}; the switch does not start and nothing native was touched. Check it and move it aside by hand, then retry",
+                    self.layout.compose_dir().join("compose.yaml").display(),
+                    self.target(rec)?
+                ));
+                self.fail_before_change(rec, err.to_string())?;
+                return Err(err);
+            }
+        }
         let source = self.source_identity(rec)?;
         // Источник ключа перечитывается прямо перед окном. Изменение или пропажа —
         // прямой отказ до обслуживания и остановки нативного хаба, без возврата через
@@ -3425,34 +3527,46 @@ impl Job<'_> {
         match self.prepare_inner(rec).await {
             Ok(()) => self.advance(rec, "fence"),
             Err(err) => {
-                if let Err(cleanup) = self.retire_cloud_key(rec) {
-                    rec.details.warnings.push(format!(
-                        "cloud key cleanup after a failed prepare: {cleanup}"
-                    ));
-                }
-                if let Err(cleanup) = self.retire_notify_token(rec) {
-                    rec.details.warnings.push(format!(
-                        "notify token cleanup after a failed prepare: {cleanup}"
-                    ));
-                }
-                if let Err(cleanup) = self.retire_model_benchmarks_key(rec) {
-                    rec.details.warnings.push(format!(
-                        "model benchmarks key cleanup after a failed prepare: {cleanup}"
-                    ));
-                }
-                self.finish(
-                    rec,
-                    OpResult::FailedBeforeChange {
-                        reason: err.to_string(),
-                    },
-                )?;
+                self.fail_before_change(rec, err.to_string())?;
                 Err(err)
             }
         }
     }
 
+    /// Отказ до окна: убирает только собственные подготовленные копии секретов и
+    /// закрывает запись, не возвращаясь через `to_native`.
+    fn fail_before_change(&self, rec: &mut OpRecord, reason: String) -> Result<(), CtlError> {
+        if let Err(cleanup) = self.retire_cloud_key(rec) {
+            rec.details.warnings.push(format!(
+                "cloud key cleanup after a failed prepare: {cleanup}"
+            ));
+        }
+        if let Err(cleanup) = self.retire_notify_token(rec) {
+            rec.details.warnings.push(format!(
+                "notify token cleanup after a failed prepare: {cleanup}"
+            ));
+        }
+        if let Err(cleanup) = self.retire_model_benchmarks_key(rec) {
+            rec.details.warnings.push(format!(
+                "model benchmarks key cleanup after a failed prepare: {cleanup}"
+            ));
+        }
+        self.finish(rec, OpResult::FailedBeforeChange { reason })
+    }
+
     async fn prepare_inner(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         self.check_explicit_release_args(rec)?;
+        // Прежний compose установщика — единственное доказательство его доверия,
+        // доступное ctl. Чужой файл не переписывается: проверка идёт до первой записи.
+        if render::installer_public_roots(&self.target(rec)?)
+            && self.compose_evidence(rec)? == install::ComposeEvidence::Altered
+        {
+            return Err(CtlError::Other(format!(
+                "compose_trust_unverified: {} is not the render of the target {}; it is left untouched and nothing native was changed. Check it and move it aside by hand, then retry",
+                self.layout.compose_dir().join("compose.yaml").display(),
+                self.target(rec)?
+            )));
+        }
         let native = self.require_native(rec)?;
         // 1. Отпечаток нативных настроек фиксируется до первой записи.
         let fingerprint = native.fingerprint();
@@ -3830,7 +3944,7 @@ impl Job<'_> {
 
     fn stage(
         &self,
-        rec: &OpRecord,
+        rec: &mut OpRecord,
         state: &InstallState,
         target: &Version,
         plan: &ReleasePlan,
@@ -3929,9 +4043,11 @@ impl Job<'_> {
             render::render_caddyfile(state, &plan.selected.rendered_csp).as_bytes(),
             0o644,
         )?;
+        let compose = render::render_compose(state, target);
+        rec.details.compose_digest = Some(install::render_digest(&compose));
         fsx::write_atomic_mode(
             &self.layout.compose_dir().join("compose.yaml"),
-            render::render_compose(state, target).as_bytes(),
+            compose.as_bytes(),
             0o600,
         )?;
         fsx::write_atomic_mode(
@@ -3939,6 +4055,7 @@ impl Job<'_> {
             render::render_compose_fenced().as_bytes(),
             0o600,
         )?;
+        self.checkpoint(rec)?;
         fsx::replace_symlink(
             &Path::new("releases").join(target.as_str()),
             &self.layout.web_parent().join("build"),

@@ -55,6 +55,13 @@ pub const LAST_HUB_WITHOUT_DEPLOYMENT: (u64, u64, u64) = (1, 69, 0);
 /// Последний выпуск, хаб которого не знает `[dictation]` (таблица появилась в 1.34.0):
 /// старый конфиг с ней не стартует, поэтому для прежних версий она не пишется.
 pub const LAST_HUB_WITHOUT_DICTATION: (u64, u64, u64) = (1, 33, 0);
+/// Первый выпуск, хаб которого понимает встроенный набор публичных корней TLS.
+/// Прежние выпуски получают прежний compose байт-в-байт: их хаб маркера не знает.
+pub const FIRST_HUB_WITH_PUBLIC_ROOTS: (u64, u64, u64) = (1, 75, 0);
+/// Переменная и значение, которыми установщик включает встроенные корни Mozilla:
+/// только служба `hub`, только через сгенерированный compose.
+pub const INSTALLER_TLS_ROOTS: &str = "CANTERLOT_INSTALLER_TLS_ROOTS";
+pub const INSTALLER_TLS_ROOTS_PUBLIC_V1: &str = "public-v1";
 /// Пример адреса PWA, с которым выпуск публикует `canterlot-csp-X.txt`.
 const CSP_SAMPLE_WSS: &str = "wss://chat.example.com";
 
@@ -219,6 +226,12 @@ fn publish(ip: Option<IpAddr>, port: u16, container: u16) -> String {
     }
 }
 
+/// Цель получает маркер публичных корней, только если её хаб его понимает: прежние
+/// выпуски незнакомую переменную не знают, а их рендер должен остаться прежним.
+pub fn installer_public_roots(v: &Version) -> bool {
+    v.key() >= FIRST_HUB_WITH_PUBLIC_ROOTS
+}
+
 pub fn render_compose(s: &InstallState, v: &Version) -> String {
     let release = format!("/opt/canterlot/hub/releases/{}", v.as_str());
     let user = format!("\"{}:{}\"", s.hub_uid, s.hub_gid);
@@ -230,9 +243,18 @@ pub fn render_compose(s: &InstallState, v: &Version) -> String {
     );
     let _ = write!(
         out,
-        "  hub:\n    image: {HUB_IMAGE}\n    restart: unless-stopped\n    user: {user}\n    command: {}\n    depends_on:\n      - postgres\n",
+        "  hub:\n    image: {HUB_IMAGE}\n    restart: unless-stopped\n    user: {user}\n    command: {}\n",
         command(&[HUB_BIN, "serve", "--config", HUB_CONFIG])
     );
+    // Встроенные публичные корни — режим хаба этого выпуска и новее. Служба `hub-init`
+    // маркера не получает: одноразовой инициализации исходящее доверие не нужно.
+    if installer_public_roots(v) {
+        let _ = write!(
+            out,
+            "    environment:\n      {INSTALLER_TLS_ROOTS}: \"{INSTALLER_TLS_ROOTS_PUBLIC_V1}\"\n"
+        );
+    }
+    out.push_str("    depends_on:\n      - postgres\n");
     // Группа сокета диктовки может не совпадать с gid хаба: группу хоста контейнер
     // получает дополнением, иначе 0660-сокет ему недоступен.
     if let Some(gid) = s.speech_gid.filter(|gid| *gid != s.hub_gid) {

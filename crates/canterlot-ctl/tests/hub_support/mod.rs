@@ -282,7 +282,7 @@ impl World {
         if has(cmd, &["exec", "-T", "hub"]) && has(cmd, &["probe"]) {
             return match self.hub.clone() {
                 None => Some(Output::failed(2, "")),
-                Some(version) if version == NEW && self.fail.contains("candidate") => {
+                Some(version) if version != OLD && self.fail.contains("candidate") => {
                     self.events.push(format!("probe not ready {version}"));
                     Some(Output {
                         status: 1,
@@ -505,23 +505,33 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Self {
+        Self::with_old(OLD)
+    }
+
+    /// Хост, на котором уже стоит заданная версия хаба: границы версий проверяются
+    /// на настоящей прежней версии, а не на имени из умолчания.
+    pub fn with_old(version: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
         let layout = Layout::new(root.clone(), None);
         let state = install_state(&root);
-        let old = v(OLD);
+        let old = v(version);
 
         let bin = layout.hub_release(&old).join("bin");
         fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("canterlot-hub"), "hub old").unwrap();
-        symlink(format!("releases/{OLD}"), layout.hub_current()).unwrap();
+        symlink(format!("releases/{version}"), layout.hub_current()).unwrap();
         let web_old = layout.web_release(&old);
         fs::create_dir_all(web_old.join("_app/immutable")).unwrap();
         fs::write(web_old.join("200.html"), "old").unwrap();
         fs::write(web_old.join("_app/immutable/old.js"), "old js").unwrap();
         fs::write(web_old.join("_app/immutable/old.js.br"), "old br").unwrap();
-        symlink(format!("releases/{OLD}"), layout.web_parent().join("build")).unwrap();
+        symlink(
+            format!("releases/{version}"),
+            layout.web_parent().join("build"),
+        )
+        .unwrap();
 
         fs::create_dir_all(layout.caddy_dir()).unwrap();
         fs::write(
@@ -578,6 +588,7 @@ impl Fixture {
 
         let runner = FakeRunner::new();
         let world = Arc::new(Mutex::new(World::default()));
+        world.lock().unwrap().hub = Some(version.to_owned());
         {
             let world = world.clone();
             let layout = layout.clone();
@@ -688,13 +699,23 @@ impl Fixture {
         &self,
         pred: impl Fn(&World, &Cmd) -> bool + Send + Sync + 'static,
     ) -> bool {
+        self.update_crashing_from(self.release(NEW), pred).await
+    }
+
+    /// То же обновление до заданного каталога выпуска: цель выше границы версий
+    /// проверяется там же, где и обычная.
+    pub async fn update_crashing_from(
+        &self,
+        dir: PathBuf,
+        pred: impl Fn(&World, &Cmd) -> bool + Send + Sync + 'static,
+    ) -> bool {
         let runner = Crash {
             inner: self.runner.clone(),
             world: self.world.clone(),
             pred: Arc::new(pred),
         };
         let layout = self.layout.clone();
-        let args = Self::args(self.release(NEW));
+        let args = Self::args(dir);
         let src = self.src();
         let task = tokio::spawn(async move {
             update_hub(&args, &layout, &runner, &src, &host())

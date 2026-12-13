@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use sha2::{Digest as _, Sha256};
 use url::Url;
 use uuid::Uuid;
 
@@ -551,6 +552,136 @@ struct HubFiles {
     ca_pem: String,
 }
 
+/// Что показывает compose на диске против точных рендеров установщика.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ComposeEvidence {
+    /// Файлов установщика ещё нет: терять нечего.
+    Missing,
+    /// Байты совпадают с известным рендером базы и файлом ограждения.
+    Matches,
+    /// Файл есть, но установщик его таким не писал.
+    Altered,
+}
+
+/// Предел чтения compose: файл установщика — килобайты, чужой гигант не читается.
+const COMPOSE_LIMIT: u64 = 1024 * 1024;
+
+/// Отпечаток сгенерированного compose: доказательство «этот файл написал установщик».
+pub(crate) fn render_digest(compose: &str) -> String {
+    digest_of(compose.as_bytes())
+}
+
+fn digest_of(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Операция, которая действительно писала compose, и версия, на которую файл указывает.
+pub(crate) struct ComposeWriter {
+    pub kind: OpKind,
+    pub version: Version,
+    pub digest: Option<String>,
+}
+
+/// Последняя операция, которая действительно писала compose. Завершённая неудачей
+/// подготовка, не тронувшая файл, пропускается; откат доказывает прежнюю версию, а не
+/// цель. Если запись явно писала файл, но версию доказать нельзя, более старые записи
+/// не подставляются.
+pub(crate) fn last_writer(
+    layout: &Layout,
+    current: &OpRecord,
+) -> Result<Option<ComposeWriter>, CtlError> {
+    for rec in ops::all(&layout.ops_dir())?.into_iter().rev() {
+        if rec.id == current.id
+            || !matches!(rec.kind, OpKind::Install | OpKind::Update | OpKind::Adopt)
+        {
+            continue;
+        }
+        let digest = rec.details.compose_digest;
+        let wrote = digest.is_some()
+            || matches!(
+                rec.result,
+                Some(OpResult::Done | OpResult::RolledBack { .. } | OpResult::Aborted { .. })
+            );
+        if !wrote {
+            continue;
+        }
+        // Установка и перенос пишут только цель, даже если попытка потом завершилась
+        // отказом. Обновление пишет цель лишь на фиксации; откат и возврат — прежнюю.
+        let version = match rec.kind {
+            OpKind::Install | OpKind::Adopt => rec.target.clone(),
+            OpKind::Update => match &rec.result {
+                Some(OpResult::Done) => rec.target.clone(),
+                _ => rec.previous.clone(),
+            },
+            _ => None,
+        };
+        let Some(version) = version else {
+            return Ok(None);
+        };
+        return Ok(Some(ComposeWriter {
+            kind: rec.kind,
+            version,
+            digest,
+        }));
+    }
+    Ok(None)
+}
+
+/// Сверяет файлы compose с побайтными рендерами установщика. Разбора YAML нет: любой
+/// байт, которого установщик не писал (текст, отступы, лишнее монтирование), — расхождение.
+pub(crate) fn compose_evidence(
+    layout: &Layout,
+    state: &InstallState,
+    accepted: &[Version],
+    digest: Option<&str>,
+) -> Result<ComposeEvidence, CtlError> {
+    let dir = layout.compose_dir();
+    let Some(base) = read_compose(&dir.join("compose.yaml"))? else {
+        // Базы нет: точный оставшийся файл ограждения терять нечего, а чужой или
+        // нечитаемый — не «чистая» пара, его нельзя перезаписать как новую установку.
+        let fenced = dir.join("compose.fenced.yaml");
+        return match read_compose(&fenced)? {
+            None => Ok(ComposeEvidence::Missing),
+            Some(bytes) if bytes == render::render_compose_fenced().as_bytes() => {
+                Ok(ComposeEvidence::Missing)
+            }
+            Some(_) => Err(CtlError::Other(format!(
+                "compose_fenced_unverified: {} is not the installer's fenced render and {} is missing; the files are left untouched",
+                fenced.display(),
+                dir.join("compose.yaml").display()
+            ))),
+        };
+    };
+    let matches_digest = digest.is_some_and(|digest| digest == digest_of(&base));
+    let matches_render = accepted
+        .iter()
+        .any(|version| render::render_compose(state, version).as_bytes() == base.as_slice());
+    if !matches_digest && !matches_render {
+        return Ok(ComposeEvidence::Altered);
+    }
+    let fenced = render::render_compose_fenced();
+    if read_compose(&dir.join("compose.fenced.yaml"))?.as_deref() != Some(fenced.as_bytes()) {
+        return Ok(ComposeEvidence::Altered);
+    }
+    Ok(ComposeEvidence::Matches)
+}
+
+fn read_compose(path: &Path) -> Result<Option<Vec<u8>>, CtlError> {
+    match fsx::read_regular_bounded(path, COMPOSE_LIMIT) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CtlError::Other(format!(
+            "compose_unreadable: {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
 fn write_hub_files(
     layout: &Layout,
     state: &mut InstallState,
@@ -560,6 +691,25 @@ fn write_hub_files(
     owners: &mut Owners,
 ) -> Result<HubFiles, CtlError> {
     let root = &layout.root;
+    // Оставшийся от прежней установки compose не перезаписывается, если не совпадает
+    // с точным рендером: явное доверие в нём не должно исчезнуть молча.
+    if render::installer_public_roots(version) {
+        let mut accepted = vec![version.clone()];
+        let mut digest = None;
+        if let Some(writer) = last_writer(layout, rec)? {
+            accepted.push(writer.version);
+            digest = writer.digest;
+        }
+        match compose_evidence(layout, state, &accepted, digest.as_deref())? {
+            ComposeEvidence::Missing | ComposeEvidence::Matches => {}
+            ComposeEvidence::Altered => {
+                return Err(CtlError::Other(format!(
+                    "compose_trust_unverified: {} exists but is not a file the installer rendered for {version} or the previous installation; it is left untouched and the install does not start. Check it and move it aside by hand, then run the install again",
+                    layout.compose_dir().join("compose.yaml").display()
+                )));
+            }
+        }
+    }
     let assets = release::asset_names(version);
     for (dir, mode) in [
         (root.join("etc/canterlot"), 0o755),
@@ -665,9 +815,11 @@ fn write_hub_files(
         render::render_caddyfile(state, &csp).as_bytes(),
         0o644,
     )?;
+    let compose = render::render_compose(state, version);
+    rec.details.compose_digest = Some(render_digest(&compose));
     fsx::write_atomic_mode(
         &layout.compose_dir().join("compose.yaml"),
-        render::render_compose(state, version).as_bytes(),
+        compose.as_bytes(),
         0o600,
     )?;
     fsx::write_atomic_mode(
@@ -675,6 +827,7 @@ fn write_hub_files(
         render::render_compose_fenced().as_bytes(),
         0o600,
     )?;
+    ops::checkpoint(&layout.ops_dir(), rec)?;
     Ok(HubFiles {
         ca_pem: ca.cert_pem,
     })

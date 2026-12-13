@@ -278,6 +278,30 @@ fn render_self_signed_matches_golden() {
     check_mode(TlsMode::SelfSigned, "self-signed");
 }
 
+/// Встроенные публичные корни TLS получает только служба `hub` и только цель 1.75.0
+/// и новее: прежний хаб маркера не знает, а откат возвращает прежний compose.
+#[test]
+fn public_roots_marker_goes_only_to_a_supported_hub() {
+    let s = state(TlsMode::Acme);
+    for version in ["1.2.3", "1.74.9"] {
+        let text = render_compose(&s, &Version::parse(version).unwrap());
+        assert!(
+            !text.contains("CANTERLOT_INSTALLER_TLS_ROOTS"),
+            "{version}: {text}"
+        );
+    }
+    let marker = "      CANTERLOT_INSTALLER_TLS_ROOTS: \"public-v1\"\n";
+    for version in ["1.75.0", "1.75.1", "1.76.0", "2.0.0"] {
+        let text = render_compose(&s, &Version::parse(version).unwrap());
+        assert_eq!(text.matches(marker).count(), 1, "{version}: {text}");
+        let hub = position(&text, "  hub:\n");
+        let init = position(&text, "  hub-init:\n");
+        assert!(text[hub..init].contains(marker), "{version}: {text}");
+    }
+    // Файл ограждения — добавка к базовому compose: маркера в нём нет.
+    assert!(!render_compose_fenced().contains("CANTERLOT_INSTALLER_TLS_ROOTS"));
+}
+
 fn position(text: &str, needle: &str) -> usize {
     text.find(needle)
         .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))

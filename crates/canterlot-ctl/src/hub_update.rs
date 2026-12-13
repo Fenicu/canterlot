@@ -19,7 +19,7 @@ use crate::{
     error::CtlError,
     fsx,
     identity::{check_identity, db_identity, db_identity_of},
-    install::Host,
+    install::{self, Host},
     layout::Layout,
     ops::{self, DbIdentity, OpKind, OpRecord, OpResult, Traffic},
     release::{self, ReleaseSource, Staged},
@@ -547,6 +547,115 @@ impl Job<'_> {
         CtlError::Ambiguous(rec)
     }
 
+    /// Прежний compose обязан быть точным рендером установленной версии: иначе явное
+    /// доверие оператора не отличить от нашего, и режим публичных корней не включается.
+    fn compose_before_window(&self, previous: &Version) -> Result<(), CtlError> {
+        let path = self.layout.compose_dir().join("compose.yaml");
+        match install::compose_evidence(
+            self.layout,
+            &self.state,
+            std::slice::from_ref(previous),
+            None,
+        )? {
+            install::ComposeEvidence::Matches => Ok(()),
+            install::ComposeEvidence::Missing => Err(CtlError::Other(format!(
+                "tls_trust_evidence_unavailable: {} is missing, so the trust of the installed version {previous} cannot be checked before switching the hub to the installer's public roots; nothing was stopped",
+                path.display()
+            ))),
+            install::ComposeEvidence::Altered => Err(CtlError::Other(format!(
+                "compose_trust_unverified: {} is not the file the installer rendered for the installed version {previous}; it was edited after install, so an explicit TLS trust override cannot be ruled out. Nothing was stopped: remove the edit and retry, or keep the private trust and stay on {previous}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Точные рендеры, которые шаг обновления вправе увидеть в compose. Прерванная
+    /// перерисовка оставляет ровно прежнюю или целевую версию: других доказательств нет.
+    /// Защищённая фаза без записанных версий — не старая цель, а отказ: проверку
+    /// выключить нельзя.
+    fn phase_evidence(&self, rec: &OpRecord) -> Result<Option<Vec<Version>>, CtlError> {
+        let phase = rec.phase.as_str();
+        let protected = matches!(
+            phase,
+            "fence"
+                | "dump"
+                | "unfence"
+                | "candidate"
+                | "rollback_restore"
+                | "rollback_swap"
+                | "rollback_start"
+                | "admit"
+                | "post"
+        );
+        if !protected {
+            return Ok(None);
+        }
+        let Some(target) = rec.target.clone() else {
+            return Err(self.ambiguous_err(
+                rec,
+                "the record has no target version, so compose cannot be verified for this phase",
+            ));
+        };
+        if !render::installer_public_roots(&target) {
+            return Ok(None);
+        }
+        let needs_previous = !matches!(phase, "admit" | "post");
+        let previous = if needs_previous {
+            Some(rec.previous.clone().ok_or_else(|| {
+                self.ambiguous_err(
+                    rec,
+                    "the record has no previous version, so compose cannot be verified for this phase",
+                )
+            })?)
+        } else {
+            None
+        };
+        Ok(Some(match phase {
+            "fence" | "dump" | "unfence" => vec![previous.expect("required above")],
+            "admit" | "post" => vec![target],
+            _ => vec![previous.expect("required above"), target],
+        }))
+    }
+
+    /// Общая сверка в начале шага: файлы, которые шаг может использовать или
+    /// переписать, обязаны быть точными рендерами фазы. В окне расхождение — ручная
+    /// неоднозначность, а не догадка; ни одна команда не запускается.
+    fn check_phase_evidence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let Some(accepted) = self.phase_evidence(rec)? else {
+            return Ok(());
+        };
+        match install::compose_evidence(self.layout, &self.state, &accepted, None) {
+            Ok(install::ComposeEvidence::Matches) => Ok(()),
+            Ok(install::ComposeEvidence::Missing | install::ComposeEvidence::Altered) | Err(_) => {
+                Err(self.compose_ambiguous(rec, &accepted))
+            }
+        }
+    }
+
+    fn compose_ambiguous(&self, rec: &mut OpRecord, accepted: &[Version]) -> CtlError {
+        let path = self.layout.compose_dir().join("compose.yaml");
+        let wanted: Vec<String> = accepted.iter().map(|version| version.to_string()).collect();
+        let dump = rec
+            .dump
+            .as_ref()
+            .map(|dump| dump.display().to_string())
+            .unwrap_or_else(|| "none taken yet".into());
+        self.ambiguous(
+            rec,
+            vec![
+                format!(
+                    "compose_trust_unverified: {} is not the installer's render of {} or cannot be read safely; the operation is not advanced and no compose command was run",
+                    path.display(),
+                    wanted.join(" or ")
+                ),
+                format!(
+                    "Maintenance, the running hub, the database and the pre-update dump ({dump}) are left as they are."
+                ),
+                "Restore the installer's render and run `canterlot update` again to continue from this phase; keep an intended private trust only by finishing the window by hand (docs/deploy/release-archives.md)".into(),
+            ],
+        )
+    }
+
     /// Записывает ручную проверку в запись (она остаётся незавершённой) и отказывает.
     fn ambiguous(&self, rec: &mut OpRecord, manual: Vec<String>) -> CtlError {
         rec.details.manual = manual;
@@ -566,6 +675,7 @@ impl Job<'_> {
 
     async fn drive(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         loop {
+            self.check_phase_evidence(rec)?;
             match rec.phase.as_str() {
                 "begin" | "prepare" => self.prepare(rec).await?,
                 "fence" => self.fence(rec).await?,
@@ -590,18 +700,17 @@ impl Job<'_> {
         }
     }
 
-    fn write_compose(&self, v: &Version) -> Result<(), CtlError> {
+    fn write_compose(&self, rec: &mut OpRecord, v: &Version) -> Result<(), CtlError> {
         let dir = self.layout.compose_dir();
-        fsx::write_atomic_mode(
-            &dir.join("compose.yaml"),
-            render::render_compose(&self.state, v).as_bytes(),
-            0o600,
-        )?;
+        let compose = render::render_compose(&self.state, v);
+        rec.details.compose_digest = Some(install::render_digest(&compose));
+        fsx::write_atomic_mode(&dir.join("compose.yaml"), compose.as_bytes(), 0o600)?;
         fsx::write_atomic_mode(
             &dir.join("compose.fenced.yaml"),
             render::render_compose_fenced().as_bytes(),
             0o600,
-        )
+        )?;
+        ops::checkpoint(&self.ops_dir, rec)
     }
 
     /// `docker compose` с добавкой, снимающей публикацию gRPC.
@@ -656,6 +765,11 @@ impl Job<'_> {
 
     async fn prepare_inner(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let target = self.target(rec)?;
+        // Переход на встроенные публичные корни проверяется до первой записи: прежний
+        // compose обязан быть точным рендером установленной версии.
+        if render::installer_public_roots(&target) {
+            self.compose_before_window(&self.previous(rec)?)?;
+        }
         let assets = release::asset_names(&target);
         let names = [
             assets.hub.as_str(),
@@ -852,6 +966,7 @@ impl Job<'_> {
     // ---- fence, dump, unfence --------------------------------------------------------
 
     async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        // Сверка фазы уже прошла в `drive` до обслуживания и остановки.
         let result = async {
             web::set_maintenance(self.layout)?;
             self.stop_hub().await
@@ -909,7 +1024,7 @@ impl Job<'_> {
     /// Сбой до кандидата: база не тронута, поднимаем прежний хаб и снимаем обслуживание.
     async fn unfence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let previous = self.previous(rec)?;
-        self.write_compose(&previous)?;
+        self.write_compose(rec, &previous)?;
         run_ok(
             self.runner,
             "compose up hub",
@@ -942,7 +1057,7 @@ impl Job<'_> {
             }
         }
         let result = async {
-            self.write_compose(&target)?;
+            self.write_compose(rec, &target)?;
             run_ok(
                 self.runner,
                 "compose up candidate",
@@ -991,8 +1106,8 @@ impl Job<'_> {
         extra: Vec<String>,
     ) -> Result<(), CtlError> {
         let previous = opt_version(&rec.previous);
-        if let Some(v) = &rec.previous {
-            self.write_compose(v)?;
+        if let Some(v) = rec.previous.clone() {
+            self.write_compose(rec, &v)?;
         }
         let dc = self.dc();
         let dump = rec
@@ -1213,7 +1328,7 @@ impl Job<'_> {
                 return self.needs_owner(rec, problem, Vec::new());
             }
         }
-        self.write_compose(&previous)?;
+        self.write_compose(rec, &previous)?;
         let started = async {
             run_ok(
                 self.runner,
