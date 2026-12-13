@@ -12,6 +12,7 @@
   import { waitingForLink } from '#lib/sync/link.js';
   import type { InputView } from '#lib/stores/inputs.js';
   import AttachmentTile from '#lib/timeline/AttachmentTile.svelte';
+  import { localPendingProblem, pendingCountLabel, pendingSummary } from '#lib/timeline/pendingSummary.js';
   import { turnIsLive } from '#lib/composer/sendRules.js';
   import { CANCEL_REQUESTED_LABEL } from '#lib/stores/inputs.js';
   import type { ChatStore, ScheduledMessage } from '#lib/stores/chat.svelte.js';
@@ -27,12 +28,16 @@
   import { gapFold } from '#lib/ui/fold.js';
   import { swapOn } from '#lib/ui/swap.js';
 
-  let { chat }: { chat: ChatStore } = $props();
-  const items = $derived(chat.strip());
+  // `phone`: очередь живёт только в листе, а телефонный ряд над полем показывает лишь счётчик.
+  // Экземпляр один и тот же при смене раскладки: правки, набранные в очереди, не размонтируются.
+  // `queueProblem` — наружу только счётчик локальных отказов: свёрнутый ряд показывает предупреждение,
+  // не зная текстов строк и не держа второй копии пометок полосы.
+  let { chat, phone = false, sheetOpen = $bindable(false), queueProblem = $bindable<string | null>(null) }: { chat: ChatStore; phone?: boolean; sheetOpen?: boolean; queueProblem?: string | null } = $props();
+  const summary = $derived(pendingSummary(chat));
+  const items = $derived(summary.items);
   const today = $derived(ticker.day);
-  // Хаб отдаёт и завершённые задания: снимок держит их до 30 дней.
-  const scheduled = $derived(chat.scheduled.filter((item) => item.state === 'pending'));
-  const failed = $derived(chat.scheduled.filter((item) => item.state === 'failed'));
+  const scheduled = $derived(summary.scheduled);
+  const failed = $derived(summary.failed);
   let lost = $state<Record<string, boolean>>({});
   let notes = $state<Record<string, string>>({});
   let editId = $state<string | null>(null);
@@ -42,8 +47,8 @@
 
   const COLLAPSE_ABOVE = 3;
   const VISIBLE = 2;
-  const total = $derived(items.length + scheduled.length + failed.length);
-  const collapsed = $derived(!expanded && total > COLLAPSE_ABOVE);
+  const total = $derived(summary.total);
+  const collapsed = $derived(!phone && !expanded && total > COLLAPSE_ABOVE);
   // Сначала показываем очередь: одно скрытое сообщение заняло бы столько же места, сколько строка «Ещё».
   const shownItems = $derived(collapsed ? items.slice(0, VISIBLE) : items);
   const shownScheduled = $derived(collapsed ? scheduled.slice(0, Math.max(0, VISIBLE - shownItems.length)) : scheduled);
@@ -96,8 +101,32 @@
     }
   }
 
+  // На телефоне недопечатанная правка отложенной отправки переживает закрытие обоих листов:
+  // черновик локален, ничего само не отправляется, сброс — только сохранением.
+  let scheduledDrafts = $state<Record<string, { text: string; at: string }>>({});
+  $effect(() => {
+    const id = editId;
+    const text = editText;
+    const at = editAt;
+    // Текущий набор черновиков читаем вне подписки: эффект ведёт сам факт правки, а не свои записи.
+    if (phone && id) untrack(() => { scheduledDrafts = { ...scheduledDrafts, [id]: { text, at } }; });
+  });
+
+  function dropScheduledDraft(id: string) {
+    if (!(id in scheduledDrafts)) return;
+    const next = { ...scheduledDrafts };
+    delete next[id];
+    scheduledDrafts = next;
+  }
+
   function openEdit(id: string, text: string, raw: string) {
     editId = id;
+    const draft = phone ? scheduledDrafts[id] : undefined;
+    if (draft) {
+      editText = draft.text;
+      editAt = draft.at;
+      return;
+    }
     editText = text;
     const parsed = Date.parse(raw);
     if (!Number.isFinite(parsed)) {
@@ -121,10 +150,12 @@
     savingScheduled = true;
     try {
       await intents.run(`scheduled-edit:${id}:${JSON.stringify(body)}`, (key) => patchScheduled(id, body, key));
+      dropScheduledDraft(id);
       editId = null;
     } catch (err) {
       if (err instanceof ApiError && err.code === 'not_pending') {
         notes = { ...notes, [id]: 'Уже отправлено' };
+        dropScheduledDraft(id);
         editId = null;
       } else editError = errorText(err, 'Сохранить не удалось');
     } finally {
@@ -186,6 +217,8 @@
         steerNotes = { ...steerNotes, [input.key]: sendNowCaption(outcome.reason) };
       } else if (outcome === 'requested') {
         steered = { ...steered, [input.key]: true };
+        // Прошлая неудача влития больше не предупреждение ни строки, ни свёрнутого счётчика.
+        steerNotes = { ...steerNotes, [input.key]: null };
       }
     } finally {
       sending = { ...sending, [input.key]: false };
@@ -209,7 +242,7 @@
     editing = { ...editing, [input.key]: true };
   }
 
-  // Карточка удержания просит поправить сообщение: оно может прятаться за «Ещё».
+  // Карточка удержания просит поправить сообщение: оно может прятаться за «Ещё» или за закрытым листом.
   $effect(() => {
     const asked = chat.stripEdit;
     if (!asked) return;
@@ -217,9 +250,16 @@
       chat.stripEdit = null;
       const input = items.find((item) => item.id === asked.inputId);
       if (!input || input.state !== 'queued') return;
-      expanded = true;
+      // На телефоне запрос открывает лист; в обычном виде раскрывает полосу.
+      if (phone) sheetOpen = true;
+      else expanded = true;
       startEdit(input);
-      void tick().then(() => document.getElementById(`strip-edit-${input.key}`)?.focus());
+      void (async () => {
+        await tick();
+        // Лист телефона сперва должен открыться: скрытое поле фокус не примет.
+        if (phone) await tick();
+        document.getElementById(`strip-edit-${input.key}`)?.focus();
+      })();
     });
   });
 
@@ -264,9 +304,18 @@
       editBusy = { ...editBusy, [input.key]: false };
     }
   }
+
+  // Отказы отмены, потерянная передача и неудавшееся влитие видны и при закрытом листе:
+  // наружу уходит одной строкой только счётчик по категориям, ушедшая строка предупреждение снимает.
+  const localProblem = $derived(
+    localPendingProblem(items, [...scheduled, ...failed], { cancelNotes, lost, steerNotes, steered, notes })
+  );
+  $effect(() => {
+    queueProblem = localProblem;
+  });
 </script>
 
-<div class="strip">
+{#snippet queueItems()}
   {#each shownItems as input (input.key)}
     {@const op = getRuntime().journal.ops.get(input.key)}
     <!-- Сообщение встаёт в очередь и уходит из неё складкой, а слово доставки сменяется подписью. -->
@@ -435,15 +484,31 @@
       <span class="actions"><Button onclick={() => takeBackFailed(item)}>Вернуть в черновик</Button></span>
     </div>
   {/each}
-  {#if hidden > 0}
+  {#if !phone && hidden > 0}
     <button type="button" class="more" onclick={() => { expanded = true; }}>Ещё {hidden} в очереди</button>
-  {:else if expanded && total > COLLAPSE_ABOVE}
+  {:else if !phone && expanded && total > COLLAPSE_ABOVE}
     <button type="button" class="more" data-fold onclick={() => { expanded = false; }}>Свернуть</button>
   {/if}
-</div>
+{/snippet}
+
+{#if phone}
+  <!-- Тело листа само прокручивается и ограничено по высоте; второй свёртки внутри не нужно.
+       Последняя строка могла уйти, пока лист открыт: пустота объясняется, а не оставляет голую рамку. -->
+  <Sheet open={sheetOpen} title="Очередь сообщений" subtitle={pendingCountLabel(total)} routeKey="pending-queue" onclose={() => { sheetOpen = false; }}>
+    {#if total > 0}
+      <div class="strip sheet-strip">{@render queueItems()}</div>
+    {:else}
+      <p class="empty">Очередь пуста</p>
+    {/if}
+  </Sheet>
+{:else}
+  <div class="strip">{@render queueItems()}</div>
+{/if}
 
 {#if editId !== null}
-  <Sheet open title="Изменить отправку" onclose={() => (editId = null)}>
+  <!-- Своя запись истории только на телефоне поверх листа очереди: «Назад» закрывает сначала эту форму,
+       потом лист, одним шагом каждый; на обычном виде поведение листа не меняется. -->
+  <Sheet open title="Изменить отправку" routeKey={phone ? 'pending-scheduled-edit' : undefined} onclose={() => (editId = null)}>
     <div class="edit">
       <Field label="Текст">
         {#snippet children({ id })}<textarea {id} bind:value={editText} aria-label="Текст отложенного сообщения"></textarea>{/snippet}
@@ -464,6 +529,9 @@
 <style>
   /* Раскрытая очередь выше своего предела прокручивается сама, а не выдавливает поле ввода. */
   .strip { display: flex; flex-direction: column; gap: var(--s2); flex: 0 1 auto; min-height: 0; max-height: var(--stack-max); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: var(--s3) var(--gutter); }
+  /* В листе прокручивается тело листа: своя прокрутка полосы поверх него не нужна. */
+  .strip.sheet-strip { max-height: none; overflow: visible; padding: var(--s0); }
+  .empty { margin: var(--s0); padding: var(--s6); color: var(--muted); font-size: var(--fs-sm); text-align: center; }
   /* «Свернуть» закреплена полосой у нижней кромки прокручиваемой очереди: раскрытый список не прячет её. */
   .strip > .more[data-fold] {
     position: sticky;

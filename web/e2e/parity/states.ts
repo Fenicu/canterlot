@@ -215,7 +215,8 @@ async function planTab(page: Page): Promise<void> {
   await installChatRoutes(page, hub, api, OWNER);
   await page.goto(`/c/${seed.orchestrator}`);
   await expect(page.locator('.screen[data-ready]')).toBeVisible({ timeout: 15_000 });
-  await page.locator('[data-role="plan-strip"] button').click();
+  // На телефоне полосу плана заменяет зона «План» в нижнем ряде (#232).
+  await page.locator('[data-role="plan-strip"] button, [data-dock="plan"]').first().click();
   const task = page.locator('[data-role="plan-tab"] [data-plan-task="2"]');
   await task.getByRole('button', { name: /#2/ }).click();
   await expect(task.locator('[data-role="plan-report"]')).toBeVisible();
@@ -597,7 +598,13 @@ export const SCREENS: Screen[] = [
       hub.append(`conversation:${id}`, { kind: 'input_queued', conversation_id: id, payload: { input_id: api.id(), input_seq: String(index + 50), idempotency_key: api.id(), state: 'queued', content: [{ type: 'text', text }] } });
     }
     hub.flush();
-    await expect(opened.getByRole('button', { name: /^Ещё \d+ в очереди/ })).toBeVisible();
+    // На телефоне очередь — счётчик в нижнем ряде, список открывается листом (#232).
+    const dock = opened.locator('[data-dock="queue"]');
+    await expect(dock).toBeVisible({ timeout: 15_000 });
+    await dock.click();
+    const sheet = opened.getByRole('dialog', { name: 'Очередь сообщений' });
+    await expect(sheet).toBeVisible({ timeout: 15_000 });
+    await expect(sheet.getByText('Закрой задачу')).toBeVisible();
   })),
   screen('attachments', false, PHONE, 'dark', (page) => chat(page, seedMockupChat, async (opened) => {
     await opened.setInputFiles('input[type=file]', { name: 'hub.log', mimeType: 'text/plain', buffer: Buffer.from('журнал') });

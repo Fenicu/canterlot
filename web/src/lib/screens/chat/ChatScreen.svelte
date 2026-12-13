@@ -19,6 +19,7 @@
 	import { DilSession } from '#lib/timeline/dilSession.svelte.js';
 	import ChatHeader from './ChatHeader.svelte';
 	import PauseCards from './PauseCards.svelte';
+	import MobileChatDock from './MobileChatDock.svelte';
 	import SpawnQueueStrip from './SpawnQueueStrip.svelte';
 	import PlanStrip from '#lib/screens/plan/PlanStrip.svelte';
 	import RequestCard from '#lib/requests/RequestCard.svelte';
@@ -172,7 +173,7 @@
 	let SideChat = $state<Component<{ parent: ChatStore; question?: string; serial?: number; now: number; onclose: () => void }> | null>(null);
 	let infoRunId = $state<string | null>(null);
 	// Редкие панели не входят в маршрут чата: подгружаются, когда их открывают.
-	let TodoPanel = $state<Component<{ chat: ChatStore; lane?: string | null }> | null>(null);
+	let TodoPanel = $state<Component<{ chat: ChatStore; lane?: string | null; details?: boolean }> | null>(null);
 	let DockPanel = $state<Component<{ chat: ChatStore; stacked?: boolean; dock?: boolean; onclose?: () => void }> | null>(null);
 	let SessionSettings = $state<Component<{ chat: ChatStore; machine?: MachineRecord | null; desktop?: boolean; onclose?: () => void }> | null>(null);
 	let Diagnostics = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
@@ -190,6 +191,26 @@
 	let RouteSheet = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
 	let GoalSheet = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
 	const todos = $derived(chat.todos.lane(null));
+	// Телефонная раскладка из общего состояния оболочки, не по браузеру: задачи, план и очередь
+	// собираются в один ряд над полем, а подробности открываются листами по зонам этого ряда.
+	const phoneLayout = $derived(pane.mode === 'phone');
+	let queueOpen = $state(false);
+	let todoDetailsOpen = $state(false);
+	// Локальные отказы очереди приходят из её единственного экземпляра; другой разговор их не наследует.
+	let queueProblem = $state<string | null>(null);
+	// Другой разговор или уход с телефонной раскладки: листы не переносятся и не всплывают сами.
+	$effect(() => {
+		void chat.id;
+		queueOpen = false;
+		todoDetailsOpen = false;
+		queueProblem = null;
+	});
+	$effect(() => {
+		if (!phoneLayout) {
+			queueOpen = false;
+			todoDetailsOpen = false;
+		}
+	});
 	// Закладки живут, пока открыт разговор: при уходе набор снимается вместе с подпиской ленты.
 	const marks = $derived(sessionBookmarks.get(chat.id));
 	const bookmarkError = $derived(marks?.toggleError ?? null);
@@ -402,7 +423,7 @@
 		}}
 	/>
 
-	{#if TodoPanel}<TodoPanel {chat} />{/if}
+	{#if TodoPanel && !phoneLayout}<TodoPanel {chat} />{/if}
 
 	{#if docked.length > 0 || dockedSecrets.length > 0}
 		<div class="request-cards-slot">
@@ -465,9 +486,19 @@
 				{#if DockPanel}<DockPanel {chat} stacked dock onclose={() => pane.closeDelegation()} />{/if}
 			</div>
 		</div>
-	{:else if hasPlan && !pane.planDocked}<PlanStrip orchestratorId={chat.id} onopen={openPlan} />{/if}
+	{:else if hasPlan && !pane.planDocked && !phoneLayout}<PlanStrip orchestratorId={chat.id} onopen={openPlan} />{/if}
 
-	<PendingStrip {chat} />
+	{#if phoneLayout}
+		<MobileChatDock
+			{chat}
+			onopenTodo={() => (todoDetailsOpen = true)}
+			onopenPlan={openPlan}
+			onopenQueue={() => (queueOpen = true)}
+			localProblem={queueProblem}
+		/>
+	{/if}
+
+	<PendingStrip {chat} phone={phoneLayout} bind:sheetOpen={queueOpen} bind:queueProblem />
 
 	{#if systemChat}
 		<p class="system-note" data-role="cloud-composer-note">Здесь только карточки облачных окон</p>
@@ -600,6 +631,11 @@
 			machineName={machineName}
 			onclose={() => (loginOpen = false)}
 		/>
+	{/if}
+	{#if phoneLayout && todoDetailsOpen && TodoPanel}
+		<Sheet open title="Задачи" routeKey="todo-details" onclose={() => (todoDetailsOpen = false)}>
+			<TodoPanel {chat} details />
+		</Sheet>
 	{/if}
 	<StepUpPrompt password={methods.password} passkey={methods.passkey} />
 </section>

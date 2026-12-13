@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  let { title, children }: { title: string; children: Snippet } = $props();
+  let { title, open, children }: { title: string; open?: boolean; children: Snippet } = $props();
 </script>
 
-<section aria-label={title}>{@render children()}</section>
+<section aria-label={title} data-open={open === undefined ? undefined : String(open)}>{@render children()}</section>
