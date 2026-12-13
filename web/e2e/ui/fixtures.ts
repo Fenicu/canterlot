@@ -1,6 +1,5 @@
 import { test as base, expect } from '@playwright/test';
 import type { Page } from '@playwright/test';
-import { layoutMode } from '../../src/lib/shell/layout';
 
 export const test = base.extend({
   page: async ({ page }, use, testInfo) => {
@@ -98,6 +97,24 @@ export async function fillContrast(locator: import('@playwright/test').Locator):
  */
 export async function resizeViewport(page: import('@playwright/test').Page, size: { width: number; height: number }) {
   await page.setViewportSize(size);
-  const width = await page.evaluate(() => document.documentElement.clientWidth);
-  await expect(page.locator('.shell')).toHaveAttribute('data-layout', layoutMode(width));
+  // Оболочка берёт ширину, высоту и указатель из окна (AppShell: clientWidth/clientHeight
+  // и `(hover: hover) and (pointer: fine)`), поэтому окно меряем теми же примитивами браузера.
+  const viewport = await page.evaluate(() => ({
+    width: document.documentElement.clientWidth,
+    height: document.documentElement.clientHeight,
+    mouse: window.matchMedia('(hover: hover) and (pointer: fine)').matches
+  }));
+  // Пороги продублированы числами, а не импортом layoutMode: помощник ждёт именно ту
+  // раскладку, что обещает размер окна, и не согласится с оболочкой только потому,
+  // что они зовут одну функцию. Границы: телефон уже 44rem, планшет до 74rem при 16 px/rem,
+  // монитор стоя с мышью — стол от 1066×1440 px (см. shell/layout.ts и его unit-тест).
+  const expected =
+    viewport.mouse && viewport.height > viewport.width && viewport.width >= 1066 && viewport.height >= 1440
+      ? 'desktop'
+      : viewport.width < 704
+        ? 'phone'
+        : viewport.width < 1184
+          ? 'tablet'
+          : 'desktop';
+  await expect(page.locator('.shell')).toHaveAttribute('data-layout', expected);
 }
