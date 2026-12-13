@@ -610,9 +610,15 @@ pub(crate) fn last_writer(
         if !wrote {
             continue;
         }
-        let version = match &rec.result {
-            Some(OpResult::Done | OpResult::Aborted { .. }) => rec.target.clone(),
-            _ => rec.previous.clone(),
+        // Установка и перенос пишут только цель, даже если попытка потом завершилась
+        // отказом. Обновление пишет цель лишь на фиксации; откат и возврат — прежнюю.
+        let version = match rec.kind {
+            OpKind::Install | OpKind::Adopt => rec.target.clone(),
+            OpKind::Update => match &rec.result {
+                Some(OpResult::Done) => rec.target.clone(),
+                _ => rec.previous.clone(),
+            },
+            _ => None,
         };
         let Some(version) = version else {
             return Ok(None);
