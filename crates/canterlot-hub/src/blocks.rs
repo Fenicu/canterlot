@@ -172,7 +172,11 @@ pub async fn start_block(
     if inserted == 0 {
         return Ok(BlockOutcome::Ignored(BlockIgnored::UnknownBlock));
     }
-    if crate::agents::is_main_agent(&fact.agent) {
+    // Модель доказывают только порождённые ею блоки основного агента: результат
+    // инструмента — вывод, и модель ребёнка в нём не меняет модель основного хода.
+    if crate::agents::is_main_agent(&fact.agent)
+        && matches!(fact.kind.as_str(), "text" | "reasoning" | "tool_call")
+    {
         crate::model_resolution::observe(conn, run, &fact.model, correlation_id).await?;
     }
     let event = emit(conn, run, "block_started", json!({"block_id": block_id, "rev": fact.rev, "kind": fact.kind, "input_command_id": input, "parent_block_id": parent, "agent": if fact.agent.is_empty(){"main"}else{&fact.agent}, "model": fact.model, "tool_name": non_empty(&fact.tool_name), "summary": non_empty(&fact.summary), "approved_by": non_empty(&fact.approved_by), "main_assistant_text": main_assistant_text}), correlation_id).await?;
