@@ -914,10 +914,12 @@ mod tests {
             TransmissionOutcome::Interrupted,
             TransmissionOutcome::Pending,
         ] {
-            let mut req = SettledCaptureRequest {
-                http: &http,
-                ..base
-            };
+            let mut req = request(
+                &http,
+                &transmission,
+                &body,
+                PreTurnPrefix::Settled { digest, count },
+            );
             req.outcome = outcome;
             assert_eq!(
                 capture_settled_evidence(&req).await.unwrap_err().code(),
