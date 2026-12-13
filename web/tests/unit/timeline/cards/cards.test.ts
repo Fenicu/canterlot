@@ -359,6 +359,22 @@ describe('share, limits, web, tools', () => {
     expect(page.link).toEqual({ text: 'svelte.dev', href: 'https://www.svelte.dev/docs/svelte/svelte-boundary', external: true });
   });
 
+  it('codex_web_search_counts_links_in_the_call_text_not_the_input', () => {
+    const results = 'Boundary — https://svelte.dev/docs/svelte/svelte-boundary\n';
+    const codex = cardCall(callBlock('web_search', results, { summary: 'svelte boundary' }), null, { root: true });
+    expect(resolveCard(codex, NOW)!.line).toBe('Искала: svelte boundary · 1 ссылка');
+    const codexUrlQuery = cardCall(callBlock('web_search', results, { summary: 'https://svelte.dev/docs' }), null, { root: true });
+    expect(resolveCard(codexUrlQuery, NOW)!.line).toBe('Искала: https://svelte.dev/docs · 1 ссылка');
+    const claudeUrlOnly = made('WebSearch', { query: 'https://svelte.dev/docs' }, 'No links here');
+    expect(resolveCard(claudeUrlOnly, NOW)!.line).toBe('Искала: https://svelte.dev/docs');
+    const both = cardCall(callBlock('web_search', 'A — https://a.example/1\nB — https://b.example/2\n', { summary: 'q' }), resultBlock('A — https://a.example/1\n'), { root: true });
+    expect(resolveCard(both, NOW)!.line).toBe('Искала: q · 1 ссылка');
+    const malformed = cardCall(callBlock('web_search', 'Links: [{"title":}', { summary: 'q' }), null, { root: true });
+    expect(resolveCard(malformed, NOW)!.line).toBe('Искала: q');
+    const opencode = made('websearch', { query: 'svelte boundary' }, 'Found 2 results:\nhttps://svelte.dev/docs\nhttps://github.com/x');
+    expect(resolveCard(opencode, NOW)!.line).toBe('Искала: svelte boundary · 2 ссылки');
+  });
+
   it('external_card_links_are_http_only_other_schemes_stay_text', () => {
     // Адрес приходит из аргументов вызова: схема приложения по касанию открыла бы чужую программу.
     for (const url of ['intent://scan.example/#Intent;scheme=zxing;package=com.example;end', 'myapp://open.example/path', 'ftp://files.example/a']) {

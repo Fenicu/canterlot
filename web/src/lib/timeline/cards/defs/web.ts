@@ -25,7 +25,11 @@ export const search: CardLogic<SearchData> = {
   parse(call) {
     const query = str(call.input.query) || str(call.input.q) || call.argument;
     if (!query) return null;
-    return { query, count: linkCount(call.output) };
+    // Codex кладёт результаты в текст вызова, а не в отдельный результат: считаем только его,
+    // когда текста JSON-входа нет, иначе адрес из запроса попал бы в счёт. Ответ важнее текста вызова.
+    const callText =
+      call.name === 'web_search' && !call.hasInput && (call.block.state === 'final' || call.block.state === 'incomplete') ? call.block.text : '';
+    return { query, count: linkCount(call.output) ?? linkCount(callText) };
   },
   summary(call, data) {
     const head = call.state === 'running' ? say(call.voice, 'Ищет', 'Поиск') : say(call.voice, 'Искала', 'Поиск');

@@ -10,6 +10,11 @@ export interface ImageData {
   error: string;
 }
 
+/** Известную ошибку воркера показываем по-русски; исходная строка остаётся в `data.error`. */
+export function imageErrorText(error: string): string {
+  return error === 'Image generation limit reached' ? 'Лимит генерации картинок исчерпан' : error;
+}
+
 export const image: CardLogic<ImageData> = {
   // Карточка держит медиа сама: без этого правила лента отдала бы блок обычному инструменту.
   media: true,
@@ -18,8 +23,11 @@ export const image: CardLogic<ImageData> = {
     // У Codex подсказка — текст вызова, а не JSON; история может отдать только начало.
     const raw = call.block.state === 'final' || call.block.state === 'incomplete' ? call.block.text.trim() : '';
     const text = call.hasInput ? '' : raw;
-    const prompt = (call.state === 'error' ? '' : text) || call.argument.trim() || str(call.input.prompt).trim();
-    if (!prompt && call.block.media.length === 0) return null;
+    // У воркера подсказка всегда в тексте вызова, а ошибка — в связанном результате;
+    // состояние ошибки не должно стирать подсказку. Старые блоки без результата остаются `done`.
+    const prompt = text || call.argument.trim() || str(call.input.prompt).trim();
+    // Типизированная ошибка без подсказки — всё равно карточка с ошибкой; здоровый пустой вызов уходит в обычный блок.
+    if (!prompt && call.block.media.length === 0 && call.state !== 'error') return null;
     return {
       prompt,
       cut: call.partial && prompt.length > 0,

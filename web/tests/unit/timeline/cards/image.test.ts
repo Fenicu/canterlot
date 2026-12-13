@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import { cardCall } from '../../../../src/lib/timeline/cards/call';
 import { cardDef, resolveCard } from '../../../../src/lib/timeline/cards/registry';
 import { toolId } from '../../../../src/lib/timeline/cards/toolId';
+import { FeedFolds } from '../../../../src/lib/timeline/folds';
+import ImageCard from '../../../../src/lib/timeline/cards/ImageCard.svelte';
 import type { ImageData } from '../../../../src/lib/timeline/cards/defs/image';
-import { callBlock, made } from './helpers';
+import type { CardEnv } from '../../../../src/lib/timeline/cards/types';
+import { callBlock, made, resultBlock } from './helpers';
 
 const NOW = Date.parse('2026-11-07T10:05:00Z');
 
@@ -56,5 +61,84 @@ describe('codex image generation', () => {
     expect(failed!.line).toBe('Картинка: маяк на скале');
     expect(failed!.data.error).toBe('Image generation limit reached');
     expect(card(made('image_generation', {}, null))).toBeNull();
+  });
+
+  it('a_failed_result_keeps_the_full_prompt_from_the_call', () => {
+    const prompt = 'Кот в скафандре на фоне Земли, мягкий свет и плёночное зерно, очень длинная подсказка про детали на фоне.';
+    const call = cardCall(
+      callBlock('image_generation', prompt, { summary: 'Кот в скафандре на фоне Земли…' }),
+      resultBlock('Image generation limit reached', { summary: 'error' }),
+      { root: true }
+    );
+    const resolved = resolveCard(call, NOW)!;
+    expect(call.state).toBe('error');
+    expect(resolved.line).toBe('Картинка: Кот в скафандре на фоне Земли, мягкий свет и плёночное зерно, очень длинная подсказка про детали на фоне.');
+    expect(resolved.data).toMatchObject({ prompt, error: 'Image generation limit reached' });
+    expect(resolved.word).toEqual({ word: 'ошибка', tone: 'danger' });
+  });
+
+  it('a_failed_result_without_a_prompt_keeps_the_error_card', () => {
+    const call = cardCall(
+      callBlock('image_generation', ''),
+      resultBlock('Image generation limit reached', { summary: 'error' }),
+      { root: true }
+    );
+    const resolved = resolveCard(call, NOW)!;
+    expect(call.state).toBe('error');
+    expect(resolved.line).toBe('Картинка');
+    expect(resolved.data).toMatchObject({ prompt: '', error: 'Image generation limit reached' });
+    expect(resolved.word).toEqual({ word: 'ошибка', tone: 'danger' });
+    expect(resolveCard(cardCall(callBlock('image_generation', ''), null, { root: true }), NOW)).toBeNull();
+  });
+
+  it('an_old_done_block_is_not_reclassified_by_its_text', () => {
+    const resolved = card(made('image_generation', 'Image generation limit reached', null))!;
+    expect(resolved.line).toBe('Картинка: Image generation limit reached');
+    expect(resolved.data.error).toBe('');
+    expect(resolved.word).toBeNull();
+  });
+});
+
+describe('codex image generation card mounted', () => {
+  let instance: ReturnType<typeof mount> | undefined;
+
+  afterEach(() => {
+    if (instance) void unmount(instance);
+    instance = undefined;
+    document.body.textContent = '';
+  });
+
+  it('shows_the_prompt_the_error_and_the_error_word', () => {
+    const prompt = 'Кот в скафандре на фоне Земли';
+    const call = cardCall(
+      callBlock('image_generation', prompt),
+      resultBlock('image_generation failed: failed', { summary: 'error' }),
+      { root: true }
+    );
+    const resolved = resolveCard(call, NOW)!;
+    const env = { open: true, onToggle: () => undefined, load: async () => ({ text: '', offset: 0, total: 0 }), now: NOW, working: false, links: new Map(), background: null, conversationId: 'conv-1', folds: new FeedFolds(), icon: null, requested: false } as unknown as CardEnv;
+    instance = mount(ImageCard, { target: document.body, props: { call, data: resolved.data as ImageData, line: resolved.line, link: resolved.link, word: resolved.word, grows: false, quiet: false, env } });
+    flushSync();
+    expect(document.body.querySelector('[data-role="image-error"]')?.textContent).toBe('image_generation failed: failed');
+    expect(document.body.querySelector('[data-role="image-prompt"]')?.textContent).toBe(prompt);
+    expect(document.body.querySelector('[data-role="card-state"]')?.textContent).toBe('ошибка');
+    expect(document.body.textContent).toContain('Картинка: Кот в скафандре на фоне Земли');
+  });
+
+  it('shows_the_limit_error_in_russian_without_a_prompt', () => {
+    const call = cardCall(
+      callBlock('image_generation', ''),
+      resultBlock('Image generation limit reached', { summary: 'error' }),
+      { root: true }
+    );
+    const resolved = resolveCard(call, NOW)!;
+    expect((resolved.data as ImageData).error).toBe('Image generation limit reached');
+    const env = { open: true, onToggle: () => undefined, load: async () => ({ text: '', offset: 0, total: 0 }), now: NOW, working: false, links: new Map(), background: null, conversationId: 'conv-1', folds: new FeedFolds(), icon: null, requested: false } as unknown as CardEnv;
+    instance = mount(ImageCard, { target: document.body, props: { call, data: resolved.data as ImageData, line: resolved.line, link: resolved.link, word: resolved.word, grows: false, quiet: false, env } });
+    flushSync();
+    expect(document.body.querySelector('[data-role="image-error"]')?.textContent).toBe('Лимит генерации картинок исчерпан');
+    expect(document.body.querySelector('[data-role="image-prompt"]')?.textContent).toBe('Подсказка не сохранилась');
+    expect(document.body.querySelector('[data-role="card-state"]')?.textContent).toBe('ошибка');
+    expect(document.body.textContent).toContain('Картинка');
   });
 });
