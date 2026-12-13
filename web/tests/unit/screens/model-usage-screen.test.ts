@@ -84,7 +84,7 @@ describe("screens/model-usage screen", () => {
     expect(target.textContent).toContain("Вход");
     expect(target.textContent).toContain("Выход");
     expect(target.textContent).toContain("120");
-    expect(target.textContent).toContain("Всего 495 токенов");
+    expect(target.textContent).toContain("Всего токенов: 495");
     expect(target.textContent).toContain("2 модели");
     // Все время: загрузчик вызван без диапазона.
     expect(loader).toHaveBeenCalledTimes(1);
@@ -97,8 +97,11 @@ describe("screens/model-usage screen", () => {
     expect(target.textContent).toContain("325");
     expect(loader).toHaveBeenCalledTimes(1);
 
-    // Сортировка по выходу локально поднимает вторую модель первой, без новой загрузки.
-    radio(target, "Сортировка", "Выход").click();
+    // Сортировка нативным select локально поднимает вторую модель первой, без новой загрузки.
+    const sortSelect = target.querySelector<HTMLSelectElement>("select")!;
+    expect(sortSelect.getAttribute("aria-label") ?? target.querySelector("label[for]")?.textContent).toBeTruthy();
+    sortSelect.value = "output";
+    sortSelect.dispatchEvent(new Event("change", { bubbles: true }));
     flushSync();
     const names = [...target.querySelectorAll("[data-model-row]")].map((n) => n.getAttribute("data-model-row"));
     expect(names).toEqual([ROW_B.model, ROW_A.model]);
@@ -170,9 +173,63 @@ describe("screens/model-usage screen", () => {
 
   it("shows_empty_period_and_honest_coverage_notes", async () => {
     const target = await show(async () => ({ models: [], has_undated_usage: true }));
-    await vi.waitFor(() => expect(target.textContent).toContain("Сохранённых данных о расходе ещё нет"));
+    await vi.waitFor(() => expect(target.textContent).toContain("За всё время сохранённого расхода ещё нет"));
     expect(target.textContent).toContain("По сохранённым данным");
     expect(target.textContent).toContain("восстановить нельзя");
+
+    radio(target, "Период", "Сегодня").click();
+    flushSync();
+    await vi.waitFor(() => expect(target.textContent).toContain("За этот период расхода ещё нет"));
+  });
+
+  it("reaches_error_state_on_invalid_or_duplicate_report_shape", async () => {
+    const badCount = {
+      models: [{ ...ROW_A, input_tokens: "01" }],
+      has_undated_usage: false,
+    } as unknown as ModelUsageReport;
+    const target = await show(async () => badCount);
+    await vi.waitFor(() => expect(target.querySelector('[role="alert"]')?.textContent).toContain("Не удалось"));
+    expect(target.textContent).not.toContain("01");
+
+    const duplicate = { models: [ROW_A, ROW_A], has_undated_usage: false };
+    const loader: Loader = async () => duplicate as unknown as ModelUsageReport;
+    const target2 = await show(loader);
+    await vi.waitFor(() => expect(target2.querySelector('[role="alert"]')?.textContent).toContain("Не удалось"));
+  });
+
+  it("keeps_prototype_named_models_closed_until_expanded", async () => {
+    const report: ModelUsageReport = {
+      has_undated_usage: false,
+      models: [
+        { model: "constructor", input_tokens: "10", output_tokens: "5", cache_read_tokens: "0", cache_write_tokens: "0" },
+        { model: "__proto__", input_tokens: "20", output_tokens: "5", cache_read_tokens: "0", cache_write_tokens: "0" },
+      ],
+    };
+    const target = await show(async () => report);
+    await vi.waitFor(() => expect(target.querySelectorAll("[data-model-row]").length).toBe(2));
+    for (const row of target.querySelectorAll("button[data-row-head]")) {
+      expect(row.getAttribute("aria-expanded")).toBe("false");
+    }
+    const proto = target.querySelector<HTMLButtonElement>('[data-row-head="__proto__"]')!;
+    proto.click();
+    flushSync();
+    expect(proto.getAttribute("aria-expanded")).toBe("true");
+    expect(target.querySelector('[data-detail-for="__proto__"]')).toBeTruthy();
+  });
+
+  it("aborts_the_inflight_request_on_unmount", async () => {
+    const pending = deferred<ModelUsageReport>();
+    let signalSeen: AbortSignal | undefined;
+    const loader: Loader = (_range, signal) => {
+      signalSeen = signal;
+      return pending.promise;
+    };
+    await show(loader);
+    expect(signalSeen).toBeTruthy();
+    await unmount(instance!);
+    instance = undefined;
+    expect(signalSeen!.aborted).toBe(true);
+    pending.resolve(REPORT);
   });
 
   it("requests_calendar_ranges_for_today_and_week", async () => {

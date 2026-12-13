@@ -29,9 +29,11 @@ describe("screens/model-usage countable strings", () => {
   it("parse_count_accepts_only_canonical_decimal_digits", () => {
     expect(parseCount("0")).toBe(0n);
     expect(parseCount("9007199254740993")).toBe(9007199254740993n);
-    for (const bad of ["", "-1", "1.5", "1e9", " 12", "12 ", "+12", "٠١٢"]) {
+    for (const bad of ["", "-1", "1.5", "1e9", " 12", "12 ", "+12", "٠١٢", "01", "00", "007"]) {
       expect(() => parseCount(bad)).toThrow();
     }
+    // Сообщение ошибки не несёт сырого значения наружу.
+    expect(() => parseCount("01")).toThrowError(expect.not.stringContaining("01"));
   });
 
   it("exact_tokens_groups_bigints_without_precision_loss", () => {
@@ -48,6 +50,8 @@ describe("screens/model-usage countable strings", () => {
     expect(compactTokens(516700000n)).toBe("516,7 млн");
     expect(compactTokens(1320000000n)).toBe("1,32 млрд");
     expect(compactTokens(999950000n)).toBe("1 млрд");
+    expect(compactTokens(1000000000000000n)).toBe("1 квадрлн");
+    expect(compactTokens(9010000000000000n)).toBe("9,01 квадрлн");
   });
 });
 
@@ -142,11 +146,73 @@ describe("screens/model-usage view", () => {
     expect(rows.find((r) => r.model === "gamma/other")?.providerHint).toBe("");
   });
 
+  it("rejects_broken_report_shapes_and_duplicate_model_ids", () => {
+    const opts = { withCache: true, sort: "total" as const };
+    expect(() => buildUsageView({ models: [ROW_A, ROW_A], has_undated_usage: false }, opts)).toThrow();
+    expect(() => buildUsageView(null as unknown as ModelUsageReport, opts)).toThrow();
+    expect(() => buildUsageView({ has_undated_usage: false } as unknown as ModelUsageReport, opts)).toThrow();
+    expect(() => buildUsageView({ models: [], has_undated_usage: "yes" } as unknown as ModelUsageReport, opts)).toThrow();
+    expect(() => buildUsageView({ models: [null], has_undated_usage: false } as unknown as ModelUsageReport, opts)).toThrow();
+    expect(() => buildUsageView({ models: [{ ...ROW_A, model: 7 }], has_undated_usage: false } as unknown as ModelUsageReport, opts)).toThrow();
+    expect(() => buildUsageView({ models: [{ ...ROW_A, output_tokens: undefined }], has_undated_usage: false } as unknown as ModelUsageReport, opts)).toThrow();
+  });
+
+  it("summary_compacts_the_pair_together_when_a_total_is_huge", () => {
+    const small = buildUsageView(REPORT, { withCache: true, sort: "total" });
+    expect(small.summary).toEqual({ input: "375", output: "120", total: "495" });
+
+    // Девятизначный итог в узкую дорожку сводки целиком не помещается — пара уходит в компакт.
+    const mid: ModelUsageReport = {
+      has_undated_usage: false,
+      models: [
+        { model: "x/mid", input_tokens: "251166132", output_tokens: "69139609", cache_read_tokens: "0", cache_write_tokens: "0" },
+      ],
+    };
+    const midView = buildUsageView(mid, { withCache: true, sort: "total" });
+    expect(midView.summary.input).toBe("251,2 млн");
+    expect(midView.summary.output).toBe("69,1 млн");
+    expect(midView.exactTotals.input).toBe("251 166 132");
+
+    const huge: ModelUsageReport = {
+      has_undated_usage: false,
+      models: [
+        { model: "x/big", input_tokens: "9007199254740993", output_tokens: "1234567", cache_read_tokens: "0", cache_write_tokens: "0" },
+      ],
+    };
+    const view = buildUsageView(huge, { withCache: true, sort: "total" });
+    expect(view.summary.input).toBe("9,01 квадрлн");
+    expect(view.summary.output).toBe("1,23 млн");
+    expect(view.exactTotals.input).toBe("9 007 199 254 740 993");
+  });
+
+  it("friendly_labels_humanize_unmatched_slugs", () => {
+    const report: ModelUsageReport = {
+      has_undated_usage: false,
+      models: [
+        { model: "opencode-go/deepseek-v4.1-flash", input_tokens: "10", output_tokens: "5", cache_read_tokens: "0", cache_write_tokens: "0" },
+        { model: "kimi/kimi-for-coding", input_tokens: "20", output_tokens: "5", cache_read_tokens: "0", cache_write_tokens: "0" },
+      ],
+    };
+    const rows = buildUsageView(report, { withCache: true, sort: "total" }).rows;
+    expect(rows.find((r) => r.model.endsWith("deepseek-v4.1-flash"))?.label).toBe("Deepseek V4.1 Flash");
+    expect(rows.find((r) => r.model.endsWith("kimi-for-coding"))?.label).toBe("Kimi For Coding");
+  });
+
   it("track_share_compares_the_selected_measure_to_its_leader_only", () => {
     const view = buildUsageView(REPORT, { withCache: false, sort: "output" });
     const [leader, second] = view.rows;
     expect(leader?.share).toBe(1);
     // Выход B=100 — лидер; у A выход 20, пятая часть шкалы, вход на долю не влияет.
     expect(second?.share).toBeCloseTo(0.2);
+
+    const zeroed: ModelUsageReport = {
+      has_undated_usage: false,
+      models: [
+        { model: "x/zero", input_tokens: "10", output_tokens: "0", cache_read_tokens: "0", cache_write_tokens: "0" },
+        { model: "x/live", input_tokens: "10", output_tokens: "50", cache_read_tokens: "0", cache_write_tokens: "0" },
+      ],
+    };
+    const zeroView = buildUsageView(zeroed, { withCache: true, sort: "output" });
+    expect(zeroView.rows.find((r) => r.model === "x/zero")?.share).toBe(0);
   });
 });

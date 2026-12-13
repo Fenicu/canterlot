@@ -37,12 +37,34 @@ export function periodRange(period: ModelUsagePeriod, nowMs: number): ModelUsage
   return { from: from.toISOString(), to: to.toISOString() };
 }
 
-/** Точный разбор десятичной строки счётчика: без Number и без молчаливого приведения. */
+/** Точный разбор десятичной строки счётчика: каноническая запись без Number и молчаливого приведения. */
 export function parseCount(value: string): bigint {
-  if (typeof value !== 'string' || !/^\d+$/.test(value)) {
-    throw new TypeError(`Некорректное значение токенов: ${JSON.stringify(value)}`);
+  if (typeof value !== 'string' || !/^(0|[1-9]\d*)$/.test(value)) {
+    throw new TypeError('Некорректное значение токенов');
   }
   return BigInt(value);
+}
+
+/**
+ * Проверка формы ответа целиком: экран обязан уйти в ошибку, а не падать на рендере.
+ * Сообщения без сырых значений — в лог и на экран они не должны попадать.
+ */
+function validateReport(report: ModelUsageReport): void {
+  if (report === null || typeof report !== 'object') throw new TypeError('Некорректный ответ о расходе');
+  if (!Array.isArray(report.models)) throw new TypeError('Некорректный ответ о расходе');
+  if (typeof report.has_undated_usage !== 'boolean') throw new TypeError('Некорректный ответ о расходе');
+  const seen = new Set<string>();
+  for (const row of report.models) {
+    if (row === null || typeof row !== 'object' || typeof row.model !== 'string') {
+      throw new TypeError('Некорректный ответ о расходе');
+    }
+    if (seen.has(row.model)) throw new TypeError('Некорректный ответ о расходе');
+    seen.add(row.model);
+    parseCount(row.input_tokens);
+    parseCount(row.output_tokens);
+    parseCount(row.cache_read_tokens);
+    parseCount(row.cache_write_tokens);
+  }
 }
 
 /** Группировка тысяч пробелами прямо из BigInt: Number здесь потерял бы младшие разряды. */
@@ -59,7 +81,8 @@ const COMPACT_UNITS: readonly { divisor: bigint; label: string }[] = [
   { divisor: 1_000_000n, label: 'млн' },
   { divisor: 1_000_000_000n, label: 'млрд' },
   { divisor: 1_000_000_000_000n, label: 'трлн' },
-  { divisor: 1_000_000_000_000_000n, label: 'тыс. трлн' },
+  { divisor: 1_000_000_000_000_000n, label: 'квадрлн' },
+  { divisor: 1_000_000_000_000_000_000n, label: 'квинтлн' },
 ];
 
 /**
@@ -110,8 +133,23 @@ export interface ModelUsageView {
   rows: ModelUsageViewRow[];
   totals: { input: bigint; output: bigint; total: bigint };
   exactTotals: { input: string; output: string; total: string };
+  /** Видимая сводка: точная пара целиком, либо компактная пара целиком. */
+  summary: { input: string; output: string; total: string };
   modelCount: number;
   hasUndated: boolean;
+}
+
+/** Человеческая подпись: известные семейства — через `modelLabel`, остальные слаги — словами с заглавных. */
+function friendlyLabel(model: string): string {
+  const bare = model.slice(model.indexOf('/') + 1);
+  const known = modelLabel(bare);
+  if (known !== bare) return known;
+  return bare
+    .replace(/[-_]+/g, ' ')
+    .split(' ')
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ') || bare;
 }
 
 function shareOf(value: bigint, leader: bigint): number {
@@ -130,6 +168,7 @@ export function buildUsageView(
   report: ModelUsageReport,
   opts: { withCache: boolean; sort: ModelUsageSort },
 ): ModelUsageView {
+  validateReport(report);
   const parsed = report.models.map((row) => {
     const inputRaw = parseCount(row.input_tokens);
     const cacheRead = parseCount(row.cache_read_tokens);
@@ -138,8 +177,7 @@ export function buildUsageView(
     const input = opts.withCache ? inputRaw + cacheRead + cacheWrite : inputRaw;
     return {
       model: row.model,
-      // `modelLabel` понимает голый id («claude-opus-4-5» → «Opus 4.5»): префикс провайдера срезаем.
-      label: row.model === '' ? 'Модель не указана' : modelLabel(row.model.slice(row.model.indexOf('/') + 1)),
+      label: row.model === '' ? 'Модель не указана' : friendlyLabel(row.model),
       inputRaw,
       cacheRead,
       cacheWrite,
@@ -192,6 +230,8 @@ export function buildUsageView(
       share: shareOf(measure(row), leader),
     }));
 
+  // Пара сводки — целиком точная или целиком компактная: смешанная запись читается хуже обеих.
+  const exactPair = totals.input < 100_000_000n && totals.output < 100_000_000n;
   return {
     rows,
     totals,
@@ -200,6 +240,13 @@ export function buildUsageView(
       output: exactTokens(totals.output),
       total: exactTokens(totals.total),
     },
+    summary: exactPair
+      ? { input: exactTokens(totals.input), output: exactTokens(totals.output), total: exactTokens(totals.total) }
+      : {
+          input: compactTokens(totals.input),
+          output: compactTokens(totals.output),
+          total: compactTokens(totals.total),
+        },
     modelCount: rows.length,
     hasUndated: report.has_undated_usage,
   };
