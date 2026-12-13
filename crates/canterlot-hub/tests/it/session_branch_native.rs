@@ -2414,6 +2414,24 @@ async fn a_legacy_claude_cut_repeat_keeps_the_first_and_does_not_poison(pool: Pg
     .await;
     assert_eq!(stored(n.f.pool.clone(), n.input).await, (CUT.into(), false));
 
+    // Прежний путь не получил нового предела в 1024 байта.
+    sqlx::query("delete from input_fork_cuts where input_id=$1")
+        .bind(n.input)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    let long = "х".repeat(2048);
+    record(cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        &long,
+    ))
+    .await;
+    assert_eq!(stored(n.f.pool.clone(), n.input).await, (long, false));
+
     // Для решения о ветке точка по-прежнему нативная.
     let preview = n.preview(n.input, "claude_code", NATIVE_MODEL).await;
     assert_eq!(preview["start_path"], "native");

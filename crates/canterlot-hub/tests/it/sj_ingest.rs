@@ -1108,9 +1108,14 @@ async fn late_pending_turn(run: &Run, pool: &PgPool, number: i64) -> LateTurn {
 }
 
 async fn late_run(pool: &PgPool) -> Run {
+    late_run_with(pool, LATE_HARNESS).await
+}
+
+async fn late_run_with(pool: &PgPool, harness: &str) -> Run {
     let run = Run::new(pool).await;
-    sqlx::query("update conversations set harness='opencode',model='opencode-go/pro' where id=$1")
+    sqlx::query("update conversations set harness=$2,model='opencode-go/pro' where id=$1")
         .bind(run.seed.conversation_id)
+        .bind(harness)
         .execute(pool)
         .await
         .unwrap();
@@ -1794,5 +1799,41 @@ async fn a_null_generation_cannot_open_a_cut() -> TestResult {
     .await;
     assert_eq!(stored_cut(&pool, turn.input).await, None);
     assert_finished(&pool, &run, &turn).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_early_pi_or_opencode_cut_cannot_open_the_late_channel() -> TestResult {
+    let pool = testkit::db().await;
+    for harness in ["opencode", "pi"] {
+        let mut run = late_run_with(&pool, harness).await;
+        run.send(vec![run.opened(), run.state("running", "")]).await;
+        let turn = late_pending_turn(&run, &pool, 1).await;
+        let early = ForkCut {
+            harness: harness.into(),
+            execution_id: run.execution.execution_id.to_string(),
+            native_session_id: LATE_NATIVE.into(),
+            cut: LATE_CUT.into(),
+        };
+        run.send(vec![late_accept(&turn, Some(early))]).await;
+        let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+            .bind(turn.input)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(state, "accepted");
+        assert_eq!(
+            stored_cut(&pool, turn.input).await,
+            None,
+            "{harness} early cut must not open the late channel"
+        );
+        run.send(vec![Body::RunFinished(late_finished(
+            &run,
+            turn.command,
+            None,
+        ))])
+        .await;
+        assert_eq!(stored_cut(&pool, turn.input).await, None);
+        assert_finished(&pool, &run, &turn).await;
+    }
     Ok(())
 }

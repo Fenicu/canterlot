@@ -2273,7 +2273,12 @@ pub async fn record_fork_cut_in_tx(
     let Some(cut) = &fact.fork_cut else {
         return Ok(());
     };
-    if !valid_cut_text(cut) {
+    if cut.native_session_id.is_empty() || cut.cut.is_empty() {
+        return Ok(());
+    }
+    // Pi и OpenCode принимают точку только поздним каналом из проверенного финала:
+    // ранняя квитанция не должна обойти его проверки.
+    if matches!(cut.harness.as_str(), "pi" | "opencode") {
         return Ok(());
     }
     // Испорченный идентификатор исполнения — не повод отклонять уже принятую квитанцию:
