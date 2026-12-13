@@ -2,12 +2,18 @@
 //! стабильного чтения истории. Реальный путь чата здесь не меняется и лишних чтений
 //! не делает: вызывающий подаёт точное тело передачи и доказательства числом, а
 //! наружу выходит только типизированное отредактированное доказательство без текста.
+//!
+//! Вызывающий обязан сериализовать захват против передачи: между передачей и
+//! чтением не должно быть смены модели, поколения или живого процесса. Свидетельства
+//! эпоха/простаивание — снимок на момент вызова; статический снимок живость после
+//! `await` не доказывает, поэтому вызывающий повторно подтверждает их вокруг чтения
+//! и не полагается на это доказательство как на проверку живости задним числом.
 
 use super::super::http::Http;
 use super::full_history::{FullHistoryError, read_stable_full_history};
 use super::prefix::{
     FullHistory, HistoryBudgets, IdleOutcome, PrefixError, RecordKind, TrustedCut,
-    prefix_digest_of, resolve_settled_cut, user_text_digest,
+    id_bound_digest_of, resolve_settled_cut, user_text_digest,
 };
 use crate::adapter::Transmission;
 use crate::adapter::cli_version::{CliVersion, Triple};
@@ -24,7 +30,7 @@ pub const CAPTURE_VERSION: Triple = (2, 4, 6);
 
 /// Доверенное свидетельство живого сервера-владельца в один момент: вызывающий
 /// привязывает его к тому же процессу, поколению и версии, что и передача.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LiveServer {
     pub session_id: String,
     pub cli_version: CliVersion,
@@ -32,14 +38,33 @@ pub struct LiveServer {
     pub generation: u64,
 }
 
+// Отладочный вид не показывает ни сессию, ни эпоху процесса: это идентификаторы
+// чужой живой инфраструктуры, а не содержимое доказательства.
+impl fmt::Debug for LiveServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveServer")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Доверенное свидетельство вызывающего, что сервер-владелец в момент захвата
 /// простаивает: вид чужого сервера доказательством не считается.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OwnerIdleProof {
     pub session_id: String,
     pub server_epoch: String,
     pub generation: u64,
     pub idle: bool,
+}
+
+impl fmt::Debug for OwnerIdleProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnerIdleProof")
+            .field("generation", &self.generation)
+            .field("idle", &self.idle)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Исход передачи с точки зрения доказательства: принимается только обычный
@@ -57,11 +82,25 @@ pub enum TransmissionOutcome {
 }
 
 /// Авторитетный префикс до хода: либо доказанно пустая свежая сессия, либо
-/// устоявшийся префикс с порядком и отпечатком, снятыми до передачи.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// устоявшийся префикс с порядком и отпечатком, снятыми до передачи. Отпечаток
+/// `Settled` обязан быть связан с идентификаторами источника (`id_bound_digest_of`):
+/// отпечаток без идентификаторов подмена записи с тем же содержимым не замечает.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PreTurnPrefix {
     FreshEmpty,
     Settled { digest: [u8; 32], count: usize },
+}
+
+impl fmt::Debug for PreTurnPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FreshEmpty => f.write_str("PreTurnPrefix::FreshEmpty"),
+            Self::Settled { count, .. } => f
+                .debug_struct("PreTurnPrefix::Settled")
+                .field("count", count)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Вход захвата: точное тело, ушедшее на сервер, доверенная сессия и привязки
@@ -88,7 +127,8 @@ pub struct SettledCaptureRequest<'a> {
 
 /// Отредактированное доказательство для будущего манифеста: только отпечатки,
 /// счётчики и якорь, ни текста, ни путей, ни сырого идентификатора процесса.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Границы `before`/`through` связаны с идентификаторами источника целиком.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SettledEvidence {
     pub session_id: String,
     pub command_id: Uuid,
@@ -105,12 +145,26 @@ pub struct SettledEvidence {
     pub through_digest: [u8; 32],
     pub through_count: usize,
     pub suffix_count: usize,
-    pub history_digest: [u8; 32],
+}
+
+impl fmt::Debug for SettledEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettledEvidence")
+            .field("version", &self.version)
+            .field("attempt", &self.attempt)
+            .field("generation", &self.generation)
+            .field("fresh_empty", &self.fresh_empty)
+            .field("before_count", &self.before_count)
+            .field("through_count", &self.through_count)
+            .field("suffix_count", &self.suffix_count)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureError {
     InvalidSession,
+    InvalidIdentity,
     UnsupportedVersion,
     StaleEpoch,
     GenerationMismatch,
@@ -133,6 +187,7 @@ impl CaptureError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidSession => "invalid_session",
+            Self::InvalidIdentity => "invalid_identity",
             Self::UnsupportedVersion => "unsupported_version",
             Self::StaleEpoch => "stale_epoch",
             Self::GenerationMismatch => "generation_mismatch",
@@ -236,20 +291,34 @@ pub async fn capture_settled_evidence(
     request: &SettledCaptureRequest<'_>,
 ) -> Result<SettledEvidence, CaptureError> {
     check_live_pair(request)?;
+    // Положительные границы идентичностей манифеста проверяются до любого чтения:
+    // ниль-команда, попытка вне i32 и поколение вне i64 границу не образуют.
+    let transmission = request.transmission;
+    if transmission.command_id.is_nil()
+        || transmission.attempt == 0
+        || transmission.attempt > i32::MAX as u32
+        || !(1..=i64::MAX as u64).contains(&request.generation)
+    {
+        return Err(CaptureError::InvalidIdentity);
+    }
+    // Устоявшийся пустой префикс не подменяет доказанно свежую пустую сессию.
+    if let PreTurnPrefix::Settled { count, .. } = request.pre_turn
+        && count == 0
+    {
+        return Err(CaptureError::PrefixMismatch);
+    }
     if request.outcome != TransmissionOutcome::Accepted {
         return Err(CaptureError::NotAccepted);
     }
     if request.model_changed {
         return Err(CaptureError::ModelSwitch);
     }
-    let transmission = request.transmission;
     // Обычный текст в очередь: без файлов, без смены настроек и не пустой. Тело
     // пересобирается настоящим построителем и обязано совпасть с ушедшим точно:
     // приписанная записка, преобразование или steer-вариант здесь отпадают.
     if !transmission.files.is_empty()
         || transmission.settings.is_some()
-        || transmission.attempt == 0
-        || transmission.text.is_empty()
+        || transmission.text.trim().is_empty()
     {
         return Err(CaptureError::NotPlainText);
     }
@@ -292,7 +361,9 @@ pub async fn capture_settled_evidence(
             true
         }
         PreTurnPrefix::Settled { digest, count } => {
-            if count != cut.prefix_len() || digest != cut.prefix_digest() {
+            // Граница источника связана с идентификаторами целиком: замена записи
+            // с иным native id при том же содержимом здесь обязана не сойтись.
+            if count != cut.prefix_len() || digest != id_bound_digest_of(prefix) {
                 return Err(CaptureError::PrefixMismatch);
             }
             if !prefix.is_empty()
@@ -336,7 +407,7 @@ pub async fn capture_settled_evidence(
     }
 
     let body_bytes = serde_json::to_vec(&expected).map_err(|_| CaptureError::BodyBuildFailed)?;
-    Ok(SettledEvidence {
+    let evidence = SettledEvidence {
         session_id: request.session_id.to_owned(),
         command_id: transmission.command_id,
         attempt: transmission.attempt,
@@ -347,13 +418,18 @@ pub async fn capture_settled_evidence(
         user_text_digest: trusted.user_text_digest,
         body_digest: Sha256::digest(&body_bytes).into(),
         fresh_empty,
-        before_digest: cut.prefix_digest(),
+        before_digest: id_bound_digest_of(prefix),
         before_count: cut.prefix_len(),
-        through_digest: prefix_digest_of(records),
+        through_digest: id_bound_digest_of(records),
         through_count: records.len(),
         suffix_count: suffix.len(),
-        history_digest: history.digest(),
-    })
+    };
+    // Срок абсолютный и для CPU-работы после чтения: хэши и сравнения не продлевают
+    // доказательство за его границу.
+    if Instant::now() >= request.deadline {
+        return Err(CaptureError::History(FullHistoryError::DeadlineExceeded));
+    }
+    Ok(evidence)
 }
 
 #[cfg(test)]
@@ -534,7 +610,10 @@ mod tests {
             })
             .unwrap();
         let history = accumulator.finish().unwrap();
-        (prefix_digest_of(history.records()), history.records().len())
+        (
+            id_bound_digest_of(history.records()),
+            history.records().len(),
+        )
     }
 
     fn cmd(n: u128) -> Uuid {
@@ -648,10 +727,12 @@ mod tests {
         let debug = format!("{evidence:?}");
         assert!(!debug.contains(SECRET_TEXT), "{debug}");
         assert!(!debug.contains("epoch-1"), "{debug}");
+        assert!(!debug.contains(SESSION), "{debug}");
+        assert!(!debug.contains(&evidence.anchor_message_id), "{debug}");
     }
 
     #[tokio::test]
-    async fn fresh_empty_and_fixture_parent_capture() {
+    async fn fresh_empty_capture_succeeds() {
         // Свежая пустая сессия: якорь — первая запись истории.
         let anchor_cmd = cmd(3);
         let anchor_id = message_id(anchor_cmd);
@@ -678,9 +759,14 @@ mod tests {
         assert!(evidence.fresh_empty);
         assert_eq!(evidence.before_count, 0);
         assert_eq!(evidence.through_count, 3);
+    }
 
-        // Санитизированный снимок настоящей формы 2.4.6, а не ручной мок: второй
-        // ход повторяет текст первого, границу задают команда и точный id якоря.
+    /// Точный повтор страниц санитизированного снимка 2.4.6 через путь захвата:
+    /// второй ход повторяет текст первого, границу задают команда и точный id якоря.
+    /// Префиксный отпечаток для входа выводится отдельным чтением того же снимка —
+    /// это построение входа, а не сам захват; страницы в захват идут дословно.
+    #[tokio::test]
+    async fn real_fixture_pages_replayed_through_capture_path() {
         let raw = include_str!("fixtures/opencode-2.4.6/parent.json");
         let document: Value = serde_json::from_str(raw).unwrap();
         let fixture_session = document["session_id"].as_str().unwrap().to_owned();
@@ -706,7 +792,7 @@ mod tests {
         .await
         .unwrap();
         mock.stop();
-        let (digest, count) = (prefix_digest_of(&snapshot.records()[..3]), 3);
+        let (digest, count) = (id_bound_digest_of(&snapshot.records()[..3]), 3);
 
         let fixture_cmd = Uuid::parse_str("01900000-2210-7000-8000-000000000002").unwrap();
         let transmission = tx(fixture_cmd, "msg-SAME");
@@ -880,6 +966,87 @@ mod tests {
             "body_mismatch"
         );
 
+        // Идентичности вне положительных границ манифеста чтения не начинают.
+        let nil_tx = tx(Uuid::nil(), SECRET_TEXT);
+        let nil_body = prompt_body(&nil_tx, false).unwrap();
+        let req = request(
+            &http,
+            &nil_tx,
+            &nil_body,
+            PreTurnPrefix::Settled { digest, count },
+        );
+        assert_eq!(
+            capture_settled_evidence(&req).await.unwrap_err().code(),
+            "invalid_identity"
+        );
+        let mut big_attempt = tx(anchor_cmd, SECRET_TEXT);
+        big_attempt.attempt = u32::MAX;
+        let req = request(
+            &http,
+            &big_attempt,
+            &body,
+            PreTurnPrefix::Settled { digest, count },
+        );
+        assert_eq!(
+            capture_settled_evidence(&req).await.unwrap_err().code(),
+            "invalid_identity"
+        );
+        for generation in [0, i64::MAX as u64 + 1] {
+            let mut req = request(
+                &http,
+                &transmission,
+                &body,
+                PreTurnPrefix::Settled { digest, count },
+            );
+            req.generation = generation;
+            req.at_transmit.generation = generation;
+            req.now.generation = generation;
+            req.idle_proof.generation = generation;
+            assert_eq!(
+                capture_settled_evidence(&req).await.unwrap_err().code(),
+                "invalid_identity",
+                "generation {generation}"
+            );
+        }
+        let blank = tx(anchor_cmd, "   ");
+        let blank_body = prompt_body(&blank, false).unwrap();
+        let req = request(
+            &http,
+            &blank,
+            &blank_body,
+            PreTurnPrefix::Settled { digest, count },
+        );
+        assert_eq!(
+            capture_settled_evidence(&req).await.unwrap_err().code(),
+            "not_plain_text"
+        );
+        // Устоявшийся с нулём не обходит доказанно свежую пустоту, а истёкший
+        // абсолютный срок чтения не начинает.
+        let req = request(
+            &http,
+            &transmission,
+            &body,
+            PreTurnPrefix::Settled {
+                digest: [0; 32],
+                count: 0,
+            },
+        );
+        assert_eq!(
+            capture_settled_evidence(&req).await.unwrap_err().code(),
+            "prefix_mismatch"
+        );
+        let mut req = request(
+            &http,
+            &transmission,
+            &body,
+            PreTurnPrefix::Settled { digest, count },
+        );
+        req.deadline = super::super::full_history::deadline_from_now(Duration::ZERO);
+        assert_eq!(
+            capture_settled_evidence(&req).await.unwrap_err().code(),
+            "deadline_exceeded"
+        );
+
         assert!(mock.requests().is_empty());
         mock.stop();
     }
@@ -1017,6 +1184,21 @@ mod tests {
             .await
             .code(),
             "tampered_binding"
+        );
+        // Только идентификатор более ранней записи заменён, содержимое то же, оба
+        // чтения равны между собой: идентификаторная граница обязана не сойтись.
+        let mut renamed = full.clone();
+        renamed[0]["id"] = json!("m1-user-renamed");
+        assert_eq!(
+            attempt(
+                &renamed,
+                &transmission,
+                &body,
+                PreTurnPrefix::Settled { digest, count },
+            )
+            .await
+            .code(),
+            "prefix_mismatch"
         );
         let mut replayed = full.clone();
         replayed.push(user(
