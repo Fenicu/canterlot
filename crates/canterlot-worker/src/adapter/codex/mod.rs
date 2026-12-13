@@ -3,6 +3,7 @@ pub mod home;
 pub mod input;
 pub mod limits;
 pub mod mcp;
+pub mod multiple_choice;
 pub mod probe;
 pub mod process;
 #[cfg(feature = "synthetic-adapter")]

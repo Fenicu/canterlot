@@ -55,6 +55,7 @@ tonic = { version = "0.14.6", features = ["tls-aws-lc"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter"] }
+unicode-normalization = "0.1.26"
 url = "2.5.8"
 uuid = { version = "1.29.0", features = ["v4", "v5", "v7", "serde"] }
 # Задержка выключения у systemd-logind (`shutdown.rs`); только клиент, свой рантайм не нужен.
