@@ -521,10 +521,7 @@ fn single_segment(value: &str) -> bool {
             .all(|c| !c.is_whitespace() && !c.is_control() && c != '/')
 }
 
-fn corroboration_for<'a>(
-    proof: &'a ObservedProof,
-    window: Window,
-) -> Option<&'a WindowCorroboration> {
+fn corroboration_for(proof: &ObservedProof, window: Window) -> Option<&WindowCorroboration> {
     let corroboration = proof.corroboration.as_ref()?;
     match window {
         Window::FiveHour => corroboration.five_hour.as_ref(),
