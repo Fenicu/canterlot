@@ -3276,6 +3276,8 @@ export interface components {
             input_command_id?: string | null;
             /** Format: int64 */
             line_count: number;
+            /** @description Подтверждённое происхождение основного видимого текста ответа; у старых строк false. */
+            main_assistant_text: boolean;
             /** @description Картинки, на которые смотрел агент; появляются после `block_media_attached`. */
             media: components["schemas"]["MediaView"][];
             model: string;

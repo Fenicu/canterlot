@@ -459,6 +459,10 @@ export interface BlockStarted {
     tool_name: string | null;
     summary: string | null;
     approved_by: string | null;
+    /**
+     * Подтверждённое происхождение основного видимого текста ответа; у старых событий поле отсутствует и считается false.
+     */
+    main_assistant_text?: boolean;
   };
 }
 export interface BlockDelta {

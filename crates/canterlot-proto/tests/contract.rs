@@ -4,9 +4,9 @@ use canterlot_proto::limits::{
     check_record_batch,
 };
 use canterlot_proto::worker::v1::{
-    BlockDelta, Command, ContentBlock, CostSource, DeliverInput, Hello, InputDispatchDeferred,
-    JournalCursor, JournalRecord, JournalRecords, ModelUsage, RecordBody, StartExecution,
-    StreamKind, TextBlock, command, content_block, record_body,
+    BlockDelta, BlockStarted, Command, ContentBlock, CostSource, DeliverInput, Hello,
+    InputDispatchDeferred, JournalCursor, JournalRecord, JournalRecords, ModelUsage, RecordBody,
+    StartExecution, StreamKind, TextBlock, command, content_block, record_body,
 };
 use prost::Message;
 
@@ -42,6 +42,35 @@ fn record_batch(append: String) -> JournalRecords {
             }),
         }],
     }
+}
+
+#[test]
+fn old_block_started_without_provenance_decodes_as_unconfirmed() {
+    // Сообщение старого воркера: поля 1 (block_id), 2 (rev), 3 (kind), 5 (parent).
+    let old = b"\x0a\x01b\x10\x03\x1a\x04text\x2a\x00";
+    let decoded = BlockStarted::decode(old.as_slice()).unwrap();
+    assert_eq!(decoded.block_id, "b");
+    assert_eq!(decoded.rev, 3);
+    assert_eq!(decoded.kind, "text");
+    assert!(
+        !decoded.main_assistant_text,
+        "an old message without the field must stay unconfirmed"
+    );
+    // Поле уходит на провод только у подтверждённого текста.
+    let confirmed = BlockStarted {
+        block_id: "b".into(),
+        rev: 3,
+        kind: "text".into(),
+        main_assistant_text: true,
+        ..Default::default()
+    };
+    let encoded = confirmed.encode_to_vec();
+    assert_ne!(encoded, old.to_vec());
+    assert!(
+        BlockStarted::decode(encoded.as_slice())
+            .unwrap()
+            .main_assistant_text
+    );
 }
 
 #[test]
@@ -1210,6 +1239,7 @@ fn n_minus_one_decoders_skip_new_fields() {
         tool_name: "shell".into(),
         summary: "Проверка".into(),
         approved_by: String::new(),
+        main_assistant_text: false,
     };
     assert_eq!(
         OldBlockStarted::decode(new.encode_to_vec().as_slice()).unwrap(),

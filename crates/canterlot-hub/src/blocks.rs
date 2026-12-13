@@ -161,15 +161,21 @@ pub async fn start_block(
     }
     let input = optional_id(&fact.input_command_id)?;
     let parent = optional_id(&fact.parent_block_id)?;
-    let inserted = sqlx::query("insert into blocks (block_id, execution_id, conversation_id, kind, state, rev, input_command_id, parent_block_id, agent, model, tool_name, summary, approved_by, line_count) select $1, e.id, e.conversation_id, $4, 'streaming', $5, $6, $7, $9, $10, nullif($11,''), nullif($12,''), nullif($13,''), case when $4='tool_result' then 0 end from executions e join conversations c on c.id = e.conversation_id where e.id = $2 and c.id = $3 and c.machine_id = $8 and ($6::uuid is null or exists (select 1 from commands cmd where cmd.id = $6 and cmd.execution_id = e.id and cmd.machine_id = $8 and cmd.kind = 'deliver_input')) and ($7::uuid is null or exists (select 1 from blocks b where b.block_id = $7 and b.conversation_id = e.conversation_id)) on conflict (block_id) do nothing")
-        .bind(block_id).bind(run.execution_id).bind(run.conversation_id).bind(&fact.kind).bind(rev(fact.rev)?).bind(input).bind(parent).bind(run.machine_id).bind(if fact.agent.is_empty(){"main"}else{&fact.agent}).bind(&fact.model).bind(&fact.tool_name).bind(&fact.summary).bind(&fact.approved_by).execute(&mut *conn).await?.rows_affected();
+    // Происхождение принимается только у основного видимого текста: без родителя и от
+    // основного агента. Повтор блока и старые записи признак не повышают.
+    let main_assistant_text = fact.main_assistant_text
+        && fact.kind == "text"
+        && parent.is_none()
+        && crate::agents::is_main_agent(&fact.agent);
+    let inserted = sqlx::query("insert into blocks (block_id, execution_id, conversation_id, kind, state, rev, input_command_id, parent_block_id, agent, model, tool_name, summary, approved_by, main_assistant_text, line_count) select $1, e.id, e.conversation_id, $4, 'streaming', $5, $6, $7, $9, $10, nullif($11,''), nullif($12,''), nullif($13,''), $14, case when $4='tool_result' then 0 end from executions e join conversations c on c.id = e.conversation_id where e.id = $2 and c.id = $3 and c.machine_id = $8 and ($6::uuid is null or exists (select 1 from commands cmd where cmd.id = $6 and cmd.execution_id = e.id and cmd.machine_id = $8 and cmd.kind = 'deliver_input')) and ($7::uuid is null or exists (select 1 from blocks b where b.block_id = $7 and b.conversation_id = e.conversation_id)) on conflict (block_id) do nothing")
+        .bind(block_id).bind(run.execution_id).bind(run.conversation_id).bind(&fact.kind).bind(rev(fact.rev)?).bind(input).bind(parent).bind(run.machine_id).bind(if fact.agent.is_empty(){"main"}else{&fact.agent}).bind(&fact.model).bind(&fact.tool_name).bind(&fact.summary).bind(&fact.approved_by).bind(main_assistant_text).execute(&mut *conn).await?.rows_affected();
     if inserted == 0 {
         return Ok(BlockOutcome::Ignored(BlockIgnored::UnknownBlock));
     }
     if crate::agents::is_main_agent(&fact.agent) {
         crate::model_resolution::observe(conn, run, &fact.model, correlation_id).await?;
     }
-    let event = emit(conn, run, "block_started", json!({"block_id": block_id, "rev": fact.rev, "kind": fact.kind, "input_command_id": input, "parent_block_id": parent, "agent": if fact.agent.is_empty(){"main"}else{&fact.agent}, "model": fact.model, "tool_name": non_empty(&fact.tool_name), "summary": non_empty(&fact.summary), "approved_by": non_empty(&fact.approved_by)}), correlation_id).await?;
+    let event = emit(conn, run, "block_started", json!({"block_id": block_id, "rev": fact.rev, "kind": fact.kind, "input_command_id": input, "parent_block_id": parent, "agent": if fact.agent.is_empty(){"main"}else{&fact.agent}, "model": fact.model, "tool_name": non_empty(&fact.tool_name), "summary": non_empty(&fact.summary), "approved_by": non_empty(&fact.approved_by), "main_assistant_text": main_assistant_text}), correlation_id).await?;
     sqlx::query("update blocks set created_seq=$2,created_at=$3 where block_id=$1")
         .bind(block_id)
         .bind(event.scope_seq)

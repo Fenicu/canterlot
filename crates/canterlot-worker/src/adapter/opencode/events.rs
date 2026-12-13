@@ -563,6 +563,7 @@ fn finish_nested(
 ) {
     let result = block_id(root, message, "nested_result", &format!("{outer}/{index}"));
     out.push(Translated::Event(AdapterEvent::BlockStarted {
+        main_assistant_text: false,
         block_id: result,
         kind: BlockKind::ToolResult,
         input_command_id: command,
@@ -1320,6 +1321,7 @@ impl Translator {
         let summary = tool_summary(&state.name, &state.input);
         self.tool_seq = self.tool_seq.saturating_add(1);
         let event = AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id: block,
             kind: BlockKind::ToolCall,
             input_command_id: command,
@@ -1436,6 +1438,7 @@ impl Translator {
                     done: false,
                 });
                 out.push(Translated::Event(AdapterEvent::BlockStarted {
+                    main_assistant_text: false,
                     block_id: block,
                     kind: BlockKind::ToolCall,
                     input_command_id: command,
@@ -1520,6 +1523,7 @@ impl Translator {
             })
         }));
         out.push(Translated::Event(AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id: result,
             kind: BlockKind::ToolResult,
             input_command_id: self.command_of(data),
@@ -1669,6 +1673,7 @@ impl Translator {
             );
             let (parent, agent) = self.lane_of(data);
             out.push(Translated::Event(AdapterEvent::BlockStarted {
+                main_assistant_text: false,
                 block_id,
                 kind: kind.block(),
                 input_command_id: self.command_of(data),

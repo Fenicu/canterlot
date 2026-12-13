@@ -71,6 +71,7 @@ export interface HistoryBlock {
   tool_name?: string | null;
   summary?: string | null;
   approved_by?: string | null;
+  main_assistant_text?: boolean | null;
   input_command_id?: string | null;
   incomplete_reason?: string | null;
   line_count?: number | null;
@@ -2278,6 +2279,8 @@ export class ChatStore {
     block.toolName = item.tool_name ?? block.toolName;
     block.summary = item.summary ?? block.summary;
     block.approvedBy = item.approved_by ?? block.approvedBy;
+    // Старая строка без поля и любой явный false оставляют текст неподтверждённым.
+    block.mainAssistantText = item.main_assistant_text === true;
     block.inputCommandId = item.input_command_id ?? block.inputCommandId;
     block.createdSeq = item.created_seq;
     block.rewoundBy = this.rewinds.markOf(item.created_seq, item.rewound_by);

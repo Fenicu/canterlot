@@ -910,6 +910,7 @@ impl Parser {
             },
         );
         out.push(Parsed::Event(AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id,
             kind,
             input_command_id: self.input_command,
@@ -1285,6 +1286,7 @@ impl Parser {
                             },
                         );
                         out.push(Parsed::Event(AdapterEvent::BlockStarted {
+                            main_assistant_text: false,
                             block_id,
                             kind: BlockKind::ToolCall,
                             input_command_id: self.input_command,
@@ -1395,6 +1397,7 @@ impl Parser {
                                 ),
                                 Err(_) => {
                                     out.push(Parsed::Event(AdapterEvent::BlockStarted {
+                                        main_assistant_text: false,
                                         block_id: Uuid::now_v7(),
                                         kind: BlockKind::Error,
                                         input_command_id: self.input_command,
@@ -1503,6 +1506,7 @@ impl Parser {
         let (agent, parent) = self.agent_of(lane);
         let block_id = Uuid::now_v7();
         out.push(Parsed::Event(AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id,
             kind,
             input_command_id: self.input_command,
@@ -1545,6 +1549,7 @@ impl Parser {
         let block_id = Uuid::now_v7();
         self.tool_blocks.insert(tool_use_id.clone(), block_id);
         out.push(Parsed::Event(AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id,
             kind: BlockKind::ToolCall,
             input_command_id: self.input_command,
@@ -1645,6 +1650,7 @@ impl Parser {
                 let (agent, parent) = self.agent_of(parent);
                 let block_id = Uuid::now_v7();
                 out.push(Parsed::Event(AdapterEvent::BlockStarted {
+                    main_assistant_text: false,
                     block_id,
                     kind: BlockKind::Text,
                     input_command_id: self.input_command,
@@ -1726,6 +1732,7 @@ impl Parser {
                     .and_then(serde_json::Value::as_str),
             );
             out.push(Parsed::Event(AdapterEvent::BlockStarted {
+                main_assistant_text: false,
                 block_id,
                 kind: BlockKind::ToolResult,
                 input_command_id: self.input_command,

@@ -1117,6 +1117,7 @@ impl Translator {
         summary: Option<&str>,
     ) -> Translated {
         Translated::Event(AdapterEvent::BlockStarted {
+            main_assistant_text: false,
             block_id,
             kind,
             input_command_id: command_id,
@@ -1571,6 +1572,7 @@ impl Translator {
                 block.command_id,
             );
             out.push(Translated::Event(AdapterEvent::BlockStarted {
+                main_assistant_text: false,
                 block_id,
                 kind: BlockKind::Reasoning,
                 input_command_id: command_id,
@@ -2136,6 +2138,7 @@ impl Translator {
         let block_id = Uuid::now_v7();
         vec![
             Translated::Event(AdapterEvent::BlockStarted {
+                main_assistant_text: false,
                 block_id,
                 kind: BlockKind::Warning,
                 input_command_id: command_id,

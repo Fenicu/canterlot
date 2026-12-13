@@ -19521,6 +19521,7 @@
           "block_kind",
           "agent",
           "model",
+          "main_assistant_text",
           "state",
           "created_seq",
           "created_at",
@@ -19597,6 +19598,10 @@
           "line_count": {
             "type": "integer",
             "format": "int64"
+          },
+          "main_assistant_text": {
+            "type": "boolean",
+            "description": "Подтверждённое происхождение основного видимого текста ответа; у старых строк false."
           },
           "media": {
             "type": "array",
