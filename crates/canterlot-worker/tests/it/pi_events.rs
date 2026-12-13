@@ -1154,3 +1154,314 @@ fn a_new_turn_takes_todo_notices_again() {
     events.extend(translator.on_frame(&todo_end("call_todo", false, true)));
     assert_eq!(todo_lists(&events).len(), 1, "{events:?}");
 }
+
+/// Кадры одного хода по одному: видно, на каком кадре закрылся блок.
+fn translate_by_frame(frames: Vec<Value>) -> Vec<Vec<AdapterEvent>> {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    frames
+        .iter()
+        .map(|frame| translator.on_frame(frame))
+        .collect()
+}
+
+fn reasoning_id(steps: &[Vec<AdapterEvent>], step: usize) -> Uuid {
+    steps[step]
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                block_id,
+                kind: BlockKind::Reasoning,
+                ..
+            } => Some(*block_id),
+            _ => None,
+        })
+        .expect("reasoning block started")
+}
+
+fn final_texts(steps: &[Vec<AdapterEvent>], id: Uuid) -> Vec<String> {
+    steps
+        .iter()
+        .flatten()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockFinal { block_id, text, .. } if *block_id == id => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn reasoning_frame(kind: &str, index: u32) -> Value {
+    json!({"type":"message_update","assistantMessageEvent":{"type":kind,"contentIndex":index}})
+}
+
+#[test]
+fn reasoning_end_closes_the_block_before_the_answer_streams() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        reasoning_frame("thinking_start", 0),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Plan."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"Plan."}}),
+        reasoning_frame("text_start", 1),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"Answer."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":1,"content":"Answer."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Plan."},{"type":"text","text":"Answer."}],"stopReason":"stop"}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let id = reasoning_id(&steps, 1);
+    assert_eq!(
+        final_texts(&steps[..4], id),
+        ["Plan."],
+        "итог размышления выходит на thinking_end: {:?}",
+        steps[3]
+    );
+    assert!(
+        steps[4..].iter().flatten().all(|event| !matches!(
+            event,
+            AdapterEvent::BlockFinal { block_id, .. } if *block_id == id
+        )),
+        "ответ и конец сообщения не повторяют итог: {steps:?}"
+    );
+    assert_eq!(final_texts(&steps, id), ["Plan."]);
+}
+
+#[test]
+fn a_reasoning_summary_delivered_only_at_the_end_is_shown_at_the_end() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        reasoning_frame("thinking_start", 0),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"Summary only."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Summary only."}],"stopReason":"stop"}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let id = reasoning_id(&steps, 1);
+    assert_eq!(
+        final_texts(&steps[..3], id),
+        ["Summary only."],
+        "{:?}",
+        steps[2]
+    );
+    assert_eq!(final_texts(&steps, id), ["Summary only."]);
+}
+
+#[test]
+fn a_trailing_summary_separator_in_deltas_keeps_the_canonical_end_text() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        reasoning_frame("thinking_start", 0),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"First part.\n\n"}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Second part.\n\n"}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"First part.\n\nSecond part."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"First part.\n\nSecond part."}],"stopReason":"stop"}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let id = reasoning_id(&steps, 1);
+    assert_eq!(
+        final_texts(&steps[..5], id),
+        ["First part.\n\nSecond part."],
+        "канонический текст кадра конца важнее дельт: {:?}",
+        steps[4]
+    );
+    assert_eq!(final_texts(&steps, id).len(), 1);
+    assert!(
+        steps.iter().flatten().all(|event| !matches!(
+            event,
+            AdapterEvent::Diagnostic {
+                kind: "final_mismatch",
+                ..
+            }
+        )),
+        "разделитель частей сводки не считается расхождением: {steps:?}"
+    );
+}
+
+#[test]
+fn a_missing_malformed_empty_or_partial_reasoning_end_falls_back_to_the_message() {
+    let cases = [
+        (
+            "missing content",
+            json!({"type":"thinking_end","contentIndex":0}),
+        ),
+        (
+            "non-string content",
+            json!({"type":"thinking_end","contentIndex":0,"content":42}),
+        ),
+        (
+            "empty content",
+            json!({"type":"thinking_end","contentIndex":0,"content":""}),
+        ),
+        (
+            "partial content",
+            json!({"type":"thinking_end","contentIndex":0,"content":"Streamed"}),
+        ),
+    ];
+    for (name, end) in cases {
+        let frames = vec![
+            json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+            reasoning_frame("thinking_start", 0),
+            json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Streamed text."}}),
+            json!({"type":"message_update","assistantMessageEvent":end}),
+            json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Streamed text."}],"stopReason":"stop"}}),
+        ];
+        let steps = translate_by_frame(frames);
+        let id = reasoning_id(&steps, 1);
+        assert!(
+            final_texts(&steps[..4], id).is_empty(),
+            "{name}: неполный кадр конца не закрывает блок: {:?}",
+            steps[3]
+        );
+        assert_eq!(
+            final_texts(&steps, id),
+            ["Streamed text."],
+            "{name}: итог берётся из конца сообщения"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_reasoning_end_and_a_late_delta_do_not_duplicate_the_final_text() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        reasoning_frame("thinking_start", 0),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"A"}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"A"}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"A"}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"B"}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"A"}],"stopReason":"stop"}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let id = reasoning_id(&steps, 1);
+    assert_eq!(final_texts(&steps[..4], id), ["A"]);
+    assert!(
+        steps[4].is_empty(),
+        "повтор конца ничего не пишет: {:?}",
+        steps[4]
+    );
+    assert!(
+        steps[5..].iter().flatten().all(|event| !matches!(
+            event,
+            AdapterEvent::BlockDelta { block_id, .. } | AdapterEvent::BlockFinal { block_id, .. }
+                if *block_id == id
+        )),
+        "запоздавшая дельта не дописывает закрытый блок: {:?}",
+        &steps[5..]
+    );
+    assert_eq!(final_texts(&steps, id), ["A"]);
+}
+
+#[test]
+fn multiple_reasoning_parts_close_on_their_own_end_without_crossing_blocks() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        reasoning_frame("thinking_start", 0),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"First."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"First."}}),
+        reasoning_frame("text_start", 1),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"Between."}}),
+        reasoning_frame("thinking_start", 2),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":2,"delta":"Second."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":2,"content":"Second."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"First."},{"type":"text","text":"Between."},{"type":"thinking","thinking":"Second."}],"stopReason":"stop"}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let first = reasoning_id(&steps, 1);
+    let second = reasoning_id(&steps, 6);
+    assert_ne!(first, second);
+    assert_eq!(final_texts(&steps[..4], first), ["First."]);
+    assert_eq!(final_texts(&steps[..9], second), ["Second."]);
+    assert_eq!(final_texts(&steps, first), ["First."]);
+    assert_eq!(final_texts(&steps, second), ["Second."]);
+}
+
+#[test]
+fn an_interrupted_reasoning_without_an_end_stays_open() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        reasoning_frame("thinking_start", 0),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Partial."}}),
+        json!({"type":"agent_settled","aborted":true}),
+    ];
+    let steps = translate_by_frame(frames);
+    let id = reasoning_id(&steps, 1);
+    assert!(
+        final_texts(&steps, id).is_empty(),
+        "незаконченное размышление остаётся неполным: {steps:?}"
+    );
+}
+
+#[test]
+fn a_reasoning_end_after_the_message_is_ignored() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        reasoning_frame("thinking_start", 0),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"Done."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Done."}],"stopReason":"stop"}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"Late."}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let id = reasoning_id(&steps, 1);
+    assert!(
+        steps[4].is_empty(),
+        "запоздавший конец молчит: {:?}",
+        steps[4]
+    );
+    assert_eq!(final_texts(&steps, id), ["Done."]);
+}
+
+#[test]
+fn a_final_only_reasoning_end_opens_and_closes_the_block_at_once() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"Final only."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Final only."}],"stopReason":"stop"}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let id = reasoning_id(&steps, 1);
+    assert_eq!(final_texts(&steps[..2], id), ["Final only."]);
+    assert_eq!(final_texts(&steps, id), ["Final only."]);
+}
+
+#[test]
+fn a_reasoning_end_before_a_call_leaves_the_call_lifecycle_intact() {
+    let frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        reasoning_frame("thinking_start", 0),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Need a tool."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0,"content":"Need a tool."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":1,"id":"call_1","toolName":"bash"}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_delta","contentIndex":1,"delta":"{\"command\":\"printf hi\"}"}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","contentIndex":1,"toolCall":{"id":"call_1","name":"bash","arguments":{"command":"printf hi"}}}}),
+        json!({"type":"tool_execution_start","toolCallId":"call_1","toolName":"bash","args":{"command":"printf hi"}}),
+        json!({"type":"tool_execution_end","toolCallId":"call_1","toolName":"bash","result":{"content":[{"type":"text","text":"hi"}]},"isError":false,"durationMs":1}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Need a tool."},{"type":"toolCall","id":"call_1","name":"bash","arguments":{"command":"printf hi"}}],"stopReason":"toolUse"}}),
+    ];
+    let steps = translate_by_frame(frames);
+    let reasoning = reasoning_id(&steps, 1);
+    assert_eq!(final_texts(&steps[..4], reasoning), ["Need a tool."]);
+    let call = steps
+        .iter()
+        .flatten()
+        .find_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                block_id,
+                kind: BlockKind::ToolCall,
+                ..
+            } => Some(*block_id),
+            _ => None,
+        })
+        .expect("tool call block");
+    assert!(
+        steps[4..].iter().flatten().all(|event| !matches!(
+            event,
+            AdapterEvent::BlockFinal { block_id, .. } if *block_id == reasoning
+        )),
+        "вызов не закрывает размышление повторно: {steps:?}"
+    );
+    let calls = tool_calls(&steps.iter().flatten().cloned().collect::<Vec<_>>());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].block, call);
+    assert_eq!(calls[0].name, "bash");
+    assert_eq!(calls[0].summary, "bash, completed");
+    assert_eq!(calls[0].result_text, "hi");
+}

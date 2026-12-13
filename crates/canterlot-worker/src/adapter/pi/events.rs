@@ -693,9 +693,15 @@ impl Translator {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                if let Some(block) = self.blocks.get_mut(&(message, index)) {
-                    block.text.push_str(&delta);
+                let Some(block) = self.blocks.get_mut(&(message, index)) else {
+                    return;
+                };
+                // Закрытый блок не принимает запоздавшие приращения: иначе они
+                // дописали бы текст после итога или повторили его.
+                if block.finished {
+                    return;
                 }
+                block.text.push_str(&delta);
                 if !delta.is_empty() {
                     self.emit(
                         out,
@@ -706,6 +712,14 @@ impl Translator {
                     );
                 }
             }
+            "thinking_end" => {
+                let Some(content) = event.get("content").and_then(Value::as_str) else {
+                    return;
+                };
+                if self.reasoning_end_is_complete(message, index, content) {
+                    self.finish_text_block(message, index, content, out);
+                }
+            }
             "toolcall_end" => {
                 if let Some(call) = event.get("toolCall") {
                     self.remember_tool_call(call);
@@ -713,6 +727,23 @@ impl Translator {
             }
             _ => {}
         }
+    }
+
+    /// `thinking_end.content` — авторитетный видимый текст блока (так его называет
+    /// контракт Pi): он может отличаться от дельт хвостовыми разделителями частей
+    /// сводки. Пустой или обрезанный кадр не закрываем: `message_end` ещё может
+    /// принести полный текст, и неполный не должен заменить его навсегда.
+    fn reasoning_end_is_complete(&self, message: u64, index: u32, content: &str) -> bool {
+        let Some(block) = self.blocks.get(&(message, index)) else {
+            return false;
+        };
+        if content.trim().is_empty() && !block.text.trim().is_empty() {
+            return false;
+        }
+        !block
+            .text
+            .strip_prefix(content)
+            .is_some_and(|rest| !rest.trim().is_empty())
     }
 
     fn remember_tool_call(&mut self, call: &Value) {
@@ -874,7 +905,13 @@ impl Translator {
                         append,
                     },
                 );
-            } else if !seen.is_empty() {
+            } else if !seen.is_empty()
+                && !seen
+                    .strip_prefix(final_text)
+                    .is_some_and(|rest| rest.trim().is_empty())
+            {
+                // Только хвостовые разделители частей сводки — не расхождение:
+                // итог кадра конца всё равно авторитетнее накопленных дельт.
                 out.push_back(self.diagnostic(
                     "final_mismatch",
                     "message_end",
