@@ -9,6 +9,8 @@
 // `openai-codex-responses` и официальным адресом из пакета:
 // `https://chatgpt.com/backend-api/codex/responses`. Один вызов
 // `streamSimple(...).result()` идёт по SSE без инструментов и без повторов.
+// История принимается только целыми завершёнными ходами «пользователь →
+// ассистент»; хвост, пустой или неуспешный ответ отбрасывают весь запрос.
 // Каждый HTTP-запрос проходит через одноразовый `options.fetch`: точный POST на
 // точный адрес, `redirect: "error"`, право сжигается до ввода-вывода, заголовки,
 // тело и сигнал передаются непрозрачно. Глобальный `fetch` не меняется, ключи не
@@ -61,9 +63,10 @@ const REQUEST_KEYS = [
   "fetch",
 ];
 const USAGE_KEYS = ["input", "output", "cacheRead", "cacheWrite"];
-// C0/C1, ZWSP/ZWNJ, двунаправленные метки и изоляты, BOM и разделители строк.
+// C0/C1, невидимые формат-символы (включая ZWJ и мягкий перенос), двунаправленные
+// метки и изоляты, BOM и разделители строк.
 const FORBIDDEN_CHARS =
-  /[\u0000-\u0008\u000B-\u000D\u000E-\u001F\u007F-\u009F\u200B\u200C\u200E\u200F\u202A-\u202E\u2028\u2029\u2066-\u206F\uFEFF]/;
+  /[\u0000-\u0008\u000B-\u000D\u000E-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2028\u2029\u2066-\u206F\uFEFF]/;
 // Разметка и директивы не должны попасть в черновик как оборот команды.
 const FORBIDDEN_MARKUP = /[<>`]|\{\{|\}\}/;
 const ABORTED = Symbol("aborted");
@@ -139,12 +142,20 @@ function messageText(content) {
 function usageCounts(usage) {
   if (!isPlainObject(usage)) return null;
   const counts = {};
+  let total = 0;
   for (const key of USAGE_KEYS) {
     const value = usage[key];
     if (!Number.isSafeInteger(value) || value < 0) return null;
     counts[key] = value;
+    total += value;
   }
-  return counts;
+  if (!Number.isSafeInteger(total)) return null;
+  // Нули без подтверждения — заглушка, а не бесплатный вызов.
+  return total === 0 ? null : counts;
+}
+
+function hasErrorMessage(value) {
+  return value !== undefined && value !== null && value !== "";
 }
 
 // Конверт прошлого ответа, который нужен оценщику контекста Pi: без `usage` с
@@ -162,79 +173,97 @@ function historyUsage(usage) {
   };
 }
 
-function recentWithinBytes(messages) {
-  const recent = messages.slice(-MAX_CONTEXT_MESSAGES);
+// Хвост истории режется только целыми парами «пользователь → ассистент».
+// Первая пара, которая не помещается, останавливает отбор: пропускать её и
+// брать более старые ходы без её контекста нельзя.
+function recentTurns(turns) {
   const kept = [];
   let total = 0;
-  for (let index = recent.length - 1; index >= 0; index--) {
-    const size = utf8Bytes(recent[index].content[0].text);
-    if (total + size > MAX_TOTAL_BYTES && kept.length > 0) continue;
+  for (let index = turns.length - 1; index >= 0; index--) {
+    if (kept.length + 1 > Math.floor(MAX_CONTEXT_MESSAGES / 2)) break;
+    const turn = turns[index];
+    const size =
+      utf8Bytes(turn.user.content[0].text) +
+      utf8Bytes(turn.assistant.content[0].text);
+    if (total + size > MAX_TOTAL_BYTES) break;
+    kept.unshift(turn);
     total += size;
-    kept.unshift(recent[index]);
   }
-  return kept;
+  if (kept.length === 0) return null;
+  return kept.flatMap((turn) => [turn.user, turn.assistant]);
+}
+
+function sanitizeUser(entry) {
+  if (!isPlainObject(entry) || entry.role !== "user") return null;
+  const text = messageText(entry.content);
+  if (text === null || text.trim() === "") return null;
+  const capped = clampUtf8(text, MAX_MESSAGE_BYTES);
+  if (capped.trim() === "") return null;
+  return {
+    role: "user",
+    content: [{ type: "text", text: capped }],
+    timestamp: 0,
+  };
+}
+
+function sanitizeAssistant(entry) {
+  if (!isPlainObject(entry) || entry.role !== "assistant") return null;
+  const text = blockText(entry.content);
+  if (text === null || text.trim() === "") return null;
+  const capped = clampUtf8(text, MAX_MESSAGE_BYTES);
+  if (capped.trim() === "") return null;
+  const usage = historyUsage(entry.usage);
+  if (usage === null) return null;
+  if (
+    typeof entry.api !== "string" ||
+    entry.api === "" ||
+    typeof entry.provider !== "string" ||
+    entry.provider === "" ||
+    typeof entry.model !== "string" ||
+    entry.model === ""
+  ) {
+    return null;
+  }
+  // Только завершённый ответ без ожидающих вызовов и без противоречия
+  // успешного завершения с текстом ошибки.
+  if (entry.stopReason !== "stop" || hasErrorMessage(entry.errorMessage)) {
+    return null;
+  }
+  return {
+    role: "assistant",
+    content: [{ type: "text", text: capped }],
+    api: entry.api,
+    provider: entry.provider,
+    model: entry.model,
+    usage,
+    stopReason: "stop",
+    timestamp: 0,
+  };
 }
 
 /**
- * Оставляет только разрешённые текстовые ходы пользователя и ассистента.
- * Инструменты, изображения, системные указания и незавершённые ходы отбрасывают
- * весь запрос: частичный контекст здесь опаснее отказа.
+ * Оставляет только целые завершённые текстовые ходы «пользователь → ассистент».
+ * Хвост из одного пользователя, пустой или неуспешный ответ, инструменты,
+ * изображения и системные указания отбрасывают весь запрос.
  */
 function sanitizeMessages(input) {
   if (
     !Array.isArray(input) ||
-    input.length === 0 ||
+    input.length < 2 ||
+    input.length % 2 !== 0 ||
     input.length > MAX_INPUT_MESSAGES
   ) {
     return null;
   }
-  const sanitized = [];
-  for (const entry of input) {
-    if (!isPlainObject(entry)) return null;
-    const role = entry.role;
-    if (role !== "user" && role !== "assistant") return null;
-    // У ответа ассистента конверт всегда с массивом блоков; строка допустима
-    // только как содержимое сообщения пользователя.
-    const text =
-      role === "assistant"
-        ? blockText(entry.content)
-        : messageText(entry.content);
-    if (text === null) return null;
-    if (text.trim() === "") continue;
-    const capped = clampUtf8(text, MAX_MESSAGE_BYTES);
-    if (capped.trim() === "") continue;
-    const content = [{ type: "text", text: capped }];
-    if (role === "user") {
-      sanitized.push({ role, content, timestamp: 0 });
-      continue;
-    }
-    const usage = historyUsage(entry.usage);
-    if (usage === null) return null;
-    if (
-      typeof entry.api !== "string" ||
-      entry.api === "" ||
-      typeof entry.provider !== "string" ||
-      entry.provider === "" ||
-      typeof entry.model !== "string" ||
-      entry.model === ""
-    ) {
-      return null;
-    }
-    // Только завершённый ответ без ожидающих вызовов инструментов.
-    if (entry.stopReason !== "stop") return null;
-    sanitized.push({
-      role,
-      content,
-      api: entry.api,
-      provider: entry.provider,
-      model: entry.model,
-      usage,
-      stopReason: "stop",
-      timestamp: 0,
-    });
+  const turns = [];
+  for (let index = 0; index < input.length; index += 2) {
+    const user = sanitizeUser(input[index]);
+    if (user === null) return null;
+    const assistant = sanitizeAssistant(input[index + 1]);
+    if (assistant === null) return null;
+    turns.push({ user, assistant });
   }
-  if (sanitized.length === 0) return null;
-  return recentWithinBytes(sanitized);
+  return recentTurns(turns);
 }
 
 function validSignal(signal) {
@@ -244,6 +273,15 @@ function validSignal(signal) {
     typeof signal.addEventListener === "function" &&
     typeof signal.removeEventListener === "function"
   );
+}
+
+// Установленный адаптер молча опускает `max_output_tokens`, если compat явно
+// запрещает этот предел. Такой модели нельзя обещать ограниченный выход.
+function validCompat(compat) {
+  if (compat === undefined) return true;
+  if (!isPlainObject(compat)) return false;
+  const supported = compat.supportsMaxOutputTokens;
+  return supported === undefined || supported === true;
 }
 
 function validModel(model, expected) {
@@ -274,6 +312,7 @@ function validModel(model, expected) {
   if (!Number.isSafeInteger(model.maxTokens) || model.maxTokens < MAX_TOKENS) {
     return false;
   }
+  if (!validCompat(model.compat)) return false;
   return true;
 }
 
@@ -322,39 +361,70 @@ function validateRequest(request) {
   };
 }
 
+function signalAborted(signal) {
+  return isObject(signal) && signal.aborted === true;
+}
+
 /**
- * Одноразовый guard на один запрос. Запоминает только исходный `fetch`, флаг и
- * счётчики: адрес и метод проверяются, заголовки и тело не читаются и не
- * сохраняются. Право сжигается синхронно до вызова `fetch`, поэтому упавший
- * первый запрос не даёт повтора.
+ * Одноразовый guard на один запрос. Запоминает только исходный `fetch`, флаг,
+ * булев итог ответа и счётчики: адрес и метод проверяются, заголовки и тело не
+ * читаются и не сохраняются. Право сжигается на первой попытке синхронно, даже
+ * если адрес или метод неверны. Перед самым вводом-выводом повторно проверяются
+ * закрытие guard, живой срок и эффективный сигнал запроса. `close` вызывается на
+ * каждом выходе, поэтому сохранённый `fetch` не отправит запрос после возврата.
  */
-function createGuard(fetchImpl) {
+function createGuard(fetchImpl, isLive) {
   let used = false;
+  let closed = false;
   let calls = 0;
+  let successes = 0;
   let refusals = 0;
+  const refuse = (message) => {
+    refusals++;
+    return Promise.reject(new Error(message));
+  };
   const guarded = (input, init) => {
-    if (used) {
-      refusals++;
-      return Promise.reject(new Error("suggestion: second request refused"));
-    }
+    if (closed) return refuse("suggestion: guard closed");
+    if (used) return refuse("suggestion: second request refused");
+    // Право сжигается до любых проверок адреса и метода.
+    used = true;
+    if (!isLive()) return refuse("suggestion: request no longer live");
     if (typeof input !== "string" || input !== ENDPOINT) {
-      refusals++;
-      return Promise.reject(new Error("suggestion: endpoint refused"));
+      return refuse("suggestion: endpoint refused");
     }
     if (!isPlainObject(init) || init.method !== "POST") {
-      refusals++;
-      return Promise.reject(new Error("suggestion: method refused"));
+      return refuse("suggestion: method refused");
     }
-    used = true;
-    calls++;
-    // Тело, заголовки и сигнал идут как есть; меняется только политика 3xx.
-    return Promise.resolve().then(() =>
-      fetchImpl(input, { ...init, redirect: "error" }),
-    );
+    if (signalAborted(init.signal) || !isLive()) {
+      return refuse("suggestion: request no longer live");
+    }
+    return Promise.resolve()
+      .then(() => {
+        // Микрозадача между проверкой и I/O: отмена могла прийти только что.
+        if (closed || !isLive() || signalAborted(init.signal)) {
+          refusals++;
+          throw new Error("suggestion: request no longer live");
+        }
+        calls++;
+        // Тело, заголовки и сигнал идут как есть; меняется только политика 3xx.
+        return fetchImpl(input, { ...init, redirect: "error" });
+      })
+      .then((response) => {
+        if (response !== null && typeof response === "object" && response.ok === true) {
+          successes++;
+        }
+        return response;
+      });
   };
   return {
     guarded,
-    stats: () => ({ calls, refusals, used }),
+    stats: () => ({ calls, successes, refusals, used, closed }),
+    complete: () => {
+      closed = true;
+    },
+    close: () => {
+      closed = true;
+    },
   };
 }
 
@@ -394,9 +464,12 @@ function raceAbort(promise, controller) {
 }
 
 function sanitizeOutput(raw) {
+  // Предел и запрещённые символы проверяются до trim: пробелы и управляющие
+  // символы на краях не должны прятать сырой перебор.
+  if (utf8Bytes(raw) > MAX_TEXT_BYTES) return null;
+  if (FORBIDDEN_CHARS.test(raw) || FORBIDDEN_MARKUP.test(raw)) return null;
   const text = raw.trim();
   if (text === "") return null;
-  if (utf8Bytes(text) > MAX_TEXT_BYTES) return null;
   if (FORBIDDEN_CHARS.test(text) || FORBIDDEN_MARKUP.test(text)) return null;
   // Команды и шаблоны Pi начинаются с этих префиксов; подсказка их не несёт.
   if (text.startsWith("/") || text.startsWith("!")) return null;
@@ -405,20 +478,28 @@ function sanitizeOutput(raw) {
 
 function interpret(message, expectedModel, guardStats) {
   if (!isPlainObject(message)) return finish("error", null, null);
-  if (message.stopReason === "error") return finish("error", null, null);
-  if (message.stopReason === "aborted") return finish("aborted", null, null);
-  // Счётчики известны и на отброшенном ответе: расход уже мог состояться.
-  const usage = usageCounts(message.usage);
+  if (message.role !== "assistant") return finish("result", null, null);
+  // Чужой провайдер или модель: расход не приписываем ожидаемой модели.
   if (
-    message.role !== "assistant" ||
     message.api !== API ||
     message.provider !== PROVIDER ||
     message.model !== expectedModel
   ) {
+    return finish("foreign", null, null);
+  }
+  // Ненулевые счётчики остаются известными и на отброшенном ответе; нули и
+  // отсутствующие поля означают «неизвестно», а не «бесплатно».
+  const usage = usageCounts(message.usage);
+  if (guardStats.calls === 0) return finish("refused", null, null);
+  if (guardStats.refusals > 0) return finish("refused", null, usage);
+  if (message.stopReason === "error") return finish("error", null, usage);
+  if (message.stopReason === "aborted") return finish("aborted", null, usage);
+  if (message.stopReason === "stop" && hasErrorMessage(message.errorMessage)) {
     return finish("result", null, usage);
   }
-  if (guardStats.refusals > 0) return finish("refused", null, usage);
   if (message.stopReason !== "stop") return finish("stop", null, usage);
+  // Текст принимается только после одного действительно успешного запроса.
+  if (guardStats.successes !== 1) return finish("refused", null, null);
   const text = blockText(message.content);
   if (text === null) return finish("content", null, usage);
   const clean = sanitizeOutput(text);
@@ -432,7 +513,11 @@ function interpret(message, expectedModel, guardStats) {
  * неизвестны). Текст ошибки, стоимость, заголовки и авторизация не выходят.
  *
  * Статусы: `ok`, `invalid`, `refused`, `aborted`, `timeout`, `error`, `result`,
- * `stop`, `content`, `text`.
+ * `foreign`, `stop`, `content`, `text`.
+ *
+ * Отмена возвращает управление через гонку с сигналом, не дожидаясь потока,
+ * который её игнорирует. Позднее завершение такого потока отбрасывается; его
+ * будущий расход и побочные эффекты снаружи не наблюдаемы.
  */
 export async function generateSuggestion(request) {
   const valid = validateRequest(request);
@@ -449,8 +534,10 @@ export async function generateSuggestion(request) {
   if (signal.aborted) return finish("aborted", null, null);
 
   const lifetime = linkLifetime(signal, lifetimeMs);
+  let guard = null;
   try {
-    const guard = createGuard(fetchImpl);
+    const live = () => !signal.aborted && !lifetime.controller.signal.aborted;
+    guard = createGuard(fetchImpl, live);
     const context = {
       systemPrompt: SYSTEM_PROMPT,
       messages: [
@@ -490,7 +577,8 @@ export async function generateSuggestion(request) {
     try {
       message = await wait.raced;
     } catch {
-      return finish(guard.stats().refusals > 0 ? "refused" : "error", null, null);
+      const stats = guard.stats();
+      return finish(stats.refusals > 0 ? "refused" : "error", null, null);
     } finally {
       wait.dispose();
     }
@@ -502,8 +590,14 @@ export async function generateSuggestion(request) {
     ) {
       return finish(lifetime.timedOut() ? "timeout" : "aborted", null, null);
     }
-    return interpret(message, expectedModel, guard.stats());
+    const stats = guard.stats();
+    // После получения результата новые запросы через сохранённый fetch
+    // запрещены, даже пока разбирается ответ.
+    guard.complete();
+    return interpret(message, expectedModel, stats);
   } finally {
+    // Закрываем guard на каждом выходе, включая ошибку и отмену.
+    guard?.close();
     lifetime.dispose();
   }
 }
