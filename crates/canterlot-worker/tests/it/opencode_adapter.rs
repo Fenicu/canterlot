@@ -2945,7 +2945,8 @@ fn wave(models: &[(&str, &str)]) -> Reply {
 /// 2.4.1 после первой сессии: `/api/model` наполняется волнами, ответы идут по опросам.
 /// Возвращает каталог и число запросов `GET /api/model`.
 async fn discovered_lazily(waves: Vec<Reply>) -> (Vec<ModelEntry>, usize) {
-    discovered_lazily_with(&["opencode"], Go::Unknown, waves).await
+    let (models, polls, _) = discovered_lazily_with(&["opencode"], Go::Unknown, waves).await;
+    (models, polls)
 }
 
 /// Откуда проба знает, что Go стоит ждать.
@@ -2961,7 +2962,7 @@ async fn discovered_lazily_with(
     providers: &[&str],
     go: Go,
     waves: Vec<Reply>,
-) -> (Vec<ModelEntry>, usize) {
+) -> (Vec<ModelEntry>, usize, usize) {
     let mut script = Script {
         version: "opencode v2.4.1".into(),
         ..Default::default()
@@ -3006,12 +3007,16 @@ async fn discovered_lazily_with(
         .expect("discover must finish")
         .unwrap();
     fake.wait_gone().await;
-    let polls = fake
-        .requests()
+    let requests = fake.requests();
+    let polls = requests
         .iter()
         .filter(|request| request["method"] == "GET" && path_of(request) == "/api/model")
         .count();
-    (found.models, polls)
+    let creates = requests
+        .iter()
+        .filter(|request| request["method"] == "POST" && path_of(request) == "/api/session")
+        .count();
+    (found.models, polls, creates)
 }
 
 fn ids(models: &[ModelEntry]) -> Vec<&str> {
@@ -3072,12 +3077,44 @@ fn late_go_wave() -> Vec<Reply> {
 #[tokio::test]
 async fn lazy_discover_waits_for_a_late_go_wave_when_go_was_there_before() {
     for go in [Go::Remembered, Go::InMemory] {
-        let (models, _) = discovered_lazily_with(&["opencode"], go, late_go_wave()).await;
+        let (models, _, _) = discovered_lazily_with(&["opencode"], go, late_go_wave()).await;
         assert_eq!(
             ids(&models),
             ["opencode-go/deepseek-v4.1-flash", "opencode/big-pickle"]
         );
     }
+}
+
+// Первая волна уже непустая, но Go в ней ещё нет: проба ждёт его обычным опросом,
+// временная сессия не нужна — список уже поднят, осталось дождаться волны Go.
+#[tokio::test]
+async fn lazy_discover_waits_for_go_after_a_nonempty_first_wave() {
+    let first = [("opencode", "big-pickle")];
+    let settled = [
+        ("opencode", "big-pickle"),
+        ("opencode-go", "deepseek-v4.1-flash"),
+    ];
+    for go in [Go::Remembered, Go::InMemory] {
+        let (models, polls, creates) =
+            discovered_lazily_with(&["opencode"], go, vec![wave(&first), wave(&settled)]).await;
+        assert_eq!(
+            ids(&models),
+            ["opencode-go/deepseek-v4.1-flash", "opencode/big-pickle"]
+        );
+        assert_eq!(creates, 0, "a nonempty first wave needs no probe session");
+        assert_eq!(polls, 2, "the second wave arrived at once");
+    }
+}
+
+// Без прежнего Go непустая первая волна принимается сразу: ждать волну некого.
+#[tokio::test]
+async fn lazy_discover_accepts_a_nonempty_first_wave_when_go_is_not_expected() {
+    let first = [("opencode", "big-pickle")];
+    let (models, polls, creates) =
+        discovered_lazily_with(&["opencode"], Go::Unknown, vec![wave(&first)]).await;
+    assert_eq!(ids(&models), ["opencode/big-pickle"]);
+    assert_eq!(creates, 0);
+    assert_eq!(polls, 1, "the first wave was accepted without polling");
 }
 
 // Машину без Go проба не задерживает: без пометки хватает затишья списка, и берётся
@@ -3112,7 +3149,7 @@ async fn lazy_discover_with_go_ends_once_the_list_is_quiet() {
         ("opencode", "big-pickle"),
         ("opencode-go", "deepseek-v4.1-flash"),
     ];
-    let (models, polls) = discovered_lazily_with(
+    let (models, polls, _) = discovered_lazily_with(
         &["opencode", "anthropic"],
         Go::Remembered,
         vec![wave(&[]), wave(&first), wave(&settled)],
@@ -3134,7 +3171,7 @@ async fn lazy_discover_with_go_ends_once_the_list_is_quiet() {
 #[tokio::test]
 async fn lazy_discover_expecting_go_still_delivers_the_catalog_at_the_deadline() {
     let settled = [("opencode", "big-pickle"), ("opencode", "hy4-flash-free")];
-    let (models, polls) = discovered_lazily_with(
+    let (models, polls, _) = discovered_lazily_with(
         &["opencode"],
         Go::Remembered,
         vec![wave(&[]), wave(&settled)],
