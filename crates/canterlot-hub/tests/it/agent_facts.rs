@@ -241,6 +241,67 @@ async fn adopted_run_adds_its_usage_to_the_finished_command() -> TestResult {
     Ok(())
 }
 
+// Итог хода без окна хранит расход с неизвестным окном, а не ноль и не прежнее окно;
+// нулевой итог не затирает живой расход, окно в приписанном запуске нормализуется так же.
+#[tokio::test]
+async fn run_finish_without_window_stores_unknown_window_and_zero_keeps_progress() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut r = Run::new(&pool).await;
+    let i = r.input(&pool).await;
+    let ms = Utc::now().timestamp_millis();
+    r.send(vec![accepted(i.command_id, ms)]).await;
+    r.send(vec![Body::ContextProgress(ContextProgress {
+        execution_id: r.execution.execution_id.to_string(),
+        generation: r.execution.generation as u64,
+        context_tokens: 180_000,
+        context_window_tokens: 200_000,
+    })])
+    .await;
+    let Body::RunFinished(mut zero) = finished(&r, i.command_id, ms + 1000) else {
+        unreachable!()
+    };
+    zero.context_tokens = 0;
+    zero.context_window_tokens = 0;
+    r.send(vec![Body::RunFinished(zero.clone())]).await;
+    let live: (Option<i64>, Option<i64>) =
+        sqlx::query_as("select context_tokens,context_window_tokens from executions where id=$1")
+            .bind(r.execution.execution_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        live,
+        (Some(180_000), Some(200_000)),
+        "zero finish keeps live progress"
+    );
+    let stored: (Option<i64>, Option<i64>) =
+        sqlx::query_as("select context_tokens,context_window_tokens from runs")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(stored, (None, None), "zero finish stores no measurement");
+    // Приписанный запуск с расходом без окна обновляет ход и живое значение.
+    let mut adopted = zero;
+    adopted.adopted = true;
+    adopted.context_tokens = 50_000;
+    adopted.context_window_tokens = 0;
+    r.send(vec![Body::RunFinished(adopted)]).await;
+    let stored: (Option<i64>, Option<i64>) =
+        sqlx::query_as("select context_tokens,context_window_tokens from runs")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(stored, (Some(50_000), None));
+    let live: (Option<i64>, Option<i64>) =
+        sqlx::query_as("select context_tokens,context_window_tokens from executions where id=$1")
+            .bind(r.execution.execution_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        live,
+        (Some(50_000), None),
+        "adopted finish drops the stale window"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn review_fix_agent_metadata_is_truncated_at_char_boundaries() {
     let pool = canterlot_hub::testkit::db().await;

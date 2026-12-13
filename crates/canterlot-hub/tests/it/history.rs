@@ -405,6 +405,55 @@ async fn run_info_lists_usage_parts_and_overlap_note(pool: PgPool) {
         assert_eq!(f.get(&p).await["limit"]["exact"], false);
     }
 }
+/// Легаси-строки с нулём — отсутствие измерения, а не расход «0 из 0»; у положительного
+/// расхода неположительное или пустое окно остаётся неизвестным.
+async fn run_info_context_normalizes_zero_and_unknown_window(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    let (cmd, _, _) = run(&f).await;
+    let p = f.path(&format!("/runs/{cmd}"));
+    for (tokens, window, expected) in [
+        (Some(0), Some(0), serde_json::Value::Null),
+        (Some(0), Some(200_000), serde_json::Value::Null),
+        (None, Some(200_000), serde_json::Value::Null),
+        (Some(-1), Some(200_000), serde_json::Value::Null),
+        (
+            Some(50_000),
+            Some(0),
+            json!({"tokens": 50_000, "window_tokens": null}),
+        ),
+        (
+            Some(50_000),
+            Some(-1),
+            json!({"tokens": 50_000, "window_tokens": null}),
+        ),
+        (
+            Some(50_000),
+            None,
+            json!({"tokens": 50_000, "window_tokens": null}),
+        ),
+        (
+            Some(50_000),
+            Some(200_000),
+            json!({"tokens": 50_000, "window_tokens": 200_000}),
+        ),
+    ] {
+        sqlx::query(
+            "update runs set context_tokens=$2,context_window_tokens=$3 where input_command_id=$1",
+        )
+        .bind(cmd)
+        .bind(tokens)
+        .bind(window)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            f.get(&p).await["context"],
+            expected,
+            "tokens={tokens:?} window={window:?}"
+        );
+    }
+}
+
 async fn delegation_tree_lists_subagent_calls_with_state_name_model_and_task(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let e = f.execution().await;
@@ -881,6 +930,7 @@ async fn run_and_delegation_cases() {
     Snapshot::take(&pool).await;
     run_cases!(pool.clone(), before = restore;
         run_info_lists_usage_parts_and_overlap_note,
+        run_info_context_normalizes_zero_and_unknown_window,
         delegation_tree_lists_subagent_calls_with_state_name_model_and_task,
         delegation_names_the_subagent_not_the_launch_result,
         lane_pages_the_whole_subtree_newest_first_without_gaps,
