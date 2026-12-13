@@ -11,8 +11,8 @@ use canterlot_hub::{
     testkit::{self, Seed},
 };
 use canterlot_proto::worker::v1::{
-    CompactionState, CompactionStatus, JournalOpened, JournalRecord, JournalRecords, RecordBody,
-    SessionStuck, record_body::Body,
+    CompactionEvent, CompactionState, CompactionStatus, ContextProgress, JournalOpened,
+    JournalRecord, JournalRecords, RecordBody, SessionStuck, record_body::Body,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -155,6 +155,56 @@ impl Run {
         self.send(pool, fact).await;
     }
 
+    async fn progress(&mut self, pool: &PgPool, tokens: u64, window: u64) {
+        let fact = Body::ContextProgress(ContextProgress {
+            execution_id: self.execution.execution_id.to_string(),
+            generation: self.execution.generation as u64,
+            context_tokens: tokens,
+            context_window_tokens: window,
+        });
+        self.send(pool, fact).await;
+    }
+
+    async fn compaction(
+        &mut self,
+        pool: &PgPool,
+        started: bool,
+        ok: bool,
+        pre_tokens: u64,
+    ) -> Uuid {
+        let id = Uuid::now_v7();
+        let fact = Body::CompactionEvent(CompactionEvent {
+            id: id.to_string(),
+            execution_id: self.execution.execution_id.to_string(),
+            generation: self.execution.generation as u64,
+            started,
+            manual: true,
+            ok,
+            pre_tokens,
+        });
+        self.send(pool, fact).await;
+        id
+    }
+
+    async fn context(&self, pool: &PgPool) -> (Option<i64>, Option<i64>) {
+        sqlx::query_as("select context_tokens, context_window_tokens from executions where id = $1")
+            .bind(self.execution.execution_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn last_context_payload(&self, pool: &PgPool) -> serde_json::Value {
+        sqlx::query_scalar(
+            "select payload from events where kind = 'context_changed' \
+             and conversation_id = $1 order by scope_seq desc limit 1",
+        )
+        .bind(self.seed.conversation_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
     async fn pauses(&self, pool: &PgPool) -> Vec<PauseReason> {
         let row: (sqlx::types::Json<Vec<PauseReason>>,) =
             sqlx::query_as("select pause_reasons from queue_state where conversation_id = $1")
@@ -294,6 +344,41 @@ async fn failed_compaction_of_an_overflow_keeps_the_pause() {
         run.pauses(&pool).await,
         overflowed(Some(CompactionProgress::Failed))
     );
+}
+
+/// Новое измерение без окна: окно неизвестно, а не прежнее окно другой модели.
+#[tokio::test]
+async fn context_progress_without_window_drops_the_previous_window() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    run.progress(&pool, 180_000, 200_000).await;
+    assert_eq!(run.context(&pool).await, (Some(180_000), Some(200_000)));
+    run.progress(&pool, 50_000, 0).await;
+    assert_eq!(
+        run.context(&pool).await,
+        (Some(50_000), None),
+        "stored snapshot drops the stale window"
+    );
+    assert_eq!(
+        run.last_context_payload(&pool).await,
+        serde_json::json!({"tokens": 50_000, "window_tokens": null}),
+        "live event drops the stale window"
+    );
+    // Известная пара обновляет оба значения.
+    run.progress(&pool, 51_000, 300_000).await;
+    assert_eq!(run.context(&pool).await, (Some(51_000), Some(300_000)));
+    assert_eq!(
+        run.last_context_payload(&pool).await,
+        serde_json::json!({"tokens": 51_000, "window_tokens": 300_000})
+    );
+    // Неудачное сжатие само по себе расход не трогает.
+    run.compaction(&pool, false, false, 51_000).await;
+    assert_eq!(run.context(&pool).await, (Some(51_000), Some(300_000)));
+    // Удачное сжатие с нулевым пост-размером гасит токены.
+    run.compaction(&pool, false, true, 51_000).await;
+    run.progress(&pool, 0, 0).await;
+    assert_eq!(run.context(&pool).await.0, None);
+    assert!(run.last_context_payload(&pool).await["tokens"].is_null());
 }
 
 #[tokio::test]

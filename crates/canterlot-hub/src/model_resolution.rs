@@ -201,6 +201,15 @@ pub async fn observe(
     if let Some(last) = last.filter(|last| last != resolved) {
         record_change(conn, run, &last, resolved, correlation_id).await?;
     }
+    // Расход прежней конкретной модели чужому окну не принадлежит: гасится здесь же,
+    // в той же транзакции. Первое разрешение исполнения (`stored_resolved` пуст) и
+    // смена псевдонима при той же модели расход не трогают.
+    let switched = stored_resolved
+        .as_deref()
+        .is_some_and(|old| old != resolved);
+    if switched {
+        crate::compactions::invalidate_context(conn, run, correlation_id).await?;
+    }
     Ok(())
 }
 

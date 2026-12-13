@@ -60,12 +60,15 @@ pub(crate) async fn latest_context(
     .fetch_optional(&mut *conn)
     .await?;
     // Свежее исполнение без размера — это сжатие с неизвестным итогом: старое значение
-    // не возвращаем, иначе индикатор оживёт после перезагрузки.
+    // не возвращаем, иначе индикатор оживёт после перезагрузки. Ноль в легаси-строке —
+    // отсутствие измерения, а не расход; неположительное окно — неизвестное окно.
     Ok(row.and_then(|(tokens, window_tokens)| {
-        tokens.map(|tokens| ContextSnapshot {
-            tokens,
-            window_tokens,
-        })
+        tokens
+            .filter(|tokens| *tokens > 0)
+            .map(|tokens| ContextSnapshot {
+                tokens,
+                window_tokens: window_tokens.filter(|window| *window > 0),
+            })
     }))
 }
 
@@ -273,8 +276,11 @@ pub(crate) async fn close_open(
     Ok(())
 }
 
-/// Живой расход контекста: нулевой размер после сжатия гасит токены, окно при этом
-/// не трогаем (сжатие окно не меняет); нулевое окно в прогрессе оставляет прежнее.
+/// Живой расход контекста: измерение с токенами задаёт окно как есть — без окна оно
+/// неизвестно и прежнее окно другой модели не годится. Исключение одно: Claude живой
+/// прогресс окно не называет вовсе (0 во всех образцах), а настоящую пару даёт только
+/// итог хода, поэтому его образец без окна сохраняет окно этого же исполнения.
+/// Нулевой размер после сжатия гасит токены, окно при этом не трогаем.
 pub async fn apply_progress(
     conn: &mut PgConnection,
     run: &ExecutionRef,
@@ -282,15 +288,71 @@ pub async fn apply_progress(
     correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     execution_of(&fact.execution_id, run)?;
-    store_context(
+    let tokens = u64_to_tokens(fact.context_tokens)?;
+    let window = u64_to_tokens(fact.context_window_tokens)?;
+    let keep_window =
+        tokens.is_some() && window.is_none() && claude_keeps_window(conn, run).await?;
+    store_context(conn, run, tokens, window, keep_window, correlation_id).await?;
+    Ok(false)
+}
+
+/// Окно в строке исполнения всегда принадлежит её нынешней модели: доказанная смена
+/// модели гасит расход сразу в `model_resolution::observe`, поэтому сохранению здесь
+/// мешает только чужой харнесс. Историю по событиям не читаем: журнал прорежаем, а
+/// гашение нулевым образцом выглядело бы там старым окном.
+async fn claude_keeps_window(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+) -> Result<bool, sqlx::Error> {
+    let harness: Option<String> =
+        sqlx::query_scalar("select harness from conversations where id = $1")
+            .bind(run.conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(harness.as_deref() == Some("claude_code"))
+}
+
+/// Доказанная смена модели гасит расход прежней модели целиком. Известного расхода
+/// нет — события тоже нет: клиенту нечего показывать и нечего гасить.
+pub(crate) async fn invalidate_context(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let known: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+        "select context_tokens, context_window_tokens from executions where id = $1",
+    )
+    .bind(run.execution_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((tokens, window)) = known else {
+        return Ok(());
+    };
+    if tokens.is_none() && window.is_none() {
+        return Ok(());
+    }
+    sqlx::query(
+        "update executions set context_tokens = null, \
+         context_window_tokens = null, updated_at = now() where id = $1",
+    )
+    .bind(run.execution_id)
+    .execute(&mut *conn)
+    .await?;
+    events::append(
         conn,
-        run,
-        u64_to_tokens(fact.context_tokens)?,
-        u64_to_tokens(fact.context_window_tokens)?,
-        correlation_id,
+        NewEvent {
+            scope: Scope::Conversation {
+                id: run.conversation_id,
+            },
+            kind: "context_changed",
+            conversation_id: Some(run.conversation_id),
+            execution_id: Some(run.execution_id),
+            payload: serde_json::json!({"tokens": null, "window_tokens": null}),
+            correlation_id,
+        },
     )
     .await?;
-    Ok(false)
+    Ok(())
 }
 
 /// Итог хода — авторитетный расход: зеркалит `runs` в исполнение и сообщает ленте.
@@ -304,11 +366,13 @@ pub async fn note_turn_context(
     if fact.context_tokens == 0 {
         return Ok(true);
     }
+    // Итог хода окно задаёт как есть всегда: молчание здесь — неизвестное окно.
     store_context(
         conn,
         run,
         u64_to_tokens(fact.context_tokens)?,
         u64_to_tokens(fact.context_window_tokens)?,
+        false,
         correlation_id,
     )
     .await?;
@@ -329,17 +393,22 @@ async fn store_context(
     run: &ExecutionRef,
     tokens: Option<i64>,
     window: Option<i64>,
+    keep_window: bool,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // Гашение без токенов окно не трогает; образец с сохранением — тоже; иначе
+    // новое измерение окно задаёт целиком, включая неизвестное.
     let row: (Option<i64>, Option<i64>) = sqlx::query_as(
         "update executions set context_tokens = $2,
-         context_window_tokens = coalesce($3, context_window_tokens),
+         context_window_tokens = case when $2::bigint is null or $4
+           then coalesce($3, context_window_tokens) else $3 end,
          updated_at = now() where id = $1
          returning context_tokens, context_window_tokens",
     )
     .bind(run.execution_id)
     .bind(tokens)
     .bind(window)
+    .bind(keep_window)
     .fetch_one(&mut *conn)
     .await?;
     events::append(

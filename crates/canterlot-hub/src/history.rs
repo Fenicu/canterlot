@@ -857,11 +857,15 @@ pub async fn run_info(
         started_at: r.try_get("started_at")?,
         finished_at: r.try_get("finished_at")?,
         duration_ms: r.try_get("duration_ms")?,
+        // Легаси-ноль без измерения не показывает «0 из …»; пустое окно остаётся пустым.
         context: r
             .try_get::<Option<i64>, _>("context_tokens")?
+            .filter(|tokens| *tokens > 0)
             .map(|tokens| ContextInfo {
                 tokens,
-                window_tokens: r.get("context_window_tokens"),
+                window_tokens: r
+                    .get::<Option<i64>, _>("context_window_tokens")
+                    .filter(|window| *window > 0),
             }),
         usage,
         limit,
