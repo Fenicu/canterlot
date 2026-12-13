@@ -3104,7 +3104,7 @@ fn subagent_stream_and_stream_without_its_start_are_not_proven() {
     };
     let mut parsed = Vec::new();
     for event in [
-        json!({"type": "message_start", "message": {"model": "m", "id": "msg_child"}}),
+        main_message_start("msg_child"),
         json!({"type": "content_block_start", "index": 0,
             "content_block": {"type": "text", "text": ""}}),
         json!({"type": "content_block_delta", "index": 0,
@@ -3125,8 +3125,9 @@ fn compact_stream_and_reset_process_do_not_inherit_main_text() {
     let mut parser = Parser::new();
     parser
         .feed(&json!({"type": "system", "subtype": "status", "status": "compacting"}).to_string());
-    let mut parsed = parser.feed(&stream(
-        json!({"type": "message_start", "message": {"model": "m", "id": "msg_summary"}}),
+    let mut parsed = parser.feed(&stream_frame(
+        main_message_start("msg_summary"),
+        json!(null),
     ));
     parsed.extend(
         parser.feed(&stream(json!({"type": "content_block_start", "index": 0,
@@ -3136,9 +3137,7 @@ fn compact_stream_and_reset_process_do_not_inherit_main_text() {
 
     let mut parser = Parser::new();
     parser.set_input_command(command_id());
-    let mut parsed = parser.feed(&stream(
-        json!({"type": "message_start", "message": {"model": "m", "id": "msg_main"}}),
-    ));
+    let mut parsed = parser.feed(&stream_frame(main_message_start("msg_main"), json!(null)));
     parsed.extend(
         parser.feed(&stream(json!({"type": "content_block_start", "index": 0,
             "content_block": {"type": "text", "text": ""}}))),
@@ -3152,17 +3151,49 @@ fn compact_stream_and_reset_process_do_not_inherit_main_text() {
 
 #[test]
 fn message_stop_ends_the_proven_stream_binding() {
+    // Та же форма без остановки доказывается: негативный кадр ниже проверяет
+    // именно `message_stop`, а не отсутствие роли в синтетическом старте.
+    let mut baseline = Parser::new();
+    baseline.set_input_command(command_id());
+    let mut before = baseline.feed(&stream_frame(main_message_start("msg_main"), json!(null)));
+    before.extend(baseline.feed(&stream_frame(text_block_start(0), json!(null))));
+    assert_eq!(text_flags(&before), [true], "{before:?}");
+
     let mut parser = Parser::new();
     parser.set_input_command(command_id());
-    let mut parsed = parser.feed(&stream(
-        json!({"type": "message_start", "message": {"model": "m", "id": "msg_main"}}),
-    ));
+    let mut parsed = parser.feed(&stream_frame(main_message_start("msg_main"), json!(null)));
     parsed.extend(parser.feed(&stream(json!({"type": "message_stop"}))));
     parsed.extend(
         parser.feed(&stream(json!({"type": "content_block_start", "index": 0,
             "content_block": {"type": "text", "text": ""}}))),
     );
     assert_eq!(text_flags(&parsed), [false], "{parsed:?}");
+}
+
+#[test]
+fn roleless_main_stream_stays_untrusted_markdown() {
+    let mut parser = Parser::new();
+    let mut parsed = parser.feed(&stream_frame(
+        json!({"type": "message_start", "message": {"model": "m", "id": "msg_legacy"}}),
+        json!(null),
+    ));
+    parsed.extend(parser.feed(&stream_frame(text_block_start(0), json!(null))));
+    parsed.extend(parser.feed(&stream_frame(
+        text_block_delta(0, "Same answer."),
+        json!(null),
+    )));
+    parsed.extend(parser.feed(&stream_frame(
+        json!({"type": "content_block_stop", "index": 0}),
+        json!(null),
+    )));
+    assert_eq!(text_flags(&parsed), [false], "{parsed:?}");
+    assert!(
+        parsed.iter().any(|parsed| matches!(
+            parsed,
+            Parsed::Event(AdapterEvent::BlockFinal { text, .. }) if text == "Same answer."
+        )),
+        "{parsed:?}"
+    );
 }
 
 // Регрессии границ доверия: доказательство потока требует настоящего главного
