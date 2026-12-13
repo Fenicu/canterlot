@@ -472,7 +472,7 @@ pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
             if proof.endpoint != EndpointKind::Subscription {
                 return Err(Refusal::EndpointBasisMismatch);
             }
-            let Some(subscription) = crate::subscription_registry::by_id(*provider) else {
+            let Some(subscription) = crate::subscription_registry::by_id(provider) else {
                 return Err(Refusal::UnsupportedProvider);
             };
             if *provider != "codex" && *provider != "opencode" {
@@ -559,9 +559,7 @@ pub fn evaluate(input: &AdmissionInput<'_>) -> Result<Admission, Refusal> {
                 check_reading(reading, window, quota, input.settings, now, input.fresh_for)?;
             }
             Ok(Admission {
-                basis: AdmittedBasis::Subscription {
-                    provider: *provider,
-                },
+                basis: AdmittedBasis::Subscription { provider },
                 account: input.effective_account.to_owned(),
             })
         }
