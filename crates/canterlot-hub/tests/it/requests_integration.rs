@@ -2,7 +2,12 @@ use std::time::Duration;
 
 use canterlot_hub::{
     activity::{self, ActivityState, Evidence, Thresholds},
-    delivery::dispatch::{self, BlockReason, DispatchOutcome, GateInputs},
+    delivery::{
+        control::{ControlError, SendNowOutcome, request_send_now},
+        dispatch::{self, BlockReason, DispatchOutcome, GateInputs},
+        receipts::{InputReceipt, apply_input_receipt},
+        submit::{ContentBlock, SubmitInput, submit_input},
+    },
     events::StoredEvent,
     executions,
     history::{self, HistoryCursor, TimelineItem},
@@ -1590,6 +1595,139 @@ async fn unconfirmed_decision_keeps_awaiting_phase_until_worker_clears_it(pool: 
     );
 }
 
+/// Настоящий «Отправить сейчас» в идущий ход: пока опубликованная фаза —
+/// ожидание, гейт отказывает, хотя неподтверждённое решение запрос уже закрыло;
+/// после сброса фазы воркером (`unknown`) тот же ввод вливается.
+async fn send_now_after_unconfirmed_and_cleared_phase(pool: PgPool) {
+    let (seed, execution) = setup_running_execution(&pool).await;
+    sqlx::query("update conversations set harness = 'claude_code' where id = $1")
+        .bind(seed.conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let submit = |text: &str, key: Uuid| SubmitInput {
+        owner_id: seed.owner_id,
+        conversation_id: seed.conversation_id,
+        idempotency_key: key.to_string(),
+        content: vec![ContentBlock::Text { text: text.into() }],
+        received_at: Utc::now(),
+        correlation_id: Uuid::now_v7(),
+        origin: None,
+    };
+    let first = submit_input(&pool, submit("first", Uuid::now_v7()))
+        .await
+        .unwrap();
+    let second = submit_input(&pool, submit("second", Uuid::now_v7()))
+        .await
+        .unwrap();
+    let gate = GateInputs {
+        machine_available: true,
+        machine_reconciled: true,
+        session_capabilities: vec!["pilot_v1".into(), "send_now_v1".into()],
+    };
+    let dispatched = dispatch::dispatch_next(&pool, seed.conversation_id, gate, Uuid::now_v7())
+        .await
+        .unwrap();
+    assert!(
+        matches!(dispatched, DispatchOutcome::Dispatched { .. }),
+        "{dispatched:?}"
+    );
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::Accepted,
+    ] {
+        apply_input_receipt(&pool, first.command_id, 1, receipt, Uuid::now_v7())
+            .await
+            .unwrap();
+    }
+    let ingest = Ingest::new(pool.clone());
+    let journal = Uuid::now_v7();
+    let request =
+        open_native_request(&pool, &ingest, &seed, &execution, journal, 1, "toolu_sn").await;
+    let phase = |name: &str| {
+        record_body::Body::PhaseChanged(PhaseChanged {
+            execution_id: execution.execution_id.to_string(),
+            phase: name.into(),
+            ..Default::default()
+        })
+    };
+    let mut seq = 2;
+    sj(
+        &ingest,
+        &seed,
+        journal,
+        &mut seq,
+        vec![phase("awaiting_permission")],
+    )
+    .await;
+    let (winner, _) = decide(&pool, &seed, request, execution.generation).await;
+    sj(
+        &ingest,
+        &seed,
+        journal,
+        &mut seq,
+        vec![
+            record_body::Body::DecisionTransmissionStarted(DecisionTransmissionStarted {
+                request_id: "toolu_sn".into(),
+                decision_id: winner.to_string(),
+                machine_time_ms: 1,
+            }),
+            record_body::Body::DecisionUnconfirmed(
+                canterlot_proto::worker::v1::DecisionUnconfirmed {
+                    request_id: "toolu_sn".into(),
+                    decision_id: winner.to_string(),
+                    reason: "undetermined".into(),
+                },
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(request_state(&pool, request).await, "decision_unconfirmed");
+    assert_eq!(
+        execution_phase(&pool, execution.execution_id)
+            .await
+            .as_deref(),
+        Some("awaiting_permission")
+    );
+    let caps = vec!["send_now_v1".to_string()];
+    let refused = request_send_now(
+        &pool,
+        seed.owner_id,
+        seed.conversation_id,
+        second.input_id,
+        "sn-before-clear",
+        Uuid::now_v7(),
+        &caps,
+    )
+    .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ControlError::InvalidRequest {
+                reason: "request_open"
+            })
+        ),
+        "the stale awaiting phase refuses send-now before the worker clears it: {refused:?}"
+    );
+    sj(&ingest, &seed, journal, &mut seq, vec![phase("unknown")]).await;
+    let outcome = request_send_now(
+        &pool,
+        seed.owner_id,
+        seed.conversation_id,
+        second.input_id,
+        "sn-after-clear",
+        Uuid::now_v7(),
+        &caps,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, SendNowOutcome::Requested { .. }),
+        "send-now is accepted once the worker clears the phase: {outcome:?}"
+    );
+}
+
 async fn execution_phase(pool: &PgPool, execution_id: Uuid) -> Option<String> {
     sqlx::query_scalar::<_, Option<String>>("select phase from executions where id = $1")
         .bind(execution_id)
@@ -2138,6 +2276,7 @@ async fn decision_transmit_cases() {
         decision_facts_respect_request_state_and_winner,
         unconfirmed_decision_leaves_transmitting_and_late_proof_applies_it,
         unconfirmed_decision_keeps_awaiting_phase_until_worker_clears_it,
+        send_now_after_unconfirmed_and_cleared_phase,
         ended_execution_closes_its_requests_and_releases_the_queue,
     );
 }
