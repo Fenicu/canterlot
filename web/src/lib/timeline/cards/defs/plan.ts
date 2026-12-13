@@ -253,7 +253,9 @@ export const planList: CardLogic<PlanListData> = {
     if (data.error) return 'План: не прочитан';
     if (call.state === 'running' || !call.output) return 'План';
     const known = data.tasks.filter((task): task is PlanCardTask & { state: PlanTaskState } => task.state !== null);
-    if (known.length === 0) return 'План пуст';
+    // В `tasks` хаб отдаёт только открытые задачи; закрытые остаются в `hint`. Пустой список про это
+    // не говорит, что доска пуста, — а разбирать прозу подсказки карточка не станет.
+    if (known.length === 0) return data.tasks.length === 0 ? 'Нет открытых задач' : 'План пуст';
     return `План: ${planSummary(known)}`;
   }
 };

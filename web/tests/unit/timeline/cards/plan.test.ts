@@ -90,6 +90,17 @@ describe('plan_update', () => {
     expect(updateTail({ ...same.data, unchanged: false, to: null, edits: [] })).toBe('обновлена');
   });
 
+  it('a_partial_input_claims_only_the_edits_still_visible_in_it', () => {
+    // Вход оборван после заметки: находки из полного снимка ответа могли быть в задаче и раньше,
+    // поэтому правкой их не называем — карточка покажет их ниже как есть.
+    const sliced = '{"number":4,"note":"Длинная заметка';
+    const answer = hub({ status: 'updated', task: task(4, 'Документация API', 'waiting', { note: 'Длинная заметка целиком', findings: ['Прежняя находка'] }) });
+    const resolved = card<PlanUpdateData>(made('mcp__canterlot__plan_update', sliced, answer))!;
+    expect(resolved.data.edits).toEqual(['note']);
+    expect(resolved.data.findings).toEqual(['Прежняя находка']);
+    expect(resolved.line).toBe('#4 Документация API: заметка');
+  });
+
   it('keeps_the_revision_of_the_answer', () => {
     const answered = card<PlanUpdateData>(made('mcp__canterlot__plan_update', { number: 5, state: 'done' }, hub({ status: 'updated', task: task(5, 'Отчёты', 'done', { revision: 7 }) })))!;
     expect(answered.data.task?.revision).toBe(7);
@@ -115,8 +126,14 @@ describe('plan_list', () => {
     expect(resolved.link?.href).toBe(`/plan/${ME}`);
   });
 
+  it('no_open_tasks_is_not_an_empty_board_when_the_hint_carries_closed_tasks', () => {
+    // Хаб отдаёт в `tasks` только открытые; закрытые остаются одной строкой в `hint`.
+    expect(card<PlanListData>(made('mcp__canterlot__plan_list', {}, hub({ tasks: [], hint: '#1 [done] Задача 1' })))!.line).toBe('Нет открытых задач');
+    expect(card<PlanListData>(made('mcp__canterlot__plan_list', {}, hub({ tasks: [], hint: 'Your plan is empty. Add tasks with plan_add.' })))!.line).toBe('Нет открытых задач');
+  });
+
   it('empty_plan_and_plurals', () => {
-    expect(card<PlanListData>(made('mcp__canterlot__plan_list', {}, hub({ tasks: [], hint: 'Your plan is empty.' })))!.line).toBe('План пуст');
+    expect(card<PlanListData>(made('mcp__canterlot__plan_list', {}, hub({ tasks: [], hint: 'Your plan is empty.' })))!.line).toBe('Нет открытых задач');
     const waiting = [task(1, 'A', 'waiting'), task(2, 'B', 'waiting'), task(3, 'C', 'blocked')];
     expect(card<PlanListData>(made('mcp__canterlot__plan_list', {}, hub({ tasks: waiting })))!.line).toBe('План: 1 заблокирована · 2 ждут');
   });
@@ -220,5 +237,16 @@ describe('plan state before a call', () => {
     expect(planBefore(entries, started[0]!, 3)).toEqual({ title: 'Гейт', state: 'waiting' });
     const adopted = pair('mcp__canterlot__plan_adopt', { from_session_id: OLD }, hub({ moved: [{ from: 1, to: 3 }] }));
     expect(planBefore([...added, ...adopted, target].map(entry), target, 3)).toBeNull();
+  });
+
+  it('an_adopt_adding_fresh_numbers_keeps_the_own_old_numbers', () => {
+    // Перенос дописывает задачи со свежими номерами своей доски и свои старые номера не трогает:
+    // `from` — номер чужой доски, останавливать поиск по нему нельзя.
+    const own = pair('mcp__canterlot__plan_add', { tasks: [{ title: 'A' }] }, hub({ numbers: [1], tasks: [task(1, 'Своя задача', 'waiting')] }));
+    const adopted = pair('mcp__canterlot__plan_adopt', { from_session_id: OLD }, hub({ moved: [{ from: 1, to: 5 }] }));
+    const targetOwn = callBlock('mcp__canterlot__plan_update', { number: 1, state: 'blocked' });
+    const entries = [...own, ...adopted, targetOwn].map(entry);
+    expect(planBefore(entries, targetOwn, 1)).toEqual({ title: 'Своя задача', state: 'waiting' });
+    expect(planBefore(entries, targetOwn, 5)).toBeNull();
   });
 });
