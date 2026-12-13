@@ -136,6 +136,20 @@
 		min-width: 0;
 		font-size: var(--fs-sm);
 	}
+	/* В покое одна строка: у контейнерной ячейки нет собственной ширины, и колонка `auto`
+	   сжималась в ноль — остаток контекста становился кнопкой в 8 px. Резерв в две цели касания
+	   даёт «ост. 100%» целиком (порог подписи — 6.5 em, а `--target` к `--fs-sm` это ~3.7 em),
+	   а высота кнопки — уже `--target`. */
+	:global(.composer[data-compact-phone]) .cell {
+		min-width: calc(var(--target) * 2);
+	}
+	/* На очень узком окне (масштаб 125% от 360 px) «ост.» уже не влезает вместе с полем:
+	   ячейка уступает ширину полю и подпись честно показывает только процент. */
+	@media (max-width: 22rem) {
+		:global(.composer[data-compact-phone]) .cell {
+			min-width: calc(var(--target) * 1.25);
+		}
+	}
 	.ctx {
 		max-width: 100%;
 		display: inline-flex;

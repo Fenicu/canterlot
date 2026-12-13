@@ -134,6 +134,11 @@
   let focusedWithin = $state(false);
   let pressing = $state(false);
   let pointerActive = false;
+  // Фокус поля, полученный посреди нажатия: вид раскрываем лишь после отпускания,
+  // иначе перестройка уводит точку отпускания на другую кнопку и фокус теряется.
+  let pendingFocus = false;
+  let pressTimer = 0;
+  let pressSeq = 0;
   let later = $state(false);
   let snippetsOpen = $state(false);
   let SnippetsSheet = $state<Component<{ open: boolean; projectKey: string; text: string; onclose: () => void; oninsert: (body: string) => void }> | null>(null);
@@ -411,17 +416,16 @@
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
-    // Нажатие отпущено вне капсулы: страж фокуса отпускаем, но покой не складываем —
-    // клик ещё может идти к кнопке, и только он или отмена жеста снимают `pressing`.
-    const endPointer = () => {
-      pointerActive = false;
-    };
-    const cancelPointer = () => {
-      pointerActive = false;
+    // Отпускание и клик слушаем на окне: нажатие, отпущенное вне капсулы, клик всё равно
+    // донесёт до окна; а клик по кнопке обработается раньше этого слушателя всплытия —
+    // только после него `pressing` можно снимать, не сдвигая цель из-под пальца.
+    const endClick = () => {
+      window.clearTimeout(pressTimer);
       pressing = false;
     };
-    window.addEventListener('pointerup', endPointer);
-    window.addEventListener('pointercancel', cancelPointer);
+    window.addEventListener('pointerup', releasePointer);
+    window.addEventListener('pointercancel', cancelPointerPress);
+    window.addEventListener('click', endClick);
     // Снимок мог смениться, пока грузился черновик: применяем его один раз после старта.
     const serialAtStart = chat.draftSerial;
     void model.startDraft(chat.draft ?? null).then(() => {
@@ -434,8 +438,10 @@
       dictationView = null;
       stopReturned();
       document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('pointerup', endPointer);
-      window.removeEventListener('pointercancel', cancelPointer);
+      window.removeEventListener('pointerup', releasePointer);
+      window.removeEventListener('pointercancel', cancelPointerPress);
+      window.removeEventListener('click', endClick);
+      window.clearTimeout(pressTimer);
       window.removeEventListener('dragover', blockDrop);
       window.removeEventListener('drop', blockDrop);
       window.removeEventListener('dragend', endDrop);
@@ -731,39 +737,66 @@
    * Само нажатие покой не раскрывает: кнопки покоя остаются на месте до своего клика,
    * а касание поля раскрывает его по фокусу (поле в покое пустое, курсор не сдвигается).
    */
-  function capsulePointerDown(event: PointerEvent) {
+  function capsulePointerDown() {
     pointerActive = true;
-    if (!resting) pressing = true;
-    if (event.target === node) focusedWithin = true;
+    // Само нажатие вид не меняет: ни покоящему, ни развёрнутому. Раскрывает только настоящий
+    // фокус — и то после отпускания (см. capsuleFocusIn): перестройка под пальцем уводит
+    // точку отпускания на соседнюю кнопку, а в Chromium касание поля теряет фокус вовсе.
+    if (!resting) {
+      pressing = true;
+      pressSeq += 1;
+    }
   }
 
-  function capsulePointerUp() {
+  /**
+   * Отпускание нажатия. Запасной таймер здесь — только страховка, а не задержка:
+   * обычный путь отпускает `pressing` оконный клик после обработчика кнопки, отмена жеста —
+   * сразу; таймер в ноль срабатывает лишь когда клика не будет вовсе (отпущено вне окна,
+   * клик подавлен) и не даёт виду остаться развёрнутым навсегда. Номер нажатия не даёт
+   * старому таймеру снять защиту нового нажатия.
+   */
+  function releasePointer() {
     pointerActive = false;
-    // `pressing` снимает только клик (всплытие после обработчика кнопки) или отмена жеста:
-    // между pointerup и click перекомпоновка ещё способна увести цель.
+    if (pendingFocus) {
+      pendingFocus = false;
+      focusedWithin = true;
+    }
+    if (!pressing) return;
+    const seq = pressSeq;
+    window.clearTimeout(pressTimer);
+    pressTimer = window.setTimeout(() => {
+      if (pressSeq === seq) pressing = false;
+    }, 0);
   }
 
-  function capsulePointerCancel() {
+  function cancelPointerPress() {
     pointerActive = false;
+    // Отменённое нажатие фокусом не считается: раскрываем лишь если фокус успел случиться.
+    if (pendingFocus) {
+      pendingFocus = false;
+      focusedWithin = true;
+    }
     pressing = false;
-  }
-
-  function capsuleClick() {
-    pressing = false;
+    window.clearTimeout(pressTimer);
   }
 
   function capsuleFocusIn(event: FocusEvent) {
     // Фокус кнопки от самого нажатия не должен раскрывать покой под пальцем:
     // раскроют последствия клика (диктовка, заготовки), а фокус с клавиатуры — сразу.
     // Фокус скрытого входа файла тоже не раскрывает: отмена выбора не должна оставлять поле развёрнутым.
+    // Фокус поля посреди нажатия откладываем до отпускания (см. releasePointer).
     if (event.target === file) return;
-    if (pointerActive && event.target !== node) return;
+    if (pointerActive) {
+      if (event.target === node) pendingFocus = true;
+      return;
+    }
     focusedWithin = true;
   }
 
   function capsuleFocusOut(event: FocusEvent) {
     const next = event.relatedTarget;
     if (next instanceof Node && event.currentTarget instanceof Node && event.currentTarget.contains(next)) return;
+    pendingFocus = false;
     focusedWithin = false;
   }
 
@@ -796,16 +829,14 @@
     <p class="sr-only" id={reasonId}>{model.gate.ok ? '' : EMPTY_DRAFT_REASON}</p>
   {/if}
   <!-- Капсула не интерактивна: обработчики только не дают ей сложиться под нажатием до клика кнопки. -->
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="capsule"
     class:receiving
     class:dictating={dictationView}
     onpointerdown={capsulePointerDown}
-    onpointerup={capsulePointerUp}
-    onpointercancel={capsulePointerCancel}
-    onclick={capsuleClick}
+    onpointerup={releasePointer}
+    onpointercancel={cancelPointerPress}
   >
     {#if dictationView}
       <DictationPanel
@@ -1053,6 +1084,14 @@
   .composer[data-compact-phone] .goal,
   .composer[data-compact-phone] .steer { display: none; }
   .composer[data-compact-phone] .hint { display: none; }
+  /* Поле в покое пустое по определению покоя: подсказка идёт одной строкой и обрезается,
+     а высота фиксирована — `field-sizing: content` иначе рос бы от длинной подсказки. */
+  .composer[data-compact-phone] textarea {
+    field-sizing: fixed;
+    height: var(--target);
+    white-space: nowrap;
+    overflow: hidden;
+  }
   /* Раскрытые подробности контекста в покое встают второй строкой, а не теряются под строкой ввода. */
   .composer[data-compact-phone] .capsule:has(:global([data-details])) {
     grid-template-areas: 'attach input context mic send' 'details details details details details';

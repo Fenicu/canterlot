@@ -253,6 +253,89 @@ describe('composer/compactPhone', () => {
 		expect(resting(target)).toBe(true);
 	});
 
+	it('does_not_expand_mid_press_on_the_resting_field_and_focuses_on_release', () => {
+		const target = show();
+		const node = field(target);
+		node.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+		flushSync();
+		// Одно лишь нажатие не перестраивает капсулу: рефлоу до настоящего фокуса уводит клик.
+		expect(resting(target)).toBe(true);
+
+		node.focus();
+		flushSync();
+		expect(document.activeElement).toBe(node);
+		// Фокус получен во время нажатия: вид ещё не перестроен, палец всё ещё на поле.
+		expect(resting(target)).toBe(true);
+
+		node.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+		flushSync();
+		expect(resting(target)).toBe(false);
+		expect(document.activeElement).toBe(node);
+		expect(field(target)).toBe(node);
+	});
+
+	it('empty_focused_press_holds_the_layout_until_click_then_rests', async () => {
+		const target = show();
+		const node = field(target);
+		node.focus();
+		flushSync();
+		expect(resting(target)).toBe(false);
+
+		const send = button(target, 'Отправить') as HTMLButtonElement;
+		send.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+		node.blur();
+		await tick();
+		flushSync();
+		// Пустое поле без текста: один `pressing` держит вид до клика.
+		expect(resting(target)).toBe(false);
+
+		send.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+		send.click();
+		flushSync();
+		expect(model.calls).toEqual(['send']);
+		expect(resting(target)).toBe(true);
+	});
+
+	it('cancelled_press_rests_without_any_click', async () => {
+		const target = show();
+		const node = field(target);
+		node.focus();
+		flushSync();
+		const attach = button(target, 'Прикрепить файл') as HTMLButtonElement;
+		attach.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+		node.blur();
+		await tick();
+		flushSync();
+		expect(resting(target)).toBe(false);
+
+		window.dispatchEvent(new Event('pointercancel'));
+		flushSync();
+		expect(resting(target)).toBe(true);
+	});
+
+	it('release_outside_without_click_rests_via_the_fallback', async () => {
+		vi.useFakeTimers();
+		try {
+			const target = show();
+			const node = field(target);
+			node.focus();
+			flushSync();
+			const send = button(target, 'Отправить') as HTMLButtonElement;
+			send.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+			node.blur();
+			flushSync();
+			expect(resting(target)).toBe(false);
+
+			// Отпущено вне кнопки: клика по капсуле не будет вовсе, `pressing` обязан отпустить сам.
+			document.body.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+			vi.advanceTimersByTime(1);
+			flushSync();
+			expect(resting(target)).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('never_rests_on_desktop_layout_or_when_the_owner_opts_out', () => {
 		const desktop = show();
 		pane.mode = 'desktop';
