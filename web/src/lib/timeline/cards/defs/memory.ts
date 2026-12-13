@@ -267,7 +267,7 @@ export const CHANGE_WORD: Record<MemoryChange, string> = {
 export interface MemoryUpdateData {
   id: string;
   domain: string;
-  /** Как называть запись в строке: тема из прошлого чтения или поиска, новая тема, начало id. */
+  /** Как называть запись в строке: после успешной смены темы — новая, иначе тема из прошлого чтения или поиска, новая тема, начало id. */
   name: string;
   expectedVersion: number | null;
   newVersion: number | null;
@@ -296,10 +296,14 @@ export const memoryUpdate: CardLogic<MemoryUpdateData> = {
     if (has('valid_until')) changes.push('expiry');
     if (has('body')) changes.push('text');
     const subject = str(call.input.subject).trim();
+    // Ответ хаба темы не несёт: новая тема становится именем записи только после подтверждённой правки
+    // (`done` и тот же `id` в ответе). У отказа и незавершённого вызова запись ещё со старой темой.
+    const answerId = str(call.answer?.id);
+    const renamed = !refusal && subject !== '' && call.state === 'done' && (answerId === '' || answerId === id);
     return {
       id,
       domain: str(call.answer?.domain),
-      name: call.memorySubject(id) || subject || shortId(id),
+      name: renamed ? subject : call.memorySubject(id) || subject || shortId(id),
       expectedVersion: num(call.input.expected_version),
       newVersion: num(call.answer?.version),
       changes,

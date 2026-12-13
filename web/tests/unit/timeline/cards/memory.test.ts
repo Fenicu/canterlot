@@ -236,6 +236,23 @@ describe('memory_update', () => {
     expect(card<MemoryUpdateData>(cardCall(callBlock('canterlot_memory_update', { id: ID, expected_version: 4, body: 'x' }), resultBlock(hub(answer)), { root: false }))!.line).toBe(`Обновление записи: ${ID.slice(0, 8)}`);
   });
 
+  it('a_successful_rename_names_the_new_subject_not_the_known_old_one', () => {
+    // Реальный ответ хаба: темы в нём нет, новая тема — только во входе; после успеха она и есть имя записи.
+    const call = made('mcp__canterlot__memory_update', { id: ID, expected_version: 4, subject: 'Новая тема' }, hub(answer), { memorySubject: (id) => (id === ID ? 'Старая тема' : null) });
+    const resolved = card<MemoryUpdateData>(call)!;
+    expect(resolved.line).toBe('Обновила запись: Новая тема');
+    expect(resolved.link).toEqual({ text: 'Новая тема', href: `/settings?c=memory&entry=${ID}&domain=work` });
+    expect(resolved.data.name).toBe('Новая тема');
+  });
+
+  it('a_refused_rename_keeps_the_old_name_and_claims_no_success', () => {
+    const call = cardCall(callBlock('mcp__canterlot__memory_update', { id: ID, expected_version: 4, subject: 'Новая тема' }), resultBlock('version_conflict: The entry changed since you read it {"current_version":6}', { summary: 'error' }), { root: true, memorySubject: () => 'Старая тема' });
+    const resolved = card<MemoryUpdateData>(call)!;
+    expect(resolved.line).toBe('Отказ: запись уже изменили (версия 6)');
+    expect(resolved.data.name).toBe('Старая тема');
+    expect(resolved.link).toBeNull();
+  });
+
   it('falls_back_to_the_new_subject_then_to_the_short_id', () => {
     const named = card<MemoryUpdateData>(made('canterlot.memory_update', { id: ID, expected_version: 1, subject: 'Новая тема' }, hub({ ...answer, version: 2 })))!;
     expect(named.line).toBe('Обновила запись: Новая тема');
