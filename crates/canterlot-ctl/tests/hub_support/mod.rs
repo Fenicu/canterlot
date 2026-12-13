@@ -688,13 +688,23 @@ impl Fixture {
         &self,
         pred: impl Fn(&World, &Cmd) -> bool + Send + Sync + 'static,
     ) -> bool {
+        self.update_crashing_from(self.release(NEW), pred).await
+    }
+
+    /// То же обновление до заданного каталога выпуска: цель выше границы версий
+    /// проверяется там же, где и обычная.
+    pub async fn update_crashing_from(
+        &self,
+        dir: PathBuf,
+        pred: impl Fn(&World, &Cmd) -> bool + Send + Sync + 'static,
+    ) -> bool {
         let runner = Crash {
             inner: self.runner.clone(),
             world: self.world.clone(),
             pred: Arc::new(pred),
         };
         let layout = self.layout.clone();
-        let args = Self::args(self.release(NEW));
+        let args = Self::args(dir);
         let src = self.src();
         let task = tokio::spawn(async move {
             update_hub(&args, &layout, &runner, &src, &host())

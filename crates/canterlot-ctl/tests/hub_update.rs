@@ -613,3 +613,131 @@ async fn probe_failure_reason_includes_candidate_log_tail() {
         "the failed migration must be named: {text}"
     );
 }
+
+/// Явное хранилище доверия в прежнем compose перерисовка заменила бы публичными
+/// корнями молча. Отказ идёт до первой команды, до обслуживания и без правки файла.
+#[tokio::test]
+async fn an_explicit_trust_override_stops_the_public_roots_switch_before_any_change() {
+    let fx = Fixture::new();
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let old = fs::read_to_string(&compose).unwrap();
+    fs::write(
+        &compose,
+        with_hub_env(&old, "SSL_CERT_FILE", "/srv/private/roots.pem"),
+    )
+    .unwrap();
+    let dir = fx.release("1.76.0");
+
+    let err = fx.update_from(&dir).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("tls_trust_transition_conflict"), "{text}");
+    assert!(
+        !text.contains("/srv/private/roots.pem"),
+        "the override value leaked: {text}"
+    );
+    assert!(fx.events().is_empty(), "{:#?}", fx.events());
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(fx.world().hub.as_deref(), Some(OLD));
+    assert!(
+        fs::read_to_string(&compose)
+            .unwrap()
+            .contains("SSL_CERT_FILE")
+    );
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(
+        matches!(rec.result, Some(OpResult::FailedBeforeChange { .. })),
+        "{rec:#?}"
+    );
+}
+
+/// Цель старше 1.75.0 публичных корней не включает: поведение и рендер прежние.
+#[tokio::test]
+async fn a_legacy_target_does_not_switch_public_roots() {
+    let fx = Fixture::new();
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let old = fs::read_to_string(&compose).unwrap();
+    fs::write(
+        &compose,
+        with_hub_env(&old, "SSL_CERT_DIR", "/srv/private/certs"),
+    )
+    .unwrap();
+    let dir = fx.release("1.5.0");
+
+    let rec = finished(fx.update_from(&dir).await.unwrap());
+    assert_eq!(rec.result, Some(OpResult::Done), "{rec:#?}");
+    let text = fs::read_to_string(&compose).unwrap();
+    assert!(!text.contains("CANTERLOT_INSTALLER_TLS_ROOTS"), "{text}");
+}
+
+/// Правка доверия после подготовки не переживает перерисовку молча: кандидат не
+/// переписывает compose, а окно возвращает прежний выпуск и снимает обслуживание.
+#[tokio::test]
+async fn a_trust_edit_after_prepare_is_refused_before_the_candidate_rewrites_the_compose() {
+    let fx = Fixture::new();
+    let dir = fx.release("1.76.0");
+    let crashed = fx
+        .update_crashing_from(dir.clone(), |_, cmd| {
+            has(cmd, &["up", "-d", "--force-recreate", "--no-deps", "hub"])
+        })
+        .await;
+    assert!(
+        crashed,
+        "the update must stop before the fenced candidate starts"
+    );
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = fs::read_to_string(&compose).unwrap();
+    assert!(
+        text.contains("CANTERLOT_INSTALLER_TLS_ROOTS"),
+        "the candidate render is already written: {text}"
+    );
+    fs::write(
+        &compose,
+        with_hub_env(&text, "SSL_CERT_DIR", "/srv/private/certs"),
+    )
+    .unwrap();
+
+    let rec = finished(fx.update_from(&dir).await.unwrap());
+    let Some(OpResult::FailedBeforeChange { reason }) = &rec.result else {
+        panic!("expected a refusal before the change: {rec:#?}");
+    };
+    assert!(reason.contains("tls_trust_transition_conflict"), "{reason}");
+    assert_eq!(rec.traffic, Traffic::Admitted);
+    assert_eq!(fx.world().hub.as_deref(), Some(OLD));
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(
+        !fx.events()
+            .iter()
+            .any(|e| e.starts_with("up hub 1.76.0 fenced")),
+        "{:#?}",
+        fx.events()
+    );
+}
+
+/// Доказательства прежнего доверия нет — цель 1.75.0 не переключается на публичные
+/// корни вслепую: отказ называет недоступный файл, ничего не запускается.
+#[tokio::test]
+async fn a_missing_previous_compose_refuses_the_public_roots_switch() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    let dir = fx.release("1.76.0");
+
+    let err = fx.update_from(&dir).await.unwrap_err();
+    assert!(
+        err.to_string().contains("tls_trust_evidence_unavailable"),
+        "{err}"
+    );
+    assert!(fx.events().is_empty(), "{:#?}", fx.events());
+}
+
+/// Вписывает окружение в службу `hub` прежнего compose: так выглядит ручная правка
+/// доверия, которую перерисовка не должна потерять молча. Docker такой файл читать
+/// не будет: тест разбирает только установщик.
+fn with_hub_env(compose: &str, key: &str, value: &str) -> String {
+    let anchor = "  hub:\n";
+    let at = compose
+        .find(anchor)
+        .unwrap_or_else(|| panic!("no hub service in {compose}"))
+        + anchor.len();
+    let (head, tail) = compose.split_at(at);
+    format!("{head}    environment:\n      {key}: \"{value}\"\n{tail}")
+}

@@ -2151,6 +2151,57 @@ async fn a_truncated_rendered_hub_config_is_refused_before_commit() {
     assert_abort_still_works(&fx).await;
 }
 
+/// Прежний compose установщика с явным хранилищем доверия не переписывается молча:
+/// подготовка отказывает до первой записи, нативный хаб остаётся работать.
+#[tokio::test]
+async fn a_private_trust_override_in_a_previous_compose_refuses_prepare() {
+    let fx = Fixture::new();
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = "name: canterlot\nservices:\n  hub:\n    environment:\n      SSL_CERT_FILE: \"/srv/private/roots.pem\"\n";
+    write(&compose, text);
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let message = err.to_string();
+    assert!(
+        message.contains("tls_trust_transition_conflict"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("/srv/private/roots.pem"),
+        "the override value leaked: {message}"
+    );
+    assert_eq!(fs::read_to_string(&compose).unwrap(), text);
+    assert!(fx.world().native_hub);
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+}
+
+/// Правка доверия в подготовленном compose не входит в окно: `switch` отказывает до
+/// обслуживания и возвращает нативную установку.
+#[tokio::test]
+async fn a_private_trust_override_added_after_prepare_refuses_the_switch() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let text = fs::read_to_string(&compose).unwrap();
+    let anchor = "  hub:\n";
+    let at = text.find(anchor).unwrap() + anchor.len();
+    let (head, tail) = text.split_at(at);
+    fs::write(
+        &compose,
+        format!("{head}    environment:\n      SSL_CERT_DIR: \"/srv/private/certs\"\n{tail}"),
+    )
+    .unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    let message = err.to_string();
+    assert!(
+        message.contains("tls_trust_transition_conflict"),
+        "{message}"
+    );
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
 #[tokio::test]
 async fn an_altered_rendered_compose_mount_is_refused_before_fence() {
     let fx = Fixture::new();

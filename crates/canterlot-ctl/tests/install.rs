@@ -153,6 +153,8 @@ struct Fixture {
     runner: FakeRunner,
     probe_ready: Arc<AtomicBool>,
     identity: Arc<Mutex<String>>,
+    /// Версия, которую называет подделанный `probe` хаба.
+    hub_version: Arc<Mutex<String>>,
 }
 
 fn args() -> InstallArgs {
@@ -205,11 +207,13 @@ fn fixture() -> Fixture {
     let runner = FakeRunner::new();
     let probe_ready = Arc::new(AtomicBool::new(true));
     let identity = Arc::new(Mutex::new(identity_line(IDS[1])));
+    let hub_version = Arc::new(Mutex::new(VERSION.to_string()));
     let manifest = layout.manifest_dir().join("installation.toml");
     let home_text = home.display().to_string();
     {
         let probe_ready = probe_ready.clone();
         let identity = identity.clone();
+        let hub_version = hub_version.clone();
         runner.respond(move |cmd| {
             let input = stdin(cmd);
             match cmd.program.as_str() {
@@ -239,15 +243,16 @@ fn fixture() -> Fixture {
                     Some(Output::ok(""))
                 }
                 "docker" if has(cmd, &["probe"]) => {
+                    let version = hub_version.lock().unwrap().clone();
                     if probe_ready.load(Ordering::SeqCst) {
                         Some(Output::ok(format!(
-                            "{{\"ready\":true,\"version\":\"{VERSION}\",\"status\":{{}}}}\n"
+                            "{{\"ready\":true,\"version\":\"{version}\",\"status\":{{}}}}\n"
                         )))
                     } else {
                         Some(Output {
                             status: 1,
                             stdout: format!(
-                                "{{\"ready\":false,\"version\":\"{VERSION}\",\"status\":{{}}}}\n"
+                                "{{\"ready\":false,\"version\":\"{version}\",\"status\":{{}}}}\n"
                             )
                             .into_bytes(),
                             stderr: Vec::new(),
@@ -278,6 +283,7 @@ fn fixture() -> Fixture {
         runner,
         probe_ready,
         identity,
+        hub_version,
     }
 }
 
@@ -415,6 +421,31 @@ async fn install_from_dir_uses_no_network() {
     assert_eq!(rec.result, Some(OpResult::Done));
     // Каталог выпуска принадлежит пользователю: установка его не удаляет.
     assert!(release.path().join("SHA256SUMS").is_file());
+}
+
+/// Установка цели 1.75.0 и новее пишет маркер публичных корней одной службе `hub`;
+/// `hub-init` его не получает, иначе одноразовая инициализация искала бы чужие корни.
+#[tokio::test]
+async fn install_of_a_supported_target_marks_only_the_hub() {
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), "1.76.0");
+    let fx = fixture();
+    *fx.hub_version.lock().unwrap() = "1.76.0".into();
+    let mut args = args();
+    args.from_dir = Some(release.path().to_path_buf());
+    install(args, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap();
+
+    let compose = std::fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    let marker = "      CANTERLOT_INSTALLER_TLS_ROOTS: \"public-v1\"\n";
+    assert_eq!(compose.matches(marker).count(), 1, "{compose}");
+    let hub = compose.find("  hub:\n").unwrap();
+    let init = compose.find("  hub-init:\n").unwrap();
+    assert!(compose[hub..init].contains(marker), "{compose}");
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.target.unwrap().as_str(), "1.76.0");
+    assert_eq!(rec.result, Some(OpResult::Done));
 }
 
 #[tokio::test]
