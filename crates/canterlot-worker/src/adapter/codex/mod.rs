@@ -312,6 +312,25 @@ struct PendingTurn {
     settings: Option<SettingsChange>,
 }
 
+/// Забрать строку каталога из слота и отдать писателю одним вызовом.
+/// Слот пуст с момента забора: повторной отправки той же строки не будет
+/// ни при ошибке записи, ни при отмене ожидающего будущего (писатель
+/// буферизует строку до своего первого ожидания).
+async fn take_and_write<W, Fut>(
+    slot: &mut Option<Value>,
+    writer: &mut W,
+    write: impl FnOnce(&mut W, Value) -> Fut,
+) -> std::io::Result<bool>
+where
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    let Some(line) = slot.take() else {
+        return Ok(false);
+    };
+    write(writer, line).await?;
+    Ok(true)
+}
+
 /// Инструкции адаптера до перезапуска со сменой: к ним он возвращается, если ход
 /// после перезапуска отклонён.
 struct InstructionsSnapshot {
@@ -1619,54 +1638,44 @@ impl CodexAdapter {
     // Строка уходит в буфер процесса синхронно, до первой точки ожидания:
     // отмена посреди записи её не теряет и не рвёт (дописывается следующим вызовом).
     async fn flush_writes(&mut self) {
-        // Перепроверка непосредственно перед записью, на любом пути сброса:
-        // между поселением и проводом могли пройти ожидания других вызовов.
-        let sendable = self.catalog_outbound.is_some() && self.revalidate_catalog_outbound();
-        let catalog_line = if sendable {
-            self.catalog_outbound.clone()
-        } else {
-            None
-        };
-        #[derive(PartialEq)]
-        enum CatalogWrite {
-            Written,
-            Failed,
-            Skipped,
-        }
-        let outcome = {
+        // Фаза первая: прежний вывод процесса и ответы на запросы сервера.
+        // Ошибка здесь — немедленный выход: каталог в этом сбросе не трогаем.
+        {
             let Some(proc) = self.proc.as_mut() else {
                 return;
             };
             if proc.flush_out().await.is_err() {
                 return;
             }
-            let mut previous_failed = false;
             while let Some(line) = self.pending_writes.pop_front() {
                 if proc.write_message(&line).await.is_err() {
-                    // Предыдущий сбой провода: каталог в этом сбросе не трогаем.
-                    previous_failed = true;
-                    break;
+                    return;
                 }
             }
-            match catalog_line {
-                Some(line) if !previous_failed => {
-                    // Строка уже в `self` на время записи: отмена посреди
-                    // ожидания её не теряет и не дублирует.
-                    match proc.write_message(&line).await {
-                        Ok(()) => CatalogWrite::Written,
-                        Err(_) => CatalogWrite::Failed,
-                    }
-                }
-                _ => CatalogWrite::Skipped,
-            }
+        }
+        // Фаза вторая: перепроверка после ВСЕХ ожиданий первой фазы —
+        // ручка могла быть брошена, срок пройти, ход начаться за это время.
+        if self.catalog_outbound.is_none() || self.proc.is_none() {
+            return;
+        }
+        if !self.revalidate_catalog_outbound() {
+            return;
+        }
+        // Фаза третья: слот забирается один раз, и_owned строка уходит
+        // писателю без единого ожидания между забором и вызовом записи:
+        // запись буферизует строку до своего первого ожидания, поэтому
+        // отмена будущего после вызова дубля не даст, а слот уже пуст.
+        let Some(proc) = self.proc.as_mut() else {
+            return;
         };
-        match outcome {
-            CatalogWrite::Written => {
-                self.catalog_outbound = None;
-            }
+        let failed = take_and_write(&mut self.catalog_outbound, proc, |proc, line| {
+            proc.write_message(&line)
+        })
+        .await
+        .is_err();
+        if failed {
             // Не повторяем: строка могла быть предзаписана в очередь процесса.
-            CatalogWrite::Failed => self.fail_catalog_write(),
-            CatalogWrite::Skipped => {}
+            self.fail_catalog_write();
         }
     }
 
@@ -3529,5 +3538,112 @@ mod catalog_revalidate_tests {
         assert!(adapter.catalog_pending.is_none());
         let reply = handle.try_take().expect("busy refusal");
         assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+    }
+
+    #[tokio::test]
+    async fn drop_during_preceding_await_blocks_the_write() {
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
+        let (mut adapter, handle) = adapter_with_pending(deadline);
+        drop(handle);
+        tokio::task::yield_now().await;
+        assert!(!adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_none());
+        assert!(adapter.catalog_pending.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_during_preceding_await_blocks_the_write() {
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
+        let (mut adapter, handle) = adapter_with_pending(deadline);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(!adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_none());
+        assert!(adapter.catalog_pending.is_none());
+        drop(handle);
+    }
+
+    /// Писатель как настоящий процесс: буферизует строку синхронно, затем
+    /// ждёт провод навсегда (запись) или сразу отказывает (ошибка).
+    struct StallWriter {
+        buffered: Vec<Value>,
+    }
+
+    impl StallWriter {
+        async fn write_stall(&mut self, line: Value) -> std::io::Result<()> {
+            self.buffered.push(line);
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+
+        async fn write_ok(&mut self, line: Value) -> std::io::Result<()> {
+            self.buffered.push(line);
+            Ok(())
+        }
+
+        async fn write_err(&mut self, line: Value) -> std::io::Result<()> {
+            self.buffered.push(line);
+            Err(std::io::Error::other("synthetic write failure"))
+        }
+    }
+
+    struct NoopWaker;
+
+    impl std::task::Wake for NoopWaker {
+        fn wake(self: std::sync::Arc<Self>) {}
+    }
+
+    #[test]
+    fn cancelled_handoff_appends_exactly_once_and_leaves_the_slot_empty() {
+        use std::future::Future as _;
+        let mut slot = Some(json!({"id": 7, "method": "skills/list", "params": {}}));
+        let mut writer = StallWriter {
+            buffered: Vec::new(),
+        };
+        let mut handoff = Box::pin(take_and_write(&mut slot, &mut writer, |writer, line| {
+            writer.write_stall(line)
+        }));
+        let waker = std::task::Waker::from(std::sync::Arc::new(NoopWaker));
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(handoff.as_mut().poll(&mut context).is_pending());
+        drop(handoff);
+        assert_eq!(writer.buffered.len(), 1);
+        assert!(slot.is_none(), "slot is taken before the writer is called");
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_is_not_requeued() {
+        let mut slot = Some(json!({"id": 7, "method": "skills/list", "params": {}}));
+        let mut writer = StallWriter {
+            buffered: Vec::new(),
+        };
+        let result = take_and_write(&mut slot, &mut writer, |writer, line| {
+            writer.write_err(line)
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(slot.is_none());
+        assert_eq!(writer.buffered.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn successful_handoff_writes_once_and_takes_the_slot() {
+        let mut slot = Some(json!({"id": 7, "method": "skills/list", "params": {}}));
+        let mut writer = StallWriter {
+            buffered: Vec::new(),
+        };
+        let written = take_and_write(&mut slot, &mut writer, |writer, line| writer.write_ok(line))
+            .await
+            .expect("written");
+        assert!(written);
+        assert!(slot.is_none());
+        assert_eq!(writer.buffered.len(), 1);
+        let mut empty: Option<Value> = None;
+        let written = take_and_write(&mut empty, &mut writer, |writer, line| {
+            writer.write_ok(line)
+        })
+        .await
+        .expect("no line");
+        assert!(!written);
+        assert_eq!(writer.buffered.len(), 1);
     }
 }
