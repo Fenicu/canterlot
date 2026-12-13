@@ -1065,6 +1065,13 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         ),
         case(
             Method::PUT,
+            "/api/v1/suggestion-consent/{harness}",
+            "/api/v1/suggestion-consent/pi".into(),
+            Some(json!({"enabled":false,"expected_revision":0})),
+            Some(json!({"enabled":true,"expected_revision":0,"notice_version":1})),
+        ),
+        case(
+            Method::PUT,
             "/api/v1/continuation-settings",
             "/api/v1/continuation-settings".into(),
             Some(json!({"enabled":false})),

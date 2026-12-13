@@ -80,6 +80,7 @@ pub mod signin_passkeys;
 pub mod signin_qr;
 pub mod snapshot;
 pub mod spawn_queue;
+pub mod suggestion_consent;
 pub mod updates;
 pub mod ws;
 
@@ -303,6 +304,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(message_snippets::routes())
         .merge(session_tools::routes())
         .merge(spawn_queue::routes())
+        .merge(suggestion_consent::routes())
         .merge(limit_settings::routes())
         .merge(limit_display::routes())
         .merge(provider_billing::routes())

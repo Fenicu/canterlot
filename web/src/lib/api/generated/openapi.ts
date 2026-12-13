@@ -2887,6 +2887,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/suggestion-consent/{harness}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_suggestion_consent__harness_"];
+        put: operations["put__api_v1_suggestion_consent__harness_"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/updates": {
         parameters: {
             query?: never;
@@ -7429,6 +7445,41 @@ export interface components {
         };
         SubscriptionList: {
             subscriptions: components["schemas"]["Subscription"][];
+        };
+        /** @description Закрытая форма изменения: неизвестные поля и приведение типов отклоняются. */
+        SuggestionConsentBody: {
+            enabled: boolean;
+            /**
+             * Format: int64
+             * @description Ревизия, которую видел владелец; 0 — строки ещё нет.
+             */
+            expected_revision: number;
+            /**
+             * Format: int32
+             * @description Подтверждение предупреждения о цене и полном контексте; обязательно при включении.
+             */
+            notice_version?: number | null;
+        };
+        /** @description Ответ несёт только явные метаданные согласия: ни текста, ни данных владельца. */
+        SuggestionConsentView: {
+            enabled: boolean;
+            /** @description `pi`, `codex` или `opencode`. */
+            harness: string;
+            /**
+             * Format: int32
+             * @description Принятая версия предупреждения; `null`, пока подсказки ни разу не включали.
+             */
+            notice_version?: number | null;
+            /**
+             * Format: int32
+             * @description Действующая версия предупреждения, которую принимают перед включением.
+             */
+            required_notice_version: number;
+            /**
+             * Format: int64
+             * @description 0 — строки ещё нет.
+             */
+            revision: number;
         };
         /** @enum {string} */
         TargetKind: "input" | "block";
@@ -18283,6 +18334,82 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SubscriptionList"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_suggestion_consent__harness_: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                harness: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Согласие владельца на подсказки для харнесса; строки нет — выключено с ревизией 0 */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuggestionConsentView"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_suggestion_consent__harness_: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                harness: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SuggestionConsentBody"];
+            };
+        };
+        responses: {
+            /** @description Согласие сохранено; запрос к модели этим не разрешается */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuggestionConsentView"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
