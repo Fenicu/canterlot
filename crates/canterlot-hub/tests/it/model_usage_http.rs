@@ -14,7 +14,6 @@ use uuid::Uuid;
 
 struct App {
     owner: Uuid,
-    pool: PgPool,
     router: axum::Router,
     client: TestClient,
     _dir: tempfile::TempDir,
@@ -29,7 +28,6 @@ impl App {
         let client = TestClient::in_process(router.clone()).as_owner();
         Self {
             owner,
-            pool: pool.clone(),
             router,
             client,
             _dir: dir,
