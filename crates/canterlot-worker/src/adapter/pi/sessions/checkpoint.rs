@@ -11,12 +11,22 @@
 //! первого ввода. Этот модуль файловых операций, RPC и рекламы возможностей не делает.
 //!
 //! Отказ без доказательства: неверная версия заголовка, сжатие и прочие типы
-//! записей, не текстовые блоки (инструменты, карты, размышления), незавершённые
-//! пары пользователь/ассистент, несколько цепочек, разрыв родительских связей,
-//! чужой лист, неоднозначный курсор. Разрешённые доброкачественные записи — только
-//! `model_change` и `thinking_level_change` с их полями, плюс системное сообщение
-//! строго до первого ввода; прочие поля метаданных ассистента не проверяются,
-//! но `stopReason` обязан быть чистым завершением.
+//! записей, не текстовые блоки (инструменты, карты, размышления), пустой текст
+//! пользователя или ассистента, незавершённые пары пользователь/ассистент,
+//! несколько цепочек, разрыв родительских связей, чужой лист, неоднозначный
+//! курсор. Разрешённые доброкачественные записи — только `model_change` и
+//! `thinking_level_change` с их полями, плюс системное сообщение строго до
+//! первого ввода; прочие поля метаданных ассистента не проверяются, но
+//! `stopReason: "stop"` обязателен явно, а `errorMessage` допустим только
+//! отсутствующим, null или пустой строкой.
+//!
+//! Пределы применяются до разбора лишнего: число строк считается по переводам
+//! строк до десериализации, строки разбираются по одной, идентификаторы
+//! ограничены 128 байтами без управляющих символов и пробелов. Курсор покоя
+//! обязан стоять вне открытой пары; метаданные преамбулы допустимы.
+//! [`derive_prefix_before`] выводит исторический срез (поздний суффикс допустим),
+//! а [`resolve_anchor_at_settle`] дополнительно требует ровно одного
+//! пользователя после курсора до доказанного листа.
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -29,6 +39,8 @@ pub const MAX_CHECKPOINT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CHECKPOINT_ENTRIES: usize = 4096;
 /// Единственная поддерживаемая версия заголовка Pi 1.10.0.
 pub const SUPPORTED_HEADER_VERSION: u64 = 3;
+/// Предел идентификатора: Pi пишет короткие hex id и UUID сессии.
+const MAX_ID_BYTES: usize = 128;
 
 /// SHA-256 точного текста пользовательского ввода: конкатенация текстовых блоков.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +49,14 @@ pub struct UserInputFingerprint(pub [u8; 32]);
 /// Отпечаток именно переданного текста; сверка идёт по записи якоря, не поиском по тексту.
 pub fn user_input_fingerprint(text: &str) -> UserInputFingerprint {
     UserInputFingerprint(digest_of(text.as_bytes()))
+}
+
+fn valid_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_ID_BYTES
+        && text
+            .chars()
+            .all(|ch| !ch.is_control() && !ch.is_whitespace())
 }
 
 fn digest_of(bytes: &[u8]) -> [u8; 32] {
@@ -269,6 +289,9 @@ fn check_header(
         return Err(CheckpointError::UnsupportedHeaderVersion);
     }
     let session_id = non_empty_str(map, "id", CheckpointError::BadHeader)?;
+    if !valid_id(session_id) {
+        return Err(CheckpointError::BadHeader);
+    }
     if session_id != expected.session_id {
         return Err(CheckpointError::SessionMismatch);
     }
@@ -309,6 +332,9 @@ fn message_kind(entry: &Map<String, Value>) -> Result<EntryKind, CheckpointError
                 CheckpointError::MalformedLine,
             )?;
             let text = text_of_content(content, true)?;
+            if role == "user" && text.trim().is_empty() {
+                return Err(CheckpointError::BlankMessageText);
+            }
             Ok(if role == "user" {
                 EntryKind::User(UserInputFingerprint(digest_of(text.as_bytes())))
             } else {
@@ -321,19 +347,18 @@ fn message_kind(entry: &Map<String, Value>) -> Result<EntryKind, CheckpointError
                     return Err(CheckpointError::NotTextOnly);
                 }
             }
-            text_of_content(content, false)?;
-            if message
-                .get("stopReason")
-                .is_some_and(|stop| stop.as_str() != Some("stop"))
-            {
+            let text = text_of_content(content, false)?;
+            if text.trim().is_empty() {
+                return Err(CheckpointError::BlankMessageText);
+            }
+            // Pi 1.10.0 всегда пишет stopReason: явный "stop" обязателен.
+            if message.get("stopReason").and_then(Value::as_str) != Some("stop") {
                 return Err(CheckpointError::AssistantNotStopped);
             }
-            if message
-                .get("errorMessage")
-                .and_then(Value::as_str)
-                .is_some_and(|error| !error.is_empty())
-            {
-                return Err(CheckpointError::AssistantNotStopped);
+            match message.get("errorMessage") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(error)) if error.is_empty() => {}
+                Some(_) => return Err(CheckpointError::AssistantNotStopped),
             }
             Ok(EntryKind::Assistant)
         }
@@ -355,40 +380,54 @@ fn parse_snapshot(
     if !text.ends_with('\n') {
         return Err(CheckpointError::MalformedLine);
     }
-    let mut values: Vec<Value> = Vec::new();
-    let mut starts: Vec<usize> = Vec::new();
+    // Предел записей проверяем подсчётом переводов строк до разбора:
+    // жадный журнал не должен превращаться в огромный массив объектов.
+    let line_count = text
+        .as_bytes()
+        .iter()
+        .filter(|byte| **byte == b'\n')
+        .count();
+    if line_count - 1 > MAX_CHECKPOINT_ENTRIES {
+        return Err(CheckpointError::TooManyEntries);
+    }
+
+    // Строки разбираем по одной и сразу сворачиваем в запись: сырые значения не копим.
+    let mut session_cwd: Option<(String, String)> = None;
+    let mut entries: Vec<ParsedEntry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut offset = 0usize;
     for chunk in text.split_inclusive('\n') {
+        let start = offset;
+        offset += chunk.len();
         let line = chunk.strip_suffix('\n').unwrap_or(chunk);
         let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             return Err(CheckpointError::MalformedLine);
         }
-        let value: Value =
-            serde_json::from_str(line).map_err(|_| CheckpointError::MalformedLine)?;
-        if !value.is_object() {
-            return Err(CheckpointError::MalformedLine);
+        if session_cwd.is_none() {
+            let value: Value =
+                serde_json::from_str(line).map_err(|_| CheckpointError::MalformedLine)?;
+            if !value.is_object() {
+                return Err(CheckpointError::MalformedLine);
+            }
+            session_cwd = Some(check_header(&value, expected)?);
+            continue;
         }
-        values.push(value);
-        starts.push(offset);
-        offset += chunk.len();
-    }
-    let (session_id, cwd) = check_header(&values[0], expected)?;
-    let raw_entries = &values[1..];
-    if raw_entries.len() > MAX_CHECKPOINT_ENTRIES {
-        return Err(CheckpointError::TooManyEntries);
-    }
-
-    let mut entries: Vec<ParsedEntry> = Vec::with_capacity(raw_entries.len());
-    let mut seen: HashSet<String> = HashSet::with_capacity(raw_entries.len());
-    for (index, raw) in raw_entries.iter().enumerate() {
-        let map = object_of(raw)?;
+        if entries.len() >= MAX_CHECKPOINT_ENTRIES {
+            return Err(CheckpointError::TooManyEntries);
+        }
+        let raw: Value = serde_json::from_str(line).map_err(|_| CheckpointError::MalformedLine)?;
+        let map = object_of(&raw)?;
         let entry_type = map
             .get("type")
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
             .ok_or(CheckpointError::MalformedLine)?;
-        let id = non_empty_str(map, "id", CheckpointError::MissingEntryId)?.to_owned();
+        let id_text = non_empty_str(map, "id", CheckpointError::MissingEntryId)?;
+        if !valid_id(id_text) {
+            return Err(CheckpointError::MalformedLine);
+        }
+        let id = id_text.to_owned();
         non_empty_str(map, "timestamp", CheckpointError::MalformedLine)?;
         if !map.contains_key("parentId") {
             return Err(CheckpointError::MalformedLine);
@@ -430,12 +469,13 @@ fn parse_snapshot(
             _ => return Err(CheckpointError::UnsupportedEntryType),
         };
         entries.push(ParsedEntry {
-            start: starts[index + 1],
+            start,
             id,
             parent_id,
             kind,
         });
     }
+    let (session_id, cwd) = session_cwd.ok_or(CheckpointError::MalformedLine)?;
 
     if entries.is_empty() {
         return Err(CheckpointError::IncompletePair);
@@ -508,11 +548,22 @@ pub fn validate_settled_snapshot(
 }
 
 /// Вывести исключающий префикс до якоря из проверенного снимка.
+/// Исторический срез: завершённый суффикс после якоря на результат не влияет.
 pub fn derive_prefix_before(
     bytes: &[u8],
     expected: &SnapshotExpectation<'_>,
     cursor: AppendCursor<'_>,
     anchor: &UserAnchor<'_>,
+) -> Result<PrefixCut, CheckpointError> {
+    derive_cut(bytes, expected, cursor, anchor, false)
+}
+
+fn derive_cut(
+    bytes: &[u8],
+    expected: &SnapshotExpectation<'_>,
+    cursor: AppendCursor<'_>,
+    anchor: &UserAnchor<'_>,
+    at_settle: bool,
 ) -> Result<PrefixCut, CheckpointError> {
     let parsed = parse_snapshot(bytes, expected)?;
     let anchor_index = parsed
@@ -531,7 +582,7 @@ pub fn derive_prefix_before(
     if fingerprint != anchor.fingerprint {
         return Err(CheckpointError::AnchorFingerprintMismatch);
     }
-    match cursor {
+    let cursor_index = match cursor {
         AppendCursor::FirstInput => {
             let has_earlier_user = parsed.entries[..anchor_index]
                 .iter()
@@ -539,6 +590,7 @@ pub fn derive_prefix_before(
             if has_earlier_user {
                 return Err(CheckpointError::DoubleCandidateAfterCursor);
             }
+            None
         }
         AppendCursor::After(cursor_id) => {
             let cursor_index = parsed
@@ -549,12 +601,43 @@ pub fn derive_prefix_before(
             if cursor_index >= anchor_index {
                 return Err(CheckpointError::CursorAfterAnchor);
             }
+            // Курсор покоя не может стоять внутри открытой пары: доброкачественные
+            // записи преамбулы допустимы, а между пользователем и ассистентом — нет.
+            let mut pair_open = false;
+            for entry in &parsed.entries[..=cursor_index] {
+                match entry.kind {
+                    EntryKind::User(_) => pair_open = true,
+                    EntryKind::Assistant => pair_open = false,
+                    EntryKind::Benign | EntryKind::System => {}
+                }
+            }
+            if pair_open {
+                return Err(CheckpointError::CursorInsideOpenPair);
+            }
             let has_other_user = parsed.entries[cursor_index + 1..anchor_index]
                 .iter()
                 .any(|entry| matches!(entry.kind, EntryKind::User(_)));
             if has_other_user {
                 return Err(CheckpointError::DoubleCandidateAfterCursor);
             }
+            Some(cursor_index)
+        }
+    };
+    if at_settle {
+        // В момент покоя якорь — единственный пользователь после курсора до листа.
+        let users_after_cursor = match cursor_index {
+            None => parsed
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry.kind, EntryKind::User(_)))
+                .count(),
+            Some(index) => parsed.entries[index + 1..]
+                .iter()
+                .filter(|entry| matches!(entry.kind, EntryKind::User(_)))
+                .count(),
+        };
+        if users_after_cursor != 1 {
+            return Err(CheckpointError::DoubleCandidateAfterCursor);
         }
     }
 
@@ -582,12 +665,12 @@ pub fn derive_prefix_before(
 /// ровно один пользователь, и это якорь. Исторический срез с поздним суффиксом
 /// остаётся у [`derive_prefix_before`].
 pub fn resolve_anchor_at_settle(
-    _bytes: &[u8],
-    _expected: &SnapshotExpectation<'_>,
-    _cursor: AppendCursor<'_>,
-    _anchor: &UserAnchor<'_>,
+    bytes: &[u8],
+    expected: &SnapshotExpectation<'_>,
+    cursor: AppendCursor<'_>,
+    anchor: &UserAnchor<'_>,
 ) -> Result<PrefixCut, CheckpointError> {
-    Err(CheckpointError::CutMismatch)
+    derive_cut(bytes, expected, cursor, anchor, true)
 }
 
 /// Издатель повторно проверяет снимок этими байтами сразу перед публикацией и запуском.
