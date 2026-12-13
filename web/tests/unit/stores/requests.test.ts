@@ -409,6 +409,125 @@ describe('RequestsModel', () => {
     expect(item.winnerDecision).toEqual(winningDecision);
   });
 
+  it('late_decision_conflict_after_request_closed_applied_does_not_roll_back_or_lose_the_winner', async () => {
+    const db = await openDb('owner-1');
+    const env = new TestEnv();
+    const winningDecision: DecisionBody = { kind: 'permission', behavior: 'deny', message: 'Blocked by another operator' };
+    let rejectSend: ((err: unknown) => void) | null = null;
+    const send = vi.fn().mockImplementation(() => new Promise((_resolve, reject) => { rejectSend = reject; }));
+    const journal = new OpJournal(db, send, env);
+    const model = new RequestsModel('conv-1');
+    model.items.set('req-late-applied', { id: 'req-late-applied', conversationId: 'conv-1', kind: 'permission', state: 'open', payload: { command: 'reboot' } });
+
+    const submit = model.submitDecision('req-late-applied', { kind: 'permission', behavior: 'allow' }, journal);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(model.items.get('req-late-applied')!.state).toBe('sending');
+
+    // Хаб закрыл запрос по WS, пока HTTP-ответ ещё в пути, — это авторитетный итог.
+    model.applyClosed({ kind: 'request_closed', payload: { request_id: 'req-late-applied', reason: 'applied' } } as unknown as HubEvent);
+    expect(model.items.get('req-late-applied')!.state).toBe('applied');
+
+    rejectSend!(new ApiError(409, 'decision_conflict' as ErrorCode, 'Conflict: already decided', 'domain' as ErrorScope, 'never', 'c-late', { winner_decision: winningDecision } as unknown as ErrorDetails));
+    await expect(submit).resolves.toBeUndefined();
+
+    const item = model.items.get('req-late-applied')!;
+    expect(item.state).toBe('applied');
+    expect(item.closedReason).toBe('applied');
+    expect(item.winnerDecision).toEqual(winningDecision);
+    expect(item.error).toBeUndefined();
+    expect(item.retry).toBeUndefined();
+    expect(item.opKey).toBeUndefined();
+  });
+
+  it('late_decision_conflict_after_unconfirmed_keeps_state_until_a_later_close_applies_it', async () => {
+    const db = await openDb('owner-1');
+    const env = new TestEnv();
+    let rejectSend: ((err: unknown) => void) | null = null;
+    const send = vi.fn().mockImplementation(() => new Promise((_resolve, reject) => { rejectSend = reject; }));
+    const journal = new OpJournal(db, send, env);
+    const model = new RequestsModel('conv-1');
+    model.items.set('req-late-unconfirmed', { id: 'req-late-unconfirmed', conversationId: 'conv-1', kind: 'permission', state: 'open', payload: {} });
+
+    const submit = model.submitDecision('req-late-unconfirmed', { kind: 'permission', behavior: 'allow' }, journal);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    model.applyClosed({ kind: 'request_closed', payload: { request_id: 'req-late-unconfirmed', reason: 'unconfirmed' } } as unknown as HubEvent);
+    expect(model.items.get('req-late-unconfirmed')!.state).toBe('unconfirmed');
+
+    rejectSend!(new ApiError(409, 'decision_conflict' as ErrorCode, 'Conflict: already decided', 'domain' as ErrorScope, 'never', 'c-late-2'));
+    await submit;
+
+    const item = model.items.get('req-late-unconfirmed')!;
+    expect(item.state).toBe('unconfirmed');
+    expect(item.closedReason).toBe('unconfirmed');
+    expect(item.retry).toBeUndefined();
+    expect(item.opKey).toBeUndefined();
+
+    // Позднее доказательство по WS по-прежнему переводит unconfirmed в applied.
+    model.applyClosed({ kind: 'request_closed', payload: { request_id: 'req-late-unconfirmed', reason: 'applied' } } as unknown as HubEvent);
+    expect(item.state).toBe('applied');
+    expect(item.closedReason).toBe('applied');
+  });
+
+  it('late_request_not_open_after_request_closed_does_not_clobber_not_applied', async () => {
+    const db = await openDb('owner-1');
+    const env = new TestEnv();
+    let rejectSend: ((err: unknown) => void) | null = null;
+    const send = vi.fn().mockImplementation(() => new Promise((_resolve, reject) => { rejectSend = reject; }));
+    const journal = new OpJournal(db, send, env);
+    const model = new RequestsModel('conv-1');
+    model.items.set('req-late-not-open', { id: 'req-late-not-open', conversationId: 'conv-1', kind: 'permission', state: 'open', payload: {} });
+
+    const submit = model.submitDecision('req-late-not-open', { kind: 'permission', behavior: 'allow' }, journal);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    model.applyClosed({ kind: 'request_closed', payload: { request_id: 'req-late-not-open', reason: 'not_applied' } } as unknown as HubEvent);
+    expect(model.items.get('req-late-not-open')!.state).toBe('not_applied');
+
+    rejectSend!(new ApiError(409, 'request_not_open' as ErrorCode, 'Request is not open', 'domain' as ErrorScope, 'never', 'c-late-3', { reason: 'expired' } as unknown as ErrorDetails));
+    await expect(submit).resolves.toBeUndefined();
+
+    const item = model.items.get('req-late-not-open')!;
+    expect(item.state).toBe('not_applied');
+    expect(item.closedReason).toBe('not_applied');
+    expect(item.error).toBeUndefined();
+    expect(item.retry).toBeUndefined();
+    expect(item.opKey).toBeUndefined();
+  });
+
+  it('late_journal_progress_after_request_closed_does_not_restore_retry', async () => {
+    const db = await openDb('owner-1');
+    const env = new TestEnv();
+    let attempts = 0;
+    let rejectFirst: ((err: unknown) => void) | null = null;
+    const send = vi.fn().mockImplementation(() => {
+      attempts += 1;
+      if (attempts === 1) return new Promise((_resolve, reject) => { rejectFirst = reject; });
+      return Promise.resolve({ state: 'decision_saved', decision: { kind: 'permission', behavior: 'allow' } });
+    });
+    const journal = new OpJournal(db, send, env);
+    const model = new RequestsModel('conv-1');
+    model.items.set('req-late-progress', { id: 'req-late-progress', conversationId: 'conv-1', kind: 'permission', state: 'open', payload: {} });
+
+    const submit = model.submitDecision('req-late-progress', { kind: 'permission', behavior: 'allow' }, journal);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    model.applyClosed({ kind: 'request_closed', payload: { request_id: 'req-late-progress', reason: 'applied' } } as unknown as HubEvent);
+    const item = model.items.get('req-late-progress')!;
+    expect(item.state).toBe('applied');
+    expect(item.opKey).toBeUndefined();
+
+    // Повторяемая неудача первой попытки зовёт progress уже после закрытия.
+    rejectFirst!(new NetworkError('Connection failed'));
+    await vi.waitFor(() => expect(env.scheduled).toHaveLength(1));
+    expect(item.state).toBe('applied');
+    expect(item.retry).toBeUndefined();
+    expect(item.opKey).toBeUndefined();
+
+    await env.advance(1100);
+    await submit;
+    expect(item.state).toBe('applied');
+    expect(item.retry).toBeUndefined();
+    expect(item.opKey).toBeUndefined();
+  });
+
   it('decision_invalid_422_returns_the_card_to_open_with_an_error_and_allows_retry', async () => {
     const db = await openDb('owner-1');
     const env = new TestEnv();
