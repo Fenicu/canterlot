@@ -13,6 +13,7 @@
   import type { ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
   import type { TimelineSource } from '#lib/stores/timeline.js';
   import AnswerCard from '#lib/timeline/AnswerCard.svelte';
+  import { dilChatContext, type DilChatDetail } from '#lib/timeline/dilGate.js';
   import ApiErrorBubble from '#lib/timeline/ApiErrorBubble.svelte';
   import { INTERRUPT_FAILED, INTERRUPT_FAILED_OUTCOME, INTERRUPT_IDLE, type InterruptControl } from '#lib/composer/interrupt.svelte.js';
   import CompactionRow from '#lib/timeline/CompactionRow.svelte';
@@ -128,6 +129,9 @@
   const entries = $derived(feed ? feed.entries : chat.timeline.entries);
   // Карточка разрешения живёт только в основной ленте: в ветке субагента команда остаётся.
   const requestedCommands = $derived(feed || laneRoot ? new Set<string>() : openPermissionCommands(chat.requests.items.values()));
+  // Карточки DIL — только в основной ленте нормального чата с подтверждённым поддерживаемым харнессом:
+  // снимок без родителя и боковой копии, а не подача ветки субагента (feed/laneRoot) и не служебный разговор облака.
+  const dilChat = $derived(dilChatContext(chat.detail as DilChatDetail | null, Boolean(feed || laneRoot)));
   const hasOlder = $derived(feed ? feed.hasOlder : chat.timeline.hasOlder);
   const harness = $derived(chat.detail?.harness as { id?: string; title?: string; provider?: string } | undefined);
   const rowsCache = new RowsCache();
@@ -939,7 +943,7 @@
       {:else if row.kind === 'request' && first?.kind === 'request'}
         <RequestCard request={first.request} onDecision={async () => undefined} {harnessId} {permissionMode} {now} open={folds.isOpen(row.key)} onToggle={() => folds.toggle(row.key)} />
       {:else if row.kind === 'answer'}
-        <AnswerCard cardKey={row.key} {laneRoot} entries={row.entries} {folds} {links} {harness} {activeRun} {turnLine} settled={settledCards.has(row.key)} notLast={earlierCards.has(row.key)} conversationId={chat.id} {now} {onInfo} costs={laneRoot ? null : chat.runCosts} load={loadBlock} interrupt={feed || laneRoot ? null : interrupt} {leaseWait} {bookmarks} markable={markable && !dimmed} />
+        <AnswerCard cardKey={row.key} {laneRoot} entries={row.entries} {folds} {links} {harness} {activeRun} {turnLine} settled={settledCards.has(row.key)} notLast={earlierCards.has(row.key)} conversationId={chat.id} {now} {onInfo} costs={laneRoot ? null : chat.runCosts} load={loadBlock} interrupt={feed || laneRoot ? null : interrupt} {leaseWait} {bookmarks} markable={markable && !dimmed} dilEnabled={dilChat && !dimmed} />
       {:else if row.kind === 'report' && row.report}
         <RoutineReportCard report={row.report} onDismissed={(id) => chat.routineReports.dismiss(id)} />
       {:else if row.kind === 'compaction' && row.entries[0]?.kind === 'compaction'}

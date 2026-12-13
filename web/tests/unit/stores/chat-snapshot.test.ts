@@ -1,4 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+import AnswerCard from "#lib/timeline/AnswerCard.svelte";
+import { FeedFolds } from "#lib/timeline/folds.js";
+import { blockLinks } from "#lib/timeline/rows.js";
+import type { BlockPage } from "#lib/stores/blocks.js";
 import type { OpJournal } from "#lib/ops/journal.js";
 import type { DraftStore } from "#lib/drafts/store.js";
 import type { ConnectionManager } from "#lib/sync/connection.js";
@@ -544,6 +549,130 @@ describe("происхождение основного текста", () => {
     expect(chat.blocks.get(TXT)!.mainAssistantText).toBe(false);
     await chat.reloadTail();
     expect(chat.blocks.get(TXT)!.mainAssistantText).toBe(true);
+  });
+});
+
+describe("revision_gap истории и диагностики хаба", () => {
+  const TXT = "00000000-0000-4000-8000-0000000000d5";
+  const CARD_TEXT = "<box><text>Схема</text></box>";
+  const bytes = (text: string) => new TextEncoder().encode(text).length;
+  const started = (id: string) =>
+    ev("block_started", {
+      block_id: id, rev: 0, kind: "text", input_command_id: "run-gap", parent_block_id: null,
+      agent: "main", model: "m", tool_name: null, summary: null, approved_by: null, main_assistant_text: true,
+    }, "1");
+  const hist = (patch: Partial<HistoryItem> = {}): HistoryItem => ({
+    kind: "block", id: TXT, block_kind: "text", content: CARD_TEXT,
+    content_bytes: bytes(CARD_TEXT), content_truncated: false,
+    created_seq: "2", created_at: "2026-10-28T12:00:00.000Z", rev: 1, state: "streaming",
+    parent_block_id: null, agent: "main", model: "m", tool_name: null, summary: null,
+    approved_by: null, main_assistant_text: true, input_command_id: "run-gap",
+    revision_gap: true,
+    ...patch,
+  } as HistoryItem);
+  const snap = (chat: ChatStore, item: HistoryItem) =>
+    snapshot(chat, { history: { items: [item], next_before: null } });
+
+  let view: ReturnType<typeof mount> | undefined;
+  afterEach(() => {
+    if (view) void unmount(view);
+    view = undefined;
+    document.body.textContent = "";
+  });
+  const mountCard = (chat: ChatStore) => {
+    const block = chat.blocks.get(TXT)!;
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    view = mount(AnswerCard, {
+      target,
+      props: {
+        cardKey: "answer:run-gap",
+        entries: [{ kind: "block", key: `block:${block.id}`, seq: "2", block }],
+        folds: new FeedFolds(),
+        links: blockLinks([{ kind: "block", key: `block:${block.id}`, seq: "2", block }]),
+        harness: { title: "Тестовый агент" },
+        conversationId: CONV,
+        now: Date.parse("2026-11-29T07:43:00.000Z"),
+        load: async (): Promise<BlockPage> => ({ content: "", offset: 0, next_offset: null, rev: 0, state: "final", total_bytes: 0 }),
+        markable: false,
+        dilEnabled: true,
+      } as never,
+    });
+    flushSync();
+    return target;
+  };
+
+  it("история потока с дырой помечает блок, и карточка не рисуется", () => {
+    const chat = chatOf();
+    snap(chat, hist());
+    expect(chat.blocks.get(TXT)!.revisionGap).toBe(true);
+    const target = mountCard(chat);
+    expect(target.querySelector('[data-dil="card"]')).toBeNull();
+    expect(target.querySelector("[data-dil-document]")).toBeNull();
+  });
+
+  it("подтверждённый полный финал хаба снимает дыру при том же тексте", () => {
+    const chat = chatOf();
+    snap(chat, hist({ state: "final" }));
+    // revision_gap в строке остался (хаб его не сбрасывает), но тело полное — пропуск подтверждённо восполнен.
+    expect(chat.blocks.get(TXT)!.revisionGap).toBe(false);
+    const target = mountCard(chat);
+    expect(target.querySelector('[data-dil="card"]')).not.toBeNull();
+  });
+
+  it("обрезанная история финал с дырой не подтверждает", () => {
+    const chat = chatOf();
+    snap(chat, hist({ state: "final", content_truncated: true }));
+    expect(chat.blocks.get(TXT)!.revisionGap).toBe(true);
+  });
+
+  it("снимок с теми же текстом и ревизией включает и выключает карточку одной дырой", () => {
+    const chat = chatOf();
+    snap(chat, hist({ state: "final" }));
+    const target = mountCard(chat);
+    expect(target.querySelector('[data-dil="card"]')).not.toBeNull();
+
+    // Та же строка, тот же rev и текст: подтверждённого финала больше нет.
+    snap(chat, hist({ state: "streaming" }));
+    flushSync();
+    expect(chat.blocks.get(TXT)!.revisionGap).toBe(true);
+    expect(target.querySelector('[data-dil="card"]')).toBeNull();
+
+    snap(chat, hist({ state: "final" }));
+    flushSync();
+    expect(chat.blocks.get(TXT)!.revisionGap).toBe(false);
+    expect(target.querySelector('[data-dil="card"]')).not.toBeNull();
+  });
+
+  it("диагностика хаба помечает дыру, не меняя состояние и учёт транспорта", () => {
+    const chat = chatOf();
+    apply(chat, started(TXT));
+    apply(chat, ev("block_delta", { block_id: TXT, base_rev: 0, rev: 1, append: CARD_TEXT }, "2"));
+    const block = chat.blocks.get(TXT)!;
+    expect(block.state).toBe("streaming");
+    expect(block.sawGap).toBe(false);
+
+    apply(chat, ev("block_revision_gap", { block_id: TXT, current_rev: 1, base_rev: 4, rev: 5 }, "3"));
+    expect(chat.diagnostics.length).toBeGreaterThan(0);
+    expect(block.revisionGap).toBe(true);
+    // Диагностика — знание о полноте, а не транспорт: состояние и локальный sawGap прежние.
+    expect(block.state).toBe("streaming");
+    expect(block.sawGap).toBe(false);
+
+    // Канонический полный финал снимает дыру.
+    apply(chat, ev("block_final", { block_id: TXT, rev: 5, text: CARD_TEXT, text_omitted: false, checksum: "x", summary: null }, "4"));
+    expect(block.state).toBe("final");
+    expect(block.revisionGap).toBe(false);
+  });
+
+  it("финал без текста дыру не снимает", () => {
+    const chat = chatOf();
+    apply(chat, started(TXT));
+    apply(chat, ev("block_delta", { block_id: TXT, base_rev: 0, rev: 1, append: CARD_TEXT }, "2"));
+    const block = chat.blocks.get(TXT)!;
+    block.revisionGap = true;
+    apply(chat, ev("block_final", { block_id: TXT, rev: 2, text_omitted: true, checksum: "x", summary: null }, "3"));
+    expect(block.revisionGap).toBe(true);
   });
 });
 

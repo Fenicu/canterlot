@@ -24,6 +24,7 @@
   import ToolCard from '#lib/timeline/cards/ToolCard.svelte';
   import { cardFold, cardLabel, cardNoise, cardYieldsToRequest } from '#lib/timeline/cards/registry.js';
   import TextBlock from '#lib/timeline/TextBlock.svelte';
+  import DilAnswer from '#lib/timeline/DilAnswer.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
   import { timeTip } from '#lib/ui/time-tip.js';
   import type { ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
@@ -48,7 +49,8 @@
     interrupt = null,
     leaseWait = null,
     bookmarks = null,
-    markable = true
+    markable = true,
+    dilEnabled = false
   }: {
     cardKey: string;
     laneRoot?: string;
@@ -75,6 +77,8 @@
     /** Закладки открытого разговора: карточка держит одну отметку на верхнем блоке. */
     bookmarks?: ConversationBookmarks | null;
     markable?: boolean;
+    /** Карточкам DIL разрешена только основная лента нормального чата; ставит Timeline, ветка запрещает сама. */
+    dilEnabled?: boolean;
   } = $props();
   const today = $derived(ticker.day);
 
@@ -155,7 +159,7 @@
       <ReasoningBlock {block} {folds} {now} />
     {:else}
       {#if block.state === 'incomplete'}<p class="incomplete">Неполный ответ</p>{/if}
-      <TextBlock {block} />
+      <DilAnswer {block} contextOk={dilEnabled && !laneRoot} />
       {#if block.state === 'incomplete' && block.incompleteReason}<p class="incomplete">{blockEndLabel(block.incompleteReason)}</p>{/if}
     {/if}
   {/if}

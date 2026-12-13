@@ -249,6 +249,46 @@ describe("block verification", () => {
     ).toBe(true);
   });
 
+  it("a_verified_refetch_from_the_start_clears_a_known_revision_gap", async () => {
+    const blocks = new Map<string, BlockModel>();
+    const stored = "готовый ответ";
+    const checksum = await sha256Hex(stored);
+    const sync = new BlockSync(blocks, {
+      sha256Hex,
+      fetchContent: () => Promise.resolve({
+        content: stored, offset: 0, next_offset: null, rev: 2, state: "final",
+        total_bytes: stored.length, checksum,
+      }),
+    });
+    for (const event of [started(), delta(0, 1, "черновик")])
+      sync.handle(applyBlockEvent(blocks, event));
+    blocks.get(BLOCK)!.revisionGap = true;
+    sync.handle(applyBlockEvent(blocks, noTextFinal(checksum)));
+    await sync.settled;
+    const block = blocks.get(BLOCK)!;
+    expect(block.state).toBe("final");
+    expect(block.text).toBe(stored);
+    expect(block.revisionGap).toBe(false);
+  });
+
+  it("a_checksum_verified_omitted_final_clears_a_known_revision_gap", async () => {
+    const blocks = new Map<string, BlockModel>();
+    const text = "накоплено целиком";
+    const checksum = await sha256Hex(text);
+    const sync = new BlockSync(blocks, {
+      sha256Hex,
+      fetchContent: () => { throw new Error("no_refetch"); },
+    });
+    for (const event of [started(), delta(0, 1, text)])
+      sync.handle(applyBlockEvent(blocks, event));
+    blocks.get(BLOCK)!.revisionGap = true;
+    sync.handle(applyBlockEvent(blocks, noTextFinal(checksum)));
+    await sync.settled;
+    const block = blocks.get(BLOCK)!;
+    expect(block.state).toBe("final");
+    expect(block.revisionGap).toBe(false);
+  });
+
   it("assembles_every_page_before_publishing_a_refetched_final", async () => {
     const blocks = new Map<string, BlockModel>();
     const text = "a".repeat(307_200);

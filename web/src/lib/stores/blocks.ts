@@ -98,8 +98,6 @@ export class BlockModel {
   toolName: string | null = null;
   summary: string | null = null;
   approvedBy: string | null = null;
-  /** Подтверждённое происхождение основного видимого текста ответа; только явный true. */
-  mainAssistantText = false;
   inputCommandId: string | null = null;
   createdSeq = "0";
   createdAt = 0;
@@ -110,17 +108,25 @@ export class BlockModel {
   checksum: string | null = null;
   bytes = 0;
   body = "";
-  sawGap = false;
   ticket = 0;
   pending: PendingDelta[] = [];
-  /** Модель создана финалом без начала: вид блока неизвестен, история заменит её целиком. */
-  provisional = false;
 
   #text = cell("");
   #rev = cell(0);
   #state = cell<BlockStateName>("streaming");
   #reason = cell<string | null>(null);
   #truncated = cell(false);
+  /** Подтверждённое происхождение основного видимого текста ответа; только явный true. Ячейка: история меняет флаг при том же тексте и ревизии. */
+  #mainAssistantText = cell(false);
+  /** Модель создана финалом без начала: вид блока неизвестен, история заменит её целиком. */
+  #provisional = cell(false);
+  /**
+   * Известная полноте дыра ревизий: своя (sawGap/транспорт) или объявленная хабом
+   * (история, диагностика). Снимается только подтверждённо полным телом.
+   */
+  #revisionGap = cell(false);
+  /** В потоке был пропуск ревизий: тело не обязано быть полным. */
+  #sawGap = cell(false);
   #media = cell<BlockMedia[]>([]);
   #files = cell<BlockFile[]>([]);
   #rewoundBy = cell<string | null>(null);
@@ -176,6 +182,30 @@ export class BlockModel {
   }
   set truncated(value: boolean) {
     this.#truncated.set(value);
+  }
+  get mainAssistantText(): boolean {
+    return this.#mainAssistantText.get();
+  }
+  set mainAssistantText(value: boolean) {
+    this.#mainAssistantText.set(value);
+  }
+  get provisional(): boolean {
+    return this.#provisional.get();
+  }
+  set provisional(value: boolean) {
+    this.#provisional.set(value);
+  }
+  get sawGap(): boolean {
+    return this.#sawGap.get();
+  }
+  set sawGap(value: boolean) {
+    this.#sawGap.set(value);
+  }
+  get revisionGap(): boolean {
+    return this.#revisionGap.get();
+  }
+  set revisionGap(value: boolean) {
+    this.#revisionGap.set(value);
   }
   get media(): BlockMedia[] {
     return this.#media.get();
@@ -430,6 +460,8 @@ function applyFinal(
   ++block.ticket;
   block.pending.length = 0;
   block.sawGap = false;
+  // Полный канонический текст финала сам подтверждает полноту — известная дыра снята.
+  block.revisionGap = false;
   block.rev = payload.rev;
   block.state = "final";
   replaceBody(block, payload.text);
@@ -482,6 +514,8 @@ export function installPage(
     block.state = next;
   } else if (block.state === "stale") block.state = "streaming";
   if (fromBytes === 0) block.sawGap = false;
+  // Страница с начала в финальном состоянии от хаба — подтверждённо полное тело.
+  if (complete && fromBytes === 0 && block.state === "final") block.revisionGap = false;
   publish(block);
 }
 
@@ -568,6 +602,8 @@ export class BlockSync {
     const hex = await this.io.sha256Hex(block.body);
     if (hex === block.checksum) {
       block.state = "final";
+      // Совпавшая контрольная сумма подтверждает полноту накопленного тела.
+      block.revisionGap = false;
       publish(block);
       trimFinalBody(block);
       return;
@@ -623,6 +659,8 @@ export class BlockSync {
         return;
       }
       block.state = "final";
+      // Собранное и (при checksum с начала) сверенное тело окончательно — дыра снята.
+      if (fromBytes === 0) block.revisionGap = false;
       publish(block);
     }
     trimFinalBody(block);
