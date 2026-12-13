@@ -11,6 +11,7 @@ pub mod requests;
 pub mod rpc;
 pub mod sandbox;
 pub mod seen;
+pub mod skills;
 pub mod thread;
 pub mod version;
 
