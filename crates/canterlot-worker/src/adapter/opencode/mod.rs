@@ -1637,10 +1637,12 @@ impl OpenCodeAdapter {
             &self.session,
             catalog::context_windows(&models),
         ));
-        if spec.native_conversation_id.is_some() {
-            self.reconcile_resume().await?;
-        } else if fresh_fork {
+        // Свежий форк важнее: у перефорка свой id задан, но сессия новая, и сверка
+        // возобновления отдала бы унаследованный хвост блоками как свежий ход.
+        if fresh_fork {
             self.seed_fork().await?;
+        } else if spec.native_conversation_id.is_some() {
+            self.reconcile_resume().await?;
         }
         let proc = self
             .proc
