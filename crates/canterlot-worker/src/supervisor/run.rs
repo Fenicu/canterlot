@@ -1454,7 +1454,7 @@ impl Supervisor {
     /// сжатие, переход управления), — `Busy`. Доказательств корня и глубины
     /// разговора в спеке нет и новых полей не добавляется: владелец, корень
     /// и очередь хаба доказывает уровень выше (хаб и воркер при отправке),
-    /// а здесь доказывается только своё исполнениe и живой процесс.
+    /// а здесь доказывается только своё исполнение и живой процесс.
     fn session_catalog_gate(&self) -> Result<(), SessionCatalogStatus> {
         use SessionCatalogStatus::{Busy, Unavailable};
         if self.harness != "codex"
@@ -1503,8 +1503,17 @@ impl Supervisor {
     }
 
     /// Неблокирующая ограниченная отправка ответа каталога: полный канал
-    /// теряет только этот ответ, связь и насос событий не трогаются.
+    /// теряет только этот ответ, связь и насос событий не трогаются. Ответ
+    /// целиком, включая повтор запроса в отказе, обязан влезать в предел
+    /// каталога: сверх него ответ молча теряется, связь остаётся целой.
     fn send_session_catalog(&mut self, reply: SessionCatalogReply) {
+        if reply.encoded_len() > MAX_SESSION_CATALOG_REPLY_BYTES {
+            tracing::debug!(
+                kind = "session_catalog_dropped",
+                "session catalog reply dropped without disconnecting control"
+            );
+            return;
+        }
         let Some(id) = self.attached else { return };
         let delivered = self.conns.get(&id).is_some_and(|conn| {
             conn.tx
@@ -1522,7 +1531,7 @@ impl Supervisor {
     }
 
     /// Приём запроса каталога с уже аутентифицированного присоединённого
-    /// соединения (`on_control` дальше не пропускает). Синхронно: адаплеру
+    /// соединения (`on_control` дальше не пропускает). Синхронно: адаптеру
     /// отдаётся один запрос, ожидание его ответа цикл не блокирует.
     fn on_session_catalog(&mut self, conn_id: u64, request: RequestSessionCatalog) {
         // Завершённый или просроченный предыдущий запрос сначала уходит
@@ -1531,6 +1540,12 @@ impl Supervisor {
         if self.attached != Some(conn_id)
             || !self.conns.get(&conn_id).is_some_and(|conn| conn.attached)
         {
+            return;
+        }
+        // Валидный запрос имеет фиксированную форму (канонические UUID) и
+        // потому короток: сверх предела каталога — мусор, молча мимо
+        // адаптера и без эха, связь остаётся целой.
+        if request.encoded_len() > MAX_SESSION_CATALOG_REPLY_BYTES {
             return;
         }
         if !self.session_catalog_binding_ok(&request) {
@@ -1588,10 +1603,13 @@ impl Supervisor {
                 .pending_catalog
                 .as_mut()
                 .expect("pending catalog checked above");
-            match pending.handle.try_take() {
-                Some(reply) => Some(Some(reply)),
-                None if pending.handle.is_finished() => Some(None),
-                None => None,
+            // Готовность проверяется первой и в том же синхронном заходе
+            // забирается `try_take`: предзабранный `is_finished` ответ не
+            // теряется как пустая ручка, а закрытие без ответа даёт `None`.
+            if pending.handle.is_finished() {
+                Some(pending.handle.try_take())
+            } else {
+                pending.handle.try_take().map(Some)
             }
         };
         if let Some(reply) = ready {
@@ -6037,6 +6055,102 @@ mod tests {
 
         let reply = catalog_reply(&mut rx);
         assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Busy);
+    }
+
+    #[tokio::test]
+    async fn session_catalog_prefetched_reply_is_delivered_not_dropped() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        complete_pending_catalog(&state, catalog_ready_reply(&request, &["review"]));
+        // Предзабор в том же опросе, что и гонка из разбора: ответ уже
+        // закэширован в ручке до `drive_session_catalog`, терять его нельзя.
+        let prefetched = supervisor
+            .pending_catalog
+            .as_mut()
+            .expect("pending catalog")
+            .handle
+            .is_finished();
+        assert!(prefetched, "reply must be prefetched into the handle");
+
+        supervisor.drive_session_catalog();
+
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.request.as_ref(), Some(&request));
+        assert_eq!(reply.entries.len(), 1);
+        assert!(supervisor.pending_catalog.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_catalog_closed_handle_publishes_nothing_and_connection_survives() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        let (sender, _guard) = state
+            .lock()
+            .unwrap()
+            .catalog_senders
+            .pop()
+            .expect("pending catalog sender");
+        drop(sender);
+        supervisor.drive_session_catalog();
+
+        assert_no_message(&mut rx);
+        assert!(
+            supervisor.pending_catalog.is_none(),
+            "closed handle must finish the pending request silently"
+        );
+
+        // Соединение живо: следующий валидный запрос на нём работает.
+        state.lock().unwrap().catalog_pending = false;
+        let second = catalog_request(&supervisor);
+        state
+            .lock()
+            .unwrap()
+            .catalog_ready
+            .push_back(catalog_ready_reply(&second, &["review"]));
+        send_catalog(&mut supervisor, second.clone()).await;
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.request.as_ref(), Some(&second));
+    }
+
+    #[tokio::test]
+    async fn session_catalog_oversized_malformed_request_is_dropped_and_connection_survives() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        let valid = catalog_request(&supervisor);
+        state
+            .lock()
+            .unwrap()
+            .catalog_ready
+            .push_back(catalog_ready_reply(&valid, &["review"]));
+        let mut oversized = catalog_request(&supervisor);
+        oversized.request_id = "x".repeat(70_000);
+        let seq_before = supervisor.sj.next_seq();
+
+        send_catalog(&mut supervisor, oversized).await;
+
+        assert_no_message(&mut rx);
+        assert!(
+            state.lock().unwrap().catalog_calls.is_empty(),
+            "oversized malformed input must not reach the adapter or be echoed"
+        );
+        assert_eq!(supervisor.attached, Some(CATALOG_CONN));
+        assert_eq!(supervisor.sj.next_seq(), seq_before);
+        assert!(supervisor.pending_catalog.is_none());
+
+        // То же соединение: валидный запрос следом доставляется как обычно.
+        send_catalog(&mut supervisor, valid.clone()).await;
+
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.request.as_ref(), Some(&valid));
+        assert_eq!(state.lock().unwrap().catalog_calls, vec![valid]);
     }
 
     #[tokio::test]
