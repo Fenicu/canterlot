@@ -693,7 +693,10 @@ impl Translator {
                 if text.is_empty() || !part_finished(message, part, last) {
                     continue;
                 }
-                let data = json!({"assistantMessageID": id, "ordinal": ordinal, "text": text});
+                // Проекция — снимок корневой сессии; сессия в ней не названа, поэтому
+                // доказательство задаётся явно, а не умолчанием `lane_of`.
+                let data = json!({"sessionID": self.root, "assistantMessageID": id,
+                    "ordinal": ordinal, "text": text});
                 match kind {
                     "text" => out.extend(self.on_ended(TextKind::Text, &data)),
                     "reasoning" => out.extend(self.on_ended(TextKind::Reasoning, &data)),
@@ -1057,6 +1060,14 @@ impl Translator {
 
     fn is_child(&self, data: &Value) -> bool {
         self.children.contains_key(string_field(data, "sessionID"))
+    }
+
+    /// Текст доказан как ответ основного агента только точной корневой сессией:
+    /// умолчание `lane_of` для чужой или пропавшей сессии доказательством не является.
+    fn main_text_proven(&self, kind: TextKind, data: &Value) -> bool {
+        matches!(kind, TextKind::Text)
+            && string_field(data, "sessionID") == self.root
+            && !string_field(data, "assistantMessageID").is_empty()
     }
 
     /// Родитель верхнего блока и имя агента по сессии события.
@@ -1673,7 +1684,7 @@ impl Translator {
             );
             let (parent, agent) = self.lane_of(data);
             out.push(Translated::Event(AdapterEvent::BlockStarted {
-                main_assistant_text: false,
+                main_assistant_text: self.main_text_proven(kind, data),
                 block_id,
                 kind: kind.block(),
                 input_command_id: self.command_of(data),

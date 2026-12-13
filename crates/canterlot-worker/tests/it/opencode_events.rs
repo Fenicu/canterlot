@@ -2362,3 +2362,162 @@ fn fully_priced_steps_are_not_partial() {
         "a free step next to an unpriced one is still partial"
     );
 }
+
+// Происхождение основного ответа: одинаковый текст доказывается точной корневой
+// сессией и настоящей текстовой частью, а не тем, что lane_of по умолчанию главный.
+
+fn text_flags(events: &[AdapterEvent]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::Text,
+                main_assistant_text,
+                ..
+            } => Some(*main_assistant_text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn live_root_text_is_proven_main_assistant_text() {
+    let events = stream("start_stream");
+    let (mut translator, _) = translator(&events);
+    let out = adapter_events(feed_all(&mut translator, &events));
+    let flags = text_flags(&out);
+    assert!(!flags.is_empty(), "{out:?}");
+    assert!(flags.iter().all(|flag| *flag), "{out:?}");
+}
+
+#[test]
+fn final_only_and_replayed_root_text_is_proven() {
+    let mut translator = Translator::new("ses_root", HashMap::new());
+    translator.begin_run(Some(Uuid::now_v7()));
+    let out = flat_events(
+        translator.feed(&json!({"type": "session.text.ended", "data": {
+        "sessionID": "ses_root", "assistantMessageID": "msg_1", "ordinal": 0,
+        "text": "Same answer."}})),
+    );
+    assert_eq!(text_flags(&out), [true], "{out:?}");
+
+    let message = json!({
+        "id": "msg_2", "type": "assistant",
+        "time": {"created": 1, "firstToken": 2, "streamed": 3, "completed": 4},
+        "content": [{"type": "text", "text": "Same answer."}],
+    });
+    let out = flat_events(translator.replay(std::slice::from_ref(&message), false, true));
+    assert_eq!(text_flags(&out), [true], "{out:?}");
+    let again = flat_events(translator.replay(std::slice::from_ref(&message), false, true));
+    assert!(text_flags(&again).is_empty(), "{again:?}");
+}
+
+#[test]
+fn child_text_named_main_is_not_proven() {
+    let mut translator = Translator::new("ses_root", HashMap::new());
+    translator.begin_run(Some(Uuid::now_v7()));
+    translator.feed(&json!({"type": "session.created", "data": {
+        "sessionID": "ses_child", "parentID": "ses_root", "agent": "main"}}));
+    let out = flat_events(
+        translator.feed(&json!({"type": "session.text.ended", "data": {
+        "sessionID": "ses_child", "assistantMessageID": "msg_1", "ordinal": 0,
+        "text": "Same answer."}})),
+    );
+    assert_eq!(text_flags(&out), [false], "{out:?}");
+    assert!(out.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockStarted { parent: None, agent, .. } if agent != "orchestrator"
+    )));
+}
+
+#[test]
+fn text_without_the_root_session_is_not_proven() {
+    let mut translator = Translator::new("ses_root", HashMap::new());
+    translator.begin_run(Some(Uuid::now_v7()));
+    // Чужой сессии переводчик не отдаёт вовсе.
+    let stranger = flat_events(
+        translator.feed(&json!({"type": "session.text.ended", "data": {
+        "sessionID": "ses_unknown", "assistantMessageID": "msg_1", "ordinal": 0,
+        "text": "Same answer."}})),
+    );
+    assert!(text_flags(&stranger).is_empty(), "{stranger:?}");
+    // Пропавший sessionID не доказывается умолчанием lane_of.
+    let missing = flat_events(
+        translator.feed(&json!({"type": "session.text.ended", "data": {
+        "assistantMessageID": "msg_2", "ordinal": 0, "text": "Same answer."}})),
+    );
+    assert_eq!(text_flags(&missing), [false], "{missing:?}");
+}
+
+#[test]
+fn reasoning_tool_synthetic_and_input_echo_are_not_proven_main_text() {
+    let mut translator = Translator::new("ses_root", HashMap::new());
+    translator.begin_run(Some(Uuid::now_v7()));
+    let mut out = flat_events(translator.feed(
+        &json!({"type": "session.reasoning.ended", "data": {
+        "sessionID": "ses_root", "assistantMessageID": "msg_1", "ordinal": 0,
+        "text": "Same answer."}}),
+    ));
+    out.extend(flat_events(translator.feed(
+        &json!({"type": "session.tool.input.started", "data": {
+        "sessionID": "ses_root", "assistantMessageID": "msg_2", "id": "call_1",
+        "name": "read", "input": {}}}),
+    )));
+    out.extend(flat_events(translator.feed(
+        &json!({"type": "session.tool.called", "data": {
+        "sessionID": "ses_root", "assistantMessageID": "msg_2", "id": "call_1",
+        "name": "read", "input": {"path": "README.md"}}}),
+    )));
+    out.extend(flat_events(
+        translator.feed(&json!({"type": "session.synthetic", "data": {
+        "sessionID": "ses_root", "text": "Same answer."}})),
+    ));
+    out.extend(flat_events(translator.feed(
+        &json!({"type": "session.inbox.enqueued", "data": {
+        "inboxID": "msg_in", "sessionID": "ses_root",
+        "item": {"type": "user", "payload": {"text": "Same answer."}}}}),
+    )));
+    out.extend(flat_events(translator.feed(
+        &json!({"type": "session.compaction.ended", "data": {
+        "sessionID": "ses_root", "reason": "auto", "summary": "Same answer.",
+        "tokens": {"input": 1, "output": 1, "reasoning": 0,
+            "cache": {"read": 0, "write": 0}}}}),
+    )));
+    assert!(text_flags(&out).iter().all(|flag| !flag), "{out:?}");
+    assert!(
+        out.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::Reasoning,
+                ..
+            }
+        )),
+        "{out:?}"
+    );
+    assert!(
+        out.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::ToolCall,
+                ..
+            }
+        )),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn ended_before_started_still_proves_the_root_text_once() {
+    let mut translator = Translator::new("ses_root", HashMap::new());
+    translator.begin_run(Some(Uuid::now_v7()));
+    let mut out = flat_events(
+        translator.feed(&json!({"type": "session.text.ended", "data": {
+        "sessionID": "ses_root", "assistantMessageID": "msg_1", "ordinal": 0,
+        "text": "Same answer."}})),
+    );
+    out.extend(flat_events(
+        translator.feed(&json!({"type": "session.text.started", "data": {
+        "sessionID": "ses_root", "assistantMessageID": "msg_1", "ordinal": 0}})),
+    ));
+    assert_eq!(text_flags(&out), [true], "{out:?}");
+}
