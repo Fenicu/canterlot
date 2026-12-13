@@ -763,6 +763,7 @@ fn immediate_reply_reserves_the_id_until_resolved() {
         ),
         "reply"
     );
+    assert!(!requests.drain_diagnostics().is_empty());
     // Тот же кадр повторно: второго ответа на id нет.
     assert_eq!(
         send(
