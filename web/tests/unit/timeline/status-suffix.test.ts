@@ -1,10 +1,10 @@
 /**
  * #242 (D8/O1): сводка вызова у OpenCode и Pi заканчивается служебным статусом воркера,
- * а карточки и строки веток читают из неё аргумент. Конверт доказан кодом адаптеров:
- * OpenCode дописывает `, {status}` к готовой сводке при завершении, Pi пишет только
- * `{name}, {status}` (и голое `interrupted` у незакрытого вызова). Настоящий текст,
- * который лишь заканчивается словом completed/interrupted, при этом сохраняется:
- * у субагента его берёт структурированный вход, у идущего вызова статус ещё не дописан.
+ * а карточки и строки веток читают из неё аргумент. Доказанный конверт узок: Pi пишет только
+ * `{name}, {status}` без аргумента, а OpenCode дописывает `, {status}` при завершении.
+ * Форму `{name}: {arg}` разделяют Claude Code и чужие MCP без такого статуса, поэтому общий
+ * помощник её хвост не трогает; настоящий текст сохраняется, а задачу субагента в первую
+ * очередь даёт структурированный вход завершённого вызова.
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
@@ -12,7 +12,7 @@ import { BlockModel, type BlockPage } from "#lib/stores/blocks.js";
 import type { TimelineEntry } from "#lib/stores/timeline.js";
 import { FeedFolds } from "#lib/timeline/folds.js";
 import { RowsCache } from "#lib/timeline/rows.js";
-import { subagentCopy, toolTitle } from "#lib/timeline/present.js";
+import { subagentCopy, subagentTask, toolTitle } from "#lib/timeline/present.js";
 import AnswerCard from "#lib/timeline/AnswerCard.svelte";
 
 const NOW = Date.parse("2026-12-14T10:05:00Z");
@@ -26,32 +26,24 @@ describe("toolTitle: конверт статуса воркера", () => {
     expect(toolTitle({ toolName: "read", summary: "read, declined" }).argument).toBe("");
   });
 
-  it("opencode_settled_suffix_is_stripped_once", () => {
-    expect(toolTitle({ toolName: "subagent", summary: "subagent: Проверить ленту, completed" }).argument).toBe("Проверить ленту");
-    expect(toolTitle({ toolName: "shell", summary: "shell: npm test, exit 0" }).argument).toBe("npm test");
-    expect(toolTitle({ toolName: "read", summary: "read: src/a.ts, interrupted" }).argument).toBe("src/a.ts");
-    expect(toolTitle({ toolName: "skill", summary: "skill, completed" }).argument).toBe("");
-    // Описание, само заканчивающееся на статус, при завершении получает второй такой хвост:
-    // снимается ровно один, служебный.
-    expect(toolTitle({ toolName: "subagent", summary: "subagent: Задача, completed, completed" }).argument).toBe("Задача, completed");
+  it("colon_summary_keeps_a_tail_that_looks_like_a_status", () => {
+    // Форму `{name}: {arg}` разделяют Claude Code, OpenCode и чужие MCP: у Claude статуса
+    // в сводке нет, поэтому хвост обязан остаться настоящим текстом владельца/агента.
+    expect(toolTitle({ toolName: "CronCreate", summary: "CronCreate: Напомни, completed" }).argument).toBe("Напомни, completed");
+    expect(toolTitle({ toolName: "Agent", summary: "Agent: Собрать отчёт, interrupted" }).argument).toBe("Собрать отчёт, interrupted");
+    expect(toolTitle({ toolName: "mcp__vendor__probe", summary: "mcp__vendor__probe: Задача, completed" }).argument).toBe("Задача, completed");
+    expect(toolTitle({ toolName: "shell", summary: "shell: npm test, exit 0" }).argument).toBe("npm test, exit 0");
   });
 
-  it("pi_unfinished_call_summary_is_the_bare_status", () => {
-    expect(toolTitle({ toolName: "read", summary: "interrupted", state: "final", text: '{"path":"a.ts"}' }).argument).toBe("");
-    expect(toolTitle({ toolName: "read", summary: "interrupted", state: "final", text: "" }).argument).toBe("");
-  });
-
-  it("running_call_keeps_an_argument_ending_in_a_status_word", () => {
-    // Пока вызов идёт, OpenCode ещё не дописал статус: хвост — часть настоящего аргумента.
-    expect(toolTitle({ toolName: "subagent", summary: "subagent: Задача, completed", state: "streaming" }).argument).toBe("Задача, completed");
-    expect(toolTitle({ toolName: "CronCreate", summary: "CronCreate: по будням, interrupted", state: "streaming" }).argument).toBe("по будням, interrupted");
+  it("bare_status_word_without_the_comma_envelope_is_preserved", () => {
+    expect(toolTitle({ toolName: "read", summary: "interrupted" }).argument).toBe("interrupted");
+    expect(toolTitle({ toolName: "read", summary: "completed" }).argument).toBe("completed");
   });
 
   it("unknown_summary_without_the_proven_envelope_is_preserved", () => {
     // Codex пишет аргумент без имени инструмента: ни префикса, ни статуса конверта нет.
-    expect(toolTitle({ toolName: "spawn_agent", summary: "Check the tests, completed", state: "final", text: "Check the tests, completed" }).argument).toBe("Check the tests, completed");
-    expect(toolTitle({ toolName: "spawn_agent", summary: "interrupted", state: "final", text: "interrupted" }).argument).toBe("interrupted");
-    expect(toolTitle({ toolName: "image_generation", summary: "рыжий кот, completed", state: "final", text: "рыжий кот, completed" }).argument).toBe("рыжий кот, completed");
+    expect(toolTitle({ toolName: "spawn_agent", summary: "Check the tests, completed" }).argument).toBe("Check the tests, completed");
+    expect(toolTitle({ toolName: "image_generation", summary: "рыжий кот, completed" }).argument).toBe("рыжий кот, completed");
     // Неизвестный хвост — не служебный статус из доказанного набора.
     expect(toolTitle({ toolName: "read", summary: "read: src/a.ts, error" }).argument).toBe("src/a.ts, error");
     expect(toolTitle({ toolName: "Read", summary: "src/lib/timeline" }).argument).toBe("src/lib/timeline");
@@ -107,6 +99,17 @@ describe("subagentCopy: структурированную задачу не т�
     const result = resultBlock(call.id, "boom", "error");
     const copy = subagentCopy(call, [result], { result, working: false });
     expect(copy.detail).toBe("Ошибка · Проверить ленту");
+  });
+
+  it("fallback_suffix_is_stripped_only_for_the_opencode_subagent_name", () => {
+    // Без структурированного входа хвост снимается только у вызова с именем `subagent`
+    // (OpenCode): у Claude (`Agent`) и идущего вызова хвост — настоящий текст.
+    const settled = callBlock("subagent", "", "subagent: Задача, completed, completed");
+    expect(subagentTask(settled)).toBe("Задача, completed");
+    const running = callBlock("subagent", "", "subagent: Задача, completed", "streaming");
+    expect(subagentTask(running)).toBe("Задача, completed");
+    const claude = callBlock("Agent", "", "Agent: Собрать отчёт, completed");
+    expect(subagentTask(claude)).toBe("Собрать отчёт, completed");
   });
 
   it("codex_prompt_is_the_task_verbatim", () => {
@@ -214,6 +217,12 @@ describe("лента: статус сводки не становится арг
   it("opencode_running_subagent_keeps_a_description_ending_in_completed", () => {
     const target = render(pair("subagent", "", "subagent: Проверить ленту, completed", "", "streaming"));
     expect(textOf(target)).toContain("Проверить ленту, completed");
+  });
+
+  it("claude_settled_generic_block_keeps_a_description_ending_in_completed", () => {
+    const target = render(pair("CronCreate", { cron: "0 9 * * 1-5", prompt: "Напомни, completed" }, "CronCreate: Напомни, completed", "ok"));
+    const generic = target.querySelector<HTMLElement>(".tool");
+    expect(generic?.textContent?.replace(/\s+/g, " ")).toContain("Напомни, completed");
   });
 
   it("claude_running_generic_block_keeps_a_description_ending_in_interrupted", () => {
