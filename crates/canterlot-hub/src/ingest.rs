@@ -1428,20 +1428,22 @@ impl Ingest {
                             crate::runs::finish_in_tx(conn, f, &run, finished_at, now, prices)
                                 .await
                                 .map_err(pilot_error)?;
+                        // Первый завершённый ход может завести точку; повтор того же ввода
+                        // может только пометить уже записанную строку недостоверной.
+                        if f.resolved_fork_cut.is_some() {
+                            record_late_fork_cut_in_tx(
+                                &mut *conn,
+                                machine,
+                                execution,
+                                &run,
+                                f,
+                                finished_newly && started_before_finish,
+                            )
+                            .await?;
+                        }
                         // Продолжение после временной ошибки API: только новый конец хода.
                         // Очередь разговора пачка уже держит, других замков решение не берёт.
                         if finished_newly {
-                            if f.resolved_fork_cut.is_some() {
-                                record_late_fork_cut_safely(
-                                    &mut *conn,
-                                    machine,
-                                    execution,
-                                    &run,
-                                    f,
-                                    started_before_finish,
-                                )
-                                .await;
-                            }
                             crate::session_tools::continuations::on_turn_end_in_tx(
                                 conn,
                                 run.conversation_id,
@@ -2306,36 +2308,15 @@ pub async fn record_fork_cut_in_tx(
     if native.as_deref() != Some(cut.native_session_id.as_str()) {
         return Ok(());
     }
-    store_fork_cut_in_tx(conn, command_id, accepting_execution, conversation_id, cut).await
-}
-
-/// Сохранить первую точку и навсегда отметить недостоверность при несовместимом повторе.
-/// Сравниваются только допустимые доказательства одного принятого ввода: строка не
-/// переписывается, поэтому повтор идентичной точки ничего не меняет, а другая точка
-/// оставляет исходную в таблице с признаком `conflicted`.
-async fn store_fork_cut_in_tx(
-    conn: &mut PgConnection,
-    command_id: Uuid,
-    execution_id: Uuid,
-    conversation_id: Uuid,
-    cut: &ForkCut,
-) -> Result<(), IngestError> {
     sqlx::query(
         "insert into input_fork_cuts
            (input_id,command_id,execution_id,harness,native_session_id,cut)
          select i.id,$1,$2,$3,$4,$5 from inputs i
           where i.command_id=$1 and i.conversation_id=$6 and i.state='accepted'
-         on conflict (input_id) do update
-           set conflicted = input_fork_cuts.conflicted
-             or (input_fork_cuts.command_id,input_fork_cuts.execution_id,
-                 input_fork_cuts.harness,input_fork_cuts.native_session_id,
-                 input_fork_cuts.cut)
-                is distinct from
-                (excluded.command_id,excluded.execution_id,excluded.harness,
-                 excluded.native_session_id,excluded.cut)",
+         on conflict (input_id) do nothing",
     )
     .bind(command_id)
-    .bind(execution_id)
+    .bind(accepting_execution)
     .bind(&cut.harness)
     .bind(&cut.native_session_id)
     .bind(&cut.cut)
@@ -2353,16 +2334,18 @@ fn valid_cut_text(cut: &ForkCut) -> bool {
 }
 
 /// Поздняя привязка точки к принятому вводу. Её приносит конец того же SJ-хода: адаптер
-/// узнаёт родную точку только к финалу. Принимается лишь успешный обычный ход, чей ввод
-/// был принят и чей старт уже наблюдался; влитый, приписанный и синтетический ход, чужое
-/// поколение и отгороженное исполнение точки не дают.
+/// узнаёт родную точку только к финалу. Полная проверка доказательства отделена от
+/// `finished_newly`: строку заводит только первый завершённый ход, старт которого уже
+/// наблюдался, а повтор того же ввода может лишь пометить существующую строку Pi/OpenCode
+/// недостоверной. Повтор никогда не вставляет строку, не меняет её идентичность и не
+/// выдаёт новое доверие.
 pub(crate) async fn record_late_fork_cut_in_tx(
     conn: &mut PgConnection,
     machine_id: Uuid,
     journal_execution: Option<Uuid>,
     run: &ExecutionRef,
     fact: &RunFinished,
-    started_before_finish: bool,
+    insert_allowed: bool,
 ) -> Result<(), IngestError> {
     let Some(resolved) = fact.resolved_fork_cut.as_ref() else {
         return Ok(());
@@ -2370,7 +2353,7 @@ pub(crate) async fn record_late_fork_cut_in_tx(
     let Some(cut) = resolved.cut.as_ref() else {
         return Ok(());
     };
-    if !started_before_finish || fact.adopted {
+    if fact.adopted {
         return Ok(());
     }
     if RunEnd::try_from(fact.end).ok() != Some(RunEnd::Completed) {
@@ -2397,8 +2380,8 @@ pub(crate) async fn record_late_fork_cut_in_tx(
     let Ok(command_id) = parse_id(&fact.input_command_id) else {
         return Ok(());
     };
-    let target: Option<(String, Option<String>)> = sqlx::query_as(
-        "select cv.harness,e.native_conversation_id
+    let target: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "select i.id,cv.harness,e.native_conversation_id
            from commands c
            join inputs i on i.command_id=c.id
            join executions e on e.id=c.execution_id
@@ -2409,7 +2392,9 @@ pub(crate) async fn record_late_fork_cut_in_tx(
             and c.dispatch_attempt=$5 and c.delivery_state='completed'
             and c.last_status='accepted'
             and coalesce(c.result->>'superseded','')=''
-            and (c.execution_generation is null or c.execution_generation=e.generation)
+            -- Выдача заполняет поколение команды; отсутствие поколения не доказывает
+            -- то же поколение, даже если у исполнения оно есть.
+            and c.execution_generation=e.generation
             and e.retired_reason is null
             and not exists(select 1 from conversation_rewinds r
                             where r.conversation_id=e.conversation_id and r.state<>'undone'
@@ -2422,65 +2407,53 @@ pub(crate) async fn record_late_fork_cut_in_tx(
     .bind(dispatch_attempt)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((harness, native)) = target else {
+    let Some((input_id, harness, native)) = target else {
         return Ok(());
     };
     if harness != cut.harness || native.as_deref() != Some(cut.native_session_id.as_str()) {
         return Ok(());
     }
-    store_fork_cut_in_tx(conn, command_id, run.execution_id, run.conversation_id, cut).await
-}
-
-/// Поздняя привязка не смеет отменить уже записанный финал: её изменения живут в отдельной
-/// точке сохранения, а ошибка только отмечается в журнале.
-async fn record_late_fork_cut_safely(
-    conn: &mut PgConnection,
-    machine_id: Uuid,
-    journal_execution: Option<Uuid>,
-    run: &ExecutionRef,
-    fact: &RunFinished,
-    started_before_finish: bool,
-) {
-    if sqlx::query("savepoint late_fork_cut")
+    if insert_allowed {
+        let inserted = sqlx::query(
+            "insert into input_fork_cuts
+               (input_id,command_id,execution_id,harness,native_session_id,cut)
+             values($1,$2,$3,$4,$5,$6)
+             on conflict (input_id) do nothing",
+        )
+        .bind(input_id)
+        .bind(command_id)
+        .bind(run.execution_id)
+        .bind(&cut.harness)
+        .bind(&cut.native_session_id)
+        .bind(&cut.cut)
         .execute(&mut *conn)
-        .await
-        .is_err()
-    {
-        return;
+        .await?
+        .rows_affected();
+        if inserted > 0 {
+            return Ok(());
+        }
     }
-    match record_late_fork_cut_in_tx(
-        &mut *conn,
-        machine_id,
-        journal_execution,
-        run,
-        fact,
-        started_before_finish,
+    // Повтор может только испортить уже записанную точку того же ввода и исполнения.
+    // Чужая строка, старый Claude/Codex и несовпавшая идентичность не трогаются.
+    sqlx::query(
+        "update input_fork_cuts
+            set conflicted = true
+          where input_id=$1 and command_id=$2 and execution_id=$3
+            and harness in ('pi','opencode')
+            and (harness is distinct from $4
+                 or native_session_id is distinct from $5
+                 or cut is distinct from $6)
+            and not conflicted",
     )
-    .await
-    {
-        Ok(()) => {
-            let _ = sqlx::query("release savepoint late_fork_cut")
-                .execute(&mut *conn)
-                .await;
-        }
-        Err(error) => {
-            if sqlx::query("rollback to savepoint late_fork_cut")
-                .execute(&mut *conn)
-                .await
-                .is_ok()
-            {
-                let _ = sqlx::query("release savepoint late_fork_cut")
-                    .execute(&mut *conn)
-                    .await;
-            }
-            tracing::warn!(
-                kind = "late_fork_cut_failed",
-                execution_id = %run.execution_id,
-                %error,
-                "late fork cut ignored"
-            );
-        }
-    }
+    .bind(input_id)
+    .bind(command_id)
+    .bind(run.execution_id)
+    .bind(&cut.harness)
+    .bind(&cut.native_session_id)
+    .bind(&cut.cut)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Отказ машины принять команду: тот же итог, пришёл ли он записью журнала

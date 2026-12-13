@@ -2333,15 +2333,15 @@ async fn native_branch_table() {
         deleting_the_source_keeps_an_unconfirmed_start_native,
         deleting_the_source_keeps_an_accepted_child_native,
         record_fork_cut_in_tx_checks,
-        a_second_valid_cut_proof_poisons_the_point_without_rewriting_it,
+        a_legacy_claude_cut_repeat_keeps_the_first_and_does_not_poison,
         a_conflicted_cut_flips_a_pending_start_to_text,
         a_claimed_start_keeps_its_recipe_after_a_cut_conflict,
     );
 }
 
-/// Второе допустимое доказательство того же принятого ввода с другой точкой не переписывает
-/// первую, а навсегда помечает точку недостоверной. Невалидный факт этого не делает.
-async fn a_second_valid_cut_proof_poisons_the_point_without_rewriting_it(pool: PgPool) {
+/// Старый путь `InputAccepted` у Claude/Codex не получил конфликтной семантики: повторная
+/// точка не даёт ни новой строки, ни признака недостоверности, первая остаётся.
+async fn a_legacy_claude_cut_repeat_keeps_the_first_and_does_not_poison(pool: PgPool) {
     let n = Native::new(pool).await;
     let (command, attempt): (Uuid, i32) = sqlx::query_as(
         "select c.id,c.dispatch_attempt from commands c join inputs i on i.command_id=c.id
@@ -2381,7 +2381,7 @@ async fn a_second_valid_cut_proof_poisons_the_point_without_rewriting_it(pool: P
         .unwrap()
     };
 
-    // Другая допустимая точка того же ввода.
+    // Другая допустимая точка того же ввода не переписывает первую и не ставит конфликт.
     record(cut_fact(
         command,
         attempt,
@@ -2391,9 +2391,9 @@ async fn a_second_valid_cut_proof_poisons_the_point_without_rewriting_it(pool: P
         "another-cut",
     ))
     .await;
-    assert_eq!(stored(n.f.pool.clone(), n.input).await, (CUT.into(), true));
+    assert_eq!(stored(n.f.pool.clone(), n.input).await, (CUT.into(), false));
 
-    // Невалидный третий факт чужую строку не портит.
+    // Невалидная попытка и повтор исходной точки тоже ничего не меняют.
     record(cut_fact(
         command,
         attempt + 1,
@@ -2403,9 +2403,6 @@ async fn a_second_valid_cut_proof_poisons_the_point_without_rewriting_it(pool: P
         "third-cut",
     ))
     .await;
-    assert_eq!(stored(n.f.pool.clone(), n.input).await, (CUT.into(), true));
-
-    // Повтор исходной точки после конфликта доверие не возвращает.
     record(cut_fact(
         command,
         attempt,
@@ -2415,12 +2412,12 @@ async fn a_second_valid_cut_proof_poisons_the_point_without_rewriting_it(pool: P
         CUT,
     ))
     .await;
-    assert_eq!(stored(n.f.pool.clone(), n.input).await, (CUT.into(), true));
+    assert_eq!(stored(n.f.pool.clone(), n.input).await, (CUT.into(), false));
 
-    // Для решения о ветке недостоверная точка — отсутствие точки.
+    // Для решения о ветке точка по-прежнему нативная.
     let preview = n.preview(n.input, "claude_code", NATIVE_MODEL).await;
-    assert_eq!(preview["start_path"], "text");
-    assert_eq!(preview["start_reason"], "no_cut_point");
+    assert_eq!(preview["start_path"], "native");
+    assert_eq!(preview["start_reason"], Value::Null);
 }
 
 /// Перепроверка перед свежей выдачей видит конфликт как отсутствие точки и переводит
