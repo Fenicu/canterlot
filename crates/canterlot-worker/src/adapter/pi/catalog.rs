@@ -19,6 +19,8 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout},
 };
 
+pub mod session_commands;
+
 use crate::{
     adapter::{
         InstructionMode, InstructionSpec,
