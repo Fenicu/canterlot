@@ -132,6 +132,11 @@ describe('plan_list', () => {
     expect(card<PlanListData>(made('mcp__canterlot__plan_list', {}, hub({ tasks: [], hint: 'Your plan is empty. Add tasks with plan_add.' })))!.line).toBe('Нет открытых задач');
   });
 
+  it('tasks_without_a_recognized_state_do_not_claim_an_empty_plan', () => {
+    expect(card<PlanListData>(made('mcp__canterlot__plan_list', {}, hub({ tasks: [task(1, 'A', 'mystery')] })))!.line).toBe('План');
+    expect(card<PlanListData>(made('mcp__canterlot__plan_list', {}, hub({ tasks: [{ number: 1, title: 'A' }] })))!.line).toBe('План');
+  });
+
   it('empty_plan_and_plurals', () => {
     expect(card<PlanListData>(made('mcp__canterlot__plan_list', {}, hub({ tasks: [], hint: 'Your plan is empty.' })))!.line).toBe('Нет открытых задач');
     const waiting = [task(1, 'A', 'waiting'), task(2, 'B', 'waiting'), task(3, 'C', 'blocked')];
