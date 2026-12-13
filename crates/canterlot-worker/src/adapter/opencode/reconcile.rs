@@ -4,6 +4,8 @@
 //!
 //! Порядок важен: подписка раньше чтения. Событие либо придёт живым, либо уже видно здесь.
 
+pub mod prefix;
+
 use super::{
     PATCH_BATCH,
     http::{Http, HttpError},
