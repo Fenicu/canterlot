@@ -72,6 +72,8 @@ export interface HistoryBlock {
   summary?: string | null;
   approved_by?: string | null;
   main_assistant_text?: boolean | null;
+  /** Хаб знает о пропуске ревизий в потоке; у старого хаба поля нет. */
+  revision_gap?: boolean | null;
   input_command_id?: string | null;
   incomplete_reason?: string | null;
   line_count?: number | null;
@@ -1601,10 +1603,20 @@ export class ChatStore {
       case "block_conflicting_final":
       case "adapter_diagnostic":
       case "state_divergence":
-      case "block_revision_gap":
       case "block_checksum_mismatch":
         this.#diagnose(event);
         return;
+      case "block_revision_gap": {
+        this.#diagnose(event);
+        // Диагностика уточняет знание о полноте тела, но транспорт не меняет:
+        // состояние, sawGap и догрузка остаются прежними, карточкам путь закрыт до подтверждённого тела.
+        const blockId = (event.payload as { block_id?: unknown } | null)?.block_id;
+        if (typeof blockId === "string") {
+          const known = this.blocks.get(blockId);
+          if (known) known.revisionGap = true;
+        }
+        return;
+      }
       default:
         this.unknownKinds += 1;
     }
@@ -2316,6 +2328,17 @@ export class ChatStore {
     const ahead =
       prefixOnly && block.state === "streaming" && block.body !== "" && block.rev >= item.rev;
     if (!ahead) block.truncated = item.content_truncated;
+    // Известная дыра хаба: только строка не старше живого тела, иначе устаревший снимок её затёр бы.
+    // Полный финал хаба (целое тело известной длины, без обрезки и причины неполноты) дыру подтверждает закрытой:
+    // сама колонка revision_gap у хаба после канонического финала не сбрасывается.
+    if (!ahead && item.rev >= block.rev) {
+      const confirmed =
+        item.state === "final" &&
+        !item.content_truncated &&
+        !item.incomplete_reason &&
+        item.content_bytes === utf8Length(item.content);
+      block.revisionGap = item.revision_gap === true && !confirmed;
+    }
     block.contentBytes = item.content_bytes;
     const replace =
       !ahead &&

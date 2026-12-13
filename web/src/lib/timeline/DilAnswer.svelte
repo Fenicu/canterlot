@@ -6,6 +6,7 @@
   import { mermaidWithin } from '#lib/render/mermaidBlock.js';
   import Html from '#lib/render/Html.svelte';
   import { tryDilDocument, type DilDocument } from '#lib/render/dil/index.js';
+  import { hasDilCandidate } from '#lib/render/dil/parser.js';
   import DilCardView from '#lib/render/dil/DilCardView.svelte';
   import { theme } from '#lib/theme.js';
   import { isMainAgent } from '#lib/timeline/present.js';
@@ -39,9 +40,10 @@
       !block.provisional &&
       !block.truncated &&
       !block.sawGap &&
+      !block.revisionGap &&
       block.rewoundBy === null &&
-      block.state !== 'stale' &&
-      block.state !== 'incomplete'
+      // Закрытый список: любое состояние кроме подтверждённого потока/финала карточку не показывает.
+      (block.state === 'streaming' || block.state === 'final')
     );
   }
 
@@ -55,6 +57,9 @@
   let lastParseAt = Date.now();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
+  // Просмотренный кандидатами хвост потока: обычная проза проверяется только по новому суффиксу.
+  let prevText = untrack(() => block.text);
+  let scannedUpTo = prevText.length;
 
   function cancelTimer(): void {
     if (timer !== null) {
@@ -78,8 +83,32 @@
       cancelTimer();
       doc = tryDilDocument(text, true);
       lastParseAt = Date.now();
+      prevText = text;
+      scannedUpTo = text.length;
       return;
     }
+    // Поток: кандидата ищем только в новом суффиксе (с заходом на границу дельт),
+    // обычного текста разбора не навязываем вовсе.
+    const appended = text.startsWith(prevText);
+    const from = appended ? Math.max(0, scannedUpTo - 8) : 0;
+    const found = hasDilCandidate(text.slice(from));
+    prevText = text;
+    scannedUpTo = text.length;
+    if (!appended && !found) {
+      // Замена снимка убрала кандидата: прежний документ больше не описывает текст.
+      cancelTimer();
+      doc = null;
+      return;
+    }
+    if (found && doc === null) {
+      // Первая встреча кандидата: разбираем сейчас, иначе TextBlock успеет показать сырые теги;
+      // дальнейшие обновления идут укрупнённо ниже.
+      cancelTimer();
+      doc = tryDilDocument(text, false);
+      lastParseAt = Date.now();
+      return;
+    }
+    if (!found && doc === null) return;
     if (timer !== null) return;
     const delay = Math.max(0, STREAM_PARSE_MS - (Date.now() - lastParseAt));
     timer = setTimeout(() => {
@@ -88,8 +117,11 @@
       untrack(() => {
         // Отложенный разбор сверяется с текущим снимком: устаревший не публикуется.
         if (!eligibleNow() || block.state !== 'streaming') return;
-        doc = tryDilDocument(block.text, false);
+        const current = block.text;
+        doc = tryDilDocument(current, false);
         lastParseAt = Date.now();
+        prevText = current;
+        scannedUpTo = current.length;
       });
     }, delay);
   });
@@ -99,10 +131,12 @@
     cancelTimer();
   });
 
-  const openSources = new SvelteSet<number>();
-  function toggleSource(start: number): void {
-    if (openSources.has(start)) openSources.delete(start);
-    else openSources.add(start);
+  // Ключ раскрытия — блок, смещение и точный текст именно этой карточки:
+  // замена документа с другой карточкой на том же месте состояние молча не переносит.
+  const openSources = new SvelteSet<string>();
+  function toggleSource(key: string): void {
+    if (openSources.has(key)) openSources.delete(key);
+    else openSources.add(key);
   }
 
   /** Подсветка — только в завершённых Markdown-островах, как у обычного TextBlock. */
@@ -132,16 +166,18 @@
       {#if part.kind === 'markdown'}
         <Html html={part.html} copy source={doc.source.slice(part.start, part.end)} final={doc.final} />
       {:else if part.kind === 'card'}
+        {@const src = doc.source.slice(part.start, part.end)}
+        {@const srcKey = `${block.id}\u0000${part.start}\u0000${src}`}
         <div class="dil-part">
           <DilCardView card={part.card} />
           <button
             type="button"
             class="dil-source-toggle"
-            aria-expanded={openSources.has(part.start)}
-            onclick={() => toggleSource(part.start)}
+            aria-expanded={openSources.has(srcKey)}
+            onclick={() => toggleSource(srcKey)}
           >Исходник</button>
-          {#if openSources.has(part.start)}
-            <pre class="dil-source" data-dil="source"><code>{doc.source.slice(part.start, part.end)}</code></pre>
+          {#if openSources.has(srcKey)}
+            <pre class="dil-source" data-dil="source"><code>{src}</code></pre>
           {/if}
         </div>
       {:else if part.kind === 'literal'}

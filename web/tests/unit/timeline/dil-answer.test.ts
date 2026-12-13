@@ -23,6 +23,7 @@ interface Opts {
   provisional?: boolean;
   sawGap?: boolean;
   rewoundBy?: string | null;
+  revisionGap?: boolean;
 }
 
 function makeBlock(opts: Opts = {}): BlockModel {
@@ -41,6 +42,7 @@ function makeBlock(opts: Opts = {}): BlockModel {
   block.provisional = opts.provisional ?? false;
   block.sawGap = opts.sawGap ?? false;
   block.rewoundBy = opts.rewoundBy ?? null;
+  block.revisionGap = opts.revisionGap ?? false;
   return block;
 }
 
@@ -110,6 +112,24 @@ describe("DIL answer in the normal timeline", () => {
     flushSync();
     const shown = target.querySelector('[data-dil="source"]');
     expect(shown?.textContent).toBe(`${CARD}\r\n`);
+  });
+
+  it("opened_source_does_not_transfer_to_a_replaced_card_at_the_same_offset", () => {
+    const block = makeBlock({ text: CARD });
+    const target = render(block);
+    const button = sourceButton(target);
+    expect(button).toBeDefined();
+    button!.click();
+    flushSync();
+    expect(target.querySelector('[data-dil="source"]')?.textContent).toContain('<box border');
+
+    const replaced = CARD.replace("28 мин", "29 мин");
+    expect(replaced).toHaveLength(CARD.length);
+    expect(replaced).not.toBe(CARD);
+    block.text = replaced;
+    flushSync();
+    expect(target.querySelector('[data-dil="source"]')).toBeNull();
+    expect(dilCard(target)?.textContent).toContain("29 мин");
   });
 
   it("renders_an_invalid_card_as_inert_literal_source", () => {
@@ -209,6 +229,7 @@ describe("DIL eligibility gate", () => {
     ["truncated", { truncated: true }],
     ["gap", { sawGap: true }],
     ["rewound", { rewoundBy: "rw1" }],
+    ["revision_gap", { revisionGap: true }],
     ["stale", { state: "stale" }],
     ["incomplete", { state: "incomplete" }],
     ["lane_root", {}, { laneRoot: "root1" }],
@@ -233,6 +254,15 @@ describe("DIL eligibility gate", () => {
     block.mainAssistantText = true;
     flushSync();
     expect(dilCard(target)).not.toBeNull();
+  });
+
+  it("unknown_block_state_fails_closed_to_markdown", () => {
+    const block = makeBlock();
+    (block as { state: string }).state = "paused";
+    const target = render(block);
+    expect(dilCard(target)).toBeNull();
+    expect(target.querySelector("[data-dil-document]")).toBeNull();
+    expect(target.textContent).toContain("Обычный абзац до карточки");
   });
 });
 
@@ -272,6 +302,49 @@ describe("DIL streaming", () => {
     flushSync();
     expect(dilCard(target)?.textContent).toContain("Бббб");
     expect(target.textContent).not.toContain("Хвост после карточки");
+    vi.useRealTimers();
+  });
+
+  it("first_candidate_after_plain_mount_replaces_raw_text_without_the_coalescing_wait", () => {
+    vi.useFakeTimers();
+    const block = makeBlock({ state: "streaming", text: "Обычное вступление без разметки." });
+    const target = render(block);
+    expect(target.querySelector("[data-dil-document]")).toBeNull();
+    expect(target.textContent).toContain("Обычное вступление");
+
+    block.text += "\n\n<box><text>ещё собирается";
+    flushSync();
+    // Сырая разметка не успевает показаться обычным Markdown: сразу заполнитель.
+    expect(target.querySelector('[data-dil="pending"]')).not.toBeNull();
+    expect(target.textContent).not.toContain("<box");
+    vi.useRealTimers();
+  });
+
+  it("a_candidate_split_across_deltas_is_seen_without_scanning_plain_prose", () => {
+    vi.useFakeTimers();
+    const block = makeBlock({ state: "streaming", text: "Вступление." });
+    const target = render(block);
+    block.text += "\n\n<bo";
+    flushSync();
+    expect(target.querySelector('[data-dil="pending"]')).toBeNull();
+    block.text += "x><text>собирается";
+    flushSync();
+    expect(target.querySelector('[data-dil="pending"]')).not.toBeNull();
+    expect(target.textContent).not.toContain("<box");
+    vi.useRealTimers();
+  });
+
+  it("plain_prose_deltas_never_open_a_pending_card", () => {
+    vi.useFakeTimers();
+    const block = makeBlock({ state: "streaming", text: "Первая строка прозы." });
+    const target = render(block);
+    block.text += " Вторая строка прозы без разметки.";
+    flushSync();
+    vi.advanceTimersByTime(1000);
+    flushSync();
+    expect(target.querySelector("[data-dil-document]")).toBeNull();
+    expect(target.querySelector('[data-dil="pending"]')).toBeNull();
+    expect(target.textContent).toContain("Вторая строка прозы");
     vi.useRealTimers();
   });
 
