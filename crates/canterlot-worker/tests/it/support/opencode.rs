@@ -94,6 +94,14 @@ impl Fake {
         fs::rename(temporary, self.script.with_extension("overrides")).unwrap();
     }
 
+    /// Заменяет динамические ответы одним: так двойник меняет состояние на ходу теста.
+    pub fn set_override(&self, method: &str, path: &str, body: &Value) {
+        let entry = serde_json::json!({"method": method, "path": path, "body": body});
+        let temporary = self.script.with_extension("overrides.tmp");
+        fs::write(&temporary, format!("{entry}\n")).unwrap();
+        fs::rename(temporary, self.script.with_extension("overrides")).unwrap();
+    }
+
     /// Следующий запуск пойдёт по другому сценарию: так проверяется возобновление.
     pub fn rewrite(&self, mut script: Script) {
         script.log = Some(self.log.clone());

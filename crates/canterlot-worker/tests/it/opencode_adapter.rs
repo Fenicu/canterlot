@@ -7990,6 +7990,335 @@ async fn side_start_reforks_when_the_side_session_is_gone() {
     bench.close(CloseMode::Graceful).await;
 }
 
+const FORK_PARENT: &str = "ses_11112222333344445555666677778888";
+const FORKED: &str = "ses_99990000111122223333444455556666";
+const FORK_PARENT_USER: &str = "msg_fork_parent_user";
+const FORK_INHERITED_ASST: &str = "msg_fork_inherited_asst";
+const FORK_INHERITED_IDLE: &str = "msg_fork_inherited_idle";
+const FORK_NEW_ASST: &str = "msg_fork_new_asst";
+const FORK_NEW_IDLE: &str = "msg_fork_new_idle";
+
+fn fork_user(id: &str, text: &str, created: i64) -> Value {
+    json!({"id": id, "time": {"created": created}, "text": text, "type": "user"})
+}
+
+fn fork_idle(id: &str, created: i64) -> Value {
+    json!({"id": id, "time": {"created": created},
+        "type": "idle", "outcome": "succeeded"})
+}
+
+fn fork_assistant_done(
+    id: &str,
+    text: &str,
+    input: u64,
+    output: u64,
+    cost: f64,
+    created: i64,
+    completed: i64,
+) -> Value {
+    json!({
+        "id": id,
+        "time": {"created": created, "streamed": completed - 100, "completed": completed},
+        "type": "assistant", "agent": "build",
+        "model": {"id": "fake-1", "providerID": "fake", "variant": "default"},
+        "content": [{"type": "text", "text": text}],
+        "finish": "stop", "cost": cost,
+        "tokens": {"input": input, "output": output, "reasoning": 0,
+            "cache": {"read": 0, "write": 0}},
+    })
+}
+
+// Хвост форка в момент форка, порядок desc: родительский ход уже закрыт idle.
+fn fork_snapshot() -> Value {
+    json!({"data": [
+        fork_idle(FORK_INHERITED_IDLE, 1793423557400_i64),
+        fork_assistant_done(FORK_INHERITED_ASST, "ответ родителя", 111, 11, 0.001,
+            1793423557100_i64, 1793423557300_i64),
+        fork_user(FORK_PARENT_USER, "родительский ввод", 1793423557000_i64),
+    ]})
+}
+
+fn fork_bench(script: Script) -> Bench {
+    let mut bench = Bench::new(script);
+    bench.spec.native_conversation_id = None;
+    bench.spec.permission_mode = "read_only".into();
+    bench.spec.fork = Some(ForkSpec {
+        parent_native_id: FORK_PARENT.into(),
+        cut: None,
+        side_mcp: true,
+    });
+    bench
+}
+
+fn fork_prompt_step(recorded: &str) -> Step {
+    Step::Expect {
+        method: "POST".into(),
+        path: format!("/api/session/{FORKED}/prompt"),
+        reply: live_reply(recorded),
+        bind: [(recorded.to_owned(), "/id".to_owned())]
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn fork_message_reads(bench: &Bench) -> usize {
+    bench
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| request["method"] == "GET" && path_of(request).ends_with("/message"))
+        .count()
+}
+
+// Первый ход свежего форка, разрыв посреди хода: сверка читает активный снимок, где
+// нового idle ещё нет, поэтому хвост достигает последнего хода родителя. Расход и
+// текст родителя — не этот ход: в итоге только новый шаг и новый текст.
+#[tokio::test]
+async fn fresh_fork_mid_turn_reconnect_does_not_count_the_inherited_turn() {
+    let recorded = "msg_fork_new_user";
+    let mut script = fork_script(FORK_PARENT, FORKED, None);
+    script.steps.push(fork_prompt_step(recorded));
+    let model = json!({"id": "fake-1", "providerID": "fake", "variant": "default"});
+    script.steps.push(Step::Emit {
+        events: vec![
+            json!({"type": "session.inbox.enqueued",
+                "data": {"inboxID": recorded, "sessionID": FORKED}}),
+            json!({"type": "session.inbox.delivered",
+                "data": {"inboxID": recorded, "sessionID": FORKED}}),
+            json!({"type": "session.execution.started",
+                "data": {"sessionID": FORKED}}),
+            json!({"type": "session.step.started",
+                "data": {"sessionID": FORKED, "agent": "build", "model": model.clone(),
+                    "assistantMessageID": FORK_NEW_ASST}}),
+            json!({"type": "session.text.started",
+                "data": {"sessionID": FORKED, "assistantMessageID": FORK_NEW_ASST,
+                    "ordinal": 0}}),
+            json!({"type": "session.text.delta",
+                "data": {"sessionID": FORKED, "assistantMessageID": FORK_NEW_ASST,
+                    "ordinal": 0, "delta": "ответ"}}),
+        ],
+    });
+    script.steps.push(Step::DropSse);
+    script.steps.push(Step::AwaitSubscription { count: 2 });
+    script.steps.push(Step::Emit {
+        events: vec![
+            json!({"type": "session.text.ended",
+                "data": {"sessionID": FORKED, "assistantMessageID": FORK_NEW_ASST,
+                    "ordinal": 0, "text": "ответ новый"}}),
+            json!({"type": "session.step.ended",
+                "data": {"sessionID": FORKED, "assistantMessageID": FORK_NEW_ASST,
+                    "finish": "stop", "cost": 0.002,
+                    "tokens": {"input": 50, "output": 10, "reasoning": 0,
+                        "cache": {"read": 0, "write": 0}}}}),
+            json!({"type": "session.execution.succeeded",
+                "data": {"sessionID": FORKED}}),
+        ],
+    });
+    let mut active_data = json!({});
+    active_data[FORKED] = json!({"type": "running"});
+    script.set_route(
+        "GET",
+        "/api/session/active",
+        vec![Reply {
+            body: Some(json!({"data": active_data})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = fork_bench(script);
+    let message_path = format!("/api/session/{FORKED}/message");
+    bench
+        .fake
+        .set_override("GET", &message_path, &fork_snapshot());
+    let started = bench.start_ok().await;
+    assert!(started.fresh_fork);
+    let input = bench.input("дальше");
+    let live_id = format!("msg_{}", input.command_id.simple());
+    // Активный снимок после разрыва, desc: текущий шаг идёт (пустой текст, без
+    // completed), дальше новый ввод, inherited idle и родительский ход.
+    bench.fake.set_override(
+        "GET",
+        &message_path,
+        &json!({"data": [
+            {"id": FORK_NEW_ASST, "time": {"created": 1793423558750_i64},
+                "type": "assistant", "agent": "build", "model": model.clone(),
+                "content": [{"type": "text", "text": ""}]},
+            fork_user(&live_id, "дальше", 1793423558700_i64),
+            fork_idle(FORK_INHERITED_IDLE, 1793423557400_i64),
+            fork_assistant_done(FORK_INHERITED_ASST, "ответ родителя", 111, 11, 0.001,
+                1793423557100_i64, 1793423557300_i64),
+            fork_user(FORK_PARENT_USER, "родительский ввод", 1793423557000_i64),
+        ]}),
+    );
+    bench.accepted(&input).await;
+    let events = bench.until_finished(input.command_id).await;
+    assert_eq!(usage_of(&events), (50, 10), "only the new step counts");
+    assert_eq!(
+        assert_each_block_once(&events),
+        ["ответ новый"],
+        "inherited text is not re-emitted"
+    );
+    assert_eq!(prompts(&bench), 1, "no prompt is sent twice");
+    assert_eq!(subscriptions(&bench), 2);
+    assert_eq!(
+        fork_message_reads(&bench),
+        2,
+        "fork tail read + resync read"
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
+// Контроль: тот же разрыв, но ход целиком в разрыве. Терминальный снимок в
+// хронологическом порядке desc: второй idle отсекает родителя уже в хвосте.
+#[tokio::test]
+async fn fresh_fork_terminal_snapshot_control_counts_only_the_new_turn() {
+    let recorded = "msg_fork_new_user";
+    let mut script = fork_script(FORK_PARENT, FORKED, None);
+    script.steps.push(fork_prompt_step(recorded));
+    script.steps.push(Step::Emit {
+        events: vec![
+            json!({"type": "session.inbox.enqueued",
+                "data": {"inboxID": recorded, "sessionID": FORKED}}),
+            json!({"type": "session.inbox.delivered",
+                "data": {"inboxID": recorded, "sessionID": FORKED}}),
+            json!({"type": "session.execution.started",
+                "data": {"sessionID": FORKED}}),
+            json!({"type": "session.step.started",
+                "data": {"sessionID": FORKED, "agent": "build",
+                    "model": {"id": "fake-1", "providerID": "fake", "variant": "default"},
+                    "assistantMessageID": FORK_NEW_ASST}}),
+            json!({"type": "session.text.started",
+                "data": {"sessionID": FORKED, "assistantMessageID": FORK_NEW_ASST,
+                    "ordinal": 0}}),
+            json!({"type": "session.text.delta",
+                "data": {"sessionID": FORKED, "assistantMessageID": FORK_NEW_ASST,
+                    "ordinal": 0, "delta": "ответ новый"}}),
+        ],
+    });
+    script.steps.push(Step::DropSse);
+    script.steps.push(Step::AwaitSubscription { count: 2 });
+    script.set_route(
+        "GET",
+        "/api/session/active",
+        vec![Reply {
+            body: Some(json!({"data": {}})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = fork_bench(script);
+    let message_path = format!("/api/session/{FORKED}/message");
+    bench
+        .fake
+        .set_override("GET", &message_path, &fork_snapshot());
+    let started = bench.start_ok().await;
+    assert!(started.fresh_fork);
+    let input = bench.input("дальше");
+    let live_id = format!("msg_{}", input.command_id.simple());
+    bench.fake.set_override(
+        "GET",
+        &message_path,
+        &json!({"data": [
+            fork_idle(FORK_NEW_IDLE, 1793423559500_i64),
+            fork_assistant_done(FORK_NEW_ASST, "ответ новый", 50, 10, 0.002,
+                1793423558750_i64, 1793423559463_i64),
+            fork_user(&live_id, "дальше", 1793423558700_i64),
+            fork_idle(FORK_INHERITED_IDLE, 1793423557400_i64),
+            fork_assistant_done(FORK_INHERITED_ASST, "ответ родителя", 111, 11, 0.001,
+                1793423557100_i64, 1793423557300_i64),
+            fork_user(FORK_PARENT_USER, "родительский ввод", 1793423557000_i64),
+        ]}),
+    );
+    bench.accepted(&input).await;
+    let events = bench.until_finished(input.command_id).await;
+    assert_eq!(usage_of(&events), (50, 10), "only the new step counts");
+    assert_eq!(assert_each_block_once(&events), ["ответ новый"]);
+    assert_eq!(prompts(&bench), 1, "no prompt is sent twice");
+    assert_eq!(subscriptions(&bench), 2);
+    bench.close(CloseMode::Graceful).await;
+}
+
+// Первый ввод ещё в очереди: разрыв до доставки. Снимок видит только хвост
+// родителя и ввод в inbox; ход начнётся по живому потоку после сверки.
+#[tokio::test]
+async fn fresh_fork_input_still_in_inbox_reconnect_does_not_count_the_inherited_turn() {
+    let recorded = "msg_fork_new_user";
+    let mut script = fork_script(FORK_PARENT, FORKED, None);
+    script.steps.push(fork_prompt_step(recorded));
+    script.steps.push(Step::Emit {
+        events: vec![json!({"type": "session.inbox.enqueued",
+            "data": {"inboxID": recorded, "sessionID": FORKED}})],
+    });
+    script.steps.push(Step::AwaitSubscription { count: 2 });
+    script.steps.push(Step::Emit {
+        events: vec![
+            json!({"type": "session.inbox.delivered",
+                "data": {"inboxID": recorded, "sessionID": FORKED}}),
+            json!({"type": "session.execution.started",
+                "data": {"sessionID": FORKED}}),
+            json!({"type": "session.step.started",
+                "data": {"sessionID": FORKED, "agent": "build",
+                    "model": {"id": "fake-1", "providerID": "fake", "variant": "default"},
+                    "assistantMessageID": FORK_NEW_ASST}}),
+            json!({"type": "session.text.started",
+                "data": {"sessionID": FORKED, "assistantMessageID": FORK_NEW_ASST,
+                    "ordinal": 0}}),
+            json!({"type": "session.text.delta",
+                "data": {"sessionID": FORKED, "assistantMessageID": FORK_NEW_ASST,
+                    "ordinal": 0, "delta": "ответ новый"}}),
+            json!({"type": "session.text.ended",
+                "data": {"sessionID": FORKED, "assistantMessageID": FORK_NEW_ASST,
+                    "ordinal": 0, "text": "ответ новый"}}),
+            json!({"type": "session.step.ended",
+                "data": {"sessionID": FORKED, "assistantMessageID": FORK_NEW_ASST,
+                    "finish": "stop", "cost": 0.002,
+                    "tokens": {"input": 50, "output": 10, "reasoning": 0,
+                        "cache": {"read": 0, "write": 0}}}}),
+            json!({"type": "session.execution.succeeded",
+                "data": {"sessionID": FORKED}}),
+        ],
+    });
+    script.set_route(
+        "GET",
+        &format!("/api/session/{FORKED}/inbox"),
+        vec![Reply {
+            body: Some(json!({"data": [{"id": recorded}]})),
+            ..Default::default()
+        }],
+    );
+    script.set_route(
+        "GET",
+        "/api/session/active",
+        vec![Reply {
+            body: Some(json!({"data": {}})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = fork_bench(script);
+    let message_path = format!("/api/session/{FORKED}/message");
+    bench
+        .fake
+        .set_override("GET", &message_path, &fork_snapshot());
+    let started = bench.start_ok().await;
+    assert!(started.fresh_fork);
+    let input = bench.input("дальше");
+    bench.accepted(&input).await;
+    bench.adapter.cut_stream();
+    let events = bench.until_finished(input.command_id).await;
+    assert_eq!(usage_of(&events), (50, 10), "only the new step counts");
+    assert_eq!(
+        assert_each_block_once(&events),
+        ["ответ новый"],
+        "inherited text is not re-emitted"
+    );
+    assert_eq!(prompts(&bench), 1, "no prompt is sent twice");
+    assert_eq!(subscriptions(&bench), 2);
+    assert_eq!(
+        fork_message_reads(&bench),
+        2,
+        "fork tail read + resync read"
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
 /// Вход сменился после отказа хода на потере моделей: следующий ввод один раз
 /// перезапускает процесс, чтобы взять свежие учётные данные. Без смены метки перезапуска нет.
 #[tokio::test]
