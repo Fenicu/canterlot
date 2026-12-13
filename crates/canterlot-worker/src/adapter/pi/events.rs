@@ -639,11 +639,18 @@ impl Translator {
             return;
         };
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
-        let index = event
+        // Номер части обязателен для конца размышления: без него нельзя доказать,
+        // что кадр относится к блоку размышления, а не к тексту или вызову по тому
+        // же индексу. Такой кадр не создаёт и не закрывает ничего — ждём message_end.
+        let index = match event
             .get("contentIndex")
             .and_then(Value::as_u64)
             .and_then(|index| u32::try_from(index).ok())
-            .unwrap_or(0);
+        {
+            Some(index) => index,
+            None if kind == "thinking_end" => return,
+            None => 0,
+        };
         let (kind_name, block_kind) = match kind {
             "text_start" | "text_delta" | "text_end" => ("text", BlockKind::Text),
             "thinking_start" | "thinking_delta" | "thinking_end" => {
@@ -693,9 +700,15 @@ impl Translator {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                if let Some(block) = self.blocks.get_mut(&(message, index)) {
-                    block.text.push_str(&delta);
+                let Some(block) = self.blocks.get_mut(&(message, index)) else {
+                    return;
+                };
+                // Закрытый блок не принимает запоздавшие приращения: иначе они
+                // дописали бы текст после итога или повторили его.
+                if block.finished {
+                    return;
                 }
+                block.text.push_str(&delta);
                 if !delta.is_empty() {
                     self.emit(
                         out,
@@ -706,6 +719,14 @@ impl Translator {
                     );
                 }
             }
+            "thinking_end" => {
+                let Some(content) = event.get("content").and_then(Value::as_str) else {
+                    return;
+                };
+                if self.reasoning_end_is_complete(message, index, content) {
+                    self.finish_text_block(message, index, content, true, out);
+                }
+            }
             "toolcall_end" => {
                 if let Some(call) = event.get("toolCall") {
                     self.remember_tool_call(call);
@@ -713,6 +734,25 @@ impl Translator {
             }
             _ => {}
         }
+    }
+
+    /// `thinking_end.content` — авторитетный видимый текст блока (так его называет
+    /// контракт Pi): он может отличаться от дельт хвостовыми разделителями частей
+    /// сводки. Ключ блоков — только сообщение и номер, поэтому сначала доказываем,
+    /// что по этому номеру лежит именно размышление. Пустой, обрезанный или чужой
+    /// кадр не закрываем: `message_end` ещё может принести полный текст, и неполный
+    /// не должен заменить его навсегда.
+    fn reasoning_end_is_complete(&self, message: u64, index: u32, content: &str) -> bool {
+        let Some(block) = self.blocks.get(&(message, index)) else {
+            return false;
+        };
+        if block.id != self.block_id(message, "reasoning", index) || content.trim().is_empty() {
+            return false;
+        }
+        !block
+            .text
+            .strip_prefix(content)
+            .is_some_and(|rest| !rest.trim().is_empty())
     }
 
     fn remember_tool_call(&mut self, call: &Value) {
@@ -805,6 +845,7 @@ impl Translator {
                     _ => continue,
                 };
             seen.insert((index, position));
+            let reasoning = block_kind == BlockKind::Reasoning;
             let tool_name = if block_kind == BlockKind::ToolCall {
                 part.get("name").and_then(Value::as_str).map(str::to_owned)
             } else {
@@ -827,7 +868,7 @@ impl Translator {
             let Some(final_text) = final_text else {
                 continue;
             };
-            self.finish_text_block(index, position, final_text, out);
+            self.finish_text_block(index, position, final_text, reasoning, out);
         }
         // Части, которых не было в живых дельтах, закрываем накопленным текстом.
         let leftovers: Vec<(u64, u32)> = self
@@ -851,6 +892,7 @@ impl Translator {
         message: u64,
         index: u32,
         final_text: &str,
+        reasoning: bool,
         out: &mut VecDeque<AdapterEvent>,
     ) {
         let Some(block) = self.blocks.get_mut(&(message, index)) else {
@@ -874,7 +916,15 @@ impl Translator {
                         append,
                     },
                 );
-            } else if !seen.is_empty() {
+            } else if !seen.is_empty()
+                && !(reasoning
+                    && seen
+                        .strip_prefix(final_text)
+                        .is_some_and(|rest| rest.trim().is_empty()))
+            {
+                // У размышления только хвостовые разделители частей сводки — не
+                // расхождение: итог кадра конца авторитетнее накопленных дельт.
+                // Для обычного текста это по-прежнему расхождение.
                 out.push_back(self.diagnostic(
                     "final_mismatch",
                     "message_end",
