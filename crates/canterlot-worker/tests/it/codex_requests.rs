@@ -634,6 +634,315 @@ fn payload_and_answers_never_appear_in_debug() {
     assert!(debug.contains("exec-1/0"));
 }
 
+// Коллизии RPC id сервера (#172): занятый типизированный id нельзя ни
+// перезаписать, ни ответить на него от чужого имени.
+
+fn cmd_params(item_id: &str, command: &str) -> Value {
+    json!({
+        "threadId": "thread-main",
+        "turnId": "turn-main",
+        "itemId": item_id,
+        "command": command,
+        "cwd": "/tmp/work",
+        "reason": "run it",
+    })
+}
+
+fn send(requests: &mut Requests, id: RpcId, method: &str, params: &Value) -> &'static str {
+    match requests.on_server_request(
+        id,
+        method,
+        params,
+        &RouteCtx {
+            agent: "orchestrator",
+            item: None,
+        },
+    ) {
+        Intake::Open(_) => "open",
+        Intake::Reply(_) => "reply",
+        _ => "other",
+    }
+}
+
+fn open_cmd(requests: &mut Requests, id: RpcId, item_id: &str, command: &str) -> String {
+    let params = cmd_params(item_id, command);
+    match requests.on_server_request(
+        id,
+        "item/commandExecution/requestApproval",
+        &params,
+        &RouteCtx {
+            agent: "orchestrator",
+            item: None,
+        },
+    ) {
+        Intake::Open(AdapterEvent::RequestOpened { request_id, .. }) => request_id,
+        other => panic!(
+            "expected Open, got tag {}",
+            match other {
+                Intake::Open(_) => "open",
+                Intake::Reply(_) => "reply",
+                _ => "other",
+            }
+        ),
+    }
+}
+
+fn has_collision_diagnostic(requests: &mut Requests) -> bool {
+    requests.drain_diagnostics().iter().any(|event| {
+        matches!(
+            event,
+            AdapterEvent::Diagnostic {
+                kind: "rpc_id_collision",
+                required: false,
+                ..
+            }
+        )
+    })
+}
+
+#[test]
+fn unsupported_method_on_pending_rpc_id_gets_no_reply_and_does_not_steal_it() {
+    let mut requests = Requests::new();
+    let request_id = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    let params = json!({"itemId": "dyn-1", "tool": "fancy", "marker": "MARKER-ARG"});
+    assert_eq!(
+        send(&mut requests, RpcId::Int(0), "item/tool/call", &params),
+        "other",
+        "unknown method must not answer on the occupied id"
+    );
+    assert!(requests.is_pending(&request_id));
+    let diagnostics = requests.drain_diagnostics();
+    assert!(
+        diagnostics.iter().any(|event| {
+            matches!(
+                event,
+                AdapterEvent::Diagnostic {
+                    kind: "rpc_id_collision",
+                    required: false,
+                    ..
+                }
+            )
+        }),
+        "conflicting reuse is diagnosed: {diagnostics:?}"
+    );
+    assert!(
+        !format!("{diagnostics:?}").contains("MARKER-ARG"),
+        "raw args stay out of diagnostics"
+    );
+    let line = requests.answer(&request_id, &allow()).unwrap();
+    assert_eq!(line["id"], 0);
+    assert_eq!(line["result"], json!({"decision": "accept"}));
+}
+
+#[test]
+fn unsupported_method_first_still_gets_error_and_does_not_block_later_reuse() {
+    let mut requests = Requests::new();
+    let params = json!({"threadId": "thread-main"});
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "attestation/generate",
+            &params
+        ),
+        "reply"
+    );
+    // После немедленного ответа id свободен для обычного разрешения.
+    let request_id = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    assert!(requests.is_pending(&request_id));
+}
+
+#[test]
+fn numbering_occupied_rpc_id_by_another_approval_opens_no_second_card() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-2", "second-secret"),
+        ),
+        "other"
+    );
+    assert!(requests.is_pending(&first));
+    assert!(!requests.is_pending("exec-2/0"));
+    let line = requests.answer(&first, &allow()).unwrap();
+    assert_eq!(line["result"], json!({"decision": "accept"}));
+    assert!(has_collision_diagnostic(&mut requests));
+}
+
+#[test]
+fn identical_retransmit_is_ignored_without_second_card_reply_or_diagnostic() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-1", "first"),
+        ),
+        "other"
+    );
+    assert!(requests.drain_diagnostics().is_empty());
+    assert!(requests.is_pending(&first));
+    let line = requests.answer(&first, &allow()).unwrap();
+    assert_eq!(line["result"], json!({"decision": "accept"}));
+}
+
+#[test]
+fn same_rpc_id_same_item_but_different_command_is_a_conflict() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-1", "second-secret"),
+        ),
+        "other"
+    );
+    assert!(has_collision_diagnostic(&mut requests));
+    let line = requests.answer(&first, &deny()).unwrap();
+    assert_eq!(line["result"], json!({"decision": "cancel"}));
+}
+
+#[test]
+fn string_zero_collides_with_numeric_zero_on_the_render_key() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    assert_eq!(first, "exec-1/0");
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Str("0".into()),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-1", "second-secret"),
+        ),
+        "other"
+    );
+    assert!(has_collision_diagnostic(&mut requests));
+    requests.answer(&first, &allow()).unwrap();
+    assert_eq!(
+        requests.on_resolved(&RpcId::Int(0)),
+        Some(Resolved::Ours {
+            request_id: first.clone()
+        })
+    );
+    assert_eq!(requests.on_resolved(&RpcId::Str("0".into())), None);
+}
+
+#[test]
+fn slash_in_item_id_can_collide_render_keys_and_is_rejected() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(1), "a/0", "first");
+    assert_eq!(first, "a/0/1");
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Str("0/1".into()),
+            "item/commandExecution/requestApproval",
+            &cmd_params("a", "second-secret"),
+        ),
+        "other"
+    );
+    assert!(has_collision_diagnostic(&mut requests));
+    let line = requests.answer(&first, &allow()).unwrap();
+    assert_eq!(line["id"], 1);
+    assert_eq!(line["result"], json!({"decision": "accept"}));
+}
+
+#[test]
+fn answered_but_unresolved_rpc_id_stays_occupied() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    requests.answer(&first, &allow()).unwrap();
+    // Повтор и чужой метод на тот же id: ни второй карточки, ни второго ответа.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-1", "first"),
+        ),
+        "other"
+    );
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/tool/call",
+            &json!({"itemId": "dyn-1"}),
+        ),
+        "other"
+    );
+    assert_eq!(
+        requests.answer(&first, &allow()),
+        Err("request_not_pending")
+    );
+    assert_eq!(
+        requests.on_resolved(&RpcId::Int(0)),
+        Some(Resolved::Ours {
+            request_id: first.clone()
+        })
+    );
+    // После resolved id свободен для настоящего нового запроса.
+    let second = open_cmd(&mut requests, RpcId::Int(0), "exec-2", "next");
+    assert!(requests.is_pending(&second));
+}
+
+#[test]
+fn declined_elicitation_on_pending_rpc_id_gets_no_reply() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    let params = json!({
+        "serverName": "s",
+        "threadId": "thread-main",
+        "turnId": "turn-main",
+        "mode": "form",
+        "message": "Continue?",
+        "requestedSchema": {"type": "object", "properties": {"token": {"type": "string"}}},
+    });
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "mcpServer/elicitation/request",
+            &params,
+        ),
+        "other"
+    );
+    assert!(requests.is_pending(&first));
+    let line = requests.answer(&first, &allow()).unwrap();
+    assert_eq!(line["result"], json!({"decision": "accept"}));
+}
+
+#[test]
+fn new_generation_frees_rpc_id_but_stale_pending_cannot_be_answered() {
+    let mut requests = Requests::new();
+    let stale = open_cmd(&mut requests, RpcId::Int(0), "exec-old", "first");
+    requests.next_generation();
+    // Ответ старому процессу уйдёт новому с тем же id — чужому получателю.
+    assert_eq!(
+        requests.answer(&stale, &allow()),
+        Err("request_not_pending")
+    );
+    assert!(requests.refuse(&stale).is_none());
+    let fresh = open_cmd(&mut requests, RpcId::Int(0), "exec-new", "next");
+    assert!(requests.is_pending(&fresh));
+    let line = requests.answer(&fresh, &allow()).unwrap();
+    assert_eq!(line["id"], 0);
+    assert_eq!(line["result"], json!({"decision": "accept"}));
+    assert_eq!(
+        requests.on_resolved(&RpcId::Int(0)),
+        Some(Resolved::Ours {
+            request_id: fresh.clone()
+        })
+    );
+}
+
 #[test]
 fn elicitations_without_item_id_get_distinct_ids_after_an_app_server_restart() {
     let data = fixture_data("elicitation", 2);
