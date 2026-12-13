@@ -495,6 +495,13 @@ pub struct Parser {
     /// Живой расход контекста, уже отданный `ContextProgress`: реже журнала, не чаще каждых
     /// `CONTEXT_PROGRESS_STEP` токенов, иначе болтливый ход зальёт журнал и хаб.
     progress_sent: u64,
+    /// Последняя конкретная модель главного агента: модель потомка её не трогает.
+    main_model: Option<String>,
+    /// Модель главного агента, чей корневой блок уже издан: новая модель объявляет
+    /// себя этим блоком, и только после него замер уместен у хаба.
+    progress_announced_model: Option<String>,
+    /// Замер новой модели, дожидающийся её корневого блока: (`модель`, токены).
+    pending_progress: Option<(String, u64)>,
     /// Имена уже названных неизвестных кадров: на исполнение один раз на имя.
     unknown: HashSet<String>,
     /// Записанная команда ждёт своего `result`.
@@ -550,6 +557,9 @@ impl Parser {
             compact_boundary_seen: false,
             last_compact_boundary: None,
             progress_sent: 0,
+            main_model: None,
+            progress_announced_model: None,
+            pending_progress: None,
             unknown: HashSet::new(),
             command_open: false,
             wake: None,
@@ -606,6 +616,8 @@ impl Parser {
         self.input_command = Some(id);
         self.command_open = true;
         self.last_error_category = None;
+        // Удержанный замер чужого ввода новому не отдаётся.
+        self.pending_progress = None;
     }
 
     /// Кнопка «Сжать контекст» отправила `/compact`: ближайшая граница — ручная.
@@ -613,6 +625,7 @@ impl Parser {
         self.compact_manual = true;
         self.compact_command = Some(command);
         self.compact_boundary_seen = false;
+        self.pending_progress = None;
     }
 
     /// Эпизод сжатия начат статусом и ещё не закрыт границей или отказом.
@@ -625,6 +638,7 @@ impl Parser {
         self.compact_manual = false;
         self.compact_command = None;
         self.compact_boundary_seen = false;
+        self.pending_progress = None;
     }
 
     /// CLI занят ходом, который начал сам: ввод ему не нужен, перезапуск его оборвал бы.
@@ -793,6 +807,7 @@ impl Parser {
         self.compact_command = None;
         self.compact_boundary_seen = false;
         self.progress_sent = 0;
+        self.pending_progress = None;
         self.background.clear();
         self.task_calls.clear();
         self.background_sent = (Vec::new(), false);
@@ -877,6 +892,11 @@ impl Parser {
             }
             None => {
                 self.session_model.get_or_insert_with(|| model.to_owned());
+                if self.main_model.as_deref() != Some(model) {
+                    // Замер прежней модели новому не отдаётся.
+                    self.pending_progress = None;
+                }
+                self.main_model = Some(model.to_owned());
             }
         }
     }
@@ -907,10 +927,93 @@ impl Parser {
         // Живой расход в ходу: та же сумма, что в `RunFinished`, но реже журнала.
         if total >= self.progress_sent + CONTEXT_PROGRESS_STEP {
             self.progress_sent = total;
-            out.push(Parsed::Event(AdapterEvent::ContextProgress {
-                context_tokens: total,
-                context_window_tokens: 0,
-            }));
+            // У новой конкретной модели замер без её корневого блока хаб припишет
+            // окну прежней модели, а блок смену модели объявит уже после и тот
+            // замер погасит: держим замер до блока этой модели. Первого замера
+            // сессии прежней модели нет, и он идёт сразу, как раньше.
+            let switched = match (&self.main_model, &self.progress_announced_model) {
+                (Some(model), Some(announced)) => model != announced,
+                _ => false,
+            };
+            if switched {
+                // `main_model` здесь есть: ветка выше его проверила.
+                if let Some(model) = self.main_model.clone() {
+                    self.pending_progress = Some((model, total));
+                }
+            } else {
+                out.push(Parsed::Event(AdapterEvent::ContextProgress {
+                    context_tokens: total,
+                    context_window_tokens: 0,
+                }));
+            }
+        }
+    }
+
+    /// Модель корневого блока главного агента в кадре разбора: только такой блок
+    /// объявляет хабу конкретную модель. Потомок и результат инструмента им не являются.
+    fn root_block_model(parsed: &Parsed) -> Option<&str> {
+        match parsed {
+            Parsed::Event(AdapterEvent::BlockStarted {
+                parent: None,
+                agent,
+                model,
+                kind,
+                ..
+            }) if agent == "orchestrator"
+                && !model.is_empty()
+                && !matches!(kind, BlockKind::ToolResult) =>
+            {
+                Some(model.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Удержанный замер уходит сразу за первым корневым блоком его модели в этом
+    /// же выводе; граница хода или сжатия замер гасит, а не переносит дальше.
+    fn release_pending_progress(&mut self, out: &mut Vec<Parsed>) {
+        let pending = self.pending_progress.clone();
+        let mut insert_at = None;
+        let mut announced = None;
+        for (index, parsed) in out.iter().enumerate() {
+            let Some(model) = Self::root_block_model(parsed) else {
+                continue;
+            };
+            match &pending {
+                Some((pending_model, _)) if pending_model == model => {
+                    if insert_at.is_none() {
+                        insert_at = Some(index + 1);
+                    }
+                    announced = Some(model.to_owned());
+                }
+                Some(_) => {}
+                None => announced = Some(model.to_owned()),
+            }
+        }
+        if let Some(model) = announced {
+            self.progress_announced_model = Some(model);
+        }
+        if let Some(index) = insert_at
+            && let Some((_, total)) = pending
+        {
+            out.insert(
+                index,
+                Parsed::Event(AdapterEvent::ContextProgress {
+                    context_tokens: total,
+                    context_window_tokens: 0,
+                }),
+            );
+            self.pending_progress = None;
+        }
+        if out.iter().any(|parsed| {
+            matches!(
+                parsed,
+                Parsed::Event(
+                    AdapterEvent::RunFinished { .. } | AdapterEvent::CompactionFinished { .. }
+                ) | Parsed::CompactResultConsumed { .. }
+            )
+        }) {
+            self.pending_progress = None;
         }
     }
 
@@ -1038,6 +1141,7 @@ impl Parser {
             }
             _ => out.push(Parsed::Ignored),
         }
+        self.release_pending_progress(&mut out);
         if let Some(goal) = goal_from_frame(&value, goal_now_ms()) {
             out.push(Parsed::Goal { goal });
         }
@@ -1136,6 +1240,8 @@ impl Parser {
                 if !model.is_empty() {
                     self.current_model = model.clone();
                     self.session_model.get_or_insert(model.clone());
+                    self.main_model = Some(model.clone());
+                    self.pending_progress = None;
                 }
                 self.cli_turn = !self.command_open
                     && self.compact_command.is_none()
