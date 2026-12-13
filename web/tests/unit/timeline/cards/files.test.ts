@@ -218,7 +218,7 @@ describe('notebook edit card', () => {
     const target = document.createElement('div');
     document.body.appendChild(target);
     const env: CardEnv = { open: true, onToggle: () => {}, icon: null, now: NOW, working: false, links: undefined, background: null, conversationId: '', folds: new FeedFolds(), load: async () => { throw new Error('unused'); }, requested: false } as unknown as CardEnv;
-    instance = mount(EditCard, { target, props: { call, data: resolved.data as EditData, line: resolved.line, word: resolved.word, grows: false, quiet: false, env } });
+    instance = mount(EditCard, { target, props: { call, data: resolved.data as EditData, line: resolved.line, link: resolved.link, word: resolved.word, grows: false, quiet: false, env } });
     flushSync();
     return target;
   }
