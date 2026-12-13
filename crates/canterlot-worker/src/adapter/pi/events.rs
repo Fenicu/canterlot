@@ -362,12 +362,6 @@ impl Translator {
         self.current = None;
     }
 
-    /// Команда открытого хода: запоздалое доказательство должно совпасть
-    /// именно с ней, а не с каким-то прежним вводом этого процесса.
-    pub fn command(&self) -> Option<Uuid> {
-        self.command
-    }
-
     /// Ввод не принят: ход не открывался, расход прошлых ходов не трогаем.
     pub fn abandon_run(&mut self) {
         self.command = None;
@@ -570,7 +564,9 @@ impl Translator {
         }
     }
 
-    fn command(&self) -> Option<Uuid> {
+    /// Команда открытого хода: запоздалое доказательство должно совпасть
+    /// именно с ней, а не с каким-то прежним вводом этого процесса.
+    pub fn command(&self) -> Option<Uuid> {
         self.command
     }
 
