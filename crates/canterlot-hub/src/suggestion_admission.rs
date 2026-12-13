@@ -1787,6 +1787,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn codex_harness_requires_unqualified_physical_model_slug() {
+        let state = quota("codex");
+        // Обычный неквалифицированный slug Codex с совпадающим доказательством проходит.
+        let proof = subscription_proof("codex");
+        assert!(evaluate(&codex_input(&proof, Some(&state))).is_ok());
+        // Квалифицированный чужой id с тем же совпадающим доказательством недопустим:
+        // префикс провайдера в модели Codex не является допустимым физическим slug.
+        let mut zen_proof = subscription_proof("codex");
+        bind(
+            &mut zen_proof,
+            SuggestionHarness::Codex,
+            "opencode/some-zen-model",
+        );
+        let mut zen = codex_input(&zen_proof, Some(&state));
+        zen.model = "opencode/some-zen-model";
+        assert_refusal(&zen, Refusal::WrongModel);
+        let mut go_proof = subscription_proof("codex");
+        bind(
+            &mut go_proof,
+            SuggestionHarness::Codex,
+            "opencode-go/deepseek-v4.1-flash",
+        );
+        let mut go = codex_input(&go_proof, Some(&state));
+        go.model = "opencode-go/deepseek-v4.1-flash";
+        assert_refusal(&go, Refusal::WrongModel);
+    }
+
+    #[test]
+    fn quota_and_request_debug_redacts_account_identifiers() {
+        let state = quota("codex");
+        let rendered = format!("{state:?}");
+        assert!(
+            !rendered.contains("owner"),
+            "debug leaks account: {rendered}"
+        );
+        assert!(rendered.contains("<redacted>"));
+        let proof = subscription_proof("codex");
+        let input = codex_input(&proof, Some(&state));
+        let rendered = format!("{input:?}");
+        assert!(
+            !rendered.contains("owner"),
+            "debug leaks account: {rendered}"
+        );
+        let request = tx_request(&proof);
+        let rendered = format!("{request:?}");
+        assert!(
+            !rendered.contains("owner"),
+            "debug leaks account: {rendered}"
+        );
+    }
+
     async fn owner(pool: &sqlx::PgPool) -> Uuid {
         let owner_id = Uuid::now_v7();
         sqlx::query("insert into owners (id) values ($1)")
