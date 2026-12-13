@@ -49,8 +49,8 @@ test('очередь остановлена одинаковыми отказа�
   // открыть его, чтобы убедиться, что сообщения не потерялись вместе с остановкой.
   const phone = await page.evaluate(() => document.documentElement.clientWidth < 704);
   if (phone) {
-    // Карточка паузы занимает экран, и точка центра зоны может не принимать нажатие: клик по кнопке напрямую.
-    await page.locator('[data-dock="queue"]').dispatchEvent('click');
+    // Настоящее касание по зоне очереди, как на телефоне владельца.
+    await page.locator('[data-dock="queue"]').tap();
     await expect(page.getByRole('dialog', { name: 'Очередь сообщений' })).toBeVisible();
   }
   // Ждущие сообщения остаются видимыми, а не теряются вместе с остановкой.
