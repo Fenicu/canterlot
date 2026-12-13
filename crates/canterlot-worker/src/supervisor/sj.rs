@@ -645,27 +645,6 @@ mod tests {
         );
         assert!(!sj.has_open_requests());
         assert!(sj.open_requests().is_empty());
-        // Позднее доказательство того же решения пишется как раньше.
-        let proof_seq = sj
-            .append(Body::DecisionApplied(DecisionApplied {
-                request_id: "r1".into(),
-                decision_id: "d1".into(),
-                proof_kind: "late".into(),
-                proof_payload_json: b"{}".to_vec(),
-            }))
-            .unwrap();
-        sj.flush().unwrap();
-        let shipped = sj.journal.read_from(proof_seq, usize::MAX).unwrap();
-        assert!(
-            matches!(
-                RecordBody::decode(shipped[0].payload.as_slice())
-                    .unwrap()
-                    .body,
-                Some(Body::DecisionApplied(_))
-            ),
-            "late proof of the same decision still reaches the journal"
-        );
-        assert!(sj.request("r1").unwrap().terminal);
         // Компакция идёт сегментами: наполнитель крутит их до следующего запроса,
         // как в соседнем тесте, иначе сегмент открытого запроса не удаляется.
         for chunk in 0..2 {
@@ -698,7 +677,7 @@ mod tests {
         );
         assert!(sj.request("r2").is_some());
         drop(sj);
-        let recovered = Sj::create(root.path()).unwrap();
+        let mut recovered = Sj::create(root.path()).unwrap();
         assert_eq!(
             recovered
                 .open_requests()
@@ -707,6 +686,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["r2"],
             "a reopened journal re-announces only the truly open request"
+        );
+        assert!(
+            recovered.request("r1").is_none(),
+            "the unconfirmed-only request was pruned, not an applied one"
+        );
+        // Позднее доказательство того же решения пишется и после чистки журнала.
+        let proof_seq = recovered
+            .append(Body::DecisionApplied(DecisionApplied {
+                request_id: "r1".into(),
+                decision_id: "d1".into(),
+                proof_kind: "late".into(),
+                proof_payload_json: b"{}".to_vec(),
+            }))
+            .unwrap();
+        recovered.flush().unwrap();
+        let shipped = recovered.journal.read_from(proof_seq, usize::MAX).unwrap();
+        assert!(
+            matches!(
+                RecordBody::decode(shipped[0].payload.as_slice())
+                    .unwrap()
+                    .body,
+                Some(Body::DecisionApplied(_))
+            ),
+            "late proof of the same decision still reaches the journal after pruning"
+        );
+        assert_eq!(
+            recovered
+                .open_requests()
+                .iter()
+                .map(|request| request.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["r2"],
+            "late proof does not resurrect the pruned request"
         );
     }
 

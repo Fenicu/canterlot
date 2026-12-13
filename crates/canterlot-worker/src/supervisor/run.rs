@@ -4870,6 +4870,9 @@ mod tests {
         transmit_queued: bool,
         decision_undetermined: bool,
         decision_calls: Vec<String>,
+        /// Запросы, которые адаптер всё ещё держит у себя после `Undetermined`:
+        /// брокер Claude после ошибки записи возвращает вызов в pending.
+        pending_requests: Vec<String>,
         refused: Vec<String>,
         compact_calls: usize,
         /// События, которые адаптер уже отдал бы без ожидания.
@@ -4970,6 +4973,7 @@ mod tests {
             let mut state = self.state.lock().unwrap();
             state.decision_calls.push(request_id.to_owned());
             if state.decision_undetermined {
+                state.pending_requests.push(request_id.to_owned());
                 DecisionOutcome::Undetermined
             } else {
                 DecisionOutcome::NotApplied("stub".into())
@@ -5004,11 +5008,11 @@ mod tests {
         }
 
         async fn refuse_request(&mut self, request_id: &str, _message: &str) {
-            self.state
-                .lock()
-                .unwrap()
-                .refused
-                .push(request_id.to_owned());
+            let mut state = self.state.lock().unwrap();
+            state.refused.push(request_id.to_owned());
+            state
+                .pending_requests
+                .retain(|pending| pending != request_id);
         }
 
         async fn steer(&mut self, input: &Transmission) -> SteerOutcome {
@@ -7133,8 +7137,10 @@ mod tests {
 
     /// Неподтверждённая передача: запрос закрыт для супервизора (вливание больше
     /// не откладывается до конца хода, повторная команда не передаётся адаптеру
-    /// второй раз), а соседний по-настоящему открытый запрос по-прежнему
-    /// откладывает вливание и получает отказ при конце хода.
+    /// второй раз — и после чистки журнала из SJ), а соседний по-настоящему
+    /// открытый запрос по-прежнему откладывает вливание. Адаптер неподтверждённый
+    /// запрос ещё держит у себя, поэтому конец хода обязан снять его отказом,
+    /// как делал до терминального состояния в SJ.
     #[tokio::test]
     async fn an_unconfirmed_decision_closes_the_request_without_retransmitting() {
         let (_dir, mut supervisor, state) = test_supervisor();
@@ -7166,6 +7172,11 @@ mod tests {
         };
         supervisor.on_decision(decision(&supervisor)).await.unwrap();
         assert_eq!(state.lock().unwrap().decision_calls, ["req-1"]);
+        assert_eq!(
+            state.lock().unwrap().pending_requests,
+            ["req-1"],
+            "the adapter still holds the unconfirmed request"
+        );
         let request = supervisor
             .sj
             .request("req-1")
@@ -7202,6 +7213,31 @@ mod tests {
                     && fact.decision_id == "d1"
                     && fact.reason == "already_transmitted"
         )));
+        // Отправка подтвердила журнал: неподтверждённый запрос из SJ ушёл,
+        // повторная команда адаптеру больше не передаётся.
+        assert!(
+            supervisor.sj.request("req-1").is_none(),
+            "acked unconfirmed request is pruned from the journal"
+        );
+        supervisor.on_decision(decision(&supervisor)).await.unwrap();
+        assert_eq!(
+            state.lock().unwrap().decision_calls,
+            ["req-1"],
+            "a retry after pruning never re-enters the adapter"
+        );
+        assert_eq!(
+            state.lock().unwrap().pending_requests,
+            ["req-1"],
+            "the retry does not touch the adapter-held request either"
+        );
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::DecisionNotApplied(fact)
+                if fact.request_id == "req-1"
+                    && fact.decision_id == "d1"
+                    && fact.reason == "request_closed"
+        )));
         // Пока открыт соседний запрос, вливание откладывается как раньше.
         let blocked = steer_deliver(&supervisor, first.0, "blocked by req-2");
         let blocked_key = steer_key(&blocked);
@@ -7235,8 +7271,9 @@ mod tests {
             "steer is not deferred for the rest of the turn: {bodies:?}"
         );
         assert!(supervisor.inputs[&key].accepted, "steer reached the agent");
-        // Конец хода отказывает по-настоящему открытому запросу, но не
-        // неподтверждённому: адаптер второй ответ по нему уже не примет.
+        // Конец хода отказывает и по-настоящему открытому запросу, и
+        // неподтверждённому, который адаптер всё ещё держит: снимок только
+        // открытых запросов его бы пропустил и оставил висеть между ходами.
         supervisor
             .on_adapter_event(permission_opened("req-3"))
             .await
@@ -7245,7 +7282,109 @@ mod tests {
             .on_adapter_event(run_finished(first.0, crate::adapter::RunEnd::Completed))
             .await
             .unwrap();
-        assert_eq!(state.lock().unwrap().refused, ["req-3"]);
+        assert_eq!(state.lock().unwrap().refused, ["req-1", "req-3"]);
+        assert!(
+            state.lock().unwrap().pending_requests.is_empty(),
+            "turn end retires every request the adapter still held"
+        );
+    }
+
+    /// Адаптер закрыл неподтверждённый запрос сам (событие `RequestClosed`):
+    /// его состояние у адаптера уже снято, конец хода повторно не отказывает.
+    #[tokio::test]
+    async fn a_close_event_for_an_unconfirmed_request_skips_turn_end_refusal() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().decision_undetermined = true;
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-1"))
+            .await
+            .unwrap();
+        supervisor
+            .on_decision(DeliverDecision {
+                request_id: "req-1".into(),
+                decision_id: "d1".into(),
+                generation: supervisor.spec.generation,
+                kind: "permission".into(),
+                decision_payload_json: serde_json::to_vec(&DecisionPayload::Permission {
+                    behavior: canterlot_proto::requests::PermissionBehavior::Allow,
+                    message: None,
+                })
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().pending_requests, ["req-1"]);
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestClosed {
+                request_id: "req-1".into(),
+                reason: "answered".into(),
+            })
+            .await
+            .unwrap();
+        // Адаптер событием подтвердил, что снял запрос у себя.
+        state
+            .lock()
+            .unwrap()
+            .pending_requests
+            .retain(|pending| pending != "req-1");
+        supervisor
+            .on_adapter_event(run_finished(first.0, crate::adapter::RunEnd::Completed))
+            .await
+            .unwrap();
+        assert!(
+            state.lock().unwrap().refused.is_empty(),
+            "an adapter-closed request is not refused again at turn end"
+        );
+    }
+
+    /// Прерывание закрывает неподтверждённый запрос внутри адаптера: конец
+    /// прерванного хода не отказывает ему второй раз.
+    #[tokio::test]
+    async fn an_interrupt_retires_an_unconfirmed_request_without_turn_end_refusal() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        {
+            let mut state = state.lock().unwrap();
+            state.decision_undetermined = true;
+            state.ack_interrupt = true;
+        }
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-1"))
+            .await
+            .unwrap();
+        supervisor
+            .on_decision(DeliverDecision {
+                request_id: "req-1".into(),
+                decision_id: "d1".into(),
+                generation: supervisor.spec.generation,
+                kind: "permission".into(),
+                decision_payload_json: serde_json::to_vec(&DecisionPayload::Permission {
+                    behavior: canterlot_proto::requests::PermissionBehavior::Allow,
+                    message: None,
+                })
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().pending_requests, ["req-1"]);
+        supervisor.on_interrupt("int-1".into(), 1).await.unwrap();
+        // Прерывание адаптера снимает его запросы внутри адаптера.
+        state
+            .lock()
+            .unwrap()
+            .pending_requests
+            .retain(|pending| pending != "req-1");
+        supervisor
+            .on_adapter_event(run_finished(first.0, crate::adapter::RunEnd::Interrupted))
+            .await
+            .unwrap();
+        assert!(
+            state.lock().unwrap().refused.is_empty(),
+            "an interrupted request is not refused again at turn end"
+        );
     }
 
     #[tokio::test]
