@@ -46,10 +46,7 @@ fn valid_late_cut(resolved: &ResolvedForkCut) -> bool {
     let Some(cut) = &resolved.cut else {
         return false;
     };
-    if !matches!(
-        cut.harness.as_str(),
-        "claude_code" | "codex" | "opencode" | "pi"
-    ) {
+    if !matches!(cut.harness.as_str(), "pi" | "opencode") {
         return false;
     }
     let valid_id = |value: &str| {
@@ -453,6 +450,10 @@ mod tests {
     fn an_invalid_late_cut_is_dropped_without_touching_the_finish() {
         let mut unknown_harness = late_cut("cut", 1);
         unknown_harness.cut.as_mut().unwrap().harness = "synthetic".into();
+        let mut legacy_claude = late_cut("cut", 1);
+        legacy_claude.cut.as_mut().unwrap().harness = "claude_code".into();
+        let mut legacy_codex = late_cut("cut", 1);
+        legacy_codex.cut.as_mut().unwrap().harness = "codex".into();
         let mut nul_harness = late_cut("cut", 1);
         nul_harness.cut.as_mut().unwrap().harness = "open\0code".into();
         let mut nul_native = late_cut("cut", 1);
@@ -470,6 +471,8 @@ mod tests {
             late_cut("cut", 0),
             late_cut("cut", u32::MAX),
             unknown_harness,
+            legacy_claude,
+            legacy_codex,
             nul_harness,
             nul_native,
             nul_cut,
