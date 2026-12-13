@@ -6114,3 +6114,6 @@ async fn clear_accepts_the_known_and_the_legacy_response_shapes() {
     assert_eq!(requests[3]["params"]["threadId"], "thread-goal");
     fake.close().await;
 }
+
+#[path = "codex_catalog.rs"]
+mod catalog;

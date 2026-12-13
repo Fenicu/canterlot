@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod events;
 pub mod home;
 pub mod input;
@@ -32,15 +33,17 @@ use crate::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, Capabilities, CloseMode,
         CompactOutcome, DecisionOutcome, DecisionProof, GoalCommandOutcome, InstructionMode,
-        InstructionSpec, InterruptOutcome, ModelCatalog, Phase, Proof, SettingsChange, StartSpec,
-        Started, SteerOutcome, Support, Transmission, TransmitOutcome, canterlot_mcp::Broker,
-        canterlot_mcp::BrokerEvent, held_tool::HeldTools, reaped,
+        InstructionSpec, InterruptOutcome, ModelCatalog, Phase, Proof, SessionCatalogHandle,
+        SettingsChange, StartSpec, Started, SteerOutcome, Support, Transmission, TransmitOutcome,
+        canterlot_mcp::Broker, canterlot_mcp::BrokerEvent, held_tool::HeldTools, reaped,
+        session_catalog_refusal,
     },
     config::CodexConfig,
     containment::Containment,
 };
 use canterlot_proto::goals::GoalAction;
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
+use canterlot_proto::worker::v1::{RequestSessionCatalog, SessionCatalogStatus};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -252,6 +255,36 @@ pub struct CodexAdapter {
     start_attempted: bool,
     relay_executable: Option<PathBuf>,
     crunch: Option<PendingCrunch>,
+    /// Срок одного запроса каталога исполнения; в тестах короче боевого.
+    catalog_timeout: Duration,
+    /// Текущая привязка снимка каталога: только ключ выбора → имя, без путей.
+    catalog_selections: HashMap<String, String>,
+    /// Запрос каталога, ждущий ответа сервера.
+    catalog_pending: Option<catalog::PendingCatalog>,
+    /// Ответ каталога на фоновой проекции файлов.
+    catalog_inflight: Option<catalog::InflightCatalog>,
+    /// Эпоха событий: ход, настройки и `skills/changed` её двигают.
+    catalog_epoch: u64,
+    /// Счётчик процессов: замена сервера двигает его даже при тех же id.
+    catalog_process_seq: u64,
+    /// Версия бинарника, которой запущен текущий процесс (проба старта).
+    catalog_probe_version: Option<String>,
+    /// Сырой каталог из ответа сервера о треде: строка без единого
+    /// файлового вызова по ней; доверенным становится только при точном
+    /// совпадении с каноническим рабочим каталогом запуска.
+    catalog_cwd: Option<String>,
+    /// Канонический доверенный рабочий каталог, вычисленный по запросу.
+    catalog_trusted_cwd: Option<PathBuf>,
+    /// Исходящий запрос каталога отдельно от ответов на запросы сервера:
+    /// чистка коллизий чужих ответов его не касается, а отмена снимает.
+    catalog_outbound: Option<Value>,
+    /// Стража текущего снимка: отзывается при обесценивании раньше, чем
+    /// ручка успеет отдать готовый список.
+    catalog_guard: Option<std::sync::Arc<crate::adapter::SessionCatalogGuard>>,
+    /// Привязка исполнения из `StartSpec`: без неё запрос некому сверить.
+    catalog_execution: Option<(Uuid, u64)>,
+    /// Исполнение началось форком: первичным оно не является никогда.
+    catalog_was_fork: bool,
 }
 
 /// Ход, кончившийся лимитом без исчерпанного окна в снимке: свежее чтение
@@ -277,6 +310,22 @@ struct PendingTurn {
     rpc_id: i64,
     command_id: Uuid,
     settings: Option<SettingsChange>,
+}
+
+/// Забрать строку каталога из слота и отдать писателю одним вызовом.
+/// Слот пуст с момента забора: повторной отправки той же строки не будет
+/// ни при ошибке записи, ни при отмене ожидающего будущего (писатель
+/// буферизует строку до своего первого ожидания).
+async fn take_and_write<W>(
+    slot: &mut Option<Value>,
+    writer: &mut W,
+    mut write: impl AsyncFnMut(&mut W, Value) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let Some(line) = slot.take() else {
+        return Ok(false);
+    };
+    write(writer, line).await?;
+    Ok(true)
 }
 
 /// Инструкции адаптера до перезапуска со сменой: к ним он возвращается, если ход
@@ -365,7 +414,401 @@ impl CodexAdapter {
             start_attempted: false,
             relay_executable: None,
             crunch: None,
+            catalog_timeout: Duration::from_secs(10),
+            catalog_selections: HashMap::new(),
+            catalog_pending: None,
+            catalog_inflight: None,
+            catalog_epoch: 0,
+            catalog_process_seq: 0,
+            catalog_probe_version: None,
+            catalog_cwd: None,
+            catalog_trusted_cwd: None,
+            catalog_outbound: None,
+            catalog_guard: None,
+            catalog_execution: None,
+            catalog_was_fork: false,
         }
+    }
+
+    /// Срок запроса каталога для тестов.
+    pub fn with_catalog_timeout(mut self, timeout: Duration) -> Self {
+        self.catalog_timeout = timeout;
+        self
+    }
+
+    /// Имя по ключу выбора текущего снимка; снимок мёртв вместе с процессом.
+    pub fn session_catalog_selection(&self, selection_id: &str) -> Option<String> {
+        // Ключ сам по себе не власть: отсутствующая или отозванная стража
+        // означает, что пригодного снимка нет, даже если карта ещё полна.
+        match self.catalog_guard.as_ref() {
+            Some(guard) if !guard.revoked() => {}
+            _ => return None,
+        }
+        self.catalog_selections.get(selection_id).cloned()
+    }
+
+    // --- живой каталог исполнения -------------------------------------------
+    // Один запрос за раз; ответ завершает ручку, а не событие адаптера.
+    // Условия готовности: совпадение исполнения и поколения из запуска,
+    // первичный (не форк, не делегированный, не боковой) тред, доказанная
+    // версия пробы и ответа сервера, каталог из ответа сервера и простой.
+    // Корень разговора и очередь супервизора адаптер не видит: их доказывает
+    // вызывающий перед вызовом.
+
+    fn current_catalog_token(&self) -> Option<catalog::CatalogToken> {
+        let effective = self.effective.as_ref()?;
+        if effective.thread_id.is_empty() {
+            return None;
+        }
+        // Сырой ответ сервера сверяется строкой с доверенным каталогом;
+        // файловый вызов по нему не делается ни здесь, ни раньше.
+        let raw = self.catalog_cwd.as_deref()?;
+        if !skills::clean_absolute(raw) {
+            return None;
+        }
+        let trusted = self.catalog_trusted_cwd.as_ref()?;
+        if trusted.to_str() != Some(raw) {
+            return None;
+        }
+        Some(catalog::CatalogToken {
+            process_seq: self.catalog_process_seq,
+            epoch: self.catalog_epoch,
+            thread_id: effective.thread_id.clone(),
+            cwd: trusted.clone(),
+            probe_version: self.catalog_probe_version.clone()?,
+            thread_version: effective.cli_version.clone(),
+        })
+    }
+
+    /// Снять старый снимок: карта выбора чистится, стража отзывается —
+    /// готовый, но ещё не забранный ответ ручки права не сохранит.
+    fn clear_catalog_snapshot(&mut self) {
+        self.catalog_selections.clear();
+        if let Some(guard) = self.catalog_guard.take() {
+            guard.revoke();
+        }
+    }
+
+    /// Граница записи: слот каталога уходит на провод только при живом
+    /// отправителе, непросроченном сроке, совпадении токена и простое.
+    /// Вызывается непосредственно перед записью на любом пути сброса.
+    fn revalidate_catalog_outbound(&mut self) -> bool {
+        let Some(pending) = self.catalog_pending.as_ref() else {
+            self.catalog_outbound = None;
+            return false;
+        };
+        if pending.sender.is_closed() {
+            self.clear_catalog_snapshot();
+            self.catalog_outbound = None;
+            let pending = self.catalog_pending.take().expect("checked above");
+            self.rpc.forget(pending.rpc_id);
+            return false;
+        }
+        if Instant::now() >= pending.deadline || self.catalog_busy_now() {
+            self.abort_catalog(SessionCatalogStatus::Busy);
+            return false;
+        }
+        let matches = self
+            .current_catalog_token()
+            .is_some_and(|current| current == pending.token);
+        if !matches {
+            let replaced = self.current_catalog_token().is_none_or(|current| {
+                current.process_seq
+                    != self
+                        .catalog_pending
+                        .as_ref()
+                        .expect("checked above")
+                        .token
+                        .process_seq
+            });
+            let status = if replaced {
+                SessionCatalogStatus::Unavailable
+            } else {
+                SessionCatalogStatus::Busy
+            };
+            self.abort_catalog(status);
+            return false;
+        }
+        true
+    }
+
+    /// Запись ушла в штатную очередь процесса, но не подтвердилась: строку
+    /// не повторяем (дубль уже предзаписан), запрос забывается молча —
+    /// ответ по нему не публикуется никому.
+    fn fail_catalog_write(&mut self) {
+        self.clear_catalog_snapshot();
+        self.catalog_outbound = None;
+        if let Some(pending) = self.catalog_pending.take() {
+            self.rpc.forget(pending.rpc_id);
+        }
+    }
+
+    /// Завершённая фоновая проекция без живой ручки больше место не держит.
+    fn discard_finished_catalog(&mut self) {
+        if self
+            .catalog_inflight
+            .as_ref()
+            .is_some_and(|inflight| inflight.sender.is_none() && inflight.task.is_finished())
+        {
+            self.catalog_inflight = None;
+        }
+    }
+
+    fn catalog_busy_now(&self) -> bool {
+        self.turn_running()
+            || self.compact_pending.is_some()
+            || self.compact_manual
+            || self.compact_turn
+            || self.pending_instructions.is_some()
+            || self.crunch.is_some()
+            || self.decision_wait.is_some()
+    }
+
+    fn abort_catalog(&mut self, status: SessionCatalogStatus) {
+        self.clear_catalog_snapshot();
+        self.catalog_outbound = None;
+        if let Some(pending) = self.catalog_pending.take() {
+            self.rpc.forget(pending.rpc_id);
+            let _ = pending
+                .sender
+                .send(session_catalog_refusal(pending.request, status));
+        }
+        if let Some(inflight) = self.catalog_inflight.as_mut() {
+            // Задача остаётся отслеженной до конца: отменённая блокирующая
+            // проекция не отцепляется вникуда, место снимка она уже не держит.
+            inflight.task.abort();
+            if let Some(sender) = inflight.sender.take() {
+                let _ = sender.send(session_catalog_refusal(inflight.request.clone(), status));
+            }
+        }
+    }
+
+    /// Событие внутри того же процесса обесценило запрос: ответ больше не
+    /// доказывает свежесть, ручка получает временный отказ.
+    fn invalidate_catalog(&mut self, status: SessionCatalogStatus) {
+        self.catalog_epoch += 1;
+        self.catalog_selections.clear();
+        self.abort_catalog(status);
+    }
+
+    /// Процесс заменён или умер: прежняя привязка не воскреснет даже при
+    /// тех же id треда и каталога — счётчик процессов уже сдвинулся.
+    fn reset_catalog_process(&mut self) {
+        self.catalog_process_seq += 1;
+        self.catalog_epoch += 1;
+        self.catalog_selections.clear();
+        self.catalog_cwd = None;
+        self.catalog_trusted_cwd = None;
+        self.catalog_probe_version = None;
+        self.abort_catalog(SessionCatalogStatus::Unavailable);
+    }
+
+    /// Сырой каталог нового треда — только из его ответа и только при
+    /// доказанном-id продолжении: чужой возобновлённый тред доверия не даёт.
+    fn note_effective_cwd(&mut self, effective: &thread::Effective, expected: Option<&str>) {
+        self.catalog_cwd = match expected {
+            Some(thread_id) if thread_id != effective.thread_id => None,
+            _ => effective.cwd.clone(),
+        };
+        self.catalog_trusted_cwd = None;
+    }
+
+    async fn settle_catalogs(&mut self) {
+        let now = Instant::now();
+        if let Some(pending) = &self.catalog_pending {
+            if pending.sender.is_closed() {
+                let pending = self.catalog_pending.take().expect("checked above");
+                self.rpc.forget(pending.rpc_id);
+                self.catalog_outbound = None;
+            } else if now >= pending.deadline {
+                let pending = self.catalog_pending.take().expect("checked above");
+                self.rpc.forget(pending.rpc_id);
+                self.catalog_outbound = None;
+                let _ = pending.sender.send(session_catalog_refusal(
+                    pending.request,
+                    SessionCatalogStatus::Busy,
+                ));
+            }
+        }
+        let Some(inflight) = self.catalog_inflight.as_mut() else {
+            return;
+        };
+        if let Some(sender) = &inflight.sender
+            && sender.is_closed()
+        {
+            // Ручку бросили: задачу не отцепляем, а дожимаем до конца молча.
+            inflight.task.abort();
+            inflight.sender = None;
+            return;
+        }
+        if !inflight.task.is_finished() {
+            if now >= inflight.deadline
+                && let Some(sender) = inflight.sender.take()
+            {
+                inflight.task.abort();
+                let _ = sender.send(session_catalog_refusal(
+                    inflight.request.clone(),
+                    SessionCatalogStatus::Busy,
+                ));
+            }
+            return;
+        }
+        let mut inflight = self.catalog_inflight.take().expect("checked above");
+        // Задача уже завершена (`is_finished` выше): ожидание готово сразу.
+        let projection = (&mut inflight.task).await.ok().flatten();
+        let Some(sender) = inflight.sender.take() else {
+            return;
+        };
+        // Срок и живость перепроверяются в момент завершения, а не запроса:
+        // готовая проекция после срока или при живом ходе не уходит.
+        let current = self.current_catalog_token();
+        let token_matches = current
+            .as_ref()
+            .is_some_and(|current| current == &inflight.token);
+        let stale = Instant::now() >= inflight.deadline || self.catalog_busy_now();
+        if token_matches && !stale {
+            let reply = catalog::reply_from_projection(
+                inflight.request.clone(),
+                &match &projection {
+                    Some(projection) => projection.clone(),
+                    None => skills::SkillsProjection::Unavailable,
+                },
+            );
+            let selections: HashMap<String, String> = reply
+                .entries
+                .iter()
+                .map(|entry| (entry.selection_id.clone(), entry.name.clone()))
+                .collect();
+            let ready = reply.status == SessionCatalogStatus::Ready as i32;
+            // Карта снимка становится пригодной только после состоявшейся
+            // доставки и только под живой стражей; провал отправки следов
+            // не оставляет.
+            match sender.send(reply) {
+                Ok(()) if ready => {
+                    if self
+                        .catalog_guard
+                        .as_ref()
+                        .is_some_and(|guard| !guard.revoked())
+                    {
+                        self.catalog_selections = selections;
+                    } else {
+                        self.catalog_selections.clear();
+                    }
+                }
+                Ok(()) => self.catalog_selections.clear(),
+                Err(_) => self.clear_catalog_snapshot(),
+            }
+        } else {
+            let replaced =
+                current.is_none_or(|current| current.process_seq != inflight.token.process_seq);
+            let status = if replaced {
+                SessionCatalogStatus::Unavailable
+            } else {
+                SessionCatalogStatus::Busy
+            };
+            let _ = sender.send(session_catalog_refusal(inflight.request, status));
+        }
+    }
+
+    fn start_catalog_projection(&mut self, result: RpcResult) {
+        let Some(pending) = self.catalog_pending.take() else {
+            return;
+        };
+        let cwd = pending.token.cwd.clone();
+        let value = result.ok();
+        let task = tokio::task::spawn_blocking(move || catalog::project_blocking(cwd, value));
+        self.catalog_inflight = Some(catalog::InflightCatalog {
+            request: pending.request,
+            token: pending.token,
+            deadline: pending.deadline,
+            sender: Some(pending.sender),
+            task,
+        });
+    }
+
+    fn request_catalog_live(&mut self, request: RequestSessionCatalog) -> SessionCatalogHandle {
+        self.discard_finished_catalog();
+        let identity_ok = request.harness == "codex"
+            && catalog::canonical_uuid(&request.request_id)
+            && catalog::canonical_uuid(&request.conversation_id)
+            && catalog::canonical_uuid(&request.execution_id)
+            && self
+                .catalog_execution
+                .is_some_and(|(execution, generation)| {
+                    request.execution_id == execution.to_string()
+                        && request.execution_generation == generation
+                        && generation != 0
+                });
+        if !identity_ok {
+            // Неизвестный запрос не снимает стражу живого запроса: снимок
+            // чистится только когда активного уточнения нет.
+            if self.catalog_pending.is_none() && self.catalog_inflight.is_none() {
+                self.clear_catalog_snapshot();
+            }
+            return SessionCatalogHandle::ready(session_catalog_refusal(
+                request,
+                SessionCatalogStatus::Unavailable,
+            ));
+        }
+        if self.catalog_pending.is_some() || self.catalog_inflight.is_some() {
+            return SessionCatalogHandle::ready(session_catalog_refusal(
+                request,
+                SessionCatalogStatus::Busy,
+            ));
+        }
+        // Новый запрос и любой отказ после него снимают прежний снимок.
+        self.clear_catalog_snapshot();
+        if self.catalog_busy_now() {
+            return SessionCatalogHandle::ready(session_catalog_refusal(
+                request,
+                SessionCatalogStatus::Busy,
+            ));
+        }
+        let primary = !self.catalog_was_fork && !self.ephemeral_thread && !self.isolate_mcp;
+        let version_ok = self.catalog_probe_version.as_deref() == Some(catalog::CATALOG_VERSION)
+            && self
+                .effective
+                .as_ref()
+                .is_some_and(|effective| effective.cli_version == catalog::CATALOG_VERSION);
+        let alive = self.proc.is_some()
+            && !self.eof
+            && !self.exited
+            && self.translator.is_some()
+            && self.effective.is_some();
+        if self.catalog_trusted_cwd.is_none() {
+            self.catalog_trusted_cwd = catalog::canonical_trusted(&self.workdir);
+        }
+        let Some(token) = self.current_catalog_token() else {
+            return SessionCatalogHandle::ready(session_catalog_refusal(
+                request,
+                SessionCatalogStatus::Unavailable,
+            ));
+        };
+        if !primary || !version_ok || !alive {
+            return SessionCatalogHandle::ready(session_catalog_refusal(
+                request,
+                SessionCatalogStatus::Unavailable,
+            ));
+        }
+        let deadline = crate::adapter::catalog_deadline_after(self.catalog_timeout);
+        let (handle, sender, guard) = SessionCatalogHandle::pending(deadline);
+        let (id, message) = self.rpc.request(
+            "skills/list",
+            json!({
+                "cwds": [token.cwd.to_string_lossy()],
+                "forceReload": true,
+            }),
+        );
+        self.catalog_guard = Some(guard);
+        self.catalog_pending = Some(catalog::PendingCatalog {
+            rpc_id: id,
+            token,
+            deadline,
+            request,
+            sender,
+        });
+        self.catalog_outbound = Some(message);
+        handle
     }
 
     /// Сроки рукопожатия для тестов: обычный шаг и ожидание переноса sqlite.
@@ -432,6 +875,7 @@ impl CodexAdapter {
     }
 
     fn push_process_exited(&mut self, event: AdapterEvent) {
+        self.reset_catalog_process();
         self.reset_mcp_statuses();
         self.events.push_back(event);
     }
@@ -467,6 +911,7 @@ impl CodexAdapter {
     // Одно чтение stdout, событие брокера, конец свежего чтения лимитов или
     // проверка выхода. Отмена безопасна: обработка синхронна, состояние в `self`.
     async fn pump_once(&mut self) {
+        self.settle_catalogs().await;
         if self.exited || self.proc.is_none() {
             let result = crunch_done(&mut self.crunch).await;
             self.finish_crunch(result);
@@ -506,11 +951,22 @@ impl CodexAdapter {
 
     fn dispatch_line(&mut self, line: StdoutLine) {
         match line {
-            StdoutLine::Eof => self.eof = true,
+            StdoutLine::Eof => {
+                self.eof = true;
+                // Конец потока обесценивает запрос сразу, не дожидаясь выхода.
+                self.reset_catalog_process();
+            }
             StdoutLine::Oversized(_) => self.diagnostic("oversized_frame", false),
             StdoutLine::Line(line) => match rpc::classify(&line) {
                 Incoming::Response { id, result } => {
-                    if self.rpc.resolve(&id).is_some()
+                    let method = self.rpc.resolve(&id);
+                    let catalog_reply = method == Some("skills/list")
+                        && matches!(&id, RpcId::Int(number) if self.catalog_pending.as_ref().is_some_and(|pending| pending.rpc_id == *number));
+                    if catalog_reply {
+                        // Ответ каталога не обычный `responses`: его проекция
+                        // идёт фоном, а ручка завершится сама по себе.
+                        self.start_catalog_projection(result);
+                    } else if method.is_some()
                         && let RpcId::Int(number) = id
                     {
                         self.responses.insert(number, result);
@@ -554,6 +1010,10 @@ impl CodexAdapter {
 
     // Уведомления без ожидания: перевод и очередь событий.
     fn feed_notification(&mut self, method: &str, params: &Value) -> Vec<Translated> {
+        // Глобальный сброс каталога сервера: летящий снимок устарел.
+        if method == "skills/changed" {
+            self.invalidate_catalog(SessionCatalogStatus::Busy);
+        }
         self.note_mcp_status(method, params);
         if let Some(event) = mcp::startup_status_event(method, params) {
             self.events.push_back(event);
@@ -754,6 +1214,10 @@ impl CodexAdapter {
             }
             Translated::Goal { goal } => self.events.push_back(AdapterEvent::Goal { goal }),
             Translated::SettingsUpdated(settings) => {
+                self.invalidate_catalog(SessionCatalogStatus::Busy);
+                // Настройки могли сменить каталог треда: сырая строка устарела.
+                self.catalog_cwd = None;
+                self.catalog_trusted_cwd = None;
                 if let Some(effective) = self.effective.as_mut() {
                     if let Some(policy) = settings.get("approvalPolicy") {
                         effective.approval_policy = policy.clone();
@@ -1171,16 +1635,46 @@ impl CodexAdapter {
     // Строка уходит в буфер процесса синхронно, до первой точки ожидания:
     // отмена посреди записи её не теряет и не рвёт (дописывается следующим вызовом).
     async fn flush_writes(&mut self) {
+        // Фаза первая: прежний вывод процесса и ответы на запросы сервера.
+        // Ошибка здесь — немедленный выход: каталог в этом сбросе не трогаем.
+        {
+            let Some(proc) = self.proc.as_mut() else {
+                return;
+            };
+            if proc.flush_out().await.is_err() {
+                return;
+            }
+            while let Some(line) = self.pending_writes.pop_front() {
+                if proc.write_message(&line).await.is_err() {
+                    return;
+                }
+            }
+        }
+        // Фаза вторая: перепроверка после ВСЕХ ожиданий первой фазы —
+        // ручка могла быть брошена, срок пройти, ход начаться за это время.
+        if self.catalog_outbound.is_none() || self.proc.is_none() {
+            return;
+        }
+        if !self.revalidate_catalog_outbound() {
+            return;
+        }
+        // Фаза третья: слот забирается один раз, и_owned строка уходит
+        // писателю без единого ожидания между забором и вызовом записи:
+        // запись буферизует строку до своего первого ожидания, поэтому
+        // отмена будущего после вызова дубля не даст, а слот уже пуст.
         let Some(proc) = self.proc.as_mut() else {
             return;
         };
-        if proc.flush_out().await.is_err() {
-            return;
-        }
-        while let Some(line) = self.pending_writes.pop_front() {
-            if proc.write_message(&line).await.is_err() {
-                break;
-            }
+        let failed = take_and_write(
+            &mut self.catalog_outbound,
+            proc,
+            async move |proc: &mut AppServerProcess, line: Value| proc.write_message(&line).await,
+        )
+        .await
+        .is_err();
+        if failed {
+            // Не повторяем: строка могла быть предзаписана в очередь процесса.
+            self.fail_catalog_write();
         }
     }
 
@@ -1412,6 +1906,12 @@ impl CodexAdapter {
                 .map(|proc| proc.start_ticks)
                 .unwrap_or_default(),
         };
+        let expected_thread = if spec.fork.is_none() {
+            spec.native_conversation_id.as_deref()
+        } else {
+            None
+        };
+        self.note_effective_cwd(&effective, expected_thread);
         self.effective = Some(effective);
         Ok(started)
     }
@@ -1449,15 +1949,15 @@ impl CodexAdapter {
         home: Option<&CodexHome>,
         group: &dyn Containment,
     ) -> Option<AppServerProcess> {
-        if version::check_with_cache(
+        match version::check_with_cache(
             &self.cfg.executable,
             self.cli_version_probe,
             self.cli_version_cache.as_deref(),
         )
         .await
-        .is_err()
         {
-            return None;
+            Ok(found) => self.catalog_probe_version = Some(found.label().to_owned()),
+            Err(_) => return None,
         }
         let relay = self
             .relay_executable
@@ -1616,6 +2116,7 @@ impl CodexAdapter {
 
     /// Остановить текущий app-server и забыть состояние его соединения.
     async fn discard_server(&mut self) {
+        self.reset_catalog_process();
         self.reset_mcp_statuses();
         self.stop_old_server().await;
         // Дочитанные кадры прежнего процесса не должны попасть в снимок нового.
@@ -1647,6 +2148,7 @@ impl CodexAdapter {
         self.handshake_base().await?;
         let thread_id = self.thread_id();
         let effective = self.resume_thread(&thread_id, launch).await?;
+        self.note_effective_cwd(&effective, Some(&thread_id));
         self.confirm_mcp_statuses(&effective.thread_id);
         Ok(effective)
     }
@@ -1830,6 +2332,8 @@ impl CodexAdapter {
     }
 
     fn begin_turn(&mut self, turn_id: &str, command_id: Uuid) {
+        // Новый ход в любом процессе эпохи: каталог до него не доказан.
+        self.invalidate_catalog(SessionCatalogStatus::Busy);
         if let Some(translator) = self.translator.as_mut() {
             translator.begin_turn(turn_id, command_id);
         }
@@ -2028,6 +2532,7 @@ impl CodexAdapter {
         let Some(change) = change else {
             return;
         };
+        self.invalidate_catalog(SessionCatalogStatus::Busy);
         if let Some(model) = change.model.clone() {
             if let Some(effective) = self.effective.as_mut() {
                 effective.model = model.clone();
@@ -2441,6 +2946,10 @@ impl Adapter for CodexAdapter {
         true
     }
 
+    fn request_session_catalog(&mut self, request: RequestSessionCatalog) -> SessionCatalogHandle {
+        self.request_catalog_live(request)
+    }
+
     async fn goal_command(
         &mut self,
         action: GoalAction,
@@ -2520,6 +3029,8 @@ impl Adapter for CodexAdapter {
             return Err(AdapterError::AlreadyStarted);
         }
         self.start_attempted = true;
+        self.catalog_execution = Some((spec.execution_id, spec.generation));
+        self.catalog_was_fork = spec.fork.is_some();
         let found = match version::check_with_cache(
             &self.cfg.executable,
             self.cli_version_probe,
@@ -2554,6 +3065,7 @@ impl Adapter for CodexAdapter {
         if matches!(found, version::CliVersion::UntestedNewer(_)) {
             self.diagnostic("untested_cli_version", false);
         }
+        self.catalog_probe_version = Some(found.label().to_owned());
         self.mode = PermissionMode::parse(&spec.permission_mode)
             .map_err(|_| AdapterError::StartFailed("unknown_permission_mode"))?;
         self.effort = (!spec.effort.is_empty()).then(|| spec.effort.clone());
@@ -2620,6 +3132,8 @@ impl Adapter for CodexAdapter {
     }
 
     async fn transmit(&mut self, input: &Transmission, group: &dyn Containment) -> TransmitOutcome {
+        // До первой точки ожидания: летящий каталог пережил бы начало хода.
+        self.invalidate_catalog(SessionCatalogStatus::Busy);
         if self.proc.is_none() || self.exited || self.eof {
             return TransmitOutcome::Undetermined;
         }
@@ -2691,6 +3205,8 @@ impl Adapter for CodexAdapter {
         if thread_id.is_empty() {
             return CompactOutcome::Failed;
         }
+        // Сжатие — то самое событие, при котором каталог уже не доказан.
+        self.invalidate_catalog(SessionCatalogStatus::Busy);
         let (id, message) = self.rpc.request(
             "thread/compact/start",
             serde_json::json!({ "threadId": thread_id }),
@@ -2779,6 +3295,7 @@ impl Adapter for CodexAdapter {
     /// Протухший `expectedTurnId` (`-32600`) — не отказ, а конец хода:
     /// ввод остаётся в очереди и уйдёт следующим ходом.
     async fn steer(&mut self, input: &Transmission) -> SteerOutcome {
+        self.invalidate_catalog(SessionCatalogStatus::Busy);
         let Some(active) = self.outbox.active().cloned() else {
             return SteerOutcome::NotApplicable("no_turn".into());
         };
@@ -2880,6 +3397,7 @@ impl Adapter for CodexAdapter {
 
     async fn next_event(&mut self) -> AdapterEvent {
         loop {
+            self.settle_catalogs().await;
             self.compact_timed_out();
             self.flush_writes().await;
             self.settle_late_turn();
@@ -2895,6 +3413,7 @@ impl Adapter for CodexAdapter {
         mode: CloseMode,
         group: &dyn Containment,
     ) -> Result<(), AdapterError> {
+        self.reset_catalog_process();
         if let Some(pending) = self.crunch.take() {
             pending.task.abort();
         }
@@ -2924,5 +3443,209 @@ impl Adapter for CodexAdapter {
             self.exited = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod catalog_revalidate_tests {
+    use super::*;
+    use crate::adapter::catalog_deadline_after;
+
+    fn request() -> RequestSessionCatalog {
+        RequestSessionCatalog {
+            request_id: Uuid::now_v7().to_string(),
+            conversation_id: Uuid::now_v7().to_string(),
+            execution_id: Uuid::now_v7().to_string(),
+            execution_generation: 1,
+            harness: "codex".into(),
+        }
+    }
+
+    fn adapter_with_pending(deadline: Instant) -> (CodexAdapter, SessionCatalogHandle) {
+        let mut adapter = CodexAdapter::new(
+            CodexConfig::default(),
+            PathBuf::new(),
+            Duration::from_secs(5),
+        );
+        let cwd = "/synthetic/project";
+        adapter.effective = Some(thread::Effective {
+            thread_id: "thread-1".into(),
+            model: "model".into(),
+            approval_policy: Value::Null,
+            sandbox: Value::Null,
+            instruction_sources: 0,
+            cli_version: "0.177.4".into(),
+            cwd: Some(cwd.into()),
+        });
+        adapter.catalog_cwd = Some(cwd.into());
+        adapter.catalog_trusted_cwd = Some(PathBuf::from(cwd));
+        adapter.catalog_probe_version = Some("0.177.4".into());
+        let token = adapter.current_catalog_token().expect("token");
+        let (handle, sender, guard) = SessionCatalogHandle::pending(deadline);
+        adapter.catalog_guard = Some(guard);
+        let (id, message) = adapter.rpc.request("skills/list", json!({}));
+        adapter.catalog_pending = Some(catalog::PendingCatalog {
+            rpc_id: id,
+            request: request(),
+            token,
+            deadline,
+            sender,
+        });
+        adapter.catalog_outbound = Some(message);
+        (adapter, handle)
+    }
+
+    #[test]
+    fn live_pending_passes_the_flush_boundary() {
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
+        let (mut adapter, mut handle) = adapter_with_pending(deadline);
+        assert!(adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_some());
+        assert!(adapter.catalog_pending.is_some());
+        assert!(!handle.is_finished());
+    }
+
+    #[test]
+    fn expired_pending_is_forgotten_at_the_flush_boundary() {
+        let (mut adapter, mut handle) =
+            adapter_with_pending(catalog_deadline_after(Duration::ZERO));
+        assert!(!adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_none());
+        assert!(adapter.catalog_pending.is_none());
+        let reply = handle.try_take().expect("busy refusal");
+        assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+    }
+
+    #[test]
+    fn dropped_handle_is_forgotten_at_the_flush_boundary() {
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
+        let (mut adapter, handle) = adapter_with_pending(deadline);
+        drop(handle);
+        assert!(!adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_none());
+        assert!(adapter.catalog_pending.is_none());
+        assert_eq!(adapter.session_catalog_selection("anything"), None);
+    }
+
+    #[test]
+    fn busy_adapter_blocks_the_flush_boundary() {
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
+        let (mut adapter, mut handle) = adapter_with_pending(deadline);
+        adapter.pending_instructions = Some(PendingInstructions::new("synthetic"));
+        assert!(!adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_none());
+        assert!(adapter.catalog_pending.is_none());
+        let reply = handle.try_take().expect("busy refusal");
+        assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+    }
+
+    #[tokio::test]
+    async fn drop_during_preceding_await_blocks_the_write() {
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
+        let (mut adapter, handle) = adapter_with_pending(deadline);
+        drop(handle);
+        tokio::task::yield_now().await;
+        assert!(!adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_none());
+        assert!(adapter.catalog_pending.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_during_preceding_await_blocks_the_write() {
+        let deadline = catalog_deadline_after(Duration::from_secs(60));
+        let (mut adapter, handle) = adapter_with_pending(deadline);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(!adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_none());
+        assert!(adapter.catalog_pending.is_none());
+        drop(handle);
+    }
+
+    /// Писатель как настоящий процесс: буферизует строку синхронно, затем
+    /// ждёт провод навсегда (запись) или сразу отказывает (ошибка).
+    struct StallWriter {
+        buffered: Vec<Value>,
+    }
+
+    impl StallWriter {
+        async fn write_stall(&mut self, line: Value) -> std::io::Result<()> {
+            self.buffered.push(line);
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+
+        async fn write_ok(&mut self, line: Value) -> std::io::Result<()> {
+            self.buffered.push(line);
+            Ok(())
+        }
+
+        async fn write_err(&mut self, line: Value) -> std::io::Result<()> {
+            self.buffered.push(line);
+            Err(std::io::Error::other("synthetic write failure"))
+        }
+    }
+
+    #[test]
+    fn cancelled_handoff_appends_exactly_once_and_leaves_the_slot_empty() {
+        use std::future::Future as _;
+        let mut slot = Some(json!({"id": 7, "method": "skills/list", "params": {}}));
+        let mut writer = StallWriter {
+            buffered: Vec::new(),
+        };
+        let mut handoff = Box::pin(take_and_write(
+            &mut slot,
+            &mut writer,
+            async move |writer: &mut StallWriter, line: Value| writer.write_stall(line).await,
+        ));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(handoff.as_mut().poll(&mut context).is_pending());
+        drop(handoff);
+        assert_eq!(writer.buffered.len(), 1);
+        assert!(slot.is_none(), "slot is taken before the writer is called");
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_is_not_requeued() {
+        let mut slot = Some(json!({"id": 7, "method": "skills/list", "params": {}}));
+        let mut writer = StallWriter {
+            buffered: Vec::new(),
+        };
+        let result = take_and_write(
+            &mut slot,
+            &mut writer,
+            async move |writer: &mut StallWriter, line: Value| writer.write_err(line).await,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(slot.is_none());
+        assert_eq!(writer.buffered.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn successful_handoff_writes_once_and_takes_the_slot() {
+        let mut slot = Some(json!({"id": 7, "method": "skills/list", "params": {}}));
+        let mut writer = StallWriter {
+            buffered: Vec::new(),
+        };
+        let written = take_and_write(
+            &mut slot,
+            &mut writer,
+            async move |writer: &mut StallWriter, line: Value| writer.write_ok(line).await,
+        )
+        .await
+        .expect("written");
+        assert!(written);
+        assert!(slot.is_none());
+        assert_eq!(writer.buffered.len(), 1);
+        let mut empty: Option<Value> = None;
+        let written = take_and_write(
+            &mut empty,
+            &mut writer,
+            async move |writer: &mut StallWriter, line: Value| writer.write_ok(line).await,
+        )
+        .await
+        .expect("no line");
+        assert!(!written);
+        assert_eq!(writer.buffered.len(), 1);
     }
 }
