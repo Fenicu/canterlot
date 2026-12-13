@@ -43,6 +43,8 @@ pub enum IdleOutcome {
     Failed,
 }
 
+const MAX_ID_BYTES: usize = 128;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryRecord {
     pub id: String,
@@ -300,8 +302,14 @@ fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixErr
         return Err(PrefixError::UnsupportedRecord);
     };
     let id = required_string(map, "id")?;
+    if id.len() > MAX_ID_BYTES {
+        return Err(PrefixError::UnsupportedRecord);
+    }
     if let Some(owner) = map.get("sessionID") {
         let owner = owner.as_str().ok_or(PrefixError::UnsupportedRecord)?;
+        if owner.len() > MAX_ID_BYTES {
+            return Err(PrefixError::UnsupportedRecord);
+        }
         if owner != session_id {
             return Err(PrefixError::WrongSession);
         }
@@ -328,7 +336,7 @@ fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixErr
                 if let Some(command) = metadata_map.get("canterlot_command") {
                     let command = command
                         .as_str()
-                        .filter(|text| !text.is_empty())
+                        .filter(|text| !text.is_empty() && text.len() <= MAX_ID_BYTES)
                         .ok_or(PrefixError::UnsupportedRecord)?;
                     command_id = Some(command.to_owned());
                 }
@@ -513,6 +521,7 @@ pub struct HistoryAccumulator {
     pages: usize,
     bytes_spent: usize,
     items: usize,
+    poisoned: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -543,6 +552,7 @@ impl HistoryAccumulator {
             pages: 0,
             bytes_spent: 0,
             items: 0,
+            poisoned: false,
         }
     }
 
@@ -551,6 +561,23 @@ impl HistoryAccumulator {
     }
 
     pub fn push_page(&mut self, page: PageInput<'_>) -> Result<(), PrefixError> {
+        if self.poisoned {
+            return Err(PrefixError::Poisoned);
+        }
+        match self.push_page_inner(page) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Любая ошибка страницы отравляет накопитель: долечивание повтором запрещено.
+                self.poisoned = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn push_page_inner(&mut self, page: PageInput<'_>) -> Result<(), PrefixError> {
+        if self.session_id.is_empty() || self.session_id.len() > MAX_ID_BYTES {
+            return Err(PrefixError::WrongSession);
+        }
         if self.complete {
             return Err(PrefixError::AlreadyComplete);
         }
@@ -576,7 +603,7 @@ impl HistoryAccumulator {
             if cursor.is_empty() || !self.issued_cursors.contains(cursor) {
                 return Err(PrefixError::MalformedPage);
             }
-            if !self.used_cursors.insert(cursor.to_owned()) {
+            if self.used_cursors.contains(cursor) {
                 return Err(PrefixError::LoopingCursor);
             }
         } else if self.pages > 0 {
@@ -625,11 +652,23 @@ impl HistoryAccumulator {
                 }
             }
         }
+        // Страница принимается целиком или никак: сначала разбор и проверка дублей без мутации.
+        let mut staged: Vec<ParsedRecord> = Vec::with_capacity(data.len());
+        let mut staged_ids: HashSet<&str> = HashSet::new();
         for raw in data {
             let parsed = parse_record(raw, &self.session_id)?;
-            if !self.seen_ids.insert(parsed.record.id.clone()) {
+            if self.seen_ids.contains(&parsed.record.id)
+                || !staged_ids.insert(parsed.record.id.as_str())
+            {
                 return Err(PrefixError::DuplicateId);
             }
+            staged.push(parsed);
+        }
+        if let Some(cursor) = page.using_cursor {
+            self.used_cursors.insert(cursor.to_owned());
+        }
+        for parsed in staged {
+            self.seen_ids.insert(parsed.record.id.clone());
             self.wire.push(parsed);
         }
         self.items += data.len();
@@ -645,6 +684,12 @@ impl HistoryAccumulator {
     }
 
     pub fn finish(mut self) -> Result<FullHistory, PrefixError> {
+        if self.poisoned {
+            return Err(PrefixError::Poisoned);
+        }
+        if self.session_id.is_empty() || self.session_id.len() > MAX_ID_BYTES {
+            return Err(PrefixError::WrongSession);
+        }
         if !self.complete {
             return Err(PrefixError::IncompletePagination);
         }
@@ -714,52 +759,58 @@ impl HistoryAccumulator {
 }
 
 fn resolve_index(history: &FullHistory, trusted: &TrustedCut) -> Result<usize, PrefixError> {
-    if trusted.session_id.is_empty() || trusted.command_id.is_empty() {
+    // Привязка текущего поколения обязательна целиком: id, команда и отпечаток текста.
+    if trusted.session_id.is_empty()
+        || trusted.session_id.len() > MAX_ID_BYTES
+        || trusted.command_id.is_empty()
+        || trusted.command_id.len() > MAX_ID_BYTES
+        || trusted.message_id.is_empty()
+        || trusted.message_id.len() > MAX_ID_BYTES
+    {
         return Err(PrefixError::UntrustedBinding);
     }
     if trusted.session_id != history.session_id {
         return Err(PrefixError::WrongSession);
     }
-    let metadata_matches: Vec<usize> = history
-        .records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| {
-            record.kind == RecordKind::User
-                && record.command_id.as_deref() == Some(trusted.command_id.as_str())
-        })
-        .map(|(index, _)| index)
-        .collect();
-    if let Some(index) = history
+    let index = history
         .records
         .iter()
         .position(|record| record.id == trusted.message_id)
-    {
-        let record = &history.records[index];
-        if record.kind != RecordKind::User {
-            return Err(PrefixError::WrongCut);
-        }
-        if record.command_id.as_deref() != Some(trusted.command_id.as_str()) {
-            return Err(PrefixError::TamperedBinding);
-        }
-        if metadata_matches != [index] {
-            return Err(PrefixError::TamperedBinding);
-        }
-        return Ok(index);
+        .ok_or(PrefixError::CutNotFound)?;
+    let record = &history.records[index];
+    if record.kind != RecordKind::User {
+        return Err(PrefixError::WrongCut);
     }
-    match metadata_matches.as_slice() {
-        [] => Err(PrefixError::CutNotFound),
-        [index] => Ok(*index),
-        _ => Err(PrefixError::AmbiguousProvenance),
+    if record.command_id.as_deref() != Some(trusted.command_id.as_str()) {
+        return Err(PrefixError::TamperedBinding);
     }
+    let metadata_matches = history
+        .records
+        .iter()
+        .filter(|record| {
+            record.kind == RecordKind::User
+                && record.command_id.as_deref() == Some(trusted.command_id.as_str())
+        })
+        .count();
+    if metadata_matches > 1 {
+        return Err(PrefixError::AmbiguousProvenance);
+    }
+    if record.text_digest != Some(trusted.user_text_digest) {
+        return Err(PrefixError::TamperedBinding);
+    }
+    Ok(index)
 }
 
-fn verified_cut(history: &FullHistory, index: usize) -> VerifiedCut {
+fn prefix_digest_of(records: &[HistoryRecord]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    for record in &history.records[..index] {
+    for record in records {
         hasher.update([kind_tag(record.kind)]);
         push_field(&mut hasher, &record.content_digest);
     }
+    hasher.finalize().into()
+}
+
+fn verified_cut(history: &FullHistory, index: usize) -> VerifiedCut {
     VerifiedCut {
         source_session_id: history.session_id.clone(),
         cut_id: history.records[index].id.clone(),
@@ -767,7 +818,7 @@ fn verified_cut(history: &FullHistory, index: usize) -> VerifiedCut {
             .iter()
             .map(|record| record.id.clone())
             .collect(),
-        prefix_digest: hasher.finalize().into(),
+        prefix_digest: prefix_digest_of(&history.records[..index]),
         prefix_len: index,
     }
 }
@@ -796,6 +847,10 @@ pub fn resolve_settled_cut(
     trusted: &TrustedCut,
 ) -> Result<VerifiedCut, PrefixError> {
     let index = resolve_index(history, trusted)?;
+    // Незавершённый хвост после якоря означает, что источник не устоялся.
+    if !history.settled {
+        return Err(PrefixError::PartialRecord);
+    }
     check_settled_prefix(history, index)?;
     Ok(verified_cut(history, index))
 }
@@ -843,6 +898,7 @@ pub fn assert_stable(first: &FullHistory, second: &FullHistory) -> Result<[u8; 3
             a.id == b.id
                 && a.kind == b.kind
                 && a.content_digest == b.content_digest
+                && a.text_digest == b.text_digest
                 && a.command_id == b.command_id
                 && a.completed == b.completed
                 && a.idle_outcome == b.idle_outcome
@@ -859,8 +915,13 @@ pub fn verify_child_prefix(
     child: &FullHistory,
     evidence: &ForkEvidence,
 ) -> Result<ChildVerification, PrefixError> {
-    if evidence.source_session_id != source.session_id
+    if evidence.source_session_id.is_empty()
+        || evidence.source_session_id.len() > MAX_ID_BYTES
+        || evidence.child_session_id.is_empty()
+        || evidence.child_session_id.len() > MAX_ID_BYTES
+        || evidence.source_session_id != source.session_id
         || evidence.child_session_id != child.session_id
+        || cut.source_session_id != source.session_id
         || source.session_id == child.session_id
         || source.session_id.is_empty()
         || child.session_id.is_empty()
@@ -868,10 +929,17 @@ pub fn verify_child_prefix(
         return Err(PrefixError::WrongSession);
     }
     // Граница из метаданных необходима, но сама по себе ничего не доказывает: ниже сверяется содержимое.
-    if evidence.before_id != cut.cut_id {
+    if evidence.before_id.is_empty()
+        || evidence.before_id.len() > MAX_ID_BYTES
+        || evidence.before_id != cut.cut_id
+    {
         return Err(PrefixError::TamperedBinding);
     }
-    if cut.prefix_len > source.records.len() {
+    if cut.prefix_len >= source.records.len() {
+        return Err(PrefixError::WrongCut);
+    }
+    let anchor = &source.records[cut.prefix_len];
+    if anchor.id != cut.cut_id || anchor.kind != RecordKind::User {
         return Err(PrefixError::WrongCut);
     }
     let prefix = &source.records[..cut.prefix_len];
@@ -879,6 +947,9 @@ pub fn verify_child_prefix(
     let cut_ids: Vec<&str> = cut.prefix_ids.iter().map(String::as_str).collect();
     if cut_ids != expected_ids {
         return Err(PrefixError::WrongCut);
+    }
+    if prefix_digest_of(prefix) != cut.prefix_digest {
+        return Err(PrefixError::TamperedBinding);
     }
     if child.records.len() != prefix.len() {
         return Err(PrefixError::ChildMismatch);
@@ -1349,6 +1420,7 @@ mod tests {
             "untrusted_binding"
         );
         binding.command_id = "cmd-0002".into();
+        binding.message_id = "m2-user".into();
         binding.session_id = "ses-other".into();
         assert_eq!(
             resolve_settled_cut(&history, &binding).unwrap_err().code(),
