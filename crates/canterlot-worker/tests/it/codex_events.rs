@@ -2746,3 +2746,179 @@ fn wrong_or_missing_thread_and_misordered_item_do_not_prove_text() {
     );
     assert!(text_flags(&events_of(&out)).is_empty(), "{out:?}");
 }
+
+// Регрессии границ доверия: чужой тред, повторный старт и неверный ход не
+// добавляют текст и не закрывают уже доказанный блок главного ответа.
+
+fn text_started(events: &[&AdapterEvent]) -> Vec<(Uuid, bool)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                block_id,
+                kind: BlockKind::Text,
+                main_assistant_text,
+                ..
+            } => Some((*block_id, *main_assistant_text)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn joined_deltas(events: &[&AdapterEvent], block: Uuid) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockDelta { block_id, append } if *block_id == block => {
+                Some(append.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn finals_of(events: &[&AdapterEvent], block: Uuid) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockFinal { block_id, text, .. } if *block_id == block => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn foreign_child_cannot_edit_or_finalize_proven_main_text() {
+    let mut translator = main_translator();
+    let mut out = translator.feed("item/started", &main_item("m1", Some("final_answer")));
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN, "itemId": "m1", "delta": "Main "}),
+    ));
+    translator.feed(
+        "thread/started",
+        &json!({"thread": {"id": "thread-child", "parentThreadId": MAIN_THREAD,
+            "agentNickname": "helper", "model": "gpt-6-luna"}}),
+    );
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"threadId": "thread-child", "turnId": "turn-child", "itemId": "m1",
+            "delta": "Child"}),
+    ));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": "thread-child", "turnId": "turn-child",
+            "item": {"id": "m1", "type": "agentMessage", "phase": "final_answer", "text": "Child"}}),
+    ));
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN, "itemId": "m1", "delta": "answer."}),
+    ));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "agentMessage", "phase": "final_answer",
+                "text": "Main answer."}}),
+    ));
+    let events = events_of(&out);
+    let starts = text_started(&events);
+    assert_eq!(starts.len(), 1, "{events:?}");
+    assert!(starts[0].1, "{events:?}");
+    let block = starts[0].0;
+    assert_eq!(joined_deltas(&events, block), "Main answer.", "{events:?}");
+    assert_eq!(finals_of(&events, block), ["Main answer."], "{events:?}");
+}
+
+#[test]
+fn repeated_start_does_not_replace_the_trusted_block() {
+    let mut translator = main_translator();
+    let mut out = translator.feed("item/started", &main_item("m1", Some("final_answer")));
+    out.extend(translator.feed("item/started", &main_item("m1", Some("final_answer"))));
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN, "itemId": "m1", "delta": "Main"}),
+    ));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "agentMessage", "phase": "final_answer", "text": "Main"}}),
+    ));
+    let events = events_of(&out);
+    let starts = text_started(&events);
+    assert_eq!(starts.len(), 1, "{events:?}");
+    assert_eq!(joined_deltas(&events, starts[0].0), "Main", "{events:?}");
+    assert_eq!(finals_of(&events, starts[0].0), ["Main"], "{events:?}");
+}
+
+#[test]
+fn foreign_turn_missing_owner_and_wrong_type_do_not_mutate_trusted_text() {
+    let mut translator = main_translator();
+    let mut out = translator.feed("item/started", &main_item("m1", Some("final_answer")));
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"threadId": MAIN_THREAD, "turnId": "turn-other", "itemId": "m1",
+            "delta": "Child"}),
+    ));
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"itemId": "m1", "delta": "Child"}),
+    ));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": "turn-other",
+            "item": {"id": "m1", "type": "agentMessage", "phase": "final_answer",
+                "text": "Child"}}),
+    ));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "commandExecution", "command": "true",
+                "status": "completed"}}),
+    ));
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN, "itemId": "m1", "delta": "Main"}),
+    ));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "agentMessage", "phase": "final_answer", "text": "Main"}}),
+    ));
+    let events = events_of(&out);
+    let starts = text_started(&events);
+    assert_eq!(starts.len(), 1, "{events:?}");
+    let block = starts[0].0;
+    assert_eq!(joined_deltas(&events, block), "Main", "{events:?}");
+    assert_eq!(finals_of(&events, block), ["Main"], "{events:?}");
+}
+
+#[test]
+fn missing_item_id_does_not_create_or_close_trusted_text() {
+    let mut translator = main_translator();
+    let mut out = translator.feed("item/started", &main_item("m1", Some("final_answer")));
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN, "delta": "Child"}),
+    ));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"type": "agentMessage", "text": "Child"}}),
+    ));
+    out.extend(translator.feed(
+        "item/agentMessage/delta",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN, "itemId": "m1", "delta": "Main"}),
+    ));
+    out.extend(translator.feed(
+        "item/completed",
+        &json!({"threadId": MAIN_THREAD, "turnId": MAIN_TURN,
+            "item": {"id": "m1", "type": "agentMessage", "phase": "final_answer", "text": "Main"}}),
+    ));
+    let events = events_of(&out);
+    let starts = text_started(&events);
+    assert_eq!(starts.len(), 1, "{events:?}");
+    assert_eq!(joined_deltas(&events, starts[0].0), "Main", "{events:?}");
+    assert_eq!(finals_of(&events, starts[0].0), ["Main"], "{events:?}");
+}

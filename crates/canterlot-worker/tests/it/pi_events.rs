@@ -1781,3 +1781,114 @@ fn system_tool_and_handled_frames_never_prove_main_text() {
         "{handled:?}"
     );
 }
+
+// Регрессии границ доверия: посторонний старт не оставляет привязки, а
+// недоказанный индекс и чужая часть не получают признак основного ответа.
+
+#[test]
+fn non_assistant_start_or_end_clears_the_assistant_binding() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&json!({
+        "type": "message_start",
+        "message": {"role": "assistant", "content": []},
+    }));
+    events.extend(translator.on_frame(&json!({
+        "type": "message_start",
+        "message": {"role": "user", "content": [{"type": "text", "text": "Prompt"}]},
+    })));
+    events.extend(translator.on_frame(&json!({
+        "type": "message_update",
+        "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": "Same answer."},
+    })));
+    assert!(text_flags(&events).is_empty(), "{events:?}");
+
+    // Противоречивый конец другого сообщения тоже не оставляет старой привязки.
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&json!({
+        "type": "message_start",
+        "message": {"role": "assistant", "content": []},
+    }));
+    events.extend(translator.on_frame(&json!({
+        "type": "message_end",
+        "message": {"role": "toolResult", "content": [{"type": "text", "text": "Same answer."}]},
+    })));
+    events.extend(translator.on_frame(&json!({
+        "type": "message_update",
+        "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": "Same answer."},
+    })));
+    assert!(text_flags(&events).is_empty(), "{events:?}");
+}
+
+#[test]
+fn missing_or_malformed_content_index_is_not_proven() {
+    for event in [
+        json!({"type": "text_start"}),
+        json!({"type": "text_start", "contentIndex": "0"}),
+        json!({"type": "text_start", "contentIndex": null}),
+        json!({"type": "text_delta", "delta": "Same answer."}),
+    ] {
+        let mut translator =
+            Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+        translator.begin_run(Uuid::now_v7());
+        let mut events = translator.on_frame(&json!({
+            "type": "message_start",
+            "message": {"role": "assistant", "content": []},
+        }));
+        events.extend(translator.on_frame(&json!({
+            "type": "message_update",
+            "assistantMessageEvent": event,
+        })));
+        assert_eq!(text_flags(&events), [false], "{events:?}");
+    }
+}
+
+#[test]
+fn mismatched_part_type_does_not_edit_a_proven_text_block() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&json!({
+        "type": "message_start",
+        "message": {"role": "assistant", "content": []},
+    }));
+    for frame in [
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":0}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Answer."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Reasoning."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Answer."}],"stopReason":"stop"}}),
+    ] {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert_eq!(text_flags(&events), [true], "{events:?}");
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockDelta { append, .. } if append == "Reasoning."
+        )),
+        "{events:?}"
+    );
+
+    // Обратное направление: текст не дописывается в блок размышления по тому же номеру.
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = translator.on_frame(&json!({
+        "type": "message_start",
+        "message": {"role": "assistant", "content": []},
+    }));
+    for frame in [
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Plan."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Answer."}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Plan."}],"stopReason":"stop"}}),
+    ] {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockDelta { append, .. } if append == "Answer."
+        )),
+        "{events:?}"
+    );
+}

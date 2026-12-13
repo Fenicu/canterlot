@@ -3164,3 +3164,201 @@ fn message_stop_ends_the_proven_stream_binding() {
     );
     assert_eq!(text_flags(&parsed), [false], "{parsed:?}");
 }
+
+// Регрессии границ доверия: доказательство потока требует настоящего главного
+// сообщения ассистента, а чужая ветка не заменяет и не закрывает доказанный блок.
+
+fn main_message_start(id: &str) -> Value {
+    json!({"type": "message_start", "message": {
+        "id": id, "role": "assistant", "model": "m", "content": []}})
+}
+
+fn stream_frame(event: Value, parent: Value) -> String {
+    json!({"type": "stream_event", "parent_tool_use_id": parent, "event": event}).to_string()
+}
+
+fn text_block_start(index: u64) -> Value {
+    json!({"type": "content_block_start", "index": index,
+        "content_block": {"type": "text", "text": ""}})
+}
+
+fn text_block_delta(index: u64, text: &str) -> Value {
+    json!({"type": "content_block_delta", "index": index,
+        "delta": {"type": "text_delta", "text": text}})
+}
+
+#[test]
+fn stream_start_requires_a_genuine_main_assistant_message() {
+    for message in [
+        json!(null),
+        json!({}),
+        json!({"role": "user", "content": []}),
+        json!({"role": "assistant", "model": "<synthetic>", "content": []}),
+    ] {
+        let mut parser = Parser::new();
+        let mut parsed = parser.feed(stream_frame(
+            json!({"type": "message_start", "message": message.clone()}),
+            json!(null),
+        ));
+        parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+        assert!(
+            text_flags(&parsed).iter().all(|flag| !flag),
+            "{message}: {parsed:?}"
+        );
+    }
+
+    let mut parser = Parser::new();
+    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
+    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+    assert_eq!(text_flags(&parsed), [true], "{parsed:?}");
+
+    for field in [
+        "error",
+        "local_command_source",
+        "local_command_run",
+        "local_command",
+    ] {
+        let mut frame = json!({"type": "stream_event", "parent_tool_use_id": null,
+            "event": main_message_start("m1")});
+        frame[field] = json!({"command": "context"});
+        let mut parser = Parser::new();
+        let mut parsed = parser.feed(&frame.to_string());
+        parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+        assert!(
+            text_flags(&parsed).iter().all(|flag| !flag),
+            "{field}: {parsed:?}"
+        );
+    }
+}
+
+#[test]
+fn child_stream_does_not_clear_or_replace_main_proof() {
+    let mut parser = Parser::new();
+    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
+    parsed.extend(parser.feed(stream_frame(
+        json!({"type": "message_start", "message": {
+            "id": "c1", "role": "assistant", "model": "m", "content": []}}),
+        json!("toolu_child"),
+    )));
+    parsed.extend(parser.feed(stream_frame(
+        json!({"type": "message_stop"}),
+        json!("toolu_child"),
+    )));
+    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+    assert_eq!(text_flags(&parsed), [true], "{parsed:?}");
+
+    // Чужая ветка с тем же номером блока не заменяет и не закрывает главный текст.
+    let mut parser = Parser::new();
+    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
+    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!("toolu_child"))));
+    parsed.extend(parser.feed(stream_frame(
+        text_block_delta(0, "Child"),
+        json!("toolu_child"),
+    )));
+    parsed.extend(parser.feed(stream_frame(
+        json!({"type": "content_block_stop", "index": 0}),
+        json!("toolu_child"),
+    )));
+    parsed.extend(parser.feed(stream_frame(text_block_delta(0, "Main"), json!(null))));
+    parsed.extend(parser.feed(stream_frame(
+        json!({"type": "content_block_stop", "index": 0}),
+        json!(null),
+    )));
+    assert_eq!(text_flags(&parsed), [true], "{parsed:?}");
+    let text = parsed
+        .iter()
+        .find_map(|parsed| match parsed {
+            Parsed::Event(AdapterEvent::BlockFinal { text, .. }) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("main final");
+    assert_eq!(text, "Main", "{parsed:?}");
+    assert!(
+        !deltas(&parsed).iter().any(|parsed| matches!(
+            parsed,
+            Parsed::Event(AdapterEvent::BlockDelta { append, .. }) if append == "Child"
+        )),
+        "{parsed:?}"
+    );
+}
+
+#[test]
+fn malformed_parent_is_never_main() {
+    for parent in [json!(42), json!({}), json!(["toolu_child"])] {
+        let mut parser = Parser::new();
+        let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
+        parsed.extend(parser.feed(stream_frame(text_block_start(0), parent.clone())));
+        assert!(
+            text_flags(&parsed).iter().all(|flag| !flag),
+            "{parent}: {parsed:?}"
+        );
+    }
+
+    let mut parser = Parser::new();
+    let parsed = parser.feed(
+        &json!({"type": "assistant", "parent_tool_use_id": 42,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Same answer."}]}})
+        .to_string(),
+    );
+    assert!(text_flags(&parsed).iter().all(|flag| !flag), "{parsed:?}");
+}
+
+#[test]
+fn result_and_compaction_boundaries_clear_stream_proof() {
+    let mut parser = Parser::new();
+    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
+    parsed.extend(
+        parser.feed(&json!({"type": "result", "is_error": false, "result": "done"}).to_string()),
+    );
+    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+    assert!(text_flags(&parsed).iter().all(|flag| !flag), "{parsed:?}");
+
+    let mut parser = Parser::new();
+    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
+    parsed.extend(
+        parser.feed(
+            &json!({"type": "system", "subtype": "status", "status": "compacting"}).to_string(),
+        ),
+    );
+    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+    assert!(text_flags(&parsed).iter().all(|flag| !flag), "{parsed:?}");
+
+    let mut parser = Parser::new();
+    let mut parsed = parser.feed(stream_frame(main_message_start("m1"), json!(null)));
+    parsed.extend(
+        parser.feed(
+            &json!({"type": "system", "subtype": "compact_boundary", "uuid": "b1",
+            "compact_metadata": {"trigger": "auto"}})
+            .to_string(),
+        ),
+    );
+    parsed.extend(parser.feed(stream_frame(text_block_start(0), json!(null))));
+    assert!(text_flags(&parsed).iter().all(|flag| !flag), "{parsed:?}");
+}
+
+#[test]
+fn whole_command_run_and_command_frames_are_not_proven_main_text() {
+    for field in ["local_command_run", "local_command"] {
+        let mut frame = json!({"type": "assistant", "parent_tool_use_id": null,
+            "message": {"role": "assistant",
+                "content": [{"type": "text", "text": "Same answer."}]}});
+        frame[field] = json!({"command": "context"});
+        let mut parser = Parser::new();
+        let parsed = parser.feed(&frame.to_string());
+        assert!(
+            text_flags(&parsed).iter().all(|flag| !flag),
+            "{field}: {parsed:?}"
+        );
+        assert!(
+            parsed.iter().any(|parsed| matches!(
+                parsed,
+                Parsed::Event(AdapterEvent::BlockStarted {
+                    kind: BlockKind::Text,
+                    ..
+                })
+            )),
+            "ordinary Markdown stays: {parsed:?}"
+        );
+    }
+}
