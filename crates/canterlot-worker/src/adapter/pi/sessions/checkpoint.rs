@@ -18,7 +18,11 @@
 //! `thinking_level_change` с их полями, плюс системное сообщение строго до
 //! первого ввода; прочие поля метаданных ассистента не проверяются, но
 //! `stopReason: "stop"` обязателен явно, а `errorMessage` допустим только
-//! отсутствующим, null или пустой строкой.
+//! отсутствующим, null или пустой строкой. Подписанный текст Responses
+//! (`textSignature` v1 в текстовом блоке ассистента) допустим только у
+//! Responses-api и только с фазой `final_answer` или без неё; у прочих ролей
+//! подпись запрещена. Системное сообщение Pi 1.10.0 может нести строго
+//! типизированные `sections` (имя секции -> строка или null).
 //!
 //! Пределы применяются до разбора лишнего: число строк считается по переводам
 //! строк до десериализации, строки разбираются по одной, идентификаторы
@@ -41,6 +45,16 @@ pub const MAX_CHECKPOINT_ENTRIES: usize = 4096;
 pub const SUPPORTED_HEADER_VERSION: u64 = 3;
 /// Предел идентификатора: Pi пишет короткие hex id и UUID сессии.
 const MAX_ID_BYTES: usize = 128;
+/// Предел подписи текста Responses: v1-объект с коротким id и фазой.
+const MAX_TEXT_SIGNATURE_BYTES: usize = 512;
+/// Предел числа секций системного сообщения Pi 1.10.0.
+const MAX_SYSTEM_SECTIONS: usize = 64;
+/// Responses-api из общего pi-ai кода, пишущие `textSignature` v1.
+const RESPONSES_APIS: [&str; 3] = [
+    "openai-responses",
+    "azure-openai-responses",
+    "openai-codex-responses",
+];
 
 /// SHA-256 точного текста пользовательского ввода: конкатенация текстовых блоков.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -243,8 +257,90 @@ fn check_keys(
     Ok(())
 }
 
+/// Присутствующая фаза разбирается как строка: явный null не сливается
+/// с отсутствующим полем, а отклоняется ошибкой разбора.
+fn deserialize_present_phase<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    String::deserialize(deserializer).map(Some)
+}
+
+/// Строгая форма подписи текста Pi 1.10.0: только `v`, `id` и необязательная
+/// `phase`; derive отклоняет неизвестные и дублирующиеся поля.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextSignatureV1 {
+    v: u64,
+    id: String,
+    #[serde(default, deserialize_with = "deserialize_present_phase")]
+    phase: Option<String>,
+}
+
+/// Подпись обязана быть компактным v1-объектом с валидным id; фаза — только
+/// `final_answer` или отсутствует (промежуточный `commentary` — отказ).
+fn validate_text_signature(value: &Value) -> Result<(), CheckpointError> {
+    use serde::Deserialize as _;
+    let signature = value.as_str().ok_or(CheckpointError::NotTextOnly)?;
+    // Энкодер пишет литеральный объект без пробелов: массив и ведущий
+    // пробел derive пропустил бы, но строгая форма их не предусматривает.
+    if !signature.starts_with('{') || signature.len() > MAX_TEXT_SIGNATURE_BYTES {
+        return Err(CheckpointError::NotTextOnly);
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(signature);
+    let parsed = TextSignatureV1::deserialize(&mut deserializer)
+        .map_err(|_| CheckpointError::NotTextOnly)?;
+    deserializer
+        .end()
+        .map_err(|_| CheckpointError::NotTextOnly)?;
+    if parsed.v != 1 || !valid_id(&parsed.id) {
+        return Err(CheckpointError::NotTextOnly);
+    }
+    match parsed.phase.as_deref() {
+        None | Some("final_answer") => Ok(()),
+        Some(_) => Err(CheckpointError::NotTextOnly),
+    }
+}
+
+/// Имя секции системного промпта Pi: `^[a-z][a-z0-9_-]*$` в жёстких границах.
+fn valid_section_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase())
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
+}
+
+/// `sections` системного сообщения: объект «имя секции -> строка или null».
+fn validate_system_sections(value: &Value) -> Result<(), CheckpointError> {
+    let sections = value.as_object().ok_or(CheckpointError::MalformedLine)?;
+    if sections.is_empty() || sections.len() > MAX_SYSTEM_SECTIONS {
+        return Err(CheckpointError::MalformedLine);
+    }
+    for (name, section) in sections {
+        if !valid_section_name(name) {
+            return Err(CheckpointError::MalformedLine);
+        }
+        match section {
+            Value::String(_) | Value::Null => {}
+            _ => return Err(CheckpointError::MalformedLine),
+        }
+    }
+    Ok(())
+}
+
 /// Текст из строки или текстовых блоков; любой иной вид содержимого — отказ.
-fn text_of_content(content: &Value, allow_string: bool) -> Result<String, CheckpointError> {
+/// Подпись текста разрешена вызывающим только ассистенту Responses-api.
+fn text_of_content(
+    content: &Value,
+    allow_string: bool,
+    allow_signature: bool,
+) -> Result<String, CheckpointError> {
     if allow_string && let Some(text) = content.as_str() {
         return Ok(text.to_owned());
     }
@@ -255,7 +351,18 @@ fn text_of_content(content: &Value, allow_string: bool) -> Result<String, Checkp
     let mut text = String::new();
     for block in blocks {
         let block = block.as_object().ok_or(CheckpointError::NotTextOnly)?;
-        check_keys(block, &["type", "text"], CheckpointError::NotTextOnly)?;
+        if allow_signature {
+            check_keys(
+                block,
+                &["type", "text", "textSignature"],
+                CheckpointError::NotTextOnly,
+            )?;
+            if let Some(signature) = block.get("textSignature") {
+                validate_text_signature(signature)?;
+            }
+        } else {
+            check_keys(block, &["type", "text"], CheckpointError::NotTextOnly)?;
+        }
         if block.get("type").and_then(Value::as_str) != Some("text") {
             return Err(CheckpointError::NotTextOnly);
         }
@@ -325,21 +432,31 @@ fn message_kind(entry: &Map<String, Value>) -> Result<EntryKind, CheckpointError
         .get("content")
         .ok_or(CheckpointError::MalformedLine)?;
     match role {
-        "user" | "system" => {
+        "user" => {
             check_keys(
                 message,
                 &["role", "content", "timestamp"],
                 CheckpointError::MalformedLine,
             )?;
-            let text = text_of_content(content, true)?;
-            if role == "user" && text.trim().is_empty() {
+            let text = text_of_content(content, true, false)?;
+            if text.trim().is_empty() {
                 return Err(CheckpointError::BlankMessageText);
             }
-            Ok(if role == "user" {
-                EntryKind::User(UserInputFingerprint(digest_of(text.as_bytes())))
-            } else {
-                EntryKind::System
-            })
+            Ok(EntryKind::User(UserInputFingerprint(digest_of(
+                text.as_bytes(),
+            ))))
+        }
+        "system" => {
+            check_keys(
+                message,
+                &["role", "content", "timestamp", "sections"],
+                CheckpointError::MalformedLine,
+            )?;
+            if let Some(sections) = message.get("sections") {
+                validate_system_sections(sections)?;
+            }
+            text_of_content(content, true, false)?;
+            Ok(EntryKind::System)
         }
         "assistant" => {
             for forbidden in ["toolCalls", "tool_calls", "images"] {
@@ -347,7 +464,10 @@ fn message_kind(entry: &Map<String, Value>) -> Result<EntryKind, CheckpointError
                     return Err(CheckpointError::NotTextOnly);
                 }
             }
-            let text = text_of_content(content, false)?;
+            // Подпись текста пишет только общий Responses-код pi-ai: без
+            // подтверждённого Responses-api она не может быть легитимной.
+            let allow_signature = matches!(message.get("api").and_then(Value::as_str), Some(api) if RESPONSES_APIS.contains(&api));
+            let text = text_of_content(content, false, allow_signature)?;
             if text.trim().is_empty() {
                 return Err(CheckpointError::BlankMessageText);
             }
@@ -817,6 +937,90 @@ mod tests {
             "message": message,
         })
         .to_string()
+    }
+
+    fn signature_v1(id: &str, phase: Option<&str>) -> String {
+        let mut value = json!({"v": 1, "id": id});
+        if let Some(phase) = phase {
+            value["phase"] = json!(phase);
+        }
+        value.to_string()
+    }
+
+    fn assistant_signed(
+        id: &str,
+        parent_id: Option<&str>,
+        text: &str,
+        api: &str,
+        signature: Value,
+    ) -> String {
+        json!({
+            "type": "message", "id": id, "parentId": parent(parent_id),
+            "timestamp": "2026-12-02T05:47:06.674Z",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": text, "textSignature": signature}],
+                "api": api, "provider": "fake-provider",
+                "model": "fake-model", "stopReason": "stop",
+                "timestamp": 1760000001000i64,
+            },
+        })
+        .to_string()
+    }
+
+    fn assistant_responses(
+        id: &str,
+        parent_id: Option<&str>,
+        text: &str,
+        msg_id: &str,
+        phase: Option<&str>,
+    ) -> String {
+        assistant_signed(
+            id,
+            parent_id,
+            text,
+            "openai-responses",
+            json!(signature_v1(msg_id, phase)),
+        )
+    }
+
+    fn system_msg_sections(id: &str, parent_id: Option<&str>) -> String {
+        json!({
+            "type": "message", "id": id, "parentId": parent(parent_id),
+            "timestamp": "2026-12-02T05:47:05.674Z",
+            "message": {
+                "role": "system", "content": "",
+                "sections": {
+                    "preamble": "system prompt",
+                    "tools": "<tools>\n(none)\n</tools>",
+                    "rules": "<rules>\n- Be concise\n</rules>",
+                    "docs": "<docs>\nPi documentation\n</docs>",
+                    "model": "<model>\nYou are powered by the model fake-model (provider: fake-provider).\n</model>",
+                    "cwd": "<cwd>\n/srv/pi-test/project\n</cwd>",
+                },
+                "timestamp": 1760000000000i64,
+            },
+        })
+        .to_string()
+    }
+
+    fn responses_two_turn_lines() -> Vec<String> {
+        vec![
+            header_line(),
+            model_change("m1", None),
+            thinking_change("t1", Some("m1")),
+            system_msg_sections("s1", Some("t1")),
+            user("u1", Some("s1"), "alpha"),
+            assistant_responses(
+                "a1",
+                Some("u1"),
+                "answer alpha",
+                "msg_fixture1",
+                Some("final_answer"),
+            ),
+            user("u2", Some("a1"), "beta"),
+            assistant_responses("a2", Some("u2"), "answer beta", "msg_fixture2", None),
+        ]
     }
 
     fn bytes_of(lines: &[String]) -> Vec<u8> {
@@ -1519,5 +1723,273 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cut.prefix_pair_count, 0);
+    }
+
+    #[test]
+    fn responses_signed_two_turn_snapshot_prefix_and_digest() {
+        // Реалистичная форма Pi 1.10.0 (probe): системные sections, подписанный
+        // text с final_answer в первом ходе и без phase во втором.
+        let lines = responses_two_turn_lines();
+        let bytes = bytes_of(&lines);
+        let snapshot = validate_settled_snapshot(&bytes, &expectation("a2")).unwrap();
+        assert_eq!(snapshot.pair_count, 2);
+        assert_eq!(snapshot.entry_count, 7);
+        assert_eq!(snapshot.sha256, digest_of(&bytes));
+        assert_eq!(verify_snapshot_again(&bytes, &snapshot), Ok(()));
+
+        let cut = derive_prefix_before(
+            &bytes,
+            &expectation("a2"),
+            AppendCursor::After("a1"),
+            &anchor("u2", Some("a1"), "beta"),
+        )
+        .unwrap();
+        assert_eq!(cut.prefix_pair_count, 1);
+        assert_eq!(cut.prefix_leaf_id.as_deref(), Some("a1"));
+        assert_eq!(
+            verify_prefix_again(
+                &bytes,
+                &expectation("a2"),
+                AppendCursor::After("a1"),
+                &anchor("u2", Some("a1"), "beta"),
+                &cut,
+            ),
+            Ok(())
+        );
+        let settled = resolve_anchor_at_settle(
+            &bytes,
+            &expectation("a2"),
+            AppendCursor::After("a1"),
+            &anchor("u2", Some("a1"), "beta"),
+        )
+        .unwrap();
+        assert_eq!(settled.prefix_pair_count, 1);
+
+        // Изменённая подпись за пределами префикса ломает дайджест снимка.
+        let mut tampered_leaf = lines.clone();
+        tampered_leaf[7] =
+            assistant_responses("a2", Some("u2"), "answer beta", "msg_fixtureX", None);
+        assert_eq!(
+            verify_snapshot_again(&bytes_of(&tampered_leaf), &snapshot),
+            Err(CheckpointError::DigestMismatch)
+        );
+        // Изменённая подпись внутри префикса ломает дайджест среза.
+        let mut tampered_prefix = lines.clone();
+        tampered_prefix[5] = assistant_responses(
+            "a1",
+            Some("u1"),
+            "answer alpha",
+            "msg_fixtureX",
+            Some("final_answer"),
+        );
+        assert_eq!(
+            verify_prefix_again(
+                &bytes_of(&tampered_prefix),
+                &expectation("a2"),
+                AppendCursor::After("a1"),
+                &anchor("u2", Some("a1"), "beta"),
+                &cut,
+            ),
+            Err(CheckpointError::DigestMismatch)
+        );
+    }
+
+    #[test]
+    fn responses_signature_is_strictly_validated() {
+        let case = |assistant_line: String| {
+            let lines = vec![header_line(), user("u1", None, "alpha"), assistant_line];
+            validate_settled_snapshot(&bytes_of(&lines), &expectation("a1"))
+        };
+        let signed = |api: &str, signature: Value| {
+            assistant_signed("a1", Some("u1"), "answer", api, signature)
+        };
+
+        // Все три Responses-api из общего pi-ai кода пишут эту подпись.
+        for api in [
+            "openai-responses",
+            "azure-openai-responses",
+            "openai-codex-responses",
+        ] {
+            assert!(
+                case(signed(
+                    api,
+                    json!(signature_v1("msg_fixture1", Some("final_answer")))
+                ))
+                .is_ok(),
+                "api must accept a valid signature: {api}"
+            );
+            assert!(
+                case(signed(api, json!(signature_v1("msg_fixture1", None)))).is_ok(),
+                "api must accept a signature without phase: {api}"
+            );
+        }
+
+        let rejected: Vec<Value> = vec![
+            // commentary и прочие фазы — не финальный ответ.
+            json!(signature_v1("msg_fixture1", Some("commentary"))),
+            json!(signature_v1("msg_fixture1", Some("analysis"))),
+            json!(signature_v1("msg_fixture1", Some(""))),
+            // Неизвестная версия и лишние поля.
+            json!(json!({"v": 2, "id": "msg_fixture1"}).to_string()),
+            json!(json!({"v": 1, "id": "msg_fixture1", "extra": true}).to_string()),
+            json!(json!({"v": "1", "id": "msg_fixture1"}).to_string()),
+            json!(json!({"id": "msg_fixture1"}).to_string()),
+            // Недопустимые идентификаторы.
+            json!(signature_v1("", None)),
+            json!(signature_v1("bad id", None)),
+            json!(signature_v1(&"x".repeat(129), None)),
+            json!(json!({"v": 1, "id": "bad\u{0001}id"}).to_string()),
+            // Дублирующееся поле внутри подписи.
+            json!("{\"v\":1,\"v\":1,\"id\":\"msg_fixture1\"}"),
+            // Легаси-строка без версии и битый JSON.
+            json!("msg_fixture1"),
+            json!("{"),
+            json!("not json"),
+            // Подпись обязана быть строкой.
+            json!(42),
+            json!(null),
+            // Сериализованный массив derive принял бы за struct: нужен литерал-объект.
+            json!(json!([1, "msg_a", "final_answer"]).to_string()),
+            // Пробел перед объектом: энкодер пишет компактный JSON без него.
+            json!(format!(" {}", signature_v1("msg_a", Some("final_answer")))),
+            // Явный null вместо отсутствующей фазы — не та же форма.
+            json!(json!({"v": 1, "id": "msg_a", "phase": null}).to_string()),
+        ];
+        for signature in rejected {
+            assert_eq!(
+                case(signed("openai-responses", signature.clone())),
+                Err(CheckpointError::NotTextOnly),
+                "signature must be rejected: {signature}"
+            );
+        }
+
+        // Подпись допустима только у Responses-api ассистента.
+        for api in ["openai-completions", "anthropic-messages", ""] {
+            assert_eq!(
+                case(signed(api, json!(signature_v1("msg_fixture1", None)))),
+                Err(CheckpointError::NotTextOnly),
+                "non-responses api must reject signature: {api}"
+            );
+        }
+        let missing_api = json!({
+            "type": "message", "id": "a1", "parentId": "u1",
+            "timestamp": "2026-12-02T05:47:06.674Z",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "answer",
+                             "textSignature": signature_v1("msg_fixture1", None)}],
+                "stopReason": "stop",
+            },
+        })
+        .to_string();
+        assert_eq!(case(missing_api), Err(CheckpointError::NotTextOnly));
+    }
+
+    #[test]
+    fn signature_on_user_or_system_is_rejected() {
+        let signature = signature_v1("msg_fixture1", Some("final_answer"));
+        let signed_block = json!({"type": "text", "text": "alpha", "textSignature": signature});
+
+        let user_signed = vec![
+            header_line(),
+            json!({
+                "type": "message", "id": "u1", "parentId": null,
+                "timestamp": "2026-12-02T05:47:05.674Z",
+                "message": {"role": "user", "content": [signed_block.clone()]},
+            })
+            .to_string(),
+            assistant("a1", Some("u1"), "answer"),
+        ];
+        assert_eq!(
+            validate_settled_snapshot(&bytes_of(&user_signed), &expectation("a1")),
+            Err(CheckpointError::NotTextOnly)
+        );
+
+        let system_signed = vec![
+            header_line(),
+            json!({
+                "type": "message", "id": "s1", "parentId": null,
+                "timestamp": "2026-12-02T05:47:05.674Z",
+                "message": {"role": "system", "content": [signed_block]},
+            })
+            .to_string(),
+            user("u1", Some("s1"), "alpha"),
+            assistant("a1", Some("u1"), "answer"),
+        ];
+        assert_eq!(
+            validate_settled_snapshot(&bytes_of(&system_signed), &expectation("a1")),
+            Err(CheckpointError::NotTextOnly)
+        );
+    }
+
+    #[test]
+    fn system_sections_are_narrowly_typed() {
+        let with_sections = |sections: Value, role: &str, content: Value| {
+            let mut message = json!({"role": role, "content": content});
+            if !sections.is_null() {
+                message["sections"] = sections;
+            }
+            vec![
+                header_line(),
+                json!({
+                    "type": "message", "id": "s1", "parentId": null,
+                    "timestamp": "2026-12-02T05:47:05.674Z",
+                    "message": message,
+                })
+                .to_string(),
+                user("u1", Some("s1"), "alpha"),
+                assistant("a1", Some("u1"), "answer"),
+            ]
+        };
+
+        // Строковые значения и null (patch удаления секции) допустимы.
+        assert!(
+            validate_settled_snapshot(
+                &bytes_of(&with_sections(
+                    json!({"preamble": "system prompt", "tools": null}),
+                    "system",
+                    json!(""),
+                )),
+                &expectation("a1"),
+            )
+            .is_ok()
+        );
+        for sections in [
+            json!("sections"),
+            json!([]),
+            json!({}),
+            json!({"preamble": 42}),
+            json!({"preamble": {"nested": true}}),
+            json!({"Bad Key": "text"}),
+            json!({"1abc": "text"}),
+            json!({"": "text"}),
+        ] {
+            assert_eq!(
+                validate_settled_snapshot(
+                    &bytes_of(&with_sections(sections.clone(), "system", json!(""))),
+                    &expectation("a1"),
+                ),
+                Err(CheckpointError::MalformedLine),
+                "sections must be rejected: {sections}"
+            );
+        }
+        // sections на пользователе недопустимы.
+        let user_sections = vec![
+            header_line(),
+            json!({
+                "type": "message", "id": "u1", "parentId": null,
+                "timestamp": "2026-12-02T05:47:05.674Z",
+                "message": {
+                    "role": "user", "content": [{"type": "text", "text": "alpha"}],
+                    "sections": {"preamble": "system prompt"},
+                },
+            })
+            .to_string(),
+            assistant("a1", Some("u1"), "answer"),
+        ];
+        assert_eq!(
+            validate_settled_snapshot(&bytes_of(&user_sections), &expectation("a1")),
+            Err(CheckpointError::MalformedLine)
+        );
     }
 }
