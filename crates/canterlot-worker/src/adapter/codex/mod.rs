@@ -621,8 +621,12 @@ impl CodexAdapter {
     }
 
     fn on_server_request(&mut self, id: RpcId, method: &str, params: &Value) {
+        // Занятый RPC id: книжная работа по чужому элементу не делается — решает
+        // `Requests`, который коллизию отбросит без карточки и ответа.
+        let blocked = self.requests.collides(&id, method, params);
         // Запрос разрешения по элементу: решает владелец, пометки CLI не будет.
-        if method.ends_with("/requestApproval")
+        if !blocked
+            && method.ends_with("/requestApproval")
             && let Some(item_id) = params.get("itemId").and_then(Value::as_str)
         {
             if let Some(translator) = self.translator.as_mut() {
@@ -671,6 +675,7 @@ impl CodexAdapter {
                 }
             }
             Intake::Reply(line) => self.pending_writes.push_back(line),
+            Intake::Dropped => {}
         }
         for diagnostic in self.requests.drain_diagnostics() {
             self.events.push_back(diagnostic);

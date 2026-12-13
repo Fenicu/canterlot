@@ -11,6 +11,8 @@ use std::fmt;
 
 /// Сколько разных неподдержанных методов получает диагностику за исполнение.
 const MAX_UNSUPPORTED_METHODS: usize = 64;
+/// Сколько диагностик коллизий id за исполнение: спам кадрами очередь не растит.
+const MAX_COLLISION_DIAGNOSTICS: usize = 64;
 
 pub struct RouteCtx<'a> {
     pub agent: &'a str,
@@ -45,6 +47,10 @@ struct Pending {
     question_map: Vec<(String, String)>,
     requested: Value,
     answered: bool,
+    // Поколение процесса и отпечаток кадра: занятый id прежнего процесса уже не
+    // блокирует новый, а повтор того же кадра отличим от чужого запроса с тем же id.
+    generation: u64,
+    fingerprint: u64,
 }
 
 impl fmt::Debug for Pending {
@@ -61,6 +67,8 @@ impl fmt::Debug for Pending {
 pub enum Intake {
     Open(AdapterEvent),
     Reply(Value),
+    // RPC id уже занят ожидающим запросом: ни карточки, ни ответа на этот id.
+    Dropped,
 }
 
 impl fmt::Debug for Intake {
@@ -69,6 +77,7 @@ impl fmt::Debug for Intake {
             Intake::Open(event) => f.debug_tuple("Open").field(event).finish(),
             // Ответ может нести текст решений: не показываем.
             Intake::Reply(_) => f.write_str("Reply"),
+            Intake::Dropped => f.write_str("Dropped"),
         }
     }
 }
@@ -85,6 +94,7 @@ pub struct Requests {
     rpc_index: HashMap<RpcId, String>,
     diagnostics: Vec<AdapterEvent>,
     seen_unsupported: HashSet<String>,
+    collision_diagnostics: usize,
 }
 
 impl fmt::Debug for Requests {
@@ -145,10 +155,77 @@ fn request_id(item_id: &str, id: &RpcId) -> String {
     format!("{item_id}/{}", rpc_id_string(id))
 }
 
+// Отпечаток кадра для различения повтора и конфликта: только хэш, аргументы
+// никуда не пишутся. Ключи объектов сортируются, порядок полей повтора не важен.
+fn request_fingerprint(id: &RpcId, method: &str, params: &Value) -> u64 {
+    fn feed(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn feed_text(hash: &mut u64, text: &str) {
+        feed(hash, &(text.len() as u64).to_le_bytes());
+        feed(hash, text.as_bytes());
+    }
+    fn feed_value(hash: &mut u64, value: &Value) {
+        match value {
+            Value::Null => feed(hash, b"n"),
+            Value::Bool(flag) => feed(hash, if *flag { b"t" } else { b"f" }),
+            Value::Number(number) => {
+                feed(hash, b"#");
+                feed_text(hash, &number.to_string());
+            }
+            Value::String(text) => {
+                feed(hash, b"s");
+                feed_text(hash, text);
+            }
+            Value::Array(items) => {
+                feed(hash, b"[");
+                for item in items {
+                    feed_value(hash, item);
+                }
+            }
+            Value::Object(map) => {
+                feed(hash, b"{");
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for key in keys {
+                    feed_text(hash, key);
+                    feed_value(hash, &map[key]);
+                }
+            }
+        }
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    feed_text(&mut hash, method);
+    match id {
+        RpcId::Int(number) => {
+            feed(&mut hash, b"i");
+            feed(&mut hash, &number.to_le_bytes());
+        }
+        RpcId::Str(text) => {
+            feed(&mut hash, b"S");
+            feed_text(&mut hash, text);
+        }
+    }
+    feed_value(&mut hash, params);
+    hash
+}
+
+enum Collision {
+    // Тот же кадр повторно: молча игнорируем.
+    Duplicate,
+    // Тот же id (или ключ карточки), но другой запрос: занятый запрос не трогаем.
+    Conflict,
+}
+
 impl Requests {
-    /// Новый app-server: его id серверных запросов снова с нуля.
+    /// Новый app-server: его id серверных запросов снова с нуля, заказы прежнего
+    /// процесса id больше не занимают (сами карточки отзываются не здесь).
     pub fn next_generation(&mut self) {
         self.generation += 1;
+        self.rpc_index.clear();
     }
 
     pub fn new() -> Self {
@@ -158,6 +235,7 @@ impl Requests {
             rpc_index: HashMap::new(),
             diagnostics: Vec::new(),
             seen_unsupported: HashSet::new(),
+            collision_diagnostics: 0,
         }
     }
 
@@ -175,6 +253,69 @@ impl Requests {
         ))
     }
 
+    // Ключ карточки, который построила бы ветка ниже; у немедленных ответов его нет.
+    fn candidate_request_id(&self, id: &RpcId, method: &str, params: &Value) -> Option<String> {
+        let item = params.get("itemId").and_then(Value::as_str);
+        match method {
+            "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/tool/requestUserInput" => Some(request_id(item.unwrap_or(""), id)),
+            "item/permissions/requestApproval" => Some(request_id(item.unwrap_or(method), id)),
+            "mcpServer/elicitation/request" if elicitation_acceptable(params) => {
+                let synthetic;
+                let item = match params.get("itemId").and_then(Value::as_str) {
+                    Some(item) => item,
+                    None => {
+                        synthetic = format!("{method}@{}", self.generation);
+                        synthetic.as_str()
+                    }
+                };
+                Some(request_id(item, id))
+            }
+            _ => None,
+        }
+    }
+
+    fn collision(
+        &self,
+        id: &RpcId,
+        fingerprint: u64,
+        method: &str,
+        params: &Value,
+    ) -> Option<Collision> {
+        if let Some(occupant) = self.rpc_index.get(id) {
+            return Some(match self.pending.get(occupant) {
+                Some(pending)
+                    if pending.generation == self.generation
+                        && pending.fingerprint == fingerprint =>
+                {
+                    Collision::Duplicate
+                }
+                _ => Collision::Conflict,
+            });
+        }
+        let candidate = self.candidate_request_id(id, method, params)?;
+        match self.pending.get(&candidate) {
+            // Запись прежнего процесса ключ не блокирует: новый процесс вправе
+            // построить свою карточку, старая в индекс уже не попадает.
+            Some(pending) if pending.generation == self.generation => Some(
+                if pending.fingerprint == fingerprint && pending.rpc_id == *id {
+                    Collision::Duplicate
+                } else {
+                    Collision::Conflict
+                },
+            ),
+            _ => None,
+        }
+    }
+
+    /// Занял ли уже этот id (или ключ карточки) ожидающий запрос. Адаптер спрашивает
+    /// до общей книжной работы по элементу, чтобы чужой запрос её не трогал.
+    pub fn collides(&self, id: &RpcId, method: &str, params: &Value) -> bool {
+        let fingerprint = request_fingerprint(id, method, params);
+        self.collision(id, fingerprint, method, params).is_some()
+    }
+
     fn track(&mut self, request_id: String, pending: Pending) {
         let rpc_id = pending.rpc_id.clone();
         self.pending.insert(request_id.clone(), pending);
@@ -188,6 +329,23 @@ impl Requests {
         params: &Value,
         ctx: &RouteCtx,
     ) -> Intake {
+        let fingerprint = request_fingerprint(&id, method, params);
+        // Проверка до любых веток, включая немедленные ответы: ответ на занятый
+        // id ушёл бы ожидающему запросу, а не этому.
+        if let Some(collision) = self.collision(&id, fingerprint, method, params) {
+            if matches!(collision, Collision::Conflict)
+                && self.collision_diagnostics < MAX_COLLISION_DIAGNOSTICS
+            {
+                self.collision_diagnostics += 1;
+                self.diagnostics.push(AdapterEvent::Diagnostic {
+                    kind: "rpc_id_collision",
+                    event_type: method.to_owned(),
+                    required: false,
+                    field_names: Vec::new(),
+                });
+            }
+            return Intake::Dropped;
+        }
         match method {
             "item/commandExecution/requestApproval" => {
                 let item_id = params
@@ -208,6 +366,8 @@ impl Requests {
                         question_map: Vec::new(),
                         requested: Value::Null,
                         answered: false,
+                        generation: self.generation,
+                        fingerprint,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -235,6 +395,8 @@ impl Requests {
                         question_map: Vec::new(),
                         requested: Value::Null,
                         answered: false,
+                        generation: self.generation,
+                        fingerprint,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -262,6 +424,8 @@ impl Requests {
                         question_map: Vec::new(),
                         requested: params.get("permissions").cloned().unwrap_or(Value::Null),
                         answered: false,
+                        generation: self.generation,
+                        fingerprint,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -289,6 +453,8 @@ impl Requests {
                         question_map: map,
                         requested: Value::Null,
                         answered: false,
+                        generation: self.generation,
+                        fingerprint,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -334,6 +500,8 @@ impl Requests {
                         question_map: Vec::new(),
                         requested: Value::Null,
                         answered: false,
+                        generation: self.generation,
+                        fingerprint,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -364,10 +532,12 @@ impl Requests {
         request_id: &str,
         decision: &DecisionPayload,
     ) -> Result<Value, &'static str> {
+        // Запрос прежнего процесса адресовать некому: его id у нового процесса
+        // может означать уже другой запрос.
         let pending = self
             .pending
             .get_mut(request_id)
-            .filter(|pending| !pending.answered)
+            .filter(|pending| !pending.answered && pending.generation == self.generation)
             .ok_or("request_not_pending")?;
         let result = match (pending.perm, decision) {
             (Some(perm), DecisionPayload::Permission { behavior, .. }) => {
@@ -383,6 +553,9 @@ impl Requests {
     pub fn on_resolved(&mut self, rpc_id: &RpcId) -> Option<Resolved> {
         let request_id = self.rpc_index.remove(rpc_id)?;
         let pending = self.pending.remove(&request_id)?;
+        if pending.generation != self.generation {
+            return None;
+        }
         if pending.answered {
             Some(Resolved::Ours { request_id })
         } else {
@@ -393,8 +566,9 @@ impl Requests {
     // Карточки нет и не будет: сервер получает отказ, запрос забывается.
     pub fn refuse(&mut self, request_id: &str) -> Option<Value> {
         let pending = self.pending.remove(request_id)?;
-        self.rpc_index.remove(&pending.rpc_id);
-        if pending.answered {
+        // Запись в индексе остаётся надгробием до `resolved` (или смены поколения):
+        // повторное использование id и поздний resolved не должны встретить чужой запрос.
+        if pending.answered || pending.generation != self.generation {
             return None;
         }
         let result = match pending.perm {

@@ -806,7 +806,7 @@ fn same_rpc_id_same_item_but_different_command_is_a_conflict() {
     );
     assert!(has_collision_diagnostic(&mut requests));
     let line = requests.answer(&first, &deny()).unwrap();
-    assert_eq!(line["result"], json!({"decision": "cancel"}));
+    assert_eq!(line["result"], json!({"decision": "decline"}));
 }
 
 #[test]
@@ -917,6 +917,29 @@ fn declined_elicitation_on_pending_rpc_id_gets_no_reply() {
     assert!(requests.is_pending(&first));
     let line = requests.answer(&first, &allow()).unwrap();
     assert_eq!(line["result"], json!({"decision": "accept"}));
+}
+
+#[test]
+fn refused_rpc_id_stays_occupied_until_resolved() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    let line = requests.refuse(&first).expect("refusal reply");
+    assert_eq!(line["result"], json!({"decision": "decline"}));
+    assert!(!requests.is_pending(&first));
+    // До resolved тот же id новый запрос не открывает: поздний resolved
+    // отказанного запроса закрыл бы чужую карточку.
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-2", "next"),
+        ),
+        "other"
+    );
+    assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
+    let second = open_cmd(&mut requests, RpcId::Int(0), "exec-2", "next");
+    assert!(requests.is_pending(&second));
 }
 
 #[test]
