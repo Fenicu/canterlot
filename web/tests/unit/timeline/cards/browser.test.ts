@@ -214,6 +214,26 @@ describe('browser cards', () => {
     expect(leaked.line).not.toContain('choice-secret');
   });
 
+  it('press_key_reads_a_space_separated_string_sequence_on_a_dotted_server', () => {
+    const dotted = card<BrowserData>(made('agent_f_blue7.press_key', { keys: 'Control+a Enter' }, ''))!;
+    expect(dotted.line).toBe('agent_f_blue7 · Клавиши Control+a Enter');
+    expect(dotted.data.keys).toBe('Control+a Enter');
+    expect(card<BrowserData>(made('mcp__agent-f__press_key', { keys: ['Control', 'Enter'] }, ''))!.line).toBe('Клавиши Control + Enter');
+    expect(card<BrowserData>(made('mcp__agent-f__press_key', { key: 'Escape' }, ''))!.line).toBe('Клавиши Escape');
+    const long = card<BrowserData>(made('agent_f_blue7.press_key', { keys: 'Enter '.repeat(12).trim() }, ''))!;
+    expect(long.line).toContain('…');
+    expect(long.line.match(/Enter/g)).toHaveLength(6);
+    expect(long.line.length).toBeLessThan('agent_f_blue7 · Клавиши '.length + 45);
+  });
+
+  it('press_key_keeps_a_generic_line_for_arbitrary_or_control_text', () => {
+    for (const keys of ['hello world secret', 'Control+a\nrm -rf', 'Enter; drop table', 'a\tb']) {
+      const resolved = card<BrowserData>(made('agent_f_blue7.press_key', { keys }, ''))!;
+      expect(resolved.data.keys, JSON.stringify(keys)).toBe('');
+      expect(resolved.line, JSON.stringify(keys)).toBe('agent_f_blue7 · Клавиши');
+    }
+  });
+
   it('focus_tab_names_the_actual_tab_as_string_or_number', () => {
     expect(card<BrowserData>(made('mcp__agent-f__focus_tab', { tab: '3' }, ''))!.line).toBe('Переключилась на вкладку «3»');
     expect(card<BrowserData>(made('mcp__agent-f__focus_tab', { tab: 3 }, ''))!.line).toBe('Переключилась на вкладку «3»');

@@ -207,10 +207,64 @@ function choiceNames(value: Json | undefined): string {
     .join(', ');
 }
 
-/** Вкладка из входа: схема отдаёт её строкой, прежние формы — числом. */
+/** Вкладка из входа: схема отдаёт её числом, прежняя строковая форма ещё валидна в показе. */
 function tabName(value: Json | undefined): string {
   if (typeof value === 'number' && Number.isFinite(value)) return String(value);
   return str(value).trim();
+}
+
+/** Имена клавиш и модификаторов, которые строка `press_key` вправе назвать по имени. */
+const KEY_NAMES = new Set([
+  'control', 'ctrl', 'alt', 'shift', 'meta', 'cmd', 'command', 'option', 'super', 'win',
+  'enter', 'escape', 'esc', 'tab', 'backspace', 'delete', 'del', 'insert', 'home', 'end',
+  'pageup', 'pagedown', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'up', 'down', 'left', 'right',
+  'space', 'spacebar'
+]);
+
+function keyPart(part: string): boolean {
+  if (!part || part.length > 24 || /[\u0000-\u001f\u007f]/.test(part)) return false;
+  if (part.length === 1) {
+    const code = part.charCodeAt(0);
+    return code >= 33 && code <= 126;
+  }
+  const lower = part.toLowerCase();
+  if (KEY_NAMES.has(lower)) return true;
+  const fn = /^f(\d{1,2})$/.exec(lower);
+  return fn !== null && Number(fn[1]) >= 1 && Number(fn[1]) <= 24;
+}
+
+/** Одна клавиша или аккорд через `+`; пустая часть от ведущего/хвостового `+` не проходит. */
+function keyToken(token: string): boolean {
+  return token.length > 0 && token.length <= 40 && token.split('+').every(keyPart);
+}
+
+/**
+ * Последовательность клавиш из строки схемы: аккорды через пробел.
+ * Произвольный текст и управляющие символы сюда не проходят — строка останется общей.
+ */
+function keySequence(value: Json | undefined): string {
+  if (typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value)) return '';
+  const clean = value.trim().replace(/ +/g, ' ');
+  if (!clean || clean.length > 240) return '';
+  const tokens = clean.split(' ');
+  if (tokens.length > 32) return '';
+  return tokens.every(keyToken) ? tokens.join(' ') : '';
+}
+
+/** Прежняя форма `press_key`: массив имён клавиш одного аккорда. */
+function keyList(value: Json | undefined): string {
+  return list(value)
+    .flatMap((item) => {
+      if (typeof item !== 'string') return [];
+      const clean = item.trim();
+      return keyToken(clean) ? [clean] : [];
+    })
+    .join(' + ');
+}
+
+/** Клавиши вызова: прежний `key`, затем строка `keys`, затем массив `keys`. */
+function pressKeys(input: CardCall['input']): string {
+  return keySequence(input.key) || keySequence(input.keys) || keyList(input.keys);
 }
 
 function query(input: CardCall['input']): string {
@@ -305,7 +359,7 @@ export const browser: CardLogic<BrowserData> = {
       action: str(input.action),
       name: clickedName(parsed.result) || draggedName(parsed.result) || typedField(parsed.result) || fallbackName,
       typed: clip(str(input.text), 120),
-      keys: str(input.key) || list(input.keys).filter((key): key is string => typeof key === 'string').join(' + '),
+      keys: pressKeys(input),
       value: selectChoice || focusTab || str(input.value) || str(input.label) || str(input.option) || files[0] || query(input) || str(input.title) || str(input.name),
       files,
       code: str(input.code),

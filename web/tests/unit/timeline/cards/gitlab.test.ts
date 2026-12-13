@@ -79,11 +79,25 @@ describe('gitlab card', () => {
     expect(branches.line).toBe('GitLab group/demo · ветки: 1');
   });
 
-  it('an_id_that_is_a_pipeline_job_or_user_is_not_a_project', () => {
-    const pipeline = card(made('mcp__GitLab__get_pipeline', { id: 501, pipeline_id: 501 }, JSON.stringify({ id: 501, status: 'failed', ref: 'main' })))!;
-    expect(pipeline.line).toBe('GitLab · запуск #501: сбой');
-    const job = card(made('mcp__GitLab__get_job', { id: 77, job_id: 77 }, JSON.stringify({ id: 77, name: 'unit', stage: 'test', status: 'failed' })))!;
-    expect(job.line).toBe('GitLab · задание unit, стадия test: сбой');
+  it('get_pipeline_and_get_job_read_a_string_project_id_from_the_schema', () => {
+    // Схема: id — строка проекта, pipeline_id/job_id — число сущности; пространства имён независимы.
+    const pipeline = card(made('mcp__GitLab__get_pipeline', { id: 'group/demo', pipeline_id: 501 }, JSON.stringify({ id: 501, status: 'failed', ref: 'main' })))!;
+    expect(pipeline.line).toBe('GitLab group/demo · запуск #501: сбой');
+    const sameNumber = card(made('mcp__GitLab__get_pipeline', { id: '77', pipeline_id: 77 }, JSON.stringify({ id: 77, status: 'success', ref: 'main' })))!;
+    expect(sameNumber.line).toBe('GitLab 77 · запуск #77: успех');
+    const job = card(made('mcp__GitLab__get_job', { id: 'group/demo', job_id: 77 }, JSON.stringify({ id: 77, name: 'unit', stage: 'test', status: 'failed' })))!;
+    expect(job.line).toBe('GitLab group/demo · задание unit, стадия test: сбой');
+    const sameJob = card(made('mcp__GitLab__get_job', { id: '77', job_id: 77 }, JSON.stringify({ id: 77, name: 'unit', stage: 'test', status: 'failed' })))!;
+    expect(sameJob.line).toBe('GitLab 77 · задание unit, стадия test: сбой');
+  });
+
+  it('a_project_id_without_the_entity_id_or_a_numeric_id_is_not_guessed', () => {
+    const noEntity = card(made('mcp__GitLab__get_pipeline', { id: 'group/demo' }, JSON.stringify({ id: 501, status: 'failed', ref: 'main' })))!;
+    expect(noEntity.line).toBe('GitLab · запуск #501: сбой');
+    const numeric = card(made('mcp__GitLab__get_job', { id: 42, job_id: 77 }, JSON.stringify({ id: 77, name: 'unit', stage: 'test', status: 'failed' })))!;
+    expect(numeric.line).toBe('GitLab · задание unit, стадия test: сбой');
+    const blank = card(made('mcp__GitLab__get_job', { id: '  ', job_id: 77 }, JSON.stringify({ id: 77, name: 'unit', stage: 'test', status: 'failed' })))!;
+    expect(blank.line).toBe('GitLab · задание unit, стадия test: сбой');
     const user = card(made('mcp__GitLab__get_user', { id: 123 }, JSON.stringify({ id: 123, username: 'ada' })))!;
     expect(user.line).toBe('GitLab · get user');
     const events = card(made('mcp__GitLab__list_user_events', { id: 123 }, JSON.stringify([{ id: 1 }])))!;

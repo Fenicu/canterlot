@@ -255,11 +255,17 @@ const ROW: Record<GitlabKind, (row: JsonObject) => GitlabRow> = {
 };
 
 /**
- * Операции, где поле `id` — это проект. У одиночных `get_pipeline`/`get_job` рядом есть
- * свой id сущности: проект там приемлем, только когда `id` от него отличается.
- * У остальных операций `id` — пользователь или сама сущность, проектом он не является.
+ * Операции, где поле `id` — это проект. У `get_pipeline`/`get_job` по схеме `id` — строка
+ * проекта, а рядом лежит числовой id сущности: пространства имён независимы, поэтому
+ * совпадение значений — не повод отказываться от проекта. Без id сущности или при
+ * числовом `id` у этих операций проект не угадываем; у остальных операций `id` —
+ * пользователь или сама сущность.
  */
 const PROJECT_ID_OPS = new Set(['list_pipelines', 'list_branches', 'list_pipeline_schedules', 'fork_repository']);
+
+function hasEntityId(value: Json | undefined): boolean {
+  return (typeof value === 'number' && Number.isFinite(value)) || (typeof value === 'string' && value.trim() !== '');
+}
 
 function projectOf(input: JsonObject, row: JsonObject | null, op: string): string {
   const named =
@@ -272,8 +278,8 @@ function projectOf(input: JsonObject, row: JsonObject | null, op: string): strin
   if (named) return named;
   const ownId = scalar(input.id);
   if (ownId && PROJECT_ID_OPS.has(op)) return ownId;
-  if (ownId && op === 'get_pipeline' && ownId !== scalar(input.pipeline_id)) return ownId;
-  if (ownId && op === 'get_job' && ownId !== scalar(input.job_id)) return ownId;
+  const entity = op === 'get_pipeline' ? input.pipeline_id : op === 'get_job' ? input.job_id : undefined;
+  if (entity !== undefined && hasEntityId(entity) && typeof input.id === 'string' && input.id.trim()) return input.id.trim();
   return str(row?.path_with_namespace) || scalar(row?.project_id);
 }
 
