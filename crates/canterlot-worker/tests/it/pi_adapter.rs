@@ -3304,7 +3304,7 @@ async fn late_refusal_as_the_last_event_leaves_the_input_unconfirmed() {
         if seen.iter().any(|event| {
             matches!(
                 event,
-                AdapterEvent::Diagnostic { kind, .. } if kind == "unknown_event"
+                AdapterEvent::Diagnostic { kind, .. } if *kind == "unknown_event"
             )
         }) {
             break;
