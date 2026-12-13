@@ -201,7 +201,7 @@ async fn next_session_catalog_reply<'a>(
         let mut index = 0;
         while index < operations.len() {
             if let std::task::Poll::Ready(reply) = operations[index].as_mut().poll(cx) {
-                operations.swap_remove(index);
+                drop(operations.swap_remove(index));
                 return std::task::Poll::Ready(reply);
             }
             index += 1;

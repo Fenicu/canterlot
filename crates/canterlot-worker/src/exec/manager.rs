@@ -5387,8 +5387,7 @@ mod tests {
                     .await
             }
         });
-        let Some(down::Msg::RequestSessionCatalog(sent)) = read_catalog_down(&mut peer).await
-        else {
+        let down::Msg::RequestSessionCatalog(sent) = read_catalog_down(&mut peer).await else {
             panic!("session catalog request is not forwarded");
         };
         assert_eq!(sent, request);
@@ -5441,7 +5440,7 @@ mod tests {
                     .await
             }
         });
-        let Some(down::Msg::RequestSessionCatalog(_)) = read_catalog_down(&mut peer).await else {
+        let down::Msg::RequestSessionCatalog(_) = read_catalog_down(&mut peer).await else {
             panic!("session catalog request is not forwarded");
         };
         let mut foreign = catalog_reply(&request, vec![catalog_entry("alpha")]);
@@ -5627,7 +5626,7 @@ mod tests {
                     .await
             }
         });
-        let Some(down::Msg::RequestSessionCatalog(_)) = read_catalog_down(&mut peer).await else {
+        let down::Msg::RequestSessionCatalog(_) = read_catalog_down(&mut peer).await else {
             panic!("session catalog request is not forwarded");
         };
         drop(peer);
@@ -5676,7 +5675,7 @@ mod tests {
                 .is_empty()
         );
         let first_down = read_catalog_down(&mut peer).await;
-        let Some(down::Msg::RequestSessionCatalog(sent)) = first_down else {
+        let down::Msg::RequestSessionCatalog(sent) = first_down else {
             panic!("first catalog request is forwarded");
         };
         assert_eq!(sent, first);
@@ -5689,8 +5688,7 @@ mod tests {
                     .await
             }
         });
-        let Some(down::Msg::RequestSessionCatalog(sent)) = read_catalog_down(&mut peer).await
-        else {
+        let down::Msg::RequestSessionCatalog(sent) = read_catalog_down(&mut peer).await else {
             panic!("the next catalog request is forwarded");
         };
         assert_eq!(sent, second);
