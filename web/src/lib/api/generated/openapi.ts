@@ -2486,6 +2486,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/model-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_model_usage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/openapi.json": {
         parameters: {
             query?: never;
@@ -5512,6 +5528,25 @@ export interface components {
             provider: string;
             /** @description Последний день диапазона в часовом поясе запроса. */
             today: components["schemas"]["SpeedStats"];
+        };
+        ModelUsageReport: {
+            /**
+             * @description У владельца есть недатированный расход из старых свёрток — независимо
+             *     от выбранного диапазона; сам он входит только в итог без диапазона.
+             */
+            has_undated_usage: boolean;
+            models: components["schemas"]["ModelUsageRow"][];
+        };
+        /**
+         * @description Строка модели: счётчики — точные неотрицательные целые десятичными строками,
+         *     чтобы не терять точность за пределами `Number.MAX_SAFE_INTEGER` у клиента.
+         */
+        ModelUsageRow: {
+            cache_read_tokens: string;
+            cache_write_tokens: string;
+            input_tokens: string;
+            model: string;
+            output_tokens: string;
         };
         ModelUsageView: {
             /** Format: int64 */
@@ -16711,6 +16746,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_model_usage: {
+        parameters: {
+            query?: {
+                /** @description Начало диапазона включительно, RFC 3339, граница минуты в UTC; только вместе с `to`. */
+                from?: string;
+                /** @description Конец диапазона исключительно, RFC 3339, граница минуты в UTC; только вместе с `from`. */
+                to?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Расход токенов владельца по моделям за период; без параметров — за всё время */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelUsageReport"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
