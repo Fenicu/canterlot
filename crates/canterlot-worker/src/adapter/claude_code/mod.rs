@@ -93,6 +93,14 @@ pub struct ClaudeCodeAdapter {
     tools: HashMap<Uuid, AdapterEvent>,
     tool_ids: HashMap<String, Uuid>,
     tool_finals: HashMap<Uuid, AdapterEvent>,
+    /// Модель главного агента, чей корневой блок уже отдан в события: буферизованный
+    /// вызов другой модели ещё не объявил её хабу.
+    progress_announced_model: Option<String>,
+    /// Первый буферизованный корневой вызов новой модели: (блок, модель). Его сброс
+    /// или первый фактический корневой блок той же модели освобождает замер.
+    progress_candidate: Option<(Uuid, String)>,
+    /// Удержанный замер той же модели: (блок-якорь, модель, токены).
+    progress_pending: Option<(Uuid, String, u64)>,
     requests: HashMap<String, (String, Value)>,
     limits_calls: HashMap<Uuid, String>,
     /// Вводы, о которых `transmit` вернул `Undetermined` или `steer` вернул
@@ -178,6 +186,9 @@ impl ClaudeCodeAdapter {
             tools: HashMap::new(),
             tool_ids: HashMap::new(),
             tool_finals: HashMap::new(),
+            progress_announced_model: None,
+            progress_candidate: None,
+            progress_pending: None,
             requests: HashMap::new(),
             limits_calls: HashMap::new(),
             unconfirmed: HashSet::new(),
@@ -415,6 +426,54 @@ impl ClaudeCodeAdapter {
         }
     }
 
+    /// Модель корневого блока главного агента: только такой блок, отданный в события,
+    /// объявляет хабу конкретную модель. Хаб признаёт доказательством модели ровно
+    /// текст, рассуждение и вызов: потомок, результат, ошибка и синтетика — не они.
+    fn progress_root_model(event: &AdapterEvent) -> Option<String> {
+        match event {
+            AdapterEvent::BlockStarted {
+                parent: None,
+                agent,
+                model,
+                kind,
+                ..
+            } if agent == "orchestrator"
+                && !model.is_empty()
+                && model != "<synthetic>"
+                && matches!(
+                    kind,
+                    BlockKind::Text | BlockKind::Reasoning | BlockKind::ToolCall
+                ) =>
+            {
+                Some(model.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Удержанный замер и его якорь не переживают смену процесса или ввода.
+    fn drop_pending_progress(&mut self) {
+        self.progress_pending = None;
+        self.progress_candidate = None;
+    }
+
+    /// Корневой блок модели уже в событиях: замер той же модели уходит сразу за ним,
+    /// замер чужой модели гасится, а якорь сброшен в любом случае. Вызывать после
+    /// того, как сам блок уже положен в события.
+    fn settle_progress_root(&mut self, model: &str) {
+        self.progress_announced_model = Some(model.to_owned());
+        if let Some((_, pending_model, context_tokens)) = self.progress_pending.take()
+            && pending_model == model
+        {
+            self.events.push_back(AdapterEvent::ContextProgress {
+                context_tokens,
+                context_window_tokens: 0,
+            });
+        }
+        self.progress_candidate = None;
+        self.progress_pending = None;
+    }
+
     fn on_parsed(&mut self, parsed: Parsed) {
         let mut accepted = None;
         if let Some(queue) = &mut self.queue
@@ -478,8 +537,25 @@ impl ClaudeCodeAdapter {
                     AdapterEvent::BlockStarted {
                         block_id,
                         kind: BlockKind::ToolCall,
+                        parent,
+                        agent,
+                        model,
                         ..
                     } => {
+                        // Первый буферизованный корневой вызов новой модели станет
+                        // якорем её замера: до сброса хаб эту модель ещё не видел.
+                        if parent.is_none()
+                            && agent == "orchestrator"
+                            && !model.is_empty()
+                            && model != "<synthetic>"
+                            && self.progress_candidate.is_none()
+                            && self
+                                .progress_announced_model
+                                .as_deref()
+                                .is_some_and(|announced| announced != model.as_str())
+                        {
+                            self.progress_candidate = Some((*block_id, model.clone()));
+                        }
                         self.tools.insert(*block_id, event);
                         return;
                     }
@@ -503,11 +579,24 @@ impl ClaudeCodeAdapter {
                             });
                         self.flush_tool(*parent, mark);
                     }
+                    AdapterEvent::ContextProgress { context_tokens, .. } => {
+                        // Замер новой модели ждёт первого фактического корневого блока
+                        // той же модели: раньше хаб припишет его прежней модели и погасит.
+                        if let Some((block, model)) = self.progress_candidate.clone()
+                            && self.tools.contains_key(&block)
+                            && self.progress_announced_model.as_deref() != Some(model.as_str())
+                        {
+                            self.progress_pending = Some((block, model, *context_tokens));
+                            return;
+                        }
+                    }
                     AdapterEvent::RunFinished { .. } | AdapterEvent::InterruptedRunEnded => {
                         let blocks: Vec<_> = self.tools.keys().copied().collect();
                         for block in blocks {
                             self.flush_tool(block, None);
                         }
+                        // Неосвобождённый замер ходу не принадлежит.
+                        self.drop_pending_progress();
                     }
                     AdapterEvent::BackgroundWork { .. } => {
                         self.background_changed = Some(Instant::now());
@@ -524,12 +613,21 @@ impl ClaudeCodeAdapter {
                             self.compact_result_due = false;
                             self.events.push_back(AdapterEvent::Compacted { ok: *ok });
                         }
+                        self.drop_pending_progress();
+                    }
+                    AdapterEvent::CompactionFinished { .. } => {
+                        self.drop_pending_progress();
                     }
                     _ => {}
                 }
+                let root_model = Self::progress_root_model(&event);
                 self.events.push_back(event);
+                if let Some(model) = root_model {
+                    self.settle_progress_root(&model);
+                }
             }
             Parsed::CompactResultConsumed { ok } => {
+                self.drop_pending_progress();
                 if self.compact_pending.take().is_some() {
                     self.compact_result_due = false;
                     self.events.push_back(AdapterEvent::Compacted { ok });
@@ -663,14 +761,21 @@ impl ClaudeCodeAdapter {
     }
 
     fn flush_tool(&mut self, block_id: Uuid, mark: Option<&str>) {
+        let mut flushed_model = None;
         if let Some(mut event) = self.tools.remove(&block_id) {
             if let AdapterEvent::BlockStarted { approved_by, .. } = &mut event {
                 *approved_by = mark.map(str::to_owned);
             }
+            flushed_model = Self::progress_root_model(&event);
             self.events.push_back(event);
         }
         if let Some(event) = self.tool_finals.remove(&block_id) {
             self.events.push_back(event);
+        }
+        // Замер уходит сразу за первым фактическим корневым блоком его модели — не раньше
+        // и не заодно с результатом инструмента, который этот сброс вызвал.
+        if let Some(model) = flushed_model {
+            self.settle_progress_root(&model);
         }
     }
 
@@ -1029,6 +1134,7 @@ impl ClaudeCodeAdapter {
         self.stop_old_cli(group).await;
         // 3. Сбросить состояние разбора, запустить новый CLI с той же беседой.
         self.parser.reset_process();
+        self.drop_pending_progress();
         let launch = process::LaunchSpec {
             executable: &executable,
             exec_dir: &exec_dir,
@@ -1071,6 +1177,7 @@ impl ClaudeCodeAdapter {
         );
         self.stop_old_cli(group).await;
         self.parser.reset_process();
+        self.drop_pending_progress();
         let _ = self.respawn_previous(group).await;
         self.cli.is_some()
     }
@@ -1297,6 +1404,10 @@ impl ClaudeCodeAdapter {
                 && let Next::Write(line) = queue.next(weekly)
             {
                 if let Some(active) = queue.active() {
+                    // Очередь здесь взаймы у `self`: поля прогресса сбрасываются прямо,
+                    // методом целого `self` это не выйдет.
+                    self.progress_pending = None;
+                    self.progress_candidate = None;
                     self.parser.set_input_command(active.command_id);
                     if active.command_id == input.command_id && !written {
                         written = true;
@@ -2351,5 +2462,258 @@ mod fork_cut_tests {
             adapter.relaunch_session(),
             SessionArg::Resume(id) if id == child.to_string()
         ));
+    }
+}
+
+#[cfg(test)]
+mod context_progress_order_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn feed(adapter: &mut ClaudeCodeAdapter, frame: Value) {
+        adapter.feed(StdoutLine::Line(frame.to_string()));
+    }
+
+    fn drain(adapter: &mut ClaudeCodeAdapter) -> Vec<AdapterEvent> {
+        adapter.events.drain(..).collect()
+    }
+
+    fn progress_at(events: &[AdapterEvent], tokens: u64) -> Option<usize> {
+        events.iter().position(|event| {
+            matches!(event, AdapterEvent::ContextProgress { context_tokens, .. } if *context_tokens == tokens)
+        })
+    }
+
+    #[test]
+    fn buffered_tool_root_releases_new_model_progress_on_flush() {
+        let model_a = "claude-opus-5-5";
+        let model_b = "claude-opus-5-6";
+        let command_a = Uuid::parse_str("f9ec973c-53f4-4369-9109-786f38fcb361").unwrap();
+        let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        let mut adapter = ClaudeCodeAdapter::new(
+            ClaudeCodeConfig::default(),
+            PathBuf::from("/tmp/exec"),
+            Duration::from_secs(1),
+        );
+        // Ход A: главный текстовый блок издан сразу, ход закрыт итогом.
+        adapter.parser.set_input_command(command_a);
+        for frame in [
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_a","role":"assistant","model":model_a,"usage":{"input_tokens":1000}}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+            json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":[command_a.to_string()],"modelUsage":{model_a:{"contextWindow":200000}}}),
+        ] {
+            feed(&mut adapter, frame);
+        }
+        let a_events = drain(&mut adapter);
+        assert!(
+            a_events.iter().any(|event| matches!(
+                event,
+                AdapterEvent::BlockStarted { model, parent: None, .. } if model == model_a
+            )),
+            "A root block must be delivered: {a_events:?}"
+        );
+
+        // Ход B начинается с единственного вызова инструмента: адаптер держит его
+        // до результата, а замер 50 000 новой модели не должен его обогнать.
+        adapter.parser.set_input_command(command_b);
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_b","role":"assistant","model":model_b,"usage":{"input_tokens":50000}}}}),
+        );
+        assert!(
+            progress_at(&drain(&mut adapter), 50_000).is_none(),
+            "new-model progress must wait for its root block"
+        );
+        for frame in [
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_b","name":"Bash","input":{}}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+        ] {
+            feed(&mut adapter, frame);
+        }
+        let buffered = drain(&mut adapter);
+        assert!(
+            progress_at(&buffered, 50_000).is_none(),
+            "buffered tool root must not be overtaken by its progress: {buffered:?}"
+        );
+        assert!(
+            !buffered.iter().any(|event| matches!(
+                event,
+                AdapterEvent::BlockStarted { model, kind: BlockKind::ToolCall, .. } if model == model_b
+            )),
+            "a buffered tool call must not be forced out early: {buffered:?}"
+        );
+
+        // Результат инструмента сбрасывает вызов: порядок — корень, прогресс, результат.
+        feed(
+            &mut adapter,
+            json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_b","content":"ok"}]}}),
+        );
+        let flushed = drain(&mut adapter);
+        let root_at = flushed.iter().position(|event| {
+            matches!(event, AdapterEvent::BlockStarted {
+                kind: BlockKind::ToolCall,
+                parent: None,
+                model,
+                ..
+            } if model == model_b)
+        });
+        let root_at = root_at.expect("flushed B tool root");
+        let root_id = match &flushed[root_at] {
+            AdapterEvent::BlockStarted { block_id, .. } => *block_id,
+            _ => unreachable!(),
+        };
+        let progress = progress_at(&flushed, 50_000).expect("progress after the root flush");
+        let result_at = flushed
+            .iter()
+            .position(|event| {
+                matches!(event, AdapterEvent::BlockStarted {
+                    kind: BlockKind::ToolResult,
+                    parent: Some(parent),
+                    ..
+                } if *parent == root_id)
+            })
+            .expect("tool result of the B call");
+        assert!(
+            root_at < progress && progress < result_at,
+            "root, then progress, then tool result: {flushed:?}"
+        );
+    }
+
+    fn adapter_after_a_turn() -> ClaudeCodeAdapter {
+        let model_a = "claude-opus-5-5";
+        let command_a = Uuid::parse_str("f9ec973c-53f4-4369-9109-786f38fcb361").unwrap();
+        let mut adapter = ClaudeCodeAdapter::new(
+            ClaudeCodeConfig::default(),
+            PathBuf::from("/tmp/exec"),
+            Duration::from_secs(1),
+        );
+        adapter.parser.set_input_command(command_a);
+        for frame in [
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_a","role":"assistant","model":model_a,"usage":{"input_tokens":1000}}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+            json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":[command_a.to_string()],"modelUsage":{model_a:{"contextWindow":200000}}}),
+        ] {
+            feed(&mut adapter, frame);
+        }
+        drain(&mut adapter);
+        adapter
+    }
+
+    #[test]
+    fn text_root_before_buffered_tool_flush_releases_progress() {
+        let model_b = "claude-opus-5-6";
+        let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        let mut adapter = adapter_after_a_turn();
+        adapter.parser.set_input_command(command_b);
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_b","role":"assistant","model":model_b,"usage":{"input_tokens":50000}}}}),
+        );
+        drain(&mut adapter);
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_b","name":"Bash","input":{}}}}),
+        );
+        assert!(progress_at(&drain(&mut adapter), 50_000).is_none());
+        // Текстовый корень B доходит до вывода раньше сброса вызова: замер — за ним.
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}),
+        );
+        let events = drain(&mut adapter);
+        let text_at = events
+            .iter()
+            .position(|event| {
+                matches!(event, AdapterEvent::BlockStarted {
+                    kind: BlockKind::Text,
+                    parent: None,
+                    model,
+                    ..
+                } if model == model_b)
+            })
+            .expect("B text root reaches output before the tool flush");
+        let progress = progress_at(&events, 50_000)
+            .expect("progress released right after the first actual B root");
+        assert!(text_at < progress, "text root, then progress: {events:?}");
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AdapterEvent::BlockStarted { kind: BlockKind::ToolCall, model, .. } if model == model_b
+            )),
+            "the tool root is still buffered: {events:?}"
+        );
+        for frame in [
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+            json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_b","content":"ok"}]}}),
+        ] {
+            feed(&mut adapter, frame);
+        }
+        let flushed = drain(&mut adapter);
+        assert!(
+            flushed.iter().any(|event| matches!(
+                event,
+                AdapterEvent::BlockStarted { kind: BlockKind::ToolCall, model, .. } if model == model_b
+            )),
+            "the tool root flushes on its result: {flushed:?}"
+        );
+        assert!(
+            progress_at(&flushed, 50_000).is_none(),
+            "the sample is emitted exactly once: {flushed:?}"
+        );
+    }
+
+    #[test]
+    fn compaction_clears_the_buffered_anchor_for_new_samples() {
+        let model_b = "claude-opus-5-6";
+        let command_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        let mut adapter = adapter_after_a_turn();
+        adapter.parser.set_input_command(command_b);
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_b","role":"assistant","model":model_b,"usage":{"input_tokens":50000}}}}),
+        );
+        drain(&mut adapter);
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_b","name":"Bash","input":{}}}}),
+        );
+        assert!(progress_at(&drain(&mut adapter), 50_000).is_none());
+        feed(
+            &mut adapter,
+            json!({"type":"system","subtype":"compact_boundary","uuid":"b1","compact_metadata":{"trigger":"auto","pre_tokens":50000,"post_tokens":10000}}),
+        );
+        let boundary = drain(&mut adapter);
+        assert!(
+            progress_at(&boundary, 50_000).is_none(),
+            "the held sample must not survive compaction: {boundary:?}"
+        );
+        // Новый замер после границы не захватывается якорем до сжатия.
+        feed(
+            &mut adapter,
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_delta","usage":{"input_tokens":15000}}}),
+        );
+        let after = drain(&mut adapter);
+        assert!(
+            progress_at(&after, 15_000).is_some(),
+            "a post-compaction sample must not be captured by the stale anchor: {after:?}"
+        );
+        for frame in [
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}}),
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}),
+            json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_b","content":"ok"}]}}),
+        ] {
+            feed(&mut adapter, frame);
+        }
+        let flushed = drain(&mut adapter);
+        assert!(
+            progress_at(&flushed, 50_000).is_none() && progress_at(&flushed, 15_000).is_none(),
+            "no stale sample on the later flush: {flushed:?}"
+        );
     }
 }

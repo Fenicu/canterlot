@@ -495,6 +495,13 @@ pub struct Parser {
     /// Живой расход контекста, уже отданный `ContextProgress`: реже журнала, не чаще каждых
     /// `CONTEXT_PROGRESS_STEP` токенов, иначе болтливый ход зальёт журнал и хаб.
     progress_sent: u64,
+    /// Последняя конкретная модель главного агента: модель потомка её не трогает.
+    main_model: Option<String>,
+    /// Модель главного агента, чей корневой блок уже издан: новая модель объявляет
+    /// себя этим блоком, и только после него замер уместен у хаба.
+    progress_announced_model: Option<String>,
+    /// Замер новой модели, дожидающийся её корневого блока: (`модель`, токены).
+    pending_progress: Option<(String, u64)>,
     /// Имена уже названных неизвестных кадров: на исполнение один раз на имя.
     unknown: HashSet<String>,
     /// Записанная команда ждёт своего `result`.
@@ -550,6 +557,9 @@ impl Parser {
             compact_boundary_seen: false,
             last_compact_boundary: None,
             progress_sent: 0,
+            main_model: None,
+            progress_announced_model: None,
+            pending_progress: None,
             unknown: HashSet::new(),
             command_open: false,
             wake: None,
@@ -606,6 +616,8 @@ impl Parser {
         self.input_command = Some(id);
         self.command_open = true;
         self.last_error_category = None;
+        // Удержанный замер чужого ввода новому не отдаётся.
+        self.pending_progress = None;
     }
 
     /// Кнопка «Сжать контекст» отправила `/compact`: ближайшая граница — ручная.
@@ -613,6 +625,7 @@ impl Parser {
         self.compact_manual = true;
         self.compact_command = Some(command);
         self.compact_boundary_seen = false;
+        self.pending_progress = None;
     }
 
     /// Эпизод сжатия начат статусом и ещё не закрыт границей или отказом.
@@ -625,6 +638,7 @@ impl Parser {
         self.compact_manual = false;
         self.compact_command = None;
         self.compact_boundary_seen = false;
+        self.pending_progress = None;
     }
 
     /// CLI занят ходом, который начал сам: ввод ему не нужен, перезапуск его оборвал бы.
@@ -793,6 +807,7 @@ impl Parser {
         self.compact_command = None;
         self.compact_boundary_seen = false;
         self.progress_sent = 0;
+        self.pending_progress = None;
         self.background.clear();
         self.task_calls.clear();
         self.background_sent = (Vec::new(), false);
@@ -820,6 +835,19 @@ impl Parser {
                 (agent, self.tool_blocks.get(id).copied())
             }
             None => ("orchestrator".to_owned(), None),
+        }
+    }
+
+    /// Модель блока по его ветке: кадры потомка перезаписывают `current_model` своей
+    /// моделью, и главный блок после них не должен ею называться. Ветка потомка
+    /// свою модель сохраняет.
+    fn block_model(&self, parent_tool_use_id: Option<&str>) -> String {
+        match parent_tool_use_id {
+            None => self
+                .main_model
+                .clone()
+                .unwrap_or_else(|| self.current_model.clone()),
+            Some(_) => self.current_model.clone(),
         }
     }
 
@@ -877,6 +905,11 @@ impl Parser {
             }
             None => {
                 self.session_model.get_or_insert_with(|| model.to_owned());
+                if self.main_model.as_deref() != Some(model) {
+                    // Замер прежней модели новому не отдаётся.
+                    self.pending_progress = None;
+                }
+                self.main_model = Some(model.to_owned());
             }
         }
     }
@@ -907,10 +940,98 @@ impl Parser {
         // Живой расход в ходу: та же сумма, что в `RunFinished`, но реже журнала.
         if total >= self.progress_sent + CONTEXT_PROGRESS_STEP {
             self.progress_sent = total;
-            out.push(Parsed::Event(AdapterEvent::ContextProgress {
-                context_tokens: total,
-                context_window_tokens: 0,
-            }));
+            // У новой конкретной модели замер без её корневого блока хаб припишет
+            // окну прежней модели, а блок смену модели объявит уже после и тот
+            // замер погасит: держим замер до блока этой модели. Первого замера
+            // сессии прежней модели нет, и он идёт сразу, как раньше.
+            let switched = match (&self.main_model, &self.progress_announced_model) {
+                (Some(model), Some(announced)) => model != announced,
+                _ => false,
+            };
+            if switched {
+                // `main_model` здесь есть: ветка выше его проверила.
+                if let Some(model) = self.main_model.clone() {
+                    self.pending_progress = Some((model, total));
+                }
+            } else {
+                out.push(Parsed::Event(AdapterEvent::ContextProgress {
+                    context_tokens: total,
+                    context_window_tokens: 0,
+                }));
+            }
+        }
+    }
+
+    /// Модель корневого блока главного агента в кадре разбора: только такой блок
+    /// объявляет хабу конкретную модель. Хаб признаёт доказательством модели ровно
+    /// текст, рассуждение и вызов: потомок, результат, ошибка и синтетика — не они.
+    fn root_block_model(parsed: &Parsed) -> Option<&str> {
+        match parsed {
+            Parsed::Event(AdapterEvent::BlockStarted {
+                parent: None,
+                agent,
+                model,
+                kind,
+                ..
+            }) if agent == "orchestrator"
+                && !model.is_empty()
+                && model != "<synthetic>"
+                && matches!(
+                    kind,
+                    BlockKind::Text | BlockKind::Reasoning | BlockKind::ToolCall
+                ) =>
+            {
+                Some(model.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Удержанный замер уходит сразу за первым корневым блоком его модели в этом
+    /// же выводе; граница хода или сжатия замер гасит, а не переносит дальше.
+    fn release_pending_progress(&mut self, out: &mut Vec<Parsed>) {
+        let pending = self.pending_progress.clone();
+        let mut insert_at = None;
+        let mut announced = None;
+        for (index, parsed) in out.iter().enumerate() {
+            let Some(model) = Self::root_block_model(parsed) else {
+                continue;
+            };
+            match &pending {
+                Some((pending_model, _)) if pending_model == model => {
+                    if insert_at.is_none() {
+                        insert_at = Some(index + 1);
+                    }
+                    announced = Some(model.to_owned());
+                }
+                Some(_) => {}
+                None => announced = Some(model.to_owned()),
+            }
+        }
+        if let Some(model) = announced {
+            self.progress_announced_model = Some(model);
+        }
+        if let Some(index) = insert_at
+            && let Some((_, total)) = pending
+        {
+            out.insert(
+                index,
+                Parsed::Event(AdapterEvent::ContextProgress {
+                    context_tokens: total,
+                    context_window_tokens: 0,
+                }),
+            );
+            self.pending_progress = None;
+        }
+        if out.iter().any(|parsed| {
+            matches!(
+                parsed,
+                Parsed::Event(
+                    AdapterEvent::RunFinished { .. } | AdapterEvent::CompactionFinished { .. }
+                ) | Parsed::CompactResultConsumed { .. }
+            )
+        }) {
+            self.pending_progress = None;
         }
     }
 
@@ -980,7 +1101,7 @@ impl Parser {
             input_command_id: self.input_command,
             parent,
             agent,
-            model: self.current_model.clone(),
+            model: self.block_model(parent_tool_use_id),
             tool_name: None,
             summary: None,
             approved_by: None,
@@ -1038,6 +1159,7 @@ impl Parser {
             }
             _ => out.push(Parsed::Ignored),
         }
+        self.release_pending_progress(&mut out);
         if let Some(goal) = goal_from_frame(&value, goal_now_ms()) {
             out.push(Parsed::Goal { goal });
         }
@@ -1136,6 +1258,8 @@ impl Parser {
                 if !model.is_empty() {
                     self.current_model = model.clone();
                     self.session_model.get_or_insert(model.clone());
+                    self.main_model = Some(model.clone());
+                    self.pending_progress = None;
                 }
                 self.cli_turn = !self.command_open
                     && self.compact_command.is_none()
@@ -1373,6 +1497,7 @@ impl Parser {
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_default();
                         let tool_parent = parent.map(str::to_owned);
+                        let block_model = self.block_model(parent);
                         let (agent, parent) = self.agent_of(parent);
                         let block_id = Uuid::now_v7();
                         self.blocks.insert(
@@ -1406,7 +1531,7 @@ impl Parser {
                             input_command_id: self.input_command,
                             parent,
                             agent,
-                            model: self.current_model.clone(),
+                            model: block_model,
                             tool_name: Some(name.to_owned()),
                             summary: None,
                             approved_by: None,
@@ -1528,7 +1653,8 @@ impl Parser {
                                             .get(&tool_use_id)
                                             .cloned()
                                             .unwrap_or_else(|| "orchestrator".to_owned()),
-                                        model: self.current_model.clone(),
+                                        model: self
+                                            .block_model(block.parent_tool_use_id.as_deref()),
                                         tool_name: Some(tool_name),
                                         summary: Some("invalid tool input".to_owned()),
                                         approved_by: None,
@@ -1649,7 +1775,7 @@ impl Parser {
             input_command_id: self.input_command,
             parent,
             agent,
-            model: self.current_model.clone(),
+            model: self.block_model(lane),
             tool_name: None,
             summary: None,
             approved_by: None,
@@ -1692,7 +1818,7 @@ impl Parser {
             input_command_id: self.input_command,
             parent,
             agent,
-            model: self.current_model.clone(),
+            model: self.block_model(lane),
             tool_name: Some(tool_name.clone()),
             summary: None,
             approved_by: None,
@@ -1801,6 +1927,7 @@ impl Parser {
                 })
                 .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str));
             for text in texts {
+                let block_model = self.block_model(parent);
                 let (agent, parent) = self.agent_of(parent);
                 let block_id = Uuid::now_v7();
                 out.push(Parsed::Event(AdapterEvent::BlockStarted {
@@ -1810,7 +1937,7 @@ impl Parser {
                     input_command_id: self.input_command,
                     parent,
                     agent,
-                    model: self.current_model.clone(),
+                    model: block_model,
                     tool_name: None,
                     summary: None,
                     approved_by: None,
