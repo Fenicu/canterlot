@@ -654,6 +654,7 @@ fn suggestion_args(prompt_suggestions: bool, isolate_mcp: bool) -> Vec<String> {
         permission_mode: "owner",
         instructions: &owner,
         isolate_mcp,
+        dil_hint: false,
         prompt_suggestions,
         disable_auto_memory: false,
     };

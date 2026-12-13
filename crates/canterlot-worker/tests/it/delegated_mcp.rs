@@ -41,6 +41,7 @@ fn claude_args(td: &TempDir, isolate_mcp: bool, mode: InstructionMode) -> Vec<St
         permission_mode: "bypass",
         instructions: &instructions,
         isolate_mcp,
+        dil_hint: false,
         prompt_suggestions: false,
         disable_auto_memory: false,
     };

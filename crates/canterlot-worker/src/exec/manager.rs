@@ -3949,6 +3949,7 @@ mod tests {
             mode: InstructionMode::Owner,
             preset_id: None,
             revision: 1,
+            dil_seen: false,
         };
         for id in ["thread-a", "thread-b", "thread-keep"] {
             seen.write(id, &record).unwrap();
