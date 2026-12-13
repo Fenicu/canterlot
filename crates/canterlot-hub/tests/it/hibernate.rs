@@ -599,7 +599,6 @@ enum HistoricMode {
     ActiveSteer,
 }
 
-#[derive(Debug)]
 struct HistoricShape {
     seed: Seed,
     uncertain_id: Uuid,
