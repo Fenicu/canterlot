@@ -4,12 +4,24 @@ import { applyPatchFiles, contentLines, countChanges, lineDiff, unifiedSections,
 import { bareArgument, callOutcome, type Outcome } from '../outcome';
 import type { CardCall, CardLogic } from '../types';
 
+export type NotebookMode = 'replace' | 'insert' | 'delete';
+
+export interface NotebookCell {
+  mode: NotebookMode;
+  /** Ячейка, которую меняют; у вставки в начало тетради её нет. */
+  cellId?: string;
+  /** Новый исходник ячейки, если режим его несёт; у удаления источника нет. */
+  source?: string;
+}
+
 export interface EditData {
   files: FileChange[];
   /** Вид перемены: у одного файла — его, у нескольких — общий, если он один на всех. */
   kind: ChangeKind;
   added: number;
   removed: number;
+  /** Операция NotebookEdit над одной ячейкой: у неё нет старой стороны и счёта строк. */
+  notebook?: NotebookCell;
   /**
    * Строки одной общей разницей: Codex присылает куски нескольких файлов подряд без заголовков,
    * и разложить их по файлам нельзя. Пусто — у каждого файла свои строки.
@@ -30,6 +42,17 @@ const VERB: Record<ChangeKind, string> = {
 
 export function changeVerb(kind: ChangeKind): string {
   return VERB[kind];
+}
+
+const NOTEBOOK_VERB: Record<NotebookMode, string> = {
+  replace: 'Замена ячейки',
+  insert: 'Вставка ячейки',
+  delete: 'Удаление ячейки'
+};
+
+/** Глагол операции над ячейкой тетради: он не обещает ни разницы, ни счёта строк. */
+export function notebookVerb(mode: NotebookMode): string {
+  return NOTEBOOK_VERB[mode];
 }
 
 export function fileName(path: string): string {
@@ -64,15 +87,47 @@ function file(path: string, kind: ChangeKind, lines: DiffLine[], content?: strin
   return { path, kind, lines, ...countChanges(lines), ...(content !== undefined ? { content } : {}) };
 }
 
-function finish(call: CardCall, files: FileChange[], shared: DiffLine[] = [], counted = true): EditData | null {
+function finish(call: CardCall, files: FileChange[], shared: DiffLine[] = [], counted = true, notebook?: NotebookCell): EditData | null {
   if (files.length === 0) return null;
   const kinds = new Set(files.map((item) => item.kind));
   const totals = shared.length > 0 ? countChanges(shared) : { added: files.reduce((sum, item) => sum + item.added, 0), removed: files.reduce((sum, item) => sum + item.removed, 0) };
-  return { files, kind: kinds.size === 1 ? files[0]!.kind : 'edit', ...totals, shared, counted, outcome: callOutcome(call) };
+  return { files, kind: kinds.size === 1 ? files[0]!.kind : 'edit', ...totals, ...(notebook ? { notebook } : {}), shared, counted, outcome: callOutcome(call) };
+}
+
+/**
+ * NotebookEdit у Claude Code: одна ячейка тетради, а не файл целиком. Старой стороны нет,
+ * поэтому разницу и счёт не выдумываем: строка называет операцию и файл, а новый исходник
+ * и ячейка остаются доступными в раскрытии карточки.
+ */
+function notebookData(call: CardCall): EditData | null {
+  if (call.name.toLowerCase() !== 'notebookedit') return null;
+  const input = call.input;
+  const path = str(input.notebook_path).trim();
+  if (!path) return null;
+  if (input.edit_mode !== undefined && typeof input.edit_mode !== 'string') return null;
+  const modeText = str(input.edit_mode).trim().toLowerCase();
+  if (modeText !== '' && modeText !== 'replace' && modeText !== 'insert' && modeText !== 'delete') return null;
+  const mode: NotebookMode = modeText === '' ? 'replace' : (modeText as NotebookMode);
+  if (input.cell_id !== undefined && typeof input.cell_id !== 'string') return null;
+  if (input.new_source !== undefined && typeof input.new_source !== 'string') return null;
+  if (input.cell_type !== undefined && str(input.cell_type) !== 'code' && str(input.cell_type) !== 'markdown') return null;
+  const cellId = typeof input.cell_id === 'string' ? input.cell_id.trim() : '';
+  const source = typeof input.new_source === 'string' ? input.new_source : undefined;
+  if (mode === 'replace' && (!cellId || source === undefined)) return null;
+  if (mode === 'insert' && source === undefined) return null;
+  if (mode === 'delete' && !cellId) return null;
+  const notebook: NotebookCell = {
+    mode,
+    ...(cellId ? { cellId } : {}),
+    ...(source !== undefined && mode !== 'delete' ? { source } : {})
+  };
+  return finish(call, [file(path, 'edit', [])], [], false, notebook);
 }
 
 /** Edit и MultiEdit у Claude Code, edit у OpenCode. */
 export function editData(call: CardCall): EditData | null {
+  const notebook = notebookData(call);
+  if (notebook) return notebook;
   const path = pathOf(call.input);
   if (!path) return null;
   const edits = list(call.input.edits).filter(isObject);
@@ -139,6 +194,7 @@ export function patchData(call: CardCall): EditData | null {
 function summary(_call: CardCall, data: EditData): string {
   const first = data.files[0]!;
   const more = data.files.length > 1 ? ` и ещё ${data.files.length - 1}` : '';
+  if (data.notebook) return `${notebookVerb(data.notebook.mode)} ${fileName(first.path)}${more}`;
   const counts = data.counted ? ` · +${data.added} −${data.removed}` : '';
   return `${changeVerb(data.kind)} ${fileName(first.path)}${more}${counts}`;
 }

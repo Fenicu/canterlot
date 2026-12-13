@@ -1,7 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
 import { resolveCard } from '../../../../src/lib/timeline/cards/registry';
 import { cardCall } from '../../../../src/lib/timeline/cards/call';
+import EditCard from '../../../../src/lib/timeline/cards/EditCard.svelte';
 import { fileDir, fileName, type EditData } from '../../../../src/lib/timeline/cards/defs/files';
+import { FeedFolds } from '../../../../src/lib/timeline/folds';
+import type { CardEnv } from '../../../../src/lib/timeline/cards/types';
 import { callBlock, made } from './helpers';
 
 const NOW = Date.parse('2026-11-07T10:05:00Z');
@@ -147,10 +151,92 @@ describe('edit card', () => {
     expect(card.line).toBe('Правка a.md и ещё 1 · +2 −1');
   });
 
+  it('notebook_replace_names_the_cell_without_inventing_a_diff_or_counts', () => {
+    const card = edit(
+      made(
+        'NotebookEdit',
+        { notebook_path: '/srv/proj/demo.ipynb', cell_id: 'cell-2', new_source: 'print(1)', cell_type: 'code', edit_mode: 'replace' },
+        'Cell updated'
+      )
+    )!;
+    expect(card.line).toBe('Замена ячейки demo.ipynb');
+    expect(card.data.kind).toBe('edit');
+    expect(card.data.counted).toBe(false);
+    expect([card.data.added, card.data.removed]).toEqual([0, 0]);
+    expect(card.data.files).toEqual([{ path: '/srv/proj/demo.ipynb', kind: 'edit', lines: [], added: 0, removed: 0 }]);
+    expect(card.data.notebook).toEqual({ mode: 'replace', cellId: 'cell-2', source: 'print(1)' });
+  });
+
+  it('notebook_insert_and_delete_name_their_operation', () => {
+    const inserted = edit(
+      made('NotebookEdit', { notebook_path: '/srv/proj/demo.ipynb', cell_id: 'cell-1', new_source: 'x = 2', cell_type: 'code', edit_mode: 'insert' }, 'ok')
+    )!;
+    expect(inserted.line).toBe('Вставка ячейки demo.ipynb');
+    expect(inserted.data.notebook).toEqual({ mode: 'insert', cellId: 'cell-1', source: 'x = 2' });
+    expect(inserted.data.counted).toBe(false);
+    const atStart = edit(made('NotebookEdit', { notebook_path: '/srv/proj/demo.ipynb', new_source: '# Title', cell_type: 'markdown', edit_mode: 'insert' }, 'ok'))!;
+    expect(atStart.line).toBe('Вставка ячейки demo.ipynb');
+    expect(atStart.data.notebook).toEqual({ mode: 'insert', source: '# Title' });
+    const deleted = edit(made('NotebookEdit', { notebook_path: '/srv/proj/demo.ipynb', cell_id: 'cell-2', edit_mode: 'delete' }, 'ok'))!;
+    expect(deleted.line).toBe('Удаление ячейки demo.ipynb');
+    expect(deleted.data.notebook).toEqual({ mode: 'delete', cellId: 'cell-2' });
+    expect(deleted.data.files[0]!.lines).toEqual([]);
+    const defaulted = edit(made('NotebookEdit', { notebook_path: '/srv/proj/demo.ipynb', cell_id: 'cell-3', new_source: 'y' }, 'ok'))!;
+    expect(defaulted.line).toBe('Замена ячейки demo.ipynb');
+    expect(defaulted.data.notebook).toEqual({ mode: 'replace', cellId: 'cell-3', source: 'y' });
+  });
+
+  it('malformed_notebook_requests_fall_back_to_the_generic_block', () => {
+    expect(resolveCard(made('NotebookEdit', { cell_id: 'c1', new_source: 'x', edit_mode: 'replace' }, 'ok'), NOW)).toBeNull();
+    expect(resolveCard(made('NotebookEdit', { notebook_path: '/w/a.ipynb', new_source: 'x', edit_mode: 'replace' }, 'ok'), NOW)).toBeNull();
+    expect(resolveCard(made('NotebookEdit', { notebook_path: '/w/a.ipynb', cell_id: 'c1', edit_mode: 'replace' }, 'ok'), NOW)).toBeNull();
+    expect(resolveCard(made('NotebookEdit', { notebook_path: '/w/a.ipynb', edit_mode: 'delete' }, 'ok'), NOW)).toBeNull();
+    expect(resolveCard(made('NotebookEdit', { notebook_path: '/w/a.ipynb', cell_id: 'c1', edit_mode: 'insert' }, 'ok'), NOW)).toBeNull();
+    expect(resolveCard(made('NotebookEdit', { notebook_path: '/w/a.ipynb', cell_id: 'c1', new_source: 'x', edit_mode: 'move' }, 'ok'), NOW)).toBeNull();
+    expect(resolveCard(made('NotebookEdit', { notebook_path: '/w/a.ipynb', cell_id: 'c1', new_source: 42, edit_mode: 'replace' }, 'ok'), NOW)).toBeNull();
+  });
+
   it('malformed_input_falls_back_to_the_generic_block', () => {
     expect(resolveCard(made('Edit', { file_path: PATH }, 'ok'), NOW)).toBeNull();
     expect(resolveCard(made('Write', { file_path: PATH }, 'ok'), NOW)).toBeNull();
     expect(resolveCard(made('NotebookEdit', { notebook_path: '/w/a.ipynb', new_source: 'x' }, 'ok'), NOW)).toBeNull();
     expect(resolveCard(made('apply_patch', '', null), NOW)).toBeNull();
+  });
+});
+
+describe('notebook edit card', () => {
+  let instance: ReturnType<typeof mount> | undefined;
+
+  afterEach(() => {
+    if (instance) void unmount(instance);
+    instance = undefined;
+    document.body.textContent = '';
+  });
+
+  function render(call: ReturnType<typeof made>) {
+    const resolved = resolveCard(call, NOW)!;
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const env: CardEnv = { open: true, onToggle: () => {}, icon: null, now: NOW, working: false, links: undefined, background: null, conversationId: '', folds: new FeedFolds(), load: async () => { throw new Error('unused'); }, requested: false } as unknown as CardEnv;
+    instance = mount(EditCard, { target, props: { call, data: resolved.data as EditData, line: resolved.line, link: resolved.link, word: resolved.word, grows: false, quiet: false, env } });
+    flushSync();
+    return target;
+  }
+
+  it('mounted_replace_shows_the_notebook_and_keeps_the_new_source_accessible', () => {
+    const target = render(
+      made(
+        'NotebookEdit',
+        { notebook_path: '/srv/proj/demo.ipynb', cell_id: 'cell-2', new_source: 'print(42)', cell_type: 'code', edit_mode: 'replace' },
+        'Cell updated'
+      )
+    );
+    expect(target.querySelector('[data-card="file.edit"]')).not.toBeNull();
+    expect(target.textContent).toContain('Замена ячейки');
+    expect(target.textContent).toContain('demo.ipynb');
+    expect(target.textContent).toContain('print(42)');
+    expect(target.textContent).toContain('cell-2');
+    expect(target.textContent).not.toContain('+1');
+    expect(target.textContent).not.toContain('−0');
   });
 });

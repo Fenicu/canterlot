@@ -3,7 +3,7 @@
   import { languageForPath } from '#lib/render/highlight.js';
   import CardShell from './CardShell.svelte';
   import CodeLines, { type CodeLine } from './CodeLines.svelte';
-  import { changeVerb, fileDir, fileName, type EditData } from './defs/files';
+  import { changeVerb, fileDir, fileName, notebookVerb, type EditData } from './defs/files';
   import { splitLines, type FileChange } from './diff';
   import type { CardProps } from './types';
 
@@ -13,7 +13,7 @@
   const key = $derived(`edit:${call.block.id}`);
   const all = $derived(env.folds.isOpen(key));
   const first = $derived(data.files[0]!);
-  const verb = $derived(changeVerb(data.kind));
+  const verb = $derived(data.notebook ? notebookVerb(data.notebook.mode) : changeVerb(data.kind));
 
   interface Part {
     path: string;
@@ -79,10 +79,19 @@
         <CodeLines lines={item.lines} lang={item.lang} signs={item.signs} label={item.path ? `Изменения ${fileName(item.path)}` : 'Изменения'} />
       {/if}
     {/each}
+    {#if data.notebook}
+      <!-- У ячейки нет старой стороны: показываем только то, что прислал вызов, без разницы и счёта. -->
+      {#if data.notebook.cellId}<p class="none" data-role="edit-notebook-cell">Ячейка: {data.notebook.cellId}</p>{/if}
+      {#if data.notebook.source}
+        <CodeLines lines={splitLines(data.notebook.source).map((text) => ({ text }))} lang={languageForPath(first.path)} signs={false} label="Новый исходник ячейки" />
+      {:else if data.notebook.mode !== 'delete'}
+        <p class="none">Новый исходник ячейки пуст</p>
+      {/if}
+    {/if}
     {#if total > SHOWN}
       <button type="button" class="more" aria-expanded={all} onclick={() => env.folds.toggle(key)}>{all ? 'Свернуть' : `Показать всё · ${total} ${fmt.plural(total, ['строка', 'строки', 'строк'])}`}</button>
     {/if}
-    {#if parts.length === 0}
+    {#if parts.length === 0 && !data.notebook}
       <p class="none">{call.state === 'running' ? 'Изменения ещё не пришли' : 'Текста изменений нет'}</p>
     {/if}
   {/snippet}

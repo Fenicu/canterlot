@@ -19,10 +19,29 @@ describe('read card', () => {
     expect(cardLabel({ kind: 'tool_call', toolName: 'Read' })).toBe('Чтение');
   });
 
-  it('opencode_offset_is_zero_based', () => {
+  it('pi_read_offset_is_one_based', () => {
+    const resolved = card<ReadData>(made('read', { path: '/srv/proj/src/app.ts', offset: 120, limit: 40 }, 'x', { harness: 'pi' }))!;
+    expect(resolved.data.range).toBe('стр. 120–159');
+    expect(resolved.line).toBe('Чтение app.ts · стр. 120–159');
+    expect(card<ReadData>(made('read', { path: '/srv/app.ts', offset: 1, limit: 3 }, 'x', { harness: 'pi' }))!.data.range).toBe('стр. 1–3');
+    expect(card<ReadData>(made('read', { path: '/srv/app.ts', offset: 0, limit: 50 }, 'x', { harness: 'pi' }))!.data.range).toBe('стр. 1–50');
+    expect(card<ReadData>(made('read', { path: '/srv/app.ts' }, 'x', { harness: 'pi' }))!.data.range).toBe('');
+  });
+
+  it('opencode_read_offset_is_one_based_for_the_supported_path_shape', () => {
+    expect(card<ReadData>(made('read', { path: '/w/a.py', offset: 120, limit: 40 }, 'x', { harness: 'opencode' }))!.data.range).toBe('стр. 120–159');
+    expect(card<ReadData>(made('read', { path: '/w/a.py', offset: 1 }, 'x', { harness: 'opencode' }))!.data.range).toBe('с стр. 1');
+    expect(card<ReadData>(made('read', { path: '/w/a.py', offset: 0, limit: 50 }, 'x', { harness: 'opencode' }))!.data.range).toBe('стр. 1–50');
+    expect(card<ReadData>(made('read', { path: '/w/a.py', limit: 50 }, 'x', { harness: 'opencode' }))!.data.range).toBe('стр. 1–50');
+    expect(card<ReadData>(made('read', { filePath: '/w/a.py', offset: 99 }, 'x', { harness: 'opencode' }))!.data.range).toBe('с стр. 99');
+  });
+
+  it('legacy_file_path_offset_stays_zero_based_without_a_harness', () => {
     expect(card<ReadData>(made('read', { filePath: '/w/a.py', offset: 0, limit: 50 }, 'x'))!.data.range).toBe('стр. 1–50');
     expect(card<ReadData>(made('read', { filePath: '/w/a.py', offset: 99 }, 'x'))!.data.range).toBe('с стр. 100');
     expect(card<ReadData>(made('Read', { file_path: '/w/a.py' }, 'x'))!.data.range).toBe('');
+    expect(card<ReadData>(made('Read', { file_path: '/w/a.py', pages: '1-3' }, 'x'))!.data.range).toBe('стр. PDF 1-3');
+    expect(card<ReadData>(made('Read', { file_path: '/w/a.py', offset: 1, limit: 2 }, 'x'))!.data.range).toBe('стр. 1–2');
   });
 
   it('codex_view_image_keeps_the_media_block', () => {
