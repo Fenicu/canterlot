@@ -114,6 +114,8 @@
         if (composing || dictationView || dictation || editorFile) return null;
         return model.dilDraftSnapshot();
       },
+      generation: () => model.dilGeneration,
+      tokenCurrent: (token) => model.dilDraftSnapshot() === token,
       appendSuggestion: (request) => {
         if (composing || dictationView || dictation || editorFile) return false;
         return model.appendDilSuggestion(request.preview, request.token);

@@ -98,3 +98,38 @@ describe('session state across block transitions', () => {
     expect(again.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('после прокрутки');
   });
 });
+describe('cards disappearing from a block', () => {
+  const TWO = [
+    '{@body const [one, setOne] = DIL.useState("", { key: "one" })}',
+    '<box><title>Первая</title><textarea value={one} onChange={setOne} placeholder="Первая" rows={1} /></box>',
+    '',
+    '{@body const [two, setTwo] = DIL.useState("", { key: "two" })}',
+    '<box><title>Вторая</title><textarea value={two} onChange={setTwo} placeholder="Вторая" rows={1} /></box>'
+  ].join('\n');
+  const SECOND_ONLY = [
+    '{@body const [two, setTwo] = DIL.useState("", { key: "two" })}',
+    '<box><title>Вторая</title><textarea value={two} onChange={setTwo} placeholder="Вторая" rows={1} /></box>'
+  ].join('\n');
+
+  it('does_not_resurrect_edits_after_a_card_disappears_and_the_source_returns', () => {
+    const session = new DilSession('chat-1');
+    const block = makeBlock(TWO);
+    const target = render(session, block);
+    const areas = () => [...target.querySelectorAll<HTMLTextAreaElement>('textarea[data-dil="textarea"]')];
+    expect(areas()).toHaveLength(2);
+    typeInto(areas()[0]!, 'первая правка');
+    typeInto(areas()[1]!, 'вторая правка');
+
+    block.text = SECOND_ONLY;
+    flushSync();
+    expect(areas()).toHaveLength(1);
+    // Карточка переехала на новую позицию: старая запись не переносится.
+    expect(areas()[0]!.value).toBe('');
+
+    block.text = TWO;
+    flushSync();
+    expect(areas()).toHaveLength(2);
+    expect(areas()[0]!.value).toBe('');
+    expect(areas()[1]!.value).toBe('');
+  });
+});

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import DilCardView from '#lib/render/dil/DilCardView.svelte';
 import { parseDilDocument, type DilCard, type DilCardPart } from '#lib/render/dil/index.js';
 import { DilSession, type DilAppendRequest } from '#lib/timeline/dilSession.svelte.js';
@@ -590,5 +591,77 @@ describe('each control is gated by its own setter binding', () => {
     expect(after[1]!.disabled).toBe(false);
     expect(after[1]!.value).toBe('x');
     expect(after[1]!.getAttribute('placeholder')).toBe('Продолжай');
+  });
+});
+
+describe('slot bookkeeping stays bounded by retained entries', () => {
+  test('observing_many_static_slots_stores_nothing', () => {
+    const session = new DilSession('chat-1');
+    const declarations = cardOf(FORM).declarations;
+    for (let i = 0; i < 100; i += 1) {
+      session.noteSlot(session.keyFor(`block-${i}`, 0, FORM));
+    }
+    expect(session.size).toBe(0);
+    expect(session.slotSize).toBe(0);
+    // Единственная запись появляется только с первой правкой.
+    const key = session.keyFor('block-0', 0, FORM);
+    session.setValue(key, 'note', 'записано', declarations);
+    expect(session.slotSize).toBe(1);
+    session.revokeBlock('block-0');
+    expect(session.slotSize).toBe(0);
+  });
+
+  test('reconcile_drops_entries_outside_the_current_card_set', () => {
+    const { session } = sessionWithBinding();
+    const declarations = cardOf(FORM).declarations;
+    const kept = session.keyFor('block-1', 10, FORM);
+    const gone = session.keyFor('block-1', 0, FORM);
+    session.setValue(gone, 'note', 'уйдёт', declarations);
+    session.setValue(kept, 'note', 'останется', declarations);
+    session.reconcileBlock('block-1', new Set([kept]));
+    expect(session.values(gone, declarations).get('note')).toBe('');
+    expect(session.values(kept, declarations).get('note')).toBe('останется');
+    expect(session.slotSize).toBe(1);
+  });
+});
+
+describe('a stale destination token hides append immediately', () => {
+  test('draft_change_after_preview_shows_fresh_preview_required_without_losing_text', () => {
+    const trigger = new SvelteMap<string, number>();
+    let draftToken = 'rev1';
+    const appended: DilAppendRequest[] = [];
+    const session = new DilSession('chat-1');
+    session.registerBinding({
+      conversationId: 'chat-1',
+      capture: () => draftToken,
+      generation: () => trigger.get('generation') ?? 0,
+      tokenCurrent: (token) => token === draftToken,
+      appendSuggestion: (request) => {
+        if (request.token !== draftToken) return false;
+        appended.push(request);
+        return true;
+      }
+    });
+    const container = show(session, keyOf(session, FORM), FORM);
+    container.querySelector<HTMLButtonElement>('button[data-dil="button"]')!.click();
+    flushSync();
+    expect(container.querySelector('[data-dil="append"]')).not.toBeNull();
+
+    // Владелец напечатал в обычном поле: поколение выросло, штамп мёртв.
+    draftToken = 'rev2 после печати';
+    trigger.set('generation', 1);
+    flushSync();
+    expect(container.querySelector('[data-dil="append"]')).toBeNull();
+    expect(container.querySelector('[data-dil="preview-text"]')?.textContent).toBe('Выбор: a; ');
+    expect(container.querySelector('[data-dil="preview-stale"]')?.textContent).toContain('изменился после предпросмотра');
+    expect(session.append(keyOf(session, FORM))).toBe(false);
+    expect(appended).toHaveLength(0);
+
+    // Новый показ захватывает актуальный черновик и снова разрешает добавление.
+    container.querySelector<HTMLButtonElement>('button[data-dil="button"]')!.click();
+    flushSync();
+    container.querySelector<HTMLButtonElement>('[data-dil="append"]')!.click();
+    flushSync();
+    expect(appended).toEqual([{ cardKey: keyOf(session, FORM), preview: 'Выбор: a; ', token: 'rev2 после печати' }]);
   });
 });

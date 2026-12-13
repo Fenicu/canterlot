@@ -26,6 +26,10 @@ export interface DilAppendRequest {
 export interface DilAppendBinding {
   readonly conversationId: string;
   capture(): string | null;
+  /** Жив ли штамп прямо сейчас: превью без этого не считается пригодным к добавлению. */
+  tokenCurrent?(token: string): boolean;
+  /** Реактивное поколение адресата: чтение здесь подписывает карточку на изменения черновика. */
+  generation?(): number;
   appendSuggestion(request: DilAppendRequest): boolean;
 }
 
@@ -89,11 +93,14 @@ export class DilSession {
       const slot = slotOf(key);
       const previous = this.#slots.get(slot);
       if (previous === key) return;
-      this.#slots.set(slot, key);
       if (previous !== undefined) {
+        this.#slots.delete(slot);
         this.#entries.delete(previous);
         this.version += 1;
       }
+      // Позиция без удержанной записи не запоминается: сотни просмотренных
+      // статичных карточек не должны раздувать сеанс полным исходным текстом.
+      if (this.#entries.has(key)) this.#slots.set(slot, key);
     });
   }
 
@@ -181,18 +188,25 @@ export class DilSession {
     this.version += 1;
   }
 
-  /** Действующий предпросмотр и можно ли его присоединить именно захваченным редактором. */
-  activePreview(key: string): { readonly text: string; readonly appendable: boolean } | null {
+  /**
+   * Действующий предпросмотр. `appendable` — захваченный редактор всё ещё
+   * действующий и штамп черновика актуален прямо сейчас; `stale` — редактор был,
+   * но адресат изменился после показа и нужно новое согласие.
+   */
+  activePreview(key: string): { readonly text: string; readonly appendable: boolean; readonly stale: boolean } | null {
     void this.version;
     const entry = this.#entries.get(key);
     if (!entry?.preview) return null;
     const { text, binding, token } = entry.preview;
-    const appendable =
+    // Чтение поколения подписывает карточку на правки адресата: устаревание видно сразу.
+    binding?.generation?.();
+    const activeBinding =
       binding !== null &&
-      token !== null &&
       binding.conversationId === this.conversationId &&
       this.#bindings.at(-1) === binding;
-    return { text, appendable };
+    const tokenStale = binding !== null && token !== null && activeBinding && binding.tokenCurrent?.(token) === false;
+    const appendable = activeBinding && token !== null && !tokenStale;
+    return { text, appendable, stale: tokenStale };
   }
 
   preview(key: string): string | null {
@@ -216,6 +230,7 @@ export class DilSession {
     if (!entry || !preview || !preview.binding || preview.token === null) return false;
     if (this.#bindings.at(-1) !== preview.binding) return false;
     if (preview.binding.conversationId !== this.conversationId) return false;
+    if (preview.binding.tokenCurrent?.(preview.token) === false) return false;
     if (!preview.binding.appendSuggestion({ cardKey: key, preview: preview.text, token: preview.token })) {
       return false;
     }
@@ -237,6 +252,35 @@ export class DilSession {
       if (at >= 0) this.#bindings.splice(at, 1);
       this.#clearPreviews((preview) => preview.binding === binding);
     };
+  }
+
+  /**
+   * Сверка с текущим разбором блока: удержанные записи, которых в разборе больше
+   * нет (карточка исчезла или переехала), отзываются сразу — включая предпросмотры.
+   */
+  reconcileBlock(blockId: string, currentKeys: ReadonlySet<string>): void {
+    untrack(() => {
+      const prefix = `${this.conversationId}\u0000${blockId}\u0000`;
+      let changed = false;
+      for (const key of [...this.#entries.keys()]) {
+        if (key.startsWith(prefix) && !currentKeys.has(key)) {
+          this.#entries.delete(key);
+          changed = true;
+        }
+      }
+      for (const [slot, key] of [...this.#slots.entries()]) {
+        if (key.startsWith(prefix) && !currentKeys.has(key)) {
+          this.#slots.delete(slot);
+          changed = true;
+        }
+      }
+      if (changed) this.version += 1;
+    });
+  }
+
+  /** Число удержанных позиций: не больше числа записей, а не просмотренных карточек. */
+  get slotSize(): number {
+    return this.#slots.size;
   }
 
   /** Откат, потеря доверия или уход блока из ленты: записи блока отзываются все. */
