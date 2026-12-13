@@ -6,11 +6,16 @@ use super::super::{AdapterEvent, valid_decision};
 use super::rpc::{RpcClient, RpcId};
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 /// Сколько разных неподдержанных методов получает диагностику за исполнение.
 const MAX_UNSUPPORTED_METHODS: usize = 64;
+/// Сколько диагностик коллизий id за исполнение: спам кадрами очередь не растит.
+const MAX_COLLISION_DIAGNOSTICS: usize = 64;
+/// Больше держать бронирований id нельзя: дальше только отказ, без вытеснения.
+const MAX_RESERVATIONS: usize = 1024;
 
 pub struct RouteCtx<'a> {
     pub agent: &'a str,
@@ -45,6 +50,23 @@ struct Pending {
     question_map: Vec<(String, String)>,
     requested: Value,
     answered: bool,
+    // Поколение процесса и отпечаток кадра: занятый id прежнего процесса уже не
+    // блокирует новый, а повтор того же кадра отличим от чужого запроса с тем же id.
+    generation: u64,
+    fingerprint: [u8; 32],
+    // На этом типизированном id наблюдён конфликт: ответ сюда больше не доказуем.
+    ambiguous: bool,
+}
+
+// Бронирование типизированного id. Надгробие после отказа или немедленного
+// ответа ссылается на поколение и отпечаток, а не только на ключ карточки:
+// ключ после отказа может переиспользовать запрос с другим типизированным id.
+#[derive(Clone)]
+struct Occupant {
+    request_id: String,
+    generation: u64,
+    fingerprint: [u8; 32],
+    ambiguous: bool,
 }
 
 impl fmt::Debug for Pending {
@@ -61,6 +83,13 @@ impl fmt::Debug for Pending {
 pub enum Intake {
     Open(AdapterEvent),
     Reply(Value),
+    // RPC id уже занят ожидающим запросом: ни карточки, ни ответа на этот id.
+    // `close` — карточку в хабе закрыть по коллизии; `conflict` отличает чужой
+    // запрос от точного повтора (очередь ответов на этот id тогда чистится).
+    Dropped {
+        close: Option<String>,
+        conflict: bool,
+    },
 }
 
 impl fmt::Debug for Intake {
@@ -69,6 +98,7 @@ impl fmt::Debug for Intake {
             Intake::Open(event) => f.debug_tuple("Open").field(event).finish(),
             // Ответ может нести текст решений: не показываем.
             Intake::Reply(_) => f.write_str("Reply"),
+            Intake::Dropped { .. } => f.write_str("Dropped"),
         }
     }
 }
@@ -77,14 +107,20 @@ impl fmt::Debug for Intake {
 pub enum Resolved {
     Ours { request_id: String },
     Cleared { request_id: String },
+    // На id наблюдён конфликт: resolved не доказывает, чьё решение доехало.
+    Ambiguous { request_id: String },
 }
 
 pub struct Requests {
     generation: u64,
     pending: HashMap<String, Pending>,
-    rpc_index: HashMap<RpcId, String>,
+    rpc_index: HashMap<RpcId, Occupant>,
     diagnostics: Vec<AdapterEvent>,
     seen_unsupported: HashSet<String>,
+    collision_diagnostics: usize,
+    // Исчерпание бронирований: новые id не принимаем до следующего поколения,
+    // даже если слот освободился, — отклонённый кадр ответом не воскрешаем.
+    capacity_latched: bool,
 }
 
 impl fmt::Debug for Requests {
@@ -145,10 +181,82 @@ fn request_id(item_id: &str, id: &RpcId) -> String {
     format!("{item_id}/{}", rpc_id_string(id))
 }
 
+// Отпечаток кадра для различения повтора и конфликта: дайджест SHA-256
+// однозначной кодировки, сами аргументы никуда не пишутся. Кодировка: у
+// каждого значения есть метка, длина и терминатор, у массивов и объектов —
+// счётчик элементов и закрывающий маркер, поэтому разные деревья не дают
+// одну последовательность байтов. Ключи объектов сортируются.
+fn request_fingerprint(id: &RpcId, method: &str, params: &Value) -> [u8; 32] {
+    fn feed_text(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out.push(b';');
+    }
+    fn feed_value(out: &mut Vec<u8>, value: &Value) {
+        match value {
+            Value::Null => out.extend_from_slice(b"n;"),
+            Value::Bool(flag) => out.extend_from_slice(if *flag { b"t;" } else { b"f;" }),
+            Value::Number(number) => {
+                out.push(b'#');
+                feed_text(out, &number.to_string());
+            }
+            Value::String(text) => {
+                out.push(b's');
+                feed_text(out, text);
+            }
+            Value::Array(items) => {
+                out.push(b'[');
+                out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for item in items {
+                    feed_value(out, item);
+                }
+                out.extend_from_slice(b"];");
+            }
+            Value::Object(map) => {
+                out.push(b'{');
+                out.extend_from_slice(&(map.len() as u64).to_le_bytes());
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for key in keys {
+                    feed_text(out, key);
+                    feed_value(out, &map[key]);
+                }
+                out.extend_from_slice(b"};");
+            }
+        }
+    }
+    let mut encoded = Vec::new();
+    feed_text(&mut encoded, method);
+    match id {
+        RpcId::Int(number) => {
+            encoded.push(b'i');
+            encoded.extend_from_slice(&number.to_le_bytes());
+        }
+        RpcId::Str(text) => {
+            encoded.push(b'S');
+            feed_text(&mut encoded, text);
+        }
+    }
+    feed_value(&mut encoded, params);
+    Sha256::digest(&encoded).into()
+}
+
+enum Collision {
+    // Тот же кадр повторно: молча игнорируем.
+    Duplicate,
+    // Тот же id (или ключ карточки), но другой запрос: занятый запрос не трогаем.
+    Conflict,
+    // Новому id места нет (или защёлка исчерпания уже стоит): дальше только отказ.
+    Capacity,
+}
+
 impl Requests {
-    /// Новый app-server: его id серверных запросов снова с нуля.
+    /// Новый app-server: его id серверных запросов снова с нуля, заказы прежнего
+    /// процесса id больше не занимают (сами карточки отзываются не здесь).
     pub fn next_generation(&mut self) {
         self.generation += 1;
+        self.rpc_index.clear();
+        self.capacity_latched = false;
     }
 
     pub fn new() -> Self {
@@ -158,6 +266,8 @@ impl Requests {
             rpc_index: HashMap::new(),
             diagnostics: Vec::new(),
             seen_unsupported: HashSet::new(),
+            collision_diagnostics: 0,
+            capacity_latched: false,
         }
     }
 
@@ -175,10 +285,124 @@ impl Requests {
         ))
     }
 
+    // Ключ карточки, который построила бы ветка ниже; у немедленных ответов его нет.
+    fn candidate_request_id(&self, id: &RpcId, method: &str, params: &Value) -> Option<String> {
+        let item = params.get("itemId").and_then(Value::as_str);
+        match method {
+            "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/tool/requestUserInput" => Some(request_id(item.unwrap_or(""), id)),
+            "item/permissions/requestApproval" => Some(request_id(item.unwrap_or(method), id)),
+            "mcpServer/elicitation/request" if elicitation_acceptable(params) => {
+                let synthetic;
+                let item = match params.get("itemId").and_then(Value::as_str) {
+                    Some(item) => item,
+                    None => {
+                        synthetic = format!("{method}@{}", self.generation);
+                        synthetic.as_str()
+                    }
+                };
+                Some(request_id(item, id))
+            }
+            _ => None,
+        }
+    }
+
+    fn collision(
+        &self,
+        id: &RpcId,
+        fingerprint: [u8; 32],
+        method: &str,
+        params: &Value,
+    ) -> Option<Collision> {
+        if let Some(occupant) = self.rpc_index.get(id) {
+            if occupant.ambiguous {
+                return Some(Collision::Conflict);
+            }
+            if occupant.fingerprint != fingerprint {
+                return Some(Collision::Conflict);
+            }
+            // Тот же отпечаток: живой ли это ещё запрос с этим же типизированным
+            // id, или надгробие после отказа/немедленного ответа — в обоих
+            // случаях кадр повторный.
+            return Some(match self.pending.get(&occupant.request_id) {
+                Some(pending)
+                    if pending.rpc_id == *id
+                        && pending.generation == occupant.generation
+                        && pending.fingerprint == fingerprint =>
+                {
+                    Collision::Duplicate
+                }
+                None => Collision::Duplicate,
+                Some(_) => Collision::Conflict,
+            });
+        }
+        let candidate = self.candidate_request_id(id, method, params);
+        if let Some(candidate) = &candidate
+            && let Some(pending) = self.pending.get(candidate)
+        {
+            // Ключ занят в любом поколении: переиспользование ключа старым
+            // процессом сделало бы ответ по строке неоднозначным.
+            return Some(
+                if pending.generation == self.generation
+                    && pending.fingerprint == fingerprint
+                    && pending.rpc_id == *id
+                {
+                    Collision::Duplicate
+                } else {
+                    Collision::Conflict
+                },
+            );
+        }
+        // Надгробие с этим рендер-ключом, но другим типизированным id.
+        if candidate.is_some_and(|candidate| {
+            self.rpc_index
+                .values()
+                .any(|occupant| occupant.request_id == candidate)
+        }) {
+            return Some(Collision::Conflict);
+        }
+        if self.capacity_latched || self.rpc_index.len() >= MAX_RESERVATIONS {
+            return Some(Collision::Capacity);
+        }
+        None
+    }
+
+    /// Занял ли уже этот id (или ключ карточки) ожидающий запрос. Адаптер спрашивает
+    /// до общей обработки элемента, чтобы чужой запрос её не трогал.
+    pub fn collides(&self, id: &RpcId, method: &str, params: &Value) -> bool {
+        let fingerprint = request_fingerprint(id, method, params);
+        self.collision(id, fingerprint, method, params).is_some()
+    }
+
     fn track(&mut self, request_id: String, pending: Pending) {
         let rpc_id = pending.rpc_id.clone();
+        let generation = pending.generation;
+        let fingerprint = pending.fingerprint;
         self.pending.insert(request_id.clone(), pending);
-        self.rpc_index.insert(rpc_id, request_id);
+        self.rpc_index.insert(
+            rpc_id,
+            Occupant {
+                request_id,
+                generation,
+                fingerprint,
+                ambiguous: false,
+            },
+        );
+    }
+
+    // Немедленный ответ (ошибка, отказ elicitation) тоже бронирует id до resolved:
+    // до него сервер второй запрос на тот же id законно прислать не может.
+    fn reserve_immediate(&mut self, id: &RpcId, fingerprint: [u8; 32]) {
+        self.rpc_index.insert(
+            id.clone(),
+            Occupant {
+                request_id: String::new(),
+                generation: self.generation,
+                fingerprint,
+                ambiguous: false,
+            },
+        );
     }
 
     pub fn on_server_request(
@@ -188,6 +412,86 @@ impl Requests {
         params: &Value,
         ctx: &RouteCtx,
     ) -> Intake {
+        let fingerprint = request_fingerprint(&id, method, params);
+        // Проверка до любых веток, включая немедленные ответы: ответ на занятый
+        // id ушёл бы ожидающему запросу, а не этому.
+        if let Some(collision) = self.collision(&id, fingerprint, method, params) {
+            if matches!(collision, Collision::Duplicate) {
+                return Intake::Dropped {
+                    close: None,
+                    conflict: false,
+                };
+            }
+            if matches!(collision, Collision::Capacity) {
+                self.capacity_latched = true;
+            }
+            let mut close = None;
+            // Чужой запрос на занятом типизированном id: получатель любого
+            // будущего ответа на этот id больше не доказуем. Живого владельца
+            // без ответа помечаем и просим адаптер закрыть его карточку;
+            // уже отвеченный не трогаем снаружи — исход честно неопределён.
+            if let Some(occupant) = self.rpc_index.get_mut(&id) {
+                occupant.ambiguous = true;
+                let request_id = occupant.request_id.clone();
+                if let Some(pending) = self.pending.get_mut(&request_id)
+                    && pending.rpc_id == id
+                    && pending.generation == occupant.generation
+                {
+                    if !pending.answered && !pending.ambiguous {
+                        close = Some(request_id);
+                    }
+                    pending.ambiguous = true;
+                }
+            } else if matches!(collision, Collision::Conflict) {
+                // Бронирования на этом типизированном id нет: кадр отклонён по
+                // рендер-ключу (или ключу прежнего поколения). Бронируем сам id
+                // независимо — иначе следующий кадр на нём получил бы ответ
+                // не тому запросу. Первый владелец ключа при этом не страдает.
+                let candidate = self.candidate_request_id(&id, method, params);
+                let mut faulted = false;
+                if let Some(candidate) = &candidate
+                    && let Some(pending) = self.pending.get_mut(candidate)
+                    && pending.rpc_id == id
+                    && pending.generation == self.generation
+                {
+                    if !pending.answered && !pending.ambiguous {
+                        close = Some(candidate.clone());
+                    }
+                    pending.ambiguous = true;
+                    faulted = true;
+                }
+                if self.rpc_index.len() < MAX_RESERVATIONS {
+                    self.rpc_index.insert(
+                        id.clone(),
+                        Occupant {
+                            request_id: candidate.unwrap_or_default(),
+                            generation: self.generation,
+                            fingerprint,
+                            ambiguous: faulted,
+                        },
+                    );
+                } else {
+                    self.capacity_latched = true;
+                }
+            }
+            if self.collision_diagnostics < MAX_COLLISION_DIAGNOSTICS {
+                self.collision_diagnostics += 1;
+                self.diagnostics.push(AdapterEvent::Diagnostic {
+                    kind: "rpc_id_collision",
+                    event_type: if matches!(collision, Collision::Capacity) {
+                        "capacity_exhausted".into()
+                    } else {
+                        "conflicting_reuse".into()
+                    },
+                    required: false,
+                    field_names: Vec::new(),
+                });
+            }
+            return Intake::Dropped {
+                close,
+                conflict: true,
+            };
+        }
         match method {
             "item/commandExecution/requestApproval" => {
                 let item_id = params
@@ -208,6 +512,9 @@ impl Requests {
                         question_map: Vec::new(),
                         requested: Value::Null,
                         answered: false,
+                        generation: self.generation,
+                        fingerprint,
+                        ambiguous: false,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -235,6 +542,9 @@ impl Requests {
                         question_map: Vec::new(),
                         requested: Value::Null,
                         answered: false,
+                        generation: self.generation,
+                        fingerprint,
+                        ambiguous: false,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -262,6 +572,9 @@ impl Requests {
                         question_map: Vec::new(),
                         requested: params.get("permissions").cloned().unwrap_or(Value::Null),
                         answered: false,
+                        generation: self.generation,
+                        fingerprint,
+                        ambiguous: false,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -289,6 +602,9 @@ impl Requests {
                         question_map: map,
                         requested: Value::Null,
                         answered: false,
+                        generation: self.generation,
+                        fingerprint,
+                        ambiguous: false,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -304,6 +620,7 @@ impl Requests {
                     required: false,
                     field_names: Vec::new(),
                 });
+                self.reserve_immediate(&id, fingerprint);
                 Intake::Reply(RpcClient::result(&id, elicitation_decline()))
             }
             "mcpServer/elicitation/request" => {
@@ -334,6 +651,9 @@ impl Requests {
                         question_map: Vec::new(),
                         requested: Value::Null,
                         answered: false,
+                        generation: self.generation,
+                        fingerprint,
+                        ambiguous: false,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -353,6 +673,7 @@ impl Requests {
                         field_names: object_field_names(params),
                     });
                 }
+                self.reserve_immediate(&id, fingerprint);
                 Intake::Reply(RpcClient::error(&id, -32601, "unsupported server request"))
             }
         }
@@ -364,11 +685,19 @@ impl Requests {
         request_id: &str,
         decision: &DecisionPayload,
     ) -> Result<Value, &'static str> {
+        // Неоднозначный id: ответ не доказуемо принадлежит этому запросу.
+        // Запрос прежнего процесса адресовать некому: его id у нового процесса
+        // может означать уже другой запрос.
         let pending = self
             .pending
             .get_mut(request_id)
-            .filter(|pending| !pending.answered)
             .ok_or("request_not_pending")?;
+        if pending.ambiguous {
+            return Err("rpc_id_collision");
+        }
+        if pending.answered || pending.generation != self.generation {
+            return Err("request_not_pending");
+        }
         let result = match (pending.perm, decision) {
             (Some(perm), DecisionPayload::Permission { behavior, .. }) => {
                 permission_answer(perm, pending, behavior.clone())
@@ -381,20 +710,45 @@ impl Requests {
     }
 
     pub fn on_resolved(&mut self, rpc_id: &RpcId) -> Option<Resolved> {
-        let request_id = self.rpc_index.remove(rpc_id)?;
-        let pending = self.pending.remove(&request_id)?;
-        if pending.answered {
-            Some(Resolved::Ours { request_id })
-        } else {
-            Some(Resolved::Cleared { request_id })
+        let occupant = self.rpc_index.remove(rpc_id)?;
+        if occupant.generation != self.generation {
+            return None;
+        }
+        match self.pending.remove(&occupant.request_id) {
+            // Под ключом, на который ссылается надгробие, может жить другой
+            // запрос (другой типизированный id): его не трогаем и чужой
+            // resolved доказательством не называем.
+            Some(pending)
+                if pending.rpc_id == *rpc_id && pending.generation == occupant.generation =>
+            {
+                if pending.ambiguous || occupant.ambiguous {
+                    Some(Resolved::Ambiguous {
+                        request_id: occupant.request_id,
+                    })
+                } else if pending.answered {
+                    Some(Resolved::Ours {
+                        request_id: occupant.request_id,
+                    })
+                } else {
+                    Some(Resolved::Cleared {
+                        request_id: occupant.request_id,
+                    })
+                }
+            }
+            Some(pending) => {
+                self.pending.insert(occupant.request_id.clone(), pending);
+                None
+            }
+            None => None,
         }
     }
 
     // Карточки нет и не будет: сервер получает отказ, запрос забывается.
     pub fn refuse(&mut self, request_id: &str) -> Option<Value> {
         let pending = self.pending.remove(request_id)?;
-        self.rpc_index.remove(&pending.rpc_id);
-        if pending.answered {
+        // Запись в индексе остаётся надгробием до `resolved` (или смены поколения):
+        // повторное использование id и поздний resolved не должны встретить чужой запрос.
+        if pending.answered || pending.ambiguous || pending.generation != self.generation {
             return None;
         }
         let result = match pending.perm {

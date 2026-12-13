@@ -622,8 +622,13 @@ impl CodexAdapter {
     }
 
     fn on_server_request(&mut self, id: RpcId, method: &str, params: &Value) {
+        // Занятый RPC id: общая обработка чужого элемента не делается — решает
+        // `Requests`, который коллизию отбросит без карточки и ответа.
+        let blocked = self.requests.collides(&id, method, params);
+        let wire_id = id.to_value();
         // Запрос разрешения по элементу: решает владелец, пометки CLI не будет.
-        if method.ends_with("/requestApproval")
+        if !blocked
+            && method.ends_with("/requestApproval")
             && let Some(item_id) = params.get("itemId").and_then(Value::as_str)
         {
             if let Some(translator) = self.translator.as_mut() {
@@ -672,6 +677,19 @@ impl CodexAdapter {
                 }
             }
             Intake::Reply(line) => self.pending_writes.push_back(line),
+            Intake::Dropped { close, conflict } => {
+                if conflict {
+                    // Ещё не записанные ответы на неоднозначный id на провод не уходят.
+                    self.pending_writes
+                        .retain(|line| line.get("id") != Some(&wire_id));
+                }
+                if let Some(request_id) = close {
+                    self.events.push_back(AdapterEvent::RequestClosed {
+                        request_id,
+                        reason: "rpc_id_collision".into(),
+                    });
+                }
+            }
         }
         for diagnostic in self.requests.drain_diagnostics() {
             self.events.push_back(diagnostic);
@@ -720,6 +738,9 @@ impl CodexAdapter {
                             reason: "cli_cancelled".into(),
                         });
                     }
+                    // Конфликт на id: resolved не доказывает наше решение, ожидание
+                    // в `deliver_decision` честно выйдет в неопределённый исход.
+                    Some(Resolved::Ambiguous { .. }) => {}
                     Some(Resolved::Cleared { .. }) | None => {}
                 }
             }
