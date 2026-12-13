@@ -95,6 +95,11 @@ describe("контекст ленты для карточек DIL", () => {
     });
   }
 
+  it("root_with_zero_spawn_depth_shows_the_card", () => {
+    const target = render({ ...withHarness("pi"), spawn_depth: 0 });
+    expect(target.querySelector('[data-dil="card"]')).not.toBeNull();
+  });
+
   const rejected: Array<[string, Record<string, unknown> | null]> = [
     ["cloud_system", withHarness("cloud")],
     ["unknown_harness", withHarness("gemini-cli")],
@@ -102,6 +107,7 @@ describe("контекст ленты для карточек DIL", () => {
     ["no_detail", null],
     ["child_session", { ...withHarness("pi"), parent_id: "parent-1" }],
     ["side_chat", { ...withHarness("pi"), side_of: "parent-1" }],
+    ["orphan_delegate", { ...withHarness("pi"), parent_id: null, spawn_depth: 1, side_of: null }],
   ];
   for (const [name, detail] of rejected) {
     it(`rejects_${name}`, () => {
