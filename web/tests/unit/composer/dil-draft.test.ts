@@ -55,6 +55,28 @@ describe('previewDilSuggestion', () => {
     expect(previewDilSuggestion(suggestion!, values({ choice: 'b' }))).toEqual({ ok: true, text: 'Выбрано: b' });
   });
 
+  it('returns invalid_template instead of throwing for malformed runtime parts', () => {
+    const malformed: unknown[] = [
+      { parts: [{ kind: 'text' }] },
+      { parts: [{ kind: 'text', text: 42 }] },
+      { parts: [{ kind: 'text', text: null }] },
+      { parts: [{ kind: 'value', name: 42 }] },
+      { parts: [{ kind: 'value' }] },
+      { parts: [{ kind: 'value', name: null }] },
+      { parts: [null] },
+      { parts: ['x'] },
+      { parts: [{ kind: 'other', text: 'x' }] },
+      {},
+      null
+    ];
+    for (const bad of malformed) {
+      expect(previewDilSuggestion(bad as DilTemplate, values({ x: 'y' })), JSON.stringify(bad)).toEqual({
+        ok: false,
+        reason: 'invalid_template'
+      });
+    }
+  });
+
   it('rejects a missing binding instead of substituting an empty string', () => {
     expect(previewDilSuggestion(template(text('x'), field('note')), values({ other: 'y' }))).toEqual({
       ok: false,
@@ -157,6 +179,15 @@ describe('appendDilDraft', () => {
     expect(appendDilDraft('текст /side', 'ещё /side')).toEqual({ ok: true, text: 'текст /side\n\nещё /side' });
   });
 
+  it('rejects a preview over the suggestion limit at append even when the draft fits', () => {
+    expect(appendDilDraft('', 'a'.repeat(8192)).ok).toBe(true);
+    expect(appendDilDraft('', 'a'.repeat(8193))).toEqual({ ok: false, reason: 'suggestion_too_long' });
+    expect(appendDilDraft('черновик', 'a'.repeat(8193))).toEqual({ ok: false, reason: 'suggestion_too_long' });
+    // Лимит — в единицах JS: эмодзи занимает 2 единицы, 4096 штук — ровно граница.
+    expect(appendDilDraft('', '😀'.repeat(4096)).ok).toBe(true);
+    expect(appendDilDraft('', '😀'.repeat(4097))).toEqual({ ok: false, reason: 'suggestion_too_long' });
+  });
+
   it('rejects a blank preview at append', () => {
     expect(appendDilDraft('черновик', '')).toEqual({ ok: false, reason: 'empty_suggestion' });
     expect(appendDilDraft('', ' \n\t')).toEqual({ ok: false, reason: 'empty_suggestion' });
@@ -177,9 +208,8 @@ describe('appendDilDraft', () => {
       text: `${'a'.repeat(65530)}\n\nбб`
     });
     expect(appendDilDraft('a'.repeat(65530), 'ббб')).toEqual({ ok: false, reason: 'draft_too_long' });
-    // Эмодзи — 4 байта UTF-8: 65532 + 2 + 4 = 65538 — переполнение.
-    expect(appendDilDraft('a'.repeat(65532), '😀')).toEqual({ ok: false, reason: 'draft_too_long' });
-    expect(appendDilDraft('', 'a'.repeat(65536)).ok).toBe(true);
-    expect(appendDilDraft('', 'a'.repeat(65537))).toEqual({ ok: false, reason: 'draft_too_long' });
+    // Эмодзи — 4 байта UTF-8: 65530 + 2 + 4 = ровно 65536; ещё один байт черновика — переполнение.
+    expect(appendDilDraft('a'.repeat(65530), '😀').ok).toBe(true);
+    expect(appendDilDraft('a'.repeat(65531), '😀')).toEqual({ ok: false, reason: 'draft_too_long' });
   });
 });

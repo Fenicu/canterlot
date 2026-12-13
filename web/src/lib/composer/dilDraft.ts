@@ -97,12 +97,17 @@ export function previewDilSuggestion(
   template: DilTemplate,
   values: ReadonlyMap<string, string>
 ): DilDraftResult {
-  if (!template || !Array.isArray(template.parts)) return fail('invalid_template');
+  if (!template || typeof template !== 'object' || !Array.isArray(template.parts)) {
+    return fail('invalid_template');
+  }
   const pieces: string[] = [];
   let total = 0;
   for (const part of template.parts) {
-    if (!part || (part.kind !== 'text' && part.kind !== 'value')) return fail('invalid_template');
+    if (!part || typeof part !== 'object' || (part.kind !== 'text' && part.kind !== 'value')) {
+      return fail('invalid_template');
+    }
     if (part.kind === 'text') {
+      if (typeof part.text !== 'string') return fail('invalid_template');
       const bad = invalidReason(part.text);
       if (bad) return fail(bad);
       total += part.text.length;
@@ -110,6 +115,7 @@ export function previewDilSuggestion(
       pieces.push(part.text);
       continue;
     }
+    if (typeof part.name !== 'string') return fail('invalid_template');
     if (!values.has(part.name)) return fail('missing_value');
     const value = values.get(part.name)!;
     if (typeof value !== 'string') return fail('missing_value');
@@ -138,6 +144,7 @@ export function appendDilDraft(current: string, preview: string): DilDraftResult
   if (badCurrent) return fail(badCurrent);
   const badPreview = invalidReason(preview);
   if (badPreview) return fail(badPreview);
+  if (preview.length > DIL_LIMITS.maxSuggestionChars) return fail('suggestion_too_long');
   if (startsWithSlashCommand(current) || startsWithSlashCommand(preview)) return fail('slash_command');
   if (isBlank(preview)) return fail('empty_suggestion');
   const separator = current === '' ? 0 : 2;
