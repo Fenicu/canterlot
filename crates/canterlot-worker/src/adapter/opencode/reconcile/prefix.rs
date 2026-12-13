@@ -832,7 +832,8 @@ fn resolve_index(history: &FullHistory, trusted: &TrustedCut) -> Result<usize, P
     Ok(index)
 }
 
-fn prefix_digest_of(records: &[HistoryRecord]) -> [u8; 32] {
+/// Отпечаток среза истории без идентификаторов: им связаны префикс до хода и ход сквозь.
+pub fn prefix_digest_of(records: &[HistoryRecord]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     for record in records {
         hasher.update([kind_tag(record.kind)]);
