@@ -422,13 +422,11 @@ impl CodexAdapter {
 
     /// Имя по ключу выбора текущего снимка; снимок мёртв вместе с процессом.
     pub fn session_catalog_selection(&self, selection_id: &str) -> Option<String> {
-        // Ключ сам по себе не власть: отозванный снимок не разрешает ничего.
-        if self
-            .catalog_guard
-            .as_ref()
-            .is_some_and(|guard| guard.revoked())
-        {
-            return None;
+        // Ключ сам по себе не власть: отсутствующая или отозванная стража
+        // означает, что пригодного снимка нет, даже если карта ещё полна.
+        match self.catalog_guard.as_ref() {
+            Some(guard) if !guard.revoked() => {}
+            _ => return None,
         }
         self.catalog_selections.get(selection_id).cloned()
     }
@@ -472,6 +470,60 @@ impl CodexAdapter {
         self.catalog_selections.clear();
         if let Some(guard) = self.catalog_guard.take() {
             guard.revoke();
+        }
+    }
+
+    /// Граница записи: слот каталога уходит на провод только при живом
+    /// отправителе, непросроченном сроке, совпадении токена и простое.
+    /// Вызывается непосредственно перед записью на любом пути сброса.
+    fn revalidate_catalog_outbound(&mut self) -> bool {
+        let Some(pending) = self.catalog_pending.as_ref() else {
+            self.catalog_outbound = None;
+            return false;
+        };
+        if pending.sender.is_closed() {
+            self.clear_catalog_snapshot();
+            self.catalog_outbound = None;
+            let pending = self.catalog_pending.take().expect("checked above");
+            self.rpc.forget(pending.rpc_id);
+            return false;
+        }
+        if Instant::now() >= pending.deadline || self.catalog_busy_now() {
+            self.abort_catalog(SessionCatalogStatus::Busy);
+            return false;
+        }
+        let matches = self
+            .current_catalog_token()
+            .is_some_and(|current| current == pending.token);
+        if !matches {
+            let replaced = self.current_catalog_token().is_none_or(|current| {
+                current.process_seq
+                    != self
+                        .catalog_pending
+                        .as_ref()
+                        .expect("checked above")
+                        .token
+                        .process_seq
+            });
+            let status = if replaced {
+                SessionCatalogStatus::Unavailable
+            } else {
+                SessionCatalogStatus::Busy
+            };
+            self.abort_catalog(status);
+            return false;
+        }
+        true
+    }
+
+    /// Запись ушла в штатную очередь процесса, но не подтвердилась: строку
+    /// не повторяем (дубль уже предзаписан), запрос забывается молча —
+    /// ответ по нему не публикуется никому.
+    fn fail_catalog_write(&mut self) {
+        self.clear_catalog_snapshot();
+        self.catalog_outbound = None;
+        if let Some(pending) = self.catalog_pending.take() {
+            self.rpc.forget(pending.rpc_id);
         }
     }
 
@@ -606,16 +658,30 @@ impl CodexAdapter {
                     None => skills::SkillsProjection::Unavailable,
                 },
             );
-            if reply.status == SessionCatalogStatus::Ready as i32 {
-                self.catalog_selections = reply
-                    .entries
-                    .iter()
-                    .map(|entry| (entry.selection_id.clone(), entry.name.clone()))
-                    .collect();
-            } else {
-                self.catalog_selections.clear();
+            let selections: HashMap<String, String> = reply
+                .entries
+                .iter()
+                .map(|entry| (entry.selection_id.clone(), entry.name.clone()))
+                .collect();
+            let ready = reply.status == SessionCatalogStatus::Ready as i32;
+            // Карта снимка становится пригодной только после состоявшейся
+            // доставки и только под живой стражей; провал отправки следов
+            // не оставляет.
+            match sender.send(reply) {
+                Ok(()) if ready => {
+                    if self
+                        .catalog_guard
+                        .as_ref()
+                        .is_some_and(|guard| !guard.revoked())
+                    {
+                        self.catalog_selections = selections;
+                    } else {
+                        self.catalog_selections.clear();
+                    }
+                }
+                Ok(()) => self.catalog_selections.clear(),
+                Err(_) => self.clear_catalog_snapshot(),
             }
-            let _ = sender.send(reply);
         } else {
             let replaced =
                 current.is_none_or(|current| current.process_seq != inflight.token.process_seq);
@@ -658,7 +724,11 @@ impl CodexAdapter {
                         && generation != 0
                 });
         if !identity_ok {
-            self.clear_catalog_snapshot();
+            // Неизвестный запрос не снимает стражу живого запроса: снимок
+            // чистится только когда активного уточнения нет.
+            if self.catalog_pending.is_none() && self.catalog_inflight.is_none() {
+                self.clear_catalog_snapshot();
+            }
             return SessionCatalogHandle::ready(session_catalog_refusal(
                 request,
                 SessionCatalogStatus::Unavailable,
@@ -704,7 +774,8 @@ impl CodexAdapter {
                 SessionCatalogStatus::Unavailable,
             ));
         }
-        let (handle, sender, guard) = SessionCatalogHandle::pending();
+        let deadline = Instant::now() + self.catalog_timeout;
+        let (handle, sender, guard) = SessionCatalogHandle::pending(deadline);
         let (id, message) = self.rpc.request(
             "skills/list",
             json!({
@@ -716,7 +787,7 @@ impl CodexAdapter {
         self.catalog_pending = Some(catalog::PendingCatalog {
             rpc_id: id,
             token,
-            deadline: Instant::now() + self.catalog_timeout,
+            deadline,
             request,
             sender,
         });
@@ -1548,23 +1619,54 @@ impl CodexAdapter {
     // Строка уходит в буфер процесса синхронно, до первой точки ожидания:
     // отмена посреди записи её не теряет и не рвёт (дописывается следующим вызовом).
     async fn flush_writes(&mut self) {
-        let Some(proc) = self.proc.as_mut() else {
-            return;
+        // Перепроверка непосредственно перед записью, на любом пути сброса:
+        // между поселением и проводом могли пройти ожидания других вызовов.
+        let sendable = self.catalog_outbound.is_some() && self.revalidate_catalog_outbound();
+        let catalog_line = if sendable {
+            self.catalog_outbound.clone()
+        } else {
+            None
         };
-        if proc.flush_out().await.is_err() {
-            return;
+        #[derive(PartialEq)]
+        enum CatalogWrite {
+            Written,
+            Failed,
+            Skipped,
         }
-        while let Some(line) = self.pending_writes.pop_front() {
-            if proc.write_message(&line).await.is_err() {
-                break;
+        let outcome = {
+            let Some(proc) = self.proc.as_mut() else {
+                return;
+            };
+            if proc.flush_out().await.is_err() {
+                return;
             }
-        }
-        // Отдельный слот каталога: неотправленное уходит только отсюда и
-        // только пока запрос жив — отмена очищает слот до этой записи.
-        if let Some(line) = self.catalog_outbound.take()
-            && proc.write_message(&line).await.is_err()
-        {
-            self.catalog_outbound = Some(line);
+            let mut previous_failed = false;
+            while let Some(line) = self.pending_writes.pop_front() {
+                if proc.write_message(&line).await.is_err() {
+                    // Предыдущий сбой провода: каталог в этом сбросе не трогаем.
+                    previous_failed = true;
+                    break;
+                }
+            }
+            match catalog_line {
+                Some(line) if !previous_failed => {
+                    // Строка уже в `self` на время записи: отмена посреди
+                    // ожидания её не теряет и не дублирует.
+                    match proc.write_message(&line).await {
+                        Ok(()) => CatalogWrite::Written,
+                        Err(_) => CatalogWrite::Failed,
+                    }
+                }
+                _ => CatalogWrite::Skipped,
+            }
+        };
+        match outcome {
+            CatalogWrite::Written => {
+                self.catalog_outbound = None;
+            }
+            // Не повторяем: строка могла быть предзаписана в очередь процесса.
+            CatalogWrite::Failed => self.fail_catalog_write(),
+            CatalogWrite::Skipped => {}
         }
     }
 
@@ -3333,5 +3435,97 @@ impl Adapter for CodexAdapter {
             self.exited = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod catalog_revalidate_tests {
+    use super::*;
+
+    fn request() -> RequestSessionCatalog {
+        RequestSessionCatalog {
+            request_id: Uuid::now_v7().to_string(),
+            conversation_id: Uuid::now_v7().to_string(),
+            execution_id: Uuid::now_v7().to_string(),
+            execution_generation: 1,
+            harness: "codex".into(),
+        }
+    }
+
+    fn adapter_with_pending(deadline: Instant) -> (CodexAdapter, SessionCatalogHandle) {
+        let mut adapter = CodexAdapter::new(
+            CodexConfig::default(),
+            PathBuf::new(),
+            Duration::from_secs(5),
+        );
+        let cwd = "/synthetic/project";
+        adapter.effective = Some(thread::Effective {
+            thread_id: "thread-1".into(),
+            model: "model".into(),
+            approval_policy: Value::Null,
+            sandbox: Value::Null,
+            instruction_sources: 0,
+            cli_version: "0.177.4".into(),
+            cwd: Some(cwd.into()),
+        });
+        adapter.catalog_cwd = Some(cwd.into());
+        adapter.catalog_trusted_cwd = Some(PathBuf::from(cwd));
+        adapter.catalog_probe_version = Some("0.177.4".into());
+        let token = adapter.current_catalog_token().expect("token");
+        let (handle, sender, guard) = SessionCatalogHandle::pending(deadline);
+        adapter.catalog_guard = Some(guard);
+        let (id, message) = adapter.rpc.request("skills/list", json!({}));
+        adapter.catalog_pending = Some(catalog::PendingCatalog {
+            rpc_id: id,
+            request: request(),
+            token,
+            deadline,
+            sender,
+        });
+        adapter.catalog_outbound = Some(message);
+        (adapter, handle)
+    }
+
+    #[test]
+    fn live_pending_passes_the_flush_boundary() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (mut adapter, mut handle) = adapter_with_pending(deadline);
+        assert!(adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_some());
+        assert!(adapter.catalog_pending.is_some());
+        assert!(!handle.is_finished());
+    }
+
+    #[test]
+    fn expired_pending_is_forgotten_at_the_flush_boundary() {
+        let (mut adapter, mut handle) = adapter_with_pending(Instant::now());
+        assert!(!adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_none());
+        assert!(adapter.catalog_pending.is_none());
+        let reply = handle.try_take().expect("busy refusal");
+        assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+    }
+
+    #[test]
+    fn dropped_handle_is_forgotten_at_the_flush_boundary() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (mut adapter, handle) = adapter_with_pending(deadline);
+        drop(handle);
+        assert!(!adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_none());
+        assert!(adapter.catalog_pending.is_none());
+        assert_eq!(adapter.session_catalog_selection("anything"), None);
+    }
+
+    #[test]
+    fn busy_adapter_blocks_the_flush_boundary() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (mut adapter, mut handle) = adapter_with_pending(deadline);
+        adapter.pending_instructions = Some(PendingInstructions::new("synthetic"));
+        assert!(!adapter.revalidate_catalog_outbound());
+        assert!(adapter.catalog_outbound.is_none());
+        assert!(adapter.catalog_pending.is_none());
+        let reply = handle.try_take().expect("busy refusal");
+        assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
     }
 }

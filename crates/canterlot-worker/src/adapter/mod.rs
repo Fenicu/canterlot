@@ -1140,6 +1140,9 @@ pub struct SessionCatalogHandle {
     receiver: Option<tokio::sync::oneshot::Receiver<SessionCatalogReply>>,
     taken: Option<SessionCatalogReply>,
     guard: Option<std::sync::Arc<SessionCatalogGuard>>,
+    /// Абсолютный срок ответа: готовый, но не забранный вовремя снимок —
+    /// протухший, даже если событий больше не было.
+    deadline: Option<tokio::time::Instant>,
 }
 
 impl SessionCatalogHandle {
@@ -1151,10 +1154,13 @@ impl SessionCatalogHandle {
             receiver: Some(receiver),
             taken: None,
             guard: None,
+            deadline: None,
         }
     }
 
-    pub(crate) fn pending() -> (
+    pub(crate) fn pending(
+        deadline: tokio::time::Instant,
+    ) -> (
         Self,
         tokio::sync::oneshot::Sender<SessionCatalogReply>,
         std::sync::Arc<SessionCatalogGuard>,
@@ -1166,6 +1172,7 @@ impl SessionCatalogHandle {
                 receiver: Some(receiver),
                 taken: None,
                 guard: Some(guard.clone()),
+                deadline: Some(deadline),
             },
             sender,
             guard,
@@ -1188,10 +1195,11 @@ impl SessionCatalogHandle {
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return None,
             }
         };
-        if let Some(guard) = &self.guard
-            && guard.revoked()
-            && reply.status == SessionCatalogStatus::Ready as i32
-        {
+        let expired = self
+            .deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+        let revoked = self.guard.as_ref().is_some_and(|guard| guard.revoked());
+        if (expired || revoked) && reply.status == SessionCatalogStatus::Ready as i32 {
             return Some(match reply.request {
                 Some(request) => session_catalog_refusal(request, SessionCatalogStatus::Busy),
                 None => SessionCatalogReply {
@@ -1225,6 +1233,52 @@ impl fmt::Debug for SessionCatalogHandle {
         f.debug_struct("SessionCatalogHandle")
             .field("ready", &(self.taken.is_some() || self.receiver.is_none()))
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod catalog_handle_tests {
+    use super::*;
+    use canterlot_proto::worker::v1::{SessionCatalogEntry, SessionCatalogEntryKind};
+
+    fn ready_reply() -> SessionCatalogReply {
+        SessionCatalogReply {
+            request: Some(RequestSessionCatalog {
+                request_id: Uuid::now_v7().to_string(),
+                conversation_id: Uuid::now_v7().to_string(),
+                execution_id: Uuid::now_v7().to_string(),
+                execution_generation: 1,
+                harness: "codex".into(),
+            }),
+            status: SessionCatalogStatus::Ready as i32,
+            snapshot_id: Uuid::now_v7().to_string(),
+            entries: vec![SessionCatalogEntry {
+                selection_id: Uuid::now_v7().to_string(),
+                kind: SessionCatalogEntryKind::CodexProjectSkill as i32,
+                name: "synthetic".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn ready_taken_after_its_absolute_deadline_is_busy() {
+        let (mut handle, sender, _guard) =
+            SessionCatalogHandle::pending(tokio::time::Instant::now());
+        sender.send(ready_reply()).unwrap();
+        let reply = handle.try_take().expect("answered");
+        assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+        assert!(reply.snapshot_id.is_empty());
+        assert!(reply.entries.is_empty());
+    }
+
+    #[test]
+    fn ready_before_its_deadline_passes_unchanged() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let (mut handle, sender, _guard) = SessionCatalogHandle::pending(deadline);
+        sender.send(ready_reply()).unwrap();
+        let reply = handle.try_take().expect("answered");
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.entries.len(), 1);
     }
 }
 
