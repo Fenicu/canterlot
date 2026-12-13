@@ -104,6 +104,16 @@ async fn version_parsing_and_classification() {
         check(&exe).await.unwrap(),
         CliVersion::Verified("0.177.3".into())
     );
+    let exe = fake_version_script(&td, "codex-cli 0.177.4");
+    assert_eq!(
+        check(&exe).await.unwrap(),
+        CliVersion::Verified("0.177.4".into())
+    );
+    let exe = fake_version_script(&td, "codex-cli 0.177.4-alpha.1");
+    assert_eq!(
+        check(&exe).await.unwrap(),
+        CliVersion::UntestedNewer("0.177.4-alpha.1".into())
+    );
     let exe = fake_version_script(&td, "codex-cli 0.165.2");
     assert_eq!(
         check(&exe).await.unwrap(),
