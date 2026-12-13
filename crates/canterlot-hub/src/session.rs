@@ -730,6 +730,26 @@ impl Registry {
         ))
     }
 
+    /// Точная живая проверка одним замком для каталога исполнения: то же
+    /// соединение, его аренда не отменена, сверка пройдена, возможность
+    /// согласована, а свежесть пульса ещё не вышла за срок недоступности.
+    /// Отдельные снимки здесь недопустимы: замена между ними пропустила бы
+    /// уже доставленный, но устаревший ответ.
+    fn session_catalog_live(&self, machine_id: Uuid, connection_id: Uuid) -> bool {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&machine_id) else {
+            return false;
+        };
+        entry.info.connection_id == connection_id
+            && !entry.cancel.is_cancelled()
+            && entry.reconciled
+            && entry
+                .capabilities
+                .iter()
+                .any(|capability| capability == CAPABILITY_SESSION_CATALOG_CODEX_V1)
+            && self.refresh(entry) != Availability::Unavailable
+    }
+
     /// Подсказка рабочей папки от живого воркера. Нет сеанса с возможностью, занято или
     /// вышел срок: пустой список, форма остаётся со свободным вводом.
     pub async fn suggest_workdirs(
@@ -1112,9 +1132,11 @@ impl Registry {
         harness: &str,
         wait: std::time::Duration,
     ) -> Result<SessionCatalogReply, SessionCatalogFailure> {
-        if conversation_id == Uuid::nil()
+        if machine_id == Uuid::nil()
+            || conversation_id == Uuid::nil()
             || execution_id == Uuid::nil()
             || execution_generation == 0
+            || execution_generation > i64::MAX as u64
             || harness.is_empty()
             || wait.is_zero()
         {
@@ -1185,10 +1207,18 @@ impl Registry {
             return Err(SessionCatalogFailure::Busy);
         }
         // Ожидание привязано к захваченной аренде: обрыв или замена будят его
-        // сразу, а срок вызывающего ограничен сверху.
+        // сразу, а срок вызывающего ограничен сверху. Ветка ответа идёт первой
+        // и потому детерминированна при одновременной готовности: доставленный
+        // ответ перепроверяется по живой аренде уже после ожидания, поэтому
+        // замена, произошедшая пока ответ лежал в канале, его не пропускает.
         tokio::select! {
+            biased;
             reply = tokio::time::timeout(wait.min(MAX_SESSION_CATALOG_WAIT), answered) => {
-                reply.ok().and_then(Result::ok).ok_or(SessionCatalogFailure::NoAnswer)
+                let reply = reply.ok().and_then(Result::ok).ok_or(SessionCatalogFailure::NoAnswer)?;
+                if lease.is_cancelled() || !self.session_catalog_live(machine_id, connection_id) {
+                    return Err(SessionCatalogFailure::NoAnswer);
+                }
+                Ok(reply)
             }
             () = lease.cancelled() => Err(SessionCatalogFailure::NoAnswer),
         }
@@ -1213,8 +1243,7 @@ impl Registry {
         if !valid_session_catalog_reply(&reply) {
             return;
         }
-        let live = self.session_info(machine_id).map(|info| info.connection_id);
-        if live != Some(connection_id) || !self.is_reconciled(machine_id) {
+        if !self.session_catalog_live(machine_id, connection_id) {
             return;
         }
         let waiter = {
@@ -2781,6 +2810,7 @@ mod tests {
             (Uuid::nil(), execution, 1, "codex"),
             (conversation, Uuid::nil(), 1, "codex"),
             (conversation, execution, 0, "codex"),
+            (conversation, execution, i64::MAX as u64 + 1, "codex"),
             (conversation, execution, 1, ""),
         ] {
             assert_eq!(
@@ -2820,6 +2850,12 @@ mod tests {
                 "harness {harness}"
             );
         }
+        assert_eq!(
+            registry
+                .request_session_catalog(Uuid::nil(), conversation, execution, 1, "codex", wait)
+                .await,
+            Err(SessionCatalogFailure::Invalid)
+        );
         assert_eq!(
             registry
                 .request_session_catalog(Uuid::now_v7(), conversation, execution, 1, "codex", wait)
@@ -3039,6 +3075,13 @@ mod tests {
             "\u{202e}reversed",
             "invis\u{200b}ible",
             "a\u{00ad}soft",
+            "a\u{3164}b",
+            "a\u{115f}b",
+            "a\u{1160}b",
+            "a\u{ffa0}b",
+            "a\u{17b4}b",
+            "a\u{17b5}b",
+            "\u{3164}",
         ] {
             let mut entries = vec![catalog_entry(&selection, "good")];
             entries.push(catalog_entry(&Uuid::now_v7().to_string(), name));
@@ -3239,8 +3282,16 @@ mod tests {
         assert!(registry.session_catalogs.lock().unwrap().is_empty());
         drop(lease);
 
-        // Замена соединения: поздний ответ старого не завершает новое ожидание.
-        let (registry, machine, connection, _lease, mut commands) = catalog_registry();
+        // Замена соединения в том же реестре: поздний ответ старого запроса и
+        // ответ со старого соединения не завершают новое ожидание.
+        let replacement = Uuid::now_v7();
+        let (_lease, mut commands) = registry.register(machine, replacement, vec![]).unwrap();
+        registry.mark_accepted(
+            machine,
+            replacement,
+            &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()],
+        );
+        registry.mark_reconciled(machine, replacement);
         let waiting = spawn_catalog(
             &registry,
             machine,
@@ -3251,11 +3302,17 @@ mod tests {
             std::time::Duration::from_secs(30),
         );
         let request = recv_catalog_request(&mut commands).await;
-        registry.finish_session_catalog(machine, connection, ready_reply(old_request, &["stale"]));
+        registry.finish_session_catalog(machine, replacement, ready_reply(old_request, &["stale"]));
         assert!(!waiting.is_finished());
         registry.finish_session_catalog(
             machine,
             connection,
+            ready_reply(request.clone(), &["stale"]),
+        );
+        assert!(!waiting.is_finished());
+        registry.finish_session_catalog(
+            machine,
+            replacement,
             ready_reply(request.clone(), &["fresh"]),
         );
         let reply = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
@@ -3284,6 +3341,56 @@ mod tests {
             .await
             .expect("waiter wakes on lease drop")
             .expect("task runs");
+        assert_eq!(outcome, Err(SessionCatalogFailure::NoAnswer));
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
+    }
+
+    /// Верный ответ уже лежит в канале ожидания, замена или обрыв приходят до
+    /// того, как ожидание опрошено: доставленное нельзя вернуть вызывающему.
+    /// Однониточный рантайм делает порядок опроса детерминированным.
+    #[tokio::test(flavor = "current_thread")]
+    async fn session_catalog_reply_queued_before_replacement_or_disconnect_is_not_delivered() {
+        // Замена соединения после доставки ответа в ожидание.
+        let (registry, machine, connection, lease, mut commands) = catalog_registry();
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            1,
+            "codex",
+            std::time::Duration::from_secs(30),
+        );
+        let request = recv_catalog_request(&mut commands).await;
+        registry.finish_session_catalog(machine, connection, ready_reply(request, &["review"]));
+        drop(lease);
+        let replacement = Uuid::now_v7();
+        let (_lease, _commands) = registry.register(machine, replacement, vec![]).unwrap();
+        registry.mark_accepted(
+            machine,
+            replacement,
+            &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()],
+        );
+        registry.mark_reconciled(machine, replacement);
+        let outcome = waiting.await.expect("catalog task runs");
+        assert_eq!(outcome, Err(SessionCatalogFailure::NoAnswer));
+        assert!(registry.session_catalogs.lock().unwrap().is_empty());
+
+        // Обрыв соединения после доставки ответа в ожидание.
+        let (registry, machine, connection, _lease, mut commands) = catalog_registry();
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            1,
+            "codex",
+            std::time::Duration::from_secs(30),
+        );
+        let request = recv_catalog_request(&mut commands).await;
+        registry.finish_session_catalog(machine, connection, ready_reply(request, &["review"]));
+        assert!(registry.disconnect_control(machine, connection));
+        let outcome = waiting.await.expect("catalog task runs");
         assert_eq!(outcome, Err(SessionCatalogFailure::NoAnswer));
         assert!(registry.session_catalogs.lock().unwrap().is_empty());
     }
