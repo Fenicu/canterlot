@@ -2985,3 +2985,182 @@ fn an_empty_thinking_block_is_finalized_with_empty_text() {
         "{finals:?}"
     );
 }
+
+// Происхождение основного ответа: одинаковый текст доказывается настоящим кадром
+// ассистента основного агента, а не отсутствием parent_tool_use_id или именем модели.
+
+fn text_flags(parsed: &[Parsed]) -> Vec<bool> {
+    parsed
+        .iter()
+        .filter_map(|parsed| match parsed {
+            Parsed::Event(AdapterEvent::BlockStarted {
+                kind: BlockKind::Text,
+                main_assistant_text,
+                ..
+            }) => Some(*main_assistant_text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn streamed_and_whole_main_assistant_text_is_proven() {
+    let replay = fixtures::replay_evidence("start_stream");
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let parsed = feed_all(&mut parser, &replay.out);
+    let flags = text_flags(&parsed);
+    assert!(!flags.is_empty(), "{parsed:?}");
+    assert!(flags.iter().all(|flag| *flag), "{parsed:?}");
+
+    let lines = fixtures::replay_fixture("whole_message_tool");
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let parsed = feed_all(&mut parser, &lines);
+    let flags = text_flags(&parsed);
+    assert!(!flags.is_empty(), "{parsed:?}");
+    assert!(flags.iter().all(|flag| *flag), "{parsed:?}");
+}
+
+#[test]
+fn subagent_whole_text_with_the_same_visible_text_is_not_proven() {
+    let mut parser = Parser::new();
+    let parsed = parser.feed(
+        &json!({"type": "assistant", "parent_tool_use_id": "missing",
+            "message": {"content": [{"type": "text", "text": "Same answer."}]}})
+        .to_string(),
+    );
+    assert_eq!(text_flags(&parsed), [false], "{parsed:?}");
+    assert!(finals(&parsed).iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { text, .. } if text == "Same answer."
+    )));
+}
+
+#[test]
+fn local_command_synthetic_error_and_result_text_is_not_proven() {
+    let mut parser = Parser::new();
+    let mut parsed = parser.feed(
+        &json!({"type": "assistant", "local_command_source": "<local-command-stdout>",
+            "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "Same answer."}]}})
+        .to_string(),
+    );
+    parsed.extend(parser.feed(
+        &json!({"type": "assistant",
+            "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "Same answer."}]}})
+        .to_string(),
+    ));
+    parsed.extend(
+        parser.feed(
+            &json!({"type": "assistant", "error": "boom",
+            "message": {"content": [{"type": "text", "text": "Same answer."}]}})
+            .to_string(),
+        ),
+    );
+    parsed.extend(
+        parser.feed(
+            &json!({"type": "result", "is_error": false, "result": "Same answer."}).to_string(),
+        ),
+    );
+    assert!(text_flags(&parsed).iter().all(|flag| !flag), "{parsed:?}");
+    assert!(
+        parsed.iter().any(|parsed| matches!(
+            parsed,
+            Parsed::Event(AdapterEvent::BlockStarted {
+                kind: BlockKind::Text,
+                ..
+            })
+        )),
+        "the local command still has ordinary text: {parsed:?}"
+    );
+}
+
+#[test]
+fn untyped_and_unknown_assistant_blocks_are_not_proven() {
+    let mut parser = Parser::new();
+    let mut parsed = parser.feed(
+        &json!({"type": "assistant",
+        "message": {"content": [
+            {"text": "Same answer."},
+            {"type": "future_block", "text": "Same answer."}
+        ]}})
+        .to_string(),
+    );
+    parsed.extend(
+        parser.feed(
+            &json!({"type": "assistant",
+            "message": {"content": [{"type": "future_block", "text": "Same answer."}]}})
+            .to_string(),
+        ),
+    );
+    assert!(text_flags(&parsed).is_empty(), "{parsed:?}");
+}
+
+#[test]
+fn subagent_stream_and_stream_without_its_start_are_not_proven() {
+    let mut parser = Parser::new();
+    let child = |event: Value| {
+        json!({"type": "stream_event", "parent_tool_use_id": "missing", "event": event}).to_string()
+    };
+    let mut parsed = Vec::new();
+    for event in [
+        json!({"type": "message_start", "message": {"model": "m", "id": "msg_child"}}),
+        json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "Same answer."}}),
+    ] {
+        parsed.extend(parser.feed(&child(event)));
+    }
+    assert_eq!(text_flags(&parsed), [false], "{parsed:?}");
+
+    let mut parser = Parser::new();
+    let parsed = parser.feed(&stream(json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}})));
+    assert_eq!(text_flags(&parsed), [false], "{parsed:?}");
+}
+
+#[test]
+fn compact_stream_and_reset_process_do_not_inherit_main_text() {
+    let mut parser = Parser::new();
+    parser
+        .feed(&json!({"type": "system", "subtype": "status", "status": "compacting"}).to_string());
+    let mut parsed = parser.feed(&stream(
+        json!({"type": "message_start", "message": {"model": "m", "id": "msg_summary"}}),
+    ));
+    parsed.extend(
+        parser.feed(&stream(json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}))),
+    );
+    assert_eq!(text_flags(&parsed), [false], "{parsed:?}");
+
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let mut parsed = parser.feed(&stream(
+        json!({"type": "message_start", "message": {"model": "m", "id": "msg_main"}}),
+    ));
+    parsed.extend(
+        parser.feed(&stream(json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}))),
+    );
+    assert_eq!(text_flags(&parsed), [true], "{parsed:?}");
+    parser.reset_process();
+    let parsed = parser.feed(&stream(json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}})));
+    assert_eq!(text_flags(&parsed), [false], "{parsed:?}");
+}
+
+#[test]
+fn message_stop_ends_the_proven_stream_binding() {
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let mut parsed = parser.feed(&stream(
+        json!({"type": "message_start", "message": {"model": "m", "id": "msg_main"}}),
+    ));
+    parsed.extend(parser.feed(&stream(json!({"type": "message_stop"}))));
+    parsed.extend(
+        parser.feed(&stream(json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}))),
+    );
+    assert_eq!(text_flags(&parsed), [false], "{parsed:?}");
+}

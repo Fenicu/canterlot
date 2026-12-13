@@ -495,6 +495,8 @@ pub struct Parser {
     background_sent: (Vec<BackgroundTask>, bool),
     /// Кадр `assistant` уже показал отказ: следующий за ним `result` его не повторяет.
     assistant_error_reported: bool,
+    /// Открытый поток принадлежит основному агенту: его текст можно считать ответом.
+    stream_main_text: bool,
     /// Категория последней ошибки API этого хода: итоговый `result` часто несёт только
     /// текст, а хаб решает о продолжении по категории.
     last_error_category: Option<&'static str>,
@@ -538,6 +540,7 @@ impl Parser {
             task_calls: HashMap::new(),
             background_sent: (Vec::new(), false),
             assistant_error_reported: false,
+            stream_main_text: false,
             last_error_category: None,
         }
     }
@@ -775,6 +778,7 @@ impl Parser {
         self.task_calls.clear();
         self.background_sent = (Vec::new(), false);
         self.assistant_error_reported = false;
+        self.stream_main_text = false;
         self.prev_usage.clear();
         self.cost_base.clear();
         self.tool_blocks.clear();
@@ -896,8 +900,10 @@ impl Parser {
         index: u64,
         kind: BlockKind,
         parent_tool_use_id: Option<&str>,
+        proven_main: bool,
     ) {
         let (agent, parent) = self.agent_of(parent_tool_use_id);
+        let main_assistant_text = proven_main && matches!(kind, BlockKind::Text);
         let block_id = Uuid::now_v7();
         self.blocks.insert(
             index,
@@ -910,7 +916,7 @@ impl Parser {
             },
         );
         out.push(Parsed::Event(AdapterEvent::BlockStarted {
-            main_assistant_text: false,
+            main_assistant_text,
             block_id,
             kind,
             input_command_id: self.input_command,
@@ -1212,6 +1218,13 @@ impl Parser {
                     self.adopt_wake_turn(out);
                 }
                 let message = event.and_then(|event| event.get("message"));
+                // Поток доказан как ответ основного агента, только если это не
+                // служебный поток сжатия и не синтетическое сообщение CLI.
+                self.stream_main_text = parent.is_none()
+                    && message.is_some()
+                    && !Self::synthetic_message(message)
+                    && !self.compact_active
+                    && self.compact_command.is_none();
                 // Целый кадр `assistant` этой же модели лишь повторяет поток: его блоки
                 // уже отданы дельтами. Сообщение, которого поток не видел (нестриминговая
                 // повторная попытка), узнаём по отсутствию здесь его id.
@@ -1249,10 +1262,20 @@ impl Parser {
                     .and_then(|block| block.get("type"))
                     .and_then(serde_json::Value::as_str)
                 {
-                    Some("text") => self.start_text_block(out, index, BlockKind::Text, parent),
-                    Some("thinking") => {
-                        self.start_text_block(out, index, BlockKind::Reasoning, parent)
-                    }
+                    Some("text") => self.start_text_block(
+                        out,
+                        index,
+                        BlockKind::Text,
+                        parent,
+                        self.stream_main_text,
+                    ),
+                    Some("thinking") => self.start_text_block(
+                        out,
+                        index,
+                        BlockKind::Reasoning,
+                        parent,
+                        self.stream_main_text,
+                    ),
                     Some("tool_use") => {
                         let id = block
                             .and_then(|block| block.get("id"))
@@ -1429,6 +1452,7 @@ impl Parser {
                     self.note_usage(usage, parent, out);
                 }
             }
+            Some("message_stop") => self.stream_main_text = false,
             Some(kind) if IGNORED_STREAM_EVENTS.contains(&kind) => {}
             other => self.note_unknown(out, "stream_event", other, event),
         }
@@ -1469,6 +1493,7 @@ impl Parser {
         &mut self,
         lane: Option<&str>,
         message: Option<&serde_json::Value>,
+        proven_main: bool,
         out: &mut Vec<Parsed>,
     ) {
         let streamed = message
@@ -1490,23 +1515,32 @@ impl Parser {
             };
             match block.get("type").and_then(serde_json::Value::as_str) {
                 Some("tool_use") => self.whole_tool(lane, block, out),
-                Some("text") => self.whole_text(lane, BlockKind::Text, text("text"), out),
+                Some("text") => {
+                    self.whole_text(lane, BlockKind::Text, text("text"), proven_main, out)
+                }
                 Some("thinking") => {
-                    self.whole_text(lane, BlockKind::Reasoning, text("thinking"), out);
+                    self.whole_text(lane, BlockKind::Reasoning, text("thinking"), false, out);
                 }
                 other => self.note_unknown(out, "assistant_block", other, Some(block)),
             }
         }
     }
 
-    fn whole_text(&self, lane: Option<&str>, kind: BlockKind, text: &str, out: &mut Vec<Parsed>) {
+    fn whole_text(
+        &self,
+        lane: Option<&str>,
+        kind: BlockKind,
+        text: &str,
+        proven_main: bool,
+        out: &mut Vec<Parsed>,
+    ) {
         if text.is_empty() {
             return;
         }
         let (agent, parent) = self.agent_of(lane);
         let block_id = Uuid::now_v7();
         out.push(Parsed::Event(AdapterEvent::BlockStarted {
-            main_assistant_text: false,
+            main_assistant_text: proven_main && matches!(kind, BlockKind::Text),
             block_id,
             kind,
             input_command_id: self.input_command,
@@ -1623,7 +1657,7 @@ impl Parser {
             out.push(Parsed::RateLimit(info.clone()));
         }
         if let Some(lane) = parent {
-            self.feed_whole_message(Some(lane), message, out);
+            self.feed_whole_message(Some(lane), message, false, out);
         } else if value.get("local_command_source").is_none()
             && value.get("error").is_none()
             && value.get("is_api_error_message").is_none()
@@ -1631,8 +1665,9 @@ impl Parser {
         {
             // Нестриминговая повторная попытка основного агента: кадры потока для неё
             // не приходят вовсе, и без этого её вызовы терялись, а результаты оставались
-            // без родителя.
-            self.feed_whole_message(None, message, out);
+            // без родителя. Сводку сжатия ответом не считаем.
+            let proven_main = !self.compact_active && self.compact_command.is_none();
+            self.feed_whole_message(None, message, proven_main, out);
         }
         // Вывод локальной команды (`/context`, `/cost`) приходит одним кадром
         // `assistant` с `local_command_source` и без потоковых кадров (CLI 2.1.311).
