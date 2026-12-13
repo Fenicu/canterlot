@@ -32,7 +32,10 @@ use uuid::Uuid;
 use crate::{
     attachments::{AttachmentSource, ChunkStream, FetchError},
     config::{ConfigError, ConfigErrorCategory, WorkerConfig, read_token},
-    exec::{ExecutionManager, SjRelay},
+    exec::{
+        ExecutionManager, MAX_SESSION_CATALOGS_PER_MACHINE, SESSION_CATALOG_WAIT, SjRelay,
+        valid_session_catalog_request,
+    },
     media::{MediaSink, PutError},
     session_store::{StoreThread, store_mut},
     store::{Accept, StoreError, WorkerStore},
@@ -109,6 +112,11 @@ pub const CAPABILITY_MCP_SERVERS_V1: &str = "mcp_servers_v1";
 /// Воркер правит пользовательские MCP-конфигурации по команде владельца.
 pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
 
+/// Воркер передаёт хабу разовый запрос каталога навыков активного исполнения
+/// Codex. Объявляется только при настроенном `[codex]`; само чтение возможно
+/// лишь на живом сопровождении с согласованной возможностью IPC.
+pub const CAPABILITY_SESSION_CATALOG_CODEX_V1: &str = "session_catalog_codex_v1";
+
 /// Воркер принимает настройку каталога моделей OpenCode из приложения и отвечает, какие
 /// провайдеры ему доступны. Объявляется и без таблицы `[opencode]`: тогда ответ на запрос
 /// честно говорит `not_configured`.
@@ -169,6 +177,40 @@ fn push_bounded<T>(queue: &mut std::collections::VecDeque<T>, item: T, max: usiz
     true
 }
 
+/// Ожидание каталога навыков, привязанное к этому управляющему соединению.
+type SessionCatalogFuture<'a> = Pin<Box<dyn Future<Output = SessionCatalogReply> + Send + 'a>>;
+
+/// Не больше машинного предела ожиданий: лишняя просьба получает отказ, а не
+/// вытесняет уже идущую.
+fn push_session_catalog<'a>(
+    operations: &mut Vec<SessionCatalogFuture<'a>>,
+    future: SessionCatalogFuture<'a>,
+) -> bool {
+    if operations.len() >= MAX_SESSION_CATALOGS_PER_MACHINE {
+        return false;
+    }
+    operations.push(future);
+    true
+}
+
+/// Готовый ответ снимает ровно своё ожидание; остальные продолжают идти.
+async fn next_session_catalog_reply<'a>(
+    operations: &mut Vec<SessionCatalogFuture<'a>>,
+) -> SessionCatalogReply {
+    std::future::poll_fn(|cx| {
+        let mut index = 0;
+        while index < operations.len() {
+            if let std::task::Poll::Ready(reply) = operations[index].as_mut().poll(cx) {
+                operations.swap_remove(index);
+                return std::task::Poll::Ready(reply);
+            }
+            index += 1;
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
 /// Воркер понимает `StartExecution.remote` и отказывает пути, не равному своему
 /// каноническому виду (`workdir_not_canonical`).
 pub const CAPABILITY_REMOTE_SPAWN_V1: &str = "remote_spawn_v1";
@@ -209,6 +251,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_MEMORY_SCOPE_V1,
     CAPABILITY_MCP_SERVERS_V1,
     CAPABILITY_MCP_CONFIG_V1,
+    CAPABILITY_SESSION_CATALOG_CODEX_V1,
     CAPABILITY_OPENCODE_CATALOG_V1,
     CAPABILITY_OPENCODE_LOGIN_V1,
     CAPABILITY_JOBS_INPLACE_V1,
@@ -232,6 +275,8 @@ pub fn advertised_capabilities(config: &WorkerConfig, opencode_login: bool) -> V
         .filter(|cap| **cap != "claude_histories_v1" || config.claude_code.is_some())
         .filter(|cap| **cap != CAPABILITY_RUNNERS_V1 || !config.runners.ssh.is_empty())
         .filter(|cap| **cap != CAPABILITY_OPENCODE_LOGIN_V1 || opencode_login)
+        // Каталог навыков Codex существует только при настроенном харнессе.
+        .filter(|cap| **cap != CAPABILITY_SESSION_CATALOG_CODEX_V1 || config.codex.is_some())
         .map(|cap| (*cap).to_owned())
         .collect()
 }
@@ -2500,6 +2545,13 @@ impl Worker {
             .capabilities
             .iter()
             .any(|cap| cap == "resource_lease_v1");
+        // Каталог навыков Codex: хаб согласовал возможность, харнесс настроен,
+        // а живое сопровождение докажет свою возможность IPC отдельно.
+        let session_catalog_enabled = self.config.codex.is_some()
+            && accepted
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_SESSION_CATALOG_CODEX_V1);
         // Задачи на месте включены ровно на время этого соединения: охрана выключает их
         // при любом выходе из сеанса, и факты задач больше не пишутся.
         let jobs_enabled = exec_enabled
@@ -2678,6 +2730,11 @@ impl Worker {
         let mut precheck_outbound: VecDeque<ControlUp> = VecDeque::new();
         type PrecheckFuture = Pin<Box<dyn Future<Output = PrecheckResult> + Send>>;
         let mut precheck_operation: Option<PrecheckFuture> = None;
+        // Каталог навыков активного исполнения: ожидания живут только на этом
+        // соединении и снимаются вместе с ним; ответы ограничены той же
+        // очередью, чтобы затор отправки не копил непостоянные кадры.
+        let mut catalog_operations: Vec<SessionCatalogFuture<'_>> = Vec::new();
+        let mut catalog_outbound: VecDeque<ControlUp> = VecDeque::new();
         // Чтение инструкций владельца: тоже только последний запрос.
         let mut owner_next: Option<ReadOwnerInstructions> = None;
         let mut owner_outbound: Option<ControlUp> = None;
@@ -3244,6 +3301,7 @@ impl Worker {
                 || mcp_config_outbound.is_some()
                 || !probe_outbound.is_empty()
                 || !precheck_outbound.is_empty()
+                || !catalog_outbound.is_empty()
                 || lease_outbound.is_some()
                 || jobs_outbound.is_some()
                 || !chunk_outbound.is_empty()
@@ -3471,9 +3529,35 @@ impl Worker {
                                 tracing::debug!(seq = ack.seq, "heartbeat acknowledged");
                             }
                         }
-                        // Каталог исполнения пока никем не согласован: запрос
-                        // игнорируется, а не роняет управляющий канал.
-                        Some(control_down::Msg::RequestSessionCatalog(_)) => {}
+                        // Каталог исполнения: только на согласованном соединении,
+                        // в точной форме и через актор живого исполнения.
+                        Some(control_down::Msg::RequestSessionCatalog(request)) => {
+                            if !session_catalog_enabled {
+                                // Старый хаб возможности не согласовал: молча мимо.
+                            } else if !valid_session_catalog_request(&request) {
+                                tracing::debug!(
+                                    kind = "session_catalog_dropped",
+                                    "malformed session catalog request dropped"
+                                );
+                            } else {
+                                let future = manager
+                                    .request_session_catalog(request.clone(), SESSION_CATALOG_WAIT);
+                                if !push_session_catalog(
+                                    &mut catalog_operations,
+                                    Box::pin(future),
+                                ) && catalog_outbound.len() < MAX_SESSION_CATALOGS_PER_MACHINE
+                                {
+                                    catalog_outbound.push_back(ControlUp {
+                                        msg: Some(control_up::Msg::SessionCatalog(
+                                            crate::adapter::session_catalog_refusal(
+                                                request,
+                                                SessionCatalogStatus::Busy,
+                                            ),
+                                        )),
+                                    });
+                                }
+                            }
+                        }
                         _ => return Err(WorkerError::Protocol),
                     }
                 }
@@ -3529,6 +3613,7 @@ impl Worker {
                     else if let Some(message)=mcp_config_outbound.take() {message}
                     else if let Some(message)=probe_outbound.pop_front() {message}
                     else if let Some(message)=precheck_outbound.pop_front() {message}
+                    else if let Some(message)=catalog_outbound.pop_front() {message}
                     else if let Some(message)=lease_outbound.take() {message}
                     else if let Some(message)=jobs_outbound.take() {message}
                     else if let Some(message)=chunk_outbound.pop_front() {message}
@@ -3677,6 +3762,11 @@ impl Worker {
                 reply=async{precheck_operation.as_mut().unwrap().await}, if precheck_operation.is_some()=>{
                     precheck_operation=None;
                     queue_precheck_result(&mut precheck_outbound, reply);
+                }
+                reply=next_session_catalog_reply(&mut catalog_operations), if !catalog_operations.is_empty()=>{
+                    if catalog_outbound.len() < MAX_SESSION_CATALOGS_PER_MACHINE {
+                        catalog_outbound.push_back(ControlUp{msg:Some(control_up::Msg::SessionCatalog(reply))});
+                    }
                 }
                 result = &mut data_loop => return result,
                 changed = data_attached.changed() => {

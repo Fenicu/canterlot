@@ -9,9 +9,15 @@ use std::{
     time::Duration,
 };
 
-use canterlot_proto::worker::v1::{
-    AgentCallRequest, Command, ExecutionObservation, JournalCursor, JournalRecord, StartExecution,
-    command::Kind, record_body::Body,
+use canterlot_proto::{
+    limits::{
+        MAX_SESSION_CATALOG_ENTRIES, MAX_SESSION_CATALOG_REPLY_BYTES, valid_session_catalog_name,
+    },
+    worker::v1::{
+        AgentCallRequest, Command, ExecutionObservation, JournalCursor, JournalRecord,
+        RequestSessionCatalog, SessionCatalogEntryKind, SessionCatalogReply, SessionCatalogStatus,
+        StartExecution, command::Kind, record_body::Body,
+    },
 };
 use tokio::{
     sync::{OnceCell, mpsc, watch},
@@ -41,6 +47,103 @@ mod procfs;
 mod spawn;
 
 use manager::{Msg, Start};
+
+/// Одновременных запросов каталога на машину: больше хаб и не держит.
+pub const MAX_SESSION_CATALOGS_PER_MACHINE: usize = 4;
+/// Абсолютный срок запроса каталога от управляющего канала до ответа.
+pub const SESSION_CATALOG_WAIT: Duration = Duration::from_secs(10);
+
+/// Ожидание каталога в реестре исполнений. Ключ — `request_id`, который
+/// чеканит хаб; `execution_id` нужен для предела «одно ожидание на исполнение».
+pub(crate) struct PendingSessionCatalog {
+    pub execution_id: Uuid,
+}
+
+/// Ожидание одного запроса каталога: снимается при любом выходе из вызова,
+/// включая отмену будущего при обрыве управляющего канала.
+struct SessionCatalogSlot {
+    shared: Arc<Shared>,
+    request_id: String,
+    execution_id: Uuid,
+}
+
+impl Drop for SessionCatalogSlot {
+    fn drop(&mut self) {
+        self.shared
+            .session_catalogs
+            .lock()
+            .expect("session catalog lock")
+            .remove(&self.request_id);
+        if let Some(sender) = self
+            .shared
+            .actors
+            .lock()
+            .expect("actors lock")
+            .get(&self.execution_id)
+        {
+            let _ = sender.send(Msg::SessionCatalogCancel {
+                request_id: self.request_id.clone(),
+            });
+        }
+    }
+}
+
+/// Канонический непустой UUID: строка ровно та, что печатает `Uuid::to_string`.
+fn canonical_uuid(text: &str) -> bool {
+    Uuid::parse_str(text).is_ok_and(|parsed| parsed != Uuid::nil() && parsed.to_string() == text)
+}
+
+/// Запрос каталога допустим только в точной форме, которую чеканит хаб: путь,
+/// имя навыка и исходный источник сюда не попадают. Всё остальное, включая
+/// превышение размера, молча отбрасывается без эха.
+pub(crate) fn valid_session_catalog_request(request: &RequestSessionCatalog) -> bool {
+    use prost::Message as _;
+    request.encoded_len() <= MAX_SESSION_CATALOG_REPLY_BYTES
+        && request.harness == "codex"
+        && request.execution_generation != 0
+        && canonical_uuid(&request.request_id)
+        && canonical_uuid(&request.conversation_id)
+        && canonical_uuid(&request.execution_id)
+}
+
+/// Полная проверка ответа до отправки хабу: статус, снимок, строки и размер.
+/// Эхо запроса сверяет вызывающий: здесь его формы достаточно.
+pub(crate) fn valid_session_catalog_reply(reply: &SessionCatalogReply) -> bool {
+    use prost::Message as _;
+    if reply.encoded_len() > MAX_SESSION_CATALOG_REPLY_BYTES {
+        return false;
+    }
+    let Some(request) = reply.request.as_ref() else {
+        return false;
+    };
+    if !valid_session_catalog_request(request) {
+        return false;
+    }
+    match reply.status {
+        x if x == SessionCatalogStatus::Ready as i32 => {
+            if !canonical_uuid(&reply.snapshot_id)
+                || reply.entries.len() > MAX_SESSION_CATALOG_ENTRIES
+            {
+                return false;
+            }
+            let mut selections = std::collections::HashSet::new();
+            let mut names = std::collections::HashSet::new();
+            reply.entries.iter().all(|entry| {
+                canonical_uuid(&entry.selection_id)
+                    && entry.kind == SessionCatalogEntryKind::CodexProjectSkill as i32
+                    && valid_session_catalog_name(&entry.name)
+                    && selections.insert(entry.selection_id.clone())
+                    && names.insert(entry.name.to_lowercase())
+            })
+        }
+        x if x == SessionCatalogStatus::Unavailable as i32
+            || x == SessionCatalogStatus::Busy as i32 =>
+        {
+            reply.snapshot_id.is_empty() && reply.entries.is_empty()
+        }
+        _ => false,
+    }
+}
 
 pub struct SjRelay {
     pub journal_id: Uuid,
@@ -331,6 +434,8 @@ pub(crate) struct Shared {
     pub sealed_journals: Mutex<HashSet<Uuid>>,
     pub probes: Mutex<HashMap<Uuid, crate::machine::metrics::ExecutionProbe>>,
     pub actors: Mutex<HashMap<Uuid, mpsc::UnboundedSender<Msg>>>,
+    /// Ожидания каталога исполнения: ключ — `request_id`, значение — исполнение.
+    pub session_catalogs: Mutex<HashMap<String, PendingSessionCatalog>>,
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Уборки рабочих копий в работе: повтор той же команды не запускает вторую.
     pub worktree_jobs: Mutex<HashSet<String>>,
@@ -870,6 +975,97 @@ impl ExecutionManager {
             .store(accepted, Ordering::SeqCst);
     }
 
+    /// Запрос каталога активного исполнения через его актор и живое
+    /// сопровождение. Отказ всегда приходит тем же запросом, эхо которого
+    /// сверяет хаб; ответ адаптера не выходит наружу без полной проверки
+    /// формы. Вызов ограничен сроком и числом ожиданий на машину и на
+    /// исполнение; при отмене будущего ожидание снимается.
+    pub async fn request_session_catalog(
+        &self,
+        request: RequestSessionCatalog,
+        wait: Duration,
+    ) -> SessionCatalogReply {
+        use SessionCatalogStatus::{Busy, Unavailable};
+        let refuse = |status| crate::adapter::session_catalog_refusal(request.clone(), status);
+        if !valid_session_catalog_request(&request) {
+            return refuse(Unavailable);
+        }
+        let (Ok(execution), Ok(conversation)) = (
+            Uuid::parse_str(&request.execution_id),
+            Uuid::parse_str(&request.conversation_id),
+        ) else {
+            return refuse(Unavailable);
+        };
+        let live = {
+            let infos = self.shared.infos.lock().expect("infos lock");
+            infos.get(&execution).is_some_and(|info| {
+                !info.retired
+                    && info.attached
+                    && info.conversation_id == conversation
+                    && info.generation == request.execution_generation
+                    && !matches!(info.state.as_str(), "stopped" | "failed" | "owner_lost")
+            })
+        };
+        if !live {
+            return refuse(Unavailable);
+        }
+        let sender = self
+            .shared
+            .actors
+            .lock()
+            .expect("actors lock")
+            .get(&execution)
+            .cloned();
+        let Some(sender) = sender else {
+            return refuse(Unavailable);
+        };
+        {
+            let mut pending = self
+                .shared
+                .session_catalogs
+                .lock()
+                .expect("session catalog lock");
+            if pending.len() >= MAX_SESSION_CATALOGS_PER_MACHINE
+                || pending
+                    .values()
+                    .any(|pending| pending.execution_id == execution)
+            {
+                return refuse(Busy);
+            }
+            pending.insert(
+                request.request_id.clone(),
+                PendingSessionCatalog {
+                    execution_id: execution,
+                },
+            );
+        }
+        let _slot = SessionCatalogSlot {
+            shared: self.shared.clone(),
+            request_id: request.request_id.clone(),
+            execution_id: execution,
+        };
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        if sender
+            .send(Msg::SessionCatalog {
+                request: request.clone(),
+                reply,
+            })
+            .is_err()
+        {
+            return refuse(Unavailable);
+        }
+        match tokio::time::timeout(wait.min(SESSION_CATALOG_WAIT), answer).await {
+            Ok(Ok(reply))
+                if reply.request.as_ref() == Some(&request)
+                    && valid_session_catalog_reply(&reply) =>
+            {
+                reply
+            }
+            Ok(Ok(_)) | Ok(Err(_)) => refuse(Unavailable),
+            Err(_) => refuse(Busy),
+        }
+    }
+
     /// Сток выключения для [`crate::shutdown::run`]: живёт отдельно от менеджера.
     pub fn shutdown_drain(&self) -> Arc<dyn crate::shutdown::Drain> {
         Arc::new(ShutdownDrain {
@@ -1005,6 +1201,7 @@ impl ExecutionManager {
                 sealed_journals: Mutex::default(),
                 probes: Mutex::default(),
                 actors: Mutex::default(),
+                session_catalogs: Mutex::default(),
                 tasks: Mutex::default(),
                 worktree_jobs: Mutex::default(),
                 runtime_dir,
