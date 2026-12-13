@@ -1488,9 +1488,9 @@ impl Supervisor {
         if !matches!(self.lifecycle, Lifecycle::Draining { .. }) {
             self.record(body)?;
             self.sj.flush()?;
-            if matches!(outcome, Outcome::Unconfirmed(_)) {
-                self.clear_stale_awaiting_phase()?;
-            }
+            // Исход любого решения мог закрыть последний настоящий запрос при
+            // живом неподтверждённом: адаптер фазу после этого может не сообщить.
+            self.clear_stale_awaiting_phase()?;
         }
         self.send(up::Msg::DecisionOutcome(IpcOutcome {
             outcome: Some(outcome),
@@ -1498,14 +1498,22 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Неподтверждённое решение закрыло последний открытый запрос, а адаптер фазу
-    /// ожидания не покинул (Claude выходит из неё только по `Applied`) и молчит:
-    /// хаб по одной опубликованной фазе держит очередь и отказывает «Отправить
-    /// сейчас», хотя отвечать уже не на что. Публикуем `unknown` только когда
-    /// кэшированная фаза — ожидание и открытых запросов не осталось; уже
-    /// сообщённую адаптером работу не перекрываем. Запрос у адаптера не трогаем:
-    /// его по-прежнему снимает отказ в конце хода.
+    /// Неподтверждённое решение закрыло запрос для супервизора, но адаптер его
+    /// ещё держит и фазу ожидания не покидает (Claude выходит из неё только по
+    /// `Applied` и только когда его `requests` пуст). Последний настоящий запрос
+    /// может уйти позже и другим путём — применённым решением или закрытием от
+    /// адаптера, — и никакой фазы после этого не придёт: хаб по одной
+    /// опубликованной фазе держит очередь и отказывает «Отправить сейчас».
+    /// Публикуем `unknown` только пока есть неподтверждённая чистка, кэшированная
+    /// фаза — ожидание и открытых запросов не осталось; уже сообщённую адаптером
+    /// работу и обычный путь без неподтверждённых не трогаем. Запрос у адаптера
+    /// не трогаем: его по-прежнему снимает отказ в конце хода.
     fn clear_stale_awaiting_phase(&mut self) -> Result<(), SupervisorError> {
+        if self.unconfirmed_cleanups.is_empty()
+            || matches!(self.lifecycle, Lifecycle::Draining { .. })
+        {
+            return Ok(());
+        }
         let waiting = matches!(
             self.last_phase.as_ref().map(|fact| fact.phase.as_str()),
             Some("awaiting_permission" | "awaiting_answer")
@@ -2975,6 +2983,9 @@ impl Supervisor {
                 // Адаптер закрыл запрос у себя сам: отказ по концу хода не нужен.
                 self.unconfirmed_cleanups.remove(&request_id);
                 self.record(Body::RequestClosed(RequestClosed { request_id, reason }))?;
+                // Закрытие могло увести последний настоящий запрос при живом
+                // неподтверждённом: фазы после него адаптер может не прислать.
+                self.clear_stale_awaiting_phase()?;
             }
             AdapterEvent::Phase {
                 phase,
@@ -2985,6 +2996,9 @@ impl Supervisor {
                 if matches!(phase, Phase::AwaitingPermission | Phase::AwaitingAnswer)
                     && !self.sj.has_open_requests()
                 {
+                    // Кэшированная фаза ожидания при этом могла остаться от
+                    // неподтверждённого запроса: снять её, а не только отбросить новую.
+                    self.clear_stale_awaiting_phase()?;
                     return Ok(());
                 }
                 let ready = matches!(phase, Phase::AwaitingInput);
