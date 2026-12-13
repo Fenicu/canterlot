@@ -219,10 +219,8 @@ fn check_keys(
 
 /// Текст из строки или текстовых блоков; любой иной вид содержимого — отказ.
 fn text_of_content(content: &Value, allow_string: bool) -> Result<String, CheckpointError> {
-    if allow_string {
-        if let Some(text) = content.as_str() {
-            return Ok(text.to_owned());
-        }
+    if allow_string && let Some(text) = content.as_str() {
+        return Ok(text.to_owned());
     }
     let blocks = content.as_array().ok_or(CheckpointError::NotTextOnly)?;
     if blocks.is_empty() {
