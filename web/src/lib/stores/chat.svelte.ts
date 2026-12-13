@@ -440,6 +440,8 @@ export class ChatStore {
   context = $state<{ tokens: number; window: number | null } | null>(null);
   /** Исполнение, которому принадлежит контекст (или для которого он уже очищен); чужой замер его не воскрешает. */
   #contextExecution: string | null = null;
+  /** Контекст пришёл снимком без живого исполнения (остановленный разговор): чьё исполнение — неизвестно. */
+  #contextUnattributed = false;
   settings = $state<{
     effective: unknown;
     pending: unknown;
@@ -743,6 +745,7 @@ export class ChatStore {
     this.activity = null;
     this.context = null;
     this.#contextExecution = null;
+    this.#contextUnattributed = false;
     this.scheduled = [];
     this.alarms = [];
     this.nudge = null;
@@ -1323,6 +1326,7 @@ export class ChatStore {
                   }
                 : null;
             this.#contextExecution = owner ?? current;
+            if (this.#contextExecution !== null) this.#contextUnattributed = false;
           }
         }
         return;
@@ -1410,8 +1414,11 @@ export class ChatStore {
               const belongs =
                 this.#contextExecution ??
                 (typeof this.execution?.execution_id === "string" ? this.execution.execution_id : null);
-              if (belongs !== null && belongs !== incoming) this.context = null;
+              // Безымянный контекст снимка остановленного разговора новому исполнению не принадлежит.
+              if ((belongs !== null && belongs !== incoming) || (this.#contextUnattributed && this.#contextExecution !== incoming))
+                this.context = null;
               this.#contextExecution = incoming;
+              this.#contextUnattributed = false;
             }
             this.execution = {
               ...this.execution,
@@ -2060,6 +2067,7 @@ export class ChatStore {
     const prevExecutionId = typeof prevExecution?.execution_id === "string" ? prevExecution.execution_id : null;
     const prevGeneration = typeof prevExecution?.generation === "number" ? prevExecution.generation : null;
     const prevContextExecution = this.#contextExecution;
+    const prevContextUnattributed = this.#contextUnattributed;
     if (data.detail) {
       this.detail = data.detail;
       this.turnRecorded = data.detail.turn_recorded === true;
@@ -2143,13 +2151,21 @@ export class ChatStore {
         this.context = data.context
           ? { tokens: data.context.tokens, window: data.context.window_tokens ?? null }
           : null;
-        if (snapId !== null) this.#contextExecution = snapId;
-        else if (data.detail) this.#contextExecution = null;
+        if (snapId !== null) {
+          this.#contextExecution = snapId;
+          this.#contextUnattributed = false;
+        } else if (data.detail) {
+          // Живого исполнения нет: замер принадлежит законченному, какому именно — снимок не говорит.
+          this.#contextExecution = null;
+          this.#contextUnattributed = this.context !== null;
+        }
       } else if (data.detail && snapId !== null) {
         // Поля контекста нет, а исполнение в снимке уже новое: прежний замер не его.
         const belongs = prevContextExecution ?? prevExecutionId;
-        if (belongs !== null && belongs !== snapId) this.context = null;
+        if ((belongs !== null && belongs !== snapId) || (prevContextUnattributed && this.context !== null))
+          this.context = null;
         this.#contextExecution = snapId;
+        this.#contextUnattributed = false;
       }
     }
     if (data.history)
