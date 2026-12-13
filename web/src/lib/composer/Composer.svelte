@@ -30,6 +30,8 @@
   import { steerSupported } from '#lib/timeline/QueueActions.js';
   import { acceptsWithTab, visibleSuggestion } from '#lib/composer/suggestion.js';
   import { getRuntime } from '#lib/app/runtime.js';
+  import { dilSession } from '#lib/timeline/dilContext.js';
+  import { dilChatContext, type DilChatDetail } from '#lib/timeline/dilGate.js';
   import { sessionUploads } from '#lib/screens/chat/open.js';
   import type { ChatStore } from '#lib/stores/chat.svelte.js';
   import SlashPicker from '#lib/composer/SlashPicker.svelte';
@@ -41,6 +43,8 @@
 
   // `hint` — подсказка пустого поля, когда у ленты свой адресат (вопрос в стороне).
   let { chat, onside, hint }: { chat: ChatStore; onside?: (question: string) => boolean | void; hint?: string } = $props();
+  // Сеанс карточек DIL ставит экран этого чата; боковая копия и чужие экраны его не получают.
+  const dil = dilSession();
   const runtime = getRuntime();
   const uploads = sessionUploads();
   let limits = $state<Limits>({
@@ -98,6 +102,24 @@
   );
 
   untrack(() => { model.errorMessage = takeAttachmentNotice(chat.id); });
+
+  // Этот редактор — единственная привязка присоединения DIL для своего разговора:
+  // живёт, пока смонтирован редактор основного чата, и снимается с него же.
+  $effect(() => {
+    if (!dil || dil.conversationId !== chat.id) return;
+    if (!dilChatContext(chat.detail as DilChatDetail | null, false)) return;
+    return dil.registerBinding({
+      conversationId: chat.id,
+      capture: () => {
+        if (composing || dictationView || dictation || editorFile) return null;
+        return model.dilDraftSnapshot();
+      },
+      appendSuggestion: (request) => {
+        if (composing || dictationView || dictation || editorFile) return false;
+        return model.appendDilSuggestion(request.preview, request.token);
+      }
+    });
+  });
 
   let node = $state<HTMLTextAreaElement | null>(null);
   let file = $state<HTMLInputElement | null>(null);

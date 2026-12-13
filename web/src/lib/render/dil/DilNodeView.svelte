@@ -30,34 +30,49 @@
     svgTextAnchor,
     weightClass
   } from './presentation.js';
-  import type { DilNode } from './types.js';
+  import type { DilControls } from '../../timeline/dilSession.svelte.js';
+  import { DIL_LIMITS, type DilNode } from './types.js';
 
   let {
     node,
     state,
+    controls = null,
     depth = 0,
     groupValue = null,
+    groupName = undefined,
+    groupVar = null,
+    groupEditable = false,
     inSvg = false,
     parentColumns = 1
   }: {
     node: DilNode;
     state: ReadonlyMap<string, string>;
+    /** Локальные управления сеанса; без них карточка — обычный отключённый предпросмотр. */
+    controls?: DilControls | null;
     depth?: number;
     groupValue?: string | null;
+    /** Имя группы радио-точек генерирует приложение, не модель. */
+    groupName?: string | undefined;
+    /** Объявленная переменная группы: радио пишет значение только в неё. */
+    groupVar?: string | null;
+    /** onChange самой группы называет setter её переменной: решает узел группы, не имя поля. */
+    groupEditable?: boolean;
     inSvg?: boolean;
     /** Число колонок ближайшей сетки: span не должен создавать скрытые колонки. */
     parentColumns?: number;
   } = $props();
+  const uid = $props.id();
+  const interactive = $derived(controls?.interactive ?? false);
 </script>
 
 {#if node.kind === 'conditional'}
   {#if conditionHolds(node.condition, state)}
     {#each node.consequent as child, index (index)}
-      <DilNodeView node={child} {state} depth={depth} {groupValue} {inSvg} {parentColumns} />
+      <DilNodeView controls={controls} node={child} {state} depth={depth} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} {parentColumns} />
     {/each}
   {:else}
     {#each node.alternate as child, index (index)}
-      <DilNodeView node={child} {state} depth={depth} {groupValue} {inSvg} {parentColumns} />
+      <DilNodeView controls={controls} node={child} {state} depth={depth} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} {parentColumns} />
     {/each}
   {/if}
 {:else if node.kind === 'text'}
@@ -73,7 +88,7 @@
       style:--dil-pad={padding(numberAttr(element, 'padding'), depth)}
     >
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </div>
   {:else if element.tag === 'row'}
@@ -84,7 +99,7 @@
       style:--dil-pad={padding(numberAttr(element, 'padding'), depth)}
     >
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </div>
   {:else if element.tag === 'col'}
@@ -95,7 +110,7 @@
       style:--dil-pad={padding(numberAttr(element, 'padding'), depth)}
     >
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </div>
   {:else if element.tag === 'grid'}
@@ -110,7 +125,7 @@
       style:--dil-cols-tight="1"
     >
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} parentColumns={columns} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} parentColumns={columns} />
       {/each}
     </div>
   {:else if element.tag === 'grid-item'}
@@ -123,7 +138,7 @@
       style:--dil-span-tight="1"
     >
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </div>
   {:else if element.tag === 'divider'}
@@ -138,7 +153,7 @@
       data-dil="title"
     >
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </h3>
   {:else if element.tag === 'text'}
@@ -163,7 +178,7 @@
         data-dil="text"
       >
         {#each element.children as child, index (index)}
-          <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
         {/each}
       </span>
     {/if}
@@ -173,7 +188,7 @@
       data-dil="caption"
     >
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </small>
   {:else if element.tag === 'badge'}
@@ -186,7 +201,7 @@
       data-numeric={numericText(text) ? 'true' : undefined}
     >
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </span>
   {:else if element.tag === 'icon'}
@@ -211,19 +226,19 @@
   {:else if element.tag === 'bold'}
     <strong class="bold" data-dil="bold">
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </strong>
   {:else if element.tag === 'italic'}
     <em class="italic" data-dil="italic">
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </em>
   {:else if element.tag === 'code'}
     <code class="inline-code" data-dil="code">
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </code>
   {:else if element.tag === 'CodeBlock'}
@@ -236,57 +251,89 @@
       class:horizontal={stringAttr(element, 'direction') === 'row'}
       data-dil="radio-group"
       role="radiogroup"
-      aria-label="Предпросмотр выбора"
+      aria-label={interactive ? 'Выбор' : 'Предпросмотр выбора'}
       style:--dil-gap={spacing(numberAttr(element, 'gap'))}
     >
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} groupValue={current} {inSvg} />
+        {@const change = attrValue(element, 'onChange')}
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} groupValue={current} groupName={interactive ? `dil-${uid}` : undefined} groupVar={bound?.kind === 'variable' ? bound.name : null} groupEditable={interactive && bound?.kind === 'variable' && change?.kind === 'handler' && (controls?.setters.get(bound.name) === change.name)} {inSvg} />
       {/each}
     </div>
   {:else if element.tag === 'radio'}
     <label class="radio" data-dil="radio">
       <input
         type="radio"
-        disabled
+        name={groupName}
+        disabled={!interactive || !groupEditable}
         checked={groupValue !== null && stringAttr(element, 'value') === groupValue}
+        onchange={() => {
+          if (interactive && controls && groupVar !== null && groupEditable) {
+            controls.onField(groupVar, stringAttr(element, 'value') ?? '');
+          }
+        }}
       />
       <span class="radio-label">
         {#each element.children as child, index (index)}
-          <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} />
         {/each}
       </span>
     </label>
   {:else if element.tag === 'label'}
     <span class="field-label" data-dil="label">
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </span>
   {:else if element.tag === 'textarea'}
     {@const bound = attrValue(element, 'value')}
+    {@const ownChange = attrValue(element, 'onChange')}
+    {@const editable = interactive && controls !== null && bound?.kind === 'variable' && ownChange?.kind === 'handler' && controls.setters.get(bound.name) === ownChange.name}
     {@const value = bound?.kind === 'variable' ? (state.get(bound.name) ?? '') : ''}
     {@const rows = numberAttr(element, 'rows') ?? 3}
     <textarea
       class="preview-area"
       data-dil="textarea"
-      disabled
+      disabled={!editable}
+      maxlength={interactive ? DIL_LIMITS.maxFieldChars : undefined}
       rows={Math.min(12, Math.max(1, Math.round(rows)))}
       placeholder={stringAttr(element, 'placeholder') ?? ''}
       value={value}
-      aria-label="Предпросмотр поля"
+      aria-label={editable ? 'Поле карточки' : 'Предпросмотр поля'}
+      oninput={(event) => {
+        if (editable && controls && bound?.kind === 'variable') {
+          controls.onField(bound.name, event.currentTarget.value);
+        }
+      }}
     ></textarea>
   {:else if element.tag === 'button'}
-    <span
-      class="preview-button"
-      data-dil="button"
-      role="button"
-      aria-disabled="true"
-      title="Действие появится позже"
-    >
-      {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
-      {/each}
-    </span>
+    {@const handler = attrValue(element, 'onClick')}
+    {@const template = handler?.kind === 'suggestion' ? handler.template : null}
+    {#if interactive && controls && template}
+      <button
+        type="button"
+        class="preview-button"
+        data-dil="button"
+        aria-label={`${plainText(element.children)} — Предпросмотр без отправки`}
+        title="Показать предпросмотр без отправки"
+        onclick={() => controls.onShowPreview(template)}
+      >
+        {#each element.children as child, index (index)}
+          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        {/each}
+      </button>
+    {:else}
+      <span
+        class="preview-button"
+        data-dil="button"
+        role="button"
+        aria-disabled="true"
+        title="Действие появится позже"
+      >
+        {#each element.children as child, index (index)}
+          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        {/each}
+      </span>
+    {/if}
   {:else if element.tag === 'svg'}
     {@const viewBox = safeViewBox(element)}
     {#if viewBox}
@@ -300,14 +347,14 @@
         style:--dil-svg-max={svgMaxWidth(element)}
       >
         {#each element.children as child, index (index)}
-          <DilNodeView node={child} {state} depth={depth + 1} {groupValue} inSvg={true} />
+          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} inSvg={true} />
         {/each}
       </svg>
     {/if}
   {:else if element.tag === 'g'}
     <g data-dil="g">
       {#each element.children as child, index (index)}
-        <DilNodeView node={child} {state} depth={depth + 1} {groupValue} inSvg={true} />
+        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} inSvg={true} />
       {/each}
     </g>
   {:else if element.tag === 'circle'}
@@ -672,10 +719,12 @@
     border-radius: var(--radius-sm);
     background: var(--raised);
     color: var(--secondary);
+    font: inherit;
     font-weight: var(--weight-medium);
     overflow-wrap: anywhere;
     cursor: default;
   }
+  button.preview-button { cursor: pointer; }
 
   .svg {
     display: block;

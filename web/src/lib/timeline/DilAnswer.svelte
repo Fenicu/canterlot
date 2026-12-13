@@ -8,6 +8,7 @@
   import { tryDilDocument, type DilDocument } from '#lib/render/dil/index.js';
   import { hasDilCandidate } from '#lib/render/dil/parser.js';
   import DilCardView from '#lib/render/dil/DilCardView.svelte';
+  import { dilSession } from '#lib/timeline/dilContext.js';
   import { theme } from '#lib/theme.js';
   import { isMainAgent } from '#lib/timeline/present.js';
   import type { BlockModel } from '#lib/stores/blocks.js';
@@ -21,6 +22,9 @@
     /** Контекст ставит Timeline: только основная лента нормального чата, без ветки, подачи и боковой копии. */
     contextOk?: boolean;
   } = $props();
+
+  // Сеанс ставит экран открытого чата; поток и чужие экраны его не получают и остаются предпросмотром.
+  const session = dilSession();
 
   /** Разбор потока не чаще этого интервала: дельты объединяются, а не разбираются по одной. */
   const STREAM_PARSE_MS = 200;
@@ -74,6 +78,9 @@
     const state = block.state;
     void block.rev;
     if (!ok) {
+      // Потеря доверия (откат, пробел, отсечение, смена контекста) отзывает
+      // локальное состояние блока, даже если строка затем виртуализируется.
+      if (session) untrack(() => session.revokeBlock(block.id));
       cancelTimer();
       doc = null;
       return;
@@ -81,12 +88,21 @@
     if (state === 'final') {
       // Канонический снимок разбирается сразу — даже той же длины, что промежуточный.
       cancelTimer();
-      doc = tryDilDocument(text, true);
+      const parsed = tryDilDocument(text, true);
+      doc = parsed;
+      // Финал без карточек: локальное состояние прежней формы отзывается сразу,
+      // а не ждёт, пока тот же источник вернётся.
+      if (session && (!parsed || !parsed.parts.some((part) => part.kind === 'card'))) {
+        untrack(() => session.revokeBlock(block.id));
+      }
       lastParseAt = Date.now();
       prevText = text;
       scannedUpTo = text.length;
       return;
     }
+    // Поток после финала: прежнее согласие и правки отзываются в момент перехода,
+    // даже пока снимок карточки ещё не пересобран.
+    if (session) untrack(() => session.revokeBlock(block.id));
     // Поток: кандидата ищем только в новом суффиксе (с заходом на границу дельт),
     // обычного текста разбора не навязываем вовсе.
     const appended = text.startsWith(prevText);
@@ -169,7 +185,11 @@
         {@const src = doc.source.slice(part.start, part.end)}
         {@const srcKey = `${block.id}\u0000${part.start}\u0000${src}`}
         <div class="dil-part">
-          <DilCardView card={part.card} />
+          <DilCardView
+            card={part.card}
+            session={doc.final && block.state === 'final' && session ? session : null}
+            cardKey={doc.final && block.state === 'final' && session ? session.keyFor(block.id, part.start, src) : null}
+          />
           <button
             type="button"
             class="dil-source-toggle"

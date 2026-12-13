@@ -13,6 +13,7 @@ import { utf8Length } from "#lib/stores/blocks.js";
 import { attachmentKind } from "#lib/timeline/attachments.js";
 import { UploadLimitError } from "#lib/uploads/uploader.js";
 import { validateScheduleTime } from "#lib/composer/schedule.js";
+import { appendDilDraft } from "#lib/composer/dilDraft.js";
 import { sendNow } from "#lib/timeline/QueueActions.js";
 import { setGoal } from "#lib/api/client.js";
 import { errorText } from "#lib/api/errors.js";
@@ -94,6 +95,8 @@ export class ComposerModel {
   #attachmentsInFlight = 0;
   #draftAttachmentIds: string[] = [];
   #reconcileToken = 0;
+  /** Поколение адресата для штампа DIL: растёт на каждой правке, штамп не воскресает. */
+  #dilGeneration = 0;
   /** Исходник каждой правимой картинки лотка: менеджер загрузок отпускает файл после загрузки. */
   #editable = new SvelteMap<string, File>();
 
@@ -106,6 +109,7 @@ export class ComposerModel {
         current: () => this.text,
         currentAttachments: () => this.#draftAttachmentIds,
         apply: (text, attachmentIds) => {
+          this.#dilGeneration += 1;
           this.text = text;
           this.#draftAttachmentIds = [...attachmentIds];
           this.draftApplied += 1;
@@ -159,7 +163,43 @@ export class ComposerModel {
   }
 
   typed(): void {
+    this.#dilGeneration += 1;
     this.#draft?.typed();
+  }
+
+  /**
+   * Штамп адресата для предпросмотра DIL: поколение правок, ревизия черновика,
+   * его точный текст и готовые вложения. Снимается при показе предпросмотра и сверяется при
+   * присоединении, поэтому печать владельца или чужая правка после
+   * предпросмотра делают согласие недействительным.
+   */
+  dilDraftSnapshot(): string | null {
+    const draft = this.#draft;
+    if (!draft || !draft.hydrated || draft.hasPendingRemote || draft.saving) return null;
+    if (this.sending || this.#attachmentsInFlight > 0) return null;
+    if (this.deps.chat.rewinding || this.deps.chat.deleted) return null;
+    return JSON.stringify({
+      generation: this.#dilGeneration,
+      revision: draft.revision,
+      text: this.text,
+      attachments: this.#readyAttachmentIds()
+    });
+  }
+
+  /**
+   * Явное присоединение текста карточки DIL к черновику этого редактора.
+   * Допустимо только со штампом, снятым при показе предпросмотра, и только
+   * пока адресат в точности тот же. Текст проходит повторную проверку
+   * помощника (команды, лимиты в UTF-8, управляющие символы), вложения не
+   * трогаются, отправки нет — дальше работает обычная синхронизация черновика.
+   */
+  appendDilSuggestion(preview: string, token: string | null): boolean {
+    if (token === null || this.dilDraftSnapshot() !== token) return false;
+    const result = appendDilDraft(this.text, preview);
+    if (!result.ok) return false;
+    this.text = result.text;
+    this.typed();
+    return true;
   }
 
   remoteDraft(record: DraftRecord | null): void {

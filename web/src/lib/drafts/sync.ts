@@ -91,6 +91,7 @@ export class DraftSync {
   #savedAttachments: string[] = [];
   #dirty = false;
   #started = false;
+  #hydrated = false;
   #lastEditAt = 0;
   #saveTimer: (() => void) | null = null;
   #idleTimer: (() => void) | null = null;
@@ -123,6 +124,21 @@ export class DraftSync {
     return this.#dirty;
   }
 
+  /** Гидратация завершена: выбор локальной и серверной копий сделан, не только старт начат. */
+  get hydrated(): boolean {
+    return this.#hydrated;
+  }
+
+  /** Чужая правка ждёт паузы и ещё не применена: поле в переходном состоянии. */
+  get hasPendingRemote(): boolean {
+    return this.#pending !== null;
+  }
+
+  /** Идёт запись на хаб: ревизия сейчас сменится. */
+  get saving(): boolean {
+    return this.#saving;
+  }
+
   /** Выбирает копию по ревизиям: без оффлайн-правок побеждает сервер, даже пустой. */
   async start(server: DraftRecord | null): Promise<{
     id: string;
@@ -145,6 +161,7 @@ export class DraftSync {
       this.#savedAttachments = server?.attachment_ids ?? [];
       this.#lastEditAt = this.#options.now();
       this.#applyLocal(localText, localIds, base);
+      this.#hydrated = true;
       return attachments;
     }
 
@@ -167,6 +184,7 @@ export class DraftSync {
             attachments,
           });
         }
+        this.#hydrated = true;
         return attachments;
       }
     }
@@ -191,6 +209,7 @@ export class DraftSync {
       unsynced: false,
       attachments: restored,
     });
+    this.#hydrated = true;
     return restored;
   }
 
