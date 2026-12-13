@@ -90,10 +90,17 @@
       cancelTimer();
       const parsed = tryDilDocument(text, true);
       doc = parsed;
-      // Финал без карточек: локальное состояние прежней формы отзывается сразу,
-      // а не ждёт, пока тот же источник вернётся.
-      if (session && (!parsed || !parsed.parts.some((part) => part.kind === 'card'))) {
-        untrack(() => session.revokeBlock(block.id));
+      // Финал: удержанное состояние сверяется с текущим разбором блока сразу —
+      // исчезнувшие и переехавшие карточки своих правок и предпросмотров не сохраняют.
+      if (session) {
+        const current = new Set(
+          parsed
+            ? parsed.parts
+                .filter((part) => part.kind === 'card')
+                .map((part) => session.keyFor(block.id, part.start, parsed.source.slice(part.start, part.end)))
+            : []
+        );
+        untrack(() => session.reconcileBlock(block.id, current));
       }
       lastParseAt = Date.now();
       prevText = text;

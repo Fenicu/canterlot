@@ -117,6 +117,8 @@
             <button type="button" class="dil-append" data-dil="append" onclick={appendToDraft}>
               В черновик
             </button>
+          {:else if preview.stale}
+            <p class="dil-append-note" data-dil="preview-stale">Черновик изменился после предпросмотра: покажите его заново, чтобы добавить</p>
           {:else}
             <p class="dil-append-note">Добавление в черновик сейчас недоступно: текст можно скопировать вручную</p>
           {/if}

@@ -95,8 +95,9 @@ export class ComposerModel {
   #attachmentsInFlight = 0;
   #draftAttachmentIds: string[] = [];
   #reconcileToken = 0;
-  /** Поколение адресата для штампа DIL: растёт на каждой правке, штамп не воскресает. */
-  #dilGeneration = 0;
+  /** Поколение адресата для штампа DIL: растёт на каждой правке, штамп не воскресает.
+   * Реактивно: карточка, прочитавшая его, сразу видит устаревание предпросмотра. */
+  dilGeneration = $state(0);
   /** Исходник каждой правимой картинки лотка: менеджер загрузок отпускает файл после загрузки. */
   #editable = new SvelteMap<string, File>();
 
@@ -109,7 +110,7 @@ export class ComposerModel {
         current: () => this.text,
         currentAttachments: () => this.#draftAttachmentIds,
         apply: (text, attachmentIds) => {
-          this.#dilGeneration += 1;
+          this.dilGeneration += 1;
           this.text = text;
           this.#draftAttachmentIds = [...attachmentIds];
           this.draftApplied += 1;
@@ -163,7 +164,7 @@ export class ComposerModel {
   }
 
   typed(): void {
-    this.#dilGeneration += 1;
+    this.dilGeneration += 1;
     this.#draft?.typed();
   }
 
@@ -179,7 +180,7 @@ export class ComposerModel {
     if (this.sending || this.#attachmentsInFlight > 0) return null;
     if (this.deps.chat.rewinding || this.deps.chat.deleted) return null;
     return JSON.stringify({
-      generation: this.#dilGeneration,
+      generation: this.dilGeneration,
       revision: draft.revision,
       text: this.text,
       attachments: this.#readyAttachmentIds()
