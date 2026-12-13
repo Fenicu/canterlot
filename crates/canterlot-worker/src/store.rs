@@ -10,7 +10,8 @@ use canterlot_journal::{
 use canterlot_proto::limits::{self, LimitError, MAX_MESSAGE_BYTES};
 use canterlot_proto::worker::ipc::OwnershipPhase;
 use canterlot_proto::worker::v1::{
-    Command, CommandRejected, CommandStored, JournalCursor, JournalRecord, RecordBody, record_body,
+    Command, CommandRejected, CommandStored, JournalCursor, JournalRecord, RecordBody, command,
+    record_body,
 };
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -558,6 +559,13 @@ impl WorkerStore {
         let redelivered = previous.is_some();
         let reason = if previous.is_some_and(|entry| entry.transmitted) {
             Some("already_transmitted")
+        } else if matches!(
+            cmd.kind,
+            Some(command::Kind::GuardedStart(_) | command::Kind::GuardedInput(_))
+        ) {
+            // Защищённые команды пока не поддерживаются: отклоняются ровно как
+            // неподдержанные, до inbox и независимо от привязки внутри.
+            Some("unsupported_command")
         } else if limits::check_deliver_input(cmd).is_err() {
             Some("resource_limit")
         } else if cmd.kind.is_none() {

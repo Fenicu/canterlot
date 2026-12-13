@@ -1297,6 +1297,9 @@ impl Supervisor {
             down::Msg::ShareResult(result) => self.on_share_result(result).await?,
             down::Msg::DeliverDecision(decision) => self.on_decision(decision).await?,
             down::Msg::AgentCallResult(result) => self.on_agent_call_result(result).await,
+            // Защищённые конверты пока не поддерживаются: без запуска,
+            // передачи, подтверждения и распаковки в прежние сообщения.
+            down::Msg::GuardedStart(_) | down::Msg::GuardedInput(_) => {}
         }
         Ok(())
     }
@@ -8155,6 +8158,5 @@ mod tests {
             matches!(reply, Some(up::Msg::DeliverAck(ack)) if ack.result == "invalid"),
             "{reply:?}"
         );
-        let _ = guarded_start;
     }
 }

@@ -1450,6 +1450,11 @@ pub(super) async fn answer_without_execution(
             };
             goal_rejected(shared, command, reason).await
         }
+        // Защищённые команды пока не поддерживаются: прямой ответ без
+        // исполнения, а не молчаливое погашение общим путём ниже.
+        Some(Kind::GuardedStart(_)) | Some(Kind::GuardedInput(_)) => {
+            reject_invalid(shared, command).await
+        }
         _ => shared.cj(vec![], terminal_self(command)).await,
     }
 }
@@ -2833,7 +2838,14 @@ impl Actor {
             && !self.finished
             && !matches!(
                 command.kind,
-                Some(Kind::CancelInput(_) | Kind::WithdrawInput(_) | Kind::StopExecution(_))
+                Some(
+                    Kind::CancelInput(_)
+                        | Kind::WithdrawInput(_)
+                        | Kind::StopExecution(_)
+                        // Защищённые команды не ждут связи: они отклоняются ниже.
+                        | Kind::GuardedStart(_)
+                        | Kind::GuardedInput(_)
+                )
             )
         {
             self.waiting.push_back(command);
@@ -3044,6 +3056,11 @@ impl Actor {
                     self.waiting.push_back(command);
                 }
                 Ok(())
+            }
+            // Защищённые команды пока не поддерживаются: отказ без запуска,
+            // передачи или молчаливого успеха.
+            Some(Kind::GuardedStart(_)) | Some(Kind::GuardedInput(_)) => {
+                reject_invalid(&self.shared, &command).await
             }
             None => Ok(()),
         }
@@ -5071,6 +5088,7 @@ mod tests {
                     .contains_key(&execution),
                 "no actor is created for a guarded command"
             );
+            let command_id = command.command_id.clone();
             let (rejected, last_seq) = thread
                 .client()
                 .call(move |slot| {
@@ -5079,7 +5097,7 @@ mod tests {
                         matches!(
                             record.body.as_ref().and_then(|b| b.body.as_ref()),
                             Some(Body::CommandRejected(fact))
-                                if fact.command_id == command.command_id
+                                if fact.command_id == command_id
                                     && fact.dispatch_attempt == 1
                                     && fact.reason == "unsupported_command"
                         )
