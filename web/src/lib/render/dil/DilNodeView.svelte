@@ -296,6 +296,7 @@
         {viewBox}
         role="img"
         aria-label="Схема"
+        preserveAspectRatio="xMidYMid meet"
         style:--dil-svg-max={svgMaxWidth(element)}
       >
         {#each element.children as child, index (index)}
@@ -681,6 +682,7 @@
     width: 100%;
     max-width: var(--dil-svg-max, 100%);
     height: auto;
+    max-height: var(--preview-height);
     overflow: hidden;
     color: var(--text);
   }

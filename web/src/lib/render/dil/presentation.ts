@@ -65,7 +65,8 @@ export function spacing(value: number | undefined, max = 16): string {
 
 /** Глубокие вложения не должны съедать ширину телефона отступами. */
 export function padding(value: number | undefined, depth: number): string {
-  const cap = depth <= 1 ? 16 : depth <= 3 ? 8 : 4;
+  // Сумма отступов по всем уровням не выше 28 px на сторону: 16 + 8 + 4.
+  const cap = depth <= 0 ? 4 : depth === 1 ? 2 : depth === 2 ? 1 : 0;
   return spacing(value, cap);
 }
 
@@ -119,8 +120,13 @@ const BACKGROUNDS: Readonly<Record<string, string>> = {
   none: ''
 };
 
+function ownValue<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
 export function backgroundClass(value: string | undefined): string {
-  return value ? (BACKGROUNDS[value] ?? '') : '';
+  if (!value) return '';
+  return ownValue(BACKGROUNDS, value) ?? '';
 }
 
 const RADII: Readonly<Record<string, string>> = {
@@ -132,7 +138,8 @@ const RADII: Readonly<Record<string, string>> = {
 };
 
 export function radiusClass(value: string | undefined): string {
-  return value ? (RADII[value] ?? '') : '';
+  if (!value) return '';
+  return ownValue(RADII, value) ?? '';
 }
 
 export function badgeVariant(value: string | undefined): 'solid' | 'soft' | 'outline' | 'ghost' {
@@ -265,7 +272,7 @@ export interface DilIcon {
 
 export function iconByName(name: string | undefined): DilIcon | null {
   if (!name) return null;
-  const entry = ICON_ALLOWLIST[name];
+  const entry = ownValue(ICON_ALLOWLIST, name);
   if (!entry) return null;
   if ('path' in entry) return entry;
   return { path: icons[entry.key], label: entry.label };

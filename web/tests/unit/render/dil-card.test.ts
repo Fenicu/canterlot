@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import DilCardView from '#lib/render/dil/DilCardView.svelte';
 import { parseDilDocument, type DilCard, type DilCardPart, type DilElement, type DilNode, type DilTag } from '../../../src/lib/render/dil';
+import { backgroundClass, iconByName, padding, radiusClass } from '../../../src/lib/render/dil/presentation';
 
 type Mounted = ReturnType<typeof mount>;
 
@@ -107,6 +108,7 @@ describe('DIL card presentation', () => {
     expect(grid.style.getPropertyValue('--dil-cols')).toBe('2');
     expect(item.style.getPropertyValue('--dil-span')).toBe('2');
     expect(svg.getAttribute('viewBox')).toBe('0 0 300 18');
+    expect(svg.getAttribute('preserveAspectRatio')).toBe('xMidYMid meet');
     expect(rect.getAttribute('width')).toBe('300');
     expect(rect.getAttribute('height')).toBe('18');
     expect(rect.getAttribute('rx')).toBe('6');
@@ -114,8 +116,40 @@ describe('DIL card presentation', () => {
     expect(rect.getAttribute('style')).toBeNull();
   });
 
-  test('marks_numeric_badges_for_tabular_digits', () => {
-    const container = show(cardOf('<box><badge color="success">10 мин 29 с</badge><badge>Статус</badge></box>'));
+  test('caps_padding_by_depth_and_keeps_root_spacing', () => {
+    expect(padding(3, 0)).toBe('3');
+    expect(padding(16, 0)).toBe('4');
+    expect(padding(16, 1)).toBe('2');
+    expect(padding(16, 2)).toBe('1');
+    expect(padding(16, 3)).toBe('0');
+    expect(padding(64, 23)).toBe('0');
+  });
+
+  test('uses_own_properties_for_presentation_maps', () => {
+    expect(iconByName('constructor')).toBeNull();
+    expect(iconByName('toString')).toBeNull();
+    expect(backgroundClass('constructor')).toBe('');
+    expect(radiusClass('constructor')).toBe('');
+  });
+
+  test('clamps_grid_span_to_the_actual_columns', () => {
+    const container = show(cardOf([
+      '<box>',
+      '  <grid columns={1}><grid-item span={12}><text>Одна колонка</text></grid-item></grid>',
+      '  <grid columns={12}><grid-item span={12}><text>Двенадцать колонок</text></grid-item></grid>',
+      '</box>'
+    ].join('\n')));
+    const items = container.querySelectorAll<HTMLElement>('[data-dil="grid-item"]');
+
+    expect(items[0]!.style.getPropertyValue('--dil-span')).toBe('1');
+    expect(items[0]!.style.getPropertyValue('--dil-span-narrow')).toBe('1');
+    expect(items[0]!.style.getPropertyValue('--dil-span-tight')).toBe('1');
+    expect(items[1]!.style.getPropertyValue('--dil-span')).toBe('12');
+    expect(items[1]!.style.getPropertyValue('--dil-span-narrow')).toBe('2');
+    expect(items[1]!.style.getPropertyValue('--dil-span-tight')).toBe('1');
+  });
+
+  test('marks_numeric_badges_for_tabular_digits', () => {    const container = show(cardOf('<box><badge color="success">10 мин 29 с</badge><badge>Статус</badge></box>'));
     const badges = container.querySelectorAll<HTMLElement>('[data-dil="badge"]');
 
     expect(badges[0]!.dataset.numeric).toBe('true');
@@ -228,15 +262,18 @@ describe('DIL card presentation', () => {
   });
 
   test('renders_known_icons_and_an_accessible_fallback_for_unknown_names', () => {
-    const container = show(cardOf('<box><icon name="arrow-down"/><icon name="no-such-icon"/></box>'));
+    const container = show(cardOf('<box><icon name="arrow-down"/><icon name="no-such-icon"/><icon name="constructor"/></box>'));
     const svgs = container.querySelectorAll('svg[role="img"]');
 
     expect(svgs).toHaveLength(1);
     expect(svgs[0]!.getAttribute('aria-label')).toBe('Стрелка вниз');
     expect(svgs[0]!.querySelector('path')?.getAttribute('d')).toContain('M6 9l6 6 6-6');
-    const fallback = container.querySelector<HTMLElement>('[data-dil="icon-fallback"]')!;
-    expect(fallback.getAttribute('role')).toBe('img');
-    expect(fallback.getAttribute('aria-label')).toBe('Значок недоступен');
+    const fallbacks = container.querySelectorAll<HTMLElement>('[data-dil="icon-fallback"]');
+    expect(fallbacks).toHaveLength(2);
+    for (const fallback of fallbacks) {
+      expect(fallback.getAttribute('role')).toBe('img');
+      expect(fallback.getAttribute('aria-label')).toBe('Значок недоступен');
+    }
   });
 
   test('gives_every_allowed_ast_element_a_presentation', () => {
