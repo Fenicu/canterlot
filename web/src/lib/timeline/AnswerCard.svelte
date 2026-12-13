@@ -136,13 +136,16 @@
       {@const nested = scriptCalls(block, links)}
       {#if scriptRunWithCalls(block)}
         <!-- Скрипт Pi с вызовами: действия стоят как обычные строки ленты, без обёртки скрипта.
-             Сам скрипт возвращается только на свою ошибку — и после действий, не вместо них. -->
-        {#each nested as entry (entry.key)}
-          {@render itemRow({ kind: 'entry', key: entry.key, entry })}
-        {/each}
-        {#if toolError(block, links.result(block.id))}
-          <ToolCard {block} result={links.result(block.id)} background={links.background(block.id)} {working} {now} {load} {links} {folds} {conversationId} open={folds.isOpen(block.id)} onToggle={() => folds.toggle(block.id)} />
-        {/if}
+             Сам скрипт возвращается только на свою ошибку — и после действий, не вместо них.
+             Стопка держит зазор строк карточки: без него соседние плашки слипались. -->
+        <div class="script-rows">
+          {#each nested as entry (entry.key)}
+            {@render itemRow({ kind: 'entry', key: entry.key, entry })}
+          {/each}
+          {#if toolError(block, links.result(block.id))}
+            <ToolCard {block} result={links.result(block.id)} background={links.background(block.id)} {working} {now} {load} {links} {folds} {conversationId} open={folds.isOpen(block.id)} onToggle={() => folds.toggle(block.id)} />
+          {/if}
+        </div>
       {:else}
         <ToolCard {block} result={links.result(block.id)} background={links.background(block.id)} {working} {now} {load} {links} {folds} {conversationId} open={folds.isOpen(block.id)} onToggle={() => folds.toggle(block.id)} />
         {#if nested.length > 0}
@@ -242,6 +245,8 @@
   .hint { display: block; max-width: 100%; margin-top: var(--s0); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .footer-actions { display: flex; align-items: center; gap: var(--s1); }
   .entry { min-width: 0; }
+  /* Строки, расплющенные из скрипта Pi: тот же зазор, что у строк карточки, без своей плашки. */
+  .script-rows { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
   /* Вызовы скрипта: обычные карточки с отступом, чтобы было видно, где скрипт кончился. */
   .nested { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; margin-top: var(--s2); padding-left: var(--s4); }
   .entry:has(> :global(.text)) { margin-block: var(--s2); }
@@ -253,6 +258,7 @@
      Абзацы держат свои поля, чтобы не слипаться со строками, подпись ниже цели касания. */
   @media (hover: hover) and (pointer: fine) {
     .card { gap: var(--s0); }
+    .script-rows { gap: var(--s0); }
     .nested { gap: var(--s0); margin-top: var(--s0); }
     .entry:has(> :global(.text)) { margin-block: var(--s3); }
     .byline { min-height: var(--row-footer); margin-top: var(--s0); }

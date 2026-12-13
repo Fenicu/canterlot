@@ -270,7 +270,7 @@ fn required_str<'a>(
 /// символов, обратных слэшей, пустых сегментов, `.`/`..` и завершающего
 /// слэша (кроме корня). Нормализация `Path` здесь не применяется: она
 /// скрывает псевдонимы вида `/./`.
-fn clean_absolute(text: &str) -> bool {
+pub(crate) fn clean_absolute(text: &str) -> bool {
     if !text.starts_with('/') || text.contains('\\') || text.chars().any(char::is_control) {
         return false;
     }

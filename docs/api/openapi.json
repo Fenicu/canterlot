@@ -15541,6 +15541,74 @@
         }
       }
     },
+    "/api/v1/model-usage": {
+      "get": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "get__api_v1_model_usage",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Начало диапазона включительно, RFC 3339, граница минуты в UTC; только вместе с `to`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Конец диапазона исключительно, RFC 3339, граница минуты в UTC; только вместе с `from`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Расход токенов владельца по моделям за период; без параметров — за всё время",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelUsageReport"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/openapi.json": {
       "get": {
         "tags": [
@@ -27002,6 +27070,53 @@
           "today": {
             "$ref": "#/components/schemas/SpeedStats",
             "description": "Последний день диапазона в часовом поясе запроса."
+          }
+        }
+      },
+      "ModelUsageReport": {
+        "type": "object",
+        "required": [
+          "models",
+          "has_undated_usage"
+        ],
+        "properties": {
+          "has_undated_usage": {
+            "type": "boolean",
+            "description": "У владельца есть недатированный расход из старых свёрток — независимо\nот выбранного диапазона; сам он входит только в итог без диапазона."
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelUsageRow"
+            }
+          }
+        }
+      },
+      "ModelUsageRow": {
+        "type": "object",
+        "description": "Строка модели: счётчики — точные неотрицательные целые десятичными строками,\nчтобы не терять точность за пределами `Number.MAX_SAFE_INTEGER` у клиента.",
+        "required": [
+          "model",
+          "input_tokens",
+          "output_tokens",
+          "cache_read_tokens",
+          "cache_write_tokens"
+        ],
+        "properties": {
+          "cache_read_tokens": {
+            "type": "string"
+          },
+          "cache_write_tokens": {
+            "type": "string"
+          },
+          "input_tokens": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "output_tokens": {
+            "type": "string"
           }
         }
       },

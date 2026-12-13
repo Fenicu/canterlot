@@ -34,6 +34,7 @@
   let report = $state<ModelUsageReport | null>(null);
   let loading = $state(true);
   let failed = $state(false);
+  let summaryExactOpen = $state(false);
   // Set, а не объект: имена моделей «constructor» и «__proto__» не должны читаться как открытые.
   const expanded = new SvelteSet<string>();
 
@@ -42,6 +43,13 @@
   let controller: AbortController | null = null;
 
   const view = $derived(report ? buildUsageView(report, { withCache, sort }) : null);
+  // Сводка округлена в компактную запись — точные итоги показываются раскрытием, не только для читалки.
+  const summaryRounded = $derived(
+    view !== null &&
+      (view.summary.input !== view.exactTotals.input ||
+        view.summary.output !== view.exactTotals.output ||
+        view.summary.total !== view.exactTotals.total),
+  );
 
   async function load(): Promise<void> {
     generation += 1;
@@ -51,6 +59,7 @@
     loading = true;
     failed = false;
     report = null;
+    summaryExactOpen = false;
     expanded.clear();
     try {
       const range = periodRange(period, now());
@@ -133,6 +142,26 @@
             <span class="sum-value val-out" aria-hidden="true">{view.summary.output}</span>
             <span class="sr-only">Выход, точно: {view.exactTotals.output} токенов.</span>
           </div>
+          {#if summaryRounded}
+            <button
+              type="button"
+              class="summary-exact-toggle"
+              data-summary-exact-toggle
+              aria-expanded={summaryExactOpen}
+              aria-controls="model-usage-summary-exact"
+              onclick={() => (summaryExactOpen = !summaryExactOpen)}
+            >
+              Точные значения
+              <span class="summary-exact-chev" class:open={summaryExactOpen} aria-hidden="true"><Icon name="down" /></span>
+            </button>
+            {#if summaryExactOpen}
+              <dl class="summary-exact" id="model-usage-summary-exact" data-summary-exact>
+                <div><dt>Вход{withCache ? ' (с кэшем)' : ''}</dt><dd>{view.exactTotals.input}</dd></div>
+                <div><dt>Выход</dt><dd>{view.exactTotals.output}</dd></div>
+                <div><dt>Всего</dt><dd>{view.exactTotals.total}</dd></div>
+              </dl>
+            {/if}
+          {/if}
         </section>
 
         <div class="controls-row">
@@ -265,6 +294,15 @@
   .sum-value { font-size: clamp(var(--fs-meta), 4.8cqw, var(--fs-heading)); font-weight: var(--weight-semibold); line-height: var(--lh-tight); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
   .val-in { grid-area: valin; }
   .val-out { grid-area: valout; }
+
+  .summary-exact-toggle { display: inline-flex; align-items: center; gap: var(--s2); min-height: var(--target); margin-block-start: var(--s2); padding: var(--s2) var(--s4); border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--accent-link); font-size: var(--fs-meta); font-weight: var(--weight-medium); white-space: nowrap; cursor: pointer; }
+  .summary-exact-toggle:hover { background: var(--hover); }
+  .summary-exact-toggle:focus-visible { outline: var(--focus-width) solid var(--accent); }
+  .summary-exact-chev { display: inline-flex; color: var(--muted); }
+  .summary-exact-chev.open { transform: rotate(180deg); }
+  .summary-exact { margin: var(--s2) 0 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--s4) var(--s8); }
+  .summary-exact dt { color: var(--muted); font-size: var(--fs-sm); }
+  .summary-exact dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: break-word; }
 
   .controls-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2) var(--s8); padding-block: var(--s4); }
   .sort-wrap { position: relative; display: inline-flex; min-width: 0; }

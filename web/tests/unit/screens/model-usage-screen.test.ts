@@ -127,6 +127,38 @@ describe("screens/model-usage screen", () => {
     expect(detail?.textContent).toContain("claude/claude-opus-4-5");
   });
 
+  it("discloses_exact_summary_totals_only_when_the_summary_is_rounded", async () => {
+    const huge: ModelUsageReport = {
+      has_undated_usage: false,
+      models: [
+        { model: "x/big", input_tokens: "251166132", output_tokens: "69139609", cache_read_tokens: "0", cache_write_tokens: "0" },
+      ],
+    };
+    const target = await show(async () => huge);
+    await vi.waitFor(() => expect(target.textContent).toContain("251,2 млн"));
+    const toggle = target.querySelector<HTMLButtonElement>("[data-summary-exact-toggle]")!;
+    expect(toggle).toBeTruthy();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(target.querySelector("[data-summary-exact]")).toBeNull();
+    // Нажатие (и Enter на кнопке) раскрывает точные итоги выбранного режима.
+    toggle.click();
+    flushSync();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const detail = target.querySelector("[data-summary-exact]")!;
+    expect(detail.textContent).toContain("251 166 132");
+    expect(detail.textContent).toContain("69 139 609");
+    expect(detail.textContent).toContain("320 305 741");
+    toggle.click();
+    flushSync();
+    expect(target.querySelector("[data-summary-exact]")).toBeNull();
+  });
+
+  it("has_no_exact_summary_disclosure_when_totals_are_already_exact", async () => {
+    const target = await show(async () => REPORT);
+    await vi.waitFor(() => expect(target.textContent).toContain("495"));
+    expect(target.querySelector("[data-summary-exact-toggle]")).toBeNull();
+  });
+
   it("does_not_let_a_stale_request_overwrite_a_newer_period", async () => {
     const first = deferred<ModelUsageReport>();
     const second = deferred<ModelUsageReport>();

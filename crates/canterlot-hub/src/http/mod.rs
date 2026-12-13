@@ -58,6 +58,7 @@ pub mod media;
 pub mod memory;
 pub mod message_snippets;
 pub mod model_benchmarks;
+pub mod model_usage;
 pub mod nudge;
 pub mod openapi;
 pub mod opencode_catalog;
@@ -317,6 +318,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(dictation::routes())
         .merge(machines::routes())
         .merge(model_benchmarks::routes())
+        .merge(model_usage::routes())
         .merge(enroll::routes())
         .merge(jobs::routes())
         .merge(cloud::routes())
