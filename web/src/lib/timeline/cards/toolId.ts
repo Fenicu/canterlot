@@ -119,20 +119,37 @@ const BUILTIN: Record<string, string> = {
 };
 
 function canterlot(tool: string): string | null {
+  // Только собственные ключи: имя от внешнего MCP не должно читать прототип объекта.
+  if (!Object.hasOwn(CANTERLOT_TOOLS, tool)) return null;
   const name = CANTERLOT_TOOLS[tool];
   return name ? `canterlot.${name}` : null;
 }
+
+/**
+ * Суффикс сервера в плагинной форме, когда сам сервер многосегментный: доказанные
+ * семейства `meeting[-_]pipeline` и `agent[-_]f` с возможной меткой. Произвольный
+ * суффикс не угадываем: для него остаётся прежний последний сегмент.
+ */
+const PLUGIN_KNOWN_SUFFIX = /^.+_(meeting[-_]pipeline|agent[-_]f(?:[-_][a-z0-9_-]+)?)$/i;
 
 /** Сервер и инструмент из имени MCP любого харнесса; `null`, если это не MCP. */
 function mcpParts(raw: string): { server: string; tool: string } | null {
   const claude = /^mcp__(.+?)__(.+)$/.exec(raw);
   if (claude) {
     const server = claude[1] ?? '';
-    // Плагин Claude Code называет сервер `plugin_<плагин>_<сервер>`.
-    const plugin = /^plugin_(.+)_([^_]+)$/.exec(server);
-    return { server: plugin?.[2] ?? server, tool: claude[2] ?? '' };
+    if (server.startsWith('plugin_')) {
+      const rest = server.slice('plugin_'.length);
+      const known = PLUGIN_KNOWN_SUFFIX.exec(rest);
+      if (known?.[1]) return { server: known[1], tool: claude[2] ?? '' };
+      // Плагин Claude Code называет сервер `plugin_<плагин>_<сервер>`.
+      const plugin = /^plugin_(.+)_([^_]+)$/.exec(server);
+      return { server: plugin?.[2] ?? server, tool: claude[2] ?? '' };
+    }
+    return { server, tool: claude[2] ?? '' };
   }
-  const codex = /^([a-z0-9-]+)\.(.+)$/i.exec(raw);
+  // Codex пишет сервер как есть, включая подчёркивания (`agent_f_blue7.click`);
+  // карточку такой сервер получит только через `fromServer`, чужие остаются общими.
+  const codex = /^([a-z0-9_-]+)\.(.+)$/i.exec(raw);
   if (codex) return { server: codex[1] ?? '', tool: codex[2] ?? '' };
   return null;
 }
@@ -207,7 +224,8 @@ export function toolId(toolName: string | null | undefined): string {
     const known = fromServer(server, raw.slice(server.length + 1));
     if (known) return known;
   }
-  const builtin = BUILTIN[raw.toLowerCase()];
+  const builtinKey = raw.toLowerCase();
+  const builtin = Object.hasOwn(BUILTIN, builtinKey) ? BUILTIN[builtinKey] : undefined;
   if (builtin) return builtin;
   return `other.${raw}`;
 }

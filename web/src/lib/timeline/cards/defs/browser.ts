@@ -179,15 +179,92 @@ function baseName(path: string): string {
 }
 
 function fileNames(value: Json | undefined): string[] {
-  if (typeof value === 'string') return value ? [baseName(value)] : [];
+  // В строку идут только имена файлов: каталоги из пути целиком не показываем.
+  const nameOf = (path: string): string[] => {
+    const name = baseName(path.trim());
+    return name ? [name] : [];
+  };
+  if (typeof value === 'string') return nameOf(value);
   return list(value).flatMap((item) => {
-    if (typeof item === 'string') return [baseName(item)];
+    if (typeof item === 'string') return nameOf(item);
     if (isObject(item)) {
       const path = str(item.path) || str(item.name);
-      return path ? [baseName(path)] : [];
+      return path ? nameOf(path) : [];
     }
     return [];
   });
+}
+
+/** Выбор `select_option` из массива схемы: строки и числа как есть, объекты не читаем. */
+function choiceNames(value: Json | undefined): string {
+  const items = Array.isArray(value) ? value : typeof value === 'string' || typeof value === 'number' ? [value] : [];
+  return items
+    .flatMap((item) => {
+      if (typeof item === 'string') return item.trim() ? [item.trim()] : [];
+      if (typeof item === 'number' && Number.isFinite(item)) return [String(item)];
+      return [];
+    })
+    .join(', ');
+}
+
+/** Вкладка из входа: схема отдаёт её числом, прежняя строковая форма ещё валидна в показе. */
+function tabName(value: Json | undefined): string {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return str(value).trim();
+}
+
+/** Имена клавиш и модификаторов, которые строка `press_key` вправе назвать по имени. */
+const KEY_NAMES = new Set([
+  'control', 'ctrl', 'alt', 'shift', 'meta', 'cmd', 'command', 'option', 'super', 'win',
+  'enter', 'escape', 'esc', 'tab', 'backspace', 'delete', 'del', 'insert', 'home', 'end',
+  'pageup', 'pagedown', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'up', 'down', 'left', 'right',
+  'space', 'spacebar'
+]);
+
+function keyPart(part: string): boolean {
+  if (!part || part.length > 24 || /[\u0000-\u001f\u007f]/.test(part)) return false;
+  if (part.length === 1) {
+    const code = part.charCodeAt(0);
+    return code >= 33 && code <= 126;
+  }
+  const lower = part.toLowerCase();
+  if (KEY_NAMES.has(lower)) return true;
+  const fn = /^f(\d{1,2})$/.exec(lower);
+  return fn !== null && Number(fn[1]) >= 1 && Number(fn[1]) <= 24;
+}
+
+/** Одна клавиша или аккорд через `+`; пустая часть от ведущего/хвостового `+` не проходит. */
+function keyToken(token: string): boolean {
+  return token.length > 0 && token.length <= 40 && token.split('+').every(keyPart);
+}
+
+/**
+ * Последовательность клавиш из строки схемы: аккорды через пробел.
+ * Произвольный текст и управляющие символы сюда не проходят — строка останется общей.
+ */
+function keySequence(value: Json | undefined): string {
+  if (typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value)) return '';
+  const clean = value.trim().replace(/ +/g, ' ');
+  if (!clean || clean.length > 240) return '';
+  const tokens = clean.split(' ');
+  if (tokens.length > 32) return '';
+  return tokens.every(keyToken) ? tokens.join(' ') : '';
+}
+
+/** Прежняя форма `press_key`: массив имён клавиш одного аккорда. */
+function keyList(value: Json | undefined): string {
+  return list(value)
+    .flatMap((item) => {
+      if (typeof item !== 'string') return [];
+      const clean = item.trim();
+      return keyToken(clean) ? [clean] : [];
+    })
+    .join(' + ');
+}
+
+/** Клавиши вызова: прежний `key`, затем строка `keys`, затем массив `keys`. */
+function pressKeys(input: CardCall['input']): string {
+  return keySequence(input.key) || keySequence(input.keys) || keyList(input.keys);
 }
 
 function query(input: CardCall['input']): string {
@@ -269,7 +346,11 @@ export const browser: CardLogic<BrowserData> = {
     const domain = domainOf(url);
     const title = parsed.tab?.title ?? '';
     const fallbackName = str(input.selector) || str(input.ref);
-    const files = fileNames(input.files);
+    // Схема `upload_file` называет поле `paths`; прежняя форма `files` остаётся запасной.
+    const fromPaths = fileNames(input.paths);
+    const files = fromPaths.length > 0 ? fromPaths : fileNames(input.files);
+    const selectChoice = op === 'select_option' ? choiceNames(input.labels) || choiceNames(input.values) : '';
+    const focusTab = op === 'focus_tab' ? tabName(input.tab) : '';
     const error = agentError(parsed.result);
     return {
       op,
@@ -278,8 +359,8 @@ export const browser: CardLogic<BrowserData> = {
       action: str(input.action),
       name: clickedName(parsed.result) || draggedName(parsed.result) || typedField(parsed.result) || fallbackName,
       typed: clip(str(input.text), 120),
-      keys: str(input.key) || list(input.keys).filter((key): key is string => typeof key === 'string').join(' + '),
-      value: str(input.value) || str(input.label) || str(input.option) || files[0] || query(input) || str(input.title) || str(input.name),
+      keys: pressKeys(input),
+      value: selectChoice || focusTab || str(input.value) || str(input.label) || str(input.option) || files[0] || query(input) || str(input.title) || str(input.name),
       files,
       code: str(input.code),
       effects: parsed.effects.map(shortenEffect).filter(Boolean),
@@ -334,7 +415,7 @@ function plainSummary(call: CardCall, data: BrowserData): string {
     case 'select_option':
       return `${verb(call, 'Выбирает', 'Выбрала', 'Выбор')}${data.value ? ` «${clip(data.value, 40)}»` : ' вариант'}`;
     case 'upload_file':
-      if (data.files.length > 1) return `Загрузила файлы: ${data.files.map((name) => clip(name, 30)).join(', ')}`;
+      if (data.files.length > 1) return `${verb(call, 'Загружает файлы', 'Загрузила файлы', 'Загрузка файлов')}: ${data.files.map((name) => clip(name, 30)).join(', ')}`;
       return `${verb(call, 'Загружает файл', 'Загрузила файл', 'Загрузка файла')}${data.files[0] ? ` «${clip(data.files[0], 40)}»` : ''}`;
     case 'drag':
       return `${verb(call, 'Перетаскивает', 'Перетащила', 'Перетаскивание')}${data.name ? ` «${clip(data.name, 60)}»` : ' элемент'}`;

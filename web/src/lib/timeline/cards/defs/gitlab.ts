@@ -53,13 +53,17 @@ const MR_STATE: Record<string, { word: string; tone: Tone }> = {
 
 function stateWord(value: Json | undefined): { word: string; tone: Tone } {
   const raw = str(value).trim();
-  const status = ciStatus(STATUS[raw.toLowerCase()] ?? raw);
-  return { word: CI_WORD[status].word || raw, tone: CI_WORD[status].tone };
+  const lower = raw.toLowerCase();
+  // Только собственные ключи: статус от внешнего ответа не должен читать прототип.
+  const mapped = Object.hasOwn(STATUS, lower) ? STATUS[lower] : raw;
+  const status = ciStatus(mapped);
+  const known = typeof status === 'string' && Object.hasOwn(CI_WORD, status) ? CI_WORD[status] : undefined;
+  return { word: known?.word || raw, tone: known?.tone ?? 'muted' };
 }
 
 function mrWord(value: Json | undefined): { word: string; tone: Tone } {
   const raw = str(value).trim().toLowerCase();
-  return MR_STATE[raw] ?? { word: raw, tone: 'muted' };
+  return (Object.hasOwn(MR_STATE, raw) ? MR_STATE[raw] : undefined) ?? { word: raw, tone: 'muted' };
 }
 
 /** Адрес страницы GitLab: только http(s), всё остальное остаётся текстом строки. */
@@ -250,7 +254,20 @@ const ROW: Record<GitlabKind, (row: JsonObject) => GitlabRow> = {
   other: projectRow
 };
 
-function projectOf(input: JsonObject, row: JsonObject | null): string {
+/**
+ * Операции, где поле `id` — это проект. У `get_pipeline`/`get_job` по схеме `id` — строка
+ * проекта, а рядом лежит числовой id сущности: пространства имён независимы, поэтому
+ * совпадение значений — не повод отказываться от проекта. Без id сущности или при
+ * числовом `id` у этих операций проект не угадываем; у остальных операций `id` —
+ * пользователь или сама сущность.
+ */
+const PROJECT_ID_OPS = new Set(['list_pipelines', 'list_branches', 'list_pipeline_schedules', 'fork_repository']);
+
+function hasEntityId(value: Json | undefined): boolean {
+  return (typeof value === 'number' && Number.isFinite(value)) || (typeof value === 'string' && value.trim() !== '');
+}
+
+function projectOf(input: JsonObject, row: JsonObject | null, op: string): string {
   const named =
     scalar(input.project) ||
     scalar(input.project_path) ||
@@ -259,6 +276,10 @@ function projectOf(input: JsonObject, row: JsonObject | null): string {
     scalar(input.projectId) ||
     scalar(input.group);
   if (named) return named;
+  const ownId = scalar(input.id);
+  if (ownId && PROJECT_ID_OPS.has(op)) return ownId;
+  const entity = op === 'get_pipeline' ? input.pipeline_id : op === 'get_job' ? input.job_id : undefined;
+  if (entity !== undefined && hasEntityId(entity) && typeof input.id === 'string' && input.id.trim()) return input.id.trim();
   return str(row?.path_with_namespace) || scalar(row?.project_id);
 }
 
@@ -277,7 +298,7 @@ export const gitlab: CardLogic<GitlabData> = {
     const data: GitlabData = {
       kind,
       op,
-      project: projectOf(input, null),
+      project: projectOf(input, null, op),
       query: str(input.query) || str(input.search) || str(input.search_term),
       path: str(input.file_path) || str(input.path) || str(input.page_path),
       version: '',
@@ -315,7 +336,7 @@ export const gitlab: CardLogic<GitlabData> = {
     }
     const row = ROW[kind](main);
     data.rows = [row];
-    data.project = data.project || projectOf(input, main);
+    data.project = data.project || projectOf(input, main, op);
     data.path = data.path || str(main.file_path) || str(main.path);
     data.total = 1;
     return data;
@@ -325,7 +346,7 @@ export const gitlab: CardLogic<GitlabData> = {
       const op = data.op.replace(/_/g, ' ');
       return `GitLab${data.project ? ` ${data.project}` : ''} · ${op}`;
     }
-    if (data.kind === 'version') return `GitLab · версия ${clip(data.version, 40)}`;
+    if (data.kind === 'version') return data.version ? `GitLab · версия ${clip(data.version, 40)}` : 'GitLab · версия';
     const where = data.project ? ` ${data.project}` : '';
     const rows = data.rows;
     if (data.kind === 'pipelines' || data.kind === 'jobs') {
