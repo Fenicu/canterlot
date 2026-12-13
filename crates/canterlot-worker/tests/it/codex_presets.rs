@@ -1072,7 +1072,8 @@ fn turn_with<'a>(texts: &'a [String], needle: &str) -> &'a str {
 }
 
 fn assert_block_before_owner(text: &str, block_body: &str, owner: &str) {
-    let expected = format!("{BLOCK_OPEN}\n{block_body}\n{BLOCK_CLOSE}\n\n{owner}");
+    let dil = include_str!("../../src/adapter/dil_guidance.txt").trim_end_matches('\n');
+    let expected = format!("{BLOCK_OPEN}\n{block_body}\n\n{dil}\n{BLOCK_CLOSE}\n\n{owner}");
     assert_eq!(text, expected);
 }
 
@@ -1276,21 +1277,39 @@ fn read_record(dir: &std::path::Path, thread: &str) -> Option<Value> {
 }
 
 fn write_record(dir: &std::path::Path, thread: &str, spec: &InstructionSpec) {
+    write_record_with_hint(dir, thread, spec, false);
+}
+
+fn write_record_with_hint(
+    dir: &std::path::Path,
+    thread: &str,
+    spec: &InstructionSpec,
+    dil_seen: bool,
+) {
     let path = record_path(dir, thread);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         path,
-        json!({"mode": spec.mode, "preset_id": spec.preset_id, "revision": spec.revision})
+        json!({"mode": spec.mode, "preset_id": spec.preset_id, "revision": spec.revision, "dil_seen": dil_seen})
             .to_string(),
     )
     .unwrap();
 }
 
 fn assert_record(dir: &std::path::Path, thread: &str, spec: &InstructionSpec) {
+    assert_record_with_hint(dir, thread, spec, true);
+}
+
+fn assert_record_with_hint(
+    dir: &std::path::Path,
+    thread: &str,
+    spec: &InstructionSpec,
+    dil_seen: bool,
+) {
     let record = read_record(dir, thread).unwrap_or_else(|| panic!("no record for {thread}"));
     assert_eq!(
         record,
-        json!({"mode": spec.mode, "preset_id": spec.preset_id, "revision": spec.revision})
+        json!({"mode": spec.mode, "preset_id": spec.preset_id, "revision": spec.revision, "dil_seen": dil_seen})
     );
 }
 
@@ -1356,24 +1375,32 @@ async fn resume_with_a_stale_record_carries_the_block_in_the_first_turn() {
 async fn resume_with_a_matching_record_sends_no_block() {
     let spec = preset_spec("CANARY-SAME");
     let mut h = PresetHarness::start_with(spec.clone(), Some(THREAD), |dir| {
-        write_record(dir, THREAD, &spec);
+        write_record_with_hint(dir, THREAD, &spec, true);
     })
     .await;
     assert_eq!(h.one_turn(None, "owner-words").await, "owner-words");
 }
 
 #[tokio::test]
-async fn resume_without_a_record_resends_only_a_preset() {
-    // Тред без записи (до обновления воркера): пресет повторяется, «Без инструкций» нет.
+async fn resume_without_a_record_resends_the_preset_and_the_hint() {
+    // Тред без записи (до обновления воркера): пресет повторяется, а обычным
+    // разговорам блоком один раз доезжает и подсказка DIL.
     let mut h =
         PresetHarness::start_with(preset_spec("CANARY-UNKNOWN"), Some(THREAD), |_| {}).await;
     let first = h.one_turn(None, "owner-words").await;
     assert!(first.starts_with(BLOCK_OPEN), "{first}");
     assert!(first.contains("CANARY-UNKNOWN"), "{first}");
+    assert!(first.contains("<<<CANTERLOT-DIL-GUIDANCE>>>"), "{first}");
 
     let mut h = PresetHarness::start_with(clean_spec(), Some(THREAD), |_| {}).await;
-    assert_eq!(h.one_turn(None, "owner-words").await, "owner-words");
-    assert!(read_record(h.dir.path(), THREAD).is_none());
+    let first = h.one_turn(None, "owner-words").await;
+    assert!(first.starts_with(BLOCK_OPEN), "{first}");
+    assert!(
+        first.contains("<<<CANTERLOT-DIL-GUIDANCE>>>"),
+        "clean without a record still gets the hint once: {first}"
+    );
+    assert_eq!(h.one_turn(None, "next-words").await, "next-words");
+    assert_record(h.dir.path(), THREAD, &clean_spec());
 }
 
 #[tokio::test]
@@ -1434,7 +1461,7 @@ async fn side_chat_fork_compares_with_the_parent_record_and_writes_none() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names, vec![format!("{THREAD}.json")]);
-    assert_record(h.dir.path(), THREAD, &clean_spec());
+    assert_record_with_hint(h.dir.path(), THREAD, &clean_spec(), false);
 
     // Совпадающая запись родителя: блок не нужен.
     let dir = h.close().await;

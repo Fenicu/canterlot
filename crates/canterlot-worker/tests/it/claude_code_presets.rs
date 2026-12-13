@@ -841,10 +841,15 @@ async fn later_settings_change_replaces_the_deferred_one() {
         .await
         .unwrap();
     assert_eq!(h.spawns().len(), 2);
+    let written = std::fs::read_to_string(h.dir.path().join("exec/instructions.md")).unwrap();
+    assert!(
+        written.starts_with("новый текст\n"),
+        "the latest change wins, preserved verbatim first: {written}"
+    );
     assert_eq!(
-        std::fs::read_to_string(h.dir.path().join("exec/instructions.md")).unwrap(),
-        "новый текст",
-        "the latest change wins"
+        written.matches("<<<CANTERLOT-DIL-GUIDANCE>>>").count(),
+        1,
+        "the DIL hint follows the winning preset exactly once: {written}"
     );
 }
 
