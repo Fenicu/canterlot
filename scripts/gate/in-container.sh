@@ -48,7 +48,7 @@ set -euo pipefail
 # Меняется только время модификации (touch -m), время доступа не трогается;
 # касания идут пакетами по 500 файлов, а не процессом на файл.
 refresh_tracked_mtimes() {
-    local dir=$1 root top rel full cur rest part parent base links tmp_list enum_rc=0
+    local dir=$1 root top rel full cur rest part parent base links saw_sentinel=0
     local -A dirs=()
     local -a rels=() pending=() link_pending=()
     root=$(realpath -e -- "$dir") \
@@ -61,27 +61,19 @@ refresh_tracked_mtimes() {
         || { printf 'FATAL: корень рабочей копии git не разрешить: %s\n' "$top" >&2; return 1; }
     [[ "$top" == "$root" ]] \
         || { printf 'FATAL: %s не корень рабочей копии git (корень %s)\n' "$root" "$top" >&2; return 1; }
-    # Перечисление пишется в файл с NUL-разделителями в своём /tmp контейнера:
-    # код именно этого запуска git проверяется до касания файлов, и частичный
-    # вывод упавшего git касаний не вызывает. Временный файл убирается по
-    # литеральному префиксу шаблона mktemp ещё до цикла по массиву.
-    tmp_list=$(mktemp /tmp/canterlot-freshness.XXXXXX) \
-        || { printf 'FATAL: не создать временный файл перечисления\n' >&2; return 1; }
-    git -C "$root" ls-files -z >"$tmp_list" || enum_rc=$?
-    if ((enum_rc == 0)); then
-        while IFS= read -r -d '' rel; do
+    # Код именно этого перечисления проверяется конечным маркером: после
+    # успешного git дописывается ещё один NUL, то есть пустая запись (у путей
+    # git пустых не бывает). Упавший git маркер не печатает, и частичный вывод
+    # отбрасывается до касания файлов. Файлов и уборки здесь нет вовсе.
+    while IFS= read -r -d '' rel; do
+        if [[ -z "$rel" ]]; then
+            saw_sentinel=1
+        else
             rels+=("$rel")
-        done <"$tmp_list"
-    fi
-    if [[ "$tmp_list" == /tmp/canterlot-freshness.* && -f "$tmp_list" && ! -L "$tmp_list" ]]; then
-        rm -f -- "$tmp_list" \
-            || { printf 'FATAL: не убрать временный файл перечисления\n' >&2; return 1; }
-    else
-        printf 'FATAL: временный файл перечисления небезопасен: %s\n' "$tmp_list" >&2
-        return 1
-    fi
-    ((enum_rc == 0)) \
-        || { printf 'FATAL: git ls-files в %s не работает (код %s)\n' "$root" "$enum_rc" >&2; return 1; }
+        fi
+    done < <({ git -C "$root" ls-files -z && printf '\0'; })
+    ((saw_sentinel)) \
+        || { printf 'FATAL: git ls-files в %s не завершился успешно\n' "$root" >&2; return 1; }
     ((${#rels[@]} > 0)) \
         || { printf 'FATAL: в %s нет отслеживаемых файлов\n' "$root" >&2; return 1; }
     dirs["$root"]=1
