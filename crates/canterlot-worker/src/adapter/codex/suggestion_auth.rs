@@ -22,7 +22,7 @@ const CHATGPT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const CHATGPT_BACKEND_ORIGINS: [&str; 2] = ["https://chatgpt.com", "https://gov.chatgpt.com"];
 /// Тарифы с включённой квотой: запрос уходит по обычному подписочному пути,
 /// а не по API-ключу и не по потреблению сверх квоты.
-const INCLUDED_PLANS: [&str; 17] = [
+const INCLUDED_PLANS: &[&str] = &[
     "free",
     "go",
     "plus",
@@ -43,14 +43,14 @@ const INCLUDED_PLANS: [&str; 17] = [
     "sci_plus",
 ];
 /// Тарифы, где сверхлимит и сам обычный объём оплачиваются по потреблению.
-const USAGE_BASED_PLANS: [&str; 4] = [
+const USAGE_BASED_PLANS: &[&str] = &[
     "self_serve_business_usage_based",
     "enterprise_cbp_usage_based",
     "enterprise_cbp_automation",
     "hc_consumption",
 ];
 /// Состояния снимка лимитов, где путь уже ушёл в кредиты или в лимит рабочего пространства.
-const CREDIT_REACHED_TYPES: [&str; 4] = [
+const CREDIT_REACHED_TYPES: &[&str] = &[
     "workspace_owner_credits_depleted",
     "workspace_member_credits_depleted",
     "workspace_owner_usage_limit_reached",
