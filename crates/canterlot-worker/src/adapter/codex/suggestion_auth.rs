@@ -675,4 +675,32 @@ mod tests {
         fixture.config_read["config"]["openai_base_url"] = json!(42);
         rejected(&fixture, Rejection::MalformedMetadata);
     }
+
+    // Ревизия №210: положительный ordinaryUsageAllowed сам по себе не закрывает
+    // кредиты, достигнутый лимит и баннер восстановления бэкенда.
+    #[test]
+    fn an_ordinary_flag_with_recovery_signals_is_not_enough() {
+        let mut fixture = base_fixture();
+        fixture.rate_limits_read["rateLimits"]["credits"]["hasCredits"] = json!(true);
+        fixture.rate_limits_read["rateLimitsByLimitId"]["codex"]["credits"]["hasCredits"] =
+            json!(true);
+        assert!(!check(&fixture).is_eligible());
+
+        let mut fixture = base_fixture();
+        fixture.rate_limits_read["rateLimits"]["credits"]["unlimited"] = json!(true);
+        fixture.rate_limits_read["rateLimitsByLimitId"]["codex"]["credits"]["unlimited"] =
+            json!(true);
+        assert!(!check(&fixture).is_eligible());
+
+        let mut fixture = base_fixture();
+        fixture.rate_limits_read["rateLimits"]["rateLimitReachedType"] =
+            json!("rate_limit_reached");
+        fixture.rate_limits_read["rateLimitsByLimitId"]["codex"]["rateLimitReachedType"] =
+            json!("rate_limit_reached");
+        assert!(!check(&fixture).is_eligible());
+
+        let mut fixture = base_fixture();
+        fixture.rate_limits_read["rateLimitUpsell"] = json!({"bannerType": "recovery"});
+        assert!(!check(&fixture).is_eligible());
+    }
 }
