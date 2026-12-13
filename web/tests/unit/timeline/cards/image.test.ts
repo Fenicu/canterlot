@@ -5,7 +5,7 @@ import { cardDef, resolveCard } from '../../../../src/lib/timeline/cards/registr
 import { toolId } from '../../../../src/lib/timeline/cards/toolId';
 import { FeedFolds } from '../../../../src/lib/timeline/folds';
 import ImageCard from '../../../../src/lib/timeline/cards/ImageCard.svelte';
-import type { ImageData } from '../../../../src/lib/timeline/cards/defs/image';
+import { imageErrorText, type ImageData } from '../../../../src/lib/timeline/cards/defs/image';
 import type { CardEnv } from '../../../../src/lib/timeline/cards/types';
 import { callBlock, made, resultBlock } from './helpers';
 
@@ -116,13 +116,20 @@ describe('codex image generation card mounted', () => {
       { root: true }
     );
     const resolved = resolveCard(call, NOW)!;
+    expect((resolved.data as ImageData).error).toBe('image_generation failed: failed');
     const env = { open: true, onToggle: () => undefined, load: async () => ({ text: '', offset: 0, total: 0 }), now: NOW, working: false, links: new Map(), background: null, conversationId: 'conv-1', folds: new FeedFolds(), icon: null, requested: false } as unknown as CardEnv;
     instance = mount(ImageCard, { target: document.body, props: { call, data: resolved.data as ImageData, line: resolved.line, link: resolved.link, word: resolved.word, grows: false, quiet: false, env } });
     flushSync();
-    expect(document.body.querySelector('[data-role="image-error"]')?.textContent).toBe('image_generation failed: failed');
+    expect(document.body.querySelector('[data-role="image-error"]')?.textContent).toBe('Генерация картинки не удалась');
     expect(document.body.querySelector('[data-role="image-prompt"]')?.textContent).toBe(prompt);
     expect(document.body.querySelector('[data-role="card-state"]')?.textContent).toBe('ошибка');
     expect(document.body.textContent).toContain('Картинка: Кот в скафандре на фоне Земли');
+  });
+
+  it('keeps_the_typed_limit_mapping_and_unknown_diagnostics_untouched', () => {
+    expect(imageErrorText('Image generation limit reached')).toBe('Лимит генерации картинок исчерпан');
+    expect(imageErrorText('image_generation failed: failed')).toBe('Генерация картинки не удалась');
+    expect(imageErrorText('worker exploded: code 42')).toBe('worker exploded: code 42');
   });
 
   it('shows_the_limit_error_in_russian_without_a_prompt', () => {

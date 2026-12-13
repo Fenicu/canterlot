@@ -230,6 +230,9 @@ export const accept: CardLogic<AcceptData> = {
   summary(call, data) {
     const title = sessionTitle(call, data.sessionId);
     if (data.error) return say(call.voice, `Не приняла ${quoted(title)}`, `Приёмка ${quoted(title)} не удалась`);
+    // Ответ хаба ещё не пришёл (или ход оборван): приёмка не состоялась, прошедшее время было бы догадкой.
+    if (call.state === 'running') return say(call.voice, `Принимает ${quoted(title)}`, `Приёмка ${quoted(title)}`);
+    if (call.state === 'interrupted') return say(call.voice, `Не успела принять ${quoted(title)}`, `Приёмка ${quoted(title)}: прервано`);
     return say(call.voice, `Приняла ${quoted(title)}`, `Приёмка ${quoted(title)}`);
   }
 };
@@ -248,6 +251,7 @@ export function acceptFacts(data: AcceptData): string[] {
 export function acceptWord(call: CardCall, data: AcceptData): SessionWord {
   if (data.error) return { word: 'ошибка', tone: 'danger', live: false };
   if (call.state === 'running') return { word: 'принимается', tone: 'accent', live: true };
+  if (call.state === 'interrupted') return { word: 'прервано', tone: 'warning', live: false };
   const row = call.session(data.sessionId);
   if (data.worktree || row?.accepted || row?.state === 'stopped' || data.status === 'done') return { word: 'остановлена', tone: 'muted', live: false };
   if (data.status === 'removing') return { word: 'убирается копия', tone: 'accent', live: true };
