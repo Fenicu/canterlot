@@ -4868,6 +4868,8 @@ mod tests {
         steer_undetermined: bool,
         /// Адаптер держит переданный ввод за ходом CLI: доказательство придёт позже.
         transmit_queued: bool,
+        decision_undetermined: bool,
+        decision_calls: Vec<String>,
         refused: Vec<String>,
         compact_calls: usize,
         /// События, которые адаптер уже отдал бы без ожидания.
@@ -4962,10 +4964,16 @@ mod tests {
 
         async fn deliver_decision(
             &mut self,
-            _request_id: &str,
+            request_id: &str,
             _decision: &DecisionPayload,
         ) -> DecisionOutcome {
-            DecisionOutcome::NotApplied("stub".into())
+            let mut state = self.state.lock().unwrap();
+            state.decision_calls.push(request_id.to_owned());
+            if state.decision_undetermined {
+                DecisionOutcome::Undetermined
+            } else {
+                DecisionOutcome::NotApplied("stub".into())
+            }
         }
 
         async fn interrupt(&mut self) -> InterruptOutcome {
@@ -7121,6 +7129,123 @@ mod tests {
             "the request stays open for the owner"
         );
         assert!(state.lock().unwrap().refused.is_empty());
+    }
+
+    /// Неподтверждённая передача: запрос закрыт для супервизора (вливание больше
+    /// не откладывается до конца хода, повторная команда не передаётся адаптеру
+    /// второй раз), а соседний по-настоящему открытый запрос по-прежнему
+    /// откладывает вливание и получает отказ при конце хода.
+    #[tokio::test]
+    async fn an_unconfirmed_decision_closes_the_request_without_retransmitting() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        {
+            let mut state = state.lock().unwrap();
+            state.decision_undetermined = true;
+            state.steer_accept = true;
+        }
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-1"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-2"))
+            .await
+            .unwrap();
+        let decision = |supervisor: &Supervisor| DeliverDecision {
+            request_id: "req-1".into(),
+            decision_id: "d1".into(),
+            generation: supervisor.spec.generation,
+            kind: "permission".into(),
+            decision_payload_json: serde_json::to_vec(&DecisionPayload::Permission {
+                behavior: canterlot_proto::requests::PermissionBehavior::Allow,
+                message: None,
+            })
+            .unwrap(),
+        };
+        supervisor.on_decision(decision(&supervisor)).await.unwrap();
+        assert_eq!(state.lock().unwrap().decision_calls, ["req-1"]);
+        let request = supervisor
+            .sj
+            .request("req-1")
+            .expect("unconfirmed request stays known");
+        assert!(request.terminal, "unconfirmed is closed for the supervisor");
+        assert_eq!(request.transmission.as_deref(), Some("d1"));
+        assert_eq!(
+            supervisor
+                .sj
+                .open_requests()
+                .iter()
+                .map(|request| request.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["req-2"],
+            "the separate pending request stays open"
+        );
+        // Повторная выдача той же команды не уходит адаптеру второй раз.
+        supervisor.on_decision(decision(&supervisor)).await.unwrap();
+        assert_eq!(
+            state.lock().unwrap().decision_calls,
+            ["req-1"],
+            "no second transmission of the same decision"
+        );
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::DecisionUnconfirmed(fact)
+                if fact.request_id == "req-1" && fact.decision_id == "d1"
+        )));
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::DecisionNotApplied(fact)
+                if fact.request_id == "req-1"
+                    && fact.decision_id == "d1"
+                    && fact.reason == "already_transmitted"
+        )));
+        // Пока открыт соседний запрос, вливание откладывается как раньше.
+        let blocked = steer_deliver(&supervisor, first.0, "blocked by req-2");
+        let blocked_key = steer_key(&blocked);
+        supervisor.on_steer(blocked).await.unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::DispatchDeferred(deferred)
+                if deferred.command_id == blocked_key.0.to_string()
+                    && deferred.reason == "steer_request_open"
+        )));
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestClosed {
+                request_id: "req-2".into(),
+                reason: "answered".into(),
+            })
+            .await
+            .unwrap();
+        // Неподтверждённый запрос вливание больше не держит.
+        let deliver = steer_deliver(&supervisor, first.0, "after unconfirmed");
+        let key = steer_key(&deliver);
+        supervisor.on_steer(deliver).await.unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            !bodies.iter().any(|body| matches!(
+                body,
+                Body::DispatchDeferred(deferred)
+                    if deferred.command_id == key.0.to_string()
+                        && deferred.reason == "steer_request_open"
+            )),
+            "steer is not deferred for the rest of the turn: {bodies:?}"
+        );
+        assert!(supervisor.inputs[&key].accepted, "steer reached the agent");
+        // Конец хода отказывает по-настоящему открытому запросу, но не
+        // неподтверждённому: адаптер второй ответ по нему уже не примет.
+        supervisor
+            .on_adapter_event(permission_opened("req-3"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(run_finished(first.0, crate::adapter::RunEnd::Completed))
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().refused, ["req-3"]);
     }
 
     #[tokio::test]

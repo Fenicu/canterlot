@@ -572,6 +572,124 @@ mod tests {
         assert_eq!(open[0].payload_json.len(), 64 * 1024);
     }
 
+    /// Неподтверждённая передача закрывает в журнале только свой запрос: повторная
+    /// выдача решения опознаётся по сохранённой передаче, позднее доказательство
+    /// с тем же решением всё ещё пишется, а журнал больше не держится открытым
+    /// запросом, которого хаб новые ответы уже не примет.
+    #[test]
+    fn an_unconfirmed_decision_closes_only_the_matching_request() {
+        use canterlot_proto::worker::v1::{
+            DecisionApplied, DecisionTransmissionStarted, DecisionUnconfirmed,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let mut sj = Sj::create(root.path()).unwrap();
+        sj.append(opened("r1", 8)).unwrap();
+        sj.append(Body::DecisionTransmissionStarted(
+            DecisionTransmissionStarted {
+                request_id: "r1".into(),
+                decision_id: "d1".into(),
+                machine_time_ms: 1,
+            },
+        ))
+        .unwrap();
+        sj.append(Body::DecisionUnconfirmed(DecisionUnconfirmed {
+            request_id: "r1".into(),
+            decision_id: "other".into(),
+            reason: "undetermined".into(),
+        }))
+        .unwrap();
+        sj.flush().unwrap();
+        assert!(
+            !sj.request("r1").unwrap().terminal,
+            "a mismatched unconfirmed decision must not close the request"
+        );
+        assert_eq!(
+            sj.open_requests()
+                .iter()
+                .map(|request| request.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["r1"]
+        );
+        sj.append(Body::DecisionUnconfirmed(DecisionUnconfirmed {
+            request_id: "r1".into(),
+            decision_id: "d1".into(),
+            reason: "undetermined".into(),
+        }))
+        .unwrap();
+        sj.flush().unwrap();
+        let request = sj.request("r1").expect("unconfirmed request stays known");
+        assert!(
+            request.terminal,
+            "the matched unconfirmed request is closed"
+        );
+        assert_eq!(
+            request.transmission.as_deref(),
+            Some("d1"),
+            "the transmission stays so a repeated command is already_transmitted"
+        );
+        assert!(
+            request.opened.payload_json.is_empty(),
+            "terminal payload must leave memory"
+        );
+        assert!(!sj.has_open_requests());
+        assert!(sj.open_requests().is_empty());
+        // Позднее доказательство того же решения пишется как раньше.
+        let proof_seq = sj
+            .append(Body::DecisionApplied(DecisionApplied {
+                request_id: "r1".into(),
+                decision_id: "d1".into(),
+                proof_kind: "late".into(),
+                proof_payload_json: b"{}".to_vec(),
+            }))
+            .unwrap();
+        sj.flush().unwrap();
+        let shipped = sj.journal.read_from(proof_seq, usize::MAX).unwrap();
+        assert!(
+            matches!(
+                RecordBody::decode(shipped[0].payload.as_slice())
+                    .unwrap()
+                    .body,
+                Some(Body::DecisionApplied(_))
+            ),
+            "late proof of the same decision still reaches the journal"
+        );
+        assert!(sj.request("r1").unwrap().terminal);
+        // Чужой открытый запрос остаётся открытым и отличимым.
+        sj.append(opened("r2", 8)).unwrap();
+        sj.flush().unwrap();
+        assert_eq!(
+            sj.open_requests()
+                .iter()
+                .map(|request| request.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["r2"],
+            "only the separate pending request stays open"
+        );
+        let last = sj.last_seq();
+        sj.ack(last).unwrap();
+        sj.flush().unwrap();
+        assert!(
+            sj.request("r1").is_none(),
+            "an acked unconfirmed request leaves memory"
+        );
+        assert!(
+            sj.first_seq() > 2,
+            "an unconfirmed request no longer pins compaction"
+        );
+        assert!(sj.request("r2").is_some());
+        drop(sj);
+        let recovered = Sj::create(root.path()).unwrap();
+        assert_eq!(
+            recovered
+                .open_requests()
+                .iter()
+                .map(|request| request.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["r2"],
+            "a reopened journal re-announces only the truly open request"
+        );
+    }
+
     fn set_writable(dir: &Path, writable: bool) {
         use std::os::unix::fs::PermissionsExt;
         let mode = if writable { 0o700 } else { 0o500 };
