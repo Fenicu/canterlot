@@ -253,6 +253,18 @@ describe('memory_update', () => {
     expect(resolved.link).toBeNull();
   });
 
+  it('does_not_promote_the_new_subject_without_a_matching_id_and_a_new_version', () => {
+    // Хаб всегда отвечает настоящим `id` и версией `expected+1`: усечённый или чужой ответ
+    // сменой темы не доказывает, имя остаётся прежним известным.
+    const input = { id: ID, expected_version: 4, subject: 'Новая тема' };
+    const known = { memorySubject: (id: string) => (id === ID ? 'Старая тема' : null) };
+    for (const answer of [hub({ version: 5 }), hub({ id: OTHER, version: 5 }), hub({ id: ID }), hub({ id: ID, version: 4 }), hub({})]) {
+      const resolved = card<MemoryUpdateData>(made('mcp__canterlot__memory_update', input, answer, known))!;
+      expect(resolved.data.name).toBe('Старая тема');
+      expect(resolved.line).toBe('Обновила запись: Старая тема');
+    }
+  });
+
   it('falls_back_to_the_new_subject_then_to_the_short_id', () => {
     const named = card<MemoryUpdateData>(made('canterlot.memory_update', { id: ID, expected_version: 1, subject: 'Новая тема' }, hub({ ...answer, version: 2 })))!;
     expect(named.line).toBe('Обновила запись: Новая тема');

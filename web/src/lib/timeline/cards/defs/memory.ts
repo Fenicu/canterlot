@@ -296,16 +296,30 @@ export const memoryUpdate: CardLogic<MemoryUpdateData> = {
     if (has('valid_until')) changes.push('expiry');
     if (has('body')) changes.push('text');
     const subject = str(call.input.subject).trim();
-    // Ответ хаба темы не несёт: новая тема становится именем записи только после подтверждённой правки
-    // (`done` и тот же `id` в ответе). У отказа и незавершённого вызова запись ещё со старой темой.
+    const knownSubject = call.memorySubject(id) || '';
+    const expectedVersion = num(call.input.expected_version);
+    const newVersion = num(call.answer?.version);
+    // Ответ хаба темы не несёт, но по контракту всегда несёт настоящий `id` и версию `expected+1`.
+    // Новую тему поверх известной старой ставим именем только по такому полному подтверждению:
+    // усечённый ответ, чужой `id` и неповышенная версия сменой темы не доказывают.
     const answerId = str(call.answer?.id);
-    const renamed = !refusal && subject !== '' && call.state === 'done' && (answerId === '' || answerId === id);
+    const renamed =
+      knownSubject !== '' &&
+      !refusal &&
+      subject !== '' &&
+      subject !== knownSubject &&
+      call.state === 'done' &&
+      answerId !== '' &&
+      answerId === id &&
+      newVersion !== null &&
+      newVersion > 0 &&
+      (expectedVersion === null || newVersion > expectedVersion);
     return {
       id,
       domain: str(call.answer?.domain),
-      name: renamed ? subject : call.memorySubject(id) || subject || shortId(id),
-      expectedVersion: num(call.input.expected_version),
-      newVersion: num(call.answer?.version),
+      name: renamed ? subject : knownSubject || subject || shortId(id),
+      expectedVersion,
+      newVersion,
       changes,
       subject,
       kind: str(call.input.kind),
