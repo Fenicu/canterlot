@@ -1696,6 +1696,71 @@ fn opencode_login_messages_roundtrip_and_hide_the_url() {
 }
 
 #[test]
+fn session_catalog_messages_roundtrip_and_hide_names_and_ids() {
+    use canterlot_proto::worker::v1::*;
+    let canary_name = "canary-skill-name";
+    let canary_selection = "11111111-1111-4111-8111-111111111111";
+    let canary_snapshot = "22222222-2222-4222-8222-222222222222";
+    let request = RequestSessionCatalog {
+        request_id: "33333333-3333-4333-8333-333333333333".into(),
+        conversation_id: "44444444-4444-4444-8444-444444444444".into(),
+        execution_id: "55555555-5555-4555-8555-555555555555".into(),
+        execution_generation: 7,
+        harness: "codex".into(),
+    };
+    let down = ControlDown {
+        msg: Some(control_down::Msg::RequestSessionCatalog(request.clone())),
+    };
+    assert_eq!(&down.encode_to_vec()[..2], &[0xD2, 0x01]);
+    assert_roundtrip(down);
+    let reply = SessionCatalogReply {
+        request: Some(request),
+        status: SessionCatalogStatus::Ready as i32,
+        snapshot_id: canary_snapshot.into(),
+        entries: vec![SessionCatalogEntry {
+            selection_id: canary_selection.into(),
+            kind: SessionCatalogEntryKind::CodexProjectSkill as i32,
+            name: canary_name.into(),
+        }],
+    };
+    for debug in [
+        format!("{reply:?}"),
+        format!("{:?}", reply.entries[0]),
+        format!(
+            "{:?}",
+            ControlUp {
+                msg: Some(control_up::Msg::SessionCatalog(reply.clone())),
+            }
+        ),
+    ] {
+        assert!(!debug.contains(canary_name), "{debug}");
+        assert!(!debug.contains(canary_selection), "{debug}");
+        assert!(!debug.contains(canary_snapshot), "{debug}");
+    }
+    let up = ControlUp {
+        msg: Some(control_up::Msg::SessionCatalog(reply)),
+    };
+    assert_eq!(&up.encode_to_vec()[..2], &[0xDA, 0x01]);
+    assert_roundtrip(up);
+    // IPC arms carry the same request/reply types.
+    let ipc_down = canterlot_proto::worker::ipc::ControlToSupervisor {
+        msg: Some(
+            canterlot_proto::worker::ipc::control_to_supervisor::Msg::RequestSessionCatalog(
+                RequestSessionCatalog {
+                    request_id: "33333333-3333-4333-8333-333333333333".into(),
+                    conversation_id: "44444444-4444-4444-8444-444444444444".into(),
+                    execution_id: "55555555-5555-4555-8555-555555555555".into(),
+                    execution_generation: 7,
+                    harness: "codex".into(),
+                },
+            ),
+        ),
+    };
+    assert_eq!(&ipc_down.encode_to_vec()[..2], &[0x92, 0x01]);
+    assert_roundtrip(ipc_down);
+}
+
+#[test]
 fn hello_and_heartbeat_carry_machine_time_and_old_decoders_skip_it() {
     use canterlot_proto::worker::v1::Heartbeat;
     #[derive(Clone, PartialEq, Message)]

@@ -771,6 +771,41 @@ impl fmt::Debug for crate::enroll::v1::JoinResponse {
     }
 }
 
+// Идентификаторы привязки и имена навыков — данные одного запроса: в логи идёт
+// только форма запроса и размеры, ни самих id, ни имён.
+impl fmt::Debug for crate::worker::v1::RequestSessionCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestSessionCatalog")
+            .field("request_id_bytes", &self.request_id.len())
+            .field("conversation_id_bytes", &self.conversation_id.len())
+            .field("execution_id_bytes", &self.execution_id.len())
+            .field("execution_generation", &self.execution_generation)
+            .field("harness", &self.harness)
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::SessionCatalogEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionCatalogEntry")
+            .field("selection_id_bytes", &self.selection_id.len())
+            .field("kind", &self.kind)
+            .field("name_bytes", &self.name.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::SessionCatalogReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionCatalogReply")
+            .field("request", &self.request)
+            .field("status", &self.status)
+            .field("snapshot_id_bytes", &self.snapshot_id.len())
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
 impl fmt::Debug for crate::worker::v1::McpSecretPair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("McpSecretPair")

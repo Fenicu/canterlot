@@ -23,6 +23,9 @@ message ControlToSupervisor {
     // Прежде здесь был `canterlot.worker.v1.GoalCommand`: поля 1–3 `GoalRequest`
     // совпадают с ним побайтно, поэтому старое сопровождение читает его как раньше.
     GoalRequest goal = 15;
+    // Только при согласованной возможности session_catalog_codex_v1: тот же запрос,
+    // что пришёл хабу по управляющему каналу, в том же виде.
+    canterlot.worker.v1.RequestSessionCatalog request_session_catalog = 18;
   }
 }
 
@@ -39,6 +42,9 @@ message SupervisorToControl {
     AgentCall agent_call = 9;
     ShareUpload share_upload = 10;
     ShareCancel share_cancel = 11;
+    // Только при согласованной возможности session_catalog_codex_v1: тот же ответ,
+    // что уйдёт хабу по управляющему каналу, в том же виде.
+    canterlot.worker.v1.SessionCatalogReply session_catalog = 12;
   }
 }
 

@@ -68,6 +68,52 @@ pub const MAX_CLAUDE_HISTORIES: usize = 50;
 pub const MAX_PROBE_PATH_BYTES: usize = 4096;
 /// Столько байт начала файла проба отдаёт, когда просят больше.
 pub const MAX_PROBE_HEAD_BYTES: u32 = 4096;
+/// Строк в каталоге активного исполнения: больше — ответ не принимается целиком.
+pub const MAX_SESSION_CATALOG_ENTRIES: usize = 256;
+/// Байт закодированного ответа каталога исполнения.
+pub const MAX_SESSION_CATALOG_REPLY_BYTES: usize = 65_536;
+/// Имя навыка в каталоге исполнения: байты, не символы.
+pub const MAX_SESSION_CATALOG_NAME_BYTES: usize = 64;
+
+/// Подпись навыка каталога исполнения: те же строгие правила, что у проекции
+/// Codex (`strict_name_ok` у воркера), — одна визуально однозначная компонента
+/// пути без разделителей, управляющих и невидимых заполнителей.
+pub fn valid_session_catalog_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > MAX_SESSION_CATALOG_NAME_BYTES
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|ch| !ch.is_control() && !ch.is_whitespace() && ch != '/' && ch != '\\')
+    {
+        return false;
+    }
+    let first = name.chars().next().is_some_and(char::is_alphanumeric);
+    let last = name.chars().last().is_some_and(char::is_alphanumeric);
+    first
+        && last
+        && name.chars().all(|ch| {
+            (ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+                && !session_catalog_visually_unsafe(ch)
+        })
+}
+
+fn session_catalog_visually_unsafe(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(code,
+        0x00AD
+        | 0x0300..=0x036F
+        | 0x0483..=0x0489
+        | 0x200B..=0x200F
+        | 0x202A..=0x202E
+        | 0x2060..=0x2064
+        | 0x20D0..=0x20F0
+        | 0xFE00..=0xFE0F
+        | 0xFEFF
+        | 0xFFF9..=0xFFFB
+        | 0xFDD0..=0xFDEF)
+        || (code & 0xFFFE) == 0xFFFE
+}
 
 /// Крупных каталогов сборки в одном отчёте сторожа.
 pub const MAX_WATCH_HOTSPOTS: usize = 15;
