@@ -48,6 +48,7 @@ pub struct HistoryRecord {
     pub id: String,
     pub kind: RecordKind,
     pub content_digest: [u8; 32],
+    pub text_digest: Option<[u8; 32]>,
     pub command_id: Option<String>,
     pub completed: bool,
     pub idle_outcome: Option<IdleOutcome>,
@@ -55,24 +56,72 @@ pub struct HistoryRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullHistory {
-    pub session_id: String,
-    pub records: Vec<HistoryRecord>,
-    pub digest: [u8; 32],
+    session_id: String,
+    records: Vec<HistoryRecord>,
+    digest: [u8; 32],
+    settled: bool,
+}
+
+impl FullHistory {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn records(&self) -> &[HistoryRecord] {
+        &self.records
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub fn settled(&self) -> bool {
+        self.settled
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedCut {
     pub session_id: String,
     pub command_id: String,
-    pub message_id: Option<String>,
+    pub message_id: String,
+    pub user_text_digest: [u8; 32],
+}
+
+/// Отпечаток точных байтов UTF-8 переданного текста пользователя.
+pub fn user_text_digest(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCut {
-    pub cut_id: String,
-    pub prefix_ids: Vec<String>,
-    pub prefix_digest: [u8; 32],
-    pub prefix_len: usize,
+    source_session_id: String,
+    cut_id: String,
+    prefix_ids: Vec<String>,
+    prefix_digest: [u8; 32],
+    prefix_len: usize,
+}
+
+impl VerifiedCut {
+    pub fn source_session_id(&self) -> &str {
+        &self.source_session_id
+    }
+
+    pub fn cut_id(&self) -> &str {
+        &self.cut_id
+    }
+
+    pub fn prefix_ids(&self) -> &[String] {
+        &self.prefix_ids
+    }
+
+    pub fn prefix_digest(&self) -> [u8; 32] {
+        self.prefix_digest
+    }
+
+    pub fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +170,7 @@ pub enum PrefixError {
     UnstableHistory,
     ChildMismatch,
     NonInjectiveRename,
+    Poisoned,
 }
 
 impl PrefixError {
@@ -148,6 +198,7 @@ impl PrefixError {
             Self::UnstableHistory => "unstable_history",
             Self::ChildMismatch => "child_mismatch",
             Self::NonInjectiveRename => "non_injective_rename",
+            Self::Poisoned => "poisoned_accumulator",
         }
     }
 }
@@ -291,6 +342,7 @@ fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixErr
                     id,
                     kind: RecordKind::User,
                     content_digest: content_digest(&normalized),
+                    text_digest: Some(user_text_digest(text)),
                     command_id,
                     completed: false,
                     idle_outcome: None,
@@ -403,6 +455,7 @@ fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixErr
                     id,
                     kind: RecordKind::Assistant,
                     content_digest: content_digest(&normalized),
+                    text_digest: None,
                     command_id: None,
                     completed: completed.is_some(),
                     idle_outcome: None,
@@ -435,6 +488,7 @@ fn parse_record(raw: &Value, session_id: &str) -> Result<ParsedRecord, PrefixErr
                     id,
                     kind: RecordKind::Idle,
                     content_digest: content_digest(&normalized),
+                    text_digest: None,
                     command_id: None,
                     completed: false,
                     idle_outcome: Some(outcome),
@@ -643,7 +697,7 @@ impl HistoryAccumulator {
                 _ => return Err(PrefixError::WrongOrder),
             };
         }
-        let _ = state;
+        let settled = state == TurnState::Boundary;
         let mut hasher = Sha256::new();
         for parsed in &self.wire {
             push_field(&mut hasher, parsed.record.id.as_bytes());
@@ -653,16 +707,14 @@ impl HistoryAccumulator {
         Ok(FullHistory {
             digest: hasher.finalize().into(),
             session_id: self.session_id,
+            settled,
             records: self.wire.into_iter().map(|parsed| parsed.record).collect(),
         })
     }
 }
 
 fn resolve_index(history: &FullHistory, trusted: &TrustedCut) -> Result<usize, PrefixError> {
-    if trusted.session_id.is_empty()
-        || trusted.command_id.is_empty()
-        || trusted.message_id.as_deref() == Some("")
-    {
+    if trusted.session_id.is_empty() || trusted.command_id.is_empty() {
         return Err(PrefixError::UntrustedBinding);
     }
     if trusted.session_id != history.session_id {
@@ -678,8 +730,10 @@ fn resolve_index(history: &FullHistory, trusted: &TrustedCut) -> Result<usize, P
         })
         .map(|(index, _)| index)
         .collect();
-    if let Some(hint) = &trusted.message_id
-        && let Some(index) = history.records.iter().position(|record| &record.id == hint)
+    if let Some(index) = history
+        .records
+        .iter()
+        .position(|record| record.id == trusted.message_id)
     {
         let record = &history.records[index];
         if record.kind != RecordKind::User {
@@ -707,6 +761,7 @@ fn verified_cut(history: &FullHistory, index: usize) -> VerifiedCut {
         push_field(&mut hasher, &record.content_digest);
     }
     VerifiedCut {
+        source_session_id: history.session_id.clone(),
         cut_id: history.records[index].id.clone(),
         prefix_ids: history.records[..index]
             .iter()
@@ -968,11 +1023,12 @@ mod tests {
         acc.finish()
     }
 
-    fn trusted(session: &str, command: &str, message: Option<&str>) -> TrustedCut {
+    fn trusted(session: &str, command: &str, message_id: &str, text: &str) -> TrustedCut {
         TrustedCut {
             session_id: session.into(),
             command_id: command.into(),
-            message_id: message.map(str::to_owned),
+            message_id: message_id.into(),
+            user_text_digest: user_text_digest(text),
         }
     }
 
@@ -991,15 +1047,15 @@ mod tests {
     #[test]
     fn desc_pagination_beyond_second_idle_proves_full_prefix() {
         let history = accumulate(&three_turns(), PageOrder::Descending, 2, "ses-parent").unwrap();
-        assert_eq!(history.records.len(), 9);
+        assert_eq!(history.records().len(), 9);
         let cut = resolve_settled_cut(
             &history,
-            &trusted("ses-parent", "cmd-0003", Some("m3-user")),
+            &trusted("ses-parent", "cmd-0003", "m3-user", "third text"),
         )
         .unwrap();
-        assert_eq!(cut.cut_id, "m3-user");
-        assert_eq!(cut.prefix_len, 6);
-        assert_eq!(cut.prefix_ids.len(), 6);
+        assert_eq!(cut.cut_id(), "m3-user");
+        assert_eq!(cut.prefix_len(), 6);
+        assert_eq!(cut.prefix_ids().len(), 6);
     }
 
     #[test]
@@ -1007,16 +1063,20 @@ mod tests {
         let records = three_turns();
         let desc = accumulate(&records, PageOrder::Descending, 4, "ses-parent").unwrap();
         let asc = accumulate(&records, PageOrder::Ascending, 4, "ses-parent").unwrap();
-        assert_eq!(desc.digest, asc.digest);
-        assert_eq!(assert_stable(&desc, &asc), Ok(desc.digest));
+        assert_eq!(desc.digest(), asc.digest());
+        assert_eq!(assert_stable(&desc, &asc), Ok(desc.digest()));
     }
 
     #[test]
     fn duplicate_identical_text_is_resolved_by_command_binding() {
         let history = accumulate(&three_turns(), PageOrder::Descending, 100, "ses-parent").unwrap();
-        let cut = resolve_settled_cut(&history, &trusted("ses-parent", "cmd-0002", None)).unwrap();
-        assert_eq!(cut.cut_id, "m2-user");
-        assert_eq!(cut.prefix_len, 3);
+        let cut = resolve_settled_cut(
+            &history,
+            &trusted("ses-parent", "cmd-0002", "m2-user", "same text"),
+        )
+        .unwrap();
+        assert_eq!(cut.cut_id(), "m2-user");
+        assert_eq!(cut.prefix_len(), 3);
     }
 
     #[test]
@@ -1024,11 +1084,11 @@ mod tests {
         let history = accumulate(&three_turns(), PageOrder::Ascending, 3, "ses-parent").unwrap();
         let cut = resolve_settled_cut(
             &history,
-            &trusted("ses-parent", "cmd-0001", Some("m1-user")),
+            &trusted("ses-parent", "cmd-0001", "m1-user", "same text"),
         )
         .unwrap();
-        assert_eq!(cut.prefix_len, 0);
-        assert!(cut.prefix_ids.is_empty());
+        assert_eq!(cut.prefix_len(), 0);
+        assert!(cut.prefix_ids().is_empty());
         let child = accumulate(&[], PageOrder::Ascending, 3, "ses-child").unwrap();
         let evidence = ForkEvidence {
             source_session_id: "ses-parent".into(),
@@ -1046,7 +1106,7 @@ mod tests {
         let history = accumulate(&tail, PageOrder::Descending, 100, "ses-parent").unwrap();
         let error = resolve_settled_cut(
             &history,
-            &trusted("ses-parent", "cmd-0001", Some("m1-user")),
+            &trusted("ses-parent", "cmd-0001", "m1-user", "same text"),
         )
         .unwrap_err();
         assert_eq!(error.code(), "cut_not_found");
@@ -1250,7 +1310,7 @@ mod tests {
         let history = accumulate(&three_turns(), PageOrder::Ascending, 100, "ses-parent").unwrap();
         let error = resolve_settled_cut(
             &history,
-            &trusted("ses-parent", "cmd-9999", Some("m2-user")),
+            &trusted("ses-parent", "cmd-9999", "m2-user", "same text"),
         )
         .unwrap_err();
         assert_eq!(error.code(), "tampered_binding");
@@ -1261,8 +1321,11 @@ mod tests {
         let mut records = three_turns();
         records[0]["metadata"]["canterlot_command"] = json!("cmd-0002");
         let history = accumulate(&records, PageOrder::Ascending, 100, "ses-parent").unwrap();
-        let error =
-            resolve_settled_cut(&history, &trusted("ses-parent", "cmd-0002", None)).unwrap_err();
+        let error = resolve_settled_cut(
+            &history,
+            &trusted("ses-parent", "cmd-0002", "m2-user", "same text"),
+        )
+        .unwrap_err();
         assert_eq!(error.code(), "ambiguous_provenance");
     }
 
@@ -1271,7 +1334,7 @@ mod tests {
         let history = accumulate(&three_turns(), PageOrder::Ascending, 100, "ses-parent").unwrap();
         let error = resolve_settled_cut(
             &history,
-            &trusted("ses-parent", "cmd-0002", Some("m1-assistant")),
+            &trusted("ses-parent", "cmd-0002", "m1-assistant", "same text"),
         )
         .unwrap_err();
         assert_eq!(error.code(), "wrong_cut");
@@ -1280,7 +1343,7 @@ mod tests {
     #[test]
     fn untrusted_empty_binding_is_rejected() {
         let history = accumulate(&three_turns(), PageOrder::Ascending, 100, "ses-parent").unwrap();
-        let mut binding = trusted("ses-parent", "", None);
+        let mut binding = trusted("ses-parent", "", "", "");
         assert_eq!(
             resolve_settled_cut(&history, &binding).unwrap_err().code(),
             "untrusted_binding"
@@ -1302,18 +1365,18 @@ mod tests {
         let cut = verify_busy_cut(
             &first,
             &second,
-            &trusted("ses-parent", "cmd-1002", Some("b-user")),
+            &trusted("ses-parent", "cmd-1002", "b-user", "busy text"),
             Some(true),
         )
         .unwrap();
-        assert_eq!(cut.cut_id, "b-user");
-        assert_eq!(cut.prefix_len, 3);
+        assert_eq!(cut.cut_id(), "b-user");
+        assert_eq!(cut.prefix_len(), 3);
         // Активность второго сервера ничего не доказывает.
         assert_eq!(
             verify_busy_cut(
                 &first,
                 &second,
-                &trusted("ses-parent", "cmd-1002", Some("b-user")),
+                &trusted("ses-parent", "cmd-1002", "b-user", "busy text"),
                 None
             )
             .unwrap_err()
@@ -1324,7 +1387,7 @@ mod tests {
             verify_busy_cut(
                 &first,
                 &second,
-                &trusted("ses-parent", "cmd-1002", Some("b-user")),
+                &trusted("ses-parent", "cmd-1002", "b-user", "busy text"),
                 Some(false)
             )
             .unwrap_err()
@@ -1339,7 +1402,7 @@ mod tests {
             verify_busy_cut(
                 &first,
                 &unstable,
-                &trusted("ses-parent", "cmd-1002", Some("b-user")),
+                &trusted("ses-parent", "cmd-1002", "b-user", "busy text"),
                 Some(true)
             )
             .unwrap_err()
@@ -1358,7 +1421,7 @@ mod tests {
             verify_busy_cut(
                 &first,
                 &first,
-                &trusted("ses-parent", "cmd-1002", Some("b-user")),
+                &trusted("ses-parent", "cmd-1002", "b-user", "busy text"),
                 Some(true)
             )
             .unwrap_err()
@@ -1377,7 +1440,7 @@ mod tests {
             verify_busy_cut(
                 &history,
                 &history,
-                &trusted("ses-parent", "cmd-1002", Some("b-user")),
+                &trusted("ses-parent", "cmd-1002", "b-user", "busy text"),
                 Some(true)
             )
             .unwrap_err()
@@ -1390,8 +1453,11 @@ mod tests {
     fn child_prefix_with_renames_and_duplicate_text_verifies_positionally() {
         let records = three_turns();
         let source = accumulate(&records, PageOrder::Descending, 2, "ses-parent").unwrap();
-        let cut = resolve_settled_cut(&source, &trusted("ses-parent", "cmd-0003", Some("m3-user")))
-            .unwrap();
+        let cut = resolve_settled_cut(
+            &source,
+            &trusted("ses-parent", "cmd-0003", "m3-user", "third text"),
+        )
+        .unwrap();
         let child_records = renamed(&records[..6], "child");
         let child = accumulate(&child_records, PageOrder::Ascending, 4, "ses-child").unwrap();
         let evidence = ForkEvidence {
@@ -1409,8 +1475,11 @@ mod tests {
     fn child_extra_missing_changed_and_bad_boundary_are_rejected() {
         let records = three_turns();
         let source = accumulate(&records, PageOrder::Ascending, 100, "ses-parent").unwrap();
-        let cut = resolve_settled_cut(&source, &trusted("ses-parent", "cmd-0003", Some("m3-user")))
-            .unwrap();
+        let cut = resolve_settled_cut(
+            &source,
+            &trusted("ses-parent", "cmd-0003", "m3-user", "third text"),
+        )
+        .unwrap();
         let evidence = |before: &str| ForkEvidence {
             source_session_id: "ses-parent".into(),
             child_session_id: "ses-child".into(),
@@ -1470,8 +1539,11 @@ mod tests {
     fn child_id_collision_with_cut_is_rejected() {
         let records = three_turns();
         let source = accumulate(&records, PageOrder::Ascending, 100, "ses-parent").unwrap();
-        let cut = resolve_settled_cut(&source, &trusted("ses-parent", "cmd-0003", Some("m3-user")))
-            .unwrap();
+        let cut = resolve_settled_cut(
+            &source,
+            &trusted("ses-parent", "cmd-0003", "m3-user", "third text"),
+        )
+        .unwrap();
         let mut child_records = renamed(&records[..6], "child");
         child_records[0]["id"] = json!("m3-user");
         let child = accumulate(&child_records, PageOrder::Ascending, 100, "ses-child").unwrap();
@@ -1489,21 +1561,32 @@ mod tests {
     }
 
     #[test]
-    fn refork_resolves_by_metadata_when_old_hint_is_absent() {
+    fn refork_uses_fresh_current_generation_binding() {
         let records = three_turns();
         let source = accumulate(&records, PageOrder::Ascending, 100, "ses-parent").unwrap();
-        let first_cut =
-            resolve_settled_cut(&source, &trusted("ses-parent", "cmd-0002", Some("m2-user")))
-                .unwrap();
+        let first_cut = resolve_settled_cut(
+            &source,
+            &trusted("ses-parent", "cmd-0002", "m2-user", "same text"),
+        )
+        .unwrap();
         let mut gen_records = renamed(&records[..3], "gen1");
         gen_records[0]["metadata"]["canterlot_command"] = json!("cmd-0001");
         gen_records.extend(turn("g1m2", "own text", "cmd-2002", 40));
         let gen1 = accumulate(&gen_records, PageOrder::Ascending, 2, "ses-gen1").unwrap();
-        // Старый id родителя в этом поколении отсутствует: решает только метаданная привязка.
-        let cut =
-            resolve_settled_cut(&gen1, &trusted("ses-gen1", "cmd-2002", Some("m2-user"))).unwrap();
-        assert_eq!(cut.cut_id, "g1m2-user");
-        assert_eq!(cut.prefix_len, 3);
+        // Унаследованная граница в новом поколении адресуется свежим id из проверенного отображения.
+        let inherited = resolve_settled_cut(
+            &gen1,
+            &trusted("ses-gen1", "cmd-0001", "gen1-0", "same text"),
+        )
+        .unwrap();
+        assert_eq!(inherited.prefix_len(), 0);
+        let cut = resolve_settled_cut(
+            &gen1,
+            &trusted("ses-gen1", "cmd-2002", "g1m2-user", "own text"),
+        )
+        .unwrap();
+        assert_eq!(cut.cut_id(), "g1m2-user");
+        assert_eq!(cut.prefix_len(), 3);
         let _ = first_cut;
         let child_records = renamed(&gen_records[..3], "gen2");
         let child = accumulate(&child_records, PageOrder::Ascending, 100, "ses-gen2").unwrap();
@@ -1514,5 +1597,189 @@ mod tests {
         };
         let verified = verify_child_prefix(&gen1, &cut, &child, &evidence).unwrap();
         assert_eq!(verified.mapping.len(), 3);
+    }
+
+    #[test]
+    fn stale_message_id_fails_even_when_metadata_matches() {
+        let gen_records = renamed(&three_turns(), "gen1");
+        let history = accumulate(&gen_records, PageOrder::Ascending, 100, "ses-gen1").unwrap();
+        // Id родительского поколения здесь отсутствует: метаданные сами по себе границу не дают.
+        let error = resolve_settled_cut(
+            &history,
+            &trusted("ses-gen1", "cmd-0002", "m2-user", "same text"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "cut_not_found");
+    }
+
+    #[test]
+    fn same_id_and_command_but_changed_user_text_fails() {
+        let mut records = three_turns();
+        records[3]["text"] = json!("altered text");
+        let history = accumulate(&records, PageOrder::Ascending, 100, "ses-parent").unwrap();
+        let error = resolve_settled_cut(
+            &history,
+            &trusted("ses-parent", "cmd-0002", "m2-user", "same text"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "tampered_binding");
+    }
+
+    #[test]
+    fn empty_message_binding_fails() {
+        let history = accumulate(&three_turns(), PageOrder::Ascending, 100, "ses-parent").unwrap();
+        let error = resolve_settled_cut(
+            &history,
+            &trusted("ses-parent", "cmd-0002", "", "same text"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "untrusted_binding");
+    }
+
+    #[test]
+    fn settled_cut_rejects_dangling_tail_after_valid_anchor() {
+        let mut records = turn("m1", "same text", "cmd-0001", 10);
+        records.push(user("m2-user", "same text", Some("cmd-0002"), 20));
+        let history = accumulate(&records, PageOrder::Ascending, 100, "ses-parent").unwrap();
+        assert!(!history.settled());
+        // Якорь валиден, но после него висячий ход: завершённого источника нет.
+        let error = resolve_settled_cut(
+            &history,
+            &trusted("ses-parent", "cmd-0002", "m2-user", "same text"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "partial_record");
+    }
+
+    #[test]
+    fn cut_from_other_source_with_same_ids_fails_child_verification() {
+        let records = three_turns();
+        let source = accumulate(&records, PageOrder::Ascending, 100, "ses-parent").unwrap();
+        let cut = resolve_settled_cut(
+            &source,
+            &trusted("ses-parent", "cmd-0003", "m3-user", "third text"),
+        )
+        .unwrap();
+        // Тот же session id и те же id, но другое содержимое ассистента.
+        let mut other_records = three_turns();
+        other_records[1]["content"][0]["text"] = json!("answer:other text");
+        let other = accumulate(&other_records, PageOrder::Ascending, 100, "ses-parent").unwrap();
+        let child_records = renamed(&other_records[..6], "child");
+        let child = accumulate(&child_records, PageOrder::Ascending, 100, "ses-child").unwrap();
+        let evidence = ForkEvidence {
+            source_session_id: "ses-parent".into(),
+            child_session_id: "ses-child".into(),
+            before_id: "m3-user".into(),
+        };
+        assert_eq!(
+            verify_child_prefix(&other, &cut, &child, &evidence)
+                .unwrap_err()
+                .code(),
+            "tampered_binding"
+        );
+        // И тот же префикс под чужим session id границу первого источника не наследует.
+        let foreign = accumulate(&records, PageOrder::Ascending, 100, "ses-foreign").unwrap();
+        let good_child = accumulate(
+            &renamed(&records[..6], "child"),
+            PageOrder::Ascending,
+            100,
+            "ses-child",
+        )
+        .unwrap();
+        let evidence = ForkEvidence {
+            source_session_id: "ses-foreign".into(),
+            child_session_id: "ses-child".into(),
+            before_id: "m3-user".into(),
+        };
+        assert_eq!(
+            verify_child_prefix(&foreign, &cut, &good_child, &evidence)
+                .unwrap_err()
+                .code(),
+            "wrong_session"
+        );
+    }
+
+    #[test]
+    fn fabricated_empty_cut_fails_child_verification() {
+        let source = accumulate(&three_turns(), PageOrder::Ascending, 100, "ses-parent").unwrap();
+        let child = accumulate(&[], PageOrder::Ascending, 100, "ses-child").unwrap();
+        let fabricated = VerifiedCut {
+            source_session_id: "ses-parent".into(),
+            cut_id: "fabricated-user".into(),
+            prefix_ids: Vec::new(),
+            prefix_digest: user_text_digest(""),
+            prefix_len: 0,
+        };
+        let evidence = ForkEvidence {
+            source_session_id: "ses-parent".into(),
+            child_session_id: "ses-child".into(),
+            before_id: "fabricated-user".into(),
+        };
+        assert_eq!(
+            verify_child_prefix(&source, &fabricated, &child, &evidence)
+                .unwrap_err()
+                .code(),
+            "wrong_cut"
+        );
+        // Якорь совпал, но отпечаток префикса выдуман.
+        let mut forged = fabricated.clone();
+        forged.cut_id = "m1-user".into();
+        forged.prefix_digest = [0u8; 32];
+        let mut evidence = evidence.clone();
+        evidence.before_id = "m1-user".into();
+        assert_eq!(
+            verify_child_prefix(&source, &forged, &child, &evidence)
+                .unwrap_err()
+                .code(),
+            "tampered_binding"
+        );
+    }
+
+    #[test]
+    fn malformed_page_poisons_accumulator_so_retry_cannot_complete() {
+        let mut acc = HistoryAccumulator::new(
+            "ses-parent",
+            HistoryBudgets::default(),
+            PageOrder::Ascending,
+        );
+        let mut bad = assistant("m1-assistant", "answer:same text", 11, true);
+        bad["surprise"] = json!("altered content");
+        let first = page(
+            vec![user("m1-user", "same text", Some("cmd-0001"), 10), bad],
+            Some("cursor-0"),
+        );
+        let error = acc
+            .push_page(PageInput {
+                reply: &first,
+                bytes: first.to_string().len(),
+                requested: 2,
+                using_cursor: None,
+                order: PageOrder::Ascending,
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), "unknown_field");
+        // Повтор пустой завершающей страницы не должен «долечить» частичную историю.
+        let terminal = page(Vec::new(), None);
+        let retry = acc.push_page(PageInput {
+            reply: &terminal,
+            bytes: terminal.to_string().len(),
+            requested: 2,
+            using_cursor: None,
+            order: PageOrder::Ascending,
+        });
+        assert_eq!(retry.unwrap_err().code(), "poisoned_accumulator");
+        assert_eq!(acc.finish().unwrap_err().code(), "poisoned_accumulator");
+    }
+
+    #[test]
+    fn oversized_identifier_is_rejected() {
+        let mut records = three_turns();
+        records[0]["id"] = json!("x".repeat(200));
+        assert_eq!(
+            accumulate(&records, PageOrder::Ascending, 100, "ses-parent")
+                .unwrap_err()
+                .code(),
+            "unsupported_record"
+        );
     }
 }
