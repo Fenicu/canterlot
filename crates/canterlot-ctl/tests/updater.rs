@@ -1775,8 +1775,11 @@ async fn stop_failure_returns_the_files_and_starts_the_old_stack() {
         FakeOutput::fail(1, "daemon busy"),
     );
     fake.on_containing(&["up", "-d"], FakeOutput::ok(""));
-    script_ps(
-        &fake,
+    // Остановка не дошла до снимка `ps` перед `up -d`: первый и единственный запрос
+    // состояния — проверка здоровья уже поднятого старого выпуска. Отдаём её сразу,
+    // не тратя единственный ответ `script_ps` на снимок, которого здесь не бывает.
+    fake.on_containing(
+        &["ps", "--format"],
         FakeOutput::ok(ps_json(&[
             ("init", "exited", 0, ""),
             ("hub", "running", 0, "healthy"),
@@ -1810,6 +1813,28 @@ async fn stop_failure_returns_the_files_and_starts_the_old_stack() {
         "{:?}",
         fake.calls()
     );
+    // Остановка не дошла до снимка `ps` перед `up -d`: первый и единственный запрос
+    // состояния — проверка здоровья уже поднятого старого выпуска, после `up -d`.
+    let calls = fake.calls();
+    let compose: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| call.argv.first().map(String::as_str) == Some("compose"))
+        .map(|(index, _)| index)
+        .collect();
+    let ups: Vec<usize> = compose
+        .iter()
+        .copied()
+        .filter(|index| compose_tail(&calls[*index]) == ["up", "-d"])
+        .collect();
+    assert_eq!(ups.len(), 1, "{calls:#?}");
+    let ps: Vec<usize> = compose
+        .iter()
+        .copied()
+        .filter(|index| compose_tail(&calls[*index]) == ["ps", "-a", "--format", "json"])
+        .collect();
+    assert_eq!(ps.len(), 1, "one health probe only: {calls:#?}");
+    assert!(ps[0] > ups[0], "the probe follows the up -d: {calls:#?}");
 }
 
 #[tokio::test]
