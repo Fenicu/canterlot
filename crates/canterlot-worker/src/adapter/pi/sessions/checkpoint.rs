@@ -116,6 +116,7 @@ pub enum CheckpointError {
     MisplacedSystemMessage,
     NotTextOnly,
     AssistantNotStopped,
+    BlankMessageText,
     IncompletePair,
     AnchorNotFound,
     AnchorNotUser,
@@ -123,6 +124,7 @@ pub enum CheckpointError {
     AnchorFingerprintMismatch,
     CursorNotFound,
     CursorAfterAnchor,
+    CursorInsideOpenPair,
     DoubleCandidateAfterCursor,
     DigestMismatch,
     CutMismatch,
@@ -148,6 +150,7 @@ impl fmt::Display for CheckpointError {
             Self::MisplacedSystemMessage => "pi checkpoint system message is out of place",
             Self::NotTextOnly => "pi checkpoint message is not text-only",
             Self::AssistantNotStopped => "pi checkpoint assistant turn did not stop cleanly",
+            Self::BlankMessageText => "pi checkpoint message text is blank",
             Self::IncompletePair => "pi checkpoint message pairs are incomplete",
             Self::AnchorNotFound => "pi checkpoint anchor entry is not found",
             Self::AnchorNotUser => "pi checkpoint anchor entry is not a user message",
@@ -155,6 +158,9 @@ impl fmt::Display for CheckpointError {
             Self::AnchorFingerprintMismatch => "pi checkpoint anchor fingerprint does not match",
             Self::CursorNotFound => "pi checkpoint append cursor is not found",
             Self::CursorAfterAnchor => "pi checkpoint append cursor is not before the anchor",
+            Self::CursorInsideOpenPair => {
+                "pi checkpoint append cursor is inside an open message pair"
+            }
             Self::DoubleCandidateAfterCursor => {
                 "pi checkpoint has another user candidate after the append cursor"
             }
@@ -572,6 +578,18 @@ pub fn derive_prefix_before(
     })
 }
 
+/// Разрешить якорь в момент покоя: после доверенного курсора до доказанного листа
+/// ровно один пользователь, и это якорь. Исторический срез с поздним суффиксом
+/// остаётся у [`derive_prefix_before`].
+pub fn resolve_anchor_at_settle(
+    _bytes: &[u8],
+    _expected: &SnapshotExpectation<'_>,
+    _cursor: AppendCursor<'_>,
+    _anchor: &UserAnchor<'_>,
+) -> Result<PrefixCut, CheckpointError> {
+    Err(CheckpointError::CutMismatch)
+}
+
 /// Издатель повторно проверяет снимок этими байтами сразу перед публикацией и запуском.
 pub fn verify_snapshot_again(
     bytes: &[u8],
@@ -693,6 +711,27 @@ mod tests {
                 "api": "openai-completions", "provider": "fake-provider",
                 "model": "fake-model", "stopReason": stop,
             },
+        })
+        .to_string()
+    }
+
+    fn assistant_terminal(text: &str, stop: Option<&str>, error: Option<Value>) -> String {
+        let mut message = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+            "api": "openai-completions", "provider": "fake-provider",
+            "model": "fake-model",
+        });
+        if let Some(stop) = stop {
+            message["stopReason"] = json!(stop);
+        }
+        if let Some(error) = error {
+            message["errorMessage"] = error;
+        }
+        json!({
+            "type": "message", "id": "a1", "parentId": "u1",
+            "timestamp": "2026-12-02T05:47:06.674Z",
+            "message": message,
         })
         .to_string()
     }
@@ -1177,5 +1216,225 @@ mod tests {
             validate_settled_snapshot(&bytes_of(&lines), &expectation(&leaf)),
             Err(CheckpointError::TooManyEntries)
         );
+    }
+
+    #[test]
+    fn blank_text_and_unproven_terminal_status_are_rejected() {
+        let case = |assistant_line: String| {
+            let mut lines = first_turn_lines();
+            lines[5] = assistant_line;
+            validate_settled_snapshot(&bytes_of(&lines), &expectation("a1"))
+        };
+        // Pi 1.10.0 всегда пишет stopReason: отсутствие — не доказанный покой.
+        assert_eq!(
+            case(assistant_terminal("answer alpha", None, None)),
+            Err(CheckpointError::AssistantNotStopped)
+        );
+        assert_eq!(
+            case(assistant_terminal(
+                "answer alpha",
+                Some("stop"),
+                Some(json!("boom")),
+            )),
+            Err(CheckpointError::AssistantNotStopped)
+        );
+        assert_eq!(
+            case(assistant_terminal(
+                "answer alpha",
+                Some("stop"),
+                Some(json!(42)),
+            )),
+            Err(CheckpointError::AssistantNotStopped)
+        );
+        assert!(
+            case(assistant_terminal(
+                "answer alpha",
+                Some("stop"),
+                Some(json!("")),
+            ))
+            .is_ok()
+        );
+        assert!(
+            case(assistant_terminal(
+                "answer alpha",
+                Some("stop"),
+                Some(Value::Null),
+            ))
+            .is_ok()
+        );
+        assert_eq!(
+            case(assistant_terminal("   ", Some("stop"), None)),
+            Err(CheckpointError::BlankMessageText)
+        );
+        assert_eq!(
+            case(assistant_terminal("", Some("stop"), None)),
+            Err(CheckpointError::BlankMessageText)
+        );
+
+        for blank in ["", "  \t "] {
+            let lines = vec![
+                header_line(),
+                user("u1", None, blank),
+                assistant("a1", Some("u1"), "answer"),
+            ];
+            assert_eq!(
+                validate_settled_snapshot(&bytes_of(&lines), &expectation("a1")),
+                Err(CheckpointError::BlankMessageText)
+            );
+        }
+    }
+
+    #[test]
+    fn entry_cap_is_enforced_before_deserializing_later_lines() {
+        // Битый хвост за пределом: предел срабатывает раньше его разбора.
+        let mut text = format!("{}\n", header_line());
+        for _ in 0..MAX_CHECKPOINT_ENTRIES {
+            text.push_str("{}\n");
+        }
+        text.push_str("not json\n");
+        assert_eq!(
+            validate_settled_snapshot(text.as_bytes(), &expectation("a1")),
+            Err(CheckpointError::TooManyEntries)
+        );
+    }
+
+    #[test]
+    fn entry_ids_with_whitespace_control_or_excess_size_are_rejected() {
+        for bad_id in ["bad id", "bad\u{0001}id", &"x".repeat(129)] {
+            let lines = vec![
+                header_line(),
+                user(bad_id, None, "alpha"),
+                assistant("a1", Some(bad_id), "answer"),
+            ];
+            assert_eq!(
+                validate_settled_snapshot(&bytes_of(&lines), &expectation("a1")),
+                Err(CheckpointError::MalformedLine),
+                "id case must be rejected"
+            );
+        }
+        let ok_id = "x".repeat(128);
+        let lines = vec![
+            header_line(),
+            user(&ok_id, None, "alpha"),
+            assistant("a1", Some(&ok_id), "answer"),
+        ];
+        assert!(validate_settled_snapshot(&bytes_of(&lines), &expectation("a1")).is_ok());
+    }
+
+    #[test]
+    fn cursor_inside_open_pair_is_rejected_but_preamble_cursor_is_allowed() {
+        let lines = vec![
+            header_line(),
+            user("u1", None, "alpha"),
+            assistant("a1", Some("u1"), "answer"),
+            user("u2", Some("a1"), "beta"),
+            assistant("a2", Some("u2"), "answer two"),
+        ];
+        let bytes = bytes_of(&lines);
+        assert_eq!(
+            derive_prefix_before(
+                &bytes,
+                &expectation("a2"),
+                AppendCursor::After("u1"),
+                &anchor("u2", Some("a1"), "beta"),
+            ),
+            Err(CheckpointError::CursorInsideOpenPair)
+        );
+
+        // Доброкачественная запись между пользователем и ассистентом — всё ещё открытая пара.
+        let lines = vec![
+            header_line(),
+            user("u1", None, "alpha"),
+            model_change("mx", Some("u1")),
+            assistant("a1", Some("mx"), "answer"),
+            user("u2", Some("a1"), "beta"),
+            assistant("a2", Some("u2"), "answer two"),
+        ];
+        let bytes = bytes_of(&lines);
+        assert_eq!(
+            derive_prefix_before(
+                &bytes,
+                &expectation("a2"),
+                AppendCursor::After("mx"),
+                &anchor("u2", Some("a1"), "beta"),
+            ),
+            Err(CheckpointError::CursorInsideOpenPair)
+        );
+
+        // Метаданные преамбулы до первого ввода — законный курсор покоя.
+        let bytes = bytes_of(&first_turn_lines());
+        for cursor in ["t1", "s1"] {
+            let cut = derive_prefix_before(
+                &bytes,
+                &expectation("a1"),
+                AppendCursor::After(cursor),
+                &anchor("u1", Some("s1"), "alpha"),
+            )
+            .unwrap();
+            assert_eq!(cut.prefix_pair_count, 0);
+            assert_eq!(cut.prefix_entry_count, 3);
+        }
+    }
+
+    #[test]
+    fn settle_resolution_requires_single_user_after_cursor() {
+        let lines = vec![
+            header_line(),
+            user("u1", None, "same"),
+            assistant("a1", Some("u1"), "first"),
+            user("u2", Some("a1"), "same"),
+            assistant("a2", Some("u2"), "second"),
+            user("u3", Some("a2"), "same"),
+            assistant("a3", Some("u3"), "third"),
+        ];
+        let bytes = bytes_of(&lines);
+
+        // Исторический срез до u2 при уже завершённом суффиксе остаётся доступным.
+        assert!(
+            derive_prefix_before(
+                &bytes,
+                &expectation("a3"),
+                AppendCursor::After("a1"),
+                &anchor("u2", Some("a1"), "same"),
+            )
+            .is_ok()
+        );
+        // В момент покоя после курсора обязан быть ровно один пользователь: якорь.
+        assert_eq!(
+            resolve_anchor_at_settle(
+                &bytes,
+                &expectation("a3"),
+                AppendCursor::After("a1"),
+                &anchor("u2", Some("a1"), "same"),
+            ),
+            Err(CheckpointError::DoubleCandidateAfterCursor)
+        );
+        let cut = resolve_anchor_at_settle(
+            &bytes,
+            &expectation("a3"),
+            AppendCursor::After("a2"),
+            &anchor("u3", Some("a2"), "same"),
+        )
+        .unwrap();
+        assert_eq!(cut.prefix_pair_count, 2);
+        assert_eq!(
+            resolve_anchor_at_settle(
+                &bytes,
+                &expectation("a3"),
+                AppendCursor::FirstInput,
+                &anchor("u1", None, "same"),
+            ),
+            Err(CheckpointError::DoubleCandidateAfterCursor)
+        );
+
+        let single = bytes_of(&first_turn_lines());
+        let cut = resolve_anchor_at_settle(
+            &single,
+            &expectation("a1"),
+            AppendCursor::FirstInput,
+            &anchor("u1", Some("s1"), "alpha"),
+        )
+        .unwrap();
+        assert_eq!(cut.prefix_pair_count, 0);
     }
 }
