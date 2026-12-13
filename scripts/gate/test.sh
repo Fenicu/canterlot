@@ -1897,6 +1897,163 @@ env CANTERLOT_NO_LEASE=1 CANTERLOT_GATE_CONTAINER=1 HOME="$ck/fakehome" \
     bash "$ck/scripts/check.sh" --fast --base "$ck_base" >"$out" 2>&1 || true
 if grep -q 'настоящего Docker' "$out"; then cat "$out" >&2; fail 'check.sh --fast: обычный diff отклонён как Docker'; fi
 
+# --- свежесть тёплого target: время отслеживаемых файлов до первой сборки ---
+# Синтетический Cargo-проект без зависимостей в стабильном каталоге (как /src в
+# контейнере): build.rs смотрит каталог probe/ целиком, main.rs меняется в том
+# же пути. B пишется и коммитится, затем файлам и каталогам ставится явное
+# старое время (эпоха 946684800) — как у копии, созданной до очереди аренды:
+# тёплая сборка без освежения обязана показать устаревшие mainA-A, после
+# освежения — mainB-B. Ожиданий по времени нет, только явные метки.
+eval "$(sed -n '/^refresh_tracked_mtimes() {$/,/^}$/p' scripts/gate/in-container.sh)"
+declare -F refresh_tracked_mtimes >/dev/null \
+    || fail 'refresh_tracked_mtimes не извлёкся из in-container.sh'
+command -v cargo >/dev/null || fail 'нет cargo для синтетического репродуктора свежести'
+fresh_old=946684800
+fresh_root="$tmp/freshness"
+fresh_proj="$fresh_root/src"
+mkdir -p "$fresh_proj/src" "$fresh_proj/probe"
+cat >"$fresh_proj/Cargo.toml" <<'EOF'
+[package]
+name = "freshness-probe"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+EOF
+cat >"$fresh_proj/build.rs" <<'EOF'
+fn main() {
+    println!("cargo:rerun-if-changed=probe");
+    let v = std::fs::read_to_string("probe/value.txt").unwrap();
+    println!("cargo:rustc-env=PROBE={}", v.trim());
+}
+EOF
+printf 'fn main() { println!("mainA-{}", env!("PROBE")); }\n' >"$fresh_proj/src/main.rs"
+printf 'A\n' >"$fresh_proj/probe/value.txt"
+printf '#!/bin/sh\necho tool\n' >"$fresh_proj/tool.sh"
+chmod 0755 "$fresh_proj/tool.sh"
+(
+    cd "$fresh_proj"
+    git init -q
+    git config user.email gate@example.invalid
+    git config user.name gate
+    git config commit.gpgsign false
+    git add .
+    git commit -qm A
+)
+fresh_env=(env CARGO_HOME="$fresh_root/cargo-home" CARGO_TARGET_DIR="$fresh_root/target" CARGO_NET_OFFLINE=true)
+fresh_run() {
+    "${fresh_env[@]}" cargo build --quiet --offline --manifest-path "$fresh_proj/Cargo.toml" \
+        >"$out" 2>&1 || { cat "$out" >&2; return 1; }
+    "$fresh_root/target/debug/freshness-probe"
+}
+got=$(fresh_run) || fail 'синтетическая сборка A упала'
+[[ "$got" == 'mainA-A' ]] || fail "синтетика A: вывод $got вместо mainA-A"
+printf 'fn main() { println!("mainB-{}", env!("PROBE")); }\n' >"$fresh_proj/src/main.rs"
+printf 'B\n' >"$fresh_proj/probe/value.txt"
+git -C "$fresh_proj" add .
+git -C "$fresh_proj" commit -qm B
+touch -d "@$fresh_old" "$fresh_proj/Cargo.toml" "$fresh_proj/build.rs" "$fresh_proj/tool.sh" \
+    "$fresh_proj/src/main.rs" "$fresh_proj/probe/value.txt" \
+    "$fresh_proj/src" "$fresh_proj/probe" "$fresh_proj"
+got=$(fresh_run) || fail 'синтетическая тёплая сборка B упала'
+[[ "$got" == 'mainA-A' ]] \
+    || fail "тёплая сборка без освежения не устарела ($got вместо mainA-A): репродуктор не детерминирован"
+run 0 refresh_tracked_mtimes "$fresh_proj"
+[[ -z "$(git -C "$fresh_proj" status --porcelain)" ]] \
+    || fail 'освежение испортило чистоту рабочей копии'
+grep -qx 'B' "$fresh_proj/probe/value.txt" || fail 'освежение изменило содержимое файла'
+grep -q 'mainB-' "$fresh_proj/src/main.rs" || fail 'освежение изменило содержимое main.rs'
+[[ "$(stat -c %a "$fresh_proj/tool.sh")" == 755 ]] || fail 'освежение изменило режим файла'
+for fresh_path in "$fresh_proj/tool.sh" "$fresh_proj/src/main.rs" "$fresh_proj/probe/value.txt" \
+    "$fresh_proj/src" "$fresh_proj/probe"; do
+    (( $(stat -c %Y "$fresh_path") > fresh_old )) \
+        || fail "время не освежено: $fresh_path"
+done
+got=$(fresh_run) || fail 'синтетическая сборка после освежения упала'
+[[ "$got" == 'mainB-B' ]] || fail "после освежения вывод $got вместо mainB-B"
+
+# Охранные случаи освежения: ссылка-лист не ведёт наружу, остальные — отказ.
+new_fresh_repo() {
+    local dir=$1
+    mkdir -p "$dir"
+    (
+        cd "$dir"
+        git init -q
+        git config user.email gate@example.invalid
+        git config user.name gate
+        git config commit.gpgsign false
+    )
+}
+# Ссылка-лист: время самой ссылки освежается, цель наружу не трогается.
+fg="$tmp/fresh-link"
+new_fresh_repo "$fg"
+printf 'outside\n' >"$fresh_root/outside.txt"
+printf 'inside\n' >"$fg/real.txt"
+ln -s "$fresh_root/outside.txt" "$fg/link.txt"
+git -C "$fg" add .
+git -C "$fg" commit -qm base
+touch -d "@$fresh_old" "$fresh_root/outside.txt"
+touch -h -d "@$fresh_old" "$fg/link.txt"
+touch -d "@$fresh_old" "$fg/real.txt"
+run 0 refresh_tracked_mtimes "$fg"
+[[ "$(stat -c %Y "$fresh_root/outside.txt")" == "$fresh_old" ]] \
+    || fail 'освежение пошло по ссылке наружу'
+(( $(stat -c %Y "$fg/link.txt") > fresh_old )) || fail 'время самой ссылки не освежено'
+[[ -z "$(git -C "$fg" status --porcelain)" ]] || fail 'освежение ссылки испортило чистоту'
+# Ссылка-каталог в пути файла: отказ, файл снаружи не тронут.
+fg="$tmp/fresh-linkdir"
+new_fresh_repo "$fg"
+mkdir -p "$fg/dir" "$fresh_root/outside-dir"
+printf 'x\n' >"$fg/dir/file.txt"
+git -C "$fg" add .
+git -C "$fg" commit -qm base
+printf 'y\n' >"$fresh_root/outside-dir/file.txt"
+touch -d "@$fresh_old" "$fresh_root/outside-dir/file.txt" "$fresh_root/outside-dir"
+rm -rf "$fg/dir"
+ln -s "$fresh_root/outside-dir" "$fg/dir"
+run 1 refresh_tracked_mtimes "$fg"
+grep -q 'ссылка' "$out" || fail 'нет отказа для ссылки-каталога в пути'
+[[ "$(stat -c %Y "$fresh_root/outside-dir/file.txt")" == "$fresh_old" ]] \
+    || fail 'освежение пошло через ссылку-каталог'
+# Жёсткая связь: отказ, общее время не сдвинуто.
+fg="$tmp/fresh-hardlink"
+new_fresh_repo "$fg"
+printf 'x\n' >"$fg/file.txt"
+git -C "$fg" add .
+git -C "$fg" commit -qm base
+ln "$fg/file.txt" "$fresh_root/hardlink-outside.txt"
+touch -d "@$fresh_old" "$fg/file.txt"
+run 1 refresh_tracked_mtimes "$fg"
+grep -q 'жёсткие связи' "$out" || fail 'нет отказа для жёсткой связи'
+[[ "$(stat -c %Y "$fresh_root/hardlink-outside.txt")" == "$fresh_old" ]] \
+    || fail 'освежение сдвинуло время файла с жёсткой связью'
+# Отсутствующий отслеживаемый файл: отказ без создания.
+fg="$tmp/fresh-missing"
+new_fresh_repo "$fg"
+printf 'x\n' >"$fg/file.txt"
+git -C "$fg" add .
+git -C "$fg" commit -qm base
+rm -f "$fg/file.txt"
+run 1 refresh_tracked_mtimes "$fg"
+grep -q 'отсутствует' "$out" || fail 'нет отказа для отсутствующего файла'
+[[ ! -e "$fg/file.txt" ]] || fail 'освежение создало отсутствующий файл'
+# Отслеживаемый путь под target: отказ, время не сдвинуто.
+fg="$tmp/fresh-target"
+new_fresh_repo "$fg"
+mkdir -p "$fg/target"
+printf 'x\n' >"$fg/target/x.txt"
+git -C "$fg" add -f target/x.txt
+git -C "$fg" commit -qm base
+touch -d "@$fresh_old" "$fg/target/x.txt"
+run 1 refresh_tracked_mtimes "$fg"
+grep -q 'запретным' "$out" || fail 'нет отказа для отслеживаемого пути под target'
+[[ "$(stat -c %Y "$fg/target/x.txt")" == "$fresh_old" ]] \
+    || fail 'освежение тронуло запретный каталог target'
+# Обычный каталог без git: отказ.
+mkdir -p "$fresh_root/notgit"
+run 1 refresh_tracked_mtimes "$fresh_root/notgit"
+grep -q 'FATAL' "$out" || fail 'нет отказа для каталога без git'
+
 if command -v shellcheck >/dev/null 2>&1; then
     shellcheck scripts/gate.sh scripts/gate-coverage.sh scripts/gate-remote.sh \
         scripts/gate/in-container.sh scripts/gate/runner-gate.sh scripts/gate/test.sh \

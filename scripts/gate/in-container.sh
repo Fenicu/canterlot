@@ -14,6 +14,9 @@
 #
 # Только внутри контейнера гейта: скрипт отказывает без метки CANTERLOT_GATE_CONTAINER=1,
 # которую ставят scripts/gate-remote.sh и scripts/gate/runner-gate.sh, и с непустым /tmp.
+# После всех отказов предусловий, до первого Cargo, освежается время отслеживаемых
+# файлов рабочей копии (refresh_tracked_mtimes): копия задачи создана до очереди
+# аренды и может оказаться старше артефактов в общем тёплом target.
 #
 # Окружение готовит scripts/gate-remote.sh:
 #   /src              рабочая копия на проверяемом коммите (сюда же пишется
@@ -31,6 +34,89 @@
 # Формат result.txt и state.tsv — как у scripts/gate.sh: строка с кодами возврата и
 # временами, затем сводка nextest и первые упавшие тесты.
 set -euo pipefail
+
+# Рабочая копия задачи создаётся до очереди аренды, а target общий на все задачи
+# репозитория: свежесть Cargo считается только по времени файлов, поэтому копия
+# со старым временем выглядит свежей рядом с артефактами предыдущей задачи, даже
+# если содержимое другое (пропадают новые файлы миграций, правки в тех же путях).
+# Обновление времени всех отслеживаемых файлов до первой сборки заставляет
+# пересобрать локальные крейты, не трогая содержимое, режим и кэш зависимостей;
+# каталоги тоже касаются — build.rs может смотреть каталог целиком. Ошибка или
+# небезопасный путь — отказ: тихий пропуск оставил бы устаревший артефакт.
+# Ссылку-лист касаются саму по себе (-h), а не по ней; жёсткие связи,
+# отсутствующие файлы и пути под .git/target/каталогами результата отказывают.
+refresh_tracked_mtimes() {
+    local dir=$1 root top rel full cur rest part parent base links count=0
+    local -A dirs=()
+    root=$(realpath -e -- "$dir") \
+        || { printf 'FATAL: каталог рабочей копии не разрешить: %s\n' "$dir" >&2; return 1; }
+    [[ -d "$root" && ! -L "$root" ]] \
+        || { printf 'FATAL: рабочая копия не каталог или ссылка: %s\n' "$root" >&2; return 1; }
+    top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null) \
+        || { printf 'FATAL: %s не корень рабочей копии git\n' "$root" >&2; return 1; }
+    top=$(realpath -e -- "$top") \
+        || { printf 'FATAL: корень рабочей копии git не разрешить: %s\n' "$top" >&2; return 1; }
+    [[ "$top" == "$root" ]] \
+        || { printf 'FATAL: %s не корень рабочей копии git (корень %s)\n' "$root" "$top" >&2; return 1; }
+    # Вывод по NUL в переменную не соберёшь, а ошибка git в подстановке процесса
+    # потеряется: сначала проверяем команду до цикла, при аренде деревья никто
+    # не меняет, поэтому второе чтение даст то же.
+    git -C "$root" ls-files -z >/dev/null 2>/dev/null \
+        || { printf 'FATAL: git ls-files в %s не работает\n' "$root" >&2; return 1; }
+    dirs["$root"]=1
+    while IFS= read -r -d '' rel; do
+        count=$((count + 1))
+        base=${rel##*/}
+        [[ -n "$rel" && "$rel" != /* && "$base" != . && "$base" != .. ]] \
+            || { printf 'FATAL: небезопасный отслеживаемый путь: %s\n' "$rel" >&2; return 1; }
+        case "$rel" in
+            .git | .git/* | target | target/* | .fast-out | .fast-out/* | .gate-out | .gate-out/*)
+                printf 'FATAL: отслеживаемый путь под запретным каталогом: %s\n' "$rel" >&2
+                return 1 ;;
+        esac
+        parent=${rel%/*}
+        [[ "$parent" != "$rel" ]] || parent=""
+        cur=$root
+        rest=$parent
+        while [[ -n "$rest" ]]; do
+            part=${rest%%/*}
+            [[ -n "$part" && "$part" != . && "$part" != .. ]] \
+                || { printf 'FATAL: небезопасный отслеживаемый путь: %s\n' "$rel" >&2; return 1; }
+            if [[ "$rest" == */* ]]; then rest=${rest#*/}; else rest=""; fi
+            cur="$cur/$part"
+            [[ -d "$cur" && ! -L "$cur" ]] \
+                || { printf 'FATAL: каталог отслеживаемого пути отсутствует или ссылка: %s\n' "$cur" >&2; return 1; }
+            dirs["$cur"]=1
+        done
+        full="$root/$rel"
+        if [[ -L "$full" ]]; then
+            touch -h -c -- "$full" \
+                || { printf 'FATAL: не удалось обновить время ссылки: %s\n' "$rel" >&2; return 1; }
+        elif [[ -d "$full" ]]; then
+            # Запись подмодуля: касаемся только каталога, внутрь чужого дерева не идём.
+            touch -c -- "$full" \
+                || { printf 'FATAL: не удалось обновить время каталога: %s\n' "$rel" >&2; return 1; }
+        elif [[ -f "$full" ]]; then
+            links=$(stat -c %h -- "$full") \
+                || { printf 'FATAL: не удалось проверить файл: %s\n' "$rel" >&2; return 1; }
+            [[ "$links" == 1 ]] \
+                || { printf 'FATAL: отслеживаемый файл имеет жёсткие связи, касание задело бы чужой путь: %s\n' "$rel" >&2; return 1; }
+            touch -c -- "$full" \
+                || { printf 'FATAL: не удалось обновить время файла: %s\n' "$rel" >&2; return 1; }
+        else
+            printf 'FATAL: отслеживаемый путь отсутствует или не обычный файл: %s\n' "$rel" >&2
+            return 1
+        fi
+    done < <(git -C "$root" ls-files -z)
+    ((count > 0)) \
+        || { printf 'FATAL: в %s нет отслеживаемых файлов\n' "$root" >&2; return 1; }
+    for cur in "${!dirs[@]}"; do
+        [[ -d "$cur" && ! -L "$cur" ]] \
+            || { printf 'FATAL: каталог рабочей копии изменился или ссылка: %s\n' "$cur" >&2; return 1; }
+        touch -c -- "$cur" \
+            || { printf 'FATAL: не удалось обновить время каталога: %s\n' "$cur" >&2; return 1; }
+    done
+}
 
 # Локаль — C.UTF-8 из образа, как на VM. LC_ALL=C ломает тесты супервизоров:
 # запуск двойников CLI в них уходит в таймаут (проверено: 20 падений вместо 2).
@@ -156,6 +242,14 @@ started=$SECONDS
 phase() { printf '\n==> %s\n' "$1"; phase_started=$SECONDS; }
 phase_done() { printf '    %s: %ds\n' "$1" $((SECONDS - phase_started)); }
 die() { printf 'FATAL: %s\n' "$*" >&2; exit 1; }
+
+# Все отказы предусловий выше уже пройдены (метка контейнера, HEAD, чистота
+# быстрого пути, пустой /tmp), а Cargo ещё не вызывался: время отслеживаемых
+# файлов освежается ровно здесь, до любой сборки на тёплом target. Вне
+# контейнерных маршрутов (метка ставится только вызывающими скриптами) скрипт
+# отказывает раньше и чужую рабочую копию не трогает.
+refresh_tracked_mtimes "$src" \
+    || die 'не удалось обновить время отслеживаемых файлов рабочей копии'
 
 sha=$want_sha
 printf 'гейт %s: src=%s out=%s, pg=127.0.0.1:%s\n' "$sha" "$src" "$out" "$port"
