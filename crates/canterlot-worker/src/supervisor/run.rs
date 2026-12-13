@@ -1488,10 +1488,48 @@ impl Supervisor {
         if !matches!(self.lifecycle, Lifecycle::Draining { .. }) {
             self.record(body)?;
             self.sj.flush()?;
+            // Исход любого решения мог закрыть последний настоящий запрос при
+            // живом неподтверждённом: адаптер фазу после этого может не сообщить.
+            self.clear_stale_awaiting_phase()?;
         }
         self.send(up::Msg::DecisionOutcome(IpcOutcome {
             outcome: Some(outcome),
         }));
+        Ok(())
+    }
+
+    /// Неподтверждённое решение закрыло запрос для супервизора, но адаптер его
+    /// ещё держит и фазу ожидания не покидает (Claude выходит из неё только по
+    /// `Applied` и только когда его `requests` пуст). Последний настоящий запрос
+    /// может уйти позже и другим путём — применённым решением или закрытием от
+    /// адаптера, — и никакой фазы после этого не придёт: хаб по одной
+    /// опубликованной фазе держит очередь и отказывает «Отправить сейчас».
+    /// Публикуем `unknown` только пока есть неподтверждённая чистка, кэшированная
+    /// фаза — ожидание и открытых запросов не осталось; уже сообщённую адаптером
+    /// работу и обычный путь без неподтверждённых не трогаем. Запрос у адаптера
+    /// не трогаем: его по-прежнему снимает отказ в конце хода.
+    fn clear_stale_awaiting_phase(&mut self) -> Result<(), SupervisorError> {
+        if self.unconfirmed_cleanups.is_empty()
+            || matches!(self.lifecycle, Lifecycle::Draining { .. })
+        {
+            return Ok(());
+        }
+        let waiting = matches!(
+            self.last_phase.as_ref().map(|fact| fact.phase.as_str()),
+            Some("awaiting_permission" | "awaiting_answer")
+        );
+        if !waiting || self.sj.has_open_requests() {
+            return Ok(());
+        }
+        let changed = PhaseChanged {
+            execution_id: self.spec.execution_id.to_string(),
+            phase: snake(&Phase::Unknown),
+            tool_name: String::new(),
+            summary: String::new(),
+            retry: None,
+        };
+        self.last_phase = Some(changed.clone());
+        self.record(Body::PhaseChanged(changed))?;
         Ok(())
     }
 
@@ -2945,6 +2983,9 @@ impl Supervisor {
                 // Адаптер закрыл запрос у себя сам: отказ по концу хода не нужен.
                 self.unconfirmed_cleanups.remove(&request_id);
                 self.record(Body::RequestClosed(RequestClosed { request_id, reason }))?;
+                // Закрытие могло увести последний настоящий запрос при живом
+                // неподтверждённом: фазы после него адаптер может не прислать.
+                self.clear_stale_awaiting_phase()?;
             }
             AdapterEvent::Phase {
                 phase,
@@ -2955,6 +2996,9 @@ impl Supervisor {
                 if matches!(phase, Phase::AwaitingPermission | Phase::AwaitingAnswer)
                     && !self.sj.has_open_requests()
                 {
+                    // Кэшированная фаза ожидания при этом могла остаться от
+                    // неподтверждённого запроса: снять её, а не только отбросить новую.
+                    self.clear_stale_awaiting_phase()?;
                     return Ok(());
                 }
                 let ready = matches!(phase, Phase::AwaitingInput);
@@ -4891,6 +4935,10 @@ mod tests {
         /// Адаптер держит переданный ввод за ходом CLI: доказательство придёт позже.
         transmit_queued: bool,
         decision_undetermined: bool,
+        /// Запросы, по которым адаптер вернёт `Undetermined`, не трогая общий флаг.
+        undetermined_requests: Vec<String>,
+        /// Запросы, по которым адаптер подтвердит применение решения.
+        applied_requests: Vec<String>,
         decision_calls: Vec<String>,
         /// Запросы, которые адаптер всё ещё держит у себя после `Undetermined`:
         /// брокер Claude после ошибки записи возвращает вызов в pending.
@@ -4994,9 +5042,22 @@ mod tests {
         ) -> DecisionOutcome {
             let mut state = self.state.lock().unwrap();
             state.decision_calls.push(request_id.to_owned());
-            if state.decision_undetermined {
+            if state.decision_undetermined
+                || state
+                    .undetermined_requests
+                    .iter()
+                    .any(|id| id == request_id)
+            {
                 state.pending_requests.push(request_id.to_owned());
                 DecisionOutcome::Undetermined
+            } else if state.applied_requests.iter().any(|id| id == request_id) {
+                state
+                    .pending_requests
+                    .retain(|pending| pending != request_id);
+                DecisionOutcome::Applied(crate::adapter::DecisionProof {
+                    proof_kind: "stub_applied".into(),
+                    payload: serde_json::json!({"request_id": request_id}),
+                })
             } else {
                 DecisionOutcome::NotApplied("stub".into())
             }
@@ -7359,6 +7420,448 @@ mod tests {
         assert!(
             state.lock().unwrap().refused.is_empty(),
             "an adapter-closed request is not refused again at turn end"
+        );
+    }
+
+    fn phase_event(phase: crate::adapter::Phase) -> AdapterEvent {
+        AdapterEvent::Phase {
+            phase,
+            tool_name: None,
+            summary: None,
+        }
+    }
+
+    fn permission_decision(
+        supervisor: &Supervisor,
+        request_id: &str,
+        decision_id: &str,
+    ) -> DeliverDecision {
+        DeliverDecision {
+            request_id: request_id.into(),
+            decision_id: decision_id.into(),
+            generation: supervisor.spec.generation,
+            kind: "permission".into(),
+            decision_payload_json: serde_json::to_vec(&DecisionPayload::Permission {
+                behavior: canterlot_proto::requests::PermissionBehavior::Allow,
+                message: None,
+            })
+            .unwrap(),
+        }
+    }
+
+    fn shipped_phases(bodies: &[Body]) -> Vec<&str> {
+        bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::PhaseChanged(fact) => Some(fact.phase.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Фазы после неподтверждённого факта: журнал в тестах отдаётся целиком,
+    /// поэтому до решения фазы смотреть нельзя.
+    fn phases_after_unconfirmed(bodies: &[Body]) -> Vec<&str> {
+        let at = bodies
+            .iter()
+            .rposition(|body| matches!(body, Body::DecisionUnconfirmed(_)))
+            .expect("the unconfirmed fact is shipped");
+        shipped_phases(&bodies[at + 1..])
+    }
+
+    /// Неподтверждённое решение последнего открытого запроса: адаптер фазу ожидания
+    /// сам не покидает (Claude выходит из неё только по `Applied`), а CLI молчит.
+    /// Супервизор обязан снять устаревшую кэшированную и опубликованную фазу ожидания,
+    /// иначе хаб по фазе держит очередь и отказывает «Отправить сейчас», хотя
+    /// открытого запроса уже нет. Запрос у адаптера это не трогает: отказ — в конце хода.
+    #[tokio::test]
+    async fn an_unconfirmed_decision_clears_the_stale_awaiting_phase() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().decision_undetermined = true;
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-1"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(phase_event(crate::adapter::Phase::AwaitingPermission))
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .last_phase
+                .as_ref()
+                .map(|fact| fact.phase.as_str()),
+            Some("awaiting_permission"),
+            "the waiting phase is cached and published before the decision"
+        );
+        let _ = shipped_bodies(&mut supervisor);
+        supervisor
+            .on_decision(permission_decision(&supervisor, "req-1", "d1"))
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert_eq!(
+            phases_after_unconfirmed(&bodies).last(),
+            Some(&"unknown"),
+            "the stale waiting phase is cleared in the journal: {bodies:?}"
+        );
+        assert_eq!(
+            supervisor
+                .last_phase
+                .as_ref()
+                .map(|fact| fact.phase.as_str()),
+            Some("unknown"),
+            "the cached phase no longer says awaiting"
+        );
+        // Адаптер запрос по-прежнему держит: решение не передано повторно,
+        // отказ не выдуман до конца хода.
+        assert_eq!(state.lock().unwrap().decision_calls, ["req-1"]);
+        assert_eq!(state.lock().unwrap().pending_requests, ["req-1"]);
+        assert!(state.lock().unwrap().refused.is_empty());
+        // Сигнал жизни хода повторяет кэш: устаревшее ожидание не воскресает.
+        supervisor.last_progress_record = None;
+        supervisor
+            .on_adapter_event(AdapterEvent::Progress)
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        // После подтверждения и компакции журнал может отдать только новую запись.
+        let phases = match bodies
+            .iter()
+            .rposition(|body| matches!(body, Body::DecisionUnconfirmed(_)))
+        {
+            Some(at) => shipped_phases(&bodies[at + 1..]),
+            None => shipped_phases(&bodies),
+        };
+        assert_eq!(
+            phases.last(),
+            Some(&"unknown"),
+            "progress heartbeat re-emits the cleared phase: {bodies:?}"
+        );
+        assert!(
+            !phases.contains(&"awaiting_permission"),
+            "the waiting phase does not come back: {bodies:?}"
+        );
+        // Прежняя чистка в конце хода цела: запрос у адаптера снимается отказом.
+        supervisor
+            .on_adapter_event(run_finished(first.0, crate::adapter::RunEnd::Completed))
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().refused, ["req-1"]);
+    }
+
+    /// Живой соседний запрос: фаза ожидания настоящая, сброс по неподтверждённому
+    /// решению другого запроса её не снимает.
+    #[tokio::test]
+    async fn an_unconfirmed_decision_keeps_the_waiting_phase_while_a_sibling_is_open() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().decision_undetermined = true;
+        queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-1"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-2"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(phase_event(crate::adapter::Phase::AwaitingPermission))
+            .await
+            .unwrap();
+        let _ = shipped_bodies(&mut supervisor);
+        supervisor
+            .on_decision(permission_decision(&supervisor, "req-1", "d1"))
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            phases_after_unconfirmed(&bodies).is_empty(),
+            "the waiting phase stands while the sibling request is open: {bodies:?}"
+        );
+        assert_eq!(
+            supervisor
+                .last_phase
+                .as_ref()
+                .map(|fact| fact.phase.as_str()),
+            Some("awaiting_permission")
+        );
+        supervisor.last_progress_record = None;
+        supervisor
+            .on_adapter_event(AdapterEvent::Progress)
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert_eq!(
+            phases_after_unconfirmed(&bodies),
+            vec!["awaiting_permission"],
+            "heartbeat still reports the real waiting phase: {bodies:?}"
+        );
+        // Адаптер закрыл живой запрос и сообщил настоящую работу: она и побеждает.
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestClosed {
+                request_id: "req-2".into(),
+                reason: "answered".into(),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(phase_event(crate::adapter::Phase::Generating))
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .last_phase
+                .as_ref()
+                .map(|fact| fact.phase.as_str()),
+            Some("generating"),
+            "real adapter progress is never overridden"
+        );
+    }
+
+    /// Настоящий прогресс адаптера успел прийти до неподтверждённого исхода:
+    /// кэшированная фаза уже не ожидание, и сброс её не трогает.
+    #[tokio::test]
+    async fn an_unconfirmed_decision_does_not_override_reported_progress() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().decision_undetermined = true;
+        queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-1"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(phase_event(crate::adapter::Phase::AwaitingPermission))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(phase_event(crate::adapter::Phase::Generating))
+            .await
+            .unwrap();
+        let _ = shipped_bodies(&mut supervisor);
+        supervisor
+            .on_decision(permission_decision(&supervisor, "req-1", "d1"))
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            phases_after_unconfirmed(&bodies).is_empty(),
+            "no phase is fabricated over the reported progress: {bodies:?}"
+        );
+        assert_eq!(
+            supervisor
+                .last_phase
+                .as_ref()
+                .map(|fact| fact.phase.as_str()),
+            Some("generating")
+        );
+        assert_eq!(state.lock().unwrap().pending_requests, ["req-1"]);
+    }
+
+    /// Неподтверждённое решение не по последнему запросу: пока соседний жив,
+    /// фаза ожидания стоит. Но когда соседний применён, адаптер Claude фазу не
+    /// покидает — у него в `requests` остаётся неподтверждённый запрос, и
+    /// `leave_request_phase` молчит. Сброс обязан случиться в этот момент,
+    /// иначе молчащий CLI навсегда остаётся в опубликованном ожидании.
+    #[tokio::test]
+    async fn an_applied_sibling_after_an_unconfirmed_decision_clears_the_waiting_phase() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        {
+            let mut state = state.lock().unwrap();
+            state.undetermined_requests.push("req-1".into());
+            state.applied_requests.push("req-2".into());
+        }
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-1"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-2"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(phase_event(crate::adapter::Phase::AwaitingPermission))
+            .await
+            .unwrap();
+        supervisor
+            .on_decision(permission_decision(&supervisor, "req-1", "d1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .last_phase
+                .as_ref()
+                .map(|fact| fact.phase.as_str()),
+            Some("awaiting_permission"),
+            "the live sibling keeps the waiting phase"
+        );
+        assert_eq!(state.lock().unwrap().pending_requests, ["req-1"]);
+        // Соседнее решение применено: события фазы от адаптера не будет.
+        supervisor
+            .on_decision(permission_decision(&supervisor, "req-2", "d2"))
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().decision_calls,
+            ["req-1", "req-2"],
+            "each decision reaches the adapter once"
+        );
+        assert_eq!(
+            supervisor
+                .last_phase
+                .as_ref()
+                .map(|fact| fact.phase.as_str()),
+            Some("unknown"),
+            "retiring the last sibling clears the stale waiting phase without an adapter phase event"
+        );
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            shipped_phases(&bodies).contains(&"unknown"),
+            "the cleared phase is published: {bodies:?}"
+        );
+        // Запрос у адаптера не тронут: снятие по-прежнему в конце хода.
+        assert_eq!(state.lock().unwrap().pending_requests, ["req-1"]);
+        assert!(state.lock().unwrap().refused.is_empty());
+        supervisor.last_progress_record = None;
+        supervisor
+            .on_adapter_event(AdapterEvent::Progress)
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            !shipped_phases(&bodies).contains(&"awaiting_permission")
+                || shipped_phases(&bodies).last() == Some(&"unknown"),
+            "heartbeat does not rearm the stale wait: {bodies:?}"
+        );
+        assert_eq!(shipped_phases(&bodies).last(), Some(&"unknown"));
+        supervisor
+            .on_adapter_event(run_finished(first.0, crate::adapter::RunEnd::Completed))
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().refused,
+            ["req-1"],
+            "turn end still retires the request the adapter holds"
+        );
+    }
+
+    /// Тот же остаток, но последний соседний запрос закрывает сам адаптер
+    /// событием `RequestClosed` — и никакой фазы после него не приходит:
+    /// у адаптера неподтверждённый запрос остался в `requests`.
+    #[tokio::test]
+    async fn a_sibling_closed_by_the_adapter_after_an_unconfirmed_decision_clears_the_phase() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state
+            .lock()
+            .unwrap()
+            .undetermined_requests
+            .push("req-1".into());
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-1"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-2"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(phase_event(crate::adapter::Phase::AwaitingPermission))
+            .await
+            .unwrap();
+        supervisor
+            .on_decision(permission_decision(&supervisor, "req-1", "d1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .last_phase
+                .as_ref()
+                .map(|fact| fact.phase.as_str()),
+            Some("awaiting_permission"),
+            "the live sibling keeps the waiting phase"
+        );
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestClosed {
+                request_id: "req-2".into(),
+                reason: "cancelled".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .last_phase
+                .as_ref()
+                .map(|fact| fact.phase.as_str()),
+            Some("unknown"),
+            "the adapter retiring the last sibling clears the stale phase even without a phase event"
+        );
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            shipped_phases(&bodies).contains(&"unknown"),
+            "the cleared phase is published: {bodies:?}"
+        );
+        assert_eq!(state.lock().unwrap().pending_requests, ["req-1"]);
+        assert!(state.lock().unwrap().refused.is_empty());
+        supervisor.last_progress_record = None;
+        supervisor
+            .on_adapter_event(AdapterEvent::Progress)
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert_eq!(shipped_phases(&bodies).last(), Some(&"unknown"));
+        supervisor
+            .on_adapter_event(run_finished(first.0, crate::adapter::RunEnd::Completed))
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().refused, ["req-1"]);
+    }
+
+    /// Обычный путь без неподтверждённых решений не меняется: применённый
+    /// соседний запрос сам по себе фазу ожидания не сбрасывает — её уберёт
+    /// настоящая фаза адаптера, как раньше.
+    #[tokio::test]
+    async fn an_applied_sibling_without_unconfirmed_leaves_the_phase_unchanged() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().applied_requests.push("req-2".into());
+        queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-1"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(permission_opened("req-2"))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(phase_event(crate::adapter::Phase::AwaitingPermission))
+            .await
+            .unwrap();
+        let _ = shipped_bodies(&mut supervisor);
+        supervisor
+            .on_decision(permission_decision(&supervisor, "req-2", "d2"))
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            !shipped_phases(&bodies).contains(&"unknown"),
+            "no phase is fabricated without an unconfirmed cleanup: {bodies:?}"
+        );
+        assert_eq!(
+            supervisor
+                .last_phase
+                .as_ref()
+                .map(|fact| fact.phase.as_str()),
+            Some("awaiting_permission"),
+            "the ordinary applied path is unchanged"
         );
     }
 
