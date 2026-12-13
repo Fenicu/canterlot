@@ -6,22 +6,25 @@
   import { ApiError, NetworkError } from '#lib/api/http.js';
   import Button from '#lib/ui/Button.svelte';
   import {
-    ENABLED_NOTE, PAUSE_NOTE, SUGGESTION_HARNESSES, SUPPORTED_NOTICE_VERSION, conflictText,
-    loadFailureText, noticeLines, readConsent, unconfirmedResponseText, unknownOutcomeText,
+    AUTOMATIC_NOTE, ENABLED_NOTE, PAUSE_NOTE, PERMISSION_NOTE, SUGGESTION_HARNESSES,
+    SUPPORTED_NOTICE_VERSION, conflictRereadFailedText, conflictShownText, conflictText,
+    confirmsWrite, loadFailureText, noticeLines, readConsent, repeatConflictText,
+    unconfirmedResponseText, unknownOutcomeText,
     type Consent, type SuggestionHarness
   } from './suggestionConsent.js';
 
   interface Row {
     id: SuggestionHarness;
     title: string;
-    status: 'loading' | 'ready' | 'failed';
+    /** `unknown` — нет доказательства ни включения, ни выключения; переключателя нет. */
+    status: 'loading' | 'ready' | 'unknown';
+    unknown: 'load' | 'save' | null;
     enabled: boolean;
     revision: number;
     noticeVersion: number | null;
     requiredNoticeVersion: number;
     confirm: boolean;
     busy: boolean;
-    unknown: boolean;
     error: string;
   }
 
@@ -30,13 +33,13 @@
       id: entry.id,
       title: entry.title,
       status: 'loading',
+      unknown: null,
       enabled: false,
       revision: 0,
       noticeVersion: null,
       requiredNoticeVersion: 0,
       confirm: false,
       busy: false,
-      unknown: false,
       error: ''
     };
   }
@@ -67,46 +70,46 @@
   function accept(id: SuggestionHarness, consent: Consent, error: string) {
     patch(id, {
       status: 'ready',
+      unknown: null,
       enabled: consent.enabled,
       revision: consent.revision,
       noticeVersion: consent.noticeVersion,
       requiredNoticeVersion: consent.requiredNoticeVersion,
       confirm: false,
       busy: false,
-      unknown: false,
       error
     });
   }
 
-  /** Отказ загрузки или неразборчивый ответ: по умолчанию подсказки выключены и включать их нечем. */
-  function fail(id: SuggestionHarness, error: string) {
+  /** Нет доказательства состояния: ни включённого, ни выключенного переключателя. */
+  function unknownState(id: SuggestionHarness, unknown: 'load' | 'save', error: string) {
     patch(id, {
-      status: 'failed',
+      status: 'unknown',
+      unknown,
       enabled: false,
       revision: 0,
       noticeVersion: null,
       requiredNoticeVersion: 0,
       confirm: false,
       busy: false,
-      unknown: false,
       error
     });
   }
 
   async function load(id: SuggestionHarness) {
     const attempt = start(id);
-    patch(id, { status: 'loading', confirm: false, busy: false, unknown: false, error: '' });
+    patch(id, { status: 'loading', unknown: null, confirm: false, busy: false, error: '' });
     try {
       const { data } = await getSuggestionConsent(id);
       if (!live(id, attempt)) return;
       const read = readConsent(id, data);
-      if (!read.ok) { fail(id, loadFailureText(rowOf(id).title, read.reason)); return; }
+      if (!read.ok) { unknownState(id, 'load', loadFailureText(rowOf(id).title, read.reason)); return; }
       accept(id, read.consent, '');
     } catch (err) {
       if (!live(id, attempt)) return;
       // 404 — хаб старше этого экрана; это не обрыв связи, и повтор его не исправит.
       const reason = err instanceof ApiError && err.status === 404 ? 'missing' : 'network';
-      fail(id, loadFailureText(rowOf(id).title, reason));
+      unknownState(id, 'load', loadFailureText(rowOf(id).title, reason));
     }
   }
   onMount(() => { for (const entry of SUGGESTION_HARNESSES) void load(entry.id); });
@@ -115,18 +118,17 @@
   async function rereadAfterConflict(id: SuggestionHarness) {
     const title = rowOf(id).title;
     const attempt = start(id);
+    // Пока ответа нет, прежнее значение не выдаётся за текущее.
+    patch(id, { status: 'unknown', unknown: 'load', confirm: false, busy: true, error: conflictText(title) });
     try {
       const { data } = await getSuggestionConsent(id);
       if (!live(id, attempt)) return;
       const read = readConsent(id, data);
-      if (!read.ok) {
-        fail(id, `${conflictText(title)}. ${loadFailureText(title, read.reason)}`);
-        return;
-      }
-      accept(id, read.consent, conflictText(title));
+      if (!read.ok) { unknownState(id, 'load', `${conflictText(title)}. ${loadFailureText(title, read.reason)}`); return; }
+      accept(id, read.consent, conflictShownText(title));
     } catch {
       if (!live(id, attempt)) return;
-      patch(id, { busy: false, unknown: true, error: `${conflictText(title)}. Перечитать не удалось: нет связи с хабом` });
+      unknownState(id, 'load', conflictRereadFailedText(title));
     }
   }
 
@@ -136,22 +138,31 @@
     // Включение возможно только с версией предупреждения, текст которой приложение знает.
     if (enabled && row.requiredNoticeVersion !== SUPPORTED_NOTICE_VERSION) return;
     const title = row.title;
+    const write = {
+      enabled,
+      expectedRevision: row.revision,
+      // Выключение не записывает новую версию: хаб сохраняет прежнюю.
+      noticeVersion: enabled ? SUPPORTED_NOTICE_VERSION : row.noticeVersion
+    };
     const attempt = start(id);
-    patch(id, { busy: true, confirm: false, unknown: false, error: '' });
+    patch(id, { busy: true, confirm: false, error: '' });
     // Группа подтверждения исчезает вместе с кнопкой, на которой стоял фокус.
     focusSwitch(id);
     try {
       const { data } = await putSuggestionConsent(
         id,
         enabled
-          ? { enabled: true, expected_revision: row.revision, notice_version: row.requiredNoticeVersion }
-          : { enabled: false, expected_revision: row.revision },
+          ? { enabled: true, expected_revision: write.expectedRevision, notice_version: write.noticeVersion }
+          : { enabled: false, expected_revision: write.expectedRevision },
         crypto.randomUUID()
       );
       if (!live(id, attempt)) return;
       const read = readConsent(id, data);
-      // Ответ не подтверждает сохранённое согласие: показывать «включено» нельзя.
-      if (!read.ok) { fail(id, unconfirmedResponseText(title)); return; }
+      // Ответ подтверждает успех только при точном совпадении с отправленным действием.
+      if (!read.ok || !confirmsWrite(read.consent, write)) {
+        unknownState(id, 'save', unconfirmedResponseText(title));
+        return;
+      }
       accept(id, read.consent, '');
     } catch (err) {
       if (!live(id, attempt)) return;
@@ -159,9 +170,22 @@
         await rereadAfterConflict(id);
         return;
       }
-      const text = err instanceof NetworkError ? unknownOutcomeText(title) : errorText(err, unknownOutcomeText(title));
-      patch(id, { busy: false, unknown: true, error: text });
+      if (err instanceof ApiError && err.code === 'idempotency_conflict') {
+        unknownState(id, 'save', repeatConflictText(title));
+        return;
+      }
+      const detail = err instanceof NetworkError ? '' : errorText(err, '');
+      unknownState(
+        id,
+        'save',
+        detail ? `${detail}. Состояние не подтверждено; проверьте его перед повтором` : unknownOutcomeText(title)
+      );
     }
+  }
+
+  /** Недоступный переключатель остаётся на месте и не притворяется выключенным согласием. */
+  function controlState(row: Row) {
+    return { 'aria-disabled': row.status !== 'ready' || row.busy, 'aria-busy': row.busy };
   }
 
   function focusSwitch(id: SuggestionHarness) {
@@ -173,9 +197,14 @@
     focusSwitch(id);
   }
 
-  /** Недоступный переключатель остаётся на месте и не притворяется выключенным согласием. */
-  function controlState(row: Row) {
-    return { 'aria-disabled': row.status !== 'ready' || row.busy, 'aria-busy': row.busy };
+  function stateText(row: Row): string {
+    if (row.status === 'loading') return 'Загружаю…';
+    if (row.status === 'unknown') {
+      if (row.busy) return 'Проверяю…';
+      return row.unknown === 'save' ? 'Не подтверждено' : 'Неизвестно';
+    }
+    if (row.busy) return 'Сохраняю…';
+    return row.enabled ? 'Включено' : 'Выключено';
   }
 
   function toggle(row: Row) {
@@ -193,41 +222,45 @@
       <div class="row" data-harness={row.id}>
         <div class="head">
           <span class="name">{row.title}</span>
-          <span class="state">
-            {row.busy ? 'Сохраняю…' : row.status === 'loading' ? 'Загружаю…' : row.status === 'failed' ? 'Не включено' : row.enabled ? 'Включено' : 'Выключено'}
-          </span>
-          <button
-            type="button"
-            role="switch"
-            class="switch"
-            aria-checked={row.enabled}
-            aria-label="Подсказки для {row.title}"
-            id="suggestion-switch-{row.id}"
-            {...controlState(row)}
-            onclick={() => toggle(row)}
-          >
-            <span class="track" aria-hidden="true"><span class="knob"></span></span>
-          </button>
+          <span class="state" class:unknown={row.status !== 'ready'} role="status">{stateText(row)}</span>
+          {#if row.status === 'ready'}
+            <button
+              type="button"
+              role="switch"
+              class="switch"
+              aria-checked={row.enabled}
+              aria-label="Подсказки для {row.title}"
+              id="suggestion-switch-{row.id}"
+              {...controlState(row)}
+              onclick={() => toggle(row)}
+            >
+              <span class="track" aria-hidden="true"><span class="knob"></span></span>
+            </button>
+          {/if}
         </div>
 
-        {#if row.status === 'failed'}
-          <p class="error" role="alert">{row.error}</p>
-          <div class="actions"><Button onclick={() => void load(row.id)}>Повторить</Button></div>
-        {:else if row.confirm}
+        {#if row.confirm}
           <div class="confirm" role="group" aria-label="Включение подсказок для {row.title}">
             <p class="question">Включить подсказки для {row.title}?</p>
             <ul class="terms">
-              {#each noticeLines(row.title) as line (line)}<li>{line}</li>{/each}
+              {#each noticeLines() as line (line)}<li>{line}</li>{/each}
             </ul>
-            <p class="note">Разрешение не гарантирует, что открытая сессия поддерживает подсказки, и само не запускает запрос к модели</p>
+            <p class="note">{AUTOMATIC_NOTE}</p>
+            <p class="note">{PERMISSION_NOTE}</p>
             <div class="actions">
               <Button variant="primary" onclick={() => void save(row.id, true)}>Включить подсказки для {row.title}</Button>
               <Button onclick={() => cancelConfirm(row.id)}>Отмена</Button>
             </div>
           </div>
+        {:else if row.status === 'unknown'}
+          <p class="error" role="alert">{row.error}</p>
+          {#if row.busy}
+            <p class="note">Перечитываю состояние…</p>
+          {:else}
+            <div class="actions"><Button onclick={() => void load(row.id)}>Проверить состояние</Button></div>
+          {/if}
         {:else if row.status === 'ready'}
-          {#if row.error}<p class="error" role="alert">{row.error}</p>{/if}
-          {#if row.unknown}<div class="actions"><Button onclick={() => void load(row.id)}>Проверить состояние</Button></div>{/if}
+          {#if row.error}<p class="note" role="status">{row.error}</p>{/if}
           {#if row.enabled}
             <p class="note">{ENABLED_NOTE}</p>
             <p class="note">{PAUSE_NOTE}</p>
@@ -247,6 +280,7 @@
   .head { display: flex; align-items: center; gap: var(--s4); min-width: 0; }
   .name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: var(--weight-medium); }
   .state { flex: none; color: var(--secondary); font-size: var(--fs-sm); }
+  .state.unknown { color: var(--warning); }
   /* Тот же переключатель, что в общих настройках, но без мгновенной перемены: согласие
      меняется только после ответа хаба, а не по нажатию. */
   .switch { display: flex; flex: none; align-items: center; justify-content: center; width: var(--target); height: var(--target); min-height: var(--target); padding: var(--s0); background: var(--transparent); border-radius: var(--radius-round); }
