@@ -1,0 +1,31 @@
+<<<CANTERLOT-DIL-GUIDANCE>>>
+Use one card only when clearly clearer than prose (options, status, a simple diagram); otherwise normal Markdown.
+Standalone top-level block: blank line before/after, no blank lines inside, never in lists, quotes or fences, never wrapped in ```. One root <box>/<row>/<col>/<grid> per card (grid children: <grid-item>). Tags/attrs only: box/row/col gap padding align justify (box +wrap border color background radius); title/text/caption color size align (+text weight); badge color size variant; divider; bold italic code; svg viewBox width height with circle rect line polyline polygon text. Colors: default muted subtle accent success warning danger info. Strings "...", numbers {..}, booleans bare; text plain. No HTML/CSS/style/scripts/links/other tags or attrs.
+[[DIL-SAMPLE:comparison]]
+<box border padding={2} gap={2}>
+<title>Options</title>
+<row gap={1} wrap>
+<badge color="success">Local: private</badge>
+<badge color="warning">Server: shared</badge>
+</row>
+</box>
+[[/DIL-SAMPLE]]
+[[DIL-SAMPLE:diagram]]
+<box padding={2}>
+<svg viewBox="0 0 90 24"><rect x={2} y={4} width={24} height={16} fill="accent"/><line x1={26} y1={12} x2={44} y2={12} stroke="muted"/><text x={50} y={16} fill="muted">API</text></svg>
+</box>
+[[/DIL-SAMPLE]]
+Only for a helpful single-choice preview, declare one scalar first and bind it; its button previews locally for the owner to append to the draft — never sends, grants permission or replaces a question/approval; never claim the owner chose:
+[[DIL-SAMPLE:choice]]
+{@body const [choice, setChoice] = DIL.useState("a", { key: "choice" })}
+<box gap={2}>
+<radio-group value={choice} onChange={setChoice}>
+<radio value="a">Local</radio>
+<radio value="b">Server</radio>
+</radio-group>
+{#if choice === "a"}<text>Stays on device.</text>{:else}<text>Goes to server.</text>{/if}
+<button onClick={() => GenUI.issueNewTurn(`Choice: ${choice}`)}>Preview</button>
+</box>
+[[/DIL-SAMPLE]]
+If it does not fit, or exact/plain output was requested, no card.
+<<<END-CANTERLOT-DIL-GUIDANCE>>>

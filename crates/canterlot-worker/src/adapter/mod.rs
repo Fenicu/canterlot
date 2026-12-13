@@ -8,6 +8,7 @@ use uuid::Uuid;
 pub mod canterlot_mcp;
 pub mod claude_code;
 pub mod cli_version;
+pub(crate) mod dil_guidance;
 pub mod codex;
 pub mod frame_names;
 pub mod held_tool;
