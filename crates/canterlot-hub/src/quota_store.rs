@@ -1,0 +1,1436 @@
+//! Долговечные помощники общей квоты: ручные привязки владельца с ревизией,
+//! поколения ключей, неизменяемое назначение выдачи и эпизоды удержаний,
+//! разрешений резерва и проверок пробуждения.
+//!
+//! Все функции работают внутри транзакции вызывающего и не делают сетевых
+//! вызовов. Порядок блокировок: писатель настроек держит `lock_owner`, затем
+//! строку `quota_owner_state`; запись выдачи, разрешения и пробуждения идёт под
+//! уже взятыми замками пары и очереди разговора и сама чужие пары не запирает.
+//! Изменение привязки/каталога/правил поднимает поколение ровно затронутых
+//! ключей (или общее поколение правил владельца), после чего старые снимки
+//! привязки, разрешения и пробуждения становятся устаревшими.
+
+use chrono::{DateTime, Utc};
+use sqlx::{PgConnection, Row};
+use uuid::Uuid;
+
+use crate::limits::Window;
+use crate::quota_identity::{
+    BindingIdentity, BindingKey, BindingOverride, BindingTarget, BindingValidationError,
+    ModelEvidence, ProviderGroup, QuotaPair, key_present, validate_key, validate_target,
+};
+use crate::subscription_registry;
+
+#[derive(Debug, thiserror::Error)]
+pub enum QuotaStoreError {
+    #[error("stale binding revision {current}")]
+    StaleRevision { current: i64 },
+    #[error("binding validation failed: {0}")]
+    InvalidBinding(#[from] BindingValidationError),
+    #[error("invalid quota record: {0}")]
+    Invalid(&'static str),
+    #[error("quota record not found")]
+    NotFound,
+    #[error("stale binding identity")]
+    StaleBinding,
+    #[error("stale quota config")]
+    StaleConfig,
+    #[error("stale quota episode")]
+    StaleEpisode,
+    #[error("immutable dispatch assignment conflict")]
+    AssignmentConflict,
+    #[error("immutable wake recheck conflict")]
+    WakeConflict,
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+}
+
+fn invalid_row() -> sqlx::Error {
+    sqlx::Error::Protocol("invalid quota row".into())
+}
+
+fn micros(at: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_micros(at.timestamp_micros()).unwrap_or(at)
+}
+
+fn parse_window(value: &str) -> Option<Window> {
+    match value {
+        "five_hour" => Some(Window::FiveHour),
+        "weekly" => Some(Window::Weekly),
+        "monthly" => Some(Window::Monthly),
+        "weekly_fable" => Some(Window::WeeklyFable),
+        _ => None,
+    }
+}
+
+fn parse_evidence(value: &str) -> Option<ModelEvidence> {
+    match value {
+        "confirmed" => Some(ModelEvidence::Confirmed),
+        "pending_listed" => Some(ModelEvidence::PendingListed),
+        "pending_unlisted" => Some(ModelEvidence::PendingUnlisted),
+        "legacy" => Some(ModelEvidence::Legacy),
+        _ => None,
+    }
+}
+
+fn evidence_storage(evidence: ModelEvidence) -> &'static str {
+    match evidence {
+        ModelEvidence::Confirmed => "confirmed",
+        ModelEvidence::PendingListed => "pending_listed",
+        ModelEvidence::PendingUnlisted => "pending_unlisted",
+        ModelEvidence::Legacy => "legacy",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpisodeKind {
+    Quota,
+    WeeklyReserve,
+}
+
+impl EpisodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quota => "quota",
+            Self::WeeklyReserve => "weekly_reserve",
+        }
+    }
+}
+
+fn parse_episode_kind(value: &str) -> Option<EpisodeKind> {
+    match value {
+        "quota" => Some(EpisodeKind::Quota),
+        "weekly_reserve" => Some(EpisodeKind::WeeklyReserve),
+        _ => None,
+    }
+}
+
+fn validate_pair_window(pair: &QuotaPair, window: Window) -> Result<(), QuotaStoreError> {
+    pair.validate()
+        .map_err(|_| QuotaStoreError::Invalid("invalid quota pair"))?;
+    let subscription = subscription_registry::by_id(&pair.subscription)
+        .ok_or(QuotaStoreError::Invalid("unknown quota subscription"))?;
+    if !subscription.windows.contains(&window) {
+        return Err(QuotaStoreError::Invalid(
+            "window is not provided by the subscription",
+        ));
+    }
+    Ok(())
+}
+
+async fn owner_config_generation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "select coalesce((select config_generation from quota_owner_state where owner_id=$1), 0)",
+    )
+    .bind(owner_id)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+async fn ensure_owner_state_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query(
+        "insert into quota_owner_state(owner_id) values($1)
+         on conflict (owner_id) do nothing",
+    )
+    .bind(owner_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query_as(
+        "select binding_revision, config_generation
+           from quota_owner_state where owner_id=$1 for update",
+    )
+    .bind(owner_id)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+async fn bump_generation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    key: &BindingKey,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "insert into quota_binding_generations
+           (owner_id, machine_id, harness, group_kind, provider_group, generation, updated_at)
+         values($1,$2,$3,$4,$5,1,clock_timestamp())
+         on conflict (owner_id, machine_id, harness, group_kind, provider_group)
+         do update set generation=quota_binding_generations.generation+1,
+                       updated_at=clock_timestamp()
+         returning generation",
+    )
+    .bind(owner_id)
+    .bind(key.machine_id)
+    .bind(&key.harness)
+    .bind(key.group.kind())
+    .bind(key.group.value())
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// Поднять поколение одного ключа. Вызывающий держит замок владельца, если это
+/// писатель настроек/каталога; под очередью чужие пары не запираются.
+pub async fn bump_binding_generation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    key: &BindingKey,
+) -> Result<i64, QuotaStoreError> {
+    key.validate()
+        .map_err(|_| QuotaStoreError::InvalidBinding(BindingValidationError::InvalidKey))?;
+    Ok(bump_generation_in_tx(&mut *conn, owner_id, key).await?)
+}
+
+/// Поднять поколения нескольких ключей по возрастанию, без повторов.
+pub async fn bump_binding_generations_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    keys: &[BindingKey],
+) -> Result<Vec<(BindingKey, i64)>, QuotaStoreError> {
+    let mut sorted = keys.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let mut out = Vec::with_capacity(sorted.len());
+    for key in sorted {
+        let generation = bump_binding_generation_in_tx(&mut *conn, owner_id, &key).await?;
+        out.push((key, generation));
+    }
+    Ok(out)
+}
+
+/// Поднять общее поколение правил/каталога владельца. Вызывающий держит замок
+/// владельца до очередей; старые разрешения и пробуждения становятся устаревшими.
+pub async fn bump_config_generation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "insert into quota_owner_state(owner_id, config_generation)
+         values($1, 1)
+         on conflict (owner_id)
+         do update set config_generation=quota_owner_state.config_generation+1,
+                       updated_at=clock_timestamp()
+         returning config_generation",
+    )
+    .bind(owner_id)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+async fn current_generation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    key: &BindingKey,
+) -> Result<i64, sqlx::Error> {
+    Ok(sqlx::query_scalar(
+        "select generation from quota_binding_generations
+          where owner_id=$1 and machine_id=$2 and harness=$3
+            and group_kind=$4 and provider_group=$5",
+    )
+    .bind(owner_id)
+    .bind(key.machine_id)
+    .bind(&key.harness)
+    .bind(key.group.kind())
+    .bind(key.group.value())
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or(0))
+}
+
+async fn current_override_revision_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    key: &BindingKey,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select revision from quota_binding_overrides
+          where owner_id=$1 and machine_id=$2 and harness=$3
+            and group_kind=$4 and provider_group=$5",
+    )
+    .bind(owner_id)
+    .bind(key.machine_id)
+    .bind(&key.harness)
+    .bind(key.group.kind())
+    .bind(key.group.value())
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+async fn check_binding_current_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    binding: &BindingIdentity,
+) -> Result<(), QuotaStoreError> {
+    if binding.owner_id != owner_id {
+        return Err(QuotaStoreError::StaleBinding);
+    }
+    binding
+        .key()
+        .validate()
+        .map_err(|_| QuotaStoreError::InvalidBinding(BindingValidationError::InvalidKey))?;
+    if !canterlot_proto::limits::valid_account(&binding.physical_account)
+        || binding.generation < 0
+        || binding
+            .override_revision
+            .is_some_and(|revision| revision <= 0)
+    {
+        return Err(QuotaStoreError::Invalid("invalid binding identity"));
+    }
+    let key = binding.key();
+    let generation = current_generation_in_tx(&mut *conn, owner_id, &key).await?;
+    let override_revision = current_override_revision_in_tx(&mut *conn, owner_id, &key).await?;
+    if generation != binding.generation || override_revision != binding.override_revision {
+        return Err(QuotaStoreError::StaleBinding);
+    }
+    Ok(())
+}
+
+fn parse_target(
+    target_kind: &str,
+    subscription: Option<String>,
+    account: Option<String>,
+) -> Result<BindingTarget, sqlx::Error> {
+    match target_kind {
+        "pair" => {
+            let subscription = subscription.ok_or_else(invalid_row)?;
+            let account = account.ok_or_else(invalid_row)?;
+            let pair = QuotaPair::new(subscription, account).map_err(|_| invalid_row())?;
+            Ok(BindingTarget::Pair(pair))
+        }
+        "outside" => Ok(BindingTarget::Outside),
+        _ => Err(invalid_row()),
+    }
+}
+
+async fn load_override_by_key_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    key: &BindingKey,
+) -> Result<Option<BindingOverride>, sqlx::Error> {
+    let row: Option<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+        "select target_kind, target_subscription, target_account, revision
+           from quota_binding_overrides
+          where owner_id=$1 and machine_id=$2 and harness=$3
+            and group_kind=$4 and provider_group=$5",
+    )
+    .bind(owner_id)
+    .bind(key.machine_id)
+    .bind(&key.harness)
+    .bind(key.group.kind())
+    .bind(key.group.value())
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.map(|(kind, subscription, account, revision)| {
+        Ok(BindingOverride {
+            key: key.clone(),
+            target: parse_target(&kind, subscription, account)?,
+            revision,
+        })
+    })
+    .transpose()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverrideChange {
+    pub key: BindingKey,
+    pub revision: i64,
+    pub previous: Option<BindingOverride>,
+    pub current: Option<BindingOverride>,
+    pub generation: i64,
+}
+
+/// Строгая запись ручной привязки под замком владельца: ревизия сверяется до
+/// проверки цели, ключ и цель обязаны существовать в снимке владельца, нативный
+/// источник нельзя отвязать или перенаправить.
+pub async fn set_override_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    key: &BindingKey,
+    target: &BindingTarget,
+    expected_revision: i64,
+) -> Result<OverrideChange, QuotaStoreError> {
+    crate::conversations::lock_owner(&mut *conn, owner_id).await?;
+    let (current_revision, _) = ensure_owner_state_in_tx(&mut *conn, owner_id).await?;
+    if expected_revision != current_revision {
+        return Err(QuotaStoreError::StaleRevision {
+            current: current_revision,
+        });
+    }
+    let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, owner_id).await?;
+    validate_key(&snapshot, key)?;
+    validate_target(&snapshot, key, target)?;
+    let previous = snapshot.overrides.get(key).cloned();
+    let revision: i64 = sqlx::query_scalar(
+        "update quota_owner_state
+            set binding_revision=binding_revision+1, updated_at=clock_timestamp()
+          where owner_id=$1 returning binding_revision",
+    )
+    .bind(owner_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let (target_kind, target_subscription, target_account) = match target {
+        BindingTarget::Pair(pair) => (
+            "pair",
+            Some(pair.subscription.as_str()),
+            Some(pair.account.as_str()),
+        ),
+        BindingTarget::Outside => ("outside", None, None),
+    };
+    sqlx::query(
+        "insert into quota_binding_overrides
+           (owner_id, machine_id, harness, group_kind, provider_group,
+            target_kind, target_subscription, target_account, revision, updated_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp())
+         on conflict (owner_id, machine_id, harness, group_kind, provider_group)
+         do update set target_kind=excluded.target_kind,
+                       target_subscription=excluded.target_subscription,
+                       target_account=excluded.target_account,
+                       revision=excluded.revision,
+                       updated_at=excluded.updated_at",
+    )
+    .bind(owner_id)
+    .bind(key.machine_id)
+    .bind(&key.harness)
+    .bind(key.group.kind())
+    .bind(key.group.value())
+    .bind(target_kind)
+    .bind(target_subscription)
+    .bind(target_account)
+    .bind(revision)
+    .execute(&mut *conn)
+    .await?;
+    let generation = bump_generation_in_tx(&mut *conn, owner_id, key).await?;
+    Ok(OverrideChange {
+        key: key.clone(),
+        revision,
+        previous,
+        current: Some(BindingOverride {
+            key: key.clone(),
+            target: target.clone(),
+            revision,
+        }),
+        generation,
+    })
+}
+
+/// Сброс ручной привязки к авто. Ревизия растёт и здесь, поэтому старая вкладка
+/// не может записать правило поверх сброса. Осиротевший ключ сбрасывается без
+/// проверки каталога; чужую машину сбросить нельзя.
+pub async fn reset_override_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    key: &BindingKey,
+    expected_revision: i64,
+) -> Result<OverrideChange, QuotaStoreError> {
+    crate::conversations::lock_owner(&mut *conn, owner_id).await?;
+    let (current_revision, _) = ensure_owner_state_in_tx(&mut *conn, owner_id).await?;
+    if expected_revision != current_revision {
+        return Err(QuotaStoreError::StaleRevision {
+            current: current_revision,
+        });
+    }
+    key.validate()
+        .map_err(|_| QuotaStoreError::InvalidBinding(BindingValidationError::InvalidKey))?;
+    let machine_owner: Option<Uuid> =
+        sqlx::query_scalar("select owner_id from machines where id=$1")
+            .bind(key.machine_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if machine_owner.is_some_and(|owner| owner != owner_id) {
+        return Err(QuotaStoreError::InvalidBinding(
+            BindingValidationError::ForeignMachine,
+        ));
+    }
+    let previous = load_override_by_key_in_tx(&mut *conn, owner_id, key).await?;
+    let revision: i64 = sqlx::query_scalar(
+        "update quota_owner_state
+            set binding_revision=binding_revision+1, updated_at=clock_timestamp()
+          where owner_id=$1 returning binding_revision",
+    )
+    .bind(owner_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "delete from quota_binding_overrides
+          where owner_id=$1 and machine_id=$2 and harness=$3
+            and group_kind=$4 and provider_group=$5",
+    )
+    .bind(owner_id)
+    .bind(key.machine_id)
+    .bind(&key.harness)
+    .bind(key.group.kind())
+    .bind(key.group.value())
+    .execute(&mut *conn)
+    .await?;
+    let generation = bump_generation_in_tx(&mut *conn, owner_id, key).await?;
+    Ok(OverrideChange {
+        key: key.clone(),
+        revision,
+        previous,
+        current: None,
+        generation,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchAssignment {
+    pub owner_id: Uuid,
+    pub command_id: Uuid,
+    pub dispatch_attempt: i32,
+    pub conversation_id: Uuid,
+    pub machine_id: Uuid,
+    pub execution_id: Uuid,
+    pub execution_generation: i64,
+    pub harness: String,
+    pub group: ProviderGroup,
+    pub physical_account: String,
+    pub sent_model: String,
+    pub model_evidence: ModelEvidence,
+    pub target: BindingTarget,
+    pub binding: BindingIdentity,
+    pub config_generation: i64,
+    pub episode_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssignmentRecord {
+    Created(DispatchAssignment),
+    Replayed(DispatchAssignment),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandAssignment {
+    Unique(DispatchAssignment),
+    Missing,
+    Ambiguous,
+}
+
+fn assignment_from_row(row: &sqlx::postgres::PgRow) -> Result<DispatchAssignment, sqlx::Error> {
+    let machine_id: Uuid = row.try_get("machine_id")?;
+    let harness: String = row.try_get("harness")?;
+    let group_kind: String = row.try_get("group_kind")?;
+    let provider_group: String = row.try_get("provider_group")?;
+    let group = ProviderGroup::parse(&group_kind, &provider_group).ok_or_else(invalid_row)?;
+    let physical_account: String = row.try_get("physical_account")?;
+    let binding_generation: i64 = row.try_get("binding_generation")?;
+    let override_revision: Option<i64> = row.try_get("override_revision")?;
+    let owner_id: Uuid = row.try_get("owner_id")?;
+    let target_kind: String = row.try_get("target_kind")?;
+    let subscription: Option<String> = row.try_get("subscription")?;
+    let account: Option<String> = row.try_get("account")?;
+    let target = parse_target(&target_kind, subscription, account)?;
+    Ok(DispatchAssignment {
+        owner_id,
+        command_id: row.try_get("command_id")?,
+        dispatch_attempt: row.try_get("dispatch_attempt")?,
+        conversation_id: row.try_get("conversation_id")?,
+        machine_id,
+        execution_id: row.try_get("execution_id")?,
+        execution_generation: row.try_get("execution_generation")?,
+        harness: harness.clone(),
+        group: group.clone(),
+        physical_account: physical_account.clone(),
+        sent_model: row.try_get("sent_model")?,
+        model_evidence: parse_evidence(&row.try_get::<String, _>("model_evidence")?)
+            .ok_or_else(invalid_row)?,
+        target,
+        binding: BindingIdentity {
+            owner_id,
+            machine_id,
+            harness,
+            group,
+            physical_account,
+            generation: binding_generation,
+            override_revision,
+        },
+        config_generation: row.try_get("config_generation")?,
+        episode_id: row.try_get("episode_id")?,
+    })
+}
+
+async fn load_attempt_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    attempt: i32,
+) -> Result<Option<DispatchAssignment>, sqlx::Error> {
+    let row: Option<sqlx::postgres::PgRow> = sqlx::query(
+        "select command_id, dispatch_attempt, owner_id, conversation_id, machine_id,
+                execution_id, execution_generation, harness, group_kind, provider_group,
+                physical_account, sent_model, model_evidence, binding_generation,
+                override_revision, config_generation, target_kind, subscription, account,
+                episode_id
+           from quota_dispatch_assignments
+          where command_id=$1 and dispatch_attempt=$2",
+    )
+    .bind(command_id)
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.as_ref().map(assignment_from_row).transpose()
+}
+
+/// Заморозить назначение впервые выдаваемой команды и попытки. Повтор с тем же
+/// содержимым возвращает сохранённую строку; другое содержимое той же попытки
+/// отклоняется (неизменяемость). Вызывающий уже держит очередь и обновления
+/// команды; помощник не берёт замков пар и не создаёт строки провайдеров.
+pub async fn record_dispatch_assignment_in_tx(
+    conn: &mut PgConnection,
+    assignment: &DispatchAssignment,
+) -> Result<AssignmentRecord, QuotaStoreError> {
+    if assignment.owner_id.is_nil()
+        || assignment.command_id.is_nil()
+        || assignment.dispatch_attempt <= 0
+        || assignment.conversation_id.is_nil()
+        || assignment.machine_id.is_nil()
+        || assignment.execution_id.is_nil()
+        || assignment.execution_generation <= 0
+        || assignment.sent_model.is_empty()
+    {
+        return Err(QuotaStoreError::Invalid("invalid dispatch assignment"));
+    }
+    let key = BindingKey::new(
+        assignment.machine_id,
+        &assignment.harness,
+        assignment.group.clone(),
+    )
+    .map_err(|_| QuotaStoreError::InvalidBinding(BindingValidationError::InvalidKey))?;
+    if assignment.binding.owner_id != assignment.owner_id
+        || assignment.binding.machine_id != assignment.machine_id
+        || assignment.binding.harness != assignment.harness
+        || assignment.binding.group != assignment.group
+        || assignment.binding.physical_account != assignment.physical_account
+    {
+        return Err(QuotaStoreError::Invalid(
+            "binding does not match assignment",
+        ));
+    }
+    if let BindingTarget::Pair(pair) = &assignment.target {
+        pair.validate()
+            .map_err(|_| QuotaStoreError::Invalid("invalid effective pair"))?;
+    }
+    check_binding_current_in_tx(&mut *conn, assignment.owner_id, &assignment.binding).await?;
+    let config_generation = owner_config_generation_in_tx(&mut *conn, assignment.owner_id).await?;
+    if config_generation != assignment.config_generation {
+        return Err(QuotaStoreError::StaleConfig);
+    }
+    if let Some(episode_id) = assignment.episode_id {
+        let owner: Option<Uuid> =
+            sqlx::query_scalar("select owner_id from quota_episodes where id=$1")
+                .bind(episode_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if owner != Some(assignment.owner_id) {
+            return Err(QuotaStoreError::Invalid("invalid assignment episode"));
+        }
+    }
+    let command: Option<(Uuid, Uuid, Option<Uuid>, Option<i64>, Uuid)> = sqlx::query_as(
+        "select c.conversation_id, c.machine_id, c.execution_id, c.execution_generation,
+                conv.owner_id
+           from commands c join conversations conv on conv.id=c.conversation_id
+          where c.id=$1 and c.kind='deliver_input'",
+    )
+    .bind(assignment.command_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((conversation_id, machine_id, execution_id, execution_generation, owner_id)) = command
+    else {
+        return Err(QuotaStoreError::NotFound);
+    };
+    if owner_id != assignment.owner_id
+        || conversation_id != assignment.conversation_id
+        || machine_id != assignment.machine_id
+        || execution_id != Some(assignment.execution_id)
+        || execution_generation != Some(assignment.execution_generation)
+    {
+        return Err(QuotaStoreError::Invalid(
+            "assignment does not match the posted command",
+        ));
+    }
+    let (target_kind, subscription, account) = match &assignment.target {
+        BindingTarget::Pair(pair) => (
+            "pair",
+            Some(pair.subscription.as_str()),
+            Some(pair.account.as_str()),
+        ),
+        BindingTarget::Outside => ("outside", None, None),
+    };
+    let inserted = sqlx::query(
+        "insert into quota_dispatch_assignments
+           (command_id, dispatch_attempt, owner_id, conversation_id, machine_id,
+            execution_id, execution_generation, harness, group_kind, provider_group,
+            physical_account, sent_model, model_evidence, binding_generation,
+            override_revision, config_generation, target_kind, subscription, account,
+            episode_id)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+         on conflict (command_id, dispatch_attempt) do nothing",
+    )
+    .bind(assignment.command_id)
+    .bind(assignment.dispatch_attempt)
+    .bind(assignment.owner_id)
+    .bind(assignment.conversation_id)
+    .bind(assignment.machine_id)
+    .bind(assignment.execution_id)
+    .bind(assignment.execution_generation)
+    .bind(&assignment.harness)
+    .bind(assignment.group.kind())
+    .bind(assignment.group.value())
+    .bind(&assignment.physical_account)
+    .bind(&assignment.sent_model)
+    .bind(evidence_storage(assignment.model_evidence))
+    .bind(assignment.binding.generation)
+    .bind(assignment.binding.override_revision)
+    .bind(assignment.config_generation)
+    .bind(target_kind)
+    .bind(subscription)
+    .bind(account)
+    .bind(assignment.episode_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if inserted == 1 {
+        return Ok(AssignmentRecord::Created(assignment.clone()));
+    }
+    let existing = load_attempt_in_tx(
+        &mut *conn,
+        assignment.command_id,
+        assignment.dispatch_attempt,
+    )
+    .await?
+    .ok_or(QuotaStoreError::NotFound)?;
+    if &existing == assignment {
+        Ok(AssignmentRecord::Replayed(existing))
+    } else {
+        Err(QuotaStoreError::AssignmentConflict)
+    }
+}
+
+pub async fn dispatch_assignment_for_attempt_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    attempt: i32,
+) -> Result<Option<DispatchAssignment>, sqlx::Error> {
+    load_attempt_in_tx(conn, command_id, attempt).await
+}
+
+/// Поздний факт `LimitReached` несёт команду, но не попытку: единственная строка
+/// возвращается как есть, отсутствие — `Missing`, а несколько попыток —
+/// `Ambiguous` без выбора последней.
+pub async fn dispatch_assignment_for_command_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+) -> Result<CommandAssignment, sqlx::Error> {
+    let rows: Vec<sqlx::postgres::PgRow> = sqlx::query(
+        "select command_id, dispatch_attempt, owner_id, conversation_id, machine_id,
+                execution_id, execution_generation, harness, group_kind, provider_group,
+                physical_account, sent_model, model_evidence, binding_generation,
+                override_revision, config_generation, target_kind, subscription, account,
+                episode_id
+           from quota_dispatch_assignments
+          where command_id=$1 order by dispatch_attempt limit 2",
+    )
+    .bind(command_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    match rows.as_slice() {
+        [] => Ok(CommandAssignment::Missing),
+        [row] => Ok(CommandAssignment::Unique(assignment_from_row(row)?)),
+        _ => Ok(CommandAssignment::Ambiguous),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotaEpisode {
+    pub id: Uuid,
+    pub owner_id: Uuid,
+    pub pair: QuotaPair,
+    pub kind: EpisodeKind,
+    pub window: Window,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub config_generation: i64,
+    pub active: bool,
+    pub opened_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+fn episode_from_row(row: &sqlx::postgres::PgRow) -> Result<QuotaEpisode, sqlx::Error> {
+    let subscription: String = row.try_get("subscription")?;
+    let account: String = row.try_get("account")?;
+    let pair = QuotaPair::new(subscription, account).map_err(|_| invalid_row())?;
+    let kind = parse_episode_kind(&row.try_get::<String, _>("kind")?).ok_or_else(invalid_row)?;
+    let window = parse_window(&row.try_get::<String, _>("window_kind")?).ok_or_else(invalid_row)?;
+    let state: String = row.try_get("state")?;
+    Ok(QuotaEpisode {
+        id: row.try_get("id")?,
+        owner_id: row.try_get("owner_id")?,
+        pair,
+        kind,
+        window,
+        resets_at: row.try_get("resets_at")?,
+        config_generation: row.try_get("config_generation")?,
+        active: state == "active",
+        opened_at: row.try_get("opened_at")?,
+        closed_at: row.try_get("closed_at")?,
+    })
+}
+
+pub async fn episode_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    episode_id: Uuid,
+) -> Result<Option<QuotaEpisode>, sqlx::Error> {
+    let row: Option<sqlx::postgres::PgRow> = sqlx::query(
+        "select id, owner_id, subscription, account, kind, window_kind, resets_at,
+                config_generation, state, opened_at, closed_at
+           from quota_episodes where id=$1 and owner_id=$2",
+    )
+    .bind(episode_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.as_ref().map(episode_from_row).transpose()
+}
+
+/// Открыть эпизод или вернуть действующий. Новый id появляется при смене
+/// `resets_at` (новое окно), прошедшем сбросе или смене поколения правил;
+/// прежний активный эпизод закрывается. Вызывающий уже взял замки пары и
+/// очереди, если помощник вызывается под очередью.
+#[allow(clippy::too_many_arguments)]
+pub async fn ensure_active_episode_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    pair: &QuotaPair,
+    kind: EpisodeKind,
+    window: Window,
+    resets_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<QuotaEpisode, QuotaStoreError> {
+    validate_pair_window(pair, window)?;
+    if kind == EpisodeKind::WeeklyReserve && window != Window::Weekly {
+        return Err(QuotaStoreError::Invalid(
+            "weekly reserve requires the weekly window",
+        ));
+    }
+    let now = micros(now);
+    let resets_at = resets_at.map(micros);
+    let config_generation = owner_config_generation_in_tx(&mut *conn, owner_id).await?;
+    let active: Option<(Uuid, Option<DateTime<Utc>>, i64)> = sqlx::query_as(
+        "select id, resets_at, config_generation
+           from quota_episodes
+          where owner_id=$1 and subscription=$2 and account=$3
+            and kind=$4 and window_kind=$5 and state='active'
+          for update",
+    )
+    .bind(owner_id)
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .bind(kind.as_str())
+    .bind(window.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((id, stored_resets, stored_generation)) = &active
+        && *stored_resets == resets_at
+        && *stored_generation == config_generation
+        && stored_resets.is_none_or(|at| at > now)
+    {
+        return episode_in_tx(&mut *conn, owner_id, *id)
+            .await?
+            .ok_or(QuotaStoreError::Invalid("active episode disappeared"));
+    }
+    if let Some((old_id, _, _)) = active {
+        sqlx::query("update quota_episodes set state='closed', closed_at=$2 where id=$1")
+            .bind(old_id)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+    }
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "insert into quota_episodes
+           (id, owner_id, subscription, account, kind, window_kind, resets_at,
+            config_generation, state, opened_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8,'active',$9)",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .bind(kind.as_str())
+    .bind(window.as_str())
+    .bind(resets_at)
+    .bind(config_generation)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(QuotaEpisode {
+        id,
+        owner_id,
+        pair: pair.clone(),
+        kind,
+        window,
+        resets_at,
+        config_generation,
+        active: true,
+        opened_at: now,
+        closed_at: None,
+    })
+}
+
+pub async fn close_active_episode_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    pair: &QuotaPair,
+    kind: EpisodeKind,
+    window: Window,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let changed = sqlx::query(
+        "update quota_episodes set state='closed', closed_at=$6
+          where owner_id=$1 and subscription=$2 and account=$3
+            and kind=$4 and window_kind=$5 and state='active'",
+    )
+    .bind(owner_id)
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .bind(kind.as_str())
+    .bind(window.as_str())
+    .bind(micros(now))
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(changed > 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn validate_episode_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    episode_id: Uuid,
+    pair: &QuotaPair,
+    kind: EpisodeKind,
+    window: Window,
+    now: DateTime<Utc>,
+) -> Result<QuotaEpisode, QuotaStoreError> {
+    let Some(episode) = episode_in_tx(&mut *conn, owner_id, episode_id).await? else {
+        return Err(QuotaStoreError::StaleEpisode);
+    };
+    if !episode.active
+        || episode.closed_at.is_some()
+        || &episode.pair != pair
+        || episode.kind != kind
+        || episode.window != window
+    {
+        return Err(QuotaStoreError::StaleEpisode);
+    }
+    let config_generation = owner_config_generation_in_tx(&mut *conn, owner_id).await?;
+    if episode.config_generation != config_generation
+        || episode.resets_at.is_some_and(|at| at <= now)
+    {
+        return Err(QuotaStoreError::StaleEpisode);
+    }
+    Ok(episode)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReserveGrant {
+    pub id: Uuid,
+    pub owner_id: Uuid,
+    pub conversation_id: Uuid,
+    pub pair: QuotaPair,
+    pub window: Window,
+    pub episode_id: Uuid,
+    pub binding: BindingIdentity,
+    pub config_generation: i64,
+    pub granted_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_reason: Option<String>,
+}
+
+pub struct ReserveGrantRequest<'a> {
+    pub conversation_id: Uuid,
+    pub pair: &'a QuotaPair,
+    pub episode_id: Uuid,
+    pub binding: &'a BindingIdentity,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub now: DateTime<Utc>,
+}
+
+fn reserve_grant_from_row(row: &sqlx::postgres::PgRow) -> Result<ReserveGrant, sqlx::Error> {
+    let subscription: String = row.try_get("subscription")?;
+    let account: String = row.try_get("account")?;
+    let pair = QuotaPair::new(subscription, account).map_err(|_| invalid_row())?;
+    let window = parse_window(&row.try_get::<String, _>("window_kind")?).ok_or_else(invalid_row)?;
+    let machine_id: Uuid = row.try_get("binding_machine_id")?;
+    let harness: String = row.try_get("binding_harness")?;
+    let group_kind: String = row.try_get("binding_group_kind")?;
+    let provider_group: String = row.try_get("binding_provider_group")?;
+    let group = ProviderGroup::parse(&group_kind, &provider_group).ok_or_else(invalid_row)?;
+    let owner_id: Uuid = row.try_get("owner_id")?;
+    Ok(ReserveGrant {
+        id: row.try_get("id")?,
+        owner_id,
+        conversation_id: row.try_get("conversation_id")?,
+        pair,
+        window,
+        episode_id: row.try_get("episode_id")?,
+        binding: BindingIdentity {
+            owner_id,
+            machine_id,
+            harness,
+            group,
+            physical_account: row.try_get("binding_physical_account")?,
+            generation: row.try_get("binding_generation")?,
+            override_revision: row.try_get("override_revision")?,
+        },
+        config_generation: row.try_get("config_generation")?,
+        granted_at: row.try_get("granted_at")?,
+        expires_at: row.try_get("expires_at")?,
+        revoked_at: row.try_get("revoked_at")?,
+        revoked_reason: row.try_get("revoked_reason")?,
+    })
+}
+
+/// Выдать разрешение тратить недельный резерв только на предъявленный
+/// действующий эпизод и текущую привязку разговора. Прежнее активное
+/// разрешение той же тройки отзывается. Вызывающий уже держит очередь
+/// разговора и заранее взял строку пары; помощник не ждёт выполняемое задание.
+pub async fn grant_reserve_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    request: &ReserveGrantRequest<'_>,
+) -> Result<ReserveGrant, QuotaStoreError> {
+    validate_pair_window(request.pair, Window::Weekly)?;
+    let now = micros(request.now);
+    let owns: bool = sqlx::query_scalar(
+        "select exists(select 1 from conversations where id=$1 and owner_id=$2)",
+    )
+    .bind(request.conversation_id)
+    .bind(owner_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !owns {
+        return Err(QuotaStoreError::NotFound);
+    }
+    check_binding_current_in_tx(&mut *conn, owner_id, request.binding).await?;
+    let episode = validate_episode_in_tx(
+        &mut *conn,
+        owner_id,
+        request.episode_id,
+        request.pair,
+        EpisodeKind::WeeklyReserve,
+        Window::Weekly,
+        now,
+    )
+    .await?;
+    sqlx::query(
+        "update quota_reserve_grants
+            set revoked_at=$3, revoked_reason='replaced'
+          where owner_id=$1 and conversation_id=$2 and revoked_at is null
+            and subscription=$4 and account=$5 and window_kind='weekly'",
+    )
+    .bind(owner_id)
+    .bind(request.conversation_id)
+    .bind(now)
+    .bind(&request.pair.subscription)
+    .bind(&request.pair.account)
+    .execute(&mut *conn)
+    .await?;
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "insert into quota_reserve_grants
+           (id, owner_id, conversation_id, subscription, account, window_kind,
+            episode_id, binding_machine_id, binding_harness, binding_group_kind,
+            binding_provider_group, binding_physical_account, binding_generation,
+            override_revision, config_generation, granted_at, expires_at)
+         values($1,$2,$3,$4,$5,'weekly',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .bind(request.conversation_id)
+    .bind(&request.pair.subscription)
+    .bind(&request.pair.account)
+    .bind(request.episode_id)
+    .bind(request.binding.machine_id)
+    .bind(&request.binding.harness)
+    .bind(request.binding.group.kind())
+    .bind(request.binding.group.value())
+    .bind(&request.binding.physical_account)
+    .bind(request.binding.generation)
+    .bind(request.binding.override_revision)
+    .bind(episode.config_generation)
+    .bind(now)
+    .bind(request.expires_at.map(micros))
+    .execute(&mut *conn)
+    .await?;
+    Ok(ReserveGrant {
+        id,
+        owner_id,
+        conversation_id: request.conversation_id,
+        pair: request.pair.clone(),
+        window: Window::Weekly,
+        episode_id: request.episode_id,
+        binding: request.binding.clone(),
+        config_generation: episode.config_generation,
+        granted_at: now,
+        expires_at: request.expires_at.map(micros),
+        revoked_at: None,
+        revoked_reason: None,
+    })
+}
+
+pub async fn revoke_reserve_grants_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "update quota_reserve_grants set revoked_at=$3, revoked_reason=$4
+          where owner_id=$1 and conversation_id=$2 and revoked_at is null",
+    )
+    .bind(owner_id)
+    .bind(conversation_id)
+    .bind(micros(now))
+    .bind(reason)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GrantValidation {
+    Active(ReserveGrant),
+    Stale {
+        grant: Option<ReserveGrant>,
+        reason: &'static str,
+    },
+    Missing,
+}
+
+/// Проверить активное разрешение резерва по действующему эпизоду, привязке и
+/// поколению правил. Время само по себе разрешением не является: устаревший
+/// эпизод, привязка или поколение отклоняют даже неистёкший срок.
+pub async fn validate_reserve_grant_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    pair: &QuotaPair,
+    expected_binding: &BindingIdentity,
+    now: DateTime<Utc>,
+) -> Result<GrantValidation, sqlx::Error> {
+    let now = micros(now);
+    let row: Option<sqlx::postgres::PgRow> = sqlx::query(
+        "select * from quota_reserve_grants
+          where owner_id=$1 and conversation_id=$2 and subscription=$3 and account=$4
+            and window_kind='weekly' and revoked_at is null
+          order by granted_at desc limit 1",
+    )
+    .bind(owner_id)
+    .bind(conversation_id)
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(GrantValidation::Missing);
+    };
+    let grant = reserve_grant_from_row(&row)?;
+    if grant.expires_at.is_some_and(|at| at <= now) {
+        return Ok(GrantValidation::Stale {
+            grant: Some(grant),
+            reason: "expired",
+        });
+    }
+    if &grant.binding != expected_binding {
+        return Ok(GrantValidation::Stale {
+            grant: Some(grant),
+            reason: "binding",
+        });
+    }
+    match check_binding_current_in_tx(&mut *conn, owner_id, expected_binding).await {
+        Ok(()) => {}
+        Err(QuotaStoreError::Db(error)) => return Err(error),
+        Err(_) => {
+            return Ok(GrantValidation::Stale {
+                grant: Some(grant),
+                reason: "binding",
+            });
+        }
+    }
+    let config_generation = owner_config_generation_in_tx(&mut *conn, owner_id).await?;
+    if grant.config_generation != config_generation {
+        return Ok(GrantValidation::Stale {
+            grant: Some(grant),
+            reason: "config",
+        });
+    }
+    match validate_episode_in_tx(
+        &mut *conn,
+        owner_id,
+        grant.episode_id,
+        &grant.pair,
+        EpisodeKind::WeeklyReserve,
+        Window::Weekly,
+        now,
+    )
+    .await
+    {
+        Ok(_) => Ok(GrantValidation::Active(grant)),
+        Err(QuotaStoreError::Db(error)) => Err(error),
+        Err(_) => Ok(GrantValidation::Stale {
+            grant: Some(grant),
+            reason: "episode",
+        }),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeRecheck {
+    pub job_id: Uuid,
+    pub owner_id: Uuid,
+    pub conversation_id: Uuid,
+    pub pair: QuotaPair,
+    pub episode_kind: EpisodeKind,
+    pub window: Window,
+    pub episode_id: Uuid,
+    pub binding: BindingIdentity,
+    pub config_generation: i64,
+}
+
+pub struct WakeRecheckRequest<'a> {
+    pub job_id: Uuid,
+    pub conversation_id: Uuid,
+    pub pair: &'a QuotaPair,
+    pub episode_kind: EpisodeKind,
+    pub window: Window,
+    pub episode_id: Uuid,
+    pub binding: &'a BindingIdentity,
+    pub now: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeRecheckRecord {
+    Created(WakeRecheck),
+    Replayed(WakeRecheck),
+}
+
+fn wake_recheck_from_row(row: &sqlx::postgres::PgRow) -> Result<WakeRecheck, sqlx::Error> {
+    let subscription: String = row.try_get("subscription")?;
+    let account: String = row.try_get("account")?;
+    let pair = QuotaPair::new(subscription, account).map_err(|_| invalid_row())?;
+    let episode_kind =
+        parse_episode_kind(&row.try_get::<String, _>("episode_kind")?).ok_or_else(invalid_row)?;
+    let window = parse_window(&row.try_get::<String, _>("window_kind")?).ok_or_else(invalid_row)?;
+    let machine_id: Uuid = row.try_get("binding_machine_id")?;
+    let harness: String = row.try_get("binding_harness")?;
+    let group_kind: String = row.try_get("binding_group_kind")?;
+    let provider_group: String = row.try_get("binding_provider_group")?;
+    let group = ProviderGroup::parse(&group_kind, &provider_group).ok_or_else(invalid_row)?;
+    let owner_id: Uuid = row.try_get("owner_id")?;
+    Ok(WakeRecheck {
+        job_id: row.try_get("job_id")?,
+        owner_id,
+        conversation_id: row.try_get("conversation_id")?,
+        pair,
+        episode_kind,
+        window,
+        episode_id: row.try_get("episode_id")?,
+        binding: BindingIdentity {
+            owner_id,
+            machine_id,
+            harness,
+            group,
+            physical_account: row.try_get("binding_physical_account")?,
+            generation: row.try_get("binding_generation")?,
+            override_revision: row.try_get("override_revision")?,
+        },
+        config_generation: row.try_get("config_generation")?,
+    })
+}
+
+pub async fn wake_recheck_in_tx(
+    conn: &mut PgConnection,
+    job_id: Uuid,
+) -> Result<Option<WakeRecheck>, sqlx::Error> {
+    let row: Option<sqlx::postgres::PgRow> =
+        sqlx::query("select * from quota_wake_rechecks where job_id=$1")
+            .bind(job_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    row.as_ref().map(wake_recheck_from_row).transpose()
+}
+
+/// Привязать задание пробуждения к эпизоду и привязке. Вызывающий уже держит
+/// замок задания и очереди; помощник не переписывает старые задания без строки.
+pub async fn record_wake_recheck_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    request: &WakeRecheckRequest<'_>,
+) -> Result<WakeRecheckRecord, QuotaStoreError> {
+    validate_pair_window(request.pair, request.window)?;
+    if request.episode_kind == EpisodeKind::WeeklyReserve && request.window != Window::Weekly {
+        return Err(QuotaStoreError::Invalid(
+            "weekly reserve requires the weekly window",
+        ));
+    }
+    let now = micros(request.now);
+    let job: Option<(Uuid, Uuid, String)> =
+        sqlx::query_as("select owner_id, conversation_id, kind from scheduled_jobs where id=$1")
+            .bind(request.job_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((job_owner, conversation_id, kind)) = job else {
+        return Err(QuotaStoreError::NotFound);
+    };
+    if job_owner != owner_id || conversation_id != request.conversation_id || kind != "wake" {
+        return Err(QuotaStoreError::Invalid(
+            "wake recheck does not match the scheduled wake",
+        ));
+    }
+    check_binding_current_in_tx(&mut *conn, owner_id, request.binding).await?;
+    let episode = validate_episode_in_tx(
+        &mut *conn,
+        owner_id,
+        request.episode_id,
+        request.pair,
+        request.episode_kind,
+        request.window,
+        now,
+    )
+    .await?;
+    let recheck = WakeRecheck {
+        job_id: request.job_id,
+        owner_id,
+        conversation_id: request.conversation_id,
+        pair: request.pair.clone(),
+        episode_kind: request.episode_kind,
+        window: request.window,
+        episode_id: request.episode_id,
+        binding: request.binding.clone(),
+        config_generation: episode.config_generation,
+    };
+    let inserted = sqlx::query(
+        "insert into quota_wake_rechecks
+           (job_id, owner_id, conversation_id, subscription, account, episode_kind,
+            window_kind, episode_id, binding_machine_id, binding_harness,
+            binding_group_kind, binding_provider_group, binding_physical_account,
+            binding_generation, override_revision, config_generation, created_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+         on conflict (job_id) do nothing",
+    )
+    .bind(request.job_id)
+    .bind(owner_id)
+    .bind(request.conversation_id)
+    .bind(&request.pair.subscription)
+    .bind(&request.pair.account)
+    .bind(request.episode_kind.as_str())
+    .bind(request.window.as_str())
+    .bind(request.episode_id)
+    .bind(request.binding.machine_id)
+    .bind(&request.binding.harness)
+    .bind(request.binding.group.kind())
+    .bind(request.binding.group.value())
+    .bind(&request.binding.physical_account)
+    .bind(request.binding.generation)
+    .bind(request.binding.override_revision)
+    .bind(episode.config_generation)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if inserted == 1 {
+        return Ok(WakeRecheckRecord::Created(recheck));
+    }
+    let existing = wake_recheck_in_tx(&mut *conn, request.job_id)
+        .await?
+        .ok_or(QuotaStoreError::NotFound)?;
+    if existing == recheck {
+        Ok(WakeRecheckRecord::Replayed(existing))
+    } else {
+        Err(QuotaStoreError::WakeConflict)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeCheck {
+    Current(WakeRecheck),
+    Stale {
+        recheck: Option<WakeRecheck>,
+        reason: &'static str,
+    },
+    Missing,
+}
+
+/// Проверить задание пробуждения после замков: эпизод, привязка и поколение
+/// правил обязаны совпасть. Задание без строки — старое, его разбирает прежний
+/// путь; новая строка не переносит разрешение на другое окно или метку.
+pub async fn validate_wake_recheck_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    job_id: Uuid,
+    expected_binding: &BindingIdentity,
+    now: DateTime<Utc>,
+) -> Result<WakeCheck, sqlx::Error> {
+    let now = micros(now);
+    let Some(recheck) = wake_recheck_in_tx(&mut *conn, job_id).await? else {
+        return Ok(WakeCheck::Missing);
+    };
+    if recheck.owner_id != owner_id {
+        return Ok(WakeCheck::Missing);
+    }
+    if &recheck.binding != expected_binding {
+        return Ok(WakeCheck::Stale {
+            recheck: Some(recheck),
+            reason: "binding",
+        });
+    }
+    match check_binding_current_in_tx(&mut *conn, owner_id, expected_binding).await {
+        Ok(()) => {}
+        Err(QuotaStoreError::Db(error)) => return Err(error),
+        Err(_) => {
+            return Ok(WakeCheck::Stale {
+                recheck: Some(recheck),
+                reason: "binding",
+            });
+        }
+    }
+    let config_generation = owner_config_generation_in_tx(&mut *conn, owner_id).await?;
+    if recheck.config_generation != config_generation {
+        return Ok(WakeCheck::Stale {
+            recheck: Some(recheck),
+            reason: "config",
+        });
+    }
+    match validate_episode_in_tx(
+        &mut *conn,
+        owner_id,
+        recheck.episode_id,
+        &recheck.pair,
+        recheck.episode_kind,
+        recheck.window,
+        now,
+    )
+    .await
+    {
+        Ok(_) => Ok(WakeCheck::Current(recheck)),
+        Err(QuotaStoreError::Db(error)) => Err(error),
+        Err(_) => Ok(WakeCheck::Stale {
+            recheck: Some(recheck),
+            reason: "episode",
+        }),
+    }
+}
+
+/// Проверить, что ключ ещё есть в снимке: используется показом владельцу и
+/// тестами пересоздания строк каталога без потери правила.
+pub fn override_key_present(
+    snapshot: &crate::quota_identity::QuotaSnapshot,
+    key: &BindingKey,
+) -> bool {
+    key_present(snapshot, key)
+}

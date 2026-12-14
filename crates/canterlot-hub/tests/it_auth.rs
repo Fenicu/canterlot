@@ -115,6 +115,8 @@ mod prompt_suggestions;
 mod provider_credits;
 #[path = "it/provider_status.rs"]
 mod provider_status;
+#[path = "it/quota_foundation.rs"]
+mod quota_foundation;
 #[path = "it/requests_domain.rs"]
 mod requests_domain;
 #[path = "it/requests_integration.rs"]
