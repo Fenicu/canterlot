@@ -530,25 +530,34 @@ impl PiAdapter {
     /// и занятостью: насос событий не ждёт ни CLI, ни файловую проверку.
     fn settle_live_catalog(&mut self) {
         self.live_catalog.discard_finished();
+        // Идентичность процесса подтверждается чтением `/proc` только пока
+        // каталог действительно ждёт ответа: обычные события Pi её не трогают.
+        if !self.live_catalog.is_active() {
+            return;
+        }
         let token = self
             .live_catalog
-            .current_token(self.control_generation, self.runtime_seq)
-            .filter(|token| self.catalog_process_alive(token));
+            .current_token(self.control_generation, self.runtime_seq);
+        let live = self.catalog_live_identity();
+        let session = self
+            .translator
+            .as_ref()
+            .map(|translator| translator.session());
         let busy = self.catalog_busy_now();
-        self.live_catalog.settle(token.as_ref(), busy);
+        self.live_catalog
+            .settle(token.as_ref(), live, session, busy);
     }
 
-    /// Снимок принадлежит тому же прямому процессу и той же родной сессии:
-    /// номер и время старта сверяются с живым процессом, файл сессии — с
-    /// текущим переводчиком. Только такой ответ может назвать имена.
-    fn catalog_process_alive(&self, token: &catalog::live::CatalogToken) -> bool {
-        !self.exited
-            && self.proc.as_ref().is_some_and(|proc| {
-                !proc.finished()
-                    && self.translator.as_ref().is_some_and(|translator| {
-                        token.matches_live_process(proc.pid, proc.start_ticks, translator.session())
-                    })
-            })
+    /// Живая идентичность прямого процесса для каталога: `/proc` подтверждает
+    /// номер и время старта, завершённый или исчезнувший процесс её не даёт.
+    fn catalog_live_identity(&self) -> Option<(u32, u64)> {
+        if self.exited {
+            return None;
+        }
+        self.proc
+            .as_ref()
+            .filter(|proc| !proc.finished())
+            .and_then(|proc| catalog::live::live_process_identity(proc.pid, proc.start_ticks))
     }
 
     /// Снимок каталога обесценен событием: ответ больше не доказывает свежесть.
@@ -3775,8 +3784,7 @@ impl Adapter for PiAdapter {
                 request, Busy,
             ));
         }
-        let alive = self.proc.is_some()
-            && !self.exited
+        let alive = self.catalog_live_identity().is_some()
             && self.translator.is_some()
             && self.live_catalog.execution().is_some();
         let Some(token) = self

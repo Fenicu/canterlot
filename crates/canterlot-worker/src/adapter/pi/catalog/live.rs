@@ -9,9 +9,10 @@
 //! насос событий её не ждёт, а готовность доводит каналом до `next_event`.
 //!
 //! Привязка snapshota — токен живого процесса: номер и время старта,
-//! счётчик процессов, эпоха событий, родная сессия, точный физический
-//! рабочий каталог, доказанная по пакету версия 1.10.0, поколение политики и
-//! экземпляр рантайма. Любое расхождение к моменту ответа, ход, прерывание,
+//! подтверждённые текущим `/proc` (не зомби), счётчик процессов, эпоха
+//! событий, родная сессия, точный физический рабочий каталог, доказанная по
+//! пакету версия 1.10.0, поколение политики и экземпляр рантайма. Любое
+//! расхождение к моменту ответа, ход, прерывание,
 //! смена политики, сжатие, замена процесса, переподключение или срок делают
 //! ответ чужим: вместо снимка уходит отказ (`Busy` при временной занятости,
 //! иначе `Unavailable`), а стража ручки отзывается, чтобы уже готовый снимок
@@ -86,9 +87,11 @@ impl CatalogToken {
         )
     }
 
-    /// Тот же живой процесс и та же родная сессия: номер процесса и время
-    /// старта известны, а файл сессии совпадает с текущим переводчиком.
-    pub fn matches_live_process(&self, pid: u32, start_ticks: u64, session: &str) -> bool {
+    /// Тот же подтверждённый ядром процесс и та же родная сессия: номер и
+    /// время старта сверяются с живой идентичностью, а файл сессии — с
+    /// текущим переводчиком.
+    pub fn matches_live_process(&self, live: (u32, u64), session: &str) -> bool {
+        let (pid, start_ticks) = live;
         self.pid != 0
             && self.start_ticks != 0
             && self.pid == pid
@@ -403,10 +406,17 @@ impl LiveCatalog {
     }
 
     /// Опрос сроков и готовой проекции: вызывается синхронно из насоса
-    /// событий. Срок и заново сверенные токен и простой проверяются в момент
-    /// завершения, а не запроса: готовая проекция после срока или при живом
-    /// ходе не уходит, вместо неё отказ.
-    pub fn settle(&mut self, current: Option<&CatalogToken>, busy: bool) {
+    /// событий. Срок, токен, подтверждённая ядром идентичность процесса,
+    /// родная сессия и простой проверяются в момент завершения, а не запроса:
+    /// готовая проекция после срока, при мёртвом процессе или живом ходе не
+    /// уходит, вместо неё отказ.
+    pub fn settle(
+        &mut self,
+        current: Option<&CatalogToken>,
+        live: Option<(u32, u64)>,
+        session: Option<&str>,
+        busy: bool,
+    ) {
         let now = Instant::now();
         if let Some(pending) = &self.pending {
             if pending.sender.is_closed() {
@@ -460,7 +470,13 @@ impl LiveCatalog {
         let Some(sender) = inflight.sender.take() else {
             return;
         };
-        let token_matches = current.is_some_and(|current| current == &inflight.token);
+        let binding = match (current, live, session) {
+            (Some(current), Some(live), Some(session)) => Some((current, live, session)),
+            _ => None,
+        };
+        let token_matches = binding.is_some_and(|(current, live, session)| {
+            current == &inflight.token && inflight.token.matches_live_process(live, session)
+        });
         let stale = now >= inflight.deadline || busy;
         if token_matches && !stale {
             let reply = Self::reply_from_projection(inflight.request.clone(), ready.flatten());
@@ -469,12 +485,17 @@ impl LiveCatalog {
                 Err(_) => self.clear_snapshot(),
             }
         } else {
-            let replaced =
-                current.is_none_or(|current| current.process_seq != inflight.token.process_seq);
-            let status = if replaced {
-                SessionCatalogStatus::Unavailable
-            } else {
+            // Тот же подтверждённый процесс, но событие, срок или поколение
+            // сделали ответ временно несвежим. Сменившийся, умерший или
+            // неподтверждённый процесс — уже недоступность.
+            let same_process = binding.is_some_and(|(current, live, session)| {
+                current.process_seq == inflight.token.process_seq
+                    && inflight.token.matches_live_process(live, session)
+            });
+            let status = if same_process {
                 SessionCatalogStatus::Busy
+            } else {
+                SessionCatalogStatus::Unavailable
             };
             let _ = sender.send(session_catalog_refusal(inflight.request, status));
         }
@@ -522,6 +543,18 @@ impl LiveCatalog {
                 .collect(),
         }
     }
+}
+
+/// Живая идентичность прямого процесса из `/proc`: номер и время старта
+/// совпадают, процесс не зомби. Исчезнувший, завершающийся или нечитаемый
+/// процесс — отказ, а не доверие закэшированным числам запуска.
+pub fn live_process_identity(pid: u32, start_ticks: u64) -> Option<(u32, u64)> {
+    if pid == 0 || start_ticks == 0 {
+        return None;
+    }
+    let live = crate::containment::stat(pid).ok()?;
+    (!live.zombie && live.member.pid == pid && live.member.start_ticks == start_ticks)
+        .then_some((pid, start_ticks))
 }
 
 /// Форма запроса от хаба: харнесс Pi и канонические непустые UUID.
@@ -649,6 +682,89 @@ mod tests {
         }
     }
 
+    /// Готовый каталог, чья проекция уже легла в канал: публикацию можно
+    /// проверять без ожидания фоновой задачи.
+    async fn ready_catalog(workdir: &Path) -> (LiveCatalog, CatalogToken, SessionCatalogHandle) {
+        let mut live = LiveCatalog::new();
+        let request = request();
+        live.note_started(started(
+            Uuid::parse_str(&request.execution_id).unwrap(),
+            workdir,
+        ));
+        let token = live.current_token(1, 1).expect("token");
+        let (rpc_id, handle) = live
+            .begin(request, token.clone(), Duration::from_secs(5))
+            .expect("begin");
+        let frame = json!({"id": rpc_id, "type": "response", "command": "get_commands",
+            "success": true, "data": {"commands": []}});
+        assert!(live.take_response(&frame));
+        let notify = live.projection_notify().expect("projection notify");
+        tokio::time::timeout(Duration::from_secs(5), notify.notified())
+            .await
+            .expect("projection finished");
+        (live, token, handle)
+    }
+
+    /// Публикация имён требует не только совпавших чисел запуска, но и
+    /// подтверждённого ядром живого процесса: чужие тики и отсутствие
+    /// идентичности отказывают, а верная идентичность по-прежнему даёт Ready.
+    #[tokio::test]
+    async fn ready_reply_needs_verified_live_process() {
+        let cwd = tempfile::tempdir().unwrap();
+        let session = "/synthetic/session.jsonl";
+
+        let (mut live, token, mut handle) = ready_catalog(cwd.path()).await;
+        live.settle(Some(&token), Some((4242, 99)), Some(session), false);
+        assert_eq!(
+            handle.try_take().expect("reply").status,
+            SessionCatalogStatus::Ready as i32
+        );
+
+        let (mut live, token, mut handle) = ready_catalog(cwd.path()).await;
+        live.settle(Some(&token), Some((4242, 100)), Some(session), false);
+        assert_eq!(
+            handle.try_take().expect("reply").status,
+            SessionCatalogStatus::Unavailable as i32
+        );
+
+        let (mut live, token, mut handle) = ready_catalog(cwd.path()).await;
+        live.settle(Some(&token), None, Some(session), false);
+        assert_eq!(
+            handle.try_take().expect("reply").status,
+            SessionCatalogStatus::Unavailable as i32
+        );
+    }
+
+    /// Настоящий `/proc`: живому процессу верят, чужим тикам, зомби и
+    /// исчезнувшему процессу — нет.
+    #[test]
+    fn live_identity_rejects_wrong_ticks_zombie_and_gone() {
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("read _")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn shell");
+        let pid = child.id();
+        let ticks = crate::containment::start_ticks(pid).expect("live ticks");
+        assert_eq!(live_process_identity(pid, ticks), Some((pid, ticks)));
+        assert_eq!(live_process_identity(pid, ticks + 1), None);
+        assert_eq!(live_process_identity(0, ticks), None);
+
+        child.kill().expect("kill shell");
+        // Дождаться выхода, не забирая статус: процесс остаётся зомби.
+        let raw = i32::try_from(pid).expect("pid fits");
+        let child_pid = rustix::process::Pid::from_raw(raw).expect("non-zero pid");
+        rustix::process::waitid(
+            rustix::process::WaitId::Pid(child_pid),
+            rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+        )
+        .expect("waitid");
+        assert_eq!(live_process_identity(pid, ticks), None);
+        child.wait().expect("reap shell");
+        assert_eq!(live_process_identity(pid, ticks), None);
+    }
+
     #[test]
     fn response_shape_and_size_bounds_reject_before_projection() {
         let good = json!({"id": "x", "type": "response", "command": "get_commands",
@@ -682,11 +798,11 @@ mod tests {
     #[test]
     fn live_identity_needs_both_process_fields_and_the_same_session() {
         let token = token();
-        assert!(token.matches_live_process(4242, 99, "/synthetic/session.jsonl"));
-        assert!(!token.matches_live_process(4243, 99, "/synthetic/session.jsonl"));
-        assert!(!token.matches_live_process(4242, 100, "/synthetic/session.jsonl"));
-        assert!(!token.matches_live_process(4242, 99, "/synthetic/other.jsonl"));
-        assert!(!token.matches_live_process(0, 99, "/synthetic/session.jsonl"));
+        assert!(token.matches_live_process((4242, 99), "/synthetic/session.jsonl"));
+        assert!(!token.matches_live_process((4243, 99), "/synthetic/session.jsonl"));
+        assert!(!token.matches_live_process((4242, 100), "/synthetic/session.jsonl"));
+        assert!(!token.matches_live_process((4242, 99), "/synthetic/other.jsonl"));
+        assert!(!token.matches_live_process((0, 99), "/synthetic/session.jsonl"));
     }
 
     #[tokio::test]
@@ -740,7 +856,12 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), notify.notified())
             .await
             .expect("projection finished");
-        live.settle(Some(&token), false);
+        live.settle(
+            Some(&token),
+            Some((4242, 99)),
+            Some("/synthetic/session.jsonl"),
+            false,
+        );
         // Ответ уже лежит в ручке, но снимок обесценен до забора: стража
         // отзывает его здесь, между доставкой и `try_take`.
         live.invalidate(SessionCatalogStatus::Busy);
