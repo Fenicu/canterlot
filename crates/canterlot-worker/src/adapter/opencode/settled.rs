@@ -616,7 +616,7 @@ mod tests {
         TransmitOutcome,
     };
     use crate::config::OpenCodeConfig;
-    use crate::containment::TreeContainment;
+    use crate::containment::{Containment, TreeContainment};
     use serde_json::json;
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};
