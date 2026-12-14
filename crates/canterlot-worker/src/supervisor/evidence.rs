@@ -56,10 +56,9 @@ pub(super) struct TransmittedFacts {
     pub(super) has_files: bool,
     pub(super) has_settings: bool,
     /// Текст изменён перед передачей (служебная приписка): представление уже
-    /// не является исходным обычным текстом владельца.
+    /// не является исходным обычным текстом владельца. Влитый ввод снимка не
+    /// получает вовсе: он помечает родительский ход испорченным.
     pub(super) transformed: bool,
-    /// Ввод передан вливанием в идущий ход, а не обычным новым ходом.
-    pub(super) steered: bool,
 }
 
 impl TransmittedFacts {
@@ -68,7 +67,6 @@ impl TransmittedFacts {
         has_files: bool,
         has_settings: bool,
         transformed: bool,
-        steered: bool,
     ) -> Self {
         Self {
             text_sha256: Sha256::digest(text.as_bytes()).into(),
@@ -76,7 +74,6 @@ impl TransmittedFacts {
             has_files,
             has_settings,
             transformed,
-            steered,
         }
     }
 }
@@ -100,8 +97,13 @@ pub(super) struct LateFinishFacts {
     pub(super) adopted: bool,
     /// Прерывание ещё не закрыто или ход прерывается сейчас.
     pub(super) interrupted: bool,
-    /// Приём обычным путём доказан; влитый и неподтверждённый приём сюда не
-    /// попадают.
+    /// Завершающийся ход — именно текущий активный ход супервизора: финал
+    /// чужой или давно кончившейся команды доказательством не является.
+    pub(super) active: bool,
+    /// В ход уже вливали другой ввод: смешанный ход доказательством не является.
+    pub(super) spoiled: bool,
+    /// Приём обычным путём доказан именно этой передачей, ещё не закрытой
+    /// концом хода; влитый и неподтверждённый приём сюда не попадают.
     pub(super) accepted: bool,
     /// Ввод числится вливаемым с недоказанным исходом.
     pub(super) steered_pending: bool,
@@ -130,6 +132,8 @@ pub(super) fn verified_binding(
     if !facts.completed
         || facts.adopted
         || facts.interrupted
+        || !facts.active
+        || facts.spoiled
         || !facts.accepted
         || facts.steered_pending
         || facts.unconfirmed
@@ -140,7 +144,6 @@ pub(super) fn verified_binding(
     if transmitted.has_files
         || transmitted.has_settings
         || transmitted.transformed
-        || transmitted.steered
         || transmitted.text_len == 0
         || transmitted.text_sha256 != evidence.transmitted_sha256
     {
@@ -172,6 +175,9 @@ pub(super) fn verified_binding(
         harness,
         native_store_sha256: evidence.store_sha256,
         cwd_sha256: evidence.cwd_sha256,
+        // Отпечаток именно wire-идентичности: у OpenCode это идентификатор
+        // сессии, у Pi — строка закреплённого файла из привязки запуска (та
+        // же, что в `Started`); UUID заголовка Pi сюда не входит.
         native_session_sha256: Sha256::digest(evidence.native_session_id.as_bytes()).into(),
         creator_execution: ctx.creator_execution_id,
         accepting_execution: facts.execution_id,
@@ -273,7 +279,6 @@ mod tests {
             has_files: false,
             has_settings: false,
             transformed: false,
-            steered: false,
         }
     }
 
@@ -289,6 +294,8 @@ mod tests {
             completed: true,
             adopted: false,
             interrupted: false,
+            active: true,
+            spoiled: false,
             accepted: true,
             steered_pending: false,
             unconfirmed: false,
@@ -360,6 +367,8 @@ mod tests {
                 cases.push((label, f, e));
             };
         case("adopted", &|f, _| f.adopted = true);
+        case("not the active turn", &|f, _| f.active = false);
+        case("spoiled by a steer", &|f, _| f.spoiled = true);
         case("interrupted", &|f, _| f.interrupted = true);
         case("not completed", &|f, _| f.completed = false);
         case("not accepted", &|f, _| f.accepted = false);
@@ -388,9 +397,6 @@ mod tests {
         });
         case("transformed text", &|f, _| {
             f.transmitted.as_mut().unwrap().transformed = true;
-        });
-        case("steered input", &|f, _| {
-            f.transmitted.as_mut().unwrap().steered = true
         });
         case("text digest drift", &|f, _| {
             f.transmitted.as_mut().unwrap().text_sha256 = Sha256::digest(b"other").into();

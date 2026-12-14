@@ -370,8 +370,12 @@ struct Supervisor {
     late_fork: Option<super::evidence::LateForkContext>,
     /// Снимки переданных представлений по `(команда, попытка)`: снимаются в
     /// момент передачи, когда текст ещё целый; без них обычность ввода к
-    /// концу хода уже не доказать.
+    /// концу хода уже не доказать. Держится не больше одного eligible хода:
+    /// запись — только после принятого исхода передачи, всё остальное чистится.
     late_transmitted: HashMap<(Uuid, u32), super::evidence::TransmittedFacts>,
+    /// Команды активных ходов, в которые вливали другой ввод: ход смешанный,
+    /// доказательство ему не принадлежит.
+    late_spoiled: HashSet<Uuid>,
 }
 
 /// Как часто повторяется запись журнала, пока хранилище отказывает.
@@ -638,6 +642,7 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         // context от слоя exec; до неё публикация поздней точки выключена.
         late_fork: None,
         late_transmitted: HashMap::new(),
+        late_spoiled: HashSet::new(),
     };
     if !recovered {
         supervisor.record(Body::JournalOpened(JournalOpened {
@@ -862,6 +867,30 @@ impl Supervisor {
         }
     }
 
+    /// Записать снимок принятой передачи: держится только текущий eligible
+    /// ход, прежние снимки и пометки испорченных ходов чистятся здесь же.
+    fn record_late_transmitted(
+        &mut self,
+        key: (Uuid, u32),
+        facts: Option<super::evidence::TransmittedFacts>,
+    ) {
+        let Some(facts) = facts else { return };
+        self.late_transmitted
+            .retain(|candidate, _| *candidate == key);
+        self.late_spoiled.retain(|command| *command == key.0);
+        self.late_transmitted.insert(key, facts);
+    }
+
+    /// Влитый или неподтверждённый ввод испортило текущий активный ход:
+    /// доказательство устоявшегося хода ему не принадлежит.
+    fn spoil_active_turn(&mut self) {
+        if self.late_fork.is_some()
+            && let Some(active) = self.active_turn
+        {
+            self.late_spoiled.insert(active);
+        }
+    }
+
     /// Поздняя точка разреза завершающегося хода: одноразовое доказательство
     /// адаптера потребляется здесь ровно один раз, до записи финала. Без
     /// контекста или без адаптера доказательство не трогается вовсе; с
@@ -886,10 +915,12 @@ impl Supervisor {
             [(key, facts)] => (Some(key.1), Some(*facts)),
             _ => (None, None),
         };
+        // Принят именно этой передачей и ещё не закрыт концом хода: старая
+        // принятая запись давно кончившейся команды точкой не является.
         let accepted = attempt.is_some_and(|n| {
             self.inputs
                 .get(&(command_id, n))
-                .is_some_and(|input| input.accepted)
+                .is_some_and(|input| input.accepted && input.state == InputState::Transmitting)
         });
         let steered_pending = self
             .pending_steers
@@ -910,6 +941,8 @@ impl Supervisor {
             completed,
             adopted,
             interrupted: self.aborting_turn || !self.pending_interrupts.is_empty(),
+            active: self.active_turn == Some(command_id),
+            spoiled: self.late_spoiled.contains(&command_id),
             accepted,
             steered_pending,
             unconfirmed,
@@ -930,6 +963,7 @@ impl Supervisor {
         for (key, _) in snapshots {
             self.late_transmitted.remove(&key);
         }
+        self.late_spoiled.remove(&command_id);
         let evidence = evidence?;
         super::evidence::late_fork_cut(&ctx, &facts, evidence).await
     }
@@ -2965,21 +2999,12 @@ impl Supervisor {
             settings: self.inputs.get_mut(&key).unwrap().settings.take(),
         };
         self.inputs.get_mut(&key).unwrap().state = InputState::Transmitting;
-        // Влитый ввод снимок получает с пометкой: доказательство устоявшегося
-        // хода ему не принадлежит по построению.
-        if self.late_fork.is_some() {
-            let facts = super::evidence::TransmittedFacts::capture(
-                &transmission.text,
-                !transmission.files.is_empty(),
-                transmission.settings.is_some(),
-                false,
-                true,
-            );
-            self.late_transmitted.insert(key, facts);
-        }
+        // Снимка влитому вводу не нужно: он испортит доказательство
+        // родительского хода пометкой ниже, а не отдельной записью.
         let outcome = adapter.steer(&transmission).await;
         match outcome {
             SteerOutcome::Accepted(_) => {
+                self.spoil_active_turn();
                 self.pending_steers.remove(&key);
                 if let Some(input) = self.inputs.get_mut(&key) {
                     input.accepted = true;
@@ -2994,6 +3019,7 @@ impl Supervisor {
                 self.send(ack(command.command_id.clone(), attempt, "steer_accepted"));
             }
             SteerOutcome::Transmitting => {
+                self.spoil_active_turn();
                 // Кадр уже в stdin, процесс жив: это обычная передача, а не
                 // неподтверждённый приём. Доказательство придёт на границе шага.
                 self.record(Body::TransmissionStarted(InputTransmissionStarted {
@@ -3030,6 +3056,7 @@ impl Supervisor {
                 self.send(ack(command.command_id.clone(), attempt, "steer_deferred"));
             }
             SteerOutcome::Undetermined => {
+                self.spoil_active_turn();
                 self.pending_steers.remove(&key);
                 self.record(Body::AcceptanceUnconfirmed(InputAcceptanceUnconfirmed {
                     command_id: command.command_id.clone(),
@@ -3240,19 +3267,18 @@ impl Supervisor {
                 files: std::mem::take(&mut input.files),
                 settings: input.settings.take(),
             };
-            // Снимок именно переданного представления: после передачи текст и
-            // настройки из Input уже вынуты, и обычность хода к его концу
-            // доказывать будет нечем. Без контекста публикации снимок не нужен.
-            if self.late_fork.is_some() {
-                let facts = super::evidence::TransmittedFacts::capture(
+            // Снимок именно переданного представления захватывается сейчас,
+            // пока текст ещё целый, но записывается только после принятого
+            // исхода передачи ниже: отклонённый или неподтверждённый ввод
+            // следа в снимках не оставляет.
+            let late_facts = self.late_fork.as_ref().map(|_| {
+                super::evidence::TransmittedFacts::capture(
                     &transmission.text,
                     !transmission.files.is_empty(),
                     transmission.settings.is_some(),
                     transformed,
-                    false,
-                );
-                self.late_transmitted.insert(key, facts);
-            }
+                )
+            });
             let merge_branches = std::mem::take(&mut input.merge_branches);
             if let Some(adapter) = self.adapter.as_ref()
                 && let Err(reason) = adapter.validate_transmission(&transmission)
@@ -3318,6 +3344,7 @@ impl Supervisor {
                     if let Some(input) = self.inputs.get_mut(&key) {
                         input.accepted = true;
                     }
+                    self.record_late_transmitted(key, late_facts);
                     let accepted = self.input_accepted(key.0.to_string(), key.1);
                     self.record(Body::InputAccepted(accepted))?;
                 }
@@ -3338,6 +3365,7 @@ impl Supervisor {
                     // а не неподтверждённый приём. Ход ввода занят, доказательство придёт
                     // событием; не придёт к концу хода — срок простоя назовёт приём
                     // неподтверждённым, как у вливания.
+                    self.record_late_transmitted(key, late_facts);
                     self.pending_steers.insert(key, None);
                 }
                 TransmitOutcome::Undetermined => {
@@ -3813,6 +3841,7 @@ impl Supervisor {
                 if let Some(key) = key {
                     self.pending_steers.remove(&key);
                     self.inputs.remove(&key);
+                    self.late_transmitted.remove(&key);
                     self.record(Body::InputRejected(InputRejected {
                         command_id: key.0.to_string(),
                         dispatch_attempt: key.1,
@@ -5746,6 +5775,7 @@ mod tests {
             session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
             late_fork: None,
             late_transmitted: HashMap::new(),
+            late_spoiled: HashSet::new(),
         };
         (dir, supervisor, state)
     }
@@ -7812,10 +7842,17 @@ mod tests {
             Uuid::from_u128(0x2640_0000_0000_0000_0000_0000_0000_00a2)
         };
         supervisor.harness = harness.into();
+        // Форма wire-идентичности как в настоящем запуске: у Pi это строка
+        // закреплённого файла сессии, у OpenCode — идентификатор сессии.
+        let native = if harness == "pi" {
+            "/srv/pi-test/sessions/2026-12-02T05-47-05-674Z_native-session.jsonl"
+        } else {
+            "ses_native-session"
+        };
         supervisor.started = Some(CliStarted {
             pid: 4242,
             start_ticks: 777,
-            native_conversation_id: "native-session".into(),
+            native_conversation_id: native.into(),
         });
         supervisor.late_fork = Some(super::super::evidence::LateForkContext {
             machine_id: machine,
@@ -7839,7 +7876,11 @@ mod tests {
             generation: supervisor.spec.generation,
             command_id: command,
             attempt,
-            native_session_id: "native-session".into(),
+            native_session_id: supervisor
+                .started
+                .as_ref()
+                .map(|started| started.native_conversation_id.clone())
+                .unwrap_or_default(),
             pid: 4242,
             start_ticks: 777,
             store_sha256: [1; 32],
@@ -7922,7 +7963,11 @@ mod tests {
         let cut = resolved.cut.expect("cut present");
         assert_eq!(cut.harness, "pi");
         assert_eq!(cut.execution_id, supervisor.spec.execution_id.to_string());
-        assert_eq!(cut.native_session_id, "native-session");
+        // Wire-идентичность Pi — строка закреплённого файла, как в `Started`.
+        assert_eq!(
+            cut.native_session_id,
+            "/srv/pi-test/sessions/2026-12-02T05-47-05-674Z_native-session.jsonl"
+        );
         let token = CheckpointToken::parse(&cut.cut).expect("c2 token");
         // Манифест уже durable и переоткрывается по той же привязке.
         let manifest = NativeCheckpointStore::read(&checkpoints, &token).unwrap();
@@ -7933,6 +7978,10 @@ mod tests {
         assert_eq!(binding.accepting_execution, supervisor.spec.execution_id);
         assert_eq!(binding.command, first.0);
         assert_eq!(binding.dispatch_attempt, u64::from(first.1));
+        let native_digest: [u8; 32] =
+            Sha256::digest(b"/srv/pi-test/sessions/2026-12-02T05-47-05-674Z_native-session.jsonl")
+                .into();
+        assert_eq!(binding.native_session_sha256, native_digest);
         let TransmittedRepresentation::PlainText { sha256, byte_len } = binding.transmitted;
         let held_digest: [u8; 32] = Sha256::digest(b"held input").into();
         assert_eq!(sha256, held_digest);
@@ -7977,6 +8026,7 @@ mod tests {
             .cut
             .expect("cut present");
         assert_eq!(cut.harness, "opencode");
+        assert_eq!(cut.native_session_id, "ses_native-session");
         let token = crate::native_checkpoint::CheckpointToken::parse(&cut.cut).expect("c2 token");
         let manifest = NativeCheckpointStore::read(&checkpoints, &token).unwrap();
         assert_eq!(manifest.binding().creator_execution, creator);
@@ -8077,7 +8127,10 @@ mod tests {
                 true,
             );
             if variant == "native" {
-                evidence.native_session_id = "other-session".into();
+                // Тот же заголовок/имя сессии в другом файле: проводная
+                // идентичность иная — точка запрещена.
+                evidence.native_session_id =
+                    "/srv/pi-test/sessions/2026-12-02T05-47-05-674Z_changed.jsonl".into();
             } else {
                 evidence.attempt = first.1 + 1;
             }
@@ -8198,6 +8251,123 @@ mod tests {
             fact.resolved_fork_cut.is_none(),
             "interrupted/settings deny"
         );
+        assert_eq!(std::fs::read_dir(&checkpoints).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_accepted_command_outside_the_active_turn_never_cuts() {
+        use crate::native_checkpoint::NativeCheckpointHarness;
+        let (_dir, mut supervisor, state) = test_supervisor();
+        let checkpoints = late_checkpoints(&supervisor, 0o700);
+        late_setup(&mut supervisor, "pi", checkpoints.clone());
+        // Идёт настоящий ход A.
+        let active = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        // Устаревшая принятая передача B: снимок и принятый Transmitting-ввод
+        // есть, но активен сейчас A, а не B.
+        let stale = (Uuid::now_v7(), 1);
+        supervisor.inputs.insert(
+            stale,
+            Input {
+                state: InputState::Transmitting,
+                text: "held input".into(),
+                accepted: true,
+                files: Vec::new(),
+                settings: None,
+                merge_branches: Vec::new(),
+            },
+        );
+        supervisor.late_transmitted.insert(
+            stale,
+            super::super::evidence::TransmittedFacts::capture("held input", false, false, false),
+        );
+        state
+            .lock()
+            .unwrap()
+            .late_evidence
+            .push_back(late_evidence_for(
+                &supervisor,
+                stale.0,
+                stale.1,
+                NativeCheckpointHarness::Pi,
+                true,
+            ));
+        let fact =
+            finish_late_turn(&mut supervisor, stale.0, crate::adapter::RunEnd::Completed).await;
+        assert!(fact.resolved_fork_cut.is_none(), "stale turn must not cut");
+        assert!(
+            state.lock().unwrap().late_evidence.is_empty(),
+            "stale evidence consumed exactly once"
+        );
+        assert_eq!(std::fs::read_dir(&checkpoints).unwrap().count(), 0);
+        assert!(
+            supervisor.late_transmitted.contains_key(&active),
+            "the active turn's snapshot survives a stale finish"
+        );
+        assert!(!supervisor.late_transmitted.contains_key(&stale));
+    }
+
+    #[tokio::test]
+    async fn repeated_rejected_transmits_leave_no_late_snapshots() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        let checkpoints = late_checkpoints(&supervisor, 0o700);
+        late_setup(&mut supervisor, "pi", checkpoints);
+        state.lock().unwrap().reject_reason = Some("stub-reject".into());
+        for _ in 0..3 {
+            queue_owner(&mut supervisor);
+            supervisor.try_transmit().await.unwrap();
+            assert!(
+                supervisor.late_transmitted.is_empty(),
+                "rejected transmits store no snapshot"
+            );
+            assert!(supervisor.late_spoiled.is_empty());
+            assert_eq!(supervisor.active_turn, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_spoils_the_parent_turn_without_storing_a_snapshot() {
+        use crate::native_checkpoint::NativeCheckpointHarness;
+        let (_dir, mut supervisor, state) = test_supervisor();
+        let checkpoints = late_checkpoints(&supervisor, 0o700);
+        late_setup(&mut supervisor, "pi", checkpoints.clone());
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(supervisor.late_transmitted.len(), 1);
+        state.lock().unwrap().steer_accept = true;
+        let deliver = steer_deliver(&supervisor, first.0, "send now");
+        let steer_key = steer_key(&deliver);
+        supervisor.on_steer(deliver).await.unwrap();
+        assert!(
+            supervisor.late_spoiled.contains(&first.0),
+            "parent turn spoiled by the steer"
+        );
+        assert_eq!(
+            supervisor.late_transmitted.len(),
+            1,
+            "steer stores no snapshot of its own"
+        );
+        assert!(!supervisor.late_transmitted.contains_key(&steer_key));
+        state
+            .lock()
+            .unwrap()
+            .late_evidence
+            .push_back(late_evidence_for(
+                &supervisor,
+                first.0,
+                first.1,
+                NativeCheckpointHarness::Pi,
+                true,
+            ));
+        let fact =
+            finish_late_turn(&mut supervisor, first.0, crate::adapter::RunEnd::Completed).await;
+        assert!(
+            fact.resolved_fork_cut.is_none(),
+            "spoiled turn must not cut"
+        );
+        assert_eq!(fact.usage.len(), 1, "ordinary finish kept");
+        assert!(supervisor.late_transmitted.is_empty());
+        assert!(supervisor.late_spoiled.is_empty());
         assert_eq!(std::fs::read_dir(&checkpoints).unwrap().count(), 0);
     }
 
