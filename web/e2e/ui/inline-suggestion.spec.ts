@@ -8,7 +8,27 @@ import { expect, resizeViewport, test } from './fixtures';
 test.use({ reducedMotion: 'reduce' });
 
 const SHOTS = process.env.PW_216_SHOTS === '1';
-const SHOT_DIR = resolve(import.meta.dirname, '../../../.superpowers/screenshots/task216-final');
+const SHOT_DIR = resolve(import.meta.dirname, '../../../.superpowers/screenshots/task278-inline-placeholder');
+
+/** Живая фраза — placeholder пустого поля, а не отдельная панель над ним. */
+async function expectLivePlaceholder(page: Page, prefix: RegExp) {
+  const field = page.getByRole('textbox', { name: 'Сообщение' });
+  await expect(field, 'живое предложение в placeholder пустого поля').toHaveAttribute('placeholder', prefix, { timeout: 15_000 });
+  await expect(field).toHaveValue('');
+  await expect(page.locator('[data-next-offer]')).toHaveCount(0);
+  return field;
+}
+
+/** Полная фраза для диктора: текст элементов, на которые ссылается aria-describedby поля. */
+async function describedText(page: Page): Promise<string> {
+  return page.getByRole('textbox', { name: 'Сообщение' }).evaluate((el) =>
+    (el.getAttribute('aria-describedby') ?? '')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => document.getElementById(id)?.textContent ?? '')
+      .join(' '),
+  );
+}
 
 async function shot(page: Page, name: string): Promise<void> {
   if (!SHOTS) return;
@@ -211,47 +231,45 @@ function liveEvents(
 const PHRASE = 'Проверить CRLF, эмодзи 🚀 и очень длинную фразу, чтобы хвост не прятался за краем панели поля ввода, а полный текст оставался доступным для чтения и прокрутки на узком телефоне без потери смысла и без скрытых знаков';
 const LIVE_TEXT = `Готово.\n\n⟦next: ${PHRASE}⟧`;
 
-test('телефон: целая фраза видна и подставляется одним настоящим касанием на 360/384/412', async ({ page }, testInfo) => {
+test('телефон: фраза в placeholder пустого поля и подставляется одним настоящим касанием на 360/384/412', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'phone', 'касание проверяется на телефоне');
   const boot = await bootChat(page, { history: 'Исторический ответ.\n\n⟦next: Старая фраза.⟧' });
   await page.goto(`/c/${boot.id}`);
   await expect(page.locator('[data-next-suggestion]')).toContainText('Старая фраза.', { timeout: 15_000 });
-  // Историческая фраза не даёт живой кнопки и не показывает служебную строку.
+  // Историческая фраза не даёт живой подсказки и не показывает служебную строку.
   await expect(page.locator('[data-next-offer]')).toHaveCount(0);
   await expect(page.locator('.feed')).not.toContainText('⟦next:');
 
   liveEvents(boot, LIVE_TEXT, boot.api.id());
-  const offer = page.locator('[data-next-offer]');
-  await expect(offer, 'живое предложение после свежего хода').toBeVisible({ timeout: 15_000 });
-  await expect(offer.locator('[data-next-offer-text]')).toHaveText(PHRASE);
+  const field = await expectLivePlaceholder(page, /^Проверить CRLF/);
+  // Полная фраза — в описании поля для диктора, в самом поле остаётся только обрезанный placeholder.
+  expect(await describedText(page)).toContain(PHRASE);
   // Забор пустого поля — номер очистки, а не ревизия обычного GET.
   expect(boot.emptyFence).toBeGreaterThan(0);
   expect(boot.draftRevision).toBe(0);
-  // Пустая капсула остаётся однострочной: предложение стоит отдельно над ней.
-  await expect(page.locator('.composer[data-compact-phone]')).toHaveCount(1);
+  // Как у Claude: живая подсказка разворачивает капсулу, а не прячется в однострочный покой.
+  await expect(page.locator('.composer[data-compact-phone]')).toHaveCount(0);
   // Историческая подпись того же экрана не дублирует живую фразу.
   await expect(page.locator('[data-next-suggestion]')).toHaveCount(1);
 
   for (const width of [360, 384, 412]) {
     await resizeViewport(page, { width, height: 820 });
-    const accept = offer.locator('[data-next-suggestion-accept]');
+    const accept = page.locator('[data-suggestion-accept]');
     await expect(accept).toBeVisible();
     const box = await accept.boundingBox();
     expect(box?.height ?? 0, `высота кнопки при ${width}`).toBeGreaterThanOrEqual(44);
-    const text = await offer.locator('[data-next-offer-text]').evaluate((node) => ({
-      scroll: node.scrollHeight,
-      client: node.clientHeight,
-      overflow: getComputedStyle(node).overflowY
-    }));
-    if (text.scroll > text.client + 1) {
-      expect(['auto', 'scroll'], `длинная фраза прокручивается при ${width}`).toContain(text.overflow);
-    }
-    if (width === 412) await shot(page, 'phone-412-offer.png');
+    // Длинный placeholder ограничен видимыми строками поля: целиком или префикс с многоточием.
+    await expect.poll(async () => {
+      const placeholder = (await field.getAttribute('placeholder')) ?? '';
+      return placeholder === PHRASE || (placeholder.endsWith('…') && PHRASE.startsWith(placeholder.slice(0, -1)));
+    }, { message: `placeholder ограничен полем при ${width}` }).toBe(true);
+    await shot(page, `phone-${width}-offer.png`);
   }
 
-  await offer.locator('[data-next-suggestion-accept]').tap();
+  // Одно касание без предварительного фокуса: обрезанный placeholder в черновик не копируется.
+  await page.locator('[data-suggestion-accept]').tap();
   await expect(page.getByRole('textbox', { name: 'Сообщение' })).toHaveValue(PHRASE);
-  await expect(offer).toHaveCount(0);
+  await expect(page.locator('[data-next-offer]')).toHaveCount(0);
   expect(boot.api.inlineInsertCalls).toHaveLength(1);
   const call = boot.api.inlineInsertCalls[0]!;
   expect(call.body).not.toHaveProperty('text');
@@ -278,9 +296,8 @@ test('реальная отправка очищает поле с заборо�
   expect(boot.api.draft(boot.id).revision).toBe(0);
 
   liveEvents(boot, LIVE_TEXT, boot.api.id(), { seq: '2' });
-  const offer = page.locator('[data-next-offer]');
-  await expect(offer).toBeVisible({ timeout: 15_000 });
-  await offer.locator('[data-next-suggestion-accept]').click();
+  await expectLivePlaceholder(page, /^Проверить CRLF/);
+  await page.locator('[data-suggestion-accept]').click();
   await expect(field).toHaveValue(PHRASE);
   const afterFirst = boot.api.emptyFence(boot.id);
 
@@ -296,9 +313,9 @@ test('реальная отправка очищает поле с заборо�
     command: boot.api.id(),
     seq: '3'
   });
-  await expect(offer).toBeVisible({ timeout: 15_000 });
-  await expect(offer.locator('[data-next-offer-text]')).toHaveText('Вторая фраза после отправки.');
-  await offer.locator('[data-next-suggestion-accept]').click();
+  await expectLivePlaceholder(page, /^Вторая фраза после отправки\./);
+  expect(await describedText(page)).toContain('Вторая фраза после отправки.');
+  await page.locator('[data-suggestion-accept]').click();
   await expect(field).toHaveValue('Вторая фраза после отправки.');
   expect(boot.api.inlineInsertCalls).toHaveLength(2);
   expect(boot.api.inlineInsertCalls[0]!.body.empty_revision).toBeLessThan(
@@ -312,10 +329,10 @@ test('Firefox: Tab подставляет, уход и возврат не во�
   await page.goto(`/c/${boot.id}`);
   await expect(page.locator('[data-next-suggestion]')).toContainText('Из истории.');
   liveEvents(boot, LIVE_TEXT, boot.api.id());
-  await expect(page.locator('[data-next-offer]')).toBeVisible({ timeout: 15_000 });
+  const field = await expectLivePlaceholder(page, /^Проверить CRLF/);
+  expect(await describedText(page)).toContain(PHRASE);
   await shot(page, 'desktop-firefox-offer.png');
 
-  const field = page.getByRole('textbox', { name: 'Сообщение' });
   await field.focus();
   await page.keyboard.press('Tab');
   await expect(field).toHaveValue(PHRASE);
@@ -327,6 +344,28 @@ test('Firefox: Tab подставляет, уход и возврат не во�
   await page.goBack();
   await expect(page.locator('.feed')).toBeVisible();
   await expect(page.locator('[data-next-offer]')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Сообщение' })).toHaveAttribute('placeholder', 'Сообщение агенту…');
+});
+
+test('набор сразу убирает живую подсказку, а очистка поля её не воскрешает', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'набор проверяется на столе');
+  const boot = await bootChat(page);
+  await page.goto(`/c/${boot.id}`);
+  liveEvents(boot, LIVE_TEXT, boot.api.id());
+  const field = await expectLivePlaceholder(page, /^Проверить CRLF/);
+
+  await field.focus();
+  await page.keyboard.type('своё');
+  await expect(field).toHaveValue('своё');
+  await expect(field).toHaveAttribute('placeholder', 'Сообщение агенту…');
+  expect(await describedText(page)).not.toContain(PHRASE);
+
+  await page.keyboard.press('Control+a');
+  await page.keyboard.press('Backspace');
+  await expect(field).toHaveValue('');
+  await expect(field).toHaveAttribute('placeholder', 'Сообщение агенту…');
+  await expect(page.locator('[data-next-offer]')).toHaveCount(0);
+  expect(boot.api.inlineInsertCalls).toHaveLength(0);
 });
 
 test('два клиента: правка второго устройства убирает предложение без перезаписи', async ({ browser, page }) => {
@@ -334,7 +373,7 @@ test('два клиента: правка второго устройства у
   await page.goto(`/c/${boot.id}`);
   await expect(page.locator('[data-next-suggestion]')).toContainText('Из истории.');
   liveEvents(boot, LIVE_TEXT, boot.api.id());
-  await expect(page.locator('[data-next-offer]')).toBeVisible({ timeout: 15_000 });
+  await expectLivePlaceholder(page, /^Проверить CRLF/);
 
   const otherContext = await browser.newContext();
   const other = await otherContext.newPage();
@@ -345,8 +384,9 @@ test('два клиента: правка второго устройства у
   await otherField.fill('Правка со второго устройства');
   await otherField.blur();
 
-  // Первое устройство видит чужую правку и сразу теряет живую кнопку.
+  // Первое устройство видит чужую правку и сразу теряет живую подсказку.
   await expect(page.locator('[data-next-offer]')).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByRole('textbox', { name: 'Сообщение' })).toHaveAttribute('placeholder', 'Сообщение агенту…', { timeout: 15_000 });
   await expect(page.getByRole('textbox', { name: 'Сообщение' })).toHaveValue('Правка со второго устройства');
   expect(boot.api.inlineInsertCalls).toHaveLength(0);
   // Чужая правка не отправляется и остаётся обычным черновиком.
@@ -382,6 +422,8 @@ test('DIL и обычная проза: карточка остаётся, ме�
   expect(boot.api.inlineSuggestionReads[0]!.block).toBe(dilBlock);
 
   const field = page.getByRole('textbox', { name: 'Сообщение' });
+  // Пассивная историческая фраза в placeholder живой подсказки не превращается.
+  expect(await field.getAttribute('placeholder')).not.toContain('Продолжить с DIL.');
   await field.fill('Обычное сообщение');
   await page.locator('.composer button.send').click();
   await expect(field).toHaveValue('');
