@@ -2047,13 +2047,16 @@ impl CodexAdapter {
             None
         };
         self.configure_mcp_statuses();
-        let (dev, composed_inline) = thread::compose_developer_instructions_and_revision(
+        // Блок следующего хода несёт пресет и DIL, но не подсказку: она уже
+        // установлена в треде этим исполнением или остаётся неподтверждённой.
+        let carried_inline = self.inline_installed;
+        let (dev, _) = thread::compose_developer_instructions_and_revision(
             &next,
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
             thread::change_note(&next),
             self.dil_hint,
-            self.inline_revision,
+            0,
         );
         self.discard_server().await;
         let launch = ResumeLaunch {
@@ -2081,7 +2084,7 @@ impl CodexAdapter {
                     Some(PendingInstructions::new(&dev).with_seen(Seen::of_guidance(
                         &next,
                         self.dil_hint,
-                        composed_inline,
+                        carried_inline,
                     )));
                 self.instructions = next;
                 self.codex_home = new_home;
@@ -2373,8 +2376,9 @@ impl CodexAdapter {
         {
             let thread_id = self.thread_id();
             self.record_seen(&thread_id, seen);
-            // Блок инструкций доехал до модели: только теперь ревизия доказана.
-            self.inline_installed = seen.inline_revision;
+            // Блок доставил пресет и DIL, но не подсказку: ревизию он не
+            // подтверждает и не отзывает. Её решает только нативная инструкция
+            // треда при старте/возобновлении.
         }
     }
 
@@ -2383,39 +2387,40 @@ impl CodexAdapter {
     /// первом ходе. Нет записи (тред старше записей или создан вне canterlot) — блок
     /// нужен пресету и подсказке DIL: «Без инструкций» и «Как у владельца» тред и так
     /// видит, а подсказку без записи мог не получить ни разу.
+    ///
+    /// Подсказку следующего сообщения блок не несёт: она не должна менять слова
+    /// владельца или изображать новый ход. Ревизия из записи сохраняется, чтобы
+    /// прежняя установленная подсказка не потеряла подтверждение из-за смены пресета.
     fn queue_unseen_instructions(&mut self, thread_id: &str) {
         let seen = self.seen.as_ref().and_then(|store| store.read(thread_id));
         let stale = match seen {
-            Some(seen) => {
-                !seen.matches_guidance(&self.instructions, self.dil_hint, self.inline_revision)
-            }
-            None => {
-                self.instructions.mode == InstructionMode::Preset
-                    || self.dil_hint
-                    || self.inline_revision > 0
-            }
+            Some(seen) => !seen.matches_preset_and_dil(&self.instructions, self.dil_hint),
+            None => self.instructions.mode == InstructionMode::Preset || self.dil_hint,
         };
         if !stale {
             return;
         }
+        let carried_inline = seen.map(|seen| seen.inline_revision).unwrap_or(0);
         tracing::info!(
             kind = "codex_instructions_unseen",
             seen_mode = ?seen.map(|seen| seen.mode),
             seen_revision = seen.map(|seen| seen.revision),
             mode = ?self.instructions.mode,
             revision = self.instructions.revision,
+            inline_revision = self.inline_revision,
+            seen_inline_revision = carried_inline,
             "thread has not seen the current instructions; sending them with the next turn"
         );
-        let (dev, composed_inline) = thread::compose_developer_instructions_and_revision(
+        let (dev, _) = thread::compose_developer_instructions_and_revision(
             &self.instructions,
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
             thread::change_note(&self.instructions),
             self.dil_hint,
-            self.inline_revision,
+            0,
         );
         self.pending_instructions = Some(PendingInstructions::new(&dev).with_seen(
-            Seen::of_guidance(&self.instructions, self.dil_hint, composed_inline),
+            Seen::of_guidance(&self.instructions, self.dil_hint, carried_inline),
         ));
     }
 
@@ -3681,5 +3686,191 @@ mod catalog_revalidate_tests {
         .expect("no line");
         assert!(!written);
         assert_eq!(writer.buffered.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod inline_next_resume_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn spec(revision: u64, mode: InstructionMode) -> InstructionSpec {
+        InstructionSpec {
+            mode,
+            text: if mode == InstructionMode::Preset {
+                "PRESET_CANARY".into()
+            } else {
+                String::new()
+            },
+            preset_id: None,
+            revision,
+            title: String::new(),
+        }
+    }
+
+    fn adapter(inline: u64) -> (CodexAdapter, TempDir) {
+        let home = TempDir::new().unwrap();
+        let mut adapter = CodexAdapter::new(
+            CodexConfig::default(),
+            PathBuf::from("/srv/exec"),
+            Duration::from_secs(5),
+        );
+        adapter.effective = Some(thread::Effective {
+            thread_id: "thread-1".into(),
+            model: "model".into(),
+            approval_policy: Value::Null,
+            sandbox: Value::Null,
+            instruction_sources: 0,
+            cli_version: "0.177.4".into(),
+            cwd: Some("/srv/repo".into()),
+        });
+        adapter.owner = thread::owner_defaults_from(&json!({}));
+        adapter.instructions = spec(1, InstructionMode::Preset);
+        adapter.dil_hint = true;
+        adapter.inline_revision = inline;
+        adapter.inline_installed = 0;
+        adapter.pending_instructions = None;
+        adapter.ephemeral_thread = false;
+        adapter.seen = Some(SeenStore::beside_home(&home.path().join("codex-home")).unwrap());
+        (adapter, home)
+    }
+
+    fn settle(adapter: &mut CodexAdapter) {
+        let mut pending = adapter.pending_instructions.take().expect("pending block");
+        let command = Uuid::now_v7();
+        pending.carry(command);
+        adapter.pending_instructions = Some(pending);
+        adapter.settle_pending_instructions(command);
+    }
+
+    #[test]
+    fn an_inline_only_change_neither_queues_a_block_nor_confirms_the_new_revision() {
+        let (mut adapter, _home) = adapter(6);
+        let store = adapter.seen.as_ref().unwrap().clone();
+        store
+            .write(
+                "thread-1",
+                &Seen {
+                    mode: InstructionMode::Preset,
+                    preset_id: None,
+                    revision: 1,
+                    dil_seen: true,
+                    inline_revision: 5,
+                },
+            )
+            .unwrap();
+
+        adapter.queue_unseen_instructions("thread-1");
+
+        assert!(
+            adapter.pending_instructions.is_none(),
+            "no block for an inline-only change"
+        );
+        assert_eq!(adapter.inline_installed, 0);
+        assert_eq!(store.read("thread-1").unwrap().inline_revision, 5);
+    }
+
+    #[test]
+    fn a_preset_block_omits_the_inline_hint_and_does_not_confirm_it() {
+        let (mut adapter, _home) = adapter(6);
+
+        adapter.queue_unseen_instructions("thread-1");
+        let block = adapter
+            .pending_instructions
+            .as_ref()
+            .unwrap()
+            .block()
+            .to_owned();
+        assert!(
+            !block.contains("<<<CANTERLOT-INLINE-NEXT>>>"),
+            "the block must not carry the hint: {block}"
+        );
+        assert_eq!(
+            adapter
+                .pending_instructions
+                .as_ref()
+                .unwrap()
+                .seen()
+                .unwrap()
+                .inline_revision,
+            0
+        );
+
+        settle(&mut adapter);
+        assert_eq!(adapter.inline_installed, 0);
+    }
+
+    #[test]
+    fn a_preset_block_keeps_a_previously_seen_matching_revision() {
+        let (mut adapter, _home) = adapter(6);
+        let store = adapter.seen.as_ref().unwrap().clone();
+        store
+            .write(
+                "thread-1",
+                &Seen {
+                    mode: InstructionMode::Preset,
+                    preset_id: None,
+                    revision: 0,
+                    dil_seen: true,
+                    inline_revision: 6,
+                },
+            )
+            .unwrap();
+        adapter.instructions = spec(1, InstructionMode::Preset);
+        adapter.inline_installed = 6;
+
+        adapter.queue_unseen_instructions("thread-1");
+        assert_eq!(
+            adapter
+                .pending_instructions
+                .as_ref()
+                .unwrap()
+                .seen()
+                .unwrap()
+                .inline_revision,
+            6
+        );
+        settle(&mut adapter);
+
+        assert_eq!(
+            adapter.inline_installed, 6,
+            "the block neither confirms nor revokes"
+        );
+    }
+
+    #[test]
+    fn a_preset_block_does_not_confirm_a_different_revision() {
+        let (mut adapter, _home) = adapter(6);
+        let store = adapter.seen.as_ref().unwrap().clone();
+        store
+            .write(
+                "thread-1",
+                &Seen {
+                    mode: InstructionMode::Preset,
+                    preset_id: None,
+                    revision: 0,
+                    dil_seen: true,
+                    inline_revision: 5,
+                },
+            )
+            .unwrap();
+        adapter.instructions = spec(1, InstructionMode::Preset);
+
+        adapter.queue_unseen_instructions("thread-1");
+        settle(&mut adapter);
+
+        assert_eq!(adapter.inline_installed, 0);
+    }
+
+    #[test]
+    fn a_new_thread_without_seen_instructions_gets_no_inline_block() {
+        let (mut adapter, _home) = adapter(6);
+        adapter.instructions = spec(0, InstructionMode::Clean);
+        adapter.dil_hint = false;
+
+        adapter.queue_unseen_instructions("thread-1");
+
+        assert!(adapter.pending_instructions.is_none());
+        assert_eq!(adapter.inline_installed, 0);
     }
 }
