@@ -714,6 +714,17 @@ mod tests {
                         let _ = stream.read_exact(&mut body_bytes).await;
                     }
                     let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                    // Повисшая страница проверяется до захвата замка: ожидание без
+                    // ответа держит соединение, а не блокировку состояния.
+                    let hang_message = method == "GET"
+                        && path
+                            .split('?')
+                            .next()
+                            .is_some_and(|clean| clean.ends_with("/message"))
+                        && state.lock().unwrap().hang_message;
+                    if hang_message {
+                        std::future::pending::<()>().await;
+                    }
                     let (status, reply) = {
                         let mut state = state.lock().unwrap();
                         state.requests.push(first_line);
@@ -735,19 +746,6 @@ mod tests {
                             (200, json!({"data": []}))
                         } else if method == "GET" && clean.contains("/message/") {
                             (404, json!({"_tag": "UnknownError"}))
-                        } else if method == "GET"
-                            && clean.ends_with("/message")
-                            && state.hang_message
-                        {
-                            drop(state);
-                            // Ответа нет и не будет: соединение держит ожидание,
-                            // клиент доказательства уходит по своему сроку.
-                            std::future::pending::<()>().await;
-                            #[allow(unreachable_code)]
-                            (
-                                200,
-                                json!({"data": [], "cursor": {"previous": null, "next": null}}),
-                            )
                         } else if method == "GET" && clean.ends_with("/message") {
                             (200, page_reply(&state, &query))
                         } else if method == "GET" && clean == format!("/api/session/{SESSION}") {
