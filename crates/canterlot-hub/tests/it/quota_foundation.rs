@@ -422,20 +422,15 @@ async fn remote_pi_and_local_conflict(pool: PgPool) -> TestResult {
     ));
 
     // Локальный источник с явно другой меткой требует явной привязки даже при удалённом совпадении.
-    let local_work = new_machine(&pool, owner, "local-codex-work").await;
     let pi_mixed = new_machine(&pool, owner, "pi-mixed").await;
     report(
         &pool,
         owner,
-        local_work,
-        vec![harness("codex", "codex", "work", &["gpt-6.1"])],
-    )
-    .await;
-    report(
-        &pool,
-        owner,
         pi_mixed,
-        vec![harness("pi", "pi", "owner", &["openai-codex/gpt-6.1"])],
+        vec![
+            harness("pi", "pi", "owner", &["openai-codex/gpt-6.1"]),
+            harness("codex", "codex", "work", &["gpt-6.1"]),
+        ],
     )
     .await;
     let mixed = snapshot(&pool, owner).await?;
