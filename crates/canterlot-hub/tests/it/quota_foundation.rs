@@ -11,7 +11,7 @@ use canterlot_hub::{
         LegacyReason, ModelEvidence, ProviderGroup, QuotaIdentity, QuotaPair, ReadingState,
         ResolutionOrigin, binding_views, validate_target,
     },
-    quota_snapshot::{load_snapshot_in_tx, snapshot},
+    quota_snapshot::snapshot,
     quota_store::{
         AssignmentRecord, CommandAssignment, EpisodeKind, GrantValidation, QuotaStoreError,
         ReserveGrantRequest, WakeCheck, WakeRecheckRecord, WakeRecheckRequest,

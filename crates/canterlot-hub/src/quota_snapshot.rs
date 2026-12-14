@@ -125,6 +125,11 @@ pub async fn load_snapshot_in_tx(
             continue;
         }
         let pair = QuotaPair::new(&provider, &account).map_err(|_| invalid())?;
+        // Показания чужого владельца с той же парой не принадлежат этому снимку:
+        // таблица `provider_limits` общая, а снимок и его источники owner-scoped.
+        if !snapshot.sources.contains_key(&pair) {
+            continue;
+        }
         snapshot.readings.insert(
             pair,
             if observed {
