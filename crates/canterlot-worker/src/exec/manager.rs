@@ -4694,9 +4694,9 @@ mod tests {
             .client()
             .call(move |slot| {
                 let store = open(slot)?;
+                let records = store.cj_records_from(1, usize::MAX)?;
                 let deferred = |cid: Uuid| {
-                    store
-                        .cj_records_from(1, usize::MAX)?
+                    records
                         .iter()
                         .filter(|r| {
                             matches!(
