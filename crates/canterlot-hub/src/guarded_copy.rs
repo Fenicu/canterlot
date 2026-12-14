@@ -637,7 +637,7 @@ pub async fn register_in_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_source::{NativeSourceRequest, select_native_source_in_tx};
+    use crate::native_source::{NativeSourceRequest, select_native_source_in_tx, test_flow};
     use serde_json::json;
     use sqlx::PgPool;
 
@@ -767,14 +767,19 @@ mod tests {
         history
     }
 
-    async fn new_child(pool: &PgPool, history: &History, side_of: Option<Uuid>) -> Uuid {
-        let child =
-            crate::testkit::seed_conversation(pool, history.seed.owner_id, history.seed.machine_id)
-                .await;
+    async fn new_child_for(
+        pool: &PgPool,
+        owner_id: Uuid,
+        machine_id: Uuid,
+        harness: &str,
+        side_of: Option<Uuid>,
+    ) -> Uuid {
+        let child = crate::testkit::seed_conversation(pool, owner_id, machine_id).await;
         sqlx::query(
-            "update conversations set harness='pi',model='synthetic-model',side_of=$2 where id=$1",
+            "update conversations set harness=$2,model='synthetic-model',side_of=$3 where id=$1",
         )
         .bind(child)
+        .bind(harness)
         .bind(side_of)
         .execute(pool)
         .await
@@ -792,6 +797,17 @@ mod tests {
             .unwrap();
         }
         child
+    }
+
+    async fn new_child(pool: &PgPool, history: &History, side_of: Option<Uuid>) -> Uuid {
+        new_child_for(
+            pool,
+            history.seed.owner_id,
+            history.seed.machine_id,
+            "pi",
+            side_of,
+        )
+        .await
     }
 
     async fn branch_selection(pool: &PgPool, history: &History) -> NativeSourceSelection {
@@ -1039,7 +1055,7 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=1,hold_reasons='[{\"reason\":\"run_in_progress\"}]' where conversation_id=$1",
+            "update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=null,hold_reasons='[{\"reason\":\"run_in_progress\"}]' where conversation_id=$1",
         )
         .bind(history.seed.conversation_id)
         .bind(b_input)
@@ -1211,7 +1227,7 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=1,hold_reasons='[{\"reason\":\"run_in_progress\"}]' where conversation_id=$1",
+            "update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=null,hold_reasons='[{\"reason\":\"run_in_progress\"}]' where conversation_id=$1",
         )
         .bind(history.seed.conversation_id)
         .bind(b_input)
@@ -1938,5 +1954,368 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_opencode_side_selection_and_guarded_binding_use_actual_transactions() {
+        let pool = crate::testkit::db().await;
+        let flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let a = test_flow::settle_completed_turn(&pool, &flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &flow, TEXT, false).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let (slot, slot_input, slot_attempt) =
+            test_flow::slot_columns(&pool, flow.seed.conversation_id).await;
+        assert_eq!(slot, "running");
+        assert_eq!(slot_input, Some(b.input_id));
+        assert_eq!(slot_attempt, None);
+        let b_finished: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("select finished_at from runs where input_command_id=$1")
+                .bind(b.command_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(b_finished, None);
+
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let selection = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&flow, b.input_id, b.attempt),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let child = new_child_for(
+            &pool,
+            flow.seed.owner_id,
+            flow.seed.machine_id,
+            "opencode",
+            Some(flow.seed.conversation_id),
+        )
+        .await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let binding = register_in_tx(
+            &mut tx,
+            &RegisterGuardedCopy {
+                child_conversation_id: child,
+                selection,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(binding.purpose, NativeSourcePurposeKind::Side);
+        assert_eq!(binding.harness, "opencode");
+        assert_eq!(binding.boundary_input_id, a.input_id);
+        assert_eq!(binding.boundary_command_id, a.command_id);
+        assert_eq!(binding.boundary_dispatch_attempt, a.attempt);
+        assert_eq!(binding.visible_prefix_input_count, 1);
+        assert_eq!(binding.worker_cut_key, CUT1);
+        assert_eq!(binding.active_input_id, Some(b.input_id));
+        assert_eq!(binding.active_command_id, Some(b.command_id));
+        assert_eq!(binding.active_dispatch_attempt, Some(b.attempt));
+    }
+
+    #[tokio::test]
+    async fn side_binding_uses_positive_attempt_above_one_and_rejects_stale() {
+        let pool = crate::testkit::db().await;
+        let flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &flow, TEXT, true).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        assert_eq!(b.attempt, 2);
+        let (slot, slot_input, slot_attempt) =
+            test_flow::slot_columns(&pool, flow.seed.conversation_id).await;
+        assert_eq!(slot, "running");
+        assert_eq!(slot_input, Some(b.input_id));
+        assert_eq!(slot_attempt, None);
+
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let selection = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&flow, b.input_id, b.attempt),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(selection.active.unwrap().dispatch_attempt, 2);
+
+        let child = new_child_for(
+            &pool,
+            flow.seed.owner_id,
+            flow.seed.machine_id,
+            "opencode",
+            Some(flow.seed.conversation_id),
+        )
+        .await;
+        let mut stale = selection.clone();
+        stale.active.as_mut().unwrap().dispatch_attempt = 1;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let rejected = register_in_tx(
+            &mut tx,
+            &RegisterGuardedCopy {
+                child_conversation_id: child,
+                selection: stale,
+            },
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            rejected,
+            Err(GuardedCopyError::Source(
+                NativeSourceError::ActiveTurnMismatch
+            ))
+        ));
+        let mut probe = pool.acquire().await.unwrap();
+        assert!(binding_in_tx(&mut probe, child).await.unwrap().is_none());
+        drop(probe);
+
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let binding = register_in_tx(
+            &mut tx,
+            &RegisterGuardedCopy {
+                child_conversation_id: child,
+                selection,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(binding.active_dispatch_attempt, Some(2));
+        assert_eq!(binding.active_input_id, Some(b.input_id));
+        assert_eq!(binding.active_command_id, Some(b.command_id));
+    }
+
+    #[tokio::test]
+    async fn side_registration_rejects_changed_b_or_c_between_selection_and_registration() {
+        let pool = crate::testkit::db().await;
+        let flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &flow, TEXT, false).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let selection = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&flow, b.input_id, b.attempt),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let child = new_child_for(
+            &pool,
+            flow.seed.owner_id,
+            flow.seed.machine_id,
+            "opencode",
+            Some(flow.seed.conversation_id),
+        )
+        .await;
+
+        test_flow::finish_active_turn(&pool, &flow, &b, None).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let finished = register_in_tx(
+            &mut tx,
+            &RegisterGuardedCopy {
+                child_conversation_id: child,
+                selection: selection.clone(),
+            },
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            finished,
+            Err(GuardedCopyError::Source(NativeSourceError::SideNotActive))
+        ));
+        let mut probe = pool.acquire().await.unwrap();
+        assert!(binding_in_tx(&mut probe, child).await.unwrap().is_none());
+        drop(probe);
+
+        let _c = test_flow::dispatch_accept_start_active(&pool, &flow, "next turn", false).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let moved = register_in_tx(
+            &mut tx,
+            &RegisterGuardedCopy {
+                child_conversation_id: child,
+                selection,
+            },
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            moved,
+            Err(GuardedCopyError::Source(
+                NativeSourceError::ActiveTurnMismatch
+            ))
+        ));
+        let mut probe = pool.acquire().await.unwrap();
+        assert!(binding_in_tx(&mut probe, child).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn side_registration_rejects_pause_and_competing_work_after_selection() {
+        let pool = crate::testkit::db().await;
+
+        let paused = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &paused, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, paused.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &paused, TEXT, false).await;
+        test_flow::refresh_activity(&pool, paused.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let selection = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&paused, b.input_id, b.attempt),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let child = new_child_for(
+            &pool,
+            paused.seed.owner_id,
+            paused.seed.machine_id,
+            "opencode",
+            Some(paused.seed.conversation_id),
+        )
+        .await;
+        let run = crate::blocks::ExecutionRef {
+            execution_id: paused.execution.execution_id,
+            conversation_id: paused.seed.conversation_id,
+            machine_id: paused.seed.machine_id,
+        };
+        crate::db::in_tx(&pool, move |conn| {
+            Box::pin(async move {
+                crate::delivery::control::on_session_stuck_in_tx(&mut *conn, &run, Uuid::now_v7())
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let blocked = register_in_tx(
+            &mut tx,
+            &RegisterGuardedCopy {
+                child_conversation_id: child,
+                selection,
+            },
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            blocked,
+            Err(GuardedCopyError::Source(
+                NativeSourceError::PausedOrHeldWork
+            ))
+        ));
+        let mut probe = pool.acquire().await.unwrap();
+        assert!(binding_in_tx(&mut probe, child).await.unwrap().is_none());
+        drop(probe);
+
+        let competing = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &competing, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, competing.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &competing, TEXT, false).await;
+        test_flow::refresh_activity(&pool, competing.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let selection = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&competing, b.input_id, b.attempt),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let child = new_child_for(
+            &pool,
+            competing.seed.owner_id,
+            competing.seed.machine_id,
+            "opencode",
+            Some(competing.seed.conversation_id),
+        )
+        .await;
+        let _queued = test_flow::submit_input(&pool, &competing, "competing").await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let blocked = register_in_tx(
+            &mut tx,
+            &RegisterGuardedCopy {
+                child_conversation_id: child,
+                selection,
+            },
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            blocked,
+            Err(GuardedCopyError::Source(NativeSourceError::LaterTurnExists))
+        ));
+        let mut probe = pool.acquire().await.unwrap();
+        assert!(binding_in_tx(&mut probe, child).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_side_registration_with_real_flow_stays_atomic() {
+        let pool = crate::testkit::db().await;
+        let flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &flow, TEXT, false).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let selection = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&flow, b.input_id, b.attempt),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let child = new_child_for(
+            &pool,
+            flow.seed.owner_id,
+            flow.seed.machine_id,
+            "opencode",
+            Some(flow.seed.conversation_id),
+        )
+        .await;
+
+        let mut first = crate::db::begin(&pool).await.unwrap();
+        let first_binding = register_in_tx(
+            &mut first,
+            &RegisterGuardedCopy {
+                child_conversation_id: child,
+                selection: selection.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let pool2 = pool.clone();
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let started2 = started.clone();
+        let handle = tokio::spawn(async move {
+            started2.notify_one();
+            let mut tx = crate::db::begin(&pool2).await.unwrap();
+            let result = register_in_tx(
+                &mut tx,
+                &RegisterGuardedCopy {
+                    child_conversation_id: child,
+                    selection,
+                },
+            )
+            .await;
+            match result {
+                Ok(binding) => {
+                    tx.commit().await.unwrap();
+                    Ok(binding)
+                }
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    Err(error)
+                }
+            }
+        });
+        started.notified().await;
+        first.commit().await.unwrap();
+        let second = handle.await.unwrap().unwrap();
+        assert_eq!(second, first_binding);
+        assert_eq!(second.active_dispatch_attempt, Some(b.attempt));
     }
 }
