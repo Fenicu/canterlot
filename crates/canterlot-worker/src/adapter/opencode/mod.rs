@@ -3396,9 +3396,10 @@ impl Adapter for OpenCodeAdapter {
         }
     }
 
-    /// Запрос живого каталога проекта OpenCode: только один ограниченный
+    /// Запрос живого каталога проекта OpenCode: ограниченный
     /// `GET /api/skill?location[directory]=…` к уже работающему серверу на
-    /// простое. Второй сервер, промпт и команды не используются.
+    /// простое; для холодной локации не более одного повторного чтения после
+    /// связанного события. Второй сервер, промпт и команды не используются.
     fn request_session_catalog(&mut self, request: RequestSessionCatalog) -> SessionCatalogHandle {
         use SessionCatalogStatus::{Busy, Unavailable};
         self.settle_live_catalog();

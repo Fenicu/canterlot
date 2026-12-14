@@ -1,7 +1,8 @@
 //! Живой каталог проектных навыков OpenCode внутри действующего сервера:
-//! ровно один ограниченный `GET /api/skill?location[directory]=…` по явному
-//! открытию листа, только просмотр имён. Второй процесс, промпт, команды и
-//! экспериментальные ручки не используются.
+//! один ограниченный `GET /api/skill?location[directory]=…` по явному открытию
+//! листа, а для холодной ещё не инициализированной локации — не более одного
+//! повторного чтения после связанного события; только просмотр имён. Второй
+//! процесс, промпт, команды и экспериментальные ручки не используются.
 //!
 //! Ответ сначала целиком проверяется по форме, местоположению и файлам под
 //! доверенным физическим cwd (`.opencode/skills/<id>/SKILL.md`, без ссылок,
@@ -35,7 +36,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::{
@@ -113,7 +114,7 @@ struct PendingCatalog {
 }
 
 enum CatalogAttempt {
-    Ready { names: Vec<String> },
+    Ready { names: Vec<String>, revision: u64 },
     Unavailable,
     Busy,
 }
@@ -136,6 +137,9 @@ pub struct LiveCatalog {
     version: Option<String>,
     primary: bool,
     initialized: Arc<AtomicBool>,
+    /// Ревизия источника для текущей локации: растёт на каждый связанный
+    /// `skill.updated`; готовый ответ с прежней ревизией не принимается.
+    revision: Arc<AtomicU64>,
     guard: Option<Arc<SessionCatalogGuard>>,
 }
 
@@ -159,6 +163,7 @@ impl LiveCatalog {
             version: None,
             primary: false,
             initialized: Arc::new(AtomicBool::new(false)),
+            revision: Arc::new(AtomicU64::new(0)),
             guard: None,
         }
     }
@@ -177,6 +182,7 @@ impl LiveCatalog {
         self.primary = start.primary;
         if self.pending.is_none() {
             self.initialized = Arc::new(AtomicBool::new(false));
+            self.revision = Arc::new(AtomicU64::new(0));
         }
     }
 
@@ -192,6 +198,7 @@ impl LiveCatalog {
         self.primary = false;
         self.abort(SessionCatalogStatus::Unavailable);
         self.initialized = Arc::new(AtomicBool::new(false));
+        self.revision = Arc::new(AtomicU64::new(0));
     }
 
     pub fn execution(&self) -> Option<(Uuid, u64)> {
@@ -279,11 +286,13 @@ impl LiveCatalog {
         let init_notify = Arc::new(Notify::new());
         let done_notify = Arc::new(Notify::new());
         let initialized = self.initialized.clone();
+        let revision = self.revision.clone();
         let cwd = token.cwd.clone();
         let task_init = init_notify.clone();
         let task_done = done_notify.clone();
         let task = tokio::spawn(async move {
-            let attempt = fetch_attempt(http, cwd, initialized, task_init, deadline).await;
+            let attempt =
+                fetch_attempt(http, cwd, initialized, revision, task_init, deadline).await;
             let _ = tx.send(attempt).await;
             task_done.notify_one();
         });
@@ -340,6 +349,10 @@ impl LiveCatalog {
         if !matches {
             return false;
         }
+        // Ревизия растёт до пробуждения: готовый ответ с прежней ревизией
+        // не переживает обновление источника, а ожидание инициализации
+        // продолжает связанное повторное чтение.
+        self.revision.fetch_add(1, Ordering::SeqCst);
         self.initialized.store(true, Ordering::SeqCst);
         if let Some(pending) = &self.pending {
             pending.init_notify.notify_one();
@@ -406,7 +419,11 @@ impl LiveCatalog {
         });
         let stale = now >= pending.deadline || busy;
         if token_matches && !stale {
-            let reply = reply_from_attempt(pending.request.clone(), attempt);
+            let reply = reply_from_attempt(
+                pending.request.clone(),
+                attempt,
+                self.revision.load(Ordering::SeqCst),
+            );
             if sender.send(reply).is_err() {
                 self.clear_snapshot();
             }
@@ -431,10 +448,12 @@ async fn fetch_attempt(
     http: Http,
     cwd: PathBuf,
     initialized: Arc<AtomicBool>,
+    revision: Arc<AtomicU64>,
     init_notify: Arc<Notify>,
     deadline: Instant,
 ) -> CatalogAttempt {
     let was_initialized = initialized.load(Ordering::SeqCst);
+    let first_revision = revision.load(Ordering::SeqCst);
     let first = fetch_once(&http, &cwd, deadline).await;
     match first {
         FetchOnce::Failed => CatalogAttempt::Unavailable,
@@ -444,10 +463,14 @@ async fn fetch_attempt(
                 initialized.store(true, Ordering::SeqCst);
                 return CatalogAttempt::Ready {
                     names: parsed.names,
+                    revision: first_revision,
                 };
             }
             if was_initialized {
-                return CatalogAttempt::Ready { names: Vec::new() };
+                return CatalogAttempt::Ready {
+                    names: Vec::new(),
+                    revision: first_revision,
+                };
             }
             // Первый ответ пустой и локация ещё не была инициализирована:
             // ждём связанное событие и читаем заново, не выдавая Ready-пусто.
@@ -461,6 +484,10 @@ async fn fetch_attempt(
                     return CatalogAttempt::Busy;
                 }
             }
+            // Событие могло прийти во время первого чтения: фиксируем новую
+            // ревизию перед единственным повторным чтением, не сбрасывая
+            // доказанную инициализацию.
+            let second_revision = revision.load(Ordering::SeqCst);
             let second = fetch_once(&http, &cwd, deadline).await;
             match second {
                 FetchOnce::Failed => CatalogAttempt::Unavailable,
@@ -469,6 +496,7 @@ async fn fetch_attempt(
                     initialized.store(true, Ordering::SeqCst);
                     CatalogAttempt::Ready {
                         names: parsed.names,
+                        revision: second_revision,
                     }
                 }
             }
@@ -525,9 +553,13 @@ fn catalog_path(cwd: &Path) -> Option<String> {
 fn reply_from_attempt(
     request: RequestSessionCatalog,
     attempt: CatalogAttempt,
+    current_revision: u64,
 ) -> SessionCatalogReply {
     let names = match attempt {
-        CatalogAttempt::Ready { names } => names,
+        CatalogAttempt::Ready { names, revision } if revision == current_revision => names,
+        CatalogAttempt::Ready { .. } => {
+            return session_catalog_refusal(request, SessionCatalogStatus::Busy);
+        }
         CatalogAttempt::Unavailable => {
             return session_catalog_refusal(request, SessionCatalogStatus::Unavailable);
         }
@@ -1011,6 +1043,7 @@ mod tests {
         let token = catalog.current_token().unwrap();
         tx.send(CatalogAttempt::Ready {
             names: vec!["review".into()],
+            revision: catalog.revision.load(Ordering::SeqCst),
         })
         .await
         .unwrap();
@@ -1024,5 +1057,78 @@ mod tests {
         let reply = handle.try_take().unwrap();
         assert_eq!(reply.status, SessionCatalogStatus::Unavailable as i32);
         assert!(catalog.current_token().is_none());
+    }
+
+    #[tokio::test]
+    async fn queued_ready_attempt_is_revoked_by_correlated_update_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let other = json!({
+            "type": "skill.updated",
+            "location": {"directory": "/synthetic/other"},
+        });
+        let matching = json!({
+            "type": "skill.updated",
+            "location": {"directory": cwd.to_str().unwrap()},
+        });
+
+        let mut warm = started_catalog(&cwd);
+        let (mut handle, tx) = install_pending(&mut warm);
+        let token = warm.current_token().unwrap();
+        let revision = warm.revision.load(Ordering::SeqCst);
+        tx.send(CatalogAttempt::Ready {
+            names: vec!["fresh".into()],
+            revision,
+        })
+        .await
+        .unwrap();
+        assert!(!warm.note_skill_updated(&other));
+        assert_eq!(warm.revision.load(Ordering::SeqCst), revision);
+        warm.settle(Some(&token), Some((4242, 99)), Some("ses_p168"), false);
+        let reply = handle.try_take().unwrap();
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.entries.len(), 1);
+        assert_eq!(reply.entries[0].name, "fresh");
+
+        let mut updated = started_catalog(&cwd);
+        let (mut handle, tx) = install_pending(&mut updated);
+        let token = updated.current_token().unwrap();
+        let revision = updated.revision.load(Ordering::SeqCst);
+        tx.send(CatalogAttempt::Ready {
+            names: vec!["stale".into()],
+            revision,
+        })
+        .await
+        .unwrap();
+        assert!(updated.note_skill_updated(&matching));
+        assert_eq!(updated.revision.load(Ordering::SeqCst), revision + 1);
+        updated.settle(Some(&token), Some((4242, 99)), Some("ses_p168"), false);
+        let reply = handle.try_take().unwrap();
+        assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+        assert!(reply.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn correlated_update_between_settlement_and_consumption_revokes_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let mut catalog = started_catalog(&cwd);
+        let (mut handle, tx) = install_pending(&mut catalog);
+        let token = catalog.current_token().unwrap();
+        tx.send(CatalogAttempt::Ready {
+            names: vec!["ready".into()],
+            revision: catalog.revision.load(Ordering::SeqCst),
+        })
+        .await
+        .unwrap();
+        catalog.settle(Some(&token), Some((4242, 99)), Some("ses_p168"), false);
+        assert!(catalog.pending.is_none());
+        assert!(catalog.note_skill_updated(&json!({
+            "type": "skill.updated",
+            "location": {"directory": cwd.to_str().unwrap()},
+        })));
+        let reply = handle.try_take().unwrap();
+        assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+        assert!(reply.entries.is_empty());
     }
 }
