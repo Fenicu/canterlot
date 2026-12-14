@@ -402,7 +402,7 @@ fn historical_marker(source: &SourceRow) -> Option<Marker> {
         || source.run_finish_count != Some(1)
         || source
             .run_last_block_seq
-            .map_or(true, |last| source.created_seq > last)
+            .is_none_or(|last| source.created_seq > last)
     {
         return None;
     }
