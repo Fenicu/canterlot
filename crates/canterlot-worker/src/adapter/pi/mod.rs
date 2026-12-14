@@ -987,6 +987,11 @@ impl PiAdapter {
         if self.settled_opt_in && install.version != settled::SETTLED_VERSION {
             return Err(AdapterError::StartFailed("pi_settled_version"));
         }
+        // Дополнительные аргументы загрузчика в этом режиме недопустимы:
+        // любой лишний `-e` ломает единственность цепочки гейтов.
+        if self.settled_opt_in && !self.extra_args.is_empty() {
+            return Err(AdapterError::StartFailed("pi_settled_extensions"));
+        }
         let layout = ExecLayout::new(self.exec_dir.clone(), spec.workdir.clone());
         let assets = write_assets(&self.exec_dir)
             .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
