@@ -4281,6 +4281,7 @@ mod tests {
             preset_id: None,
             revision: 1,
             dil_seen: false,
+            inline_revision: 0,
         };
         for id in ["thread-a", "thread-b", "thread-keep"] {
             seen.write(id, &record).unwrap();

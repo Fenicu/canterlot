@@ -268,7 +268,6 @@ fn clean_preset_args_exclude_owner_files_and_auto_memory() {
         isolate_mcp: false,
         dil_hint: false,
         prompt_suggestions: false,
-        inline_suggestion_revision: 0,
         disable_auto_memory: false,
     };
     let args = build_args(&spec, &ClaudeCodeConfig::default()).unwrap();
@@ -1657,7 +1656,6 @@ fn auto_memory_launch<'a>(
         isolate_mcp: false,
         dil_hint: false,
         prompt_suggestions: false,
-        inline_suggestion_revision: 0,
         disable_auto_memory,
     }
 }
