@@ -813,7 +813,7 @@ mod tests {
         refused_text = refused_text.replace("\"digest\"", "\"refused\":\"size\",\"digest\"");
         let refused = parse_witness(&refused_text).unwrap();
         // Файл третьего фикстура не нужен: отказ виден уже по свидетелю.
-        let (_fx4, file4, _all4) = settled_file("beta");
+        let (fx4, file4, _all4) = settled_file("beta");
         assert!(
             complete(
                 binding_for(&fx4),

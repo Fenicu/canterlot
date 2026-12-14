@@ -2025,7 +2025,7 @@ impl PiAdapter {
         let Some(runtime) = self.settled_runtime.as_ref() else {
             return;
         };
-        let Some(handle) = tokio::runtime::Handle::try_current() else {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let socket = runtime.socket.clone();
