@@ -193,32 +193,25 @@ test('отправленное из поля ввода после принят�
 	await expect(bubble).toBeVisible();
 	await expect.poll(() => sentId).not.toBe('');
 	await expect.poll(() => api.hub.subscribed(`conversation:${conversation}`)).toBe(true);
-	let queuedSent = false;
-	await expect.poll(async () => {
-		if (!queuedSent) {
-			queuedSent = true;
-			api.hub.append(`conversation:${conversation}`, {
-				kind: 'input_queued',
-				conversation_id: conversation,
-				payload: {
-					input_id: sentId,
-					input_seq: '90',
-					idempotency_key: sentKey,
-					state: 'queued',
-					content: [{ type: 'text', text: 'тест подсказок' }]
-				}
-			});
+	// События шлются по одному разу каждое; ожидание дальше — чистыми чтениями без побочных эффектов.
+	api.hub.append(`conversation:${conversation}`, {
+		kind: 'input_queued',
+		conversation_id: conversation,
+		payload: {
+			input_id: sentId,
+			input_seq: '90',
+			idempotency_key: sentKey,
+			state: 'queued',
+			content: [{ type: 'text', text: 'тест подсказок' }]
 		}
-		return bubble.getAttribute('data-state');
-	}, { timeout: 15_000 }).toBe('queued');
-	await expect.poll(async () => {
-		api.hub.append(`conversation:${conversation}`, {
-			kind: 'input_state_changed',
-			conversation_id: conversation,
-			payload: { input_id: sentId, state: 'accepted' }
-		});
-		return bubble.getAttribute('data-state');
-	}, { timeout: 15_000 }).toBe('accepted');
+	});
+	await expect.poll(() => bubble.getAttribute('data-state'), { timeout: 15_000 }).toBe('queued');
+	api.hub.append(`conversation:${conversation}`, {
+		kind: 'input_state_changed',
+		conversation_id: conversation,
+		payload: { input_id: sentId, state: 'accepted' }
+	});
+	await expect.poll(() => bubble.getAttribute('data-state'), { timeout: 15_000 }).toBe('accepted');
 	await expect(bubble.locator('.st')).toBeHidden({ timeout: 15_000 });
 	await expect(bubble.locator('.status')).not.toContainText('Принято');
 	const box = (await bubble.boundingBox())!;
@@ -268,4 +261,176 @@ test('на рабочем столе действия остаются знач�
 	await expect(bubble.getByRole('button', { name: 'Действия с сообщением' })).toBeHidden();
 	await expect(bubble.getByRole('button', { name: 'Ветка отсюда' })).toBeVisible();
 	await page.screenshot({ path: 'e2e/tmp/task285-desktop.png' });
+});
+
+interface MenuGeometry {
+	feed: { top: number; bottom: number; left: number; right: number };
+	scrollTop: number;
+	items: { top: number; bottom: number; left: number; right: number; hit: boolean }[];
+}
+
+/** Геометрия меню против видимой ленты до любой автоматической прокрутки со стороны теста. */
+async function menuGeometry(page: Page): Promise<MenuGeometry> {
+	return page.evaluate(() => {
+		const feed = document.querySelector('.feed')!;
+		const fr = feed.getBoundingClientRect();
+		const menu = document.querySelector('.bubble-menu')!;
+		return {
+			feed: { top: fr.top, bottom: fr.bottom, left: fr.left, right: fr.right },
+			scrollTop: (feed as HTMLElement).scrollTop,
+			items: [...menu.querySelectorAll('[role="menuitem"]')].map((el) => {
+				const r = el.getBoundingClientRect();
+				const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+				return {
+					top: r.top, bottom: r.bottom, left: r.left, right: r.right,
+					hit: hit !== null && (hit === el || el.contains(hit))
+				};
+			})
+		};
+	});
+}
+
+function expectMenuInsideFeed(geo: MenuGeometry) {
+	expect(geo.items.length, 'меню без пунктов').toBeGreaterThan(0);
+	for (const item of geo.items) {
+		expect(item.top, 'пункт выше видимой ленты').toBeGreaterThanOrEqual(geo.feed.top - 1);
+		expect(item.bottom, 'пункт ниже видимой ленты (композер/низ окна)').toBeLessThanOrEqual(geo.feed.bottom + 1);
+		expect(item.left, 'пункт левее ленты').toBeGreaterThanOrEqual(geo.feed.left - 1);
+		expect(item.right, 'пункт правее ленты').toBeLessThanOrEqual(geo.feed.right + 1);
+		expect(item.hit, 'точка пункта закрыта другим элементом').toBe(true);
+	}
+}
+
+test('цель «⋯» целиком внутри пузыря и не залезает на строки текста; старая дата видна', async ({ page }) => {
+	test.skip(test.info().project.name !== 'phone', 'проверка телефона');
+	await boot(page, (api, conversation) => {
+		seedInput(api, conversation, input(api, '2', 'тест подсказок'));
+		seedInput(api, conversation, input(api, '4', 'длинный текст, который переносится на две строки ленты и не влезает в одну', {
+			created_at: '2026-01-05T14:29:00.000Z'
+		}));
+	});
+	for (const text of ['тест подсказок', 'длинный текст']) {
+		const bubble = bubbleFor(page, text).first();
+		await expect(bubble).toBeVisible();
+		const geo = await bubble.evaluate((el) => {
+			const b = el.getBoundingClientRect();
+			const more = el.querySelector('.bubble-more')!.getBoundingClientRect();
+			const range = document.createRange();
+			range.selectNodeContents(el.querySelector('.text')!);
+			const overlap = [...range.getClientRects()].some((line) =>
+				more.left < line.right && more.right > line.left && more.top < line.bottom && more.bottom > line.top);
+			return {
+				inside: more.left >= b.left - 0.5 && more.right <= b.right + 0.5 && more.top >= b.top - 0.5 && more.bottom <= b.bottom + 0.5,
+				overlap,
+				marginTop: parseFloat(getComputedStyle(el.querySelector('.bubble-more')!).marginTop),
+				marginBottom: parseFloat(getComputedStyle(el.querySelector('.bubble-more')!).marginBottom),
+				height: b.height
+			};
+		});
+		expect(geo.inside, `${text}: «⋯» выходит за пузырь`).toBe(true);
+		expect(geo.overlap, `${text}: цель «⋯» залезает на строку текста`).toBe(false);
+		expect(geo.marginTop, `${text}: верхнее поле «⋯» отрицательное`).toBeGreaterThanOrEqual(0);
+		expect(geo.marginBottom, `${text}: нижнее поле «⋯» отрицательное`).toBeGreaterThanOrEqual(0);
+		if (text === 'тест подсказок') expect(geo.height, 'короткий пузырь выше одной целевой строки').toBeLessThanOrEqual(56);
+	}
+	await expect(bubbleFor(page, 'длинный текст').first().locator('.status time')).toContainText('янв');
+	await page.screenshot({ path: 'e2e/tmp/task285-geometry.png' });
+});
+
+test('меню у нижнего и предпоследнего пузырей при высоком композере вписано в ленту', async ({ page }) => {
+	test.skip(test.info().project.name !== 'phone', 'проверка телефона');
+	await boot(page, (api, conversation) => {
+		for (let i = 0; i < 12; i++) {
+			seedInput(api, conversation, input(api, String(i * 2 + 2), `короткое ${i}`));
+		}
+	});
+	await resizeViewport(page, { width: 384, height: 640 });
+	// Высокий композер: лента заканчивается заметно выше низа окна.
+	await page.getByRole('textbox', { name: 'Сообщение' }).fill('черновик\nстрока\nстрока\nстрока\nстрока\nстрока');
+	await page.evaluate(() => {
+		const feed = document.querySelector('.feed') as HTMLElement;
+		feed.scrollTop = feed.scrollHeight;
+	});
+	const feedBox = await page.locator('.feed').boundingBox();
+	expect(feedBox!.y + feedBox!.height, 'низ ленты у самого низа окна').toBeLessThan(640 - 80);
+
+	const last = bubbleFor(page, 'короткое 11').first();
+	const prev = bubbleFor(page, 'короткое 10').first();
+	const scrollBefore = await page.locator('.feed').evaluate((el) => (el as HTMLElement).scrollTop);
+
+	await last.getByRole('button', { name: 'Действия с сообщением' }).tap();
+	const geoLast = await menuGeometry(page);
+	expect(geoLast.scrollTop, 'открытие меню прокрутило ленту').toBe(scrollBefore);
+	expectMenuInsideFeed(geoLast);
+	await page.screenshot({ path: 'e2e/tmp/task285-bottom-menu.png' });
+
+	// Повторное касание той же кнопки закрывает меню (focusout на кнопку не должен открывать заново).
+	await last.getByRole('button', { name: 'Действия с сообщением' }).tap();
+	await expect(last.locator('.bubble-menu')).toHaveCount(0);
+
+	// Касание кнопки другого пузыря: открыто ровно одно меню — нижнего.
+	await last.getByRole('button', { name: 'Действия с сообщением' }).tap();
+	await expect(last.locator('.bubble-menu')).toBeVisible();
+	await prev.getByRole('button', { name: 'Действия с сообщением' }).tap();
+	await expect(page.locator('.bubble-menu')).toHaveCount(1);
+	await expect(last.locator('.bubble-menu')).toHaveCount(0);
+	expectMenuInsideFeed(await menuGeometry(page));
+
+	// Прокрутка ленты закрывает меню: неподвижный блок не должен повисать не у своей кнопки.
+	const box = (await page.locator('.feed').boundingBox())!;
+	await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+	await page.mouse.wheel(0, 600);
+	await expect(page.locator('.bubble-menu')).toHaveCount(0);
+});
+
+test('меню высокого сообщения у низа ленты тоже вписано в видимую часть', async ({ page }) => {
+	test.skip(test.info().project.name !== 'phone', 'проверка телефона');
+	const tall = Array.from({ length: 9 }, (_, i) => `строка ${i} длинного сообщения владельца которое занимает много места`).join('\n');
+	await boot(page, (api, conversation) => {
+		seedInput(api, conversation, input(api, '2', 'тест подсказок'));
+		seedInput(api, conversation, input(api, '4', tall));
+	});
+	await resizeViewport(page, { width: 384, height: 640 });
+	await page.evaluate(() => {
+		const feed = document.querySelector('.feed') as HTMLElement;
+		feed.scrollTop = feed.scrollHeight;
+	});
+	const bubble = bubbleFor(page, 'строка 0 длинного').first();
+	await bubble.getByRole('button', { name: 'Действия с сообщением' }).tap();
+	expectMenuInsideFeed(await menuGeometry(page));
+});
+
+test('долгая выдержка с движением не открывает меню; на широкой ленте выдержка не работает', async ({ page }) => {
+	test.skip(test.info().project.name !== 'phone', 'проверка телефона');
+	await boot(page, (api, conversation) => {
+		seedInput(api, conversation, input(api, '2', 'тест подсказок'));
+	});
+	const bubble = bubbleFor(page, 'тест подсказок').first();
+	const textBox = (await bubble.locator('.text').boundingBox())!;
+	const client = await page.context().newCDPSession(page);
+	const start = await page.evaluate(() => performance.now());
+	await client.send('Input.dispatchTouchEvent', {
+		type: 'touchStart',
+		touchPoints: [{ x: textBox.x + 8, y: textBox.y + 8, id: 7 }]
+	});
+	await client.send('Input.dispatchTouchEvent', {
+		type: 'touchMove',
+		touchPoints: [{ x: textBox.x + 8, y: textBox.y + 70, id: 7 }]
+	});
+	await expect.poll(async () => (await page.evaluate(() => performance.now())) - start).toBeGreaterThanOrEqual(750);
+	await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+	await expect(page.locator('.bubble-menu')).toHaveCount(0);
+
+	// Широкая лента (десктопная раскладка): «⋯» скрыта, и выдержка меню не открывает —
+	// нативное выделение и подсказка времени остаются у текста.
+	await resizeViewport(page, { width: 1280, height: 800 });
+	await expect(bubble.getByRole('button', { name: 'Действия с сообщением' })).toBeHidden();
+	await bubble.locator('.text').evaluate((el) => {
+		const box = el.getBoundingClientRect();
+		const opts = { bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 9, clientX: box.left + 5, clientY: box.top + 5 };
+		el.dispatchEvent(new PointerEvent('pointerdown', opts));
+		(window as unknown as { __holdAt: number }).__holdAt = performance.now();
+	});
+	await expect.poll(async () => (await page.evaluate(() => performance.now() - (window as unknown as { __holdAt: number }).__holdAt))).toBeGreaterThanOrEqual(750);
+	await expect(page.locator('.bubble-menu')).toHaveCount(0);
 });
