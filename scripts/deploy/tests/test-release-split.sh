@@ -65,9 +65,10 @@ write_fake_installer() {
 #!/usr/bin/env bash
 set -euo pipefail
 echo "installer $*" >>"${FAKE_ROOT}/state/calls.log"
+if [[ ${1:-} == --prepared-here ]]; then shift; fi
 cmd="${1:-}"
 shift || true
-session="" dist="" ver="" sha12="" compat="" stable="" updater=""
+session="" dist="" ver="" sha12="" compat="" stable="" updater="" backup=no previous="" window_hash=""
 while (($#)); do
     case "$1" in
         --session) session="$2"; shift 2 ;;
@@ -76,6 +77,9 @@ while (($#)); do
         --sha12) sha12="$2"; shift 2 ;;
         --compat-sha256) compat="$2"; shift 2 ;;
         --stable-sha256) stable="$2"; shift 2 ;;
+        --with-backup) backup=yes; shift ;;
+        --previous-window) previous=$2; shift 2 ;;
+        --window-sha256) window_hash=$2; shift 2 ;;
         --origin | --hub-record | --worker-record) shift 2 ;;
         *) shift ;;
     esac
@@ -111,6 +115,7 @@ case "${cmd}" in
         [[ -d "${dist}/publish" ]] || exit 2
         [[ ! -e "${FAKE_ROOT}/state/payload-drift" ]] || exit 2
         if [[ ! -f "${session}/preflight.facts" ]]; then
+            printf 'fixture\n' >"${session}/payload.manifest"
             {
                 cat "${session}/stable.facts"
                 printf 'stable_sha256=%s\ncompat_sha256=%s\n' "${stable}" "${compat}"
@@ -131,10 +136,16 @@ case "${cmd}" in
         printf 'stage_dir=%s\nstaged=yes\n' "${dir}"
         ;;
     window)
+        [[ $backup == yes || -e $FAKE_ROOT/state/old-window ]] || exit 2
+        [[ -z $previous || -s $previous/window.manifest ]] || exit 2
         [[ -f "${session}/preflight.facts" && -f "${session}/stable.facts" && -f "${session}/spec-compat.facts" ]] || exit 2
         [[ ! -e "${FAKE_ROOT}/state/window-drift" ]] || exit 2
         [[ "$(sed -n 's/^stable_sha256=//p' "${session}/preflight.facts")" == "${stable}" ]] || exit 2
         printf 'pinned\n' >>"${FAKE_ROOT}/state/compat-runs"
+        if [[ -e $FAKE_ROOT/state/interrupt-window ]]; then
+            echo partial >"$session/window.manifest"
+            exit 143
+        fi
         if [[ ! -f "${session}/window.facts" ]]; then
             : >"${session}/window.manifest"
             for name in stable.facts preflight.facts spec-compat.facts identity.facts hub-baseline.json worker-baseline.json worker-executions.json; do
@@ -144,6 +155,11 @@ case "${cmd}" in
             printf 'format=1\nstable_sha256=%s\npreflight_sha256=%s\nbaseline_sha256=%s\n' \
                 "${stable}" "$(sha256sum "${session}/preflight.facts" | cut -d' ' -f1)" \
                 "$(sha256sum "${session}/window.manifest" | cut -d' ' -f1)" >"${session}/window.facts"
+            if [[ $backup == yes ]]; then
+                echo '{"volid":"fixture"}' >"$session/snapshot.json"
+                echo 'snapshot=fixture'
+                printf 'pbs_sha256=%s\n' "$(sha256sum "$session/snapshot.json" | cut -d' ' -f1)" >>"$session/window.facts"
+            fi
         fi
         printf 'window_sha256=%s\nwindow_facts=%s\nbaseline_sha256=%s\nwindow_manifest=%s\npreflight_sha256=%s\ncompat_sha256=%s\nstable_sha256=%s\n' \
             "$(sha256sum "${session}/window.facts" | cut -d' ' -f1)" "${session}/window.facts" \
@@ -151,6 +167,14 @@ case "${cmd}" in
             "$(sha256sum "${session}/preflight.facts" | cut -d' ' -f1)" "${compat}" "${stable}"
         ;;
     hub | worker)
+        if [[ $cmd == hub ]]; then
+            [[ $window_hash == "$(sha256sum "$session/window.facts" | cut -d' ' -f1)" ]] || exit 3
+        fi
+        if [[ $cmd == hub && -e $FAKE_ROOT/state/hub-refuse ]]; then
+            echo 'REFUSED: worker set changed before dispatch' >&2
+            exit 2
+        fi
+        if [[ $cmd == hub ]]; then echo "dispatch $session" >>"$FAKE_ROOT/state/calls.log"; fi
         if [ "${cmd}" = worker ] && [ -e "${FAKE_ROOT}/state/worker-refuse" ]; then exit 2; fi
         if [ -d "${CANTERLOT_RELEASE_SECRET_DIR:-/nonexistent}" ]; then
             printf '%s %s\n' "${cmd}" "$(find "${CANTERLOT_RELEASE_SECRET_DIR}" -mindepth 1 | wc -l)" >>"${FAKE_ROOT}/state/secrets-at-dispatch"
@@ -671,6 +695,113 @@ prepare_to_stage() {
     run_split prebuild "${RVER}"
     run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
 }
+
+case_begin "only a complete pre-dispatch refusal allows a new immutable activation window"
+setup_split renew
+prepare_to_stage
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+: >"${FAKE_ROOT}/state/hub-refuse"
+run_split activate "${RVER}"
+assert_eq "$(rstate phase_hub-update)/$(rstate hub_exit)/$(rstate hub_dispatched)" "refused/2/no" "the hub refused before dispatch"
+assert_eq "$(calls_count 'publish-release')" "0" "a refusal never publishes"
+old_receipt=$(rstate evidence_window)
+old_log=$(rstate log_hub-update)
+sha256sum "$old_receipt" "$old_log" >"${FAKE_ROOT}/proof.sha256"
+rm -f "${FAKE_ROOT}/state/hub-refuse"
+: >"${FAKE_ROOT}/state/interrupt-window"
+run_split activate "${RVER}" --continue
+assert_eq "$RREL_RC" "1" "interrupted renewal stops"
+assert_eq "$(rstate evidence_window)" "$old_receipt" "a partial generation is never selected"
+assert_eq "$(calls_count '^dispatch ')$(calls_count 'publish-release')" "00" "no dispatch or publication"
+rm -f "${FAKE_ROOT}/state/interrupt-window"
+run_split activate "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "a proven refusal can resume"
+assert_eq "$(calls_count 'installer window ')" "3" "each retry opens a fresh window"
+[[ "$(rstate evidence_window)" != "$old_receipt" ]] && case_ok "distinct receipt" || case_fail "old receipt reused"
+sha256sum -c --quiet "${FAKE_ROOT}/proof.sha256" && case_ok "old proofs preserved" || case_fail "refusal proof overwritten"
+assert_eq "$(calls_count '^dispatch ')$(calls_count 'installer worker ')$(calls_count 'publish-release')" "111" "one dispatch, worker and publication"
+active="${RDIR}/installer-${RVER}/window-$(rstate window_generation)"
+assert_contains "${FAKE_ROOT}/state/calls.log" "dispatch $active" "the new generation controls dispatch"
+assert_eq "$(calls_count "^installer worker .*--session $active --origin")" "1" "the worker uses the final set"
+teardown_case
+case_end
+
+case_begin "an incomplete or contradictory refusal never opens a new window"
+setup_split refuse-unsafe
+prepare_to_stage
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+: >"${FAKE_ROOT}/state/hub-refuse"
+run_split activate "${RVER}"
+rm -f "${FAKE_ROOT}/state/hub-refuse"
+state="${RDIR}/release-${RVER}.state"
+cp "$state" "$state.orig"
+for edit in 's/^phase_hub-update=refused/phase_hub-update=started/' \
+    's/^hub_dispatched=no/hub_dispatched=yes/' 's/^hub_update_exit=$/hub_update_exit=0/' \
+    '/^hub_record=/d' '/^phase_hub-update=/d' '/^hub_exit=/d' \
+    '$a phase_worker-update=started' 's/^window_sha256=./window_sha256=x/'; do
+    sed "$edit" "$state.orig" >"$state"
+    run_split activate "${RVER}" --continue
+    assert_eq "$RREL_RC" "1" "$edit: refused"
+done
+cp "$state.orig" "$state"
+orphan="$RDIR/installer-$RVER/window-9999"
+mkdir -m 700 "$orphan"
+echo dispatched=yes >"$orphan/hub-update.log"
+run_split activate "${RVER}" --continue
+assert_eq "$RREL_RC" "1" "an older refusal cannot override a later interrupted dispatch"
+rm "$orphan/hub-update.log"
+echo 'truncated' >"$(rstate log_hub-update)"
+run_split activate "${RVER}" --continue
+assert_eq "$RREL_RC" "1" "an altered refusal log is not evidence"
+echo dispatched=yes >>"$(rstate log_hub-update)"
+run_split activate "${RVER}" --continue
+assert_eq "$RREL_RC" "1" "dispatch marker beats a refused state"
+assert_eq "$(calls_count 'installer window ')$(calls_count '^dispatch ')$(calls_count 'publish-release')" "100" "no reopening, dispatch or publication"
+teardown_case
+case_end
+
+case_begin "a corrected driver resumes a pre-generation refusal on the exact prepared checkout"
+setup_split old-window
+prepare_to_stage
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+session="$RDIR/installer-$RVER"
+receipt="$RDIR/split-$RVER/window.facts"
+old_log="$RDIR/hub-update-$RVER.log"
+: >"$FAKE_ROOT/state/old-window"
+bash "$RREPO/scripts/deploy/installer.sh" window --session "$session" \
+    --stable-sha256 "$(rstate stable_sha256)" --compat-sha256 "$(rstate compat_sha256)" >"$receipt"
+rm -f "$FAKE_ROOT/state/old-window"
+echo 'REFUSED: worker set changed before dispatch' >"$old_log"
+echo '{"volid":"fixture"}' >"$session/snapshot.json"
+cat >>"$RDIR/release-$RVER.state" <<EOF
+split_phase_window=done 2026-01-01T00:00:00Z
+split_phase_activate-prechecks=done 2026-01-01T00:00:00Z
+evidence_window=$receipt
+evidence_window_sha256=$(sha256sum "$receipt" | cut -d' ' -f1)
+window_sha256=$(sha256sum "$session/window.facts" | cut -d' ' -f1)
+baseline_sha256=$(sha256sum "$session/window.manifest" | cut -d' ' -f1)
+log_hub-update=$old_log
+phase_hub-update=refused 2026-01-01T00:00:01Z
+hub_status=refused
+hub_exit=2
+hub_dispatched=no
+hub_record=
+hub_update_exit=
+snapshot=fixture
+EOF
+sha256sum "$receipt" "$old_log" "$session"/{worker-executions.json,window.facts,window.manifest} >"$FAKE_ROOT/proof.sha256"
+mkdir -p "$FAKE_ROOT/driver/scripts/deploy"
+cp "$RREPO/scripts/release.sh" "$FAKE_ROOT/driver/scripts/"
+cp "$RREPO/scripts/deploy/"{release-split.sh,installer.sh} "$FAKE_ROOT/driver/scripts/deploy/"
+RREL_RC=0
+(cd "$RREPO" && bash "$FAKE_ROOT/driver/scripts/release.sh" activate "$RVER" --continue --prepared-here) \
+    >"$FAKE_ROOT/release.out" 2>&1 || RREL_RC=$?
+assert_eq "$RREL_RC" "0" "the corrected driver accepts the old refusal"
+assert_contains "$FAKE_ROOT/state/calls.log" "--previous-window $session " "the old baseline is used for retained executions"
+assert_eq "$(calls_count '^dispatch ')" "1" "one dispatch"
+sha256sum -c --quiet "$FAKE_ROOT/proof.sha256" && case_ok "old proofs preserved" || case_fail "prior proofs altered"
+teardown_case
+case_end
 
 case_begin "a foreign local or remote tag at the same commit is refused before signing"
 setup_split foreign-tag

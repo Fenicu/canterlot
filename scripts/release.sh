@@ -37,7 +37,7 @@
 #   scripts/release.sh prebuild X.Y.Z [--continue]
 #   scripts/release.sh validate X.Y.Z --from-job UUID [--updater-job UUID] [--continue]
 #   scripts/release.sh stage X.Y.Z --from-job UUID [--updater-job UUID] [--continue]
-#   scripts/release.sh activate X.Y.Z [--continue]
+#   scripts/release.sh activate X.Y.Z [--continue [--prepared-here]]
 #       раздельная подготовка только для принятого хоста установщика (docs/deploy/pilot.md,
 #       «Раздельная подготовка»). prebuild собирает кандидата без тега и публикации и
 #       закрепляет доказательства; validate проверяет отчёт Compose; stage ставит
@@ -65,7 +65,14 @@
 set -euo pipefail
 export LC_ALL=C
 
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+driver=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+repo=$driver
+# Исправленный драйвер можно вызвать извне для уже подписанного выпуска:
+# сам чекаут, его HEAD, конфигурация, гейт и все файлы выпуска остаются прежними.
+if [[ $# == 4 && $1 == activate && $3 == --continue && $4 == --prepared-here ]]; then
+    repo=$PWD
+    set -- "$1" "$2" "$3"
+fi
 cd "$repo"
 # Хвост ловушек сигналов — общий с cutover.sh.
 # shellcheck disable=SC1091 # путь к traps.sh задаётся рабочей копией
@@ -79,7 +86,7 @@ usage() {
   scripts/release.sh prebuild X.Y.Z [--continue]
   scripts/release.sh validate X.Y.Z --from-job UUID [--updater-job UUID] [--continue]
   scripts/release.sh stage X.Y.Z --from-job UUID [--updater-job UUID] [--continue]
-  scripts/release.sh activate X.Y.Z [--continue]
+  scripts/release.sh activate X.Y.Z [--continue [--prepared-here]]
 EOF
     exit 2
 }
@@ -1558,19 +1565,23 @@ installer_operation_body() {
 # Начало попытки: все поля исхода пишутся одной атомарной записью вместе с фазой.
 # Иначе старый refused от прошлой попытки переживёт прерывание и разрешит повтор.
 phase_start_operation() {
-    local name=$1 prefix=${1%%-*} stamp
+    local name=$1 prefix=${1%%-*} stamp slog=$2
+    local -a pins=()
+    if [[ $name == hub-update && ${SPLIT:-0} == 1 ]]; then
+        pins=("${SPLIT_WINDOW_PINS[@]}")
+        ((${#pins[@]})) || finish installer_unknown 1 "no verified split window for dispatch"
+    fi
     stamp=$(ts)
     state_set_many "phase_$name" "started ${stamp}" \
         "${prefix}_status" "" "${prefix}_exit" "" "${prefix}_dispatched" no \
-        "${prefix}_record" "" "${prefix}_update_exit" ""
+        "${prefix}_record" "" "${prefix}_update_exit" "" "log_$name" "$slog" "${pins[@]}"
     log "phase $name: started"
 }
 
 installer_operation() {
     local name=$1 slog=$2
     local prefix=${name%%-*}
-    state_set "log_$name" "$slog"
-    phase_start_operation "$name"
+    phase_start_operation "$name" "$slog"
     defer_signals
     ( installer_operation_body "$name" "$slog" "${@:3}" )
     exit_on_signals
@@ -1579,7 +1590,7 @@ installer_operation() {
 }
 
 phase_hub_update() {
-    local st slog session rc dispatched status
+    local st slog session rc dispatched status installer=scripts/deploy/installer.sh
     st=$(phase_status hub-update)
     session=$(installer_session)
     case "$st" in
@@ -1623,7 +1634,11 @@ phase_hub_update() {
             ;;
     esac
     slog="$STATE_DIR/hub-update-$VER.log"
-    installer_operation hub-update "$slog" scripts/deploy/installer.sh hub --dist "$DIST_ROOT/$SHA12" \
+    if [[ ${SPLIT:-0} == 1 ]]; then
+        slog="$session/hub-update.log"
+        installer=split_installer
+    fi
+    installer_operation hub-update "$slog" "$installer" hub --dist "$DIST_ROOT/$SHA12" \
         --version "$VER" --sha12 "$SHA12" --session "$session" --origin "$SITE_ORIGIN_EFF"
     rc=$INSTALLER_RC
     dispatched=$INSTALLER_DISPATCHED
@@ -1638,8 +1653,14 @@ phase_hub_update() {
             stop_if_signaled ;;
         2)
             if [[ $dispatched == no ]]; then
-                phase_set hub-update refused
-                state_set hub_status refused
+                if [[ ${SPLIT:-0} == 1 ]]; then
+                    local refusal_hash
+                    refusal_hash=$(sha256sum "$slog" | cut -d' ' -f1)
+                    state_set_many phase_hub-update "refused $(ts)" hub_status refused hub_refusal_sha256 "$refusal_hash"
+                else
+                    phase_set hub-update refused
+                    state_set hub_status refused
+                fi
                 finish failed_before_cutover 1 "the hub update refused before dispatch, see $slog; nothing changed and --continue may retry after the cause is fixed"
             fi
             phase_set hub-update ambiguous
@@ -2290,7 +2311,7 @@ case "${1:-}" in
         [[ $# -ge 2 ]] || usage
         [[ ${2:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
         # shellcheck disable=SC1091 # путь к библиотеке задаётся рабочей копией
-        source "$repo/scripts/deploy/release-split.sh"
+        source "$driver/scripts/deploy/release-split.sh"
         split_cmd=$1
         split_ver=$2
         shift 2

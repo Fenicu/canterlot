@@ -18,6 +18,7 @@ SPLIT_STARTED_EPOCH=0
 SPLIT_ENTER_EPOCH=0
 SPLIT_ACTIVATE_EPOCH=0
 SPLIT_MUTATED=0
+SPLIT_WINDOW_PINS=()
 PREVIOUS_TAG=""
 
 split_usage() {
@@ -26,7 +27,7 @@ split_usage() {
   scripts/release.sh prebuild X.Y.Z [--continue]
   scripts/release.sh validate X.Y.Z --from-job UUID [--updater-job UUID] [--continue]
   scripts/release.sh stage X.Y.Z --from-job UUID [--updater-job UUID] [--continue]
-  scripts/release.sh activate X.Y.Z [--continue]
+  scripts/release.sh activate X.Y.Z [--continue [--prepared-here]]
 EOF
     exit 2
 }
@@ -540,6 +541,13 @@ split_origin() {
 }
 
 split_installer() {
+    if [[ $1 == hub ]]; then
+        set -- "$@" --window-sha256 "$(state_get window_sha256)"
+    fi
+    if [[ ( $1 == window || $1 == hub ) && $driver != "$repo" ]]; then
+        (cd "$repo" && bash "$driver/scripts/deploy/installer.sh" --prepared-here "$@")
+        return
+    fi
     (cd "$repo" && bash scripts/deploy/installer.sh "$@")
 }
 
@@ -1532,12 +1540,13 @@ split_verify_preflight_files() {
 }
 
 split_verify_window_files() {
-    local receipt facts manifest baseline hash name expected
-    receipt=$(split_require window)
+    local receipt=$1 hash=$2 baseline=$3 facts manifest name expected root="$STATE_DIR/installer-$VER"
     facts=$(sed -n 's/^window_facts=//p' "$receipt" | head -1)
     manifest=$(sed -n 's/^window_manifest=//p' "$receipt" | head -1)
-    baseline=$(sed -n 's/^baseline_sha256=//p' "$receipt" | head -1)
-    hash=$(sed -n 's/^window_sha256=//p' "$receipt" | head -1)
+    [[ $hash =~ ^[0-9a-f]{64}$ && $baseline =~ ^[0-9a-f]{64}$ \
+        && $(split_fact "$receipt" window_sha256) == "$hash" && $(split_fact "$receipt" baseline_sha256) == "$baseline" \
+        && $facts == "$INSTALLER_SESSION/window.facts" && $manifest == "$INSTALLER_SESSION/window.manifest" ]] \
+        || split_fail "the window receipt does not match the pinned session and hashes"
     [[ -n $facts && -f $facts && ! -L $facts ]] || split_fail "the window facts are missing or are a symlink"
     [[ -n $manifest && -f $manifest && ! -L $manifest ]] || split_fail "the window manifest is missing or is a symlink"
     [[ $(sha256sum "$facts" | cut -d' ' -f1) == "$hash" ]] || split_fail "the window facts differ from window_sha256"
@@ -1546,6 +1555,17 @@ split_verify_window_files() {
         || split_fail "the window facts do not name the pinned baseline"
     [[ $(split_fact "$facts" preflight_sha256) == "$(state_get preflight_sha256)" ]] \
         || split_fail "the window does not describe the pinned preflight"
+    if [[ $INSTALLER_SESSION != "$root" ]]; then
+        for name in stable.facts preflight.facts spec-compat.facts spec-compat.bin payload.manifest; do
+            [[ -f $root/$name && ! -L $root/$name && -f $INSTALLER_SESSION/$name && ! -L $INSTALLER_SESSION/$name ]] \
+                && cmp -s "$root/$name" "$INSTALLER_SESSION/$name" \
+                || split_fail "the activation window differs from prepared $name"
+        done
+        expected=$(split_fact "$facts" pbs_sha256)
+        [[ $expected =~ ^[0-9a-f]{64}$ && -f $INSTALLER_SESSION/snapshot.json && ! -L $INSTALLER_SESSION/snapshot.json \
+            && $(sha256sum "$INSTALLER_SESSION/snapshot.json" | cut -d' ' -f1) == "$expected" ]] \
+            || split_fail "the verified PBS record is missing or changed"
+    fi
     [[ $(wc -l <"$manifest") == "7" ]] || split_fail "the window manifest does not list 7 baseline files"
     for name in stable.facts preflight.facts spec-compat.facts identity.facts hub-baseline.json worker-baseline.json worker-executions.json; do
         expected=$(awk -v n="$name" '$2 == n {print $1}' "$manifest")
@@ -1556,40 +1576,123 @@ split_verify_window_files() {
     done
 }
 
-split_phase_window() {
-    local out hash baseline prior
-    # После начатого обновления окно не переоткрывается: стабильные факты хоста
-    # законно изменились, а закреплённый снимок исполнений нельзя подменять. До
-    # первого dispatch (или после отказа до него) окно перепроверяется заново.
-    if [[ $(split_phase window) == "done" ]] \
-        && [[ -n $(split_legacy_phase hub-update)$(split_legacy_phase worker-update) ]]; then
-        split_require window >/dev/null
-        [[ $(state_get window_sha256) =~ ^[0-9a-f]{64}$ ]] \
-            || split_fail "the pinned window hash is missing; the baseline is not replaced"
-        split_verify_window_files
-        return 0
+# У старой подготовки первое окно лежит прямо в каталоге установщика. Новые
+# поколения выбираются только по номеру попытки из атомарной записи started.
+split_restore_window() {
+    local generation st receipt slog key dir root="$STATE_DIR/installer-$VER"
+    [[ -d $root && ! -L $root ]] || split_fail "missing or unsafe installer directory"
+    generation=$(state_get window_generation)
+    st=$(split_legacy_phase hub-update)
+    if [[ -n $generation ]]; then
+        [[ $generation =~ ^[1-9][0-9]{0,3}$ ]] || split_fail "invalid window generation"
+        INSTALLER_SESSION="$root/window-$generation"
     fi
-    out=$(split_ev window.facts)
-    prior=$(state_get window_sha256)
-    # Окно перечитывается до первого обновления: стабильные факты, staging и
-    # совместимость с текущими supervisor проверяются заново, а закреплённый
-    # набор не подменяется.
+    [[ -d $INSTALLER_SESSION && ! -L $INSTALLER_SESSION ]] || split_fail "missing or unsafe installer session"
+    if [[ -n $st ]]; then
+        [[ $(split_phase window) == "done" && $(split_phase activate-prechecks) == "done" ]] \
+            || split_finish installer_unknown 1 "hub operation without complete window evidence; nothing is repeated"
+        receipt=$(split_require window)
+        split_verify_window_files "$receipt" "$(state_get window_sha256)" "$(state_get baseline_sha256)"
+        # После возможной отправки допустим лишь штатный разбор сохранённого
+        # исхода; даже started с пустым кодом не даёт открыть новое окно.
+        if [[ $st == "done" ]]; then
+            [[ $(state_get hub_dispatched) == yes && $(state_get hub_exit) == 0 && -n $(state_get hub_record) ]] \
+                || split_finish installer_unknown 1 "incomplete successful hub operation; nothing is repeated"
+        fi
+        [[ $st != ambiguous ]] || split_finish installer_unknown 1 "the saved hub outcome is ambiguous; nothing is repeated"
+        [[ $st == refused ]] || return 0
+        slog="$STATE_DIR/hub-update-$VER.log"
+        [[ -z $generation ]] || slog="$INSTALLER_SESSION/hub-update.log"
+        [[ $CONTINUE == 1 && $(state_get phase_hub-update) =~ ^refused\ [0-9T:-]+Z$ \
+            && $(state_get hub_dispatched) == no && $(state_get hub_exit) == 2 \
+            && $(state_get hub_status) == refused && $(state_get log_hub-update) == "$slog" \
+            && -s $slog && -f $slog && ! -L $slog ]] \
+            && grep -qx 'hub_record=' "$STATE" && grep -qx 'hub_update_exit=' "$STATE" \
+            && awk '/^(dispatched|hub_record|hub_update_exit)=/ {exit 1}' "$slog" \
+            || split_finish installer_unknown 1 "no complete proof of refusal before hub dispatch; nothing is repeated"
+        if [[ -n $generation ]]; then
+            [[ $(sha256sum "$slog" | cut -d' ' -f1) == "$(state_get hub_refusal_sha256)" ]] \
+                || split_finish installer_unknown 1 "the hub refusal log changed; nothing is repeated"
+        fi
+        if [[ -n $(state_get snapshot) ]]; then
+            [[ -f $INSTALLER_SESSION/snapshot.json && ! -L $INSTALLER_SESSION/snapshot.json \
+                && $(jq -er '.volid' "$INSTALLER_SESSION/snapshot.json") == "$(state_get snapshot)" ]] \
+                || split_fail "the saved PBS identity differs from the hub refusal"
+        fi
+    else
+        if grep -Eq '^(phase_hub-update|log_hub-update|hub_(status|exit|dispatched|record|update_exit|refusal_sha256)|split_phase_window|window_generation|window_sha256|baseline_sha256|evidence_window(_sha256)?)=' "$STATE"; then
+            split_finish installer_unknown 1 "incomplete activation state; nothing is repeated"
+        fi
+        for key in window.facts window.manifest worker-executions.json snapshot.json; do
+            [[ ! -e $root/$key && ! -L $root/$key ]] || split_fail "unbound activation evidence: $key"
+        done
+        [[ ! -e $STATE_DIR/hub-update-$VER.log && ! -L $STATE_DIR/hub-update-$VER.log ]] \
+            || split_finish installer_unknown 1 "unaccounted original hub attempt; nothing is repeated"
+    fi
+    if grep -Eq '^((phase|log)_(worker-update|proxy|publish|promote)|worker_(status|exit|dispatched|record|update_exit)|published)=' "$STATE"; then
+        split_finish installer_unknown 1 "later phases contradict the pre-dispatch state; nothing is repeated"
+    fi
+    # Даже возвращённый на место старый state не отменяет более позднюю
+    # попытку. Неполное окно без журнала ещё не дошло до отправки.
+    for dir in "$root" "$root"/window-*; do
+        [[ -e $dir || -L $dir ]] || continue
+        [[ -d $dir && ! -L $dir ]] || split_fail "unsafe activation directory"
+        for key in hub-update-tool.log worker-update-tool.log; do
+            [[ ! -e $dir/$key && ! -L $dir/$key ]] \
+                || split_finish installer_unknown 1 "installer tool log contradicts the pre-dispatch state; nothing is repeated"
+        done
+        if [[ -e $dir/hub-update.log || -L $dir/hub-update.log ]]; then
+            key=${dir##*/window-}
+            [[ $key =~ ^[1-9][0-9]{0,3}$ && $key -le ${generation:-0} ]] \
+                || split_finish installer_unknown 1 "unaccounted hub attempt; nothing is repeated"
+        fi
+    done
+}
+
+split_phase_window() {
+    local out hash baseline prior=$INSTALLER_SESSION name root="$STATE_DIR/installer-$VER" receipt_hash
+    local -a previous=()
+    case $(split_legacy_phase hub-update) in
+        refused) previous=(--previous-window "$prior") ;;
+        '') ;;
+        *) return 0 ;;
+    esac
+    INSTALLER_SESSION="$root/window-$ATTEMPT"
+    mkdir -m 700 -- "$INSTALLER_SESSION" || split_fail "cannot create a fresh window directory"
+    # Копируем только неизменяемые входы stage. Старая квитанция, база,
+    # снимок и журнал отказа остаются на месте даже при прерывании.
+    cp -- "$STATE" "$INSTALLER_SESSION/previous.state"
+    for name in stable.facts preflight.facts spec-compat.facts spec-compat.bin payload.manifest; do
+        [[ -f $root/$name && ! -L $root/$name ]] || split_fail "missing or unsafe prepared $name"
+        cp -p -- "$root/$name" "$INSTALLER_SESSION/"
+    done
+    if [[ -e $prior/snapshot.json || -L $prior/snapshot.json ]]; then
+        [[ -f $prior/snapshot.json && ! -L $prior/snapshot.json ]] || split_fail "unsafe PBS snapshot record"
+        cp -- "$prior/snapshot.json" "$INSTALLER_SESSION/"
+    fi
+    out="$INSTALLER_SESSION/window.receipt"
+    split_verify_preflight_files
     split_installer window --dist "$DIST_ROOT/$SHA12" --session "$INSTALLER_SESSION" \
         --version "$VER" --sha12 "$SHA12" --origin "$SITE_ORIGIN_EFF" \
+        --with-backup "${previous[@]}" \
         --compat-sha256 "$(state_get compat_sha256)" --stable-sha256 "$(state_get stable_sha256)" >"$out" 2>&1 \
         || { tail -30 "$out"; split_fail "installer.sh window refused the live executions, compatibility or staging, see $out"; }
     hash=$(sed -n 's/^window_sha256=//p' "$out" | head -1)
     baseline=$(sed -n 's/^baseline_sha256=//p' "$out" | head -1)
     [[ $hash =~ ^[0-9a-f]{64}$ && $baseline =~ ^[0-9a-f]{64}$ ]] \
         || split_fail "window reported no window_sha256/baseline_sha256"
-    [[ -z $prior || $hash == "$prior" ]] \
-        || split_fail "window evidence changed between activate attempts; the pinned executions are not replaced"
     [[ $(sed -n 's/^preflight_sha256=//p' "$out" | head -1) == "$(state_get preflight_sha256)" ]] \
         || split_fail "window does not describe the pinned preflight facts"
-    state_set_many window_sha256 "$hash" baseline_sha256 "$baseline"
-    split_store window "$out"
-    split_verify_window_files
-    split_phase_set window "done"
+    split_verify_window_files "$out" "$hash" "$baseline"
+    # PBS мог занять минуты: старый отказ и входы проверяем и на выходе.
+    INSTALLER_SESSION=$prior split_restore_window
+    receipt_hash=$(sha256sum "$out" | cut -d' ' -f1)
+    # До phase_start_operation видимо только старое окно. Одним mv публикуем
+    # новое и одновременно снимаем разрешение повторить прошлый отказ.
+    SPLIT_WINDOW_PINS=(window_generation "$ATTEMPT" window_sha256 "$hash" baseline_sha256 "$baseline"
+        snapshot "$(split_fact "$out" snapshot)" hub_refusal_sha256 ""
+        evidence_window "$out" evidence_window_sha256 "$receipt_hash"
+        split_phase_window "done $(ts)")
 }
 
 split_phase_activate_prechecks() {
@@ -1634,16 +1737,19 @@ split_activate() {
     split_require final_dist_inventory >/dev/null
     split_require preflight >/dev/null
     split_require stage >/dev/null
+    split_require compat >/dev/null
+    split_require stable >/dev/null
     split_verify_preflight_files
     split_origin
     split_check_checkout
     split_check_publication strict
-    PHASES=(window activate-prechecks hub-update worker-update proxy publish promote journal)
+    PHASES=(activate-prechecks window hub-update worker-update proxy publish promote journal)
     SPLIT_ACTIVATE_EPOCH=$SPLIT_ENTER_EPOCH
-    CURRENT_PHASE=window
-    split_phase_window
+    split_restore_window
     CURRENT_PHASE="activate-prechecks"
     split_phase_activate_prechecks
+    CURRENT_PHASE=window
+    split_phase_window
     # Перед переключением не строится и не проверяется ни один образ: только
     # повторные проверки живого хоста и затем существующие операции установщика.
     CURRENT_PHASE="hub-update"
