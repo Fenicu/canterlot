@@ -30,6 +30,10 @@
   import Icon from '#lib/ui/Icon.svelte';
   import { timeTip } from '#lib/ui/time-tip.js';
   import { waitingForLink } from '#lib/sync/link.js';
+  import Menu from '#lib/ui/Menu.svelte';
+  import MenuItem from '#lib/ui/MenuItem.svelte';
+  import { dismissable, type DismissReason } from '#lib/ui/dismiss.js';
+  import { onDestroy, tick } from 'svelte';
 
   let { input, chat, agentWorking = false, highlight = false, bookmarks = null, markable = true, onBranch, onRewind, prefaceOpen, onTogglePreface }: { input: InputView; chat: ChatStore; agentWorking?: boolean; highlight?: boolean; bookmarks?: ConversationBookmarks | null; markable?: boolean; onBranch?: (inputId: string) => void; onRewind?: (inputId: string) => void; prefaceOpen?: boolean; onTogglePreface?: () => void } = $props();
   // Лента держит раскрытие по строке, чтобы виртуализация его не теряла; без неё пузырь помнит сам.
@@ -66,11 +70,14 @@
   const label = $derived(deliveryLabel(input.state, agentWorking, offline));
   const index = $derived(deliveryIndex(input.state));
   // Дорожка нужна, только пока доставка идёт; в истории она превратилась бы в самый громкий повторяющийся элемент.
+  // Принятое сообщение дорожки и подписи успеха не показывает вовсе — даже пока агент работает:
+  // подтверждение доставки хабом уже сказано молча, работу дальше показывает лента целиком.
+  const accepted = $derived(input.state === 'accepted');
   const settled = $derived(
     input.state === 'rejected' ||
       input.state === 'cancelled' ||
       input.state === 'acceptance_unconfirmed' ||
-      (input.state === 'accepted' && !agentWorking)
+      accepted
   );
   // Просмотрщик грузится при первом открытии: в ленте он нужен редко.
   let viewing = $state<{ index: number; anchor: GalleryAnchor | null } | null>(null);
@@ -131,6 +138,179 @@
   const canBookmark = $derived(markable && !rewound && input.id !== null && !editing && input.state === 'accepted');
   const canBranch = $derived(onBranch !== undefined && !rewound && !editing && branchableInput(input));
   const canRewind = $derived(onRewind !== undefined && !editing && rewindableInput(input));
+  const hasActions = $derived(canBookmark || canBranch || canRewind);
+
+  // Узкая лента: постоянная обойма действий съедала отдельную строку ради трёх значков,
+  // поэтому там одна кнопка «⋯» открывает то же меню. Кнопка и ожидание живут здесь,
+  // а видна эта пара только в узком контейнере ленты (см. стили ниже).
+  let menuOpen = $state(false);
+  let menuPos = $state<{ left: number; top: number; maxHeight: number } | null>(null);
+  let host = $state<HTMLElement | undefined>(undefined);
+  let moreButton = $state<HTMLButtonElement | undefined>(undefined);
+  let menuHost = $state<HTMLElement | undefined>(undefined);
+
+  /**
+   * Видимая часть ближайшей прокручиваемой области: лента обрезает меню по своему краю,
+   * который стоит выше низа окна (композер и док ниже), а маска ленты гасит ещё --s6 у краёв.
+   * Окно целиком здесь не граница: меню под пузырём оказалось бы под композером.
+   */
+  function clipRect(): DOMRect {
+    let node: HTMLElement | null = host?.parentElement ?? null;
+    while (node && node !== document.body && node !== document.documentElement) {
+      const style = getComputedStyle(node);
+      if (/(auto|scroll)/.test(style.overflowY)) {
+        const rect = node.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const inset = parseFloat(style.getPropertyValue('--s6')) || 0;
+          return new DOMRect(rect.left, rect.top + inset, rect.width, Math.max(0, rect.height - inset * 2));
+        }
+      }
+      node = node.parentElement;
+    }
+    return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+  }
+
+  function openMenu() {
+    if (!hasActions || menuOpen || !moreButton) return;
+    const trigger = moreButton.getBoundingClientRect();
+    if (trigger.width > 0) {
+      const style = getComputedStyle(moreButton);
+      const token = (name: string, fallback: number) => parseFloat(style.getPropertyValue(name)) || fallback;
+      const clip = clipRect();
+      const gap = token('--s2', 4);
+      const gutter = token('--gutter', token('--s6', 12));
+      const count = [canRewind, canBranch, canBookmark].filter(Boolean).length;
+      // Высота меню известна из числа пунктов до рендера; ширина уточняется по факту в tick ниже.
+      const height = count * token('--target', 44) + token('--s3', 6) * 2;
+      const width = Math.min(
+        Math.max(token('--preview-height', trigger.width), trigger.width),
+        Math.max(0, clip.width - gutter * 2)
+      );
+      const maxHeight = Math.max(0, clip.height - gutter * 2);
+      let top = trigger.bottom + gap;
+      if (top + height > clip.bottom - gap) top = trigger.top - gap - height;
+      top = Math.min(Math.max(top, clip.top + gutter), Math.max(clip.top + gutter, clip.bottom - gutter - height));
+      const left = Math.min(
+        Math.max(trigger.right - width, clip.left + gutter),
+        Math.max(clip.left + gutter, clip.right - gutter - width)
+      );
+      menuPos = { left, top, maxHeight };
+    }
+    menuOpen = true;
+    void tick().then(() => {
+      if (!menuOpen || !menuHost || !moreButton) return;
+      // Фактическая ширина меню может отличаться от оценки по токену: правый край держим у кнопки.
+      const rect = menuHost.getBoundingClientRect();
+      const trigger = moreButton.getBoundingClientRect();
+      if (rect.width > 0 && trigger.width > 0 && menuPos) {
+        const clip = clipRect();
+        const gutter = parseFloat(getComputedStyle(moreButton).getPropertyValue('--gutter')) || 12;
+        const left = Math.min(
+          Math.max(trigger.right - rect.width, clip.left + gutter),
+          Math.max(clip.left + gutter, clip.right - gutter - rect.width)
+        );
+        if (Math.abs(left - menuPos.left) > 1) menuPos = { ...menuPos, left };
+      }
+      menuHost.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+    });
+  }
+
+  // Открытое меню не следует за лентой: прокрутка или смена размера закрывают его,
+  // иначе неподвижный блок повис бы не у своей кнопки. Открытие прокрутку не запускает.
+  $effect(() => {
+    if (!menuOpen) return;
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && menuHost?.contains(event.target)) return;
+      closeMenu();
+    };
+    const onResize = () => closeMenu();
+    window.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onResize);
+    };
+  });
+
+  function closeMenu(reason?: DismissReason) {
+    if (!menuOpen) return;
+    menuOpen = false;
+    if (reason === 'escape') moreButton?.focus({ preventScroll: true });
+  }
+
+  function pick(action: () => void) {
+    closeMenu();
+    action();
+  }
+
+  // Пока действий не осталось (сообщение откачено, началась правка), открытое меню бесцельно.
+  $effect(() => {
+    if (!hasActions) menuOpen = false;
+  });
+
+  // Долгое нажатие пальцем — второй вход в то же меню, только в узкой ленте, где видна «⋯»:
+  // на широкой ленте касание открывает невидимую кнопку-ловушку, а выделение и подсказка
+  // времени там принадлежат тексту и отметке. Мышь не ждём вовсе. Движение раньше срока
+  // отменяет ожидание, поэтому прокрутка и выделение текста не превращаются в меню,
+  // а контекстное меню после такого движения браузеру не перехватываем.
+  let pressTimer: number | undefined;
+  let pressX = 0;
+  let pressY = 0;
+  let pressMoved = false;
+  let lastPointerType = '';
+
+  function cancelPress() {
+    if (pressTimer !== undefined) window.clearTimeout(pressTimer);
+    pressTimer = undefined;
+  }
+
+  /** Та же граница, что у контейнерного запроса ниже: шире 40rem кнопка «⋯» скрыта. */
+  function narrowFeed(): boolean {
+    const wrap = host?.closest('.feed-wrap');
+    if (!wrap) return true;
+    const rootSize = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    return wrap.getBoundingClientRect().width <= 40 * rootSize;
+  }
+
+  function pressTarget(event: PointerEvent | MouseEvent): boolean {
+    const target = event.target;
+    return target instanceof Element && target.closest('button, a, time, textarea, input, select, [role="menu"]') !== null;
+  }
+
+  function pressStart(event: PointerEvent) {
+    lastPointerType = event.pointerType;
+    pressMoved = false;
+    cancelPress();
+    if (menuOpen || editing || !hasActions || event.pointerType === 'mouse' || pressTarget(event) || !narrowFeed()) return;
+    pressX = event.clientX;
+    pressY = event.clientY;
+    pressTimer = window.setTimeout(() => {
+      pressTimer = undefined;
+      openMenu();
+    }, 500);
+  }
+
+  function pressMove(event: PointerEvent) {
+    if (pressTimer === undefined) return;
+    // Десять CSS px — уверенное движение пальца, а не дрожание на месте.
+    if (Math.hypot(event.clientX - pressX, event.clientY - pressY) > 10) {
+      pressMoved = true;
+      cancelPress();
+    }
+  }
+
+  function pressContext(event: MouseEvent) {
+    cancelPress();
+    // Контекстное событие пальца без движения приходит вместо нашей выдержки: открываем то же меню.
+    // После движения, мышью или на широкой ленте родное поведение (выделение, подсказка
+    // времени, меню браузера) не трогаем.
+    if (lastPointerType !== 'touch' && lastPointerType !== 'pen') return;
+    if (pressMoved || editing || !hasActions || pressTarget(event) || !narrowFeed()) return;
+    event.preventDefault();
+    openMenu();
+  }
+
+  onDestroy(cancelPress);
   let editText = $state('');
   let editKept = $state<string[]>([]);
   let editRevision = $state(1);
@@ -198,7 +378,7 @@
 </script>
 
 {#snippet messageActions()}
-  {#if canBookmark || canBranch || canRewind}
+  {#if hasActions}
     <div class="actions message-actions" data-role="bubble-actions">
       {#if canRewind}
         <IconButton icon="undo" label={REWIND_LABEL} onclick={() => onRewind?.(input.id!)} />
@@ -218,12 +398,69 @@
         />
       {/if}
     </div>
+    <button
+      type="button"
+      class="bubble-more"
+      data-bubble-more
+      bind:this={moreButton}
+      aria-label="Действия с сообщением"
+      aria-haspopup="menu"
+      aria-expanded={menuOpen}
+      onclick={() => (menuOpen ? closeMenu() : openMenu())}
+    >
+      <Icon name="more" />
+    </button>
+    {#if menuOpen}
+      <div
+        class="bubble-menu"
+        bind:this={menuHost}
+        style:left={menuPos ? `${menuPos.left}px` : undefined}
+        style:top={menuPos ? `${menuPos.top}px` : undefined}
+        style:max-height={menuPos ? `${menuPos.maxHeight}px` : undefined}
+        use:dismissable={{ onclose: (reason) => closeMenu(reason), keep: (target) => moreButton?.contains(target) ?? false }}
+        onfocusout={(event) => {
+          // Уход фокуса на саму «⋯» закрытием не считается: следующее нажатие по ней
+          // должно именно закрыть меню, а не открыть заново следом за focusout.
+          const next = event.relatedTarget;
+          if (next instanceof Node && !event.currentTarget.contains(next) && next !== moreButton) closeMenu();
+        }}
+      >
+        <Menu label="Действия с сообщением">
+          {#if canRewind}
+            <MenuItem icon="undo" onclick={() => pick(() => onRewind?.(input.id!))}>{REWIND_LABEL}</MenuItem>
+          {/if}
+          {#if canBranch}
+            <MenuItem icon="branch" onclick={() => pick(() => onBranch?.(input.id!))}>{BRANCH_LABEL}</MenuItem>
+          {/if}
+          {#if canBookmark}
+            <MenuItem icon="bookmark" disabled={!bookmarks} onclick={() => pick(() => { if (bookmarks) void bookmarks.toggle('input', input.id!); })}>
+              {bookmarked ? 'Убрать из избранного' : 'В избранное'}
+            </MenuItem>
+          {/if}
+        </Menu>
+      </div>
+    {/if}
   {/if}
 {/snippet}
 
 <!-- Программный фокус после прыжка: сообщение получает -1, чтобы экранный диктор прочитал его. -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-<article class="bubble" data-state={input.state} data-origin={input.origin?.kind} data-optimistic={input.optimistic ? '' : undefined} data-jump={highlight ? '' : undefined} tabindex={highlight ? -1 : undefined} use:enter>
+<article
+  class="bubble"
+  bind:this={host}
+  data-state={input.state}
+  data-origin={input.origin?.kind}
+  data-optimistic={input.optimistic ? '' : undefined}
+  data-compact={accepted && !editing && input.attachments.length === 0 ? '' : undefined}
+  data-jump={highlight ? '' : undefined}
+  tabindex={highlight ? -1 : undefined}
+  onpointerdown={pressStart}
+  onpointermove={pressMove}
+  onpointerup={cancelPress}
+  onpointercancel={cancelPress}
+  oncontextmenu={pressContext}
+  use:enter
+>
   {#if from}<p class="origin">{from}</p>{/if}
   {#if input.preface !== undefined}
     <div class="preface">
@@ -270,10 +507,19 @@
   {#if input.revision > 1 && !editing}<p class="edited">Изменено</p>{/if}
   {#if editClosedNote && !editing && input.state === 'queued'}<p class="reason">{editClosedNote}</p>{/if}
   {#if settled}
-    <div class="status-row" data-role="status-row">
-      <p class="status">{label}{#if stampAt !== null}{stampSeparator}<time class="tap-target" datetime={new Date(stampAt).toISOString()} use:timeTip={stampAt}>{fmt.messageTime(stampAt, today)}</time>{/if}</p>
-      {@render messageActions()}
-    </div>
+    {#if !accepted || stampAt !== null || hasActions}
+      <div class="status-row" data-role="status-row">
+        {#if accepted}
+          <span class="sr-only">Принято агентом</span>
+          {#if stampAt !== null}<p class="status"><time class="tap-target" datetime={new Date(stampAt).toISOString()} use:timeTip={stampAt}>{fmt.messageTime(stampAt, today)}</time></p>{/if}
+        {:else}
+          <p class="status">{label}{#if stampAt !== null}{stampSeparator}<time class="tap-target" datetime={new Date(stampAt).toISOString()} use:timeTip={stampAt}>{fmt.messageTime(stampAt, today)}</time>{/if}</p>
+        {/if}
+        {@render messageActions()}
+      </div>
+    {:else}
+      <span class="sr-only">Принято агентом</span>
+    {/if}
   {:else}
     <div class="status-row" data-role="status-row">
       <StageTrack {stages} {index} state="active" form="compact" label="Доставка сообщения" status={label} />
@@ -351,6 +597,7 @@
   .bubble {
     --st-surface: var(--accent-soft);
     --jump-rest: var(--accent-soft);
+    position: relative;
     width: fit-content;
     min-width: 0;
     max-width: var(--bubble-max);
@@ -398,6 +645,15 @@
   /* Значок держит цель касания, но не делает строку статуса выше: поле съедается отрицательным отступом.
      Обойма не сжимается: иначе последняя кнопка отрывалась бы от пары и вставала отдельной строкой. */
   .message-actions { flex: none; align-items: center; margin-left: auto; margin-block: calc((var(--target) - var(--fs-sm) * var(--lh-body)) / -2); }
+  /* Кнопка «⋯» живёт только в узкой ленте; на широкой оболочка действий остаётся как была.
+     Сама кнопка прячется, а не её значок: скрытая цель не попадает в порядок табуляции. */
+  .bubble-more { display: none; min-width: var(--target); min-height: var(--target); align-items: center; justify-content: center; border: var(--s0); border-radius: var(--radius-round); background: var(--transparent); color: var(--secondary); padding: var(--s0); flex: none; }
+  /* Покой прозрачен, как в макете: круг выделяется только нажатием и открытым меню. */
+  .bubble-more:active, .bubble-more[aria-expanded='true'] { background: var(--raised); }
+  /* Меню неподвижно у кнопки в координатах окна и вписано в видимую часть ленты при открытии;
+     прокрутка ленты его закрывает (см. скрипт), поэтому за пузырём оно не следует. */
+  .bubble-menu { position: fixed; z-index: 5; width: max-content; max-width: calc(100vw - var(--gutter) * 2); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
+  .bubble[data-state='accepted'] .status time { color: var(--time); }
   /* Узкая лента: у футера две постоянные строки. Статус стоит сразу под текстом, обойма действий —
      своей строкой справа. Ширина пузыря не зависит от подписи: короткое сообщение не меняет размер,
      когда этап доставки сменяется временем, а действия не перескакивают между строками. */
@@ -407,9 +663,25 @@
     /* Подпись дорожки держит тот же кегль и интервал, что и время: футер не меняет высоту,
        когда идущая доставка сменяется итогом. */
     .status-row :global(.st-status) { font-size: var(--fs-sm); line-height: var(--lh-body); }
-    /* На своей строке цель касания больше не прячется в строку статуса: её высота честно
-       входит в футер, а зазор до подписи остаётся постоянным. */
-    .message-actions { align-self: flex-end; margin-left: var(--s0); margin-block: var(--s0); }
+    /* Постоянную обойму в узкой ленте заменяет одна кнопка «⋯»: три цели по --target
+       больше не занимают свою строку под каждым сообщением. */
+    .bubble .message-actions { display: none; }
+    .bubble-more { display: inline-flex; align-self: flex-end; }
+    /* Принятое сообщение без вложений в узкой ленте собирается в одну строку: текст, время
+       и кнопка «⋯» подряд, пузырь обнимает их по содержимому. Вертикальное поле ужато до --s3,
+       поэтому высота строки держится на честной цели кнопки в 44 px без отрицательных полей:
+       цель целиком внутри пузыря и не залезает на предыдущую строку текста. Длинный текст
+       пузырь не раздвигает шире обычного запрета, а время с кнопкой уходят на строку ниже
+       с зазором --s4. */
+    .bubble[data-compact] { width: fit-content; flex-direction: row; flex-wrap: wrap; align-items: center; gap: var(--s4) var(--s5); padding-block: var(--s3); }
+    /* Принятое сообщение с вложениями во всю ширину: время и «⋯» делят строку под файлами,
+       а не стоят двумя строками, как служебная подпись в колонке узкой ленты. */
+    .bubble[data-state='accepted']:not([data-compact]) .status-row { flex-direction: row; flex-wrap: nowrap; align-items: center; }
+    .bubble[data-state='accepted']:not([data-compact]) .bubble-more { align-self: center; margin-left: auto; }
+    .bubble[data-compact] .text { flex: 0 1 auto; min-width: 0; }
+    .bubble[data-compact] .origin, .bubble[data-compact] .preface { flex-basis: 100%; }
+    .bubble[data-compact] .status-row { flex-direction: row; flex-wrap: nowrap; align-items: center; flex: 0 1 auto; margin-left: auto; gap: var(--s4); row-gap: var(--s2); }
+    .bubble[data-compact] .edited { flex-basis: 100%; }
   }
   [data-state='rejected'] .status { color: var(--danger); font-weight: var(--weight-medium); }
   [data-state='acceptance_unconfirmed'] .status { color: var(--warning); }

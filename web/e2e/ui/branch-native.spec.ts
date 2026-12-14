@@ -78,11 +78,23 @@ async function bootChat(
 	return { hub, api, conversation, inputId };
 }
 
+
+/** На телефоне «Ветка отсюда» живёт в меню «⋯» пузыря, на широкой ленте — значком. */
+async function openBranch(page: Page) {
+	const direct = page.getByRole('button', { name: 'Ветка отсюда' }).first();
+	if (await direct.isVisible().catch(() => false)) {
+		await direct.click();
+		return;
+	}
+	await page.getByRole('button', { name: 'Действия с сообщением' }).first().click();
+	await page.getByRole('menuitem', { name: 'Ветка отсюда' }).click();
+}
+
 test('лист ветки показывает путь и пересчитывает его при смене агента', async ({ page }) => {
 	test.skip(test.info().project.name !== 'phone', 'лист проверяется на телефоне');
 	const { api } = await bootChat(page);
 
-	await page.getByRole('button', { name: 'Ветка отсюда' }).click();
+	await openBranch(page);
 	const path = page.locator('[data-role="branch-start-path"]');
 	const reason = page.locator('[data-role="branch-start-reason"]');
 	await expect(path).toContainText('Контекст агента переносится целиком');
@@ -114,7 +126,7 @@ test('ветка из OpenCode называет отличие целевого 
 	test.skip(test.info().project.name !== 'phone', 'лист проверяется на телефоне');
 	await bootChat(page, { harness: 'opencode', model: 'muse' });
 
-	await page.getByRole('button', { name: 'Ветка отсюда' }).click();
+	await openBranch(page);
 	const path = page.locator('[data-role="branch-start-path"]');
 	const reason = page.locator('[data-role="branch-start-reason"]');
 	// Сам OpenCode нативно ветку не начинает, даже когда выбран он же.
@@ -130,7 +142,7 @@ test('смена неизвестной модели на известную п�
 	test.skip(test.info().project.name !== 'phone', 'лист проверяется на телефоне');
 	await bootChat(page, { harness: 'claude_code', model: 'retired-model' });
 
-	await page.getByRole('button', { name: 'Ветка отсюда' }).click();
+	await openBranch(page);
 	const sheet = page.getByRole('dialog', { name: 'Ветка отсюда' });
 	const path = page.locator('[data-role="branch-start-path"]');
 	const reason = page.locator('[data-role="branch-start-reason"]');
