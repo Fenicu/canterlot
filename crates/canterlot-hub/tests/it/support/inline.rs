@@ -91,7 +91,7 @@ pub async fn complete_owner_turn(
 ) -> CompletedTurn {
     sqlx::query(
         "insert into machine_credentials(machine_id, token_sha256) values($1, $2)
-         on conflict (machine_id) do nothing",
+         on conflict do nothing",
     )
     .bind(machine_id)
     .bind(testkit_digest(machine_id))
