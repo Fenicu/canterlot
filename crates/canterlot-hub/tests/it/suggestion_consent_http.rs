@@ -640,6 +640,16 @@ async fn migration_0188_clears_version_one_consent_and_adds_block_revision(pool:
     };
     old.run(&pool).await.unwrap();
     let seed = testkit::seed(&pool).await;
+    let execution = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions (id, conversation_id, generation, state)
+         values ($1, $2, 1, 'running')",
+    )
+    .bind(execution)
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await
+    .unwrap();
     testkit::seed_recorded_turn(&pool, seed.conversation_id).await;
     for (harness, enabled, revision, notice) in [
         ("pi", true, 5_i64, Some(1)),
@@ -713,16 +723,6 @@ async fn migration_0188_clears_version_one_consent_and_adds_block_revision(pool:
     .unwrap();
     assert!(!direct, "old inputs are not marked as direct owner input");
 
-    let execution = Uuid::now_v7();
-    sqlx::query(
-        "insert into executions (id, conversation_id, generation, state)
-         values ($1, $2, 1, 'running')",
-    )
-    .bind(execution)
-    .bind(seed.conversation_id)
-    .execute(&pool)
-    .await
-    .unwrap();
     let block = Uuid::now_v7();
     sqlx::query(
         "insert into blocks (block_id, execution_id, conversation_id, kind, state, rev)
