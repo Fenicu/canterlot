@@ -148,7 +148,7 @@ impl From<GuardedCopyError> for sqlx::Error {
             GuardedCopyError::Protected => {
                 sqlx::Error::Protocol("guarded copy is protected".into())
             }
-            other => sqlx::Error::Protocol(other.to_string().into()),
+            other => sqlx::Error::Protocol(other.to_string()),
         }
     }
 }
@@ -796,7 +796,7 @@ mod tests {
         let again = register(&pool, child, selection.clone()).await.unwrap();
         assert_eq!(again, binding);
         let mut forged = selection.clone();
-        forged.boundary_input_id = history.m1;
+        forged.visible_prefix_input_count += 1;
         assert!(matches!(
             register(&pool, child, forged).await,
             Err(GuardedCopyError::SelectionMismatch)
@@ -992,26 +992,36 @@ mod tests {
             Err(GuardedCopyError::ChildMismatch)
         ));
         // Ребёнок с уже захваченной командой не становится защищённым задним числом.
+        // У источника одна боковая копия (уникальность side_of), поэтому случай —
+        // на отдельной истории ветки в той же базе.
+        let history2 = seed_history(&pool).await;
+        let branch2 = branch_selection(&pool, &history2).await;
+        let legacy_child = new_child(&pool, &history2, None).await;
         sqlx::query(
             "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,dispatch_attempt) \
              values($1,$2,$3,'deliver_input','{}','pending',1)",
         )
         .bind(Uuid::now_v7())
-        .bind(history.seed.machine_id)
-        .bind(child)
+        .bind(history2.seed.machine_id)
+        .bind(legacy_child)
         .execute(&pool)
         .await
         .unwrap();
         assert!(matches!(
-            register(&pool, child, selection.clone()).await,
+            register(&pool, legacy_child, branch2).await,
             Err(GuardedCopyError::ClaimableLegacy)
         ));
         let mut probe = pool.acquire().await.unwrap();
-        assert!(binding_in_tx(&mut probe, child).await.unwrap().is_none());
+        assert!(
+            binding_in_tx(&mut probe, legacy_child)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(probe);
 
         // Чистый боковой ребёнок регистрируется, активный B сохраняется отдельно от ключа.
-        let clean = new_child(&pool, &history, Some(history.seed.conversation_id)).await;
-        let binding = register(&pool, clean, selection).await.unwrap();
+        let binding = register(&pool, child, selection).await.unwrap();
         assert_eq!(binding.purpose, NativeSourcePurposeKind::Side);
         assert_eq!(binding.active_input_id, Some(b_input));
         assert_eq!(binding.active_dispatch_attempt, Some(1));
