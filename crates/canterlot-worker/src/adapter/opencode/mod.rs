@@ -18,6 +18,7 @@ pub mod reconcile;
 #[cfg(feature = "synthetic-adapter")]
 pub mod replay;
 pub mod requests;
+mod settled;
 pub mod shells;
 pub mod sse;
 pub mod version;
@@ -963,6 +964,16 @@ pub struct OpenCodeAdapter {
     login_relaunch: bool,
     /// Проверить `needs_auth` живого сервера после отказа хода.
     needs_auth_check: bool,
+    /// Приватный opt-in вертикального захвата: выключен у всех обычных сессий,
+    /// включается только тестом или будущей активацией. Выключенный путь не
+    /// делает ни одного лишнего запроса.
+    settled_enabled: bool,
+    /// Ход, чьё доказательство готовится после `RunFinished`.
+    settled_pending: Option<settled::SettledPending>,
+    /// Фоновый захват завершённого хода; снятие по `Drop` прерывает задачу.
+    settled_task: Option<settled::SettledCaptureTask>,
+    /// Готовое доказательство последнего завершённого хода: один `take`.
+    settled_ready: Option<reconcile::capture::SettledEvidence>,
 }
 
 impl OpenCodeAdapter {
@@ -1039,6 +1050,10 @@ impl OpenCodeAdapter {
             login_identity: None,
             login_relaunch: false,
             needs_auth_check: false,
+            settled_enabled: false,
+            settled_pending: None,
+            settled_task: None,
+            settled_ready: None,
         }
     }
 
@@ -1072,6 +1087,13 @@ impl OpenCodeAdapter {
     #[cfg(feature = "synthetic-adapter")]
     pub fn set_db_lock_delays(&mut self, delays: Vec<Duration>) {
         self.db_lock_delays = delays;
+    }
+
+    /// Включить вертикальный захват устоявшегося хода: только тест или будущая
+    /// активация сопровождения. Продакшн-вызывающие его не зовут.
+    #[cfg(feature = "synthetic-adapter")]
+    pub fn enable_settled_capture(&mut self) {
+        self.settled_enabled = true;
     }
 
     fn diagnostic(&mut self, kind: &'static str, required: bool) {
@@ -1562,6 +1584,8 @@ impl OpenCodeAdapter {
         password: String,
         group: &dyn Containment,
     ) -> Result<bool, AdapterError> {
+        // Новый процесс — новая эпоха: прежний захват и его доказательство мертвы.
+        self.clear_settled();
         validate_start_ids(spec)?;
         let base = self.spawn_server(spec, env, group).await?;
         let http = Http::new(base, password)
@@ -1777,6 +1801,7 @@ impl OpenCodeAdapter {
 
     // Упавший запуск не оставляет сервера: супервизор адаптера ещё не получил.
     async fn abandon_server(&mut self) {
+        self.clear_settled();
         self.stream = None;
         if let Some(broker) = self.broker.as_mut() {
             broker.shutdown().await;
@@ -2011,6 +2036,7 @@ impl OpenCodeAdapter {
         let follow = self.judge(&outcome);
         let Some(command) = command else {
             // Запуск без единой команды: приписать некому, блоков хода нет.
+            self.clear_settled();
             self.awaiting_input();
             self.events.extend(follow);
             return;
@@ -2026,6 +2052,8 @@ impl OpenCodeAdapter {
             && !interrupted
         {
             self.delivery.foreign = false;
+            // Чужой период перед нашим вводом: ход смешанный, доказательства не будет.
+            self.clear_settled();
             self.events.extend(follow);
             return;
         }
@@ -2060,8 +2088,16 @@ impl OpenCodeAdapter {
             }
             None => (None, Vec::new()),
         };
+        // Захват стартует только от настоящего успешного `RunFinished` этого
+        // хода: не от приёма ввода и не от чужого конца периода.
+        let settled_succeeded = matches!(outcome, RunOutcome::Succeeded) && finished.is_some();
         if let Some(finished) = finished {
             self.events.push_back(finished);
+        }
+        if settled_succeeded {
+            self.start_settled_capture(command);
+        } else {
+            self.clear_settled();
         }
         // Потомки могли работать весь ход: фон начинается сразу за итогом.
         for item in background {
@@ -2077,6 +2113,8 @@ impl OpenCodeAdapter {
     // Замок общей базы: тихая метка в ленте и `continue` тем же вводом через паузу.
     // Ход не закрывается, поэтому расход и блоки остаются за прежней командой.
     fn schedule_db_resume(&mut self, command: Uuid, failure: RunFailure) {
+        // Продолжение тем же вводом — второй ход: доказательство первого не собирается.
+        self.clear_settled();
         let attempt = self.db_resumes + 1;
         let delay = self.db_lock_delays[self.db_resumes];
         self.db_resumes = attempt;
@@ -2137,6 +2175,7 @@ impl OpenCodeAdapter {
     }
 
     fn finish_failed_run(&mut self, command: Uuid, failure: RunFailure) {
+        self.clear_settled();
         self.error_block(&failure, Some(command));
         self.delivery.active = None;
         self.delivery.adopted = None;
@@ -2197,6 +2236,7 @@ impl OpenCodeAdapter {
 
     // Ввод закрыт без хода: конца хода от сервера не будет.
     fn finish_without_turn(&mut self, command: Uuid) {
+        self.clear_settled();
         self.delivery.active = None;
         self.events.push_back(AdapterEvent::RunFinished {
             input_command_id: command,
@@ -2823,6 +2863,24 @@ impl OpenCodeAdapter {
             .as_ref()
             .and_then(|change| change.instructions.clone())
             .unwrap_or_else(|| self.instructions.clone());
+        if self.settled_enabled {
+            // Новый ход начинается с чистого листа захвата: прошлое доказательство
+            // без `take` не переезжает на чужой ход. Кандидат — только обычный
+            // одиночный ввод без преобразований дальше по этой функции.
+            self.clear_settled();
+            if input.attempt == 1
+                && input.files.is_empty()
+                && input.settings.is_none()
+                && !input.text.trim().is_empty()
+                && !self.exit_note
+                && self.delivery.adopted.is_none()
+                && !self.model_dirty
+                && !self.rules_dirty
+                && wanted.same_effect(&self.applied)
+            {
+                self.prepare_settled(input, &body).await;
+            }
+        }
         if let Err(reason) = self.apply_instructions(&wanted, group).await {
             return TransmitOutcome::Rejected(reason.into());
         }
@@ -2845,6 +2903,14 @@ impl OpenCodeAdapter {
         if self.exit_note {
             input::add_note(&mut body, input::READ_ONLY_EXIT_NOTE);
         }
+        if self.settled_pending.is_some() {
+            // Фактическое тело после всех преобразований обязано совпасть с обычным
+            // построителем без записки: иначе это уже не тот ход, что готовился.
+            let plain = input::prompt_body(input, false).ok();
+            if plain.as_ref() != Some(&body) || self.exit_note {
+                self.settled_pending = None;
+            }
+        }
         // Супервизор не узнал о запуске без ввода раньше ввода: сервер сольёт их в один период.
         let adopted = self.delivery.adopted.take();
         self.delivery.active = Some(command);
@@ -2859,9 +2925,15 @@ impl OpenCodeAdapter {
             self.on_translated(item);
         }
         let path = format!("/api/session/{}/prompt", self.session);
-        match input::post_with_lock_retry(&http, &path, &body, self.deadline, &self.db_lock_delays)
-            .await
-        {
+        // Захваченный ход уходит одним запросом: повтор на замке базы сделал бы
+        // исход составным, а доказательство требует одного принятого хода.
+        let posted = if self.settled_pending.is_some() {
+            http.post(&path, &body, self.deadline).await
+        } else {
+            input::post_with_lock_retry(&http, &path, &body, self.deadline, &self.db_lock_delays)
+                .await
+        };
+        match posted {
             Ok(reply) if input::accepted_id(&reply) == Some(id.as_str()) => {
                 self.exit_note = false;
                 self.delivery.last = Some(command);
@@ -2872,6 +2944,7 @@ impl OpenCodeAdapter {
             }
             // Хаб новых настроек не применил: сервер возвращается к прежним.
             Err(HttpError::Status { status, tag, .. }) if input::is_rejection(status) => {
+                self.settled_pending = None;
                 self.delivery.active = None;
                 self.delivery.adopted = adopted;
                 self.delivery.foreign = false;
@@ -2890,6 +2963,7 @@ impl OpenCodeAdapter {
                 TransmitOutcome::Rejected(tag)
             }
             _ => {
+                self.settled_pending = None;
                 self.start_lookup(command);
                 TransmitOutcome::Undetermined
             }
@@ -2955,6 +3029,7 @@ impl OpenCodeAdapter {
 
     fn finish_exit(&mut self, status: Option<ExitStatus>) {
         use std::os::unix::process::ExitStatusExt as _;
+        self.clear_settled();
         self.exited = true;
         self.db_retry = None;
         self.reset_mcp_snapshot();
@@ -3018,6 +3093,13 @@ impl OpenCodeAdapter {
         self.start_mcp_refresh();
         let stream = self.stream.as_mut();
         let (Some(proc), Some(broker)) = (self.proc.as_mut(), self.broker.as_mut()) else {
+            // Без процесса захват всё равно дожимается: иначе готовое доказательство
+            // висело бы за ранним ожиданием, а не в своём слоте.
+            if self.settled_task.is_some() {
+                let done = settled::settled_done(&mut self.settled_task).await;
+                self.on_settled_capture_done(done);
+                return;
+            }
             return std::future::pending().await;
         };
         // Пока идёт сверка, поток ждёт: конец хода не должен обогнать потерянное.
@@ -3033,6 +3115,7 @@ impl OpenCodeAdapter {
         let shells = &mut self.shells;
         let resync = &mut self.resync;
         let db_retry = &mut self.db_retry;
+        let settled_task = &mut self.settled_task;
         let mcp_refresh = &mut self.mcp_refresh;
         let kill_at = self.kill_at;
         let http = self.http.clone();
@@ -3058,6 +3141,7 @@ impl OpenCodeAdapter {
             list = shells_done(shells) => self.on_shells(list),
             done = resync_done(resync) => self.on_resynced(done),
             reply = retry_done(db_retry) => self.on_db_retry(reply),
+            settled = settled::settled_done(settled_task) => self.on_settled_capture_done(settled),
             needs = auth_check, if self.needs_auth_check => {
                 self.needs_auth_check = false;
                 if needs {
@@ -3233,6 +3317,8 @@ impl Adapter for OpenCodeAdapter {
         if self.delivery.active.is_none() {
             return SteerOutcome::NotApplicable("no_turn".into());
         }
+        // Вливание в ход делает его смешанным: готовящееся доказательство снято.
+        self.clear_settled();
         if let Some(reason) = input
             .settings
             .as_ref()
@@ -3275,6 +3361,7 @@ impl Adapter for OpenCodeAdapter {
     }
 
     async fn interrupt(&mut self) -> InterruptOutcome {
+        self.clear_settled();
         let Some(http) = self.http.clone() else {
             return InterruptOutcome::NotApplicable;
         };
@@ -3318,6 +3405,7 @@ impl Adapter for OpenCodeAdapter {
 
     // Идентификатор из команды: повтор доставки попадёт в тот же элемент очереди сервера.
     async fn compact(&mut self, command: Uuid) -> CompactOutcome {
+        self.clear_settled();
         if self.turn_running() || self.compaction.is_some() {
             return CompactOutcome::NotApplicable;
         }
@@ -3362,6 +3450,7 @@ impl Adapter for OpenCodeAdapter {
         mode: CloseMode,
         _group: &dyn Containment,
     ) -> Result<(), AdapterError> {
+        self.clear_settled();
         if let Some(broker) = self.broker.as_mut() {
             broker.shutdown().await;
         }
