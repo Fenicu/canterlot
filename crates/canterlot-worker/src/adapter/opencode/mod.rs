@@ -9,6 +9,7 @@ pub mod failure;
 pub mod http;
 pub mod input;
 pub mod instructions;
+pub mod live_catalog;
 pub mod login;
 pub mod mcp;
 pub mod orphans;
@@ -38,16 +39,18 @@ use crate::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, Capabilities, CloseMode,
         CompactOutcome, DecisionOutcome, HarnessCatalog, InstructionMode, InstructionSpec,
-        InterruptOutcome, ModelCatalog, Phase, Proof, SettingsChange, StartSpec, Started,
-        SteerOutcome, Support, Transmission, TransmitOutcome,
+        InterruptOutcome, ModelCatalog, Phase, Proof, SessionCatalogHandle, SettingsChange,
+        StartSpec, Started, SteerOutcome, Support, Transmission, TransmitOutcome,
         canterlot_mcp::{Broker, BrokerEvent, ToolSet},
         cli_version::{CliVersion, Triple, VersionError},
+        session_catalog_refusal,
     },
     config::OpenCodeConfig,
     containment::Containment,
     jobs::state::{read_json, write_json},
 };
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
+use canterlot_proto::worker::v1::{RequestSessionCatalog, SessionCatalogStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1004,6 +1007,10 @@ pub struct OpenCodeAdapter {
     /// `ServerProcess` у стенда нет. В продакшне поля нет.
     #[cfg(test)]
     settled_proc_double: Option<(u32, u64)>,
+    /// Живой каталог проектных навыков этого процесса: только память.
+    live_catalog: live_catalog::LiveCatalog,
+    /// Срок одного запроса каталога: тесты ужимают, в бою десять секунд.
+    catalog_timeout: Duration,
 }
 
 impl OpenCodeAdapter {
@@ -1092,7 +1099,14 @@ impl OpenCodeAdapter {
             settled_finish_wait: settled::SETTLED_FINISH_WAIT,
             #[cfg(test)]
             settled_proc_double: None,
+            live_catalog: live_catalog::LiveCatalog::new(),
+            catalog_timeout: Duration::from_secs(10),
         }
+    }
+
+    pub fn with_catalog_timeout(mut self, timeout: Duration) -> Self {
+        self.catalog_timeout = timeout;
+        self
     }
 
     pub fn with_delegate_mcp_servers(mut self, names: &[String]) -> Self {
@@ -1211,6 +1225,45 @@ impl OpenCodeAdapter {
         self.http
             .as_ref()
             .ok_or(AdapterError::StartFailed("server_unreachable"))
+    }
+
+    /// Занятость для живого каталога: ход, открытые запросы, разрыв потока
+    /// или сверка, сжатие и завершение. Каталог не читается в занятом чате.
+    fn catalog_busy_now(&self) -> bool {
+        self.turn_running()
+            || self.delivery.unconfirmed.is_some()
+            || self.requests.has_open()
+            || self.compaction.is_some()
+            || self.resync.is_some()
+            || self.stream.is_none()
+            || self.exit.is_some()
+            || self.exited
+    }
+
+    fn catalog_live_identity(&self) -> Option<(u32, u64)> {
+        if self.exited || self.exit.is_some() {
+            return None;
+        }
+        self.proc
+            .as_ref()
+            .filter(|proc| !proc.finished())
+            .and_then(|proc| live_catalog::live_process_identity(proc.pid, proc.start_ticks))
+    }
+
+    fn settle_live_catalog(&mut self) {
+        if !self.live_catalog.is_active() {
+            return;
+        }
+        let token = self.live_catalog.current_token();
+        let live = self.catalog_live_identity();
+        let session = (!self.session.is_empty()).then_some(self.session.as_str());
+        let busy = self.catalog_busy_now();
+        self.live_catalog
+            .settle(token.as_ref(), live, session, busy);
+    }
+
+    fn invalidate_live_catalog(&mut self) {
+        self.live_catalog.invalidate(SessionCatalogStatus::Busy);
     }
 
     async fn spawn_server(
@@ -1634,6 +1687,7 @@ impl OpenCodeAdapter {
     ) -> Result<bool, AdapterError> {
         // Новый процесс — новая эпоха: прежний захват и его доказательство мертвы.
         self.clear_settled();
+        self.live_catalog.reset_process();
         validate_start_ids(spec)?;
         let base = self.spawn_server(spec, env, group).await?;
         let http = Http::new(base, password)
@@ -1663,6 +1717,31 @@ impl OpenCodeAdapter {
         self.wait_mcp().await?;
         self.wait_agents().await?;
         self.record_login_identity();
+        let catalog_version = match &self.version {
+            Some(CliVersion::Verified(label))
+                if label == live_catalog::CATALOG_VERSION_LABEL
+                    && version::parse_version(&format!("opencode v{label}"))
+                        == Ok(live_catalog::CATALOG_VERSION_TRIPLE) =>
+            {
+                Some(live_catalog::CATALOG_VERSION_LABEL.to_owned())
+            }
+            _ => None,
+        };
+        let proc = self.proc.as_ref();
+        let primary = spec.fork.is_none()
+            && !self.side
+            && !self.isolate_mcp
+            && self.mode != PermissionMode::ReadOnly;
+        self.live_catalog.note_started(live_catalog::CatalogStart {
+            execution_id: spec.execution_id,
+            generation: spec.generation,
+            session: self.session.clone(),
+            workdir: spec.workdir.clone(),
+            pid: proc.map(|proc| proc.pid).unwrap_or(0),
+            start_ticks: proc.map(|proc| proc.start_ticks).unwrap_or(0),
+            version: catalog_version,
+            primary,
+        });
         Ok(fresh_fork)
     }
 
@@ -1835,6 +1914,7 @@ impl OpenCodeAdapter {
         group: &dyn Containment,
     ) -> Result<(), &'static str> {
         if !wanted.same_effect(&self.applied) {
+            self.invalidate_live_catalog();
             let owner = InstructionMode::Owner;
             if (wanted.mode == owner) != (self.applied.mode == owner) {
                 self.relaunch(wanted, group).await?;
@@ -1853,6 +1933,7 @@ impl OpenCodeAdapter {
     // Упавший запуск не оставляет сервера: супервизор адаптера ещё не получил.
     async fn abandon_server(&mut self) {
         self.clear_settled();
+        self.live_catalog.reset_process();
         self.stream = None;
         if let Some(broker) = self.broker.as_mut() {
             broker.shutdown().await;
@@ -2375,6 +2456,9 @@ impl OpenCodeAdapter {
     }
 
     fn on_translated(&mut self, item: Translated) {
+        if matches!(item, Translated::RunStarted | Translated::RunEnded(_)) {
+            self.invalidate_live_catalog();
+        }
         // Новый или завершённый прогон во время удержанной фазы: доказательство
         // снято и удержанный конец хода отдан раньше этого события.
         if self.settled_finish.is_some()
@@ -2591,6 +2675,7 @@ impl OpenCodeAdapter {
 
     fn on_resynced(&mut self, done: Option<Resynced>) {
         self.resync = None;
+        self.invalidate_live_catalog();
         // Сверка поверх удержанной фазы: доказательство снято, её события раньше снимка.
         if self.settled_finish.is_some() {
             self.clear_settled();
@@ -2842,6 +2927,9 @@ impl OpenCodeAdapter {
         http: &Http,
         change: Option<&SettingsChange>,
     ) -> Result<(), &'static str> {
+        if change.is_some() {
+            self.invalidate_live_catalog();
+        }
         let model = change.and_then(|change| change.model.clone());
         let effort = change.and_then(|change| change.effort.clone());
         let mode = change
@@ -3052,6 +3140,7 @@ impl OpenCodeAdapter {
     fn on_stream(&mut self, item: Option<StreamItem>) {
         match item {
             Some(StreamItem::Event(event)) => {
+                self.live_catalog.note_skill_updated(&event);
                 self.note_mcp_status_change(&event);
                 let items = self
                     .translator
@@ -3090,6 +3179,7 @@ impl OpenCodeAdapter {
         if self.settled_finish.is_some() {
             self.clear_settled();
         }
+        self.invalidate_live_catalog();
         self.stream = None;
         if let Some((status, _)) = self.exit.take() {
             self.finish_exit(status);
@@ -3105,6 +3195,7 @@ impl OpenCodeAdapter {
     fn finish_exit(&mut self, status: Option<ExitStatus>) {
         use std::os::unix::process::ExitStatusExt as _;
         self.clear_settled();
+        self.live_catalog.reset_process();
         self.exited = true;
         self.db_retry = None;
         self.reset_mcp_snapshot();
@@ -3117,6 +3208,7 @@ impl OpenCodeAdapter {
     // Сервер уходит сам по EOF stdin; мягкая остановка ждёт этого, затем сигналы.
     async fn stop_server(&mut self, graceful: bool) -> Result<(), AdapterError> {
         use rustix::process::Signal;
+        self.live_catalog.reset_process();
         self.stream = None;
         let Some(proc) = self.proc.as_mut() else {
             return Ok(());
@@ -3147,6 +3239,7 @@ impl OpenCodeAdapter {
         if self.exited {
             return std::future::pending().await;
         }
+        self.settle_live_catalog();
         // Срок завершающей фазы истёк: задача снята, удержанный конец хода
         // выходит обычным путём. Проверка на входе в каждый круг: потоковый
         // трафик срок не продлевает и не откладывает бесконечно.
@@ -3221,6 +3314,13 @@ impl OpenCodeAdapter {
                 None => std::future::pending().await,
             }
         };
+        let catalog_notify = self.live_catalog.done_notify();
+        let catalog_wake = async {
+            match &catalog_notify {
+                Some(notify) => notify.notified().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             // Завершённая фаза захвата выходит раньше потока: доказательство обязано
@@ -3228,6 +3328,7 @@ impl OpenCodeAdapter {
             settled = settled::settled_branch(settled_task, settled_deadline) => {
                 self.on_settled_capture_done(settled)
             }
+            _ = catalog_wake => self.settle_live_catalog(),
             item = item => self.on_stream(item),
             refreshed = mcp_refresh_done(mcp_refresh) => self.on_mcp_refreshed(refreshed),
             event = broker.next() => self.on_broker(event),
@@ -3295,6 +3396,68 @@ impl Adapter for OpenCodeAdapter {
         }
     }
 
+    /// Запрос живого каталога проекта OpenCode: только один ограниченный
+    /// `GET /api/skill?location[directory]=…` к уже работающему серверу на
+    /// простое. Второй сервер, промпт и команды не используются.
+    fn request_session_catalog(&mut self, request: RequestSessionCatalog) -> SessionCatalogHandle {
+        use SessionCatalogStatus::{Busy, Unavailable};
+        self.settle_live_catalog();
+        self.live_catalog.reap_stale();
+        let identity_ok = request.harness == "opencode"
+            && live_catalog::canonical_uuid(&request.request_id)
+            && live_catalog::canonical_uuid(&request.conversation_id)
+            && live_catalog::canonical_uuid(&request.execution_id)
+            && self
+                .live_catalog
+                .execution()
+                .is_some_and(|(execution, generation)| {
+                    request.execution_id == execution.to_string()
+                        && request.execution_generation == generation
+                        && generation != 0
+                });
+        if !identity_ok {
+            if !self.live_catalog.is_active() {
+                self.live_catalog.clear_snapshot();
+            }
+            return SessionCatalogHandle::ready(session_catalog_refusal(request, Unavailable));
+        }
+        if self.live_catalog.is_active() {
+            return SessionCatalogHandle::ready(session_catalog_refusal(request, Busy));
+        }
+        self.live_catalog.clear_snapshot();
+        if self.catalog_busy_now() {
+            return SessionCatalogHandle::ready(session_catalog_refusal(request, Busy));
+        }
+        let alive = self.catalog_live_identity().is_some()
+            && !self.exited
+            && self.exit.is_none()
+            && !self.session.is_empty()
+            && self.translator.is_some()
+            && self.http.is_some()
+            && !self.side
+            && !self.isolate_mcp
+            && self.mode != PermissionMode::ReadOnly;
+        let Some(token) = self.live_catalog.current_token() else {
+            return SessionCatalogHandle::ready(session_catalog_refusal(request, Unavailable));
+        };
+        let Some(http) = self.http.clone() else {
+            return SessionCatalogHandle::ready(session_catalog_refusal(request, Unavailable));
+        };
+        if !alive {
+            return SessionCatalogHandle::ready(session_catalog_refusal(request, Unavailable));
+        }
+        let request_clone = request.clone();
+        match self
+            .live_catalog
+            .begin(request, token, http, self.catalog_timeout)
+        {
+            Ok(handle) => handle,
+            Err(status) => {
+                SessionCatalogHandle::ready(session_catalog_refusal(request_clone, status))
+            }
+        }
+    }
+
     async fn start(
         &mut self,
         spec: &StartSpec,
@@ -3323,6 +3486,7 @@ impl Adapter for OpenCodeAdapter {
     }
 
     async fn transmit(&mut self, input: &Transmission, group: &dyn Containment) -> TransmitOutcome {
+        self.invalidate_live_catalog();
         // Без потока, пока идёт подписка заново, ввод допустим: сервер жив, а что не придёт
         // событием, покажет сверка.
         if self.exited || self.exit.is_some() || (self.stream.is_none() && self.resync.is_none()) {
@@ -3356,6 +3520,7 @@ impl Adapter for OpenCodeAdapter {
         request_id: &str,
         decision: &DecisionPayload,
     ) -> DecisionOutcome {
+        self.invalidate_live_catalog();
         let reply = match self.requests.answer(request_id, decision) {
             Ok(reply) => reply,
             Err(reason) => return DecisionOutcome::NotApplied(reason.into()),
@@ -3403,6 +3568,7 @@ impl Adapter for OpenCodeAdapter {
     }
 
     async fn refuse_request(&mut self, request_id: &str, message: &str) {
+        self.invalidate_live_catalog();
         if let Some(reply) = self.requests.refuse(request_id, message) {
             self.send_refusal(reply);
         }
@@ -3424,6 +3590,7 @@ impl Adapter for OpenCodeAdapter {
     /// шага (`step.failed(aborted)` + `execution.interrupted`). Отсюда подпись
     /// в PWA: действие прерывает текущий шаг.
     async fn steer(&mut self, input: &Transmission) -> SteerOutcome {
+        self.invalidate_live_catalog();
         let command = input.command_id;
         if self.delivery.active.is_none() {
             return SteerOutcome::NotApplicable("no_turn".into());
@@ -3473,6 +3640,7 @@ impl Adapter for OpenCodeAdapter {
 
     async fn interrupt(&mut self) -> InterruptOutcome {
         self.clear_settled();
+        self.invalidate_live_catalog();
         let Some(http) = self.http.clone() else {
             return InterruptOutcome::NotApplicable;
         };
@@ -3517,6 +3685,7 @@ impl Adapter for OpenCodeAdapter {
     // Идентификатор из команды: повтор доставки попадёт в тот же элемент очереди сервера.
     async fn compact(&mut self, command: Uuid) -> CompactOutcome {
         self.clear_settled();
+        self.invalidate_live_catalog();
         if self.turn_running() || self.compaction.is_some() {
             return CompactOutcome::NotApplicable;
         }
@@ -3549,6 +3718,7 @@ impl Adapter for OpenCodeAdapter {
 
     async fn next_event(&mut self) -> AdapterEvent {
         loop {
+            self.settle_live_catalog();
             // Удержанная фаза: наружу выходят только события старше отметки
             // конца хода; удержанное и всё новое — после разрешения фазы.
             let older_open = self.settled_finish.is_none() || self.settled_older > 0;
@@ -3568,6 +3738,7 @@ impl Adapter for OpenCodeAdapter {
         _group: &dyn Containment,
     ) -> Result<(), AdapterError> {
         self.clear_settled();
+        self.live_catalog.reset_process();
         if let Some(broker) = self.broker.as_mut() {
             broker.shutdown().await;
         }
