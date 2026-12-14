@@ -781,6 +781,16 @@ async fn start_pi_with_flags(
     permission_mode: &str,
     flags: &str,
 ) -> (Harness, TempDir) {
+    start_pi_with_account(evidence, permission_mode, flags, None, false).await
+}
+
+async fn start_pi_with_account(
+    evidence: &str,
+    permission_mode: &str,
+    flags: &str,
+    account: Option<&str>,
+    pilot_v1: bool,
+) -> (Harness, TempDir) {
     let pi = TempDir::new().unwrap();
     let owner = pi.path().join("owner");
     let package = pi.path().join("pi-package");
@@ -803,8 +813,11 @@ async fn start_pi_with_flags(
     )
     .unwrap();
     fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+    let account = account
+        .map(|account| format!("account = \"{account}\"\n"))
+        .unwrap_or_default();
     let extra = format!(
-        "[pi]\nexecutable = \"{fake}\"\nagent_dir = \"{}\"\npackage_dir = \"{}\"\nnode = \"{}\"\n",
+        "[pi]\nexecutable = \"{fake}\"\nagent_dir = \"{}\"\npackage_dir = \"{}\"\nnode = \"{}\"\n{account}",
         owner.display(),
         package.display(),
         node.display()
@@ -819,6 +832,7 @@ async fn start_pi_with_flags(
             model: "mock/m".into(),
             effort: "low".into(),
             permission_mode: permission_mode.into(),
+            pilot_v1,
             instructions: Some(Instructions {
                 mode: "clean".into(),
                 ..Default::default()
@@ -830,6 +844,33 @@ async fn start_pi_with_flags(
         .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
         .await;
     (harness, pi)
+}
+
+/// Настоящий супервизор Pi с настроенной меткой: текстовый упор в лимит
+/// выходит в журнал фактом `LimitReached` с меткой Pi, а не `owner`.
+#[tokio::test]
+async fn pi_limit_fact_carries_the_configured_pi_account() {
+    let (mut harness, _pi) =
+        start_pi_with_account("provider_limit", "owner", "", Some("b-pi"), true).await;
+    let id = Uuid::now_v7();
+    harness.deliver(id, 1, "Say hi").await;
+    let bodies = harness
+        .wait_records("limit reached", |b| {
+            b.iter().any(|body| matches!(body, Body::LimitReached(_)))
+        })
+        .await;
+    let reached = bodies
+        .iter()
+        .find_map(|body| match body {
+            Body::LimitReached(fact) => Some(fact),
+            _ => None,
+        })
+        .expect("LimitReached");
+    assert_eq!(reached.provider, "pi");
+    assert_eq!(reached.account, "b-pi");
+    assert_eq!(reached.input_command_id, id.to_string());
+    assert_eq!(reached.model, "");
+    harness.shutdown().await;
 }
 
 /// Pi на двойнике `fake-pi` через настоящий супервизор: после конца первого
