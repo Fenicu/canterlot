@@ -970,6 +970,11 @@ async fn claim_for_send_inner(
                 execution_id: Option<Uuid>,
                 execution_generation: Option<i64>,
                 payload: Option<Value>,
+                exec_conversation: Option<Uuid>,
+                exec_generation: Option<i64>,
+                exec_machine: Option<Uuid>,
+                guarded_cmd: bool,
+                guarded_exec: bool,
             }
             async fn fresh_command(
                 conn: &mut PgConnection,
@@ -979,26 +984,41 @@ async fn claim_for_send_inner(
             ) -> Result<Option<Fresh>, sqlx::Error> {
                 // До замка читаются только идентичности: полная полезная нагрузка
                 // нужна лишь захваченной строке, ради неё второе чтение и делается.
-                let (columns, suffix) = if lock {
-                    (
-                        "kind,machine_id,conversation_id,execution_id,execution_generation,payload",
-                        " for update",
+                // Захваченное чтение одним запросом присоединяет исполнение, его
+                // машину и признаки защиты обоих разговоров: замком держится только
+                // строка команды (`for update of c`), присоединённое лишь сверяется.
+                let row = if lock {
+                    sqlx::query(
+                        "select c.kind,c.machine_id,c.conversation_id,c.execution_id,\
+                         c.execution_generation,c.payload,e.conversation_id exec_conversation,\
+                         e.generation exec_generation,ec.machine_id exec_machine,\
+                         g1.child_conversation_id is not null guarded_cmd,\
+                         g2.child_conversation_id is not null guarded_exec \
+                           from commands c \
+                           left join executions e on e.id=c.execution_id \
+                           left join conversations ec on ec.id=e.conversation_id \
+                           left join guarded_copy_bindings g1 \
+                                  on g1.child_conversation_id=c.conversation_id \
+                           left join guarded_copy_bindings g2 \
+                                  on g2.child_conversation_id=e.conversation_id \
+                          where c.id=$1 and c.dispatch_attempt=$2 \
+                            and c.delivery_state='pending' for update of c",
                     )
+                    .bind(id)
+                    .bind(attempt)
+                    .fetch_optional(&mut *conn)
+                    .await?
                 } else {
-                    (
-                        "kind,machine_id,conversation_id,execution_id,execution_generation",
-                        "",
+                    sqlx::query(
+                        "select kind,machine_id,conversation_id,execution_id,execution_generation \
+                           from commands where id=$1 and dispatch_attempt=$2 \
+                           and delivery_state='pending'",
                     )
+                    .bind(id)
+                    .bind(attempt)
+                    .fetch_optional(&mut *conn)
+                    .await?
                 };
-                let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "select {columns} \
-                       from commands where id=$1 and dispatch_attempt=$2 \
-                       and delivery_state='pending'{suffix}"
-                )))
-                .bind(id)
-                .bind(attempt)
-                .fetch_optional(&mut *conn)
-                .await?;
                 match row {
                     Some(row) => Ok(Some(Fresh {
                         kind: row.try_get("kind")?,
@@ -1011,6 +1031,23 @@ async fn claim_for_send_inner(
                         } else {
                             None
                         },
+                        exec_conversation: if lock {
+                            row.try_get("exec_conversation")?
+                        } else {
+                            None
+                        },
+                        exec_generation: if lock {
+                            row.try_get("exec_generation")?
+                        } else {
+                            None
+                        },
+                        exec_machine: if lock {
+                            row.try_get("exec_machine")?
+                        } else {
+                            None
+                        },
+                        guarded_cmd: lock && row.try_get::<bool, _>("guarded_cmd")?,
+                        guarded_exec: lock && row.try_get::<bool, _>("guarded_exec")?,
                     })),
                     None => Ok(None),
                 }
@@ -1093,35 +1130,27 @@ async fn claim_for_send_inner(
                 if execution_targeted && machine_id != caller_machine {
                     return Ok(None);
                 }
-                let mut targets: Vec<Uuid> = Vec::new();
-                if let Some(id) = conversation_id {
-                    targets.push(id);
-                }
-                if execution_targeted && let Some(id) = execution_id {
-                    let exec_target: Option<(Uuid, i64, Uuid)> = sqlx::query_as(
-                        "select e.conversation_id,e.generation,c.machine_id \
-                           from executions e join conversations c on c.id=e.conversation_id \
-                          where e.id=$1",
-                    )
-                    .bind(id)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-                    let Some((exec_conversation, exec_generation, exec_machine)) = exec_target
-                    else {
+                if execution_targeted && execution_id.is_some() {
+                    // Владелец исполнения обязан быть тем же разговором, что назван
+                    // в строке: внешние ключи независимы, и расхождение двух
+                    // необязательных владельцев адресует работу чужому исполнению —
+                    // недопустимо при любом признаке защиты. Машина и поколение
+                    // сверяются там же, в захваченном чтении.
+                    let Some(exec_conversation) = locked.exec_conversation else {
                         return Ok(None);
                     };
-                    if exec_machine != machine_id
+                    if conversation_id.is_some() && conversation_id != Some(exec_conversation) {
+                        return Ok(None);
+                    }
+                    if locked.exec_machine != Some(machine_id)
                         || (execution_generation.is_some()
-                            && execution_generation != Some(exec_generation))
+                            && execution_generation != locked.exec_generation)
                     {
                         return Ok(None);
                     }
-                    targets.push(exec_conversation);
                 }
-                for target in targets {
-                    if crate::guarded_copy::is_guarded_in_tx(&mut *conn, target).await? {
-                        return Ok(None);
-                    }
+                if locked.guarded_cmd || (execution_targeted && locked.guarded_exec) {
+                    return Ok(None);
                 }
             }
             // Перепроверка старта с рецептом форка. Свежий захват ещё не уходил воркеру:

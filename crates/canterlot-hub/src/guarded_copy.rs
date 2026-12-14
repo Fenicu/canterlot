@@ -1657,6 +1657,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claim_rejects_inconsistent_conversation_and_execution_owners() {
+        let pool = crate::testkit::db().await;
+        let history = seed_history(&pool).await;
+        // Два незащищённых разговора одной машины: ни один не отмечен защитой.
+        let chat_a = new_child(&pool, &history, None).await;
+        let chat_b = new_child(&pool, &history, None).await;
+        let exec_b = Uuid::now_v7();
+        sqlx::query(
+            "insert into executions(id,conversation_id,generation,state) values($1,$2,3,'created')",
+        )
+        .bind(exec_b)
+        .bind(chat_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        async fn pending_start(
+            pool: &PgPool,
+            history: &History,
+            conversation: Option<Uuid>,
+            execution: Uuid,
+        ) -> Uuid {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,kind,payload,delivery_state,dispatch_attempt) \
+                 values($1,$2,$3,$4,3,'start_execution','{}','pending',1)",
+            )
+            .bind(id)
+            .bind(history.seed.machine_id)
+            .bind(conversation)
+            .bind(execution)
+            .execute(pool)
+            .await
+            .unwrap();
+            id
+        }
+        fn accurate(
+            id: Uuid,
+            machine: Uuid,
+            conversation: Option<Uuid>,
+        ) -> crate::outbox::CommandRow {
+            crate::outbox::CommandRow {
+                id,
+                machine_id: machine,
+                conversation_id: conversation,
+                execution_id: None,
+                execution_generation: None,
+                kind: "start_execution".to_owned(),
+                payload: json!({}),
+                dispatch_attempt: 1,
+            }
+        }
+
+        // Разговор A в строке, исполнение разговора B: адресовать некому, захват
+        // запрещён и метки на строке не остаётся.
+        let mismatched = pending_start(&pool, &history, Some(chat_a), exec_b).await;
+        assert!(
+            crate::outbox::claim_for_send(
+                &pool,
+                &accurate(mismatched, history.seed.machine_id, Some(chat_a)),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        let claimed_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("select dispatch_claimed_at from commands where id=$1")
+                .bind(mismatched)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(claimed_at.is_none());
+
+        // Тот же разговор в строке и в исполнении — обычный захват.
+        let legit = pending_start(&pool, &history, Some(chat_b), exec_b).await;
+        assert!(
+            crate::outbox::claim_for_send(
+                &pool,
+                &accurate(legit, history.seed.machine_id, Some(chat_b)),
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+
+        // Легальная устаревшая форма без разговора в строке команду не теряет:
+        // владельца называет только исполнение, и оно согласовано.
+        let nullable = pending_start(&pool, &history, None, exec_b).await;
+        assert!(
+            crate::outbox::claim_for_send(
+                &pool,
+                &accurate(nullable, history.seed.machine_id, None)
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn migration_checks_reject_bad_binding_shapes() {
         let pool = crate::testkit::db().await;
         let history = seed_history(&pool).await;
