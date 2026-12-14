@@ -328,6 +328,8 @@ export class FakeHubApi {
 	secretAnswerLimit = false;
 	readonly deleted = new Set<string>();
 	readonly drafts = new Map<string, DraftRecord>();
+	/** Забор пустого поля как `conversations.composer_draft_empty_revision`: живёт и без строки черновика. */
+	readonly emptyFences = new Map<string, number>();
 	/** Проверенные проекции подсказки по ключу «разговор:блок». */
 	readonly inlineSuggestions = new Map<string, InlineSuggestionView>();
 	readonly inlineSuggestionReads: { conversation: string; block: string; revision: number }[] = [];
@@ -1404,6 +1406,11 @@ export class FakeHubApi {
 		return this.drafts.get(id) ?? { text: '', attachment_ids: [], revision: 0, updated_at: null };
 	}
 
+	/** Номер последней успешной очистки, даже если строки черновика уже нет. */
+	emptyFence(id: string): number {
+		return this.emptyFences.get(id) ?? 0;
+	}
+
 	putDraft(
 		id: string,
 		body: { text: string; attachment_ids?: string[]; device_id?: string | null; base_revision?: number }
@@ -1418,6 +1425,7 @@ export class FakeHubApi {
 		const revision = ++this.draftRevision;
 		if (empty) {
 			this.drafts.delete(id);
+			this.emptyFences.set(id, revision);
 			const record: DraftRecord = { text: '', attachment_ids: [], revision, updated_at: null };
 			this.hub.append(`conversation:${id}`, {
 				kind: 'draft_changed',
@@ -1497,18 +1505,17 @@ export class FakeHubApi {
 		if (!same || live.binding !== body.binding || live.empty_revision !== body.empty_revision) {
 			throw new FakeInlineSuggestionError(409, 'invalid_state');
 		}
-		const current = this.draft(conversation);
-		if (current.revision !== body.empty_revision) {
-			throw new FakeInlineSuggestionError(409, 'invalid_state');
-		}
-		if (current.text !== '' || (current.attachment_ids ?? []).length > 0) {
+		const current = this.drafts.get(conversation);
+		if (current) throw new FakeInlineSuggestionError(409, 'invalid_state');
+		// Забор пустого поля — отдельный номер последней очистки, не ревизия GET.
+		if (body.empty_revision !== this.emptyFence(conversation)) {
 			throw new FakeInlineSuggestionError(409, 'invalid_state');
 		}
 		const record = this.putDraft(conversation, {
 			text: view.suggestion.text,
 			attachment_ids: [],
 			device_id: body.device_id ?? null,
-			base_revision: body.empty_revision
+			base_revision: 0
 		});
 		const reply: InlineSuggestionInserted = {
 			draft_revision: record.revision,

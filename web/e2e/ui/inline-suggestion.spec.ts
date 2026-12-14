@@ -8,7 +8,7 @@ import { expect, resizeViewport, test } from './fixtures';
 test.use({ reducedMotion: 'reduce' });
 
 const SHOTS = process.env.PW_216_SHOTS === '1';
-const SHOT_DIR = resolve(import.meta.dirname, '../../../.superpowers/screenshots/task216');
+const SHOT_DIR = resolve(import.meta.dirname, '../../../.superpowers/screenshots/task216-final');
 
 async function shot(page: Page, name: string): Promise<void> {
   if (!SHOTS) return;
@@ -27,6 +27,7 @@ interface Boot {
   input: string;
   command: string;
   draftRevision: number;
+  emptyFence: number;
 }
 
 function markerView(
@@ -121,7 +122,10 @@ async function bootChat(page: Page, opts: { history?: string; harness?: 'pi' | '
       rev: 1,
     },
   });
+  const seeded = api.putDraft(id, { text: 'Черновик', attachment_ids: [], device_id: 'seed', base_revision: 0 });
+  api.putDraft(id, { text: '', attachment_ids: [], device_id: 'seed', base_revision: seeded.revision });
   const draft = api.draft(id);
+  const emptyFence = api.emptyFence(id);
   if (opts.history) {
     const block = api.id();
     const historyCommand = api.id();
@@ -133,33 +137,37 @@ async function bootChat(page: Page, opts: { history?: string; harness?: 'pi' | '
       input_command_id: historyCommand,
       input_id: historyInput,
       consent_revision: 5,
-    }, draft.revision));
+    }, emptyFence));
   }
   await installChatRoutes(page, hub, api, OWNER);
-  return { hub, api, id, execution, input, command, draftRevision: draft.revision };
+  return { hub, api, id, execution, input, command, draftRevision: draft.revision, emptyFence };
 }
 
 function liveEvents(
   boot: Boot,
   text: string,
   blockId: string,
+  turn: { execution?: string; input?: string; command?: string; seq?: string } = {},
 ): void {
   const scope = `conversation:${boot.id}`;
+  const execution = turn.execution ?? boot.execution;
+  const input = turn.input ?? boot.input;
+  const command = turn.command ?? boot.command;
   boot.api.setInlineSuggestion(boot.id, markerView(blockId, text, {
-    execution_id: boot.execution,
-    input_command_id: boot.command,
-    input_id: boot.input,
+    execution_id: execution,
+    input_command_id: command,
+    input_id: input,
     consent_revision: 5,
-  }, boot.draftRevision));
+  }, boot.api.emptyFence(boot.id)));
   boot.api.hub.append(scope, {
     kind: 'block_started',
     conversation_id: boot.id,
-    execution_id: boot.execution,
+    execution_id: execution,
     payload: {
       block_id: blockId,
       rev: 0,
       kind: 'text',
-      input_command_id: boot.command,
+      input_command_id: command,
       parent_block_id: null,
       agent: 'main',
       model: 'mock/m',
@@ -172,14 +180,14 @@ function liveEvents(
   boot.api.hub.append(scope, {
     kind: 'block_final',
     conversation_id: boot.id,
-    execution_id: boot.execution,
+    execution_id: execution,
     payload: { block_id: blockId, rev: 1, text, checksum: 'c', text_omitted: false, summary: null },
   });
   boot.api.hub.append(scope, {
     kind: 'run_finished',
     conversation_id: boot.id,
-    execution_id: boot.execution,
-    payload: { input_id: boot.input, input_command_id: boot.command },
+    execution_id: execution,
+    payload: { input_id: input, input_command_id: command },
   });
   boot.api.hub.append(scope, {
     kind: 'derived_changed',
@@ -196,11 +204,11 @@ function liveEvents(
     },
   });
   boot.api.blocks.set(blockId, { text, rev: 1, state: 'final' });
-  boot.api.histories.set(boot.id, [...(boot.api.histories.get(boot.id) ?? []), historyBlock(blockId, text, boot.command, '2')]);
+  boot.api.histories.set(boot.id, [...(boot.api.histories.get(boot.id) ?? []), historyBlock(blockId, text, command, turn.seq ?? '2')]);
   boot.api.hub.flush();
 }
 
-const PHRASE = 'Проверить CRLF, эмодзи 🚀 и очень длинную фразу, чтобы хвост не прятался за краем панели поля ввода';
+const PHRASE = 'Проверить CRLF, эмодзи 🚀 и очень длинную фразу, чтобы хвост не прятался за краем панели поля ввода, а полный текст оставался доступным для чтения и прокрутки на узком телефоне без потери смысла и без скрытых знаков';
 const LIVE_TEXT = `Готово.\n\n⟦next: ${PHRASE}⟧`;
 
 test('телефон: целая фраза видна и подставляется одним настоящим касанием на 360/384/412', async ({ page }, testInfo) => {
@@ -216,6 +224,11 @@ test('телефон: целая фраза видна и подставляет
   const offer = page.locator('[data-next-offer]');
   await expect(offer, 'живое предложение после свежего хода').toBeVisible({ timeout: 15_000 });
   await expect(offer.locator('[data-next-offer-text]')).toHaveText(PHRASE);
+  // Забор пустого поля — номер очистки, а не ревизия обычного GET.
+  expect(boot.emptyFence).toBeGreaterThan(0);
+  expect(boot.draftRevision).toBe(0);
+  // Пустая капсула остаётся однострочной: предложение стоит отдельно над ней.
+  await expect(page.locator('.composer[data-compact-phone]')).toHaveCount(1);
   // Историческая подпись того же экрана не дублирует живую фразу.
   await expect(page.locator('[data-next-suggestion]')).toHaveCount(1);
 
@@ -225,8 +238,14 @@ test('телефон: целая фраза видна и подставляет
     await expect(accept).toBeVisible();
     const box = await accept.boundingBox();
     expect(box?.height ?? 0, `высота кнопки при ${width}`).toBeGreaterThanOrEqual(44);
-    const clipped = await offer.locator('[data-next-offer-text]').evaluate((node) => node.scrollHeight > node.clientHeight + 1);
-    expect(clipped, `фраза не обрезана при ${width}`).toBe(false);
+    const text = await offer.locator('[data-next-offer-text]').evaluate((node) => ({
+      scroll: node.scrollHeight,
+      client: node.clientHeight,
+      overflow: getComputedStyle(node).overflowY
+    }));
+    if (text.scroll > text.client + 1) {
+      expect(['auto', 'scroll'], `длинная фраза прокручивается при ${width}`).toContain(text.overflow);
+    }
     if (width === 412) await shot(page, 'phone-412-offer.png');
   }
 
@@ -236,8 +255,55 @@ test('телефон: целая фраза видна и подставляет
   expect(boot.api.inlineInsertCalls).toHaveLength(1);
   const call = boot.api.inlineInsertCalls[0]!;
   expect(call.body).not.toHaveProperty('text');
+  expect(call.body.empty_revision).toBe(boot.emptyFence);
   expect(JSON.stringify(call.body)).not.toContain(PHRASE);
   expect(call.key).not.toBe('');
+});
+
+test('реальная отправка очищает поле с забором ≠ GET, следующий ход снова даёт подсказку', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'phone', 'сценарий с отправкой проверяется на телефоне');
+  const boot = await bootChat(page);
+  await page.goto(`/c/${boot.id}`);
+  const field = page.getByRole('textbox', { name: 'Сообщение' });
+  await expect(field).toBeVisible({ timeout: 15_000 });
+
+  // Обычная отправка: черновик сначала синхронизируется своим устройством,
+  // затем очищается им же; забор уходит вперёд, а GET пустого поля даёт ревизию 0.
+  await field.fill('Задача');
+  await field.blur();
+  await expect.poll(() => boot.api.draft(boot.id).text).toBe('Задача');
+  await page.locator('.composer button.send').click();
+  await expect(field).toHaveValue('');
+  await expect.poll(() => boot.api.emptyFence(boot.id)).toBeGreaterThan(boot.emptyFence);
+  expect(boot.api.draft(boot.id).revision).toBe(0);
+
+  liveEvents(boot, LIVE_TEXT, boot.api.id(), { seq: '2' });
+  const offer = page.locator('[data-next-offer]');
+  await expect(offer).toBeVisible({ timeout: 15_000 });
+  await offer.locator('[data-next-suggestion-accept]').click();
+  await expect(field).toHaveValue(PHRASE);
+  const afterFirst = boot.api.emptyFence(boot.id);
+
+  // Принятую фразу отправляем: следующий ход снова начинается с чистого поля.
+  await page.locator('.composer button.send').click();
+  await expect(field).toHaveValue('');
+  await expect.poll(() => boot.api.emptyFence(boot.id)).toBeGreaterThan(afterFirst);
+
+  const second = 'Второй ответ.\n\n⟦next: Вторая фраза после отправки.⟧';
+  liveEvents(boot, second, boot.api.id(), {
+    execution: boot.api.id(),
+    input: boot.api.id(),
+    command: boot.api.id(),
+    seq: '3'
+  });
+  await expect(offer).toBeVisible({ timeout: 15_000 });
+  await expect(offer.locator('[data-next-offer-text]')).toHaveText('Вторая фраза после отправки.');
+  await offer.locator('[data-next-suggestion-accept]').click();
+  await expect(field).toHaveValue('Вторая фраза после отправки.');
+  expect(boot.api.inlineInsertCalls).toHaveLength(2);
+  expect(boot.api.inlineInsertCalls[0]!.body.empty_revision).toBeLessThan(
+    boot.api.inlineInsertCalls[1]!.body.empty_revision
+  );
 });
 
 test('Firefox: Tab подставляет, уход и возврат не воскрешают старое предложение', async ({ page }, testInfo) => {
@@ -298,7 +364,7 @@ test('DIL и обычная проза: карточка остаётся, ме�
     input_command_id: boot.command,
     input_id: boot.input,
     consent_revision: 5,
-  }, boot.draftRevision));
+  }, boot.emptyFence));
   const plain = boot.api.id();
   boot.api.histories.set(boot.id, [
     ...(boot.api.histories.get(boot.id) ?? []),

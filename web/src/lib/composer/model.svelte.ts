@@ -93,6 +93,8 @@ export class ComposerModel {
   draftApplied = $state(0);
   /** Номер изменения состояния синхронизации: реактивно будит проверки готовности поля. */
   draftEpoch = $state(0);
+  /** Поколение содержимого поля: растёт на каждой локальной или чужой правке, но не на записи без изменений. */
+  draftMutation = $state(0);
   #draft: DraftSync | null = null;
   #attachmentsInFlight = 0;
   #draftAttachmentIds: string[] = [];
@@ -160,6 +162,7 @@ export class ComposerModel {
     if (!this.#draft) return;
     const attachments = await this.#draft.start(server);
     this.draftEpoch += 1;
+    this.draftMutation += 1;
     if (attachments.length > 0) {
       this.deps.uploads.restore(this.deps.conversationId, attachments);
       this.deps.drafts.set(this.deps.conversationId, { attachments: [] });
@@ -169,6 +172,7 @@ export class ComposerModel {
   typed(): void {
     this.dilGeneration += 1;
     this.draftEpoch += 1;
+    this.draftMutation += 1;
     this.#draft?.typed();
   }
 
@@ -208,14 +212,18 @@ export class ComposerModel {
   }
 
   remoteDraft(record: DraftRecord | null): void {
+    const before = this.#draft?.revision ?? null;
     this.#draft?.remote(record);
     this.draftEpoch += 1;
+    if ((this.#draft?.revision ?? null) !== before) this.draftMutation += 1;
   }
 
   /** Снимок: пустой черновик очищает поле, если владелец ничего не набрал после синхронизации. */
   snapshotDraft(record: DraftRecord | null): void {
+    const before = this.#draft?.revision ?? null;
     this.#draft?.snapshot(record);
     this.draftEpoch += 1;
+    if ((this.#draft?.revision ?? null) !== before) this.draftMutation += 1;
   }
 
   flushDraft(): Promise<void> {
@@ -247,9 +255,19 @@ export class ComposerModel {
    * Подстановка подсказки вернулась с хаба: обновляет базу черновика и только
    * при неизменённом поле ставит саму фразу, не затирая новых правок владельца.
    */
-  adoptInserted(text: string, revision: number, applied: boolean): void {
-    this.#draft?.adoptInserted(text, revision, applied);
+  adoptInserted(text: string, revision: number, applied: boolean): boolean {
+    const adopted = this.#draft?.adoptInserted(text, revision, applied) ?? false;
     this.draftEpoch += 1;
+    if (adopted) this.draftMutation += 1;
+    return adopted;
+  }
+
+  /** Авторитетная сверка после неопределённого исхода: только состояние сервера, без вывода об успехе. */
+  reconcileDraft(record: DraftRecord | null): boolean {
+    const applied = this.#draft?.reconcile(record) ?? false;
+    this.draftEpoch += 1;
+    if (applied) this.draftMutation += 1;
+    return applied;
   }
 
   leaveDraft(): Promise<void> {

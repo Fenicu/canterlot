@@ -259,21 +259,27 @@
   /**
    * Живое предложение следующего сообщения. Оно есть только у текущего хода,
    * в пустом синхронизированном поле без вложений, диктовки и IME; черновик всегда важнее.
+   * `insert.empty_revision` — непрозрачный забор хаба, а не ревизия обычного GET.
    */
+  let boundOffer = $state<{ token: number; revision: number; mutation: number } | null>(null);
+  function offerConditions(live: InlineLive): boolean {
+    const projection = chat.inlineProjections.get(live.blockId);
+    if (!projection || projection.rev !== live.blockRevision || projection.text !== live.text) return false;
+    const harness = (chat.detail?.harness as { id?: string } | undefined)?.id;
+    if (!isInlineHarness(harness)) return false;
+    if (model.text !== '' || composing || dictation || dictationView || editorFile) return false;
+    if (hasAttachments || uploadsPending) return false;
+    if (model.sending) return false;
+    if (!chat.inlineEligible) return false;
+    if (model.draftRevision === null || !model.draftIdle) return false;
+    return true;
+  }
   const liveOffer = $derived.by<InlineLive | null>(() => {
     const live = chat.inlineLive;
-    if (!live) return null;
-    const projection = chat.inlineProjections.get(live.blockId);
-    if (!projection || projection.rev !== live.blockRevision || projection.text !== live.text) return null;
-    const harness = (chat.detail?.harness as { id?: string } | undefined)?.id;
-    if (!isInlineHarness(harness)) return null;
-    if (model.text !== '' || composing || dictation || dictationView || editorFile) return null;
-    if (hasAttachments || uploadsPending) return null;
-    if (model.sending) return null;
-    if (!chat.inlineEligible) return null;
-    const revision = model.draftRevision;
-    if (revision === null || revision !== live.insert.empty_revision) return null;
-    if (!model.draftIdle) return null;
+    const bound = boundOffer;
+    if (!live || !bound || bound.token !== live.token) return null;
+    if (!offerConditions(live)) return null;
+    if (bound.revision !== model.draftRevision || bound.mutation !== model.draftMutation) return null;
     return live;
   });
   // Ход идёт: отправка ставит сообщение в очередь, а рядом появляется «Влить в ход».
@@ -321,10 +327,14 @@
   let acceptingOffer = $state(false);
   let offerNotice = $state('');
   let pendingOffer = $state<{
+    key: string;
     offer: InlineLive;
     generation: number;
+    mutation: number;
     settled: boolean;
   } | null>(null);
+  /** Очередь подстановок: старая сверка после ответа не трогает новое нажатие. */
+  let acceptGeneration = 0;
   // Покой возможен только в телефонной раскладке (`pane.mode`), не по одному сенсорному указателю:
   // большой сенсорный стол остаётся развёрнутым, как раньше. Тот же textarea и модель не перемонтируются —
   // компактность меняет только атрибут секции, а видимость строк переключает CSS.
@@ -337,7 +347,7 @@
       composing,
       dictating: !!dictationView || !!dictation,
       hasAttachments,
-      suggestion: !!suggestion || !!liveOffer,
+      suggestion: !!suggestion,
       slashOpen,
       snippetsOpen,
       laterOpen: later,
@@ -366,6 +376,41 @@
     shownSuggestion = text && el ? capToField(el, text) : text;
   });
 
+  // Живое предложение привязывается к ревизии и поколению содержимого поля.
+  // Правка, IME, вложение, чужая очистка или возврат A→B→A снимают его насовсем.
+  $effect(() => {
+    const live = chat.inlineLive;
+    void model.draftRevision;
+    void model.draftMutation;
+    if (!live) {
+      boundOffer = null;
+      return;
+    }
+    const ready = offerConditions(live);
+    if (!ready) {
+      const bound = boundOffer;
+      if (
+        bound &&
+        bound.token === live.token &&
+        (bound.revision !== model.draftRevision || bound.mutation !== model.draftMutation)
+      ) {
+        chat.dismissInlineLive?.();
+        boundOffer = null;
+      }
+      return;
+    }
+    if (!boundOffer || boundOffer.token !== live.token) {
+      boundOffer = {
+        token: live.token,
+        revision: model.draftRevision!,
+        mutation: model.draftMutation
+      };
+    } else if (boundOffer.revision !== model.draftRevision || boundOffer.mutation !== model.draftMutation) {
+      chat.dismissInlineLive?.();
+      boundOffer = null;
+    }
+  });
+
   // Композер сам сообщает ленте, что показывает фразу: историческая подпись тогда
   // не дублирует её рядом. Снимается вместе с предложением и при уходе экрана.
   $effect(() => {
@@ -377,16 +422,17 @@
   });
 
   // Эхо собственной подстановки может прийти раньше ответа POST: тогда успех
-  // фиксируется по обычному событию черновика, без второго POST и без потери ввода.
+  // фиксируется по событию черновика своего устройства, без второго POST и без потери ввода.
   $effect(() => {
     const record = chat.draft;
     void chat.draftSerial;
     const pending = pendingOffer;
     if (!pending || pending.settled || !record) return;
+    if (record.device_id !== runtime.deviceId) return;
     if (record.revision <= pending.offer.insert.empty_revision) return;
     if (record.text !== pending.offer.text) return;
     if ((record.attachment_ids ?? []).length > 0) return;
-    finishAccepted(pending.offer, record.revision, pending.generation);
+    finishAccepted(pending.key, pending.offer, record.revision, pending.mutation);
   });
 
   // Приглашение покоя на узком окне обрезается только с многоточием на границе знака:
@@ -600,16 +646,36 @@
   }
 
   /** Успех POST или его WS-эха: база черновика сдвигается, новые правки не затираются. */
-  function finishAccepted(offer: InlineLive, revision: number, generation: number): void {
+  function finishAccepted(
+    key: string,
+    offer: InlineLive,
+    revision: number,
+    mutation: number
+  ): void {
     const pending = pendingOffer;
-    if (!pending || pending.settled || pending.offer.insert.binding !== offer.insert.binding) return;
+    if (!pending || pending.key !== key || pending.settled) return;
     pendingOffer = { ...pending, settled: true };
-    const applied = model.dilGeneration === generation && model.text === '';
-    model.adoptInserted(offer.text, revision, applied);
+    const applied = model.draftMutation === mutation && model.text === '';
+    const adopted = model.adoptInserted(offer.text, revision, applied);
     chat.noteInsertFinished();
     chat.dismissInlineLive();
     acceptingOffer = false;
-    pendingOffer = null;
+    if (pendingOffer?.key === key) pendingOffer = null;
+    // Более новая чужая ревизия не даёт применить старую вставку: сверяемся, не угадываем.
+    if (!adopted) void reconcileAccepted(key);
+  }
+
+  /** Авторитетная сверка после успешного, но устаревшего ответа; новое нажатие её отменяет. */
+  async function reconcileAccepted(key: string): Promise<void> {
+    const mine = acceptGeneration;
+    try {
+      const fresh = (await getConversationDraft(chat.id)).data;
+      if (acceptGeneration !== mine) return;
+      model.reconcileDraft(fresh);
+    } catch {
+      // Без связи остаётся уже принятое локальное состояние.
+    }
+    if (pendingOffer?.key === key) pendingOffer = null;
   }
 
   /**
@@ -619,60 +685,59 @@
   async function acceptLiveOffer(): Promise<void> {
     const offer = liveOffer ?? pendingOffer?.offer ?? null;
     if (!offer || acceptingOffer) return;
-    const generation = model.dilGeneration;
+    const mutation = model.draftMutation;
+    const generation = ++acceptGeneration;
     acceptingOffer = true;
     offerNotice = '';
-    pendingOffer = { offer, generation, settled: false };
+    const pending = {
+      key: crypto.randomUUID(),
+      offer,
+      generation,
+      mutation,
+      settled: false
+    };
+    pendingOffer = pending;
+    const { key } = pending;
     chat.noteInsertStarted();
-    const key = crypto.randomUUID();
     const body = insertBody(offer.insert, runtime.deviceId);
     try {
-      const response = await insertInlineSuggestion(chat.id, body, key);
-      if (!pendingOffer || pendingOffer.settled) return;
+      const response = await insertInlineSuggestion(chat.id, body, crypto.randomUUID());
+      const pending = pendingOffer;
+      if (!pending || pending.key !== key || pending.settled) return;
       const revision = validateInserted(body, response.data);
       if (revision === null) throw new Error("invalid_insert_reply");
-      finishAccepted(offer, revision, generation);
+      finishAccepted(key, offer, revision, mutation);
     } catch (err) {
-      await failAccept(offer, generation, err);
+      await failAccept(key, offer, mutation, generation, err);
     }
   }
 
-  async function failAccept(offer: InlineLive, generation: number, err: unknown): Promise<void> {
+  async function failAccept(
+    key: string,
+    offer: InlineLive,
+    mutation: number,
+    generation: number,
+    err: unknown
+  ): Promise<void> {
     const pending = pendingOffer;
-    if (!pending || pending.settled) {
-      acceptingOffer = false;
-      chat.noteInsertFinished();
-      pendingOffer = null;
-      return;
-    }
+    if (!pending || pending.key !== key || pending.settled) return;
     pendingOffer = { ...pending, settled: true };
     acceptingOffer = false;
     chat.noteInsertFinished();
     chat.dismissInlineLive();
-    let reconciled = false;
     try {
       const fresh = (await getConversationDraft(chat.id)).data;
-      const hit =
-        fresh.revision > offer.insert.empty_revision &&
-        fresh.text === offer.text &&
-        (fresh.attachment_ids ?? []).length === 0;
-      if (hit) {
-        const applied = model.dilGeneration === generation && model.text === '';
-        model.adoptInserted(offer.text, fresh.revision, applied);
-        reconciled = true;
-      } else {
-        model.snapshotDraft(fresh);
-      }
+      if (acceptGeneration !== generation) return;
+      // Никакого вывода «это наш успех» из совпадения текста: только авторитетная сверка.
+      model.reconcileDraft(fresh);
     } catch {
       // Без связи локальный черновик остаётся как есть; повтор запускает только владелец.
     }
-    pendingOffer = null;
-    if (!reconciled) {
-      offerNotice =
-        err instanceof ApiError && err.status === 409
-          ? 'Предложение устарело: черновик уже изменился'
-          : 'Не удалось подставить подсказку: проверьте черновик';
-    }
+    if (pendingOffer?.key === key) pendingOffer = null;
+    offerNotice =
+      err instanceof ApiError && err.status === 409
+        ? 'Предложение устарело: черновик уже изменился'
+        : 'Не удалось подставить подсказку: проверьте черновик';
   }
 
   function pickSlash(item: SlashItem) {
@@ -1304,6 +1369,10 @@
   .next-offer-caption { margin: 0; color: var(--muted); font-size: var(--fs-sm); }
   .next-offer-text {
     margin: 0;
+    max-height: min(24dvh, calc(var(--s15) * 2));
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     color: var(--text);
     font-size: var(--fs-body);
     white-space: pre-wrap;

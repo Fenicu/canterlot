@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import { ComposerModel } from '#lib/composer/model.svelte.js';
+import { ApiError } from '#lib/api/http.js';
 import type { DraftRecord } from '#lib/drafts/sync.js';
 import type { ChatStore, InlineLive } from '#lib/stores/chat.svelte.js';
 
@@ -60,7 +62,7 @@ function liveOffer(): InlineLive {
     blockRevision: 1,
     text: TEXT,
     source,
-    insert: { binding: 'a'.repeat(64), empty_revision: 0, source }
+    insert: { binding: 'a'.repeat(64), empty_revision: 7, source }
   };
 }
 
@@ -107,6 +109,9 @@ class LiveChat {
   snapshot(draft: DraftRecord | null): void {
     this.draft = draft;
     this.draftSerial += 1;
+    if (draft?.device_id && draft.device_id !== 'device-1' && this.inlineLive) {
+      this.dismissInlineLive();
+    }
   }
 
   dismissInlineLive(): void {
@@ -173,7 +178,7 @@ describe('composer/inline offer', () => {
 
     mocks.insert.mockResolvedValue({
       data: {
-        draft_revision: 1,
+        draft_revision: 8,
         draft_updated_at: null,
         binding: 'a'.repeat(64),
         source: liveOffer().source
@@ -200,13 +205,13 @@ describe('composer/inline offer', () => {
     flushSync();
 
     // Эхо своего устройства приходит раньше ответа POST: текст встаёт один раз.
-    chat.snapshot({ text: TEXT, attachment_ids: [], revision: 1, device_id: 'device-1' });
+    chat.snapshot({ text: TEXT, attachment_ids: [], revision: 8, device_id: 'device-1' });
     flushSync();
     await vi.waitFor(() => expect(field(target).value).toBe(TEXT));
 
     reply?.({
       data: {
-        draft_revision: 1,
+        draft_revision: 8,
         draft_updated_at: null,
         binding: 'a'.repeat(64),
         source: liveOffer().source
@@ -233,7 +238,7 @@ describe('composer/inline offer', () => {
 
     reply?.({
       data: {
-        draft_revision: 1,
+        draft_revision: 8,
         draft_updated_at: null,
         binding: 'a'.repeat(64),
         source: liveOffer().source
@@ -242,7 +247,7 @@ describe('composer/inline offer', () => {
     await vi.waitFor(() => expect(field(target).value).toBe('своя правка'));
     expect(mocks.drafts.set).toHaveBeenLastCalledWith(
       'conv-1',
-      expect.objectContaining({ text: 'своя правка', baseRevision: 1, unsynced: true })
+      expect.objectContaining({ text: 'своя правка', baseRevision: 8, unsynced: true })
     );
     expect(mocks.insert).toHaveBeenCalledOnce();
   });
@@ -253,10 +258,70 @@ describe('composer/inline offer', () => {
     chat.inlineLive = liveOffer();
     flushSync();
     await vi.waitFor(() => expect(accept(target)).not.toBeNull());
-    chat.snapshot({ text: 'с другого устройства', attachment_ids: [], revision: 1, device_id: 'device-2' });
+    chat.snapshot({ text: 'с другого устройства', attachment_ids: [], revision: 8, device_id: 'device-2' });
     chat.dismissInlineLive();
     flushSync();
     expect(target.querySelector('[data-next-offer]')).toBeNull();
     expect(mocks.insert).not.toHaveBeenCalled();
+  });
+
+  it('does_not_apply_a_stale_success_over_a_newer_remote_edit', async () => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    chat.inlineLive = liveOffer();
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+
+    let reply: ((value: unknown) => void) | undefined;
+    mocks.insert.mockReturnValue(new Promise((resolve) => { reply = resolve; }));
+    mocks.getDraft.mockResolvedValue({
+      data: { text: 'новее с другого', attachment_ids: [], revision: 9, device_id: 'device-2' }
+    });
+    accept(target).click();
+    flushSync();
+    // Чужая правка приходит раньше ответа POST и уже новее вставки.
+    chat.snapshot({ text: 'новее с другого', attachment_ids: [], revision: 9, device_id: 'device-2' });
+    flushSync();
+    await vi.waitFor(() => expect(field(target).value).toBe('новее с другого'));
+
+    reply?.({
+      data: {
+        draft_revision: 8,
+        draft_updated_at: null,
+        binding: 'a'.repeat(64),
+        source: liveOffer().source
+      }
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(field(target).value).toBe('новее с другого');
+    expect(mocks.insert).toHaveBeenCalledOnce();
+  });
+
+  it('does_not_call_an_equal_text_from_another_device_our_success', async () => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    chat.inlineLive = liveOffer();
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+    const adopted = vi.spyOn(ComposerModel.prototype, 'adoptInserted');
+    mocks.insert.mockRejectedValue(
+      new ApiError(
+        409,
+        'invalid_state',
+        'invalid_state',
+        'browser',
+        'never',
+        '00000000-0000-4000-8000-0000000000c1'
+      )
+    );
+    mocks.getDraft.mockResolvedValue({
+      data: { text: TEXT, attachment_ids: [], revision: 9, device_id: 'device-2' }
+    });
+    accept(target).click();
+    // Текст другой установки — авторитетное состояние, а не наш успех.
+    await vi.waitFor(() => expect(field(target).value).toBe(TEXT));
+    expect(adopted).not.toHaveBeenCalled();
+    expect(mocks.insert).toHaveBeenCalledOnce();
   });
 });

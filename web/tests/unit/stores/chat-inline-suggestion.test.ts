@@ -70,6 +70,7 @@ function chatOf(api: Partial<ChatApi> = {}): ChatStore {
     },
     clock: { now: () => 0 },
     probe: {},
+    deviceId: 'device-a',
   });
 }
 
@@ -245,6 +246,26 @@ describe('подсказка в основном ответе', () => {
     expect(inlineSuggestion).toHaveBeenCalled();
   });
 
+  it('не кеширует пустой ответ, пока фаза ещё генерирует, и спрашивает на готовности', async () => {
+    let calls = 0;
+    const inlineSuggestion = vi.fn(async () => {
+      calls += 1;
+      return view(calls === 1 ? null : insert());
+    });
+    const chat = chatOf({ inlineSuggestion });
+    chat.markInlineVisible(true);
+    snapshot(chat, { detail: detail('idle'), queue: snapshotQueue });
+    apply(chat, ev('phase_changed', { phase: 'generating' }, '2'));
+    apply(chat, startBlock('3'), finalBlock(TEXT, '4'), runFinished('5'), idle('6'));
+    // Ранний ответ и простоя недостаточно: хаб ещё генерирует.
+    await vi.waitFor(() => expect(calls).toBe(1));
+    expect(chat.inlineLive).toBeNull();
+    // Фаза стала готовой: новая живая проверка, а не старый пустой кеш.
+    apply(chat, ev('phase_changed', { phase: 'awaiting_input' }, '7'));
+    await vi.waitFor(() => expect(chat.inlineLive).not.toBeNull());
+    expect(calls).toBe(2);
+  });
+
   it('снимок показывает только историю и не воскрешает живое предложение', async () => {
     const inlineSuggestion = vi.fn(async () => view(insert()));
     const chat = chatOf({ inlineSuggestion });
@@ -296,6 +317,20 @@ describe('подсказка в основном ответе', () => {
     expect(chat.inlineLive).toBeNull();
     // Возврат очереди не оживляет старую привязку.
     apply(chat, ev('queue_state_changed', { pause_reasons: [], hold_reasons: [], run_slot: 'free' }, '7'));
+    expect(chat.inlineLive).toBeNull();
+  });
+
+  it('отличает своё эхо подстановки от чужого текста с той же фразой', async () => {
+    const inlineSuggestion = vi.fn(async () => view(insert()));
+    const chat = chatOf({ inlineSuggestion });
+    chat.markInlineVisible(true);
+    snapshot(chat, { detail: detail('idle'), queue: snapshotQueue });
+    apply(chat, startBlock(), finalBlock(), runFinished(), idle());
+    await vi.waitFor(() => expect(chat.inlineLive).not.toBeNull());
+    chat.noteInsertStarted();
+    apply(chat, ev('draft_changed', { conversation_id: CONV, revision: 2, text: 'Проверить 日本語 и 🚀.', attachment_ids: [], device_id: 'device-a' }, '6'));
+    expect(chat.inlineLive).not.toBeNull();
+    apply(chat, ev('draft_changed', { conversation_id: CONV, revision: 3, text: 'Проверить 日本語 и 🚀.', attachment_ids: [], device_id: 'device-b' }, '7'));
     expect(chat.inlineLive).toBeNull();
   });
 

@@ -182,6 +182,7 @@ async function createChatSession(id: string): Promise<ChatStore> {
     ops: runtime.journal,
     drafts: runtime.drafts,
     connection: runtime.connection,
+    deviceId: runtime.deviceId,
     suggestionConsent: {
       current: (harness) => runtime.list?.suggestionConsent?.[harness] ?? null,
       onChange: (fn) => runtime.list?.onSuggestionConsent?.(fn) ?? (() => undefined),

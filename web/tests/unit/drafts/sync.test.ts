@@ -452,4 +452,45 @@ describe("drafts/sync", () => {
     await h.advance(500);
     expect(h.puts).toEqual([{ text: "своя правка", attachments: [], base: 3 }]);
   });
+
+  it("rejects_an_insert_older_than_a_newer_remote_text", async () => {
+    const h = harness();
+    await h.sync.start({ text: "", revision: 0 });
+    h.sync.remote({ text: "новее с другого", revision: 9, device_id: "device-b" });
+    expect(h.text()).toBe("новее с другого");
+    expect(h.sync.adoptInserted("старая фраза", 8, true)).toBe(false);
+    expect(h.text()).toBe("новее с другого");
+    expect(h.sync.revision).toBe(9);
+  });
+
+  it("rejects_an_insert_after_a_newer_remote_empty_clear", async () => {
+    const h = harness();
+    await h.sync.start({ text: "", revision: 0 });
+    h.sync.remote({ text: "", revision: 9, device_id: "device-b" });
+    expect(h.text()).toBe("");
+    expect(h.sync.adoptInserted("старая фраза", 8, true)).toBe(false);
+    expect(h.text()).toBe("");
+    expect(h.sync.revision).toBe(9);
+  });
+
+  it("does_not_discard_a_pending_newer_remote_revision_for_an_older_insert", async () => {
+    const h = harness({ online: false });
+    await h.sync.start({ text: "", revision: 0 });
+    h.setText("печатаю");
+    h.sync.typed();
+    h.sync.remote({ text: "чужое новее", revision: 9, device_id: "device-b" });
+    expect(h.sync.adoptInserted("старая фраза", 8, true)).toBe(false);
+    expect(h.text()).toBe("печатаю");
+    await h.advance(2_000);
+    expect(h.text()).toBe("чужое новее");
+    expect(h.sync.revision).toBe(9);
+  });
+
+  it("reconciles_an_authoritative_same_device_empty_clear_without_inferring_success", async () => {
+    const h = harness();
+    await h.sync.start({ text: "", revision: 0 });
+    expect(h.sync.reconcile({ text: "", revision: 9, device_id: "device-a" })).toBe(true);
+    expect(h.text()).toBe("");
+    expect(h.sync.revision).toBe(9);
+  });
 });

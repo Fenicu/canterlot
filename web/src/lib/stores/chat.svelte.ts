@@ -713,6 +713,8 @@ export class ChatStore {
       probe: unknown;
       /** События согласия владельца приходят в область списка, не разговора. */
       suggestionConsent?: SuggestionConsentBus;
+      /** Идентификатор установки: своё эхо подстановки не считается чужой правкой. */
+      deviceId?: string;
     },
   ) {
     this.#sync = new BlockSync(this.blocks, deps.blockIO, {
@@ -935,6 +937,16 @@ export class ChatStore {
     if (!isInlineHarness(detail.harness?.id)) return false;
     if (this.deleted || this.rewinding) return false;
     if (this.activity?.state !== "idle") return false;
+    const phase = (this.phase as { phase?: string } | null)?.phase;
+    if (
+      phase === "generating" ||
+      phase === "running_tool" ||
+      phase === "context_maintenance" ||
+      phase === "awaiting_permission" ||
+      phase === "awaiting_answer"
+    ) {
+      return false;
+    }
     if (this.queue.run_slot !== "free" || this.#queuedCount() > 0) return false;
     if (this.queue.pause_reasons.length > 0 || this.queue.hold_reasons.length > 0) return false;
     if (this.goal || this.currentGoal) return false;
@@ -2024,11 +2036,13 @@ export class ChatStore {
             device_id: event.payload.device_id,
           };
           this.draftSerial += 1;
-          // Подстановка сама меняет черновик: её эхо не считается чужой правкой.
+          // Подстановка сама меняет черновик: только эхо своего устройства не считается чужой правкой.
           const live = this.inlineLive;
+          const own = !!this.deps.deviceId && event.payload.device_id === this.deps.deviceId;
           const inserted =
             !!live &&
             this.#insertPending &&
+            own &&
             event.payload.revision > live.insert.empty_revision &&
             event.payload.text === live.text &&
             (event.payload.attachment_ids ?? []).length === 0;

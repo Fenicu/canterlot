@@ -281,18 +281,22 @@ export class DraftSync {
   /**
    * Подстановка подсказки уже легла в общий черновик на хабе. База сдвигается на
    * новую ревизию; сам текст ставим только если владелец ничего не набрал в это
-   * время. Новые локальные правки остаются и уйдут обычной записью поверх базы.
+   * время. Чужая более новая правка или ожидающая чужая ревизия не отбрасываются.
+   * Возвращает `false`, если ответ устарел и применять его нельзя.
    */
-  adoptInserted(text: string, revision: number, applied: boolean): void {
-    if (this.#stopped || !Number.isSafeInteger(revision) || revision < 0) return;
+  adoptInserted(text: string, revision: number, applied: boolean): boolean {
+    if (this.#stopped || !Number.isSafeInteger(revision) || revision < 0) return false;
+    // Ревизии монотонны: вставка старше уже известной правки не меняет поле.
+    if (revision <= this.#revision) return false;
+    if (this.#pending && this.#pending.revision >= revision) return false;
     this.#cancelSave();
     this.#cancelIdle();
     this.#pending = null;
     if (applied) {
       this.#applyRemote({ text, attachment_ids: [], revision });
-      return;
+      return true;
     }
-    this.#revision = Math.max(this.#revision, revision);
+    this.#revision = revision;
     this.#savedText = text;
     this.#savedAttachments = [];
     this.#dirty =
@@ -302,10 +306,31 @@ export class DraftSync {
       unsynced: this.#dirty,
     });
     if (this.#dirty) this.#scheduleSave();
+    return true;
+  }
+
+  /**
+   * Авторитетное состояние после неопределённого ответа: не выдаёт чужой текст
+   * за свой успех и не спорит с более новыми локальными правками. Устройство
+   * своего эха здесь намеренно не отбрасывается — это сверка, а не обычное событие.
+   */
+  reconcile(record: DraftRecord | null): boolean {
+    if (!record || this.#stopped || !this.#started) return false;
+    if (!Number.isSafeInteger(record.revision) || record.revision < 0) return false;
+    if (record.revision <= this.#revision) return false;
+    this.remote({
+      ...record,
+      device_id:
+        record.device_id && record.device_id === this.#options.deviceId
+          ? null
+          : record.device_id,
+    });
+    return true;
   }
 
   /** Немедленная запись: потеря фокуса, скрытие вкладки, уход с экрана, возврат сети. */
-  async flush(): Promise<void> {    this.#cancelSave();
+  async flush(): Promise<void> {
+    this.#cancelSave();
     if (this.#stopped || !this.#dirty || !this.#options.online()) return;
     if (this.#saving) {
       this.#queued = true;
