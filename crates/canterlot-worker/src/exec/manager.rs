@@ -1623,6 +1623,12 @@ impl Actor {
     ) -> Actor {
         let hub_rx = shared.hub.subscribe();
         let shutdown = shared.shutdown.clone();
+        let attachment_epoch = shared
+            .infos
+            .lock()
+            .expect("infos lock")
+            .get(&id)
+            .map_or(0, |info| info.attachment_epoch);
         Actor {
             shared,
             id,
@@ -1657,7 +1663,7 @@ impl Actor {
             shutdown,
             reconnect_at: None,
             pending_catalogs: HashMap::new(),
-            attachment_epoch: 0,
+            attachment_epoch,
         }
     }
 
@@ -1855,7 +1861,6 @@ impl Actor {
         // Ответы прежнего соединения этому не принадлежат: ожидания снимаются
         // до замены набора возможностей, а не наследуют его.
         self.fail_pending_catalogs();
-        self.bump_attachment_epoch();
         #[allow(unused_mut)]
         let mut attached = linked.attached;
         #[cfg(feature = "fault-injection")]
@@ -1914,6 +1919,9 @@ impl Actor {
                 info.state = "running".into();
             }
         });
+        // Номер растёт только после того, как новое соединение и его
+        // возможности уже на месте: снимок до этого не пройдёт проверку.
+        self.bump_attachment_epoch();
     }
 
     async fn spawn_sequence(&mut self, request: SpawnRequest) -> Result<bool, ExecError> {
@@ -2339,8 +2347,12 @@ impl Actor {
     /// Номер привязки растёт на каждой замене соединения или его потере:
     /// запрос, отправленный старому поколению, не должен уйти новому.
     fn bump_attachment_epoch(&mut self) {
-        self.attachment_epoch = self.attachment_epoch.wrapping_add(1);
-        let epoch = self.attachment_epoch;
+        let epoch = self
+            .shared
+            .link_epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.attachment_epoch = epoch;
         self.shared
             .with_info(self.id, |info| info.attachment_epoch = epoch);
     }
@@ -3713,7 +3725,7 @@ mod tests {
     use super::*;
     use crate::{
         config::ExecutionConfig,
-        exec::{ExecInfo, ExecutionManager},
+        exec::{ExecInfo, ExecutionManager, SessionCatalogBinding},
         session_store::StoreThread,
         store::WorkerStore,
     };
@@ -5420,6 +5432,15 @@ mod tests {
         }
     }
 
+    fn catalog_binding(
+        manager: &ExecutionManager,
+        request: &RequestSessionCatalog,
+    ) -> SessionCatalogBinding {
+        manager
+            .session_catalog_binding(request)
+            .expect("catalog execution is live")
+    }
+
     fn catalog_entry(name: &str) -> canterlot_proto::worker::v1::SessionCatalogEntry {
         canterlot_proto::worker::v1::SessionCatalogEntry {
             selection_id: Uuid::now_v7().to_string(),
@@ -5466,12 +5487,14 @@ mod tests {
         catalog_execution(&manager.shared, id, conversation, generation);
         let (mut peer, actor) = spawn_catalog_actor(manager.shared.clone(), id, generation, true);
         let request = catalog_request(id, conversation, generation);
+        let binding = catalog_binding(&manager, &request);
         let call = tokio::spawn({
             let request = request.clone();
             async move {
                 manager
                     .request_session_catalog(
                         request,
+                        binding,
                         crate::exec::session_catalog_deadline(Duration::from_secs(5)),
                     )
                     .await
@@ -5522,12 +5545,14 @@ mod tests {
         catalog_execution(&manager.shared, id, conversation, generation);
         let (mut peer, actor) = spawn_catalog_actor(manager.shared.clone(), id, generation, true);
         let request = catalog_request(id, conversation, generation);
+        let binding = catalog_binding(&manager, &request);
         let call = tokio::spawn({
             let request = request.clone();
             async move {
                 manager
                     .request_session_catalog(
                         request,
+                        binding,
                         crate::exec::session_catalog_deadline(Duration::from_secs(5)),
                     )
                     .await
@@ -5573,9 +5598,11 @@ mod tests {
         // каталога ничего не доказывает, поэтому запрос не уходит.
         let (mut peer, actor) = spawn_catalog_actor(manager.shared.clone(), id, generation, false);
         let request = catalog_request(id, conversation, generation);
+        let binding = catalog_binding(&manager, &request);
         let reply = manager
             .request_session_catalog(
                 request,
+                binding,
                 crate::exec::session_catalog_deadline(Duration::from_secs(1)),
             )
             .await;
@@ -5606,17 +5633,35 @@ mod tests {
         let generation = 3;
         catalog_execution(&manager.shared, id, conversation, generation);
         let (mut peer, actor) = spawn_catalog_actor(manager.shared.clone(), id, generation, true);
-        let mut harness = catalog_request(id, conversation, generation);
+        let valid = catalog_request(id, conversation, generation);
+        let binding = catalog_binding(&manager, &valid);
+        let mut harness = valid.clone();
         harness.harness = "claude_code".into();
-        let mut generation_mismatch = catalog_request(id, conversation, generation + 1);
+        let mut generation_mismatch = valid.clone();
+        generation_mismatch.execution_generation += 1;
         generation_mismatch.request_id = Uuid::now_v7().to_string();
-        let mut conversation_mismatch = catalog_request(id, Uuid::now_v7(), generation);
+        let mut conversation_mismatch = valid.clone();
+        conversation_mismatch.conversation_id = Uuid::now_v7().to_string();
         conversation_mismatch.request_id = Uuid::now_v7().to_string();
         let unknown = catalog_request(Uuid::now_v7(), conversation, generation);
-        for request in [harness, generation_mismatch, conversation_mismatch, unknown] {
+        for request in [
+            &harness,
+            &generation_mismatch,
+            &conversation_mismatch,
+            &unknown,
+        ] {
+            assert!(
+                manager.session_catalog_binding(request).is_none(),
+                "a mismatched request has no live binding"
+            );
+        }
+        // Даже если вызывающий пронесёт старую привязку, изменённые поля
+        // запроса не дадут начать ожидание.
+        for request in [harness, generation_mismatch, conversation_mismatch] {
             let reply = manager
                 .request_session_catalog(
                     request,
+                    binding,
                     crate::exec::session_catalog_deadline(Duration::from_secs(1)),
                 )
                 .await;
@@ -5674,9 +5719,12 @@ mod tests {
             .lock()
             .expect("actors lock")
             .insert(extra, sender);
+        let extra_request = catalog_request(extra, conversation, 1);
+        let extra_binding = catalog_binding(&manager, &extra_request);
         let reply = manager
             .request_session_catalog(
-                catalog_request(extra, conversation, 1),
+                extra_request,
+                extra_binding,
                 crate::exec::session_catalog_deadline(Duration::from_secs(1)),
             )
             .await;
@@ -5693,9 +5741,12 @@ mod tests {
             .next()
             .unwrap()
             .execution_id;
+        let duplicate_request = catalog_request(duplicate, conversation, 1);
+        let duplicate_binding = catalog_binding(&manager, &duplicate_request);
         let reply = manager
             .request_session_catalog(
-                catalog_request(duplicate, conversation, 1),
+                duplicate_request,
+                duplicate_binding,
                 crate::exec::session_catalog_deadline(Duration::from_secs(1)),
             )
             .await;
@@ -5717,12 +5768,14 @@ mod tests {
         catalog_execution(&shared, id, conversation, generation);
         let (mut peer, actor) = spawn_catalog_actor(shared.clone(), id, generation, true);
         let request = catalog_request(id, conversation, generation);
+        let binding = catalog_binding(&manager, &request);
         let call = tokio::spawn({
             let request = request.clone();
             async move {
                 manager
                     .request_session_catalog(
                         request,
+                        binding,
                         crate::exec::session_catalog_deadline(Duration::from_secs(5)),
                     )
                     .await
@@ -5764,9 +5817,11 @@ mod tests {
         catalog_execution(&shared, id, conversation, generation);
         let (mut peer, actor) = spawn_catalog_actor(shared.clone(), id, generation, true);
         let first = catalog_request(id, conversation, generation);
+        let first_binding = catalog_binding(&manager, &first);
         let reply = manager
             .request_session_catalog(
                 first.clone(),
+                first_binding,
                 crate::exec::session_catalog_deadline(Duration::from_millis(50)),
             )
             .await;
@@ -5787,12 +5842,14 @@ mod tests {
         };
         assert_eq!(sent, first);
         let second = catalog_request(id, conversation, generation);
+        let second_binding = catalog_binding(&manager, &second);
         let call = tokio::spawn({
             let request = second.clone();
             async move {
                 manager
                     .request_session_catalog(
                         request,
+                        second_binding,
                         crate::exec::session_catalog_deadline(Duration::from_secs(5)),
                     )
                     .await
@@ -5855,9 +5912,11 @@ mod tests {
             );
         let mut request = catalog_request(second, conversation, 1);
         request.request_id = request_id.clone();
+        let binding = catalog_binding(&manager, &request);
         let reply = manager
             .request_session_catalog(
                 request,
+                binding,
                 crate::exec::session_catalog_deadline(Duration::from_secs(1)),
             )
             .await;
@@ -5890,12 +5949,14 @@ mod tests {
         catalog_execution(&shared, id, conversation, generation);
         let (mut peer, actor) = spawn_catalog_actor(shared.clone(), id, generation, true);
         let request = catalog_request(id, conversation, generation);
+        let binding = catalog_binding(&manager, &request);
         let call = tokio::spawn({
             let request = request.clone();
             async move {
                 manager
                     .request_session_catalog(
                         request,
+                        binding,
                         crate::exec::session_catalog_deadline(Duration::from_secs(5)),
                     )
                     .await
@@ -5947,8 +6008,10 @@ mod tests {
             .lock()
             .expect("actors lock")
             .insert(id, sender);
+        let request = catalog_request(id, conversation, 1);
+        let binding = catalog_binding(&manager, &request);
         let deadline = crate::exec::session_catalog_deadline(Duration::from_secs(10));
-        let call = manager.request_session_catalog(catalog_request(id, conversation, 1), deadline);
+        let call = manager.request_session_catalog(request, binding, deadline);
         tokio::time::advance(Duration::from_secs(11)).await;
         let reply = call.await;
         assert_eq!(
@@ -5984,10 +6047,16 @@ mod tests {
             .lock()
             .expect("actors lock")
             .insert(id, sender);
+        let request = catalog_request(id, conversation, 1);
+        let binding = catalog_binding(&manager, &request);
         let deadline = crate::exec::session_catalog_deadline(Duration::from_secs(10));
         let call = tokio::spawn({
-            let request = catalog_request(id, conversation, 1);
-            async move { manager.request_session_catalog(request, deadline).await }
+            let request = request.clone();
+            async move {
+                manager
+                    .request_session_catalog(request, binding, deadline)
+                    .await
+            }
         });
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(11)).await;
@@ -6004,6 +6073,120 @@ mod tests {
                 .is_empty()
         );
         drop(shared);
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_catalog_binding_refuses_retired_and_terminal_executions() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let id = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        catalog_execution(&manager.shared, id, conversation, 1);
+        let request = catalog_request(id, conversation, 1);
+        assert!(manager.session_catalog_binding(&request).is_some());
+        manager
+            .shared
+            .infos
+            .lock()
+            .expect("infos lock")
+            .get_mut(&id)
+            .expect("live execution")
+            .retired = true;
+        assert!(manager.session_catalog_binding(&request).is_none());
+        {
+            let mut infos = manager.shared.infos.lock().expect("infos lock");
+            let info = infos.get_mut(&id).expect("live execution");
+            info.retired = false;
+            info.state = "stopped".into();
+        }
+        assert!(manager.session_catalog_binding(&request).is_none());
+        manager
+            .shared
+            .infos
+            .lock()
+            .expect("infos lock")
+            .get_mut(&id)
+            .expect("live execution")
+            .state = "running".into();
+        manager
+            .shared
+            .infos
+            .lock()
+            .expect("infos lock")
+            .get_mut(&id)
+            .expect("live execution")
+            .attached = false;
+        assert!(manager.session_catalog_binding(&request).is_none());
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_catalog_binding_is_snapshotted_before_the_first_poll() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let id = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        catalog_execution(&manager.shared, id, conversation, 1);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        manager
+            .shared
+            .actors
+            .lock()
+            .expect("actors lock")
+            .insert(id, sender);
+        let request = catalog_request(id, conversation, 1);
+        // Снимок делается синхронно при приёме, до первого опроса будущего.
+        let binding = catalog_binding(&manager, &request);
+        manager
+            .shared
+            .infos
+            .lock()
+            .expect("infos lock")
+            .get_mut(&id)
+            .expect("live execution")
+            .attachment_epoch += 1;
+        let reply = manager
+            .request_session_catalog(
+                request,
+                binding,
+                crate::exec::session_catalog_deadline(Duration::from_secs(5)),
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            canterlot_proto::worker::v1::SessionCatalogStatus::Unavailable as i32
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "a request bound before the link change never reaches the actor"
+        );
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_catalog_link_identity_survives_actor_recreation() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let id = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        catalog_execution(&manager.shared, id, conversation, 1);
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let mut first = Actor::new(manager.shared.clone(), id, 1, receiver);
+        assert_eq!(first.attachment_epoch, 0);
+        first.bump_attachment_epoch();
+        assert_eq!(first.attachment_epoch, 1);
+        drop(first);
+        let request = catalog_request(id, conversation, 1);
+        let binding = catalog_binding(&manager, &request);
+        // Пересозданный актор наследует номер, а не начинает счёт с нуля.
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let mut second = Actor::new(manager.shared.clone(), id, 1, receiver);
+        assert_eq!(second.attachment_epoch, 1);
+        second.bump_attachment_epoch();
+        assert_eq!(second.attachment_epoch, 2);
+        assert!(!manager.session_catalog_binding_current(&binding));
+        drop(second);
+        manager.shutdown().await;
         thread.close().await.unwrap();
     }
 

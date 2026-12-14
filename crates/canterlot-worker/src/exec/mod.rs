@@ -59,6 +59,17 @@ pub(crate) fn session_catalog_deadline(after: Duration) -> Instant {
     Instant::now() + after
 }
 
+/// Неповторяемая привязка запроса к живому исполнению: исполнение, разговор,
+/// поколение и номер соединения. Снимок делается синхронно при приёме запроса
+/// и сверяется до записи в IPC и до выдачи ответа хабу.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionCatalogBinding {
+    pub execution_id: Uuid,
+    pub conversation_id: Uuid,
+    pub generation: u64,
+    pub attachment: u64,
+}
+
 /// Ожидание каталога в реестре исполнений. Ключ — `request_id`, который
 /// чеканит хаб; `execution_id` нужен для предела «одно ожидание на исполнение».
 pub(crate) struct PendingSessionCatalog {
@@ -446,6 +457,10 @@ pub(crate) struct Shared {
     pub store: StoreClient,
     pub relay: mpsc::Sender<SjRelay>,
     pub enabled: AtomicBool,
+    /// Единый монотонный номер привязки исполнения к живому сопровождению.
+    /// Не сбрасывается при пересоздании актора, поэтому старое поколение
+    /// не совпадёт с новым даже после ABA.
+    pub link_epoch: AtomicU64,
     pub cj_acked: AtomicU64,
     pub hub: watch::Sender<Option<Arc<HashMap<Uuid, u64>>>>,
     pub shutdown: watch::Receiver<bool>,
@@ -997,50 +1012,73 @@ impl ExecutionManager {
             .store(accepted, Ordering::SeqCst);
     }
 
+    /// Текущая привязка запроса к живому исполнению. Синхронная: вызывается
+    /// сразу при приёме запроса, чтобы ленивое будущее не захватило уже
+    /// заменённое соединение.
+    pub(crate) fn session_catalog_binding(
+        &self,
+        request: &RequestSessionCatalog,
+    ) -> Option<SessionCatalogBinding> {
+        if !valid_session_catalog_request(request) {
+            return None;
+        }
+        let execution_id = Uuid::parse_str(&request.execution_id).ok()?;
+        let conversation_id = Uuid::parse_str(&request.conversation_id).ok()?;
+        let infos = self.shared.infos.lock().expect("infos lock");
+        let info = infos.get(&execution_id)?;
+        (info.attached
+            && !info.retired
+            && info.conversation_id == conversation_id
+            && info.generation == request.execution_generation
+            && !matches!(info.state.as_str(), "stopped" | "failed" | "owner_lost"))
+        .then_some(SessionCatalogBinding {
+            execution_id,
+            conversation_id,
+            generation: request.execution_generation,
+            attachment: info.attachment_epoch,
+        })
+    }
+
+    /// Привязка всё ещё относится к тому же живому исполнению и соединению.
+    /// Проверка синхронная и не держит замок дольше чтения состояния.
+    pub(crate) fn session_catalog_binding_current(&self, binding: &SessionCatalogBinding) -> bool {
+        let infos = self.shared.infos.lock().expect("infos lock");
+        infos.get(&binding.execution_id).is_some_and(|info| {
+            info.attached
+                && !info.retired
+                && info.conversation_id == binding.conversation_id
+                && info.generation == binding.generation
+                && info.attachment_epoch == binding.attachment
+                && !matches!(info.state.as_str(), "stopped" | "failed" | "owner_lost")
+        })
+    }
+
     /// Запрос каталога активного исполнения через его актор и живое
-    /// сопровождение. Срок отсчитывается от приёма запроса управляющим
-    /// каналом, а не от первого опроса будущего. Отказ всегда приходит тем
-    /// же запросом, эхо которого сверяет хаб; ответ адаптера не выходит
-    /// наружу без полной проверки формы, срока и текущей привязки.
+    /// сопровождение. Привязка снята синхронно вызывающим; здесь она
+    /// сверяется ещё раз до записи, до ответа и после ожидания. Отказ всегда
+    /// приходит тем же запросом, эхо которого сверяет хаб.
     pub async fn request_session_catalog(
         &self,
         request: RequestSessionCatalog,
+        binding: SessionCatalogBinding,
         deadline: Instant,
     ) -> SessionCatalogReply {
         use SessionCatalogStatus::{Busy, Unavailable};
         let refuse = |status| crate::adapter::session_catalog_refusal(request.clone(), status);
-        if !valid_session_catalog_request(&request) {
+        if !valid_session_catalog_request(&request)
+            || self.session_catalog_binding(&request) != Some(binding)
+        {
             return refuse(Unavailable);
         }
         if Instant::now() >= deadline {
             return refuse(Busy);
         }
-        let (Ok(execution), Ok(conversation)) = (
-            Uuid::parse_str(&request.execution_id),
-            Uuid::parse_str(&request.conversation_id),
-        ) else {
-            return refuse(Unavailable);
-        };
-        let binding = {
-            let infos = self.shared.infos.lock().expect("infos lock");
-            infos.get(&execution).and_then(|info| {
-                (!info.retired
-                    && info.attached
-                    && info.conversation_id == conversation
-                    && info.generation == request.execution_generation
-                    && !matches!(info.state.as_str(), "stopped" | "failed" | "owner_lost"))
-                .then_some(info.attachment_epoch)
-            })
-        };
-        let Some(epoch) = binding else {
-            return refuse(Unavailable);
-        };
         let sender = self
             .shared
             .actors
             .lock()
             .expect("actors lock")
-            .get(&execution)
+            .get(&binding.execution_id)
             .cloned();
         let Some(sender) = sender else {
             return refuse(Unavailable);
@@ -1055,14 +1093,14 @@ impl ExecutionManager {
                 || pending.contains_key(&request.request_id)
                 || pending
                     .values()
-                    .any(|pending| pending.execution_id == execution)
+                    .any(|pending| pending.execution_id == binding.execution_id)
             {
                 return refuse(Busy);
             }
             pending.insert(
                 request.request_id.clone(),
                 PendingSessionCatalog {
-                    execution_id: execution,
+                    execution_id: binding.execution_id,
                 },
             );
         }
@@ -1070,7 +1108,7 @@ impl ExecutionManager {
         let _slot = SessionCatalogSlot {
             shared: self.shared.clone(),
             request_id: request.request_id.clone(),
-            execution_id: execution,
+            execution_id: binding.execution_id,
             cancelled: cancelled.clone(),
         };
         let (reply, answer) = tokio::sync::oneshot::channel();
@@ -1079,7 +1117,7 @@ impl ExecutionManager {
                 request: request.clone(),
                 reply,
                 deadline,
-                epoch,
+                epoch: binding.attachment,
                 cancelled: cancelled.clone(),
             })
             .is_err()
@@ -1099,19 +1137,7 @@ impl ExecutionManager {
         if Instant::now() >= deadline {
             return refuse(Busy);
         }
-        // За время ожидания привязка могла смениться: ответ старому
-        // соединению или поколению хабу не отдаётся.
-        let still_bound = {
-            let infos = self.shared.infos.lock().expect("infos lock");
-            infos.get(&execution).is_some_and(|info| {
-                !info.retired
-                    && info.attached
-                    && info.attachment_epoch == epoch
-                    && info.conversation_id == conversation
-                    && info.generation == request.execution_generation
-            })
-        };
-        if !still_bound {
+        if !self.session_catalog_binding_current(&binding) {
             return refuse(Unavailable);
         }
         reply
@@ -1245,6 +1271,7 @@ impl ExecutionManager {
                 store,
                 relay,
                 enabled: AtomicBool::new(true),
+                link_epoch: AtomicU64::new(0),
                 cj_acked: AtomicU64::new(0),
                 hub: watch::channel(None).0,
                 shutdown: shutdown_rx,
