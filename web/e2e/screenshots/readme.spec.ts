@@ -567,7 +567,13 @@ async function seedMachineCards(page: Page): Promise<void> {
 async function openBranch(page: Page, id: string) {
   await page.goto(`/c/${id}`);
   await expect(page.locator('[data-ready]')).toBeVisible({ timeout: 15_000 });
-  await page.getByRole('button', { name: 'Ветка отсюда' }).last().click();
+  const directBranch = page.getByRole('button', { name: 'Ветка отсюда' }).last();
+  if (await directBranch.isVisible().catch(() => false)) {
+    await directBranch.click();
+  } else {
+    await page.getByRole('button', { name: 'Действия с сообщением' }).last().click();
+    await page.getByRole('menuitem', { name: 'Ветка отсюда' }).click();
+  }
   const sheet = page.getByRole('dialog', { name: 'Ветка отсюда' });
   await expect(sheet.getByRole('textbox', { name: 'Сообщение' })).toBeVisible({ timeout: 15_000 });
   return sheet;
