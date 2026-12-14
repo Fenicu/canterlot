@@ -130,6 +130,7 @@ struct Finishing {
 
 type SettledVerifyRx =
     Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Option<SettledSourceEvidence>>>>;
+type SettledFailRx = Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<()>>>;
 
 /// Кандидат доказательства в окне конца хода: устоявшийся свидетель уже
 /// принят, осталось два подтверждения по приватному каналу и сверка с файлом.
@@ -141,7 +142,7 @@ struct FinishingSettled {
     confirms_seen: u8,
     last_confirm: Option<Witness>,
     task: Option<tokio::task::JoinHandle<()>>,
-    fail_rx: Option<Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<()>>>>,
+    fail_rx: Option<SettledFailRx>,
 }
 
 /// Кандидат доказательства на время хода: курсор перед передачей, привязка
@@ -2188,10 +2189,7 @@ impl PiAdapter {
         &self,
         req: &str,
         deadline: Instant,
-    ) -> (
-        Option<tokio::task::JoinHandle<()>>,
-        Option<Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<()>>>>,
-    ) {
+    ) -> (Option<tokio::task::JoinHandle<()>>, Option<SettledFailRx>) {
         let Some(runtime) = self.settled_runtime.as_ref() else {
             return (None, None);
         };
@@ -2215,7 +2213,11 @@ impl PiAdapter {
                 );
                 stream.write_all(line.as_bytes()).await.ok()?;
                 let mut buffer = [0u8; 256];
-                stream.read(&mut buffer).await.ok()?;
+                stream
+                    .read(&mut buffer)
+                    .await
+                    .ok()
+                    .filter(|amount| *amount > 0)?;
                 Some(())
             };
             if tokio::time::timeout(remaining, run)
@@ -3619,7 +3621,7 @@ impl Adapter for PiAdapter {
                 Broker(BrokerEvent),
                 Frame(Option<Value>),
                 StatsTimeout,
-                SettledVerify(Option<SettledSourceEvidence>),
+                SettledVerify(Box<Option<SettledSourceEvidence>>),
                 SettledFailed,
                 SettledGone,
             }
@@ -3651,7 +3653,7 @@ impl Adapter for PiAdapter {
                     if let Some(rx) = &verify_rx {
                         let mut guard = rx.lock().await;
                         return match guard.recv().await {
-                            Some(outcome) => Wake::SettledVerify(outcome),
+                            Some(outcome) => Wake::SettledVerify(Box::new(outcome)),
                             None => Wake::SettledGone,
                         };
                     }
@@ -3688,7 +3690,7 @@ impl Adapter for PiAdapter {
             };
             let frame = match wake {
                 Wake::SettledVerify(outcome) => {
-                    self.on_settled_verify_outcome(outcome);
+                    self.on_settled_verify_outcome(*outcome);
                     continue;
                 }
                 Wake::SettledFailed => {
