@@ -1437,27 +1437,13 @@ mod tests {
         )
         .await
         .unwrap();
+        let upper_key = format!("c2:{}", "A".repeat(64));
+        let zero_key = format!("c2:{}", "0".repeat(64));
         let cases: Vec<(&str, Option<i32>, &str, &str, &str, i64, i64)> = vec![
             // purpose, active_attempt, key, policy, workdir, boundary_seq, visible
             ("side", None, &good_key, &hex64, &hex64, 1, 1),
-            (
-                "branch",
-                None,
-                &format!("c2:{}", "A".repeat(64)),
-                &hex64,
-                &hex64,
-                1,
-                1,
-            ),
-            (
-                "branch",
-                None,
-                &format!("c2:{}", "0".repeat(64)),
-                &hex64,
-                &hex64,
-                1,
-                1,
-            ),
+            ("branch", None, &upper_key, &hex64, &hex64, 1, 1),
+            ("branch", None, &zero_key, &hex64, &hex64, 1, 1),
             ("branch", None, "c2:short", &hex64, &hex64, 1, 1),
             ("branch", None, &good_key, "Z", &hex64, 1, 1),
             ("branch", None, &good_key, &hex64, "short", 1, 1),
