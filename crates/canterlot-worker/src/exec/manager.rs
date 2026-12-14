@@ -9,7 +9,8 @@ use std::{
 use canterlot_proto::{
     limits::{
         IPC_CAP_COMPACT, IPC_CAP_GOALS, IPC_CAP_GUARDED_INTERRUPT,
-        IPC_CAP_SESSION_CATALOG_CODEX_V1, IPC_CAP_SHUTDOWN_STOP, IPC_CAP_STEER,
+        IPC_CAP_SESSION_CATALOG_CODEX_V1, IPC_CAP_SESSION_CATALOG_PI_V1, IPC_CAP_SHUTDOWN_STOP,
+        IPC_CAP_STEER,
         IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION,
     },
     worker::{
@@ -1892,6 +1893,7 @@ impl Actor {
             // Каталог навыков не выводится ни из выпуска, ни из пути: его доказывает
             // только явный список `Attached` живого сопровождения.
             caps.remove(IPC_CAP_SESSION_CATALOG_CODEX_V1);
+            caps.remove(IPC_CAP_SESSION_CATALOG_PI_V1);
             tracing::info!(
                 execution_id = %self.id,
                 kind = "supervisor_ipc_legacy",
@@ -2630,13 +2632,20 @@ impl Actor {
                 // Отмена держит тот же замок до конца пробной записи: либо
                 // вызывающий снял ожидание до кадра, либо кадр уже ушёл.
                 let cancel_guard = cancelled.lock().expect("session catalog cancel lock");
+                // Возможность согласована отдельно на харнесс: сопровождение
+                // без именно этого списка кадр каталога не получает.
+                let catalog_cap = match request.harness.as_str() {
+                    "codex" => Some(IPC_CAP_SESSION_CATALOG_CODEX_V1),
+                    "pi" => Some(IPC_CAP_SESSION_CATALOG_PI_V1),
+                    _ => None,
+                };
                 let live = self.link.is_some()
                     && !self.finished
                     && request.execution_generation == self.generation
                     && epoch == self.attachment_epoch
                     && !*cancel_guard
                     && Instant::now() < deadline
-                    && self.ipc_caps.contains(IPC_CAP_SESSION_CATALOG_CODEX_V1);
+                    && catalog_cap.is_some_and(|cap| self.ipc_caps.contains(cap));
                 if !live {
                     return Ok(());
                 }
@@ -5884,6 +5893,20 @@ mod tests {
         generation: u64,
         advertised: bool,
     ) -> (tokio::net::UnixStream, tokio::task::JoinHandle<()>) {
+        let caps: &[&str] = if advertised {
+            &[IPC_CAP_SESSION_CATALOG_CODEX_V1]
+        } else {
+            &[]
+        };
+        spawn_catalog_actor_caps(shared, id, generation, caps)
+    }
+
+    fn spawn_catalog_actor_caps(
+        shared: Arc<Shared>,
+        id: Uuid,
+        generation: u64,
+        caps: &[&str],
+    ) -> (tokio::net::UnixStream, tokio::task::JoinHandle<()>) {
         let (local, peer) = tokio::net::UnixStream::pair().unwrap();
         let (read, write) = local.into_split();
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -5892,10 +5915,8 @@ mod tests {
             write,
             up_rx: start_reader(read),
         });
-        if advertised {
-            actor
-                .ipc_caps
-                .insert(IPC_CAP_SESSION_CATALOG_CODEX_V1.into());
+        for cap in caps {
+            actor.ipc_caps.insert((*cap).to_owned());
         }
         shared
             .actors
@@ -6131,6 +6152,111 @@ mod tests {
         actor.abort();
         drop(peer);
         manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_catalog_pi_never_reaches_codex_only_supervisor() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let id = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        let generation = 3;
+        catalog_execution(&manager.shared, id, conversation, generation);
+        // Сопровождение объявило только возможность Codex: запрос Pi не уходит,
+        // а старому читателю кадр с новым видом строки не достаётся вовсе.
+        let (mut peer, actor) = spawn_catalog_actor_caps(
+            manager.shared.clone(),
+            id,
+            generation,
+            &[IPC_CAP_SESSION_CATALOG_CODEX_V1],
+        );
+        let mut request = catalog_request(id, conversation, generation);
+        request.harness = "pi".into();
+        let binding = catalog_binding(&manager, &request);
+        let reply = manager
+            .request_session_catalog(
+                request,
+                binding,
+                crate::exec::session_catalog_deadline(Duration::from_secs(1)),
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            canterlot_proto::worker::v1::SessionCatalogStatus::Unavailable as i32
+        );
+        let silence = tokio::time::timeout(
+            Duration::from_millis(50),
+            read_message::<ControlToSupervisor, _>(&mut peer),
+        )
+        .await;
+        assert!(silence.is_err(), "pi frame must not reach a codex-only supervisor");
+        actor.abort();
+        drop(peer);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_catalog_pi_capability_forwards_but_codex_kind_is_refused() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let id = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        let generation = 4;
+        catalog_execution(&manager.shared, id, conversation, generation);
+        let (mut peer, actor) = spawn_catalog_actor_caps(
+            manager.shared.clone(),
+            id,
+            generation,
+            &[IPC_CAP_SESSION_CATALOG_PI_V1],
+        );
+        let mut request = catalog_request(id, conversation, generation);
+        request.harness = "pi".into();
+        let binding = catalog_binding(&manager, &request);
+        let call = tokio::spawn({
+            let request = request.clone();
+            async move {
+                manager
+                    .request_session_catalog(
+                        request,
+                        binding,
+                        crate::exec::session_catalog_deadline(Duration::from_secs(5)),
+                    )
+                    .await
+            }
+        });
+        let down::Msg::RequestSessionCatalog(sent) = read_catalog_down(&mut peer).await else {
+            panic!("pi catalog request is not forwarded");
+        };
+        assert_eq!(sent, request);
+        // Вид строки Codex в ответе Pi не принимается: ожидание продолжается,
+        // и проходит только ответ с видом Pi.
+        write_catalog_up(
+            &mut peer,
+            up::Msg::SessionCatalog(catalog_reply(&request, vec![catalog_entry("review")])),
+        )
+        .await;
+        let pi_entry = canterlot_proto::worker::v1::SessionCatalogEntry {
+            selection_id: Uuid::now_v7().to_string(),
+            kind: canterlot_proto::worker::v1::SessionCatalogEntryKind::PiProjectSkill as i32,
+            name: "triage".into(),
+        };
+        write_catalog_up(
+            &mut peer,
+            up::Msg::SessionCatalog(catalog_reply(&request, vec![pi_entry])),
+        )
+        .await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("session catalog reply deadline")
+            .expect("session catalog task");
+        assert_eq!(
+            reply.status,
+            canterlot_proto::worker::v1::SessionCatalogStatus::Ready as i32
+        );
+        assert_eq!(reply.entries.len(), 1);
+        assert_eq!(reply.entries[0].name, "triage");
+        actor.abort();
+        drop(peer);
         thread.close().await.unwrap();
     }
 

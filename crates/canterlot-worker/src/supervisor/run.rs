@@ -396,16 +396,21 @@ fn snake<T: serde::Serialize>(value: &T) -> String {
 
 /// Форма ответа адаптера целиком: статус известен, у готового ответа —
 /// канонический снимок, не больше предела строк, уникальные канонические
-/// ключи выбора, только вид проектного навыка Codex и подписи по тем же
-/// строгим правилам (без путей); у отказа снимка и строк нет. Точное
-/// совпадение запроса проверяет вызывающий.
-fn valid_session_catalog_reply(reply: &SessionCatalogReply) -> bool {
+/// ключи выбора, только вид проектного навыка запрошенного харнесса и
+/// подписи по тем же строгим правилам (без путей); у отказа снимка и строк
+/// нет. Точное совпадение запроса проверяет вызывающий.
+fn valid_session_catalog_reply(reply: &SessionCatalogReply, harness: &str) -> bool {
     use crate::adapter::codex::catalog::canonical_uuid;
     if reply.encoded_len() > MAX_SESSION_CATALOG_REPLY_BYTES
         || reply.entries.len() > MAX_SESSION_CATALOG_ENTRIES
     {
         return false;
     }
+    let expected_kind = match harness {
+        "codex" => SessionCatalogEntryKind::CodexProjectSkill as i32,
+        "pi" => SessionCatalogEntryKind::PiProjectSkill as i32,
+        _ => return false,
+    };
     if reply.status == SessionCatalogStatus::Ready as i32 {
         if !canonical_uuid(&reply.snapshot_id) {
             return false;
@@ -414,7 +419,7 @@ fn valid_session_catalog_reply(reply: &SessionCatalogReply) -> bool {
         reply.entries.iter().all(|entry| {
             canonical_uuid(&entry.selection_id)
                 && selections.insert(entry.selection_id.clone())
-                && entry.kind == SessionCatalogEntryKind::CodexProjectSkill as i32
+                && entry.kind == expected_kind
                 && valid_session_catalog_name(&entry.name)
         })
     } else if reply.status == SessionCatalogStatus::Unavailable as i32
@@ -1432,11 +1437,13 @@ impl Supervisor {
     }
 
     /// Привязка запроса к доверенной спеке: канонические непустые UUID,
-    /// живой разговор, исполнение, поколение и харнесс Codex. Всё остальное
+    /// живой разговор, исполнение, поколение и харнесс этого сопровождения
+    /// (Codex или Pi — чужой харнесс не принимается). Всё остальное
     /// негодно уже формой: у допустимого запроса все поля фиксированного вида.
     fn session_catalog_binding_ok(&self, request: &RequestSessionCatalog) -> bool {
         use crate::adapter::codex::catalog::canonical_uuid;
-        request.harness == "codex"
+        (request.harness == "codex" || request.harness == "pi")
+            && request.harness == self.harness
             && canonical_uuid(&request.request_id)
             && canonical_uuid(&request.conversation_id)
             && request.conversation_id == self.spec.conversation_id.to_string()
@@ -1456,7 +1463,7 @@ impl Supervisor {
     /// а здесь доказывается только своё исполнение и живой процесс.
     fn session_catalog_gate(&self) -> Result<(), SessionCatalogStatus> {
         use SessionCatalogStatus::{Busy, Unavailable};
-        if self.harness != "codex"
+        if !matches!(self.harness.as_str(), "codex" | "pi")
             || self.started.is_none()
             || self.adapter.is_none()
             || self.adapter_exited
@@ -1629,7 +1636,8 @@ impl Supervisor {
             return;
         }
         let Some(reply) = reply else { return };
-        if reply.request.as_ref() != Some(&pending.request) || !valid_session_catalog_reply(&reply)
+        if reply.request.as_ref() != Some(&pending.request)
+            || !valid_session_catalog_reply(&reply, &pending.request.harness)
         {
             self.refuse_session_catalog(pending.request, SessionCatalogStatus::Unavailable);
             return;
@@ -5756,6 +5764,68 @@ mod tests {
             "catalog request writes no journal entries"
         );
         assert!(supervisor.pending_catalog.is_none());
+    }
+
+    fn catalog_ready_reply_pi(request: &RequestSessionCatalog, names: &[&str]) -> SessionCatalogReply {
+        let mut reply = catalog_ready_reply(request, names);
+        for entry in &mut reply.entries {
+            entry.kind = SessionCatalogEntryKind::PiProjectSkill as i32;
+        }
+        reply
+    }
+
+    #[tokio::test]
+    async fn session_catalog_pi_ready_reply_passes_with_pi_kind() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        supervisor.harness = "pi".into();
+        let mut request = catalog_request(&supervisor);
+        request.harness = "pi".into();
+        state
+            .lock()
+            .unwrap()
+            .catalog_ready
+            .push_back(catalog_ready_reply_pi(&request, &["review", "triage"]));
+
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.entries.len(), 2);
+        assert!(
+            reply
+                .entries
+                .iter()
+                .all(|entry| entry.kind == SessionCatalogEntryKind::PiProjectSkill as i32)
+        );
+        assert_eq!(state.lock().unwrap().catalog_calls, vec![request]);
+    }
+
+    #[tokio::test]
+    async fn session_catalog_pi_harness_rejects_codex_kind_and_foreign_harness() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        supervisor.harness = "pi".into();
+        // Чужой харнесс запроса: привязка не проходит, адаптер не зовётся.
+        let foreign = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, foreign.clone()).await;
+        let reply = catalog_reply(&mut rx);
+        assert_catalog_refusal(&reply, &foreign, SessionCatalogStatus::Unavailable);
+        assert!(
+            state.lock().unwrap().catalog_calls.is_empty(),
+            "foreign harness must not reach the adapter"
+        );
+
+        // Вид строки Codex под запросом Pi: форма ответа не сходится.
+        let mut request = catalog_request(&supervisor);
+        request.harness = "pi".into();
+        state
+            .lock()
+            .unwrap()
+            .catalog_ready
+            .push_back(catalog_ready_reply(&request, &["review"]));
+        send_catalog(&mut supervisor, request.clone()).await;
+        let reply = catalog_reply(&mut rx);
+        assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Unavailable);
+        assert_eq!(state.lock().unwrap().catalog_calls, vec![request]);
     }
 
     #[tokio::test]

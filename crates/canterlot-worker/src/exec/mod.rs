@@ -128,7 +128,7 @@ fn canonical_uuid(text: &str) -> bool {
 pub(crate) fn valid_session_catalog_request(request: &RequestSessionCatalog) -> bool {
     use prost::Message as _;
     request.encoded_len() <= MAX_SESSION_CATALOG_REPLY_BYTES
-        && request.harness == "codex"
+        && matches!(request.harness.as_str(), "codex" | "pi")
         && request.execution_generation != 0
         && canonical_uuid(&request.request_id)
         && canonical_uuid(&request.conversation_id)
@@ -155,11 +155,16 @@ pub(crate) fn valid_session_catalog_reply(reply: &SessionCatalogReply) -> bool {
             {
                 return false;
             }
+            let expected_kind = match request.harness.as_str() {
+                "codex" => SessionCatalogEntryKind::CodexProjectSkill as i32,
+                "pi" => SessionCatalogEntryKind::PiProjectSkill as i32,
+                _ => return false,
+            };
             let mut selections = std::collections::HashSet::new();
             let mut names = std::collections::HashSet::new();
             reply.entries.iter().all(|entry| {
                 canonical_uuid(&entry.selection_id)
-                    && entry.kind == SessionCatalogEntryKind::CodexProjectSkill as i32
+                    && entry.kind == expected_kind
                     && valid_session_catalog_name(&entry.name)
                     && selections.insert(entry.selection_id.clone())
                     && names.insert(entry.name.to_lowercase())
