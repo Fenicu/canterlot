@@ -69,6 +69,14 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
         &[conversation],
     )
     .await;
+    // Происхождение обычного корня Codex multiple-choice: строка удаляется вместе с разговором.
+    exec(
+        pool,
+        "insert into codex_multiple_choice_roots(conversation_id,owner_id,machine_id)
+         values($1,$2,$3)",
+        &[conversation, owner, machine],
+    )
+    .await;
     exec(
         pool,
         "insert into failure_push_episodes(conversation_id,episode,read_seq)
