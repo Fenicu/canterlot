@@ -83,14 +83,27 @@ enum Snapshot {
         execution: Uuid,
         generation: u64,
         since: Option<chrono::DateTime<chrono::Utc>>,
+        native_thread: Option<String>,
+        settings_rev: i64,
+        pending_settings: serde_json::Value,
+        last_turn_at: Option<String>,
     },
     Busy,
     Unavailable,
     NotFound,
 }
 
-fn json_nonempty(value: &serde_json::Value) -> bool {
-    value.as_array().is_some_and(|items| !items.is_empty())
+/// Очередь в порядке: массив объектов с непустой строкой `reason`;
+/// возвращает, непуст ли он. Битый вид не трактуется как пустота —
+/// он недоступность.
+fn queue_reasons_nonempty(value: &serde_json::Value) -> Option<bool> {
+    let items = value.as_array()?;
+    let wellformed = items.iter().all(|item| {
+        item.get("reason")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|reason| !reason.is_empty())
+    });
+    wellformed.then_some(!items.is_empty())
 }
 
 /// Один снимок разговора, его очереди, производной активности и живого
@@ -99,10 +112,10 @@ fn json_nonempty(value: &serde_json::Value) -> bool {
 async fn snapshot(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Snapshot, ApiError> {
     let row = sqlx::query(
         "select c.machine_id, c.harness, c.spawn_depth, c.side_of, c.permission_mode, \
-                c.trashed_at, \
+                c.trashed_at, c.settings_rev, c.pending_settings, \
                 q.run_slot, q.run_slot_input_id, q.pause_reasons, q.hold_reasons, \
                 d.activity_state, d.activity_evidence, d.activity_since, \
-                e.id as exec_id, e.generation, e.state as exec_state, \
+                e.id as exec_id, e.generation, e.state as exec_state, e.native_conversation_id, \
                 e.retired_reason is not null as retired, \
                 exists(select 1 from conversation_tombstones t where t.conversation_id=c.id) as tombstoned, \
                 exists(select 1 from inputs i where i.conversation_id=c.id \
@@ -188,6 +201,8 @@ async fn snapshot(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Snapshot, ApiE
     let evidence_ok = evidence.as_ref().is_some_and(|value| {
         value.is_object()
             && value.get("kind").and_then(serde_json::Value::as_str) == Some("idle")
+            // Явно мёртвый процесс при «простое» — не живой чат.
+            && value.get("process_alive") != Some(&serde_json::Value::Bool(false))
             && match value.get("background_work") {
                 None | Some(serde_json::Value::Null) => true,
                 Some(serde_json::Value::Number(number)) => number.as_i64() == Some(0),
@@ -210,7 +225,13 @@ async fn snapshot(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Snapshot, ApiE
     }
     let pauses: serde_json::Value = row.try_get("pause_reasons")?;
     let holds: serde_json::Value = row.try_get("hold_reasons")?;
-    if json_nonempty(&pauses) || json_nonempty(&holds) {
+    let (Some(paused), Some(held)) = (
+        queue_reasons_nonempty(&pauses),
+        queue_reasons_nonempty(&holds),
+    ) else {
+        return Ok(Snapshot::Unavailable);
+    };
+    if paused || held {
         return Ok(Snapshot::Busy);
     }
     for column in [
@@ -229,6 +250,14 @@ async fn snapshot(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Snapshot, ApiE
         execution: exec_id,
         generation: generation as u64,
         since: row.try_get("activity_since")?,
+        native_thread: row.try_get("native_conversation_id")?,
+        settings_rev: row.try_get("settings_rev")?,
+        pending_settings: row.try_get("pending_settings")?,
+        last_turn_at: evidence
+            .as_ref()
+            .and_then(|value| value.get("last_turn_at"))
+            .filter(|value| !value.is_null())
+            .map(serde_json::Value::to_string),
     })
 }
 
@@ -269,7 +298,16 @@ async fn get(
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<SessionCatalogView>, ApiError> {
     let before = snapshot(&s.pool, o.owner_id, id).await?;
-    let (machine, execution, generation, since) = match before {
+    let (
+        machine,
+        execution,
+        generation,
+        since,
+        native_thread,
+        settings_rev,
+        pending_settings,
+        last_turn_at,
+    ) = match before {
         Snapshot::NotFound => return Err(ApiError::new(ErrorCode::NotFound)),
         Snapshot::Busy => return Ok(Json(SessionCatalogView::busy())),
         Snapshot::Unavailable => return Ok(Json(SessionCatalogView::unavailable())),
@@ -278,25 +316,47 @@ async fn get(
             execution,
             generation,
             since,
-        } => (machine, execution, generation, since),
+            native_thread,
+            settings_rev,
+            pending_settings,
+            last_turn_at,
+        } => (
+            machine,
+            execution,
+            generation,
+            since,
+            native_thread,
+            settings_rev,
+            pending_settings,
+            last_turn_at,
+        ),
     };
     let reply = s
         .registry
         .request_session_catalog(machine, id, execution, generation, "codex", WAIT)
         .await;
     // Второй снимок после ответа: то же исполнение и тот же момент простоя.
-    // Сменившийся `activity_since` значит, что между снимками был ход, и
-    // имена до него показывать нельзя, даже если чат снова простаивает.
+    // Сменившиеся момент активности, последний ход, родной тред или настройки
+    // значат, что между снимками был ход или переназначение, и имена до него
+    // показывать нельзя, даже если чат снова простаивает.
     let after = snapshot(&s.pool, o.owner_id, id).await?;
     match after {
         Snapshot::Eligible {
             execution: after_execution,
             generation: after_generation,
             since: after_since,
+            native_thread: after_thread,
+            settings_rev: after_rev,
+            pending_settings: after_pending,
+            last_turn_at: after_turn,
             ..
         } if after_execution == execution
             && after_generation == generation
-            && after_since == since =>
+            && after_since == since
+            && after_thread == native_thread
+            && after_rev == settings_rev
+            && after_pending == pending_settings
+            && after_turn == last_turn_at =>
         {
             Ok(Json(view_of(reply)))
         }

@@ -384,6 +384,128 @@ async fn lost_execution_and_fence_are_unavailable() {
 }
 
 #[tokio::test]
+async fn dead_process_evidence_and_malformed_queue_reasons_are_unavailable() {
+    let pool = testkit::db().await;
+    let fx = Fixture::new(pool.clone()).await;
+
+    // Явно мёртвый процесс при «простое» — не живой чат.
+    sqlx::query(
+        "update conversation_derived set activity_evidence='{\"kind\":\"idle\",\"process_alive\":false,\"background_work\":null}' \
+         where conversation_id=$1",
+    )
+    .bind(fx.conversation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(fx.get().await["status"], "unavailable");
+    assert_eq!(fx.request_count(), 0);
+
+    sqlx::query(
+        "update conversation_derived set activity_evidence='{\"kind\":\"idle\",\"last_turn_at\":null,\"background_work\":null}' \
+         where conversation_id=$1",
+    )
+    .bind(fx.conversation)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Битый вид причин очереди — не пустота.
+    for (column, value) in [
+        ("pause_reasons", "{\"reason\":\"user_stop\"}"),
+        ("hold_reasons", "[1]"),
+    ] {
+        let before = fx.request_count();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update queue_state set {column}='{value}' where conversation_id=$1"
+        )))
+        .bind(fx.conversation)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(fx.get().await["status"], "unavailable", "{column}");
+        assert_eq!(fx.request_count(), before, "{column}");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update queue_state set {column}='[]' where conversation_id=$1"
+        )))
+        .bind(fx.conversation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // А вот честная пауза по-прежнему занятость, а не недоступность.
+    sqlx::query("update queue_state set pause_reasons='[{\"reason\":\"user_stop\"}]' where conversation_id=$1")
+        .bind(fx.conversation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(fx.get().await["status"], "busy");
+}
+
+/// Один круг через ворота: запрос уходит воркеру, тест правит БД, ворота открываются.
+async fn gated_round(fx: &Fixture, pool: &PgPool, mutate: &str) -> Value {
+    let gate = Arc::new(Notify::new());
+    fx.set_mode(Mode::Gated(gate.clone(), vec!["Проверка".to_owned()]));
+    let before = fx.request_count();
+    let client = fx.client.clone();
+    let path = fx.path();
+    let pending = tokio::spawn(async move { client.send(Method::GET, &path, None, None).await });
+    tokio::time::timeout(WAIT, async {
+        while fx.request_count() <= before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("request reaches the worker");
+    sqlx::query(sqlx::AssertSqlSafe(mutate.to_owned()))
+        .bind(fx.conversation)
+        .bind(fx.execution)
+        .execute(pool)
+        .await
+        .unwrap();
+    gate.notify_waiters();
+    let response = tokio::time::timeout(WAIT, pending)
+        .await
+        .expect("request finishes")
+        .unwrap();
+    assert_eq!(response.status.as_u16(), 200);
+    serde_json::from_slice(&response.body).unwrap()
+}
+
+#[tokio::test]
+async fn settings_thread_and_last_turn_changes_during_the_read_discard_the_reply() {
+    let pool = testkit::db().await;
+    let fx = Fixture::new(pool.clone()).await;
+
+    let by_settings = gated_round(
+        &fx,
+        &pool,
+        "update conversations set settings_rev=settings_rev+1 where id=$1",
+    )
+    .await;
+    assert_ne!(by_settings["status"], "ready");
+    assert_eq!(by_settings["skills"], json!([]));
+
+    let by_thread = gated_round(
+        &fx,
+        &pool,
+        "update executions set native_conversation_id='thread-2' where id=$2",
+    )
+    .await;
+    assert_ne!(by_thread["status"], "ready");
+    assert_eq!(by_thread["skills"], json!([]));
+
+    let by_turn = gated_round(
+        &fx,
+        &pool,
+        "update conversation_derived set activity_evidence='{\"kind\":\"idle\",\"last_turn_at\":\"2026-12-14T00:00:00Z\",\"background_work\":null}' where conversation_id=$1",
+    )
+    .await;
+    assert_ne!(by_turn["status"], "ready");
+    assert_eq!(by_turn["skills"], json!([]));
+}
+
+#[tokio::test]
 async fn concurrent_duplicate_is_busy_and_first_still_answers() {
     let pool = testkit::db().await;
     let fx = Fixture::new(pool.clone()).await;
