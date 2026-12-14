@@ -70,4 +70,211 @@ describe("timeline/UserBubble optimistic", () => {
     button?.click();
     expect(retryNow).toHaveBeenCalledWith("k1");
   });
+
+  const INPUT_ID = "00000000-0000-4000-8000-0000000000b1";
+  const MORE_LABEL = "Действия с сообщением";
+
+  function renderAccepted(options: {
+    agentWorking?: boolean;
+    createdAt?: number | null;
+    bookmarked?: boolean;
+    toggle?: ReturnType<typeof vi.fn>;
+    onBranch?: (id: string) => void;
+    onRewind?: (id: string) => void;
+    rewoundBy?: string | null;
+  } = {}) {
+    const input = freshInput("k1", "тест подсказок", options.createdAt === null ? 0 : (options.createdAt ?? Date.UTC(2026, 11, 14, 14, 29)));
+    if (options.createdAt === null) input.createdAt = null;
+    input.id = INPUT_ID;
+    input.state = "accepted";
+    input.feedSeq = "12";
+    input.placement = "feed";
+    if (options.rewoundBy) input.rewoundBy = options.rewoundBy;
+    const bookmarks = options.bookmarked === undefined && !options.toggle
+      ? null
+      : ({ has: () => options.bookmarked === true, toggle: options.toggle ?? vi.fn() } as never);
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    instance = mount(UserBubble, {
+      target,
+      props: {
+        input,
+        chat: { id: "c", activity: null, queue: { run_slot: "free" } } as unknown as ChatStore,
+        agentWorking: options.agentWorking ?? false,
+        bookmarks,
+        onBranch: options.onBranch,
+        onRewind: options.onRewind
+      }
+    });
+    flushSync();
+    return target;
+  }
+
+  const moreButton = (target: HTMLElement) => target.querySelector<HTMLButtonElement>(`button[aria-label="${MORE_LABEL}"]`);
+  const menuItems = (target: HTMLElement) =>
+    [...target.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((item) => item.textContent?.trim());
+  const pointer = (type: string, x = 0, y = 0, pointerType = "touch") => {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { pointerType, clientX: x, clientY: y });
+    return event;
+  };
+
+  it("an_accepted_bubble_hides_the_success_label_and_track_but_keeps_time_and_sr_status", () => {
+    const target = renderAccepted({ agentWorking: true });
+    expect(target.querySelector(".st")).toBeNull();
+    expect(target.querySelector(".status")?.textContent).not.toContain("Принято");
+    expect(target.querySelector(".status")?.textContent).not.toContain("Агент работает");
+    const time = target.querySelector<HTMLElement>(".status time");
+    expect(time).not.toBeNull();
+    expect(time?.getAttribute("datetime")).toContain("T14:29");
+    expect([...target.querySelectorAll(".sr-only")].map((node) => node.textContent)).toContain("Принято агентом");
+  });
+
+  it("an_accepted_bubble_without_a_timestamp_shows_no_fake_time", () => {
+    const target = renderAccepted({ createdAt: null });
+    expect(target.querySelector("time")).toBeNull();
+    expect([...target.querySelectorAll(".sr-only")].map((node) => node.textContent)).toContain("Принято агентом");
+  });
+
+  it("a_cancelled_bubble_keeps_its_visible_label", () => {
+    const target = renderAccepted();
+    void unmount(instance!);
+    instance = undefined;
+    const input = freshInput("k1", "тест подсказок", 0);
+    input.state = "cancelled";
+    input.placement = "feed";
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    instance = mount(UserBubble, { target: host, props: { input, chat: { id: "c" } as unknown as ChatStore } });
+    flushSync();
+    expect(host.querySelector(".status")?.textContent).toContain("Отменено");
+    expect(target).toBeTruthy();
+  });
+
+  it("the_more_button_opens_an_ordered_menu_and_bookmark_state_shows_in_its_label", async () => {
+    const onBranch = vi.fn();
+    const onRewind = vi.fn();
+    const toggle = vi.fn();
+    const target = renderAccepted({ onBranch, onRewind, toggle, bookmarked: true });
+    const trigger = moreButton(target)!;
+    expect(trigger).not.toBeNull();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(menuItems(target)).toEqual([]);
+    trigger.click();
+    flushSync();
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(menuItems(target)).toEqual(["Откатить сюда", "Ветка отсюда", "Убрать из избранного"]);
+    const branchItem = [...target.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) => item.textContent?.trim() === "Ветка отсюда")!;
+    branchItem.click();
+    flushSync();
+    expect(onBranch).toHaveBeenCalledWith(INPUT_ID);
+    expect(menuItems(target)).toEqual([]);
+    expect(onRewind).not.toHaveBeenCalled();
+    expect(toggle).not.toHaveBeenCalled();
+  });
+
+  it("the_menu_bookmark_item_toggles_the_bookmark", () => {
+    const toggle = vi.fn();
+    const target = renderAccepted({ toggle, bookmarked: false });
+    moreButton(target)!.click();
+    flushSync();
+    [...target.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) => item.textContent?.trim() === "В избранное")!.click();
+    flushSync();
+    expect(toggle).toHaveBeenCalledWith("input", INPUT_ID);
+    expect(menuItems(target)).toEqual([]);
+  });
+
+  it("escape_closes_the_menu_and_returns_focus_to_the_trigger", async () => {
+    const target = renderAccepted({ onBranch: vi.fn() });
+    const trigger = moreButton(target)!;
+    trigger.click();
+    flushSync();
+    await Promise.resolve();
+    flushSync();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    flushSync();
+    expect(menuItems(target)).toEqual([]);
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("a_pointer_down_outside_closes_the_menu", () => {
+    const target = renderAccepted({ onBranch: vi.fn() });
+    moreButton(target)!.click();
+    flushSync();
+    expect(menuItems(target).length).toBeGreaterThan(0);
+    document.body.dispatchEvent(pointer("pointerdown", 3, 3, "mouse"));
+    flushSync();
+    expect(menuItems(target)).toEqual([]);
+  });
+
+  it("no_more_button_when_no_action_is_eligible", () => {
+    const target = renderAccepted({ rewoundBy: "00000000-0000-4000-8000-0000000000d1" });
+    expect(moreButton(target)).toBeNull();
+  });
+
+  it("a_touch_long_press_on_the_text_opens_the_menu", () => {
+    vi.useFakeTimers();
+    try {
+      const target = renderAccepted({ onBranch: vi.fn() });
+      const text = target.querySelector(".text")!;
+      text.dispatchEvent(pointer("pointerdown", 10, 10));
+      vi.advanceTimersByTime(500);
+      flushSync();
+      expect(menuItems(target)).toContain("Ветка отсюда");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("movement_cancels_a_long_press_so_scrolling_or_selection_keeps_the_gesture", () => {
+    vi.useFakeTimers();
+    try {
+      const target = renderAccepted({ onBranch: vi.fn() });
+      const text = target.querySelector(".text")!;
+      text.dispatchEvent(pointer("pointerdown", 10, 10));
+      text.dispatchEvent(pointer("pointermove", 10, 42));
+      vi.advanceTimersByTime(700);
+      flushSync();
+      expect(menuItems(target)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a_long_press_starting_on_a_button_does_not_open_the_menu", () => {
+    vi.useFakeTimers();
+    try {
+      const target = renderAccepted({ onBranch: vi.fn() });
+      moreButton(target)!.dispatchEvent(pointer("pointerdown", 10, 10));
+      vi.advanceTimersByTime(700);
+      flushSync();
+      expect(menuItems(target)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a_long_press_while_editing_does_not_open_the_menu", () => {
+    vi.useFakeTimers();
+    try {
+      const queued = freshInput("k1", "привет", 0);
+      queued.id = INPUT_ID;
+      queued.state = "queued";
+      queued.placement = "feed";
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      instance = mount(UserBubble, { target: host, props: { input: queued, chat: { id: "c", activity: null, queue: { run_slot: "free" } } as unknown as ChatStore } });
+      flushSync();
+      const target = host;
+      [...target.querySelectorAll("button")].find((item) => item.textContent === "Изменить")!.click();
+      flushSync();
+      target.querySelector('[data-unsaved-edit]')!.dispatchEvent(pointer("pointerdown", 10, 10));
+      vi.advanceTimersByTime(700);
+      flushSync();
+      expect(menuItems(target)).toEqual([]);
+      expect(moreButton(target)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
