@@ -334,7 +334,7 @@ async fn settled_boundary(
     if row.try_get::<String, _>("state")? != "accepted"
         || row.try_get::<String, _>("delivery_state")? != "completed"
         || row.try_get::<Option<String>, _>("last_status")? != Some("accepted".to_owned())
-        || row.try_get::<String, _>("superseded")? != ""
+        || !row.try_get::<String, _>("superseded")?.is_empty()
     {
         return Err(NativeSourceError::TurnNotSettled);
     }
@@ -476,6 +476,8 @@ fn valid_worker_key(value: &str) -> bool {
         && hex.bytes().any(|byte| byte != b'0')
 }
 
+type QueueRow = (String, Option<Uuid>, Option<i32>, Json<Value>, Json<Value>);
+
 /// Строгий read-only выбор источника внутри транзакции вызывающего. Ничего не пишет,
 /// ничего не раздаёт и не меняет унаследованный путь веток/копий. Успех означает лишь,
 /// что записи базы согласованно называют границу при точном ожидаемом исполнении;
@@ -496,14 +498,13 @@ pub async fn select_native_source_in_tx(
     }
     // Очередь берётся первой, как в общем порядке блокировок хаба: её строка держит
     // выдачу и паузы. Отсутствие очереди при живом разговоре — отсутствие доказательства.
-    let queue: Option<(String, Option<Uuid>, Option<i32>, Json<Value>, Json<Value>)> =
-        sqlx::query_as(
-            "select run_slot,run_slot_input_id,run_slot_attempt,pause_reasons,hold_reasons
+    let queue: Option<QueueRow> = sqlx::query_as(
+        "select run_slot,run_slot_input_id,run_slot_attempt,pause_reasons,hold_reasons
                from queue_state where conversation_id=$1 for share",
-        )
-        .bind(request.source_conversation_id)
-        .fetch_optional(&mut *conn)
-        .await?;
+    )
+    .bind(request.source_conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
     let source = sqlx::query(
         "select c.machine_id,c.harness,c.side_of,c.parent_conversation_id,c.spawn_depth,
                 m.owner_id machine_owner,
@@ -796,7 +797,7 @@ pub async fn select_native_source_in_tx(
                 || active_row.try_get::<String, _>("delivery_state")? != "completed"
                 || active_row.try_get::<Option<String>, _>("last_status")?
                     != Some("accepted".to_owned())
-                || active_row.try_get::<String, _>("superseded")? != ""
+                || !active_row.try_get::<String, _>("superseded")?.is_empty()
             {
                 return Err(NativeSourceError::ActiveTurnMismatch);
             }
@@ -862,7 +863,7 @@ pub async fn select_native_source_in_tx(
             .bind(active_feed_seq)
             .fetch_optional(&mut *conn)
             .await?;
-            let Some((predecessor_id, predecessor_seq, _predecessor_feed)) = predecessor else {
+            let Some((predecessor_id, _predecessor_seq, _predecessor_feed)) = predecessor else {
                 return Err(NativeSourceError::NoSettledPredecessor);
             };
             let boundary =
@@ -1027,7 +1028,7 @@ mod tests {
         (input, command)
     }
 
-    async fn history(pool: &PgPool) -> History {
+    async fn seed_history(pool: &PgPool) -> History {
         let seed = crate::testkit::seed(pool).await;
         sqlx::query("update conversations set harness='pi' where id=$1")
             .bind(seed.conversation_id)
@@ -1145,7 +1146,7 @@ mod tests {
     #[tokio::test]
     async fn branch_before_second_of_identical_texts_and_side_through_settled_a() {
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         // Два хода с одинаковым текстом различаются только идентификаторами и точкой.
         assert!(matches!(
             branch(&pool, &history, history.m1).await,
@@ -1186,7 +1187,7 @@ mod tests {
     #[tokio::test]
     async fn side_never_falls_back_to_older_settled_turn() {
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         let (b_input, _) = activate_b(&pool, &history).await;
         // Неверная попытка и граница вместо активного хода — отказ, не выбор M1/M2.
         let mut conn = pool.acquire().await.unwrap();
@@ -1225,7 +1226,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_owner_stale_execution_and_conflicted_cut_are_refused() {
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         let other_owner = Uuid::now_v7();
         sqlx::query("insert into owners(id) values($1)")
             .bind(other_owner)
@@ -1271,7 +1272,7 @@ mod tests {
     #[tokio::test]
     async fn attachment_steer_background_and_compaction_are_refused() {
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         // Вложение в выбранном ходе: точка есть, но обычнОго текстового хода нет.
         let attachment = Uuid::now_v7();
         sqlx::query("update inputs set content=$2 where id=$1")
@@ -1286,7 +1287,7 @@ mod tests {
         ));
 
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         let command: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
             .bind(history.m2)
             .fetch_one(&pool)
@@ -1308,7 +1309,7 @@ mod tests {
         ));
 
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         sqlx::query(
             "insert into background_tasks(conversation_id,task_id,execution_id,generation,source_revision,kind,description,state,started_at) values($1,'task-1',$2,1,1,'bash','synthetic','running',now())",
         )
@@ -1323,7 +1324,7 @@ mod tests {
         ));
 
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         sqlx::query("insert into compactions(id,conversation_id,execution_id,trigger) values($1,$2,$3,'auto')")
             .bind(Uuid::now_v7())
             .bind(history.seed.conversation_id)
@@ -1340,7 +1341,7 @@ mod tests {
     #[tokio::test]
     async fn open_decision_and_rewind_fence_are_refused() {
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         sqlx::query(
             "insert into requests(id,conversation_id,execution_id,generation,kind,native_request_id,state,request_payload) values($1,$2,$3,1,'permission','req-1','open','{}')",
         )
@@ -1356,7 +1357,7 @@ mod tests {
         ));
 
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         sqlx::query(
             "insert into conversation_rewinds(id,conversation_id,input_id,cut_input_id,from_seq,fence_generation,excerpt,restore_text,state,created_seq) values($1,$2,$3,$3,20,1,'','synthetic','seeded',100)",
         )
@@ -1375,7 +1376,7 @@ mod tests {
     #[tokio::test]
     async fn opencode_harness_branch_is_selectable() {
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         sqlx::query("update conversations set harness='opencode' where id=$1")
             .bind(history.seed.conversation_id)
             .execute(&pool)
@@ -1395,7 +1396,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_worker_keys_and_broken_lineage_are_refused() {
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         // Устаревший, верхний регистр, нулевой и короткий ключи не пересчитываются в «похожие».
         for bad in [
             "cut-before-m3".to_owned(),
@@ -1469,7 +1470,7 @@ mod tests {
     #[tokio::test]
     async fn active_turn_with_a_cut_is_refused() {
         let pool = crate::testkit::db().await;
-        let history = history(&pool).await;
+        let history = seed_history(&pool).await;
         let (b_input, b_command) = activate_b(&pool, &history).await;
         sqlx::query(
             "insert into input_fork_cuts(input_id,command_id,execution_id,harness,native_session_id,cut) values($1,$2,$3,'pi',$4,$5)",
