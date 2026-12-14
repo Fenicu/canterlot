@@ -96,6 +96,8 @@ mod retention_keyset;
 mod scheduled_messages;
 #[path = "it/send_now.rs"]
 mod send_now;
+#[path = "it/session_catalog.rs"]
+mod session_catalog;
 #[path = "it/singletons.rs"]
 mod singletons;
 #[path = "it/sj_ingest.rs"]
