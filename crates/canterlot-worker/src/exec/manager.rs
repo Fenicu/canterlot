@@ -1257,17 +1257,30 @@ fn terminal_self(command: &Command) -> Vec<(String, u32)> {
     vec![(command.command_id.clone(), command.dispatch_attempt)]
 }
 
+/// Отложенный итог по свежему состоянию хранилища в той же записи: повторные вызовы
+/// (освобождение, хвост актора, повторная выдача после рестарта) не плодят второй CJ,
+/// а переданная или уже погашенная попытка не возвращается в очередь второй раз.
 async fn defer_unhanded(shared: &Shared, command: &Command) -> Result<(), ExecError> {
+    let (command_id, attempt) = (command.command_id.clone(), command.dispatch_attempt);
+    let fact = Body::DispatchDeferred(InputDispatchDeferred {
+        command_id: command_id.clone(),
+        dispatch_attempt: attempt,
+        reason: "generation_closed".into(),
+    });
     shared
-        .cj(
-            vec![Body::DispatchDeferred(InputDispatchDeferred {
-                command_id: command.command_id.clone(),
-                dispatch_attempt: command.dispatch_attempt,
-                reason: "generation_closed".into(),
-            })],
-            terminal_self(command),
-        )
-        .await
+        .store
+        .call(move |store| {
+            let store = open(store)?;
+            if let Some(state) = store.command_state(&command_id)?
+                && (state.terminal || state.transmitted || state.attempt != attempt)
+            {
+                return Ok(());
+            }
+            store.append_cj_fact(fact)?;
+            store.mark_terminal(&command_id, attempt)
+        })
+        .await?;
+    Ok(())
 }
 
 /// Исполнения нет, оно закрыто или потеряно: управляющая служба отвечает сама.
@@ -1556,6 +1569,9 @@ pub(super) struct Actor {
     last_seq: u64,
     acked_seq: u64,
     closed_seq: Option<u64>,
+    /// Настоящий `JournalClosed` из SJ получен актором; запасной `closed_seq` из `Exited`
+    /// без него не доказывает, что все факты предшествующих записей учтены.
+    journal_closed: bool,
     finished: bool,
     orphaned: bool,
     released: bool,
@@ -1600,6 +1616,7 @@ impl Actor {
             last_seq: 0,
             acked_seq: 0,
             closed_seq: None,
+            journal_closed: false,
             finished: false,
             orphaned: false,
             released: false,
@@ -2413,38 +2430,36 @@ impl Actor {
     async fn release(&mut self) -> Result<(), ExecError> {
         // Каталог исполнения удаляется ниже: незавершённые загрузки возвращают ввод хабу.
         self.cancel_fetches().await?;
-        // Ввод или вливание, ушедшие сопровождению в IPC, но не подтверждённые им до
-        // закрытия журнала, больше никто не подберёт: сопровождение вышло, не прочитав
-        // сообщение, а журнал уже подтверждён целиком, поэтому передача по нему не
-        // началась. Возвращаем такой ввод хабу отложенным; переданный агенту не трогаем.
-        let execution = self.id.to_string();
-        let unacknowledged: Vec<Command> = self
-            .shared
-            .store
-            .call(move |store| {
-                let store = open(store)?;
-                let mut commands = Vec::new();
-                for command in store.stored_commands()? {
-                    if command.execution_id != execution
-                        || !matches!(
-                            command.kind,
-                            Some(Kind::DeliverInput(_)) | Some(Kind::SteerInput(_))
-                        )
-                    {
-                        continue;
-                    }
-                    let settled = store
-                        .command_state(&command.command_id)?
-                        .is_some_and(|state| state.terminal || state.transmitted);
-                    if !settled {
-                        commands.push(command);
-                    }
+        // Ввод, вручённый сопровождению в IPC, но не подтверждённый им до закрытия
+        // журнала, больше никто не подберёт: сопровождение вышло, не прочитав сообщение.
+        // Доказательство «передачи не было» — только настоящий `JournalClosed` в SJ,
+        // где все исходы ввода записаны раньше закрытия: по нему отсутствие передачи
+        // не вывод, а факт журнала. Кандидаты — ровно вручённые ключи этого актора,
+        // сверенные с inbox по текущей попытке, исполнению и поколению; переданное,
+        // погашенное и устаревшее отсекает свежая проверка в `defer_unhanded`.
+        if self.journal_closed {
+            let execution = self.id.to_string();
+            let generation = self.generation;
+            let mut handed: Vec<(Uuid, u32)> = self.handed.iter().copied().collect();
+            handed.sort_unstable();
+            for (command_id, attempt) in handed {
+                let command = self
+                    .shared
+                    .store
+                    .call(move |store| {
+                        let store = open(store)?;
+                        let command = store.inbox_command(&command_id.to_string(), attempt)?;
+                        Ok(command.filter(|command| {
+                            command.execution_id == execution
+                                && command.execution_generation == generation
+                                && matches!(command.kind, Some(Kind::DeliverInput(_)))
+                        }))
+                    })
+                    .await?;
+                if let Some(command) = command {
+                    defer_unhanded(&self.shared, &command).await?;
                 }
-                Ok(commands)
-            })
-            .await?;
-        for command in &unacknowledged {
-            defer_unhanded(&self.shared, command).await?;
+            }
         }
         self.uploads.clear();
         let outcome = self
@@ -2832,7 +2847,10 @@ impl Actor {
                         info.outcome = outcome;
                     });
                 }
-                Body::JournalClosed(_) => self.closed_seq = Some(record.seq),
+                Body::JournalClosed(_) => {
+                    self.closed_seq = Some(record.seq);
+                    self.journal_closed = true;
+                }
                 // Причина отказа запуска приходит из журнала сопровождения с коротким кодом.
                 Body::AdapterDiagnostic(fact) if fact.kind == "start_failed" => {
                     log_start_failure(self.id, &fact.event_type);
@@ -4517,76 +4535,216 @@ mod tests {
         thread.close().await.unwrap();
     }
 
-    /// Ввод, ушедший сопровождению в IPC, но так и не подтверждённый им до закрытия
-    /// журнала (сопровождение вышло, не прочитав сообщение), на освобождении
-    /// возвращается хабу отложенным; уже переданный агенту ввод не трогается.
+    /// Сквозной путь освобождения: вручённый в IPC ввод, который сопровождение так и
+    /// не подтвердило до настоящего `JournalClosed`, возвращается хабу ровно одним
+    /// CJ-фактом, даже если тот же ввод дублируется в waiting, pending и канале;
+    /// переданный, погашенный, устаревший/чужой и невручённый факты не получают.
     #[tokio::test]
-    async fn release_defers_a_handed_input_the_supervisor_never_acknowledged() {
+    async fn release_after_journal_close_defers_only_the_unacknowledged_handed_input() {
+        use canterlot_proto::worker::{
+            ipc::{Attached, Exited, ReceivedInput},
+            v1::{InputAccepted, InputTransmissionStarted, JournalClosed},
+        };
+
         let root = tempfile::tempdir().unwrap();
         let mut store = WorkerStore::open(&root.path().join("store")).unwrap();
         let id = Uuid::now_v7();
-        let waiting = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let eligible = Uuid::now_v7();
         let sent = Uuid::now_v7();
-        for cid in [waiting, sent] {
-            store
-                .accept_command(&Command {
-                    command_id: cid.to_string(),
-                    dispatch_attempt: 1,
-                    execution_id: id.to_string(),
-                    execution_generation: 1,
-                    kind: Some(Kind::DeliverInput(DeliverInput::default())),
-                })
-                .unwrap();
+        let settled = Uuid::now_v7();
+        let stale = Uuid::now_v7();
+        let wrong_execution = Uuid::now_v7();
+        let wrong_generation = Uuid::now_v7();
+        let steer = Uuid::now_v7();
+        let unhanded = Uuid::now_v7();
+        let deliver = |cid: Uuid, execution: Uuid, generation: u64, attempt: u32| Command {
+            command_id: cid.to_string(),
+            dispatch_attempt: attempt,
+            execution_id: execution.to_string(),
+            execution_generation: generation,
+            kind: Some(Kind::DeliverInput(DeliverInput::default())),
+        };
+        for command in [
+            deliver(eligible, id, 1, 1),
+            deliver(sent, id, 1, 1),
+            deliver(settled, id, 1, 1),
+            deliver(stale, id, 1, 2),
+            deliver(wrong_execution, other, 1, 1),
+            deliver(wrong_generation, id, 2, 1),
+            deliver(unhanded, id, 1, 1),
+            Command {
+                command_id: steer.to_string(),
+                dispatch_attempt: 1,
+                execution_id: id.to_string(),
+                execution_generation: 1,
+                kind: Some(Kind::SteerInput(Default::default())),
+            },
+        ] {
+            store.accept_command(&command).unwrap();
         }
-        store.note_transmitted(&sent.to_string()).unwrap();
         let thread = StoreThread::new(store);
-        let (relay, _rx) = mpsc::channel(1);
+        let (relay, _relay_rx) = mpsc::channel(1);
         let manager = ExecutionManager::new_with_runtime_dir(
             ExecutionConfig::default(),
             thread.client(),
             relay,
             Some(root.path().join("runtime")),
         );
-        let (_tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let mut actor = Actor::new(manager.shared.clone(), id, 1, rx);
-        actor.handed.insert((waiting, 1));
-        actor.handed.insert((sent, 1));
-        actor.release().await.unwrap();
+        for (cid, attempt) in [
+            (sent, 1),
+            (settled, 1),
+            (stale, 1),
+            (wrong_execution, 1),
+            (wrong_generation, 1),
+            (steer, 1),
+        ] {
+            actor.handed.insert((cid, attempt));
+        }
+        let eligible_command = deliver(eligible, id, 1, 1);
+        actor.waiting.push_back(eligible_command.clone());
+        actor
+            .pending
+            .push_back(Msg::Command(eligible_command.clone()));
+        tx.send(Msg::Command(eligible_command)).unwrap();
+        let journal = Uuid::now_v7();
+        let (actor_end, mut supervisor_end) = tokio::net::UnixStream::pair().unwrap();
+        let (read, write) = actor_end.into_split();
+        let linked = spawn::Linked {
+            read,
+            write,
+            attached: Attached {
+                pid: 0,
+                start_ticks: 0,
+                sj_journal_id: journal.to_string(),
+                last_sj_seq: 0,
+                acked_sj_seq: 0,
+                received: vec![ReceivedInput {
+                    command_id: eligible.to_string(),
+                    dispatch_attempt: 1,
+                    state: "queued".into(),
+                }],
+                ipc_capabilities: vec![],
+                ..Default::default()
+            },
+        };
+        let execution_dir = root.path().join("exec");
+        let record = Ownership {
+            execution_id: id.to_string(),
+            exec_dir: execution_dir.to_string_lossy().into_owned(),
+            ipc_socket: execution_dir
+                .join("ipc.sock")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
+        let task = tokio::spawn(actor.run(Start::Reattach(Box::new((linked, record)))));
+        let record_body = |body: Body| JournalRecord {
+            seq: 0,
+            body: Some(RecordBody { body: Some(body) }),
+        };
+        let mut records = vec![
+            record_body(Body::TransmissionStarted(InputTransmissionStarted {
+                command_id: sent.to_string(),
+                dispatch_attempt: 1,
+                machine_time_ms: 1,
+            })),
+            record_body(Body::InputAccepted(InputAccepted {
+                command_id: settled.to_string(),
+                dispatch_attempt: 1,
+                machine_time_ms: 1,
+                fork_cut: None,
+            })),
+            record_body(Body::JournalClosed(JournalClosed {
+                execution_id: id.to_string(),
+                generation: 1,
+                reason: "user_stop".into(),
+            })),
+        ];
+        for (index, record) in records.iter_mut().enumerate() {
+            record.seq = index as u64 + 1;
+        }
+        write_message(
+            &mut supervisor_end,
+            &SupervisorToControl {
+                msg: Some(up::Msg::SjBatch(SjBatch {
+                    journal_id: journal.to_string(),
+                    records,
+                })),
+            },
+        )
+        .await
+        .unwrap();
+        tx.send(Msg::SjAck(3)).unwrap();
+        write_message(
+            &mut supervisor_end,
+            &SupervisorToControl {
+                msg: Some(up::Msg::Exited(Exited {
+                    reason: "user_stop".into(),
+                })),
+            },
+        )
+        .await
+        .unwrap();
+        task.await.unwrap();
         thread
             .client()
             .call(move |slot| {
                 let store = open(slot)?;
-                let waiting_state = store
-                    .command_state(&waiting.to_string())?
-                    .expect("waiting command state");
-                assert!(waiting_state.terminal, "unacknowledged input is settled");
+                let deferred = |cid: Uuid| {
+                    store
+                        .cj_records_from(1, usize::MAX)?
+                        .iter()
+                        .filter(|r| {
+                            matches!(
+                                r.body.as_ref().and_then(|b| b.body.as_ref()),
+                                Some(Body::DispatchDeferred(f)) if f.command_id == cid.to_string() && f.dispatch_attempt == 1
+                            )
+                        })
+                        .count()
+                };
+                assert_eq!(deferred(eligible), 1, "unacknowledged handed input once");
+                assert!(
+                    store
+                        .command_state(&eligible.to_string())?
+                        .expect("eligible state")
+                        .terminal
+                );
+                for cid in [sent, settled, wrong_execution, wrong_generation, steer, unhanded] {
+                    assert_eq!(deferred(cid), 0, "no defer for {cid}");
+                }
+                assert_eq!(deferred(stale), 0, "no defer for a stale attempt");
                 let sent_state = store
                     .command_state(&sent.to_string())?
-                    .expect("sent command state");
+                    .expect("sent state");
+                assert!(sent_state.transmitted && !sent_state.terminal);
                 assert!(
-                    !sent_state.terminal,
-                    "transmitted input keeps its supervisor outcome"
-                );
-                let records = store.cj_records_from(1, usize::MAX)?;
-                assert!(
-                    records.iter().any(|r| matches!(
-                        r.body.as_ref().and_then(|b| b.body.as_ref()),
-                        Some(Body::DispatchDeferred(f)) if f.command_id == waiting.to_string()
-                    )),
-                    "unacknowledged input is deferred back to the hub"
+                    store
+                        .command_state(&settled.to_string())?
+                        .expect("settled state")
+                        .terminal
                 );
                 assert!(
-                    !records.iter().any(|r| matches!(
-                        r.body.as_ref().and_then(|b| b.body.as_ref()),
-                        Some(Body::DispatchDeferred(f)) if f.command_id == sent.to_string()
-                    )),
-                    "transmitted input is never deferred back"
+                    !store
+                        .command_state(&steer.to_string())?
+                        .expect("steer state")
+                        .terminal,
+                    "steer keeps its own outcome path"
+                );
+                assert!(
+                    !store
+                        .command_state(&unhanded.to_string())?
+                        .expect("unhanded state")
+                        .terminal,
+                    "never-handed input is not swept"
                 );
                 Ok(())
             })
             .await
             .unwrap();
-        drop(actor);
+        drop(supervisor_end);
         manager.shutdown().await;
         thread.close().await.unwrap();
     }
