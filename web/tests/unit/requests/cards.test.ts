@@ -178,6 +178,63 @@ describe('PWA Request Cards', () => {
     }
   });
 
+  it('codex_multiple_choice_shows_the_fixed_notice_keeps_exact_labels_and_submits_once', async () => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    let resolveDecision!: () => void;
+    const onDecision = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDecision = resolve;
+        })
+    );
+    const notice = 'Ответ сохранится в истории и может попасть в ветку. Не передавайте секреты';
+    const request: RequestItem = {
+      id: 'req-codex-multiple',
+      conversationId: 'conv-1',
+      kind: 'question',
+      state: 'open',
+      payload: {
+        questions: [
+          {
+            id: 'q0',
+            text: 'Что выбрать?',
+            notice,
+            options: [{ label: 'Alpha' }, { label: 'Gamma' }],
+            multi_select: true,
+            allow_custom: false,
+            is_secret: false
+          }
+        ]
+      }
+    };
+    const instance = mount(QuestionCard, { target, props: { request, onDecision } });
+    flushSync();
+    const noticeEl = target.querySelector<HTMLElement>('[data-question-notice]')!;
+    expect(noticeEl.textContent).toBe(notice);
+    const alpha = target.querySelector<HTMLElement>('[data-option="Alpha"]')!;
+    expect(noticeEl.compareDocumentPosition(alpha) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(target.querySelector('input[data-custom="true"]')).toBeNull();
+    alpha.click();
+    flushSync();
+    expect(target.querySelector<HTMLButtonElement>('button[type=submit]')!.disabled).toBe(false);
+    target.querySelector<HTMLElement>('[data-option="Gamma"]')!.click();
+    flushSync();
+    const submit = target.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    submit.click();
+    submit.click();
+    flushSync();
+    expect(onDecision).toHaveBeenCalledTimes(1);
+    expect(onDecision).toHaveBeenCalledWith({
+      kind: 'question',
+      answers: { q0: ['Alpha', 'Gamma'] }
+    });
+    expect(submit.disabled).toBe(true);
+    resolveDecision();
+    await vi.waitFor(() => expect(submit.disabled).toBe(false));
+    unmount(instance);
+  });
+
   it('secret_custom_answer_keeps_its_spaces', async () => {
     const target = document.createElement('div');
     document.body.appendChild(target);

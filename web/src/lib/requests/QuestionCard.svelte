@@ -13,6 +13,7 @@
     id: string;
     text: string;
     header?: string;
+    notice?: string;
     options?: Array<string | QuestionOption>;
     multi_select?: boolean;
     allow_custom?: boolean;
@@ -45,6 +46,7 @@
   let selectedSingle = $state<Record<string, string>>({});
   let selectedMulti = $state<Record<string, string[]>>({});
   let customValues = $state<Record<string, string>>({});
+  let submitting = $state(false);
 
   $effect(() => {
     if (request.winnerDecision && typeof request.winnerDecision === 'object') {
@@ -78,6 +80,7 @@
           id: String(qRec.id ?? `q${idx}`),
           text: String(qRec.text ?? qRec.question ?? ''),
           header: qRec.header ? String(qRec.header) : undefined,
+          notice: qRec.notice ? String(qRec.notice) : undefined,
           options: Array.isArray(qRec.options) ? (qRec.options as Array<string | QuestionOption>) : undefined,
           multi_select: Boolean(qRec.multi_select ?? qRec.multiSelect),
           allow_custom: Boolean(qRec.allow_custom ?? qRec.is_other ?? qRec.allowCustom ?? qRec.isOther),
@@ -93,6 +96,7 @@
           id: String(rec.id ?? 'q0'),
           text: String(rec.text ?? rec.question ?? ''),
           header: rec.header ? String(rec.header) : undefined,
+          notice: rec.notice ? String(rec.notice) : undefined,
           options: Array.isArray(rec.options) ? (rec.options as Array<string | QuestionOption>) : undefined,
           multi_select: Boolean(rec.multi_select ?? rec.multiSelect),
           allow_custom: Boolean(rec.allow_custom ?? rec.is_other ?? rec.allowCustom ?? rec.isOther),
@@ -106,7 +110,7 @@
   }
 
   const questions = $derived(normalizeQuestions(request.payload));
-  const isDisabled = $derived(disabled || request.state !== 'open');
+  const isDisabled = $derived(disabled || request.state !== 'open' || submitting);
   const facts = $derived(
     waitFactsFromRequest('question', request.payload, request.createdAt)
   );
@@ -234,7 +238,7 @@
 
   async function handleSubmit(e: MouseEvent | SubmitEvent) {
     e.preventDefault();
-    if (isDisabled) return;
+    if (isDisabled || submitting) return;
 
     if (formEl) {
       const inputs = formEl.querySelectorAll<HTMLInputElement>('input[data-custom="true"]');
@@ -250,10 +254,15 @@
     if (!complete) return;
     const answers: Record<string, string | string[]> = {};
     for (const q of questions) answers[q.id] = answerOf(q);
-    await onDecision({
-      kind: 'question',
-      answers
-    });
+    submitting = true;
+    try {
+      await onDecision({
+        kind: 'question',
+        answers
+      });
+    } finally {
+      submitting = false;
+    }
   }
 </script>
 
@@ -303,6 +312,10 @@
             <span class="counter">{qIndex + 1} из {questions.length}</span>
           {/if}
         </div>
+
+        {#if q.notice}
+          <p class="q-notice" data-question-notice>{q.notice}</p>
+        {/if}
 
         {#if q.options && q.options.length > 0}
           <span class="selection-mode">
@@ -471,6 +484,16 @@
     font-weight: var(--weight-semibold);
     line-height: var(--lh-tight);
     color: var(--text);
+    overflow-wrap: anywhere;
+  }
+
+  .q-notice {
+    margin: var(--s0);
+    padding: var(--s2) var(--s3);
+    border-radius: var(--radius-sm);
+    background: var(--warning-soft);
+    color: var(--text);
+    font-size: var(--fs-meta);
     overflow-wrap: anywhere;
   }
 
