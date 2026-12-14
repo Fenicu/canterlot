@@ -585,6 +585,18 @@ fn validate_start_ids(spec: &StartSpec) -> Result<(), AdapterError> {
     Ok(())
 }
 
+/// Подтверждается только ревизия, которую этот запуск сам установил в новой
+/// сессии. Возобновление и форк наследуют прежнюю системную инструкцию и могут
+/// добавить к ней новую, но убрать старую не умеют; доказать, что модель видит
+/// именно текущую, по ним нельзя. Ноль — обычный ход без подтверждения.
+fn inline_installed_on_launch(fresh_session: bool, revision: u64) -> u64 {
+    if fresh_session && revision > 0 {
+        revision
+    } else {
+        0
+    }
+}
+
 /// `provider/model` каталога в `Model.Ref`; усилие OpenCode называет вариантом.
 fn model_ref(model: &str, effort: &str) -> Option<Value> {
     let (provider, id) = model.split_once('/')?;
@@ -1694,8 +1706,9 @@ impl OpenCodeAdapter {
         }
         self.inline_revision = crate::adapter::inline_next_guidance::revision(spec);
         let (env, password) = self.launch_env(&spec.instructions).await?;
+        let fresh_session = spec.native_conversation_id.is_none() && spec.fork.is_none();
         let fresh_fork = self.launch(spec, &env, password, group).await?;
-        self.inline_installed = self.inline_revision;
+        self.inline_installed = inline_installed_on_launch(fresh_session, self.inline_revision);
         self.model = spec.model.clone();
         self.effort = spec.effort.clone();
         self.instructions = spec.instructions.clone();
@@ -3570,6 +3583,14 @@ mod tests {
             .iter()
             .map(|provider| ((*provider).to_owned(), "model".to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn inline_provenance_is_claimed_only_for_a_fresh_session() {
+        assert_eq!(inline_installed_on_launch(true, 7), 7);
+        assert_eq!(inline_installed_on_launch(true, 0), 0);
+        assert_eq!(inline_installed_on_launch(false, 7), 0, "resume or fork");
+        assert_eq!(inline_installed_on_launch(false, 0), 0);
     }
 
     #[test]
