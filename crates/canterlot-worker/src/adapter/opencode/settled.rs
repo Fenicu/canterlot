@@ -1663,7 +1663,7 @@ mod tests {
         // Удержанный конец хода раньше событий нового прогона.
         let mut seen = Vec::new();
         for _ in 0..6 {
-            if matches!(adapter.events.front(), None) {
+            if adapter.events.front().is_none() {
                 break;
             }
             let event = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
