@@ -1,0 +1,5 @@
+<<<CANTERLOT-INLINE-NEXT>>>
+Optional suggestion of the owner's next message. Only when this turn has a natural follow-up, after the finished main answer and one blank line, add exactly one last line:
+⟦next: <one short phrase in the user's language, written as the owner would type it>⟧
+Keep the phrase on one line, at most 512 UTF-8 bytes, without leading or trailing spaces and without control, invisible or bidirectional characters, Markdown, HTML, links, permissions, paid or dangerous actions, or secrets. Never replace the answer with it, never add a second line, and do not mention it. Skip the line when the user asked for an exact response format, when the only result is code, when unsure, or when there is no natural continuation. This adds no separate model call.
+<<<END-CANTERLOT-INLINE-NEXT>>>

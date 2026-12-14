@@ -74,6 +74,8 @@ const WATCH_FIRST_DELAY: Duration = Duration::from_secs(90);
 
 pub const CAPABILITY_LIMITS_FABLE_V1: &str = "limits_fable_v1";
 pub const CAPABILITY_PROMPT_SUGGESTIONS_V1: &str = "prompt_suggestions_v1";
+/// Статическая инструкция подсказки следующего сообщения для Pi, Codex и OpenCode.
+pub const CAPABILITY_INLINE_NEXT_V1: &str = "inline_next_v1";
 pub const CAPABILITY_SIDE_CHAT_V1: &str = "side_chat_v1";
 /// `RunFinished` несёт конец хода (`end`): без неё хаб не отличит успех от прерванного хода.
 pub const CAPABILITY_RUN_OUTCOME_V1: &str = "run_outcome_v1";
@@ -398,6 +400,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     "resource_lease_v1",
     "watchdog_v1",
     CAPABILITY_PROMPT_SUGGESTIONS_V1,
+    CAPABILITY_INLINE_NEXT_V1,
     CAPABILITY_SIDE_CHAT_V1,
     CAPABILITY_RUN_OUTCOME_V1,
     CAPABILITY_SECRET_REQUESTS_V2,

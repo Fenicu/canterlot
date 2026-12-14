@@ -43,6 +43,7 @@ fn claude_args(td: &TempDir, isolate_mcp: bool, mode: InstructionMode) -> Vec<St
         isolate_mcp,
         dil_hint: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_auto_memory: false,
     };
     build_args(&spec, &ClaudeCodeConfig::default())
@@ -105,6 +106,7 @@ fn claude_mcp_config_names_only_canterlot() {
         isolate_mcp: true,
         dil_hint: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_auto_memory: false,
     };
     write_exec_files(
@@ -287,6 +289,7 @@ fn claude_mcp_json(
         isolate_mcp: true,
         dil_hint: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_auto_memory: false,
     };
     write_exec_files_with(
@@ -358,6 +361,7 @@ fn claude_mcp_config_with_no_allowed_server_is_exactly_as_before() {
         isolate_mcp: true,
         dil_hint: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_auto_memory: false,
     };
     write_exec_files(
@@ -542,6 +546,7 @@ for line in sys.stdin:
                 instructions: instructions(mode),
                 isolate_mcp,
                 prompt_suggestions: false,
+                inline_suggestion_revision: 0,
                 disable_claude_auto_memory: false,
                 fork: None,
             }

@@ -248,6 +248,7 @@ impl PresetHarness {
             instructions,
             isolate_mcp: false,
             prompt_suggestions: false,
+            inline_suggestion_revision: 0,
             disable_claude_auto_memory: false,
             fork,
         };
@@ -523,6 +524,7 @@ async fn resume_of_a_missing_rollout_fails_once_without_a_path() {
         instructions: clean_spec(),
         isolate_mcp: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_claude_auto_memory: false,
         fork: None,
     };

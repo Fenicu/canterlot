@@ -508,6 +508,7 @@ impl Fake {
             },
             isolate_mcp: false,
             prompt_suggestions: false,
+            inline_suggestion_revision: 0,
             disable_claude_auto_memory: false,
             fork: None,
         };
@@ -2970,6 +2971,7 @@ async fn start_refused_when_cli_missing_or_old_or_broken() {
             },
             isolate_mcp: false,
             prompt_suggestions: false,
+            inline_suggestion_revision: 0,
             disable_claude_auto_memory: false,
             fork: None,
         };
@@ -3027,6 +3029,7 @@ async fn start_fails_when_app_server_exits_at_once() {
         },
         isolate_mcp: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_claude_auto_memory: false,
         fork: None,
     };
@@ -3863,6 +3866,7 @@ async fn live_probe() {
         },
         isolate_mcp: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_claude_auto_memory: false,
         fork: None,
     };
@@ -4090,6 +4094,7 @@ async fn live_smoke() {
         },
         isolate_mcp: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_claude_auto_memory: false,
         fork: None,
     };
@@ -4351,6 +4356,7 @@ async fn live_smoke() {
         },
         isolate_mcp: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_claude_auto_memory: false,
         fork: None,
     };
@@ -4431,6 +4437,7 @@ async fn live_smoke() {
         instructions: clean_instructions(),
         isolate_mcp: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_claude_auto_memory: false,
         fork: None,
     };

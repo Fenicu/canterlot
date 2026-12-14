@@ -946,6 +946,7 @@ mod tests {
             instructions: super::super::owner_instructions(),
             isolate_mcp: false,
             prompt_suggestions: false,
+            inline_suggestion_revision: 0,
             disable_claude_auto_memory: false,
             fork: None,
         });

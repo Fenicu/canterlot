@@ -296,6 +296,8 @@ struct Supervisor {
     session_tools_v1: bool,
     /// Хаб включил подсказки и знает запись `PromptSuggested`.
     prompt_suggestions: bool,
+    /// Ревизия согласия, которую запуск вправе установить; ноль — инструкции нет.
+    inline_suggestion_revision: u64,
     /// Ввод хода, после которого CLI может прислать подсказку; передача следующего ввода
     /// его снимает, и запоздавшая подсказка прошлого хода уже не пишется.
     suggestion_turn: Option<Uuid>,
@@ -620,6 +622,7 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         background_v1: false,
         session_tools_v1: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         suggestion_turn: None,
         git_head: None,
         turn_cut: false,
@@ -2704,6 +2707,7 @@ impl Supervisor {
         self.mcp_servers_v1 = start.mcp_servers_v1;
         self.session_tools_v1 = start.session_tools_v1;
         self.prompt_suggestions = start.prompt_suggestions && !start.isolate_mcp;
+        self.inline_suggestion_revision = start.inline_suggestion_revision;
         self.harness = start.profile.clone();
         self.fork_at_v1 = start.fork_at_v1;
         self.fork_pending = start.fork_at_v1 && start.fork_recipe.is_some();
@@ -2743,6 +2747,7 @@ impl Supervisor {
             instructions,
             isolate_mcp: start.isolate_mcp,
             prompt_suggestions: self.prompt_suggestions,
+            inline_suggestion_revision: self.inline_suggestion_revision,
             disable_claude_auto_memory: start.disable_claude_auto_memory,
             fork: start
                 .fork_recipe
@@ -3540,6 +3545,16 @@ impl Supervisor {
                 main_assistant_text,
             } => {
                 self.open_blocks.insert(block_id, OpenBlock::new());
+                // Подтверждается только ревизия, с которой текущий адаптер действительно
+                // установил инструкцию; запрошенная ревизия сама по себе ничего не значит.
+                let inline_suggestion_revision = if main_assistant_text {
+                    self.adapter
+                        .as_ref()
+                        .map(|adapter| adapter.inline_suggestion_revision())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 self.record(Body::BlockStarted(BlockStarted {
                     block_id: block_id.to_string(),
                     rev: 1,
@@ -3554,6 +3569,7 @@ impl Supervisor {
                     summary: summary.unwrap_or_default(),
                     approved_by: approved_by.unwrap_or_default(),
                     main_assistant_text,
+                    inline_suggestion_revision,
                 }))?;
             }
             AdapterEvent::BlockDelta { block_id, append } => {
@@ -5011,6 +5027,45 @@ mod tests {
         assert!(!started(plain).main_assistant_text);
     }
 
+    /// Подтверждённая ревизия инструкции доходит до журнала только у главного текста;
+    /// обычный блок и блок без подтверждения остаются с нулём.
+    #[tokio::test]
+    async fn block_started_carries_the_installed_inline_revision() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().inline_revision = 6;
+        let main = Uuid::now_v7();
+        supervisor
+            .on_adapter_event(AdapterEvent::BlockStarted {
+                block_id: main,
+                kind: crate::adapter::BlockKind::Text,
+                input_command_id: None,
+                parent: None,
+                agent: String::new(),
+                model: String::new(),
+                tool_name: None,
+                summary: None,
+                approved_by: None,
+                main_assistant_text: true,
+            })
+            .await
+            .unwrap();
+        let plain = start_text_block(&mut supervisor).await;
+        let bodies = shipped_bodies(&mut supervisor);
+        let started = |id: Uuid| {
+            bodies
+                .iter()
+                .find_map(|body| match body {
+                    Body::BlockStarted(started) if started.block_id == id.to_string() => {
+                        Some(started)
+                    }
+                    _ => None,
+                })
+                .expect("block start recorded")
+        };
+        assert_eq!(started(main).inline_suggestion_revision, 6);
+        assert_eq!(started(plain).inline_suggestion_revision, 0);
+    }
+
     /// Мелкие дельты копятся в памяти блока и уходят одной записью только по сбросу.
     #[tokio::test]
     async fn small_deltas_are_held_until_a_flush() {
@@ -5460,6 +5515,8 @@ mod tests {
         late_evidence: VecDeque<crate::adapter::LateSettledEvidence>,
         /// Тексты, ушедшие в адаптер.
         transmit_texts: Vec<String>,
+        /// Ревизия инструкции подсказки, которую адаптер якобы установил.
+        inline_revision: u64,
         /// Текст отказа, который адаптер вернёт вместо приёма ввода.
         reject_reason: Option<String>,
         /// Порядок «рецепт израсходован» и «ввод ушёл в адаптер».
@@ -5502,6 +5559,9 @@ mod tests {
 
         fn fork_cut(&self, _command_id: Uuid) -> Option<String> {
             self.state.lock().unwrap().fork_cut.clone()
+        }
+        fn inline_suggestion_revision(&self) -> u64 {
+            self.state.lock().unwrap().inline_revision
         }
 
         fn take_late_settled_evidence(
@@ -5772,6 +5832,7 @@ mod tests {
             background_v1: false,
             session_tools_v1: false,
             prompt_suggestions: false,
+            inline_suggestion_revision: 0,
             suggestion_turn: None,
             git_head: None,
             turn_cut: false,

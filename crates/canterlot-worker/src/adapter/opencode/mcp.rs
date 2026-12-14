@@ -44,6 +44,7 @@ pub fn config_content(
     relay_secret: Option<&str>,
     suppress_side_effects: bool,
     dil_hint: bool,
+    inline_hint: bool,
 ) -> String {
     let environment: serde_json::Map<String, Value> = relay_secret
         .map(|secret| (canterlot_mcp::RELAY_SECRET_ENV.to_owned(), secret.into()))
@@ -69,12 +70,23 @@ pub fn config_content(
     if suppress_side_effects {
         content["plugins"] = plugin_removals().into();
     }
-    if dil_hint {
+    if dil_hint || inline_hint {
         // Только этот ключ: остальные поля слоя и политика каталогов не тронуты,
-        // записи `instructions` разных документов OpenCode объединяет.
-        content["instructions"] = json!([crate::adapter::dil_guidance::hint_path(exec_dir)
-            .display()
-            .to_string()]);
+        // записи `instructions` разных документов OpenCode объединяет. Порядок тот же,
+        // что у текстовых адаптеров: сначала DIL, затем подсказка следующего сообщения.
+        let mut files = Vec::new();
+        if dil_hint {
+            files.push(crate::adapter::dil_guidance::hint_path(exec_dir));
+        }
+        if inline_hint {
+            files.push(crate::adapter::inline_next_guidance::hint_path(exec_dir));
+        }
+        content["instructions"] = json!(
+            files
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+        );
     }
     content.to_string()
 }
@@ -246,6 +258,7 @@ mod tests {
             Some("secret"),
             true,
             false,
+            false,
         ))
         .unwrap();
         assert_eq!(
@@ -267,6 +280,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         ))
         .unwrap();
         assert!(content.get("plugins").is_none());
@@ -285,6 +299,7 @@ mod tests {
             None,
             false,
             true,
+            false,
         ))
         .unwrap();
         assert_eq!(
@@ -301,6 +316,45 @@ mod tests {
             content,
             json!({"plugins": ["-opencode.fork-notice", "-opencode.goal"]})
         );
+    }
+
+    #[test]
+    fn execution_layer_keeps_dil_first_and_appends_the_inline_next_guidance() {
+        let content: Value = serde_json::from_str(&config_content(
+            Path::new("/opt/relay"),
+            Path::new("/srv/execution"),
+            None,
+            false,
+            true,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(
+            content["instructions"],
+            json!([
+                "/srv/execution/dil-guidance.md",
+                "/srv/execution/inline-next-guidance.md"
+            ])
+        );
+        // Выключенная подсказка оставляет байты слоя прежними.
+        let off = config_content(
+            Path::new("/opt/relay"),
+            Path::new("/srv/execution"),
+            None,
+            false,
+            false,
+            false,
+        );
+        let dil = config_content(
+            Path::new("/opt/relay"),
+            Path::new("/srv/execution"),
+            None,
+            false,
+            true,
+            false,
+        );
+        assert!(!off.contains("inline-next-guidance"), "{off}");
+        assert!(!dil.contains("inline-next-guidance"), "{dil}");
     }
 
     #[test]

@@ -217,6 +217,10 @@ pub struct CodexAdapter {
     isolate_mcp: bool,
     /// Подсказка DIL положена этому разговору (обычный разговор владельца).
     dil_hint: bool,
+    /// Ревизия согласия на подсказку следующего сообщения; ноль — инструкции нет.
+    inline_revision: u64,
+    /// Ревизия, которую тред действительно видел; ноль — подтверждения нет.
+    inline_installed: u64,
     /// `[execution].delegate_mcp_servers`: серверы владельца, разрешённые делегату.
     delegate_mcp: Vec<String>,
     /// Разрешённые серверы, оставленные в копии `config.toml` последнего запуска.
@@ -390,6 +394,8 @@ impl CodexAdapter {
             ephemeral_thread: false,
             isolate_mcp: false,
             dil_hint: false,
+            inline_revision: 0,
+            inline_installed: 0,
             delegate_mcp: Vec::new(),
             delegate_mcp_kept: Vec::new(),
             delegate_mcp_reported: Vec::new(),
@@ -1774,12 +1780,14 @@ impl CodexAdapter {
         // перезапуск.
         self.ephemeral_thread = spec.fork.as_ref().is_some_and(|fork| !fork.is_branch());
         self.dil_hint = crate::adapter::dil_guidance::eligible(spec);
-        let instructions = thread::compose_developer_instructions(
+        self.inline_revision = crate::adapter::inline_next_guidance::revision(spec);
+        let instructions = thread::compose_developer_instructions_with_inline(
             &spec.instructions,
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
             thread::ChangeNote::None,
             self.dil_hint,
+            self.inline_revision,
         );
         let model = (!spec.model.is_empty()).then(|| spec.model.clone());
         // Боковой чат: эфемерный форк умирает вместе с процессом сервера, поэтому
@@ -1855,7 +1863,15 @@ impl CodexAdapter {
                 (effective, true)
             }
         } else if let Some(native) = spec.native_conversation_id.as_deref() {
+            let seen = self.seen.as_ref().and_then(|store| store.read(native));
             self.queue_unseen_instructions(native);
+            // Запись треда переживает процесс: инструкция, которую он уже видел,
+            // остаётся установленной и после возобновления.
+            if seen.is_some_and(|seen| {
+                seen.matches_guidance(&spec.instructions, self.dil_hint, self.inline_revision)
+            }) {
+                self.inline_installed = self.inline_revision;
+            }
             let launch = ResumeLaunch {
                 mode: self.mode,
                 launch_mode: spec.instructions.mode,
@@ -1889,8 +1905,9 @@ impl CodexAdapter {
             // thread/start применил developerInstructions: тред видел их с начала.
             self.record_seen(
                 &effective.thread_id,
-                Seen::of_dil(&spec.instructions, self.dil_hint),
+                Seen::of_guidance(&spec.instructions, self.dil_hint, self.inline_revision),
             );
+            self.inline_installed = self.inline_revision;
             (effective, false)
         };
         let mut translator = Translator::new(&effective.thread_id, &effective.model);
@@ -2030,12 +2047,13 @@ impl CodexAdapter {
             None
         };
         self.configure_mcp_statuses();
-        let dev = thread::compose_developer_instructions(
+        let dev = thread::compose_developer_instructions_with_inline(
             &next,
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
             thread::change_note(&next),
             self.dil_hint,
+            self.inline_revision,
         );
         self.discard_server().await;
         let launch = ResumeLaunch {
@@ -2059,9 +2077,9 @@ impl CodexAdapter {
                 self.effort = effort;
                 // 0.172.0 применяет developerInstructions только на thread/start:
                 // новые инструкции доедут блоком в следующем ходе.
-                self.pending_instructions = Some(
-                    PendingInstructions::new(&dev).with_seen(Seen::of_dil(&next, self.dil_hint)),
-                );
+                self.pending_instructions = Some(PendingInstructions::new(&dev).with_seen(
+                    Seen::of_guidance(&next, self.dil_hint, self.inline_revision),
+                ));
                 self.instructions = next;
                 self.codex_home = new_home;
                 self.events.push_back(AdapterEvent::CliRestarted {
@@ -2352,6 +2370,8 @@ impl CodexAdapter {
         {
             let thread_id = self.thread_id();
             self.record_seen(&thread_id, seen);
+            // Блок инструкций доехал до модели: только теперь ревизия доказана.
+            self.inline_installed = seen.inline_revision;
         }
     }
 
@@ -2363,8 +2383,14 @@ impl CodexAdapter {
     fn queue_unseen_instructions(&mut self, thread_id: &str) {
         let seen = self.seen.as_ref().and_then(|store| store.read(thread_id));
         let stale = match seen {
-            Some(seen) => !seen.matches_dil(&self.instructions, self.dil_hint),
-            None => self.instructions.mode == InstructionMode::Preset || self.dil_hint,
+            Some(seen) => {
+                !seen.matches_guidance(&self.instructions, self.dil_hint, self.inline_revision)
+            }
+            None => {
+                self.instructions.mode == InstructionMode::Preset
+                    || self.dil_hint
+                    || self.inline_revision > 0
+            }
         };
         if !stale {
             return;
@@ -2377,17 +2403,17 @@ impl CodexAdapter {
             revision = self.instructions.revision,
             "thread has not seen the current instructions; sending them with the next turn"
         );
-        let dev = thread::compose_developer_instructions(
+        let dev = thread::compose_developer_instructions_with_inline(
             &self.instructions,
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
             thread::change_note(&self.instructions),
             self.dil_hint,
+            self.inline_revision,
         );
-        self.pending_instructions = Some(
-            PendingInstructions::new(&dev)
-                .with_seen(Seen::of_dil(&self.instructions, self.dil_hint)),
-        );
+        self.pending_instructions = Some(PendingInstructions::new(&dev).with_seen(
+            Seen::of_guidance(&self.instructions, self.dil_hint, self.inline_revision),
+        ));
     }
 
     /// Запомнить, что тред видел эти инструкции. Эфемерный форк записей не оставляет;
@@ -2913,6 +2939,10 @@ async fn drain_to_eof(proc: &mut AppServerProcess, adapter: &mut CodexAdapter) {
 impl Adapter for CodexAdapter {
     fn isolates_mcp(&self) -> bool {
         true
+    }
+
+    fn inline_suggestion_revision(&self) -> u64 {
+        self.inline_installed
     }
 
     /// Пара `contextCompaction` приходит тем же каналом между ходами: итог чужого

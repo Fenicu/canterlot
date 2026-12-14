@@ -201,6 +201,8 @@ pub struct PiAdapter {
     translator: Option<Translator>,
     events: VecDeque<AdapterEvent>,
     spec: Option<StartSpec>,
+    /// Ревизия согласия, с которой текущий процесс действительно получил инструкцию.
+    inline_installed: u64,
     mode: RunMode,
     model: String,
     effort: String,
@@ -300,6 +302,7 @@ impl PiAdapter {
             translator: None,
             events: VecDeque::new(),
             spec: None,
+            inline_installed: 0,
             mode: RunMode::Owner,
             model: String::new(),
             effort: String::new(),
@@ -1174,12 +1177,14 @@ impl PiAdapter {
         // «Без инструкций» и пресет: Pi не ищет контекстные файлы сам, а получает
         // разрешённые от корня репозитория и текст пресета одним дополнением.
         let dil_hint = crate::adapter::dil_guidance::eligible(spec);
+        let inline_revision = crate::adapter::inline_next_guidance::revision(spec);
         let prepared = context::prepare(
             &self.exec_dir,
             &layout.workdir,
             &home,
             &spec.instructions,
             dil_hint,
+            inline_revision,
         )
         .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
         for problem in prepared.problems {
@@ -1309,9 +1314,9 @@ impl PiAdapter {
                 args.push(OsString::from("--append-system-prompt"));
                 args.push(path.into_os_string());
             }
-        } else if dil_hint {
-            // Владелец: поиск контекстных файлов Pi не отключаем, подсказка
-            // едет отдельным --append-system-prompt с файлом одной подсказки.
+        } else if dil_hint || inline_revision > 0 {
+            // Владелец: поиск контекстных файлов Pi не отключаем, подсказки
+            // едут отдельным --append-system-prompt с файлом одной композиции.
             if let Some(path) = prepared.path {
                 args.push(OsString::from("--append-system-prompt"));
                 args.push(path.into_os_string());
@@ -1497,6 +1502,11 @@ impl PiAdapter {
             primary: spec.fork.is_none() && !isolated,
         });
         self.spec = Some(spec.clone());
+        self.inline_installed = if prepared.inline_included {
+            inline_revision
+        } else {
+            0
+        };
         Ok(Started {
             native_conversation_id: session,
             cli_pid: pid,
@@ -1511,6 +1521,7 @@ impl PiAdapter {
         self.clear_late_prompt();
         self.clear_settled_runtime();
         self.live_catalog.reset_process();
+        self.inline_installed = 0;
         self.running = false;
         if let Some(proc) = self.proc.take() {
             let _ = proc.close(CloseMode::Graceful, self.stop_grace).await;
@@ -3479,6 +3490,9 @@ impl Adapter for PiAdapter {
     fn isolates_mcp(&self) -> bool {
         true
     }
+    fn inline_suggestion_revision(&self) -> u64 {
+        self.inline_installed
+    }
 
     fn take_late_settled_evidence(
         &mut self,
@@ -4797,6 +4811,7 @@ mod tests {
             },
             isolate_mcp: false,
             prompt_suggestions: false,
+            inline_suggestion_revision: 0,
             disable_claude_auto_memory: false,
             fork: None,
         });

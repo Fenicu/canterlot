@@ -268,6 +268,7 @@ fn clean_preset_args_exclude_owner_files_and_auto_memory() {
         isolate_mcp: false,
         dil_hint: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_auto_memory: false,
     };
     let args = build_args(&spec, &ClaudeCodeConfig::default()).unwrap();
@@ -585,6 +586,7 @@ impl RestartHarness {
             instructions: owner_spec(),
             isolate_mcp: false,
             prompt_suggestions: false,
+            inline_suggestion_revision: 0,
             disable_claude_auto_memory: false,
             fork: None,
         };
@@ -1340,6 +1342,7 @@ for line in sys.stdin:
         instructions: owner_spec(),
         isolate_mcp: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_claude_auto_memory: false,
         fork: None,
     };
@@ -1431,6 +1434,7 @@ sys.stdout.flush()
         instructions: owner_spec(),
         isolate_mcp: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_claude_auto_memory: false,
         fork: None,
     };
@@ -1504,6 +1508,7 @@ for line in sys.stdin:
         instructions: owner_spec(),
         isolate_mcp: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_claude_auto_memory: false,
         fork: None,
     };
@@ -1652,6 +1657,7 @@ fn auto_memory_launch<'a>(
         isolate_mcp: false,
         dil_hint: false,
         prompt_suggestions: false,
+        inline_suggestion_revision: 0,
         disable_auto_memory,
     }
 }

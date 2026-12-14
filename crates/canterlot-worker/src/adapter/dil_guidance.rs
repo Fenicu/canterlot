@@ -132,6 +132,7 @@ mod tests {
             },
             isolate_mcp,
             prompt_suggestions: false,
+            inline_suggestion_revision: 0,
             disable_claude_auto_memory: false,
             fork,
         }

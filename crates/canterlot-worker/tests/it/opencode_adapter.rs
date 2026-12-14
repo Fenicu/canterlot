@@ -90,6 +90,7 @@ impl Bench {
             instructions: instructions(InstructionMode::Owner, ""),
             isolate_mcp: false,
             prompt_suggestions: false,
+            inline_suggestion_revision: 0,
             disable_claude_auto_memory: false,
             fork: None,
         };

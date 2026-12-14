@@ -58,6 +58,8 @@ pub struct Selection {
 pub struct Prepared {
     pub path: Option<PathBuf>,
     pub problems: Vec<Problem>,
+    /// Инструкция подсказки следующего сообщения вошла в файл целиком.
+    pub inline_included: bool,
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -213,18 +215,20 @@ fn bounded(files: Vec<ContextFile>, preset: Option<&str>) -> (String, Vec<Proble
 
 /// Записать `<exec_dir>/canterlot-instructions.md` (0600) для режимов без
 /// инструкций владельца; в режиме владельца устаревший файл удаляется.
-/// Подсказка DIL дописывается один раз после собранного текста; в режиме
-/// владельца с подсказкой файл несёт только её, а поиск контекстных файлов
-/// Pi при этом не отключается (вызывающий не ставит `--no-context-files`).
+/// Подсказка DIL и инструкция подсказки следующего сообщения дописываются один раз
+/// после собранного текста, в этом порядке; в режиме владельца с подсказкой файл несёт
+/// только их, а поиск контекстных файлов Pi при этом не отключается (вызывающий не
+/// ставит `--no-context-files`).
 pub fn prepare(
     exec_dir: &Path,
     workdir: &Path,
     home: &Path,
     instructions: &InstructionSpec,
     dil_hint: bool,
+    inline_revision: u64,
 ) -> io::Result<Prepared> {
     let path = exec_dir.join("canterlot-instructions.md");
-    if instructions.mode == InstructionMode::Owner && !dil_hint {
+    if instructions.mode == InstructionMode::Owner && !dil_hint && inline_revision == 0 {
         match fs::symlink_metadata(&path) {
             Ok(_) => fs::remove_file(&path)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -233,13 +237,17 @@ pub fn prepare(
         return Ok(Prepared {
             path: None,
             problems: Vec::new(),
+            inline_included: false,
         });
     }
-    let (text, problems) = if instructions.mode == InstructionMode::Owner {
-        // Подсказка одна: контекстные файлы Pi читает сам, дублировать их нельзя.
+    let (text, problems, inline_included) = if instructions.mode == InstructionMode::Owner {
+        // Подсказки одни: контекстные файлы Pi читает сам, дублировать их нельзя.
+        let text = crate::adapter::dil_guidance::append_to("", dil_hint);
+        let included = inline_revision > 0;
         (
-            crate::adapter::dil_guidance::append_to("", dil_hint),
+            crate::adapter::inline_next_guidance::append_to(&text, inline_revision),
             Vec::new(),
+            included,
         )
     } else {
         let selection = select(workdir, home);
@@ -247,12 +255,15 @@ pub fn prepare(
             (instructions.mode == InstructionMode::Preset).then_some(instructions.text.as_str());
         let (text, mut problems) = bounded(selection.files, preset);
         problems.extend(selection.problems);
-        (
-            // Подсказка занимает место в общем пределе и не вытесняет текст:
-            // не влезает целиком — пропускается, собранное не урезается.
-            crate::adapter::dil_guidance::append_to_within(&text, dil_hint, MAX_TOTAL_BYTES),
-            problems,
-        )
+        // Подсказка DIL занимает место в общем пределе и не вытесняет текст:
+        // не влезает целиком — пропускается, собранное не урезается.
+        let text = crate::adapter::dil_guidance::append_to_within(&text, dil_hint, MAX_TOTAL_BYTES);
+        let (text, inline_included) = crate::adapter::inline_next_guidance::append_to_within(
+            &text,
+            inline_revision,
+            MAX_TOTAL_BYTES,
+        );
+        (text, problems, inline_included)
     };
     fs::create_dir_all(exec_dir)?;
     let temporary = exec_dir.join(format!(
@@ -265,6 +276,7 @@ pub fn prepare(
     Ok(Prepared {
         path: Some(path),
         problems,
+        inline_included,
     })
 }
 
@@ -519,7 +531,7 @@ mod tests {
             title: String::new(),
         };
 
-        let prepared = prepare(&exec, &repo, &home, &spec, false).unwrap();
+        let prepared = prepare(&exec, &repo, &home, &spec, false, 0).unwrap();
 
         let path = prepared.path.expect("instructions file");
         let text = fs::read_to_string(&path).unwrap();
@@ -544,7 +556,7 @@ mod tests {
             title: String::new(),
         };
 
-        let prepared = prepare(&exec, &repo, &home, &spec, true).unwrap();
+        let prepared = prepare(&exec, &repo, &home, &spec, true, 0).unwrap();
         let text = fs::read_to_string(prepared.path.expect("instructions file")).unwrap();
 
         assert!(text.contains("ROOT_CANARY"), "{text}");
@@ -562,6 +574,61 @@ mod tests {
     }
 
     #[test]
+    fn prepare_appends_the_inline_next_guidance_after_dil() {
+        let td = TempDir::new().unwrap();
+        let home = td.path().join("home");
+        let repo = repo(&home);
+        write(&repo.join("AGENTS.md"), "ROOT_CANARY");
+        let exec = td.path().join("exec");
+        let spec = InstructionSpec {
+            mode: InstructionMode::Preset,
+            text: "PRESET_CANARY".into(),
+            preset_id: None,
+            revision: 1,
+            title: String::new(),
+        };
+
+        let prepared = prepare(&exec, &repo, &home, &spec, true, 4).unwrap();
+        assert!(prepared.inline_included);
+        let text = fs::read_to_string(prepared.path.expect("instructions file")).unwrap();
+        assert_eq!(
+            text.matches("<<<CANTERLOT-INLINE-NEXT>>>").count(),
+            1,
+            "{text}"
+        );
+        let dil = text.find("<<<CANTERLOT-DIL-GUIDANCE>>>").unwrap();
+        let inline = text.find("<<<CANTERLOT-INLINE-NEXT>>>").unwrap();
+        assert!(inline > dil, "DIL stays first: {text}");
+        assert!(inline > text.find("PRESET_CANARY").unwrap(), "{text}");
+
+        // Без ревизии байты прежние: инструкции подсказки нет.
+        let prepared = prepare(&exec, &repo, &home, &spec, true, 0).unwrap();
+        assert!(!prepared.inline_included);
+        let text = fs::read_to_string(prepared.path.expect("instructions file")).unwrap();
+        assert!(!text.contains("CANTERLOT-INLINE-NEXT"), "{text}");
+    }
+
+    #[test]
+    fn owner_mode_carries_only_the_inline_next_guidance_when_dil_is_off() {
+        let td = TempDir::new().unwrap();
+        let home = td.path().join("home");
+        let workdir = td.path().join("work");
+        fs::create_dir_all(&workdir).unwrap();
+        let spec = InstructionSpec {
+            mode: InstructionMode::Owner,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        };
+        let prepared = prepare(&td.path().join("exec"), &workdir, &home, &spec, false, 7).unwrap();
+        assert!(prepared.inline_included);
+        let text = fs::read_to_string(prepared.path.expect("instructions file")).unwrap();
+        assert!(text.contains("<<<CANTERLOT-INLINE-NEXT>>>"), "{text}");
+        assert!(!text.contains("CANTERLOT-DIL-GUIDANCE"), "{text}");
+    }
+
+    #[test]
     fn prepare_skips_the_hint_when_it_would_exceed_the_total_limit() {
         let td = TempDir::new().unwrap();
         let workdir = td.path().join("work");
@@ -576,7 +643,7 @@ mod tests {
             title: String::new(),
         };
 
-        let prepared = prepare(&exec, &workdir, &workdir, &spec, true).unwrap();
+        let prepared = prepare(&exec, &workdir, &workdir, &spec, true, 0).unwrap();
         let text = fs::read_to_string(prepared.path.expect("instructions file")).unwrap();
 
         assert!(text.len() <= MAX_TOTAL_BYTES, "{}", text.len());
@@ -602,7 +669,7 @@ mod tests {
             title: String::new(),
         };
 
-        let prepared = prepare(&exec, &workdir, &workdir, &spec, true).unwrap();
+        let prepared = prepare(&exec, &workdir, &workdir, &spec, true, 0).unwrap();
         let text = fs::read_to_string(prepared.path.expect("instructions file")).unwrap();
 
         assert_eq!(
@@ -626,7 +693,7 @@ mod tests {
             revision: 1,
             title: String::new(),
         };
-        let path = prepare(&exec, &workdir, &workdir, &preset, false)
+        let path = prepare(&exec, &workdir, &workdir, &preset, false, 0)
             .unwrap()
             .path
             .unwrap();
@@ -639,7 +706,7 @@ mod tests {
             revision: 0,
             title: String::new(),
         };
-        let prepared = prepare(&exec, &workdir, &workdir, &owner, false).unwrap();
+        let prepared = prepare(&exec, &workdir, &workdir, &owner, false, 0).unwrap();
         assert!(prepared.path.is_none());
         assert!(!path.exists());
     }
@@ -659,7 +726,7 @@ mod tests {
             title: String::new(),
         };
 
-        let prepared = prepare(&exec, &repo, &home, &owner, true).unwrap();
+        let prepared = prepare(&exec, &repo, &home, &owner, true, 0).unwrap();
         let text = fs::read_to_string(prepared.path.expect("hint file")).unwrap();
 
         assert_eq!(

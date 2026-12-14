@@ -20,8 +20,9 @@ use std::{
 use uuid::Uuid;
 
 /// Что видел тред: то же сравнение, что `InstructionSpec::same_effect`, плюс
-/// подсказка DIL. Старые записи без поля читаются как «не видел» и получают
-/// подсказку блоком один раз при возобновлении.
+/// подсказка DIL и ревизия инструкции подсказки следующего сообщения. Старые
+/// записи без полей читаются как «не видел» и получают подсказку блоком один раз
+/// при возобновлении.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Seen {
     pub mode: InstructionMode,
@@ -29,28 +30,44 @@ pub struct Seen {
     pub revision: u64,
     #[serde(default)]
     pub dil_seen: bool,
+    #[serde(default)]
+    pub inline_revision: u64,
 }
 
 impl Seen {
     pub fn of(spec: &InstructionSpec) -> Self {
-        Self::of_dil(spec, false)
+        Self::of_guidance(spec, false, 0)
     }
 
     pub fn of_dil(spec: &InstructionSpec, dil_hint: bool) -> Self {
+        Self::of_guidance(spec, dil_hint, 0)
+    }
+
+    pub fn of_guidance(spec: &InstructionSpec, dil_hint: bool, inline_revision: u64) -> Self {
         Self {
             mode: spec.mode,
             preset_id: spec.preset_id,
             revision: spec.revision,
             dil_seen: dil_hint,
+            inline_revision,
         }
     }
 
     pub fn matches(&self, spec: &InstructionSpec) -> bool {
-        self.matches_dil(spec, false)
+        self.matches_guidance(spec, false, 0)
     }
 
     pub fn matches_dil(&self, spec: &InstructionSpec, dil_hint: bool) -> bool {
-        *self == Self::of_dil(spec, dil_hint)
+        self.matches_guidance(spec, dil_hint, 0)
+    }
+
+    pub fn matches_guidance(
+        &self,
+        spec: &InstructionSpec,
+        dil_hint: bool,
+        inline_revision: u64,
+    ) -> bool {
+        *self == Self::of_guidance(spec, dil_hint, inline_revision)
     }
 }
 
@@ -206,6 +223,7 @@ mod tests {
             preset_id: None,
             revision: 1,
             dil_seen: false,
+            inline_revision: 0,
         }
     }
 
@@ -229,6 +247,7 @@ mod tests {
         let old: Seen =
             serde_json::from_str(r#"{"mode":"clean","preset_id":null,"revision":0}"#).unwrap();
         assert!(!old.dil_seen);
+        assert_eq!(old.inline_revision, 0, "an old record saw no inline hint");
         assert!(old.matches_dil(&spec, false));
         assert!(
             !old.matches_dil(&spec, true),
@@ -247,6 +266,7 @@ mod tests {
             preset_id: None,
             revision: 2,
             dil_seen: true,
+            inline_revision: 3,
         };
         store.write("thread-hint", &record).unwrap();
         assert_eq!(store.read("thread-hint"), Some(record));

@@ -1043,6 +1043,8 @@ impl OpenCodeAdapter {
             image_models: HashMap::new(),
             instructions: owner_instructions(),
             applied: owner_instructions(),
+            inline_revision: 0,
+            inline_installed: 0,
             isolate_mcp: false,
             delegate_mcp: Vec::new(),
             delegate_mcp_kept: Vec::new(),
@@ -1575,11 +1577,16 @@ impl OpenCodeAdapter {
             .version
             .as_ref()
             .is_some_and(version::suppresses_side_effect_plugins);
-        // Подсказка DIL — только обычный разговор владельца; слой конфигурации
-        // тот же, что несёт MCP relay, каталоги владельца не подменяются.
+        // Подсказки DIL и следующего сообщения — только обычный разговор владельца;
+        // слой конфигурации тот же, что несёт MCP relay, каталоги владельца не подменяются.
         let dil_hint = !self.isolate_mcp && !self.side;
+        let inline_hint = self.inline_revision > 0 && !self.isolate_mcp && !self.side;
         if dil_hint {
             crate::adapter::dil_guidance::write_hint_file(&self.exec_dir)
+                .map_err(|_| AdapterError::StartFailed("instructions_failed"))?;
+        }
+        if inline_hint {
+            crate::adapter::inline_next_guidance::write_hint_file(&self.exec_dir)
                 .map_err(|_| AdapterError::StartFailed("instructions_failed"))?;
         }
         env.push((
@@ -1590,6 +1597,7 @@ impl OpenCodeAdapter {
                 self.broker.as_ref().map(Broker::relay_secret),
                 suppress_side_effects,
                 dil_hint,
+                inline_hint,
             )
             .into(),
         ));
@@ -1680,8 +1688,10 @@ impl OpenCodeAdapter {
         if let Some(native) = &spec.native_conversation_id {
             self.sweep_orphans(native).await;
         }
+        self.inline_revision = crate::adapter::inline_next_guidance::revision(spec);
         let (env, password) = self.launch_env(&spec.instructions).await?;
         let fresh_fork = self.launch(spec, &env, password, group).await?;
+        self.inline_installed = self.inline_revision;
         self.model = spec.model.clone();
         self.effort = spec.effort.clone();
         self.instructions = spec.instructions.clone();
@@ -3233,6 +3243,9 @@ impl OpenCodeAdapter {
 impl Adapter for OpenCodeAdapter {
     fn isolates_mcp(&self) -> bool {
         true
+    }
+    fn inline_suggestion_revision(&self) -> u64 {
+        self.inline_installed
     }
 
     fn take_late_settled_evidence(

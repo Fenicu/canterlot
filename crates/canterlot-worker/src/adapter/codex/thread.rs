@@ -206,6 +206,18 @@ pub fn compose_developer_instructions(
     note: ChangeNote<'_>,
     dil_hint: bool,
 ) -> String {
+    compose_developer_instructions_with_inline(spec, owner, server_block, note, dil_hint, 0)
+}
+
+/// То же, плюс инструкция подсказки следующего сообщения с действующей ревизией.
+pub fn compose_developer_instructions_with_inline(
+    spec: &InstructionSpec,
+    owner: &OwnerDefaults,
+    server_block: &str,
+    note: ChangeNote<'_>,
+    dil_hint: bool,
+    inline_revision: u64,
+) -> String {
     // Текст пресета — данные сообщения: в логи и Debug не попадает.
     let mut body = match spec.mode {
         InstructionMode::Owner => match owner.developer_instructions.as_deref() {
@@ -231,7 +243,8 @@ pub fn compose_developer_instructions(
             body = format!("{prefix}\n{body}");
         }
     }
-    crate::adapter::dil_guidance::append_to(&body, dil_hint)
+    let body = crate::adapter::dil_guidance::append_to(&body, dil_hint);
+    crate::adapter::inline_next_guidance::append_to(&body, inline_revision)
 }
 
 fn thread_policy(mode: PermissionMode) -> (Option<&'static str>, Option<&'static str>) {
@@ -553,6 +566,52 @@ pub fn parse_thread_result(result: &Value) -> Result<Effective, StartError> {
 #[cfg(test)]
 mod fork_at_params_tests {
     use super::*;
+
+    #[test]
+    fn developer_instructions_append_the_inline_next_guidance_after_dil() {
+        let owner = OwnerDefaults {
+            approval_policy: None,
+            sandbox_mode: None,
+            sandbox_workspace_write: None,
+            developer_instructions: None,
+            thread_approval_policy: None,
+            thread_sandbox: None,
+        };
+        let spec = InstructionSpec {
+            mode: InstructionMode::Clean,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        };
+        let both = compose_developer_instructions_with_inline(
+            &spec,
+            &owner,
+            "SERVER_BLOCK",
+            ChangeNote::None,
+            true,
+            5,
+        );
+        let dil = both.find("<<<CANTERLOT-DIL-GUIDANCE>>>").unwrap();
+        let inline = both.find("<<<CANTERLOT-INLINE-NEXT>>>").unwrap();
+        assert!(dil < inline, "{both}");
+        assert_eq!(
+            both.matches("<<<CANTERLOT-INLINE-NEXT>>>").count(),
+            1,
+            "{both}"
+        );
+        let off = compose_developer_instructions_with_inline(
+            &spec,
+            &owner,
+            "SERVER_BLOCK",
+            ChangeNote::None,
+            false,
+            0,
+        );
+        assert!(!off.contains("CANTERLOT-INLINE-NEXT"), "{off}");
+        assert!(!off.contains("CANTERLOT-DIL-GUIDANCE"), "{off}");
+        assert_eq!(off, "SERVER_BLOCK");
+    }
 
     #[test]
     fn a_branch_fork_is_persistent_and_carries_the_branch_own_policy() {

@@ -2199,6 +2199,7 @@ impl Actor {
                 mcp_servers_v1: start.capabilities.iter().any(|c| c == "mcp_servers_v1"),
                 send_now_v1: start.capabilities.iter().any(|c| c == "send_now_v1"),
                 prompt_suggestions: prompt_suggestions_enabled(start),
+                inline_suggestion_revision: inline_suggestion_revision(start),
                 fork_from_native: start.fork_from_native.clone(),
                 fork_recipe: start.fork_recipe.clone(),
                 fork_at_v1: start.fork_at,
@@ -3776,6 +3777,24 @@ async fn reconnect_timer(at: Option<Instant>) {
     }
 }
 
+/// Ревизию подсказки в основном ответе получает только согласованная возможность,
+/// обычный небоковой запуск и не делегат. Хаб уже проверил согласие; воркер не доверяет
+/// одному числу в команде и не ставит инструкцию без возможности.
+pub fn inline_suggestion_revision(start: &StartExecution) -> u64 {
+    if start.inline_suggestion_revision > 0
+        && !start.isolate_mcp
+        && start.canterlot_mcp != "side"
+        && start
+            .capabilities
+            .iter()
+            .any(|c| c == crate::session::CAPABILITY_INLINE_NEXT_V1)
+    {
+        start.inline_suggestion_revision
+    } else {
+        0
+    }
+}
+
 /// Подсказки включает только хаб, знающий запись `PromptSuggested`; делегат их не получает никогда.
 pub fn prompt_suggestions_enabled(start: &StartExecution) -> bool {
     start.prompt_suggestions
@@ -3908,6 +3927,29 @@ mod tests {
         assert!(!prompt_suggestions_enabled(&start(false, true, false)));
         assert!(!prompt_suggestions_enabled(&start(true, false, false)));
         assert!(!prompt_suggestions_enabled(&start(true, true, true)));
+    }
+
+    #[test]
+    fn inline_suggestion_revision_needs_the_capability_and_an_ordinary_start() {
+        let start = |revision: u64, capability: bool, isolate: bool, side: bool| StartExecution {
+            inline_suggestion_revision: revision,
+            isolate_mcp: isolate,
+            canterlot_mcp: if side { "side".into() } else { String::new() },
+            capabilities: if capability {
+                vec!["pilot_v1".into(), "inline_next_v1".into()]
+            } else {
+                vec!["pilot_v1".into()]
+            },
+            ..Default::default()
+        };
+        assert_eq!(inline_suggestion_revision(&start(4, true, false, false)), 4);
+        assert_eq!(inline_suggestion_revision(&start(0, true, false, false)), 0);
+        assert_eq!(
+            inline_suggestion_revision(&start(4, false, false, false)),
+            0
+        );
+        assert_eq!(inline_suggestion_revision(&start(4, true, true, false)), 0);
+        assert_eq!(inline_suggestion_revision(&start(4, true, false, true)), 0);
     }
 
     #[test]

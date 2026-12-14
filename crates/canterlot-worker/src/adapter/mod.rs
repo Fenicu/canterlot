@@ -15,6 +15,7 @@ pub mod codex;
 pub(crate) mod dil_guidance;
 pub mod frame_names;
 pub mod held_tool;
+pub(crate) mod inline_next_guidance;
 pub mod jsonrpc;
 pub mod labels;
 pub mod limit_note;
@@ -57,6 +58,9 @@ pub struct StartSpec {
     pub isolate_mcp: bool,
     /// Подсказки следующего сообщения: только Claude Code, только если хаб их включил.
     pub prompt_suggestions: bool,
+    /// Действующая ревизия согласия на подсказку в основном ответе для Pi, Codex и
+    /// OpenCode; ноль — инструкции нет.
+    pub inline_suggestion_revision: u64,
     /// Владелец выключил встроенную автопамять Claude Code (действует в режиме «как у владельца»).
     pub disable_claude_auto_memory: bool,
     /// Боковой чат: стартовать форком из нативной сессии родителя, а не resume/созданием.
@@ -1426,6 +1430,11 @@ pub(crate) fn session_catalog_refusal(
 #[async_trait::async_trait]
 pub trait Adapter: Send {
     fn capabilities(&self) -> Capabilities;
+    /// Ревизия согласия, с которой процесс действительно установил инструкцию подсказки.
+    /// По умолчанию ноль: адаптер без инструкции не подтверждает даже запрошенную ревизию.
+    fn inline_suggestion_revision(&self) -> u64 {
+        0
+    }
     /// Точка разреза родной сессии для принятого ввода: `parentUuid` у Claude Code,
     /// `turnId` у Codex. `None` у харнесса без нативного форка, у влитого ввода и
     /// когда ввод не открыл свой ход.
