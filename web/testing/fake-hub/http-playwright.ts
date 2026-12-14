@@ -75,6 +75,10 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
         return;
       }
     }
+    if (kind === 'session-catalog' && parts.length === 6 && route.request().method() === 'GET') {
+      await route.fulfill({ json: api.sessionCatalog(id), headers });
+      return;
+    }
     if (kind === 'side' && parts.length === 6) {
       if (route.request().method() === 'POST') {
         const view = api.createSideChat(id);

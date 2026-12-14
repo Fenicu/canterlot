@@ -11,6 +11,7 @@
 	import { InterruptControl } from '#lib/composer/interrupt.svelte.js';
 	import { turnIsLive } from '#lib/composer/sendRules.js';
 	import { executionLive, type ChatStore, type OwnerInputView } from '#lib/stores/chat.svelte.js';
+	import type { ConnectionStatus } from '#lib/sync/connection.js';
 	import PendingStrip from '#lib/timeline/PendingStrip.svelte';
 	import { sessionBookmarks, type ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
 	import type { BookmarkView } from '#lib/bookmarks/model.js';
@@ -191,6 +192,10 @@
 	let NudgeSheet = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
 	let RouteSheet = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
 	let GoalSheet = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
+	let showSkills = $state(false);
+	let ProjectSkillsSheet = $state<Component<{ chat: ChatStore; conversationId: string; connection?: ConnectionStatus; onclose: () => void }> | null>(null);
+	/** Разговор, ради которого лист навыков открыли: догрузка модуля его не меняет. */
+	let skillsTarget = $state<string | null>(null);
 	const todos = $derived(chat.todos.lane(null));
 	// Телефонная раскладка из общего состояния оболочки, не по браузеру: задачи, план и очередь
 	// собираются в один ряд над полем, а подробности открываются листами по зонам этого ряда.
@@ -236,6 +241,8 @@
 	// Другой разговор или уход с телефонной раскладки: листы не переносятся и не всплывают сами.
 	$effect(() => {
 		void chat.id;
+		showSkills = false;
+		skillsTarget = null;
 		queueOpen = false;
 		todoDetailsOpen = false;
 		queueProblem = null;
@@ -277,6 +284,7 @@
 		if (showNudge && !NudgeSheet) void loadLazy(() => import('./NudgeSheet.svelte'), (value) => { NudgeSheet = value; });
 		if (showRoute && !RouteSheet) void loadLazy(() => import('./RouteSheet.svelte'), (value) => { RouteSheet = value; });
 		if (showGoal && !GoalSheet) void loadLazy(() => import('./GoalSheet.svelte'), (value) => { GoalSheet = value; });
+		if (showSkills && !ProjectSkillsSheet) void loadLazy(() => import('./ProjectSkillsSheet.svelte'), (value) => { ProjectSkillsSheet = value; });
 		if (showSide && !SideChat) void loadLazy(() => import('./SideChat.svelte'), (value) => { SideChat = value; });
 	});
 	$effect(() => {
@@ -327,6 +335,18 @@
 	const sessionPermissionMode = $derived(
 		(chat.settings.effective as { permission_mode?: string } | null | undefined)?.permission_mode ??
 			((chat.detail?.permission_mode as string | undefined) ?? '')
+	);
+	// Пункт навыков — только у основного живого чата Codex: не боковой, не делегат
+	// (`spawn_depth`/`parent_id`), не только-чтение, исполнение именно работает.
+	// Занятость хода пункт не прячет: занятость покажет уже лист.
+	const skillsEligible = $derived(
+		sessionHarnessId === 'codex' &&
+			!sideIsParent &&
+			!systemChat &&
+			Number((chat.detail as { spawn_depth?: number } | null)?.spawn_depth ?? 0) === 0 &&
+			!((chat.detail as { parent_id?: string | null } | null)?.parent_id) &&
+			sessionPermissionMode !== 'read_only' &&
+			(chat.execution as { state?: string } | null)?.state === 'running'
 	);
 	let showAccept = $state(false);
 	let acceptError = $state<string | null>(null);
@@ -424,6 +444,7 @@
 		onOpenAlarms={() => (showAlarms = true)}
 		onOpenNudge={() => (showNudge = true)}
 		onOpenRoute={() => (showRoute = true)}
+		onOpenSkills={skillsEligible ? () => { skillsTarget = chat.id; showSkills = true; } : undefined}
 		onOpenGoal={() => (showGoal = true)}
 		onAccept={() => {
 			acceptError = null;
@@ -651,6 +672,10 @@
 
 	{#if showGoal && GoalSheet}
 		<GoalSheet {chat} onclose={() => (showGoal = false)} />
+	{/if}
+
+	{#if showSkills && skillsTarget && skillsTarget === chat.id && ProjectSkillsSheet}
+		<ProjectSkillsSheet {chat} conversationId={skillsTarget} connection={runtime?.connection.status} onclose={() => { showSkills = false; skillsTarget = null; }} />
 	{/if}
 
 	{#if infoRunId && InfoSheet}

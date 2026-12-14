@@ -86,6 +86,7 @@
 		onOpenNudge,
 		onOpenGoal,
 		onOpenRoute,
+		onOpenSkills,
 		onAccept,
 		onOpenLogin,
 		parentTitle = null,
@@ -114,6 +115,8 @@
 		onOpenGoal?: () => void;
 		/** Решение маршрута, выбравшее исполнителя этой сессии. */
 		onOpenRoute?: () => void;
+		/** Навыки проекта только для просмотра; есть лишь у основного живого чата Codex. */
+		onOpenSkills?: () => void;
 		onAccept?: () => void;
 		/** Сессию не запустить: открыть лист входа OpenCode. */
 		onOpenLogin?: () => void;
@@ -558,6 +561,10 @@
 
 				{#if onOpenSettings && !systemChat}
 					<MenuItem icon="sliders" onclick={() => { menuOpen = false; onOpenSettings(); }}>Настройки сессии</MenuItem>
+				{/if}
+
+				{#if onOpenSkills}
+					<MenuItem icon="star" onclick={() => { menuOpen = false; onOpenSkills(); }}>Навыки проекта</MenuItem>
 				{/if}
 
 				{#if onOpenSearch}
