@@ -2048,8 +2048,6 @@ mod fork_at_tests {
 
         let mut input = start_row("codex");
         input.kind = "deliver_input".into();
-        input.execution_id = None;
-        input.execution_generation = None;
         input.payload = json!({
             "input_id": Uuid::now_v7().to_string(),
             "conversation_id": row.conversation_id.unwrap().to_string(),
