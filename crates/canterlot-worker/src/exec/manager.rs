@@ -2413,6 +2413,39 @@ impl Actor {
     async fn release(&mut self) -> Result<(), ExecError> {
         // Каталог исполнения удаляется ниже: незавершённые загрузки возвращают ввод хабу.
         self.cancel_fetches().await?;
+        // Ввод или вливание, ушедшие сопровождению в IPC, но не подтверждённые им до
+        // закрытия журнала, больше никто не подберёт: сопровождение вышло, не прочитав
+        // сообщение, а журнал уже подтверждён целиком, поэтому передача по нему не
+        // началась. Возвращаем такой ввод хабу отложенным; переданный агенту не трогаем.
+        let execution = self.id.to_string();
+        let unacknowledged: Vec<Command> = self
+            .shared
+            .store
+            .call(move |store| {
+                let store = open(store)?;
+                let mut commands = Vec::new();
+                for command in store.stored_commands()? {
+                    if command.execution_id != execution
+                        || !matches!(
+                            command.kind,
+                            Some(Kind::DeliverInput(_)) | Some(Kind::SteerInput(_))
+                        )
+                    {
+                        continue;
+                    }
+                    let settled = store
+                        .command_state(&command.command_id)?
+                        .is_some_and(|state| state.terminal || state.transmitted);
+                    if !settled {
+                        commands.push(command);
+                    }
+                }
+                Ok(commands)
+            })
+            .await?;
+        for command in &unacknowledged {
+            defer_unhanded(&self.shared, command).await?;
+        }
         self.uploads.clear();
         let outcome = self
             .shared
@@ -4474,6 +4507,80 @@ mod tests {
                             r.body.as_ref().and_then(|b| b.body.as_ref()),
                             Some(Body::DispatchDeferred(f)) if f.command_id == cid.to_string()
                         ))
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(actor);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    /// Ввод, ушедший сопровождению в IPC, но так и не подтверждённый им до закрытия
+    /// журнала (сопровождение вышло, не прочитав сообщение), на освобождении
+    /// возвращается хабу отложенным; уже переданный агенту ввод не трогается.
+    #[tokio::test]
+    async fn release_defers_a_handed_input_the_supervisor_never_acknowledged() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = WorkerStore::open(&root.path().join("store")).unwrap();
+        let id = Uuid::now_v7();
+        let waiting = Uuid::now_v7();
+        let sent = Uuid::now_v7();
+        for cid in [waiting, sent] {
+            store
+                .accept_command(&Command {
+                    command_id: cid.to_string(),
+                    dispatch_attempt: 1,
+                    execution_id: id.to_string(),
+                    execution_generation: 1,
+                    kind: Some(Kind::DeliverInput(DeliverInput::default())),
+                })
+                .unwrap();
+        }
+        store.note_transmitted(&sent.to_string()).unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(manager.shared.clone(), id, 1, rx);
+        actor.handed.insert((waiting, 1));
+        actor.handed.insert((sent, 1));
+        actor.release().await.unwrap();
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                let waiting_state = store
+                    .command_state(&waiting.to_string())?
+                    .expect("waiting command state");
+                assert!(waiting_state.terminal, "unacknowledged input is settled");
+                let sent_state = store
+                    .command_state(&sent.to_string())?
+                    .expect("sent command state");
+                assert!(
+                    !sent_state.terminal,
+                    "transmitted input keeps its supervisor outcome"
+                );
+                let records = store.cj_records_from(1, usize::MAX)?;
+                assert!(
+                    records.iter().any(|r| matches!(
+                        r.body.as_ref().and_then(|b| b.body.as_ref()),
+                        Some(Body::DispatchDeferred(f)) if f.command_id == waiting.to_string()
+                    )),
+                    "unacknowledged input is deferred back to the hub"
+                );
+                assert!(
+                    !records.iter().any(|r| matches!(
+                        r.body.as_ref().and_then(|b| b.body.as_ref()),
+                        Some(Body::DispatchDeferred(f)) if f.command_id == sent.to_string()
+                    )),
+                    "transmitted input is never deferred back"
                 );
                 Ok(())
             })
