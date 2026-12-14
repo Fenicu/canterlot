@@ -41,6 +41,8 @@
     touch = isTouchPrimary(),
     anchor = 0,
     anchorTop = 0,
+    anchorNode = null,
+    opener: givenOpener = null,
     ongroups,
     onclose,
     ontrashed
@@ -53,6 +55,10 @@
     touch?: boolean;
     anchor?: number;
     anchorTop?: number;
+    /** Строка, по которой открыто окно: копия в «Ждут вас» или обычная строка. */
+    anchorNode?: HTMLElement | null;
+    /** Кнопка строки, открывшая окно: фокус возвращается именно к ней. */
+    opener?: HTMLElement | null;
     ongroups?: () => void;
     onclose: () => void;
     ontrashed?: (id: string) => void;
@@ -202,9 +208,17 @@
   let detailBack = $state<HTMLButtonElement | null>(null);
   let top = $state(untrack(() => anchor));
   let room = $state<number | null>(null);
+  const openingRow = untrack(() => anchorNode);
+  const openingAnchor = { top: untrack(() => anchorTop), bottom: untrack(() => anchor) };
   const active = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
-  const fallbackOpener = document.querySelector<HTMLElement>(`[data-session="${CSS.escape(seed.id)}"] button[aria-label^="Действия"]`);
-  const opener = active ?? fallbackOpener;
+  const rowTrigger = untrack(() => openingRow?.querySelector<HTMLElement>('button[aria-label^="Действия"]') ?? null);
+  const activeInRow = active && openingRow?.contains(active) ? active : null;
+  const opener = untrack(() => givenOpener ?? activeInRow ?? rowTrigger ?? active);
+
+  function focusOpener() {
+    const target = opener?.isConnected ? opener : rowTrigger?.isConnected ? rowTrigger : null;
+    target?.focus({ preventScroll: true });
+  }
 
   function place() {
     const parent = panel?.offsetParent;
@@ -212,12 +226,11 @@
     const height = parent.clientHeight;
     const style = getComputedStyle(panel);
     const full = content.offsetHeight + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-    // Строка могла сдвинуться прокруткой или изменением размера окна: якорь берём у живого узла.
-    const row = document.querySelector<HTMLElement>(`[data-session="${CSS.escape(item.id)}"]`);
-    let rowTop = anchorTop;
-    let rowBottom = anchor;
-    if (row) {
-      const box = row.getBoundingClientRect();
+    // Строка могла сдвинуться прокруткой, размером окна или исчезнуть: берём только свой якорь, иначе исходную рамку.
+    let rowTop = openingAnchor.top;
+    let rowBottom = openingAnchor.bottom;
+    if (openingRow?.isConnected && parent.contains(openingRow)) {
+      const box = openingRow.getBoundingClientRect();
       const origin = parent.getBoundingClientRect().top;
       rowTop = box.top - origin;
       rowBottom = box.bottom - origin;
@@ -247,10 +260,12 @@
       if (panel?.offsetParent instanceof HTMLElement) observer.observe(panel.offsetParent);
     }
     window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
     window.addEventListener('keydown', onWindowKeydown, true);
     return () => {
       observer?.disconnect();
       window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
       window.removeEventListener('keydown', onWindowKeydown, true);
     };
   });
@@ -285,7 +300,7 @@
   function dismiss() {
     if (editing) void finishEdit();
     onclose();
-    opener?.focus();
+    focusOpener();
   }
 
   function dismissBy(reason: DismissReason) {
@@ -298,9 +313,10 @@
   function closeFromSheet() {
     if (editing) void finishEdit();
     onclose();
+    focusOpener();
   }
 
-  const ownToggle = (target: Element) => target.closest(`[data-session="${CSS.escape(item.id)}"] button`) !== null;
+  const ownToggle = (target: Element) => Boolean(openingRow?.isConnected && openingRow.contains(target) && target.closest('button'));
 
   const reasonText: Record<string, string> = {
     crunch: 'кранч',
@@ -355,11 +371,13 @@
     await saveTitle();
   }
 
-  function cancelEdit() {
+  async function cancelEdit() {
     if (!editing) return;
     editing = false;
     title = sentTitle;
-    opener?.focus();
+    await tick();
+    const pencil = content?.querySelector<HTMLElement>('button[aria-label="Переименовать"]');
+    (pencil ?? rootHeading)?.focus({ preventScroll: true });
   }
 
   async function saveColor(value: string | null) {
@@ -568,7 +586,7 @@
           aria-label="Название"
           onkeydown={(event) => {
             if (event.key === 'Enter') { event.preventDefault(); void finishEdit(); }
-            else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancelEdit(); }
+            else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); void cancelEdit(); }
           }}
           onblur={() => void finishEdit()}
         />

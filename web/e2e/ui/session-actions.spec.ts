@@ -445,6 +445,25 @@ test('phone: правка названия, уведомления с ожида
   await actionButton(row).tap();
   await expect(dialog).toBeVisible();
 
+  // Escape в правке названия остаётся внутри меню на карандаше и ничего не пишет.
+  const cancelWrites = await writesSince(page, async () => {
+    await dialog.getByRole('button', { name: 'Переименовать' }).tap();
+    const cancelInput = dialog.getByRole('textbox', { name: 'Название' });
+    await expect(cancelInput).toBeFocused();
+    await cancelInput.fill('Не сохранять');
+    await cancelInput.press('Escape');
+    await expect(dialog.getByRole('button', { name: 'Переименовать' })).toBeFocused();
+    expect(await dialog.evaluate((root) => root.contains(document.activeElement))).toBe(true);
+    await expect(dialog.getByRole('heading', { name: 'Исходное имя' })).toBeVisible();
+    await expect(dialog.getByRole('textbox', { name: 'Название' })).toHaveCount(0);
+  });
+  expect(cancelWrites).toEqual([]);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(actionButton(row)).toBeFocused();
+  await actionButton(row).tap();
+  await expect(dialog).toBeVisible();
+
   // Переименование по карандашу: Enter сохраняет один раз, пустое имя не уходит.
   await dialog.getByRole('button', { name: 'Переименовать' }).tap();
   const name = dialog.getByRole('textbox', { name: 'Название' });
@@ -649,8 +668,20 @@ test('phone: ленивый выбор модели в настройках, с�
 
   await dialog.locator('[data-row="settings"]').tap();
   await expect(modelTrigger).toBeVisible();
-  await modelTrigger.tap();
   const modelDialog = page.getByRole('dialog', { name: /Модель/ });
+  await modelTrigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(modelDialog).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(modelDialog).toBeHidden();
+  await expect(modelTrigger).toBeFocused();
+  await expect(dialog.getByRole('heading', { name: 'Настройки сессии' })).toBeVisible();
+  await modelTrigger.tap();
+  await expect(modelDialog).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(modelDialog).toBeHidden();
+  await expect(dialog.getByRole('heading', { name: 'Настройки сессии' })).toBeVisible();
+  await modelTrigger.tap();
   await expect(modelDialog).toBeVisible();
   const option = modelDialog.locator('button[data-model="openrouter/borealis/coder"]');
   await expect(option).toBeVisible({ timeout: 15_000 });
@@ -803,6 +834,26 @@ test('desktop: правый клик, клавиатура, видимый фо�
   expect(focused?.outlineStyle).not.toBe('none');
   expect(focused?.outlineWidth).toBeGreaterThanOrEqual(2);
 
+  // Escape в правке названия возвращает фокус на карандаш внутри меню и не сохраняет.
+  const renameWrites = await writesSince(page, async () => {
+    await page.keyboard.press('Enter');
+    const nameInput = dialog.getByRole('textbox', { name: 'Название' });
+    await expect(nameInput).toBeFocused();
+    await nameInput.fill('Не сохранять');
+    await nameInput.press('Escape');
+    await expect(dialog.getByRole('button', { name: 'Переименовать' })).toBeFocused();
+    expect(await dialog.evaluate((root) => root.contains(document.activeElement))).toBe(true);
+    await expect(dialog.getByRole('heading', { name: 'Панель проекта' })).toBeVisible();
+    await expect(dialog.getByRole('textbox', { name: 'Название' })).toHaveCount(0);
+  });
+  expect(renameWrites).toEqual([]);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+
+  // Вторая правка с клавиатуры: подстраница и возврат фокуса по Escape.
+  await page.keyboard.press('Enter');
+  await expect(dialog).toBeVisible();
   const groups = dialog.locator('[data-root-action="groups"]');
   await groups.focus();
   await page.keyboard.press('Enter');
@@ -885,4 +936,116 @@ test('desktop: края списка, изменение размера окна
   await expectUsable(page, dialog, false);
   await mkdir(SHOTS, { recursive: true });
   await page.screenshot({ path: `${SHOTS}/desktop-root.png` });
+});
+
+test('desktop: ожидающая копия и обычная строка — свой якорь, повторное нажатие, фокус и края списка', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'desktop Firefox scenario');
+  const since = new Date(NOW).toISOString();
+  const rows = [
+    {
+      title: 'Ждущая сессия',
+      activity: { state: 'waiting_for_user', evidence: { question: 'Выбрать вариант' }, since }
+    },
+    ...Array.from({ length: 14 }, (_, index) => ({ title: `Обычная строка ${index + 1}` }))
+  ];
+  const { ids } = await boot(page, { theme: 'dark', rows });
+  const waitingId = ids[0]!;
+  const otherId = ids[1]!;
+  await page.setViewportSize({ width: 1450, height: 1030 });
+  await page.goto('/sessions');
+  await expect(page.locator('[data-list-ready]')).toBeVisible({ timeout: 15_000 });
+  const waiting = page.locator(`[data-waiting="${waitingId}"]`);
+  const main = page.locator(`[data-session="${waitingId}"]`);
+  const other = page.locator(`[data-session="${otherId}"]`);
+  await expect(waiting).toBeVisible();
+  await expect(main).toBeVisible();
+  await expect(other).toBeVisible();
+  const waitingBox = (await waiting.boundingBox())!;
+  const mainBox = (await main.boundingBox())!;
+  expect(waitingBox.y).toBeLessThan(mainBox.y);
+  const dialog = sessionDialog(page, false);
+  const waitTrigger = actionButton(waiting);
+  const mainTrigger = actionButton(main);
+  const otherTrigger = actionButton(other);
+  const list = page.locator('.list').first();
+  const listBox = (await list.boundingBox())!;
+  const insideList = async () => {
+    const box = await dialog.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.y).toBeGreaterThanOrEqual(listBox.y - 1);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(listBox.y + listBox.height + 1);
+    expect(box!.x).toBeGreaterThanOrEqual(listBox.x - 1);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(listBox.x + listBox.width + 1);
+  };
+
+  // Клик по ожидающей копии ставит окно под ней, а не под обычной строкой с тем же id.
+  await waitTrigger.click();
+  await expect(dialog).toBeVisible();
+  const firstPop = (await dialog.boundingBox())!;
+  if (waitingBox.y + waitingBox.height + firstPop.height < listBox.y + listBox.height) {
+    expect(Math.abs(firstPop.y - (waitingBox.y + waitingBox.height))).toBeLessThan(3);
+  }
+  await mkdir(SHOTS, { recursive: true });
+  await page.screenshot({ path: `${SHOTS}/desktop-waiting.png` });
+  await insideList();
+  await expectUsable(page, dialog, false);
+
+  // Та же кнопка закрывает меню, а не закрывает снаружи и открывает заново.
+  await waitTrigger.click();
+  await expect(dialog).toBeHidden();
+
+  // Обычная строка открывается у себя и закрывается тем же нажатием.
+  await mainTrigger.click();
+  await expect(dialog).toBeVisible();
+  await insideList();
+  await mainTrigger.click();
+  await expect(dialog).toBeHidden();
+
+  // Клавиатура и правый клик возвращают фокус на триггер именно этой строки.
+  await waitTrigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(waitTrigger).toBeFocused();
+  await expect(mainTrigger).not.toBeFocused();
+
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await waiting.click({ button: 'right' });
+  await expect(dialog).toBeVisible();
+  const contextPop = (await dialog.boundingBox())!;
+  if (waitingBox.y + waitingBox.height + contextPop.height < listBox.y + listBox.height) {
+    expect(Math.abs(contextPop.y - (waitingBox.y + waitingBox.height))).toBeLessThan(3);
+  }
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(waitTrigger).toBeFocused();
+
+  await mainTrigger.click();
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(mainTrigger).toBeFocused();
+
+  // Якорь вне списка и отсоединённая строка не уводят окно за границы списка.
+  const last = page.locator(`[data-session="${ids.at(-1)}"]`);
+  await last.scrollIntoViewIfNeeded();
+  await actionButton(last).click();
+  await expect(dialog).toBeVisible();
+  await page.locator('.scroll').first().evaluate((node) => {
+    node.scrollTop = 0;
+  });
+  await expect.poll(async () => {
+    const box = await dialog.boundingBox();
+    return box ? box.y >= listBox.y - 1 && box.y + box.height <= listBox.y + listBox.height + 1 : false;
+  }).toBe(true);
+  await waiting.evaluate((node) => node.remove());
+  await page.setViewportSize({ width: 1450, height: 900 });
+  await expect(page.locator('.shell')).toHaveAttribute('data-layout', 'desktop');
+  await expect.poll(async () => {
+    const box = await dialog.boundingBox();
+    const pane = await list.boundingBox();
+    return Boolean(box && pane && box.y >= pane.y - 1 && box.y + box.height <= pane.y + pane.height + 1);
+  }).toBe(true);
+  await void otherTrigger;
 });

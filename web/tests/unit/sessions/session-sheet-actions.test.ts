@@ -236,6 +236,33 @@ describe("sessions/SessionSheet: компактный список действ�
     expect(api.patchConversation.mock.calls[1]!.slice(0, 2)).toEqual([row.id, { title: "Третье имя" }]);
   });
 
+
+  it("отменяет правку названия по Escape внутри меню и возвращает фокус на карандаш без сохранения", async () => {
+    const row = makeRow({ title: "Прежнее имя" });
+    const { target, onclose } = mountSheet({ item: row });
+    findButton(target, "Переименовать").click();
+    flushSync();
+    const input = target.querySelector<HTMLInputElement>('input[aria-label="Название"]')!;
+    await vi.waitFor(() => expect(document.activeElement).toBe(input));
+    input.value = "Не сохранять";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    flushSync();
+    const pencil = findButton(target, "Переименовать");
+    await vi.waitFor(() => expect(document.activeElement).toBe(pencil));
+    expect(target.querySelector('[role="dialog"]')!.contains(document.activeElement)).toBe(true);
+    expect(text(target.querySelector("h3"))).toBe("Прежнее имя");
+    expect(api.patchConversation).not.toHaveBeenCalled();
+    expect(onclose).not.toHaveBeenCalled();
+
+    // Следующий Escape уже закрывает корень.
+    pencil.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    flushSync();
+    expect(onclose).toHaveBeenCalledTimes(1);
+    expect(api.patchConversation).not.toHaveBeenCalled();
+  });
+
   it("возвращает прежнее название и показывает ошибку, если переименование не сохранилось", async () => {
     const row = makeRow({ title: "Прежнее" });
     api.patchConversation.mockRejectedValueOnce(new Error("Отказ переименования"));
