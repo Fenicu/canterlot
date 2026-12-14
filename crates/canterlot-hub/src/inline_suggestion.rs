@@ -91,7 +91,9 @@ pub struct InlineSuggestionView {
 }
 
 /// Закрытая форма подстановки: ни текста, ни модели, ни пути, ни команды.
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, ToSchema)]
+// Атрибут читает `ToSchema`: в схеме он даёт `additionalProperties: false`.
+// Разбор идёт через ручной `Deserialize` ниже и принимает только объект.
 #[serde(deny_unknown_fields)]
 pub struct InsertSuggestion {
     pub block_id: Uuid,
@@ -107,6 +109,74 @@ pub struct InsertSuggestion {
     pub device_id: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for InsertSuggestion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // `serde_json` разбирает структуру и из массива: позиционный набор обошёл бы
+        // имена полей, хотя схема требует объект. Принимаем только объект, а закрытую
+        // форму оставляем внутренней структуре с `deny_unknown_fields`.
+        struct ObjectVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
+            type Value = InsertSuggestion;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("object with inline suggestion binding")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    block_id: Uuid,
+                    block_revision: i64,
+                    execution_id: Uuid,
+                    execution_generation: i64,
+                    input_command_id: Uuid,
+                    input_id: Uuid,
+                    consent_revision: i64,
+                    empty_revision: i64,
+                    binding: String,
+                    #[serde(default)]
+                    device_id: Option<String>,
+                }
+
+                let Fields {
+                    block_id,
+                    block_revision,
+                    execution_id,
+                    execution_generation,
+                    input_command_id,
+                    input_id,
+                    consent_revision,
+                    empty_revision,
+                    binding,
+                    device_id,
+                } = Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(InsertSuggestion {
+                    block_id,
+                    block_revision,
+                    execution_id,
+                    execution_generation,
+                    input_command_id,
+                    input_id,
+                    consent_revision,
+                    empty_revision,
+                    binding,
+                    device_id,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor)
+    }
+}
+
 /// Успех подстановки — обычная ревизия черновика и та же привязка, без текста.
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct InlineSuggestionInserted {
@@ -120,6 +190,7 @@ pub struct InlineSuggestionInserted {
 struct SourceRow {
     block_id: Uuid,
     block_revision: i64,
+    created_seq: i64,
     content: String,
     checksum: Option<String>,
     state: String,
@@ -162,6 +233,11 @@ struct SourceRow {
     origin: Option<Value>,
     run_finished_at: Option<DateTime<Utc>>,
     run_outcome: Option<String>,
+    run_conversation_id: Option<Uuid>,
+    run_execution_id: Option<Uuid>,
+    run_forced_close: Option<bool>,
+    run_finish_count: Option<i32>,
+    run_last_block_seq: Option<i64>,
     start_payload: Option<Value>,
     last_input_seq: Option<i64>,
     latest_execution_id: Option<Uuid>,
@@ -172,13 +248,14 @@ struct SourceRow {
     queue_closed: Option<bool>,
     open_requests: bool,
     goal: bool,
+    pending_inputs: bool,
     rewound: bool,
     rewind_pending: bool,
     steered: bool,
 }
 
 const SOURCE_SQL: &str = r#"
-select b.block_id, b.rev as block_revision, b.content, b.checksum, b.state, b.kind,
+select b.block_id, b.rev as block_revision, b.created_seq, b.content, b.checksum, b.state, b.kind,
        b.revision_gap, b.main_assistant_text, b.parent_block_id, b.agent,
        b.inline_suggestion_revision, b.input_command_id, b.execution_id,
        b.conversation_id,
@@ -192,6 +269,9 @@ select b.block_id, b.rev as block_revision, b.content, b.checksum, b.state, b.ki
        i.id as input_id, i.input_seq, i.state as input_state, i.direct_owner_input,
        i.agent_confirmed_at, i.service_note, i.retry_of, i.origin,
        r.finished_at as run_finished_at, r.outcome as run_outcome,
+       r.conversation_id as run_conversation_id, r.execution_id as run_execution_id,
+       r.forced_close as run_forced_close, r.finish_count as run_finish_count,
+       r.last_block_seq as run_last_block_seq,
        launch.payload as start_payload,
        (select coalesce(max(l.input_seq), 0) from inputs l
          where l.conversation_id = b.conversation_id) as last_input_seq,
@@ -212,6 +292,10 @@ select b.block_id, b.rev as block_revision, b.content, b.checksum, b.state, b.ki
                  and rq.state = 'open') as open_requests,
        exists(select 1 from conversation_goals g2
                where g2.conversation_id = b.conversation_id) as goal,
+       exists(select 1 from inputs pending
+               where pending.conversation_id = b.conversation_id
+                 and pending.state in ('queued', 'dispatched', 'on_machine',
+                                       'transmitting', 'acceptance_unconfirmed')) as pending_inputs,
        canterlot_rewound_block(b.block_id) is not null as rewound,
        exists(select 1 from conversation_rewinds rw
                where rw.conversation_id = b.conversation_id
@@ -312,6 +396,13 @@ fn historical_marker(source: &SourceRow) -> Option<Marker> {
         || source.origin.is_some()
         || source.run_finished_at.is_none()
         || source.run_outcome.as_deref() != Some("completed")
+        || source.run_conversation_id != Some(source.conversation_id)
+        || source.run_execution_id != Some(source.execution_id)
+        || source.run_forced_close != Some(false)
+        || source.run_finish_count != Some(1)
+        || source
+            .run_last_block_seq
+            .map_or(true, |last| source.created_seq > last)
     {
         return None;
     }
@@ -358,6 +449,7 @@ fn active_turn(source: &SourceRow) -> bool {
         && empty_array(source.hold_reasons.as_ref())
         && !source.open_requests
         && !source.goal
+        && !source.pending_inputs
         && start_revision(source) == source.inline_suggestion_revision
         && start_field(source, "model") == Some(source.model.as_str())
         && start_field(source, "effort") == Some(source.effort.as_str())

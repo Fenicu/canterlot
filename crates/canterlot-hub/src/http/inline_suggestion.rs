@@ -75,12 +75,15 @@ async fn insert(
 ) -> Result<Json<InlineSuggestionInserted>, ApiError> {
     let owner = o.owner_id;
     let insert = body.clone();
+    // Разговор входит в хеш запроса: иначе ответ разговора A повторялся бы по тому же
+    // ключу и телу для пути B, не доходя до проверок блока и пустого поля.
+    let request = serde_json::json!({"conversation_id": id, "body": &body});
     let outcome = idempotency::run_in_tx(
         &s.pool,
         owner,
         &key,
         "insert_inline_suggestion",
-        &body,
+        &request,
         Some(id),
         move |conn| {
             Box::pin(async move {

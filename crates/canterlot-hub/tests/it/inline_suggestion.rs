@@ -7,7 +7,10 @@ use canterlot_hub::{
     http::{self, AppState},
     testkit::{self, TestClient, TestResponse},
 };
-use canterlot_proto::worker::v1::{BlockStarted, JournalOpened};
+use canterlot_proto::worker::v1::{
+    BlockFinal, BlockStarted, JournalOpened, JournalRecord, JournalRecords, RecordBody, RunEnd,
+    RunFinished, record_body::Body,
+};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use sqlx::PgPool;
@@ -125,8 +128,12 @@ impl App {
     }
 
     async fn draft(&self) -> Option<String> {
+        self.draft_in(self.conversation).await
+    }
+
+    async fn draft_in(&self, conversation: Uuid) -> Option<String> {
         sqlx::query_scalar("select text from composer_drafts where conversation_id=$1")
-            .bind(self.conversation)
+            .bind(conversation)
             .fetch_optional(&self.pool)
             .await
             .unwrap()
@@ -223,6 +230,33 @@ fn error_code(response: &TestResponse) -> String {
 const REPLY: &str = "Ответ модели.\n\n⟦next: Продолжить с тестом.⟧";
 const SUGGESTION: &str = "Продолжить с тестом.";
 
+fn batch(journal: Uuid, bodies: Vec<Body>) -> JournalRecords {
+    JournalRecords {
+        journal_id: journal.to_string(),
+        records: bodies
+            .into_iter()
+            .enumerate()
+            .map(|(index, body)| JournalRecord {
+                seq: index as u64 + 1,
+                body: Some(RecordBody { body: Some(body) }),
+            })
+            .collect(),
+    }
+}
+
+async fn ingest(app: &App, bodies: Vec<Body>) {
+    let records = batch(Uuid::now_v7(), bodies);
+    canterlot_hub::ingest::Ingest::new(app.pool.clone())
+        .apply_batch(
+            app.machine,
+            sha2::Sha256::digest(app.machine.as_bytes()).as_slice(),
+            canterlot_hub::ingest::JournalKind::Sj,
+            &records,
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn projection_and_insert_use_the_stored_text_once() {
     let pool = canterlot_hub::testkit::db().await;
@@ -298,6 +332,14 @@ async fn projection_and_insert_use_the_stored_text_once() {
     assert_eq!(replay.status, first.status);
     assert_eq!(replay.body, first.body);
     assert_eq!(app.draft_events().await.len(), 1);
+
+    // Тот же ключ и то же тело на пути другого разговора не повторяют ответ A.
+    let other = app.new_conversation().await;
+    let cross = app.insert_in(other, &app.client, key, body.clone()).await;
+    assert_eq!(cross.status.as_u16(), 409);
+    assert_eq!(error_code(&cross), "idempotency_conflict");
+    assert!(app.draft_in(other).await.is_none());
+    assert_eq!(app.draft().await.as_deref(), Some(SUGGESTION));
 
     // Другое тело с тем же ключом — конфликт до любых проверок.
     let mut changed = body;
@@ -507,6 +549,34 @@ async fn owner_mismatch_stale_revisions_and_bad_bodies_fail_closed() {
         .await;
     assert_eq!(foreign_post.status.as_u16(), 404);
 
+    // Позиционный массив с теми же значениями не подменяет объект.
+    let array = json!([
+        turn.block_id,
+        revision,
+        turn.execution_id,
+        turn.generation,
+        turn.command_id,
+        turn.input_id,
+        turn.consent_revision,
+        view["insert"]["empty_revision"],
+        view["insert"]["binding"],
+        "phone"
+    ]);
+    let positional = app
+        .client
+        .send(
+            Method::POST,
+            &format!(
+                "/api/v1/conversations/{}/inline-suggestion",
+                app.conversation
+            ),
+            Some("positional-body"),
+            Some(array),
+        )
+        .await;
+    assert_eq!(positional.status.as_u16(), 400);
+    assert_eq!(error_code(&positional), "invalid_request");
+
     // Лишнее поле в закрытой форме.
     let mut extra = body.clone();
     extra["text"] = json!("Вставить это");
@@ -600,6 +670,167 @@ async fn ineligible_provenance_and_markers_are_not_projected() {
         .unwrap();
     let none: Value = app.get(turn.block_id, revision).await.json();
     assert!(none["suggestion"].is_null());
+}
+
+#[tokio::test]
+async fn adopted_finish_and_post_finish_block_are_not_projected() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+    let turn = app.complete(REPLY).await;
+    let revision = app.block_revision(turn.block_id).await;
+    let view: Value = app.get(turn.block_id, revision).await.json();
+    assert_eq!(view["suggestion"]["text"], SUGGESTION);
+
+    // Приписанный запуск добавляет второй конец к той же команде: прежняя проекция
+    // больше не доказательство одного завершённого хода.
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    ingest(
+        &app,
+        vec![
+            Body::JournalOpened(JournalOpened {
+                execution_id: turn.execution_id.to_string(),
+                generation: turn.generation as u64,
+                supervisor_protocol_version: 1,
+            }),
+            Body::RunFinished(RunFinished {
+                execution_id: turn.execution_id.to_string(),
+                input_command_id: turn.command_id.to_string(),
+                duration_ms: 1000,
+                machine_time_ms: now_ms,
+                end: RunEnd::Completed as i32,
+                adopted: true,
+                ..Default::default()
+            }),
+        ],
+    )
+    .await;
+    let none: Value = app.get(turn.block_id, revision).await.json();
+    assert!(none["suggestion"].is_null());
+    assert!(none["insert"].is_null());
+
+    let conversation = app.new_conversation().await;
+    let second = app.complete_in(conversation, REPLY).await;
+    let second_revision = app.block_revision(second.block_id).await;
+    let before: Value = app
+        .get_in(conversation, second.block_id, second_revision)
+        .await
+        .json();
+    assert_eq!(before["suggestion"]["text"], SUGGESTION);
+
+    // Блок, закрытый после настоящего конца хода, не становится ответом.
+    let late = Uuid::now_v7();
+    ingest(
+        &app,
+        vec![
+            Body::JournalOpened(JournalOpened {
+                execution_id: second.execution_id.to_string(),
+                generation: second.generation as u64,
+                supervisor_protocol_version: 1,
+            }),
+            Body::BlockStarted(BlockStarted {
+                block_id: late.to_string(),
+                rev: 0,
+                kind: "text".into(),
+                input_command_id: second.command_id.to_string(),
+                agent: "main".into(),
+                model: "demo".into(),
+                main_assistant_text: true,
+                inline_suggestion_revision: second.consent_revision as u64,
+                ..Default::default()
+            }),
+            Body::BlockFinal(BlockFinal {
+                block_id: late.to_string(),
+                rev: 1,
+                text: REPLY.into(),
+                checksum: canterlot_hub::blocks::checksum(REPLY),
+                text_omitted: false,
+                ..Default::default()
+            }),
+        ],
+    )
+    .await;
+    let none: Value = app.get_in(conversation, late, 1).await.json();
+    assert!(none["suggestion"].is_null());
+    let none: Value = app
+        .get_in(conversation, second.block_id, second_revision)
+        .await
+        .json();
+    assert!(none["suggestion"].is_null());
+}
+
+#[tokio::test]
+async fn waiting_input_removes_the_live_binding_even_with_a_lower_sequence() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+    let turn = app.complete(REPLY).await;
+    let revision = app.block_revision(turn.block_id).await;
+    let view: Value = app.get(turn.block_id, revision).await.json();
+    let body = insert_body(&turn, &view);
+
+    // Источник получает номер 2, а ожидающий ввод — номер 1: max(input_seq) его не видит.
+    sqlx::query("update inputs set input_seq=2 where id=$1")
+        .bind(turn.input_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let command = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state)
+         values($1,$2,$3,'deliver_input','{}','held')",
+    )
+    .bind(command)
+    .bind(app.machine)
+    .bind(app.conversation)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,
+                            state,command_id,received_at)
+         values($1,$2,$3,1,$4,'[]','queued',$5,clock_timestamp())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(app.conversation)
+    .bind(app.owner)
+    .bind(Uuid::now_v7().to_string())
+    .bind(command)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let after: Value = app.get(turn.block_id, revision).await.json();
+    assert!(after["suggestion"]["text"] == SUGGESTION);
+    assert!(after["insert"].is_null());
+    let refused = app.insert(&app.client, "insert-waiting", body).await;
+    assert_eq!(refused.status.as_u16(), 409);
+    assert_eq!(error_code(&refused), "invalid_state");
+    assert!(app.draft().await.is_none());
+}
+
+#[tokio::test]
+async fn missing_or_changed_run_state_is_not_projected() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+    let turn = app.complete(REPLY).await;
+    let revision = app.block_revision(turn.block_id).await;
+    let view: Value = app.get(turn.block_id, revision).await.json();
+    assert_eq!(view["suggestion"]["text"], SUGGESTION);
+
+    sqlx::query("update runs set outcome='interrupted' where input_command_id=$1")
+        .bind(turn.command_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let changed: Value = app.get(turn.block_id, revision).await.json();
+    assert!(changed["suggestion"].is_null());
+
+    sqlx::query("delete from runs where input_command_id=$1")
+        .bind(turn.command_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let missing: Value = app.get(turn.block_id, revision).await.json();
+    assert!(missing["suggestion"].is_null());
 }
 
 #[tokio::test]
