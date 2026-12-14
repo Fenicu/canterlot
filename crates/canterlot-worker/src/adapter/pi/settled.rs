@@ -347,6 +347,30 @@ impl SettledBinding {
     pub fn cwd(&self) -> &str {
         &self.cwd
     }
+
+    pub fn execution_id(&self) -> Uuid {
+        self.execution_id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn process_epoch(&self) -> Uuid {
+        self.process_epoch
+    }
+
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn start_ticks(&self) -> u64 {
+        self.start_ticks
+    }
 }
 
 impl fmt::Debug for SettledBinding {
@@ -415,6 +439,14 @@ impl SettledSourceEvidence {
 
     pub fn pid(&self) -> u32 {
         self.binding.pid
+    }
+
+    pub fn start_ticks(&self) -> u64 {
+        self.binding.start_ticks
+    }
+
+    pub fn nonce(&self) -> &str {
+        &self.binding.nonce
     }
 
     /// Граница «до» из среза якоря: лист, счёт и дайджест префикса.
@@ -507,6 +539,7 @@ pub fn complete(
 ) -> Option<SettledSourceEvidence> {
     if binding.version != SETTLED_VERSION
         || attempt == 0
+        || attempt > i32::MAX as u32
         || command_id == Uuid::nil()
         || fingerprint.0 == [0u8; 32]
         || settled.kind != WitnessKind::Settled
