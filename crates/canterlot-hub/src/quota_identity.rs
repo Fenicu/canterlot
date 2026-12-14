@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::limits::Window;
 use crate::subscription_registry;
 use uuid::Uuid;
 
@@ -179,9 +178,9 @@ pub fn auto_subscription(harness: &str, model: &str) -> AutoSubscription {
 /// Группа для ручного правила из модели: однопровайдерный харнесс — `native`,
 /// остальные — точный префикс модели.
 pub fn binding_group_for_model(harness: &str, model: &str) -> Result<ProviderGroup, LegacyReason> {
-    let Some(_) = canterlot_proto::harness::provider_of(harness) else {
+    if canterlot_proto::harness::provider_of(harness).is_none() {
         return Err(LegacyReason::UnknownHarness);
-    };
+    }
     if model.is_empty() {
         return Err(LegacyReason::MissingModel);
     }
@@ -512,12 +511,12 @@ pub fn resolve(snapshot: &QuotaSnapshot, query: &ResolveQuery<'_>) -> QuotaIdent
             evidence,
         };
     }
-    let Some(_) = canterlot_proto::harness::provider_of(query.harness) else {
+    if canterlot_proto::harness::provider_of(query.harness).is_none() {
         return QuotaIdentity::LegacyUnknown {
             reason: LegacyReason::UnknownHarness,
             evidence,
         };
-    };
+    }
     if snapshot.machines.get(&query.machine_id).is_none() {
         return QuotaIdentity::Conflict {
             reason: ConflictReason::UnknownTargetMachine,
@@ -701,9 +700,9 @@ pub enum BindingValidationError {
 }
 
 pub fn key_present(snapshot: &QuotaSnapshot, key: &BindingKey) -> bool {
-    let Some(_) = snapshot.machines.get(&key.machine_id) else {
+    if !snapshot.machines.contains_key(&key.machine_id) {
         return false;
-    };
+    }
     let Some(harness) = snapshot.harness(key.machine_id, &key.harness) else {
         return false;
     };
@@ -1085,10 +1084,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(
-            resolve(&snapshot, &query(owner, machine_id, "pi", "openai/gpt")).is_outside(),
-            true
-        );
+        assert!(resolve(&snapshot, &query(owner, machine_id, "pi", "openai/gpt")).is_outside());
     }
 
     #[test]

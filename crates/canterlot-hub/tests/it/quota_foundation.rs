@@ -156,12 +156,7 @@ fn pair(subscription: &str, account: &str) -> QuotaPair {
     QuotaPair::new(subscription, account).unwrap()
 }
 
-async fn create_command(
-    pool: &PgPool,
-    owner: Uuid,
-    machine: Uuid,
-    conversation: Uuid,
-) -> (Uuid, Uuid, i64) {
+async fn create_command(pool: &PgPool, machine: Uuid, conversation: Uuid) -> (Uuid, Uuid, i64) {
     let execution = Uuid::now_v7();
     sqlx::query(
         "insert into executions(id, conversation_id, generation, state)
@@ -185,7 +180,6 @@ async fn create_command(
     .execute(pool)
     .await
     .unwrap();
-    let _ = owner;
     (command, execution, 1)
 }
 
@@ -739,7 +733,7 @@ async fn conservative_old_data(pool: PgPool) -> TestResult {
         }
     ));
     // Старая команда без назначения не угадывается; старее задание пробуждения без строки — Missing.
-    let (command, _, _) = create_command(&pool, owner, machine, conversation).await;
+    let (command, _, _) = create_command(&pool, machine, conversation).await;
     let mut conn = pool.acquire().await?;
     assert_eq!(
         dispatch_assignment_for_command_in_tx(&mut conn, command).await?,
@@ -787,8 +781,7 @@ async fn immutable_assignment_retry_replay_and_missing_attempt(pool: PgPool) -> 
     else {
         panic!("expected codex/owner");
     };
-    let (command, execution, generation) =
-        create_command(&pool, owner, machine, conversation).await;
+    let (command, execution, generation) = create_command(&pool, machine, conversation).await;
     let episode = ensure_active_episode_in_tx(
         &mut *pool.acquire().await?,
         owner,
