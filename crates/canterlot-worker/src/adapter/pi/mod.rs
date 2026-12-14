@@ -274,6 +274,10 @@ pub struct PiAdapter {
     settled_evidence: HashMap<Uuid, SettledSourceEvidence>,
     /// В этом процессе уже отправлялся ввод: свежий первый ход этим закрыт.
     settled_inputs_sent: bool,
+    /// Только для юнит-тестов: синтетическая идентичность процесса вместо
+    /// живого (в продукции поля нет, и проверка всегда идёт по живому процессу).
+    #[cfg(test)]
+    settled_synthetic_identity: bool,
 }
 
 impl PiAdapter {
@@ -329,6 +333,8 @@ impl PiAdapter {
             settled_pending: None,
             settled_evidence: HashMap::new(),
             settled_inputs_sent: false,
+            #[cfg(test)]
+            settled_synthetic_identity: false,
         }
     }
 
@@ -341,14 +347,22 @@ impl PiAdapter {
     }
 
     /// Забрать собранное доказательство ровно один раз: повторный вызов и
-    /// вызов для чужой команды возвращают `None`. Потребитель — будущая
-    /// публикация манифеста вне адаптера; до неё метод живёт для тестов.
+    /// вызов для чужой команды возвращают `None`. Живой процесс обязан быть
+    /// всё ещё тем же, что назван в доказательстве, и в момент забора:
+    /// недействительное доказательство сбрасывается, а не отдаётся.
+    /// Потребитель — будущая публикация манифеста вне адаптера; до неё метод
+    /// живёт для тестов.
     #[allow(dead_code)]
     pub(crate) fn take_settled_source_evidence(
         &mut self,
         command_id: Uuid,
     ) -> Option<SettledSourceEvidence> {
-        self.settled_evidence.remove(&command_id)
+        let valid = self
+            .settled_evidence
+            .get(&command_id)
+            .is_some_and(|evidence| self.settled_matches_runtime(evidence));
+        let taken = self.settled_evidence.remove(&command_id);
+        if valid { taken } else { None }
     }
 
     /// Закрыть ожидание доказательства в окне конца хода: задачи отменены,
@@ -1284,7 +1298,9 @@ impl PiAdapter {
         // собственном коротком каталоге 0700 в коротком tempdir (путь длиннее
         // `SUN_LEN` гейт слушать не сможет): каталог создаётся без уноса
         // существующего, чужие файлы не трогаются и не удаляются.
-        let settled_spawn: Option<(String, PathBuf, PathBuf, bool)> = if self.settled_opt_in {
+        // Несозданный каталог не используется никогда: запуск в этом режиме
+        // отказывает до старта процесса, а не стартует с мёртвым свидетелем.
+        let settled_spawn: Option<(String, PathBuf, PathBuf)> = if self.settled_opt_in {
             let nonce = Uuid::new_v4().simple().to_string();
             let socket_dir =
                 std::env::temp_dir().join(format!("csettled-{}", Uuid::new_v4().simple()));
@@ -1295,8 +1311,11 @@ impl PiAdapter {
                     .create(&socket_dir)
                     .is_ok()
             };
+            if !owned {
+                return Err(AdapterError::StartFailed("pi_settled_socket_dir"));
+            }
             let socket = socket_dir.join("csettled.sock");
-            Some((nonce, socket_dir, socket, owned))
+            Some((nonce, socket_dir, socket))
         } else {
             None
         };
@@ -1308,7 +1327,7 @@ impl PiAdapter {
             None
         };
         let mut spawn_env = self.env_overrides.clone();
-        if let Some((nonce, _dir, socket, _owned)) = &settled_spawn {
+        if let Some((nonce, _dir, socket)) = &settled_spawn {
             spawn_env.push((
                 OsString::from("CANTERLOT_PI_SETTLED_NONCE"),
                 OsString::from(nonce.clone()),
@@ -1324,12 +1343,12 @@ impl PiAdapter {
         let pid = proc.pid;
         let start_ticks = proc.start_ticks;
         self.proc = Some(proc);
-        if let Some((nonce, socket_dir, socket, owned)) = &settled_spawn {
+        if let Some((nonce, socket_dir, socket)) = &settled_spawn {
             self.settled_runtime = Some(SettledRuntime {
                 nonce: nonce.clone(),
                 socket: socket.clone(),
                 socket_dir: socket_dir.clone(),
-                socket_dir_owned: *owned,
+                socket_dir_owned: true,
                 creator_root: creator_root.clone(),
                 expected_file: expected_file.clone(),
                 execution_id: spec.execution_id,
@@ -1343,7 +1362,7 @@ impl PiAdapter {
                 start_witness: None,
                 last_seq: 0,
                 confirm_seq: 0,
-                poisoned: settled_cwd.is_none() || !creator_root_ok || !owned,
+                poisoned: settled_cwd.is_none() || !creator_root_ok || start_ticks == 0,
             });
         }
         // Пока ждём ответ RPC, чужой диалог надо погасить: иначе Pi не ответит
@@ -1989,7 +2008,7 @@ impl PiAdapter {
         self.clear_late_prompt();
         // Незакрытый прошлый конец не должен зависнуть: отдаём его без чисел.
         if self.finishing.is_some() {
-            self.finish_run(0, 0, true);
+            self.finish_run(0, 0, true, false);
         }
         let stats_id = format!("canterlot_stats_{}", self.stats_seq);
         self.stats_seq += 1;
@@ -2015,14 +2034,23 @@ impl PiAdapter {
             .is_err()
         {
             // Канал в Pi закрыт: следом придёт выход процесса, готовности нет.
-            self.finish_run(0, 0, false);
+            self.finish_run(0, 0, false, false);
         }
     }
 
     /// Отдать ждущий `RunFinished` ровно один раз; `tokens`/`window` — числа
     /// контекста из ответа или нули, если ответа нет. `ready` ложно, когда
-    /// процесс уходит: готовность к вводу тогда не наступает.
-    fn finish_run(&mut self, context_tokens: u64, context_window_tokens: u64, ready: bool) {
+    /// процесс уходит: готовность к вводу тогда не наступает. `publish`
+    /// разрешает публикацию готового доказательства: только обычный финиш
+    /// со статистикой внутри абсолютного срока; срок, вынужденный финиш и
+    /// уход процесса доказательство всегда сбрасывают.
+    fn finish_run(
+        &mut self,
+        context_tokens: u64,
+        context_window_tokens: u64,
+        ready: bool,
+        publish: bool,
+    ) {
         self.clear_late_prompt();
         let Some(mut finishing) = self.finishing.take() else {
             return;
@@ -2036,13 +2064,17 @@ impl PiAdapter {
             task.abort();
         }
         // Доказательство публикуется только сейчас, в момент фактического
-        // успешного `RunFinished`, и только если живой процесс всё ещё тот.
-        let publishing = ready
+        // успешного `RunFinished`, только по обычному финишу внутри
+        // абсолютного срока, только для этой команды и только если живой
+        // процесс всё ещё тот.
+        let publishing = publish
+            && ready
+            && Instant::now() <= finishing.deadline
             && finishing.end == RunEnd::Completed
-            && finishing
-                .settled_ready
-                .as_ref()
-                .is_some_and(|evidence| self.settled_matches_runtime(evidence));
+            && finishing.settled_ready.as_ref().is_some_and(|evidence| {
+                evidence.command_id() == finishing.input_command_id
+                    && self.settled_matches_runtime(evidence)
+            });
         if publishing && let Some(evidence) = finishing.settled_ready.take() {
             self.settled_evidence
                 .insert(evidence.command_id(), evidence);
@@ -2087,7 +2119,7 @@ impl PiAdapter {
             && finishing.settled_closed
             && let Some((tokens, window)) = finishing.stats_result
         {
-            self.finish_run(tokens, window, true);
+            self.finish_run(tokens, window, true, true);
         }
     }
 
@@ -2097,12 +2129,20 @@ impl PiAdapter {
     }
 
     /// Живой процесс и запуск всё ещё те, что названы в доказательстве:
-    /// pid и время старта процесса, эпоха, исполнение и поколение.
+    /// ненулевые pid и время старта, эпоха, исполнение и поколение, а в
+    /// продукции — ещё и фактическая живость процесса с теми же тиками
+    /// старта из `/proc`. Отсутствующий или умерший процесс — всегда отказ.
+    /// Синтетическая идентичность существует только в тестовой сборке.
     fn settled_matches_runtime(&self, evidence: &SettledSourceEvidence) -> bool {
+        if evidence.pid() == 0 || evidence.start_ticks() == 0 {
+            return false;
+        }
         let Some(runtime) = self.settled_runtime.as_ref() else {
             return false;
         };
         if runtime.poisoned
+            || runtime.pid == 0
+            || runtime.start_ticks == 0
             || evidence.execution_id() != runtime.execution_id
             || evidence.generation() != runtime.generation
             || evidence.process_epoch() != runtime.process_epoch
@@ -2112,10 +2152,20 @@ impl PiAdapter {
         {
             return false;
         }
-        match self.proc.as_ref() {
-            Some(proc) => proc.pid == evidence.pid() && proc.start_ticks == evidence.start_ticks(),
-            None => true,
+        #[cfg(test)]
+        if self.settled_synthetic_identity {
+            return true;
         }
+        let Some(proc) = self.proc.as_ref() else {
+            return false;
+        };
+        if proc.finished()
+            || proc.pid != evidence.pid()
+            || proc.start_ticks != evidence.start_ticks()
+        {
+            return false;
+        }
+        crate::containment::start_ticks(proc.pid).is_ok_and(|ticks| ticks == evidence.start_ticks())
     }
 
     /// Взять кандидата в окно конца хода: только успешный конец без ошибки,
@@ -3619,8 +3669,9 @@ impl Adapter for PiAdapter {
                 .as_ref()
                 .map(|finishing| finishing.deadline.saturating_duration_since(Instant::now()));
             if remaining.is_some_and(|remaining| remaining.is_zero()) {
-                // Ответа нет: конец хода важнее чисел контекста.
-                self.finish_run(0, 0, true);
+                // Ответа нет: конец хода важнее чисел контекста. Срок истёк —
+                // готовое доказательство при этом не публикуется.
+                self.finish_run(0, 0, true, false);
                 continue;
             }
             // Брокер ждём вместе с кадром: вызов MCP во время конца хода не должен
@@ -3726,8 +3777,9 @@ impl Adapter for PiAdapter {
                     continue;
                 }
                 Wake::StatsTimeout => {
-                    // Ответа нет: конец хода важнее чисел контекста.
-                    self.finish_run(0, 0, true);
+                    // Ответа нет: конец хода важнее чисел контекста. Срок истёк —
+                    // готовое доказательство при этом не публикуется.
+                    self.finish_run(0, 0, true, false);
                     continue;
                 }
                 Wake::Frame(frame) => frame,
@@ -3736,7 +3788,7 @@ impl Adapter for PiAdapter {
                 // stdout закрыт: сначала отдаём ждущий конец хода, потом выход.
                 // Готовности нет: ввод в умерший процесс ушёл бы в никуда.
                 if self.finishing.is_some() {
-                    self.finish_run(0, 0, false);
+                    self.finish_run(0, 0, false, false);
                     continue;
                 }
                 if !self.exited {
@@ -4546,6 +4598,8 @@ mod tests {
         .to_string();
         let creator_root = pinned.parent().expect("pinned parent").to_path_buf();
         let expected_file = if fresh { None } else { Some(pinned.clone()) };
+        // Тестовая инъекция идентичности: только в cfg(test), только здесь.
+        adapter.settled_synthetic_identity = true;
         adapter.settled_runtime = Some(SettledRuntime {
             nonce: SETTLED_TEST_NONCE.to_owned(),
             socket: dir.path().join("settled.sock"),
@@ -5025,6 +5079,100 @@ mod tests {
                 .take_settled_source_evidence(fx.command)
                 .is_none(),
             "late activity before RunFinished drops the held evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_timeout_finish_never_publishes_ready_evidence() {
+        // Готовое доказательство без статистики: срок истекает обычным финишем
+        // по таймауту — `RunFinished` ровно один, доказательства нет.
+        let mut fx = settled_ready(false, "beta");
+        settled_open_finishing(&mut fx);
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 3, Some("s1")));
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 4, Some("s2")));
+        let outcome = settled_outcome(&fx.adapter).await;
+        fx.adapter.on_settled_verify_outcome(outcome);
+        assert!(
+            fx.adapter
+                .finishing
+                .as_ref()
+                .is_some_and(|finishing| finishing.settled_ready.is_some()),
+            "evidence completed before the deadline"
+        );
+        fx.adapter.finish_run(0, 0, true, false);
+        let events = drain(&mut fx.adapter);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+                .count(),
+            1,
+            "timeout finish emits RunFinished exactly once: {events:?}"
+        );
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none(),
+            "timeout finish never publishes ready evidence"
+        );
+
+        // Тот же готовый свидетель, но финиш уже после абсолютного срока:
+        // публикация запрещена даже на обычном пути со статистикой.
+        let mut fx = settled_ready(false, "beta");
+        settled_open_finishing(&mut fx);
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 3, Some("s1")));
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 4, Some("s2")));
+        let outcome = settled_outcome(&fx.adapter).await;
+        fx.adapter.on_settled_verify_outcome(outcome);
+        {
+            let finishing = fx.adapter.finishing.as_mut().expect("finishing");
+            finishing.stats_result = Some((7, 7));
+            finishing.deadline = finishing
+                .deadline
+                .checked_sub(Duration::from_secs(10))
+                .expect("deadline stays representable");
+        }
+        fx.adapter.maybe_finish_run();
+        let events = drain(&mut fx.adapter);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+                .count(),
+            1,
+            "late finish still emits RunFinished exactly once: {events:?}"
+        );
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none(),
+            "emission after the absolute deadline never publishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_take_rechecks_the_live_identity() {
+        let mut fx = settled_ready(false, "beta");
+        settled_open_finishing(&mut fx);
+        fx.adapter.handle_frame(settled_stats_frame());
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 3, Some("s1")));
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 4, Some("s2")));
+        let outcome = settled_outcome(&fx.adapter).await;
+        fx.adapter.on_settled_verify_outcome(outcome);
+        // Доказательство опубликовано финишем; без живой идентичности
+        // (синтетика выключена, процесса нет) забор обязан отказать.
+        fx.adapter.settled_synthetic_identity = false;
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none(),
+            "a missing process is never a valid identity at take time"
         );
     }
 
