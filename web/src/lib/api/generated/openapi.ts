@@ -1429,6 +1429,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/conversations/{id}/session-catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_conversations__id__session_catalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/conversations/{id}/settings": {
         parameters: {
             query?: never;
@@ -7143,6 +7159,21 @@ export interface components {
                 steer_command_id: string;
             };
         };
+        SessionCatalogSkillView: {
+            /** @description Имя навыка проекта из живого каталога; путь и описание сюда не идут. */
+            name: string;
+        };
+        SessionCatalogView: {
+            skills: components["schemas"]["SessionCatalogSkillView"][];
+            /**
+             * @description `ready` — имена достоверны (пустой список значит «навыков нет»);
+             *     `busy` — чат занят или обновляется; `unavailable` — достоверного
+             *     источника нет, и пустым списком это не подменяют.
+             */
+            status: components["schemas"]["SessionCatalogViewStatus"];
+        };
+        /** @enum {string} */
+        SessionCatalogViewStatus: "ready" | "busy" | "unavailable";
         /**
          * @description Короткая сводка незавершённых задач разговора для шапки чата и строки списка.
          *     Считаются только задачи, видимые этому владельцу; завершённые в сводку не входят.
@@ -12848,6 +12879,50 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_conversations__id__session_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Имена навыков проекта живого чата Codex только для просмотра: статус ready, busy или unavailable */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionCatalogView"];
+                };
+            };
+            /** @description Разговора нет у владельца */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
             default: {
