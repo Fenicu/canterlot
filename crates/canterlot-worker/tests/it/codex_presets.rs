@@ -1311,7 +1311,8 @@ fn assert_record_with_hint(
     let record = read_record(dir, thread).unwrap_or_else(|| panic!("no record for {thread}"));
     assert_eq!(
         record,
-        json!({"mode": spec.mode, "preset_id": spec.preset_id, "revision": spec.revision, "dil_seen": dil_seen})
+        json!({"mode": spec.mode, "preset_id": spec.preset_id, "revision": spec.revision,
+               "dil_seen": dil_seen, "inline_revision": 0})
     );
 }
 
