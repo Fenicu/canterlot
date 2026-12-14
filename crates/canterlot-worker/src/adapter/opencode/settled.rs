@@ -1494,6 +1494,14 @@ mod tests {
         mock.stop();
     }
 
+    fn future_instant() -> Instant {
+        deadline_from_now(Duration::from_secs(60))
+    }
+
+    fn past_instant() -> Instant {
+        future_instant() - Duration::from_secs(61)
+    }
+
     fn manual_task(command: Uuid, deadline: Instant) -> SettledCaptureTask {
         SettledCaptureTask {
             command,
@@ -1523,24 +1531,18 @@ mod tests {
     async fn settled_branch_uses_absolute_deadline() {
         let command = Uuid::from_u128(0x2590_0000_0000_0000_0000_0000_0000_00a0);
         // Висящая задача и истёкший срок: `None` сразу, ожидания нет.
-        let mut hanging = Some(manual_task(
-            command,
-            Instant::now() + Duration::from_secs(60),
-        ));
+        let mut hanging = Some(manual_task(command, future_instant()));
         hanging.as_mut().unwrap().handle =
             tokio::spawn(async { std::future::pending::<Option<SettledEvidence>>().await });
-        let past = Instant::now() - Duration::from_secs(1);
+        let past = past_instant();
         assert!(
             settled_branch(&mut hanging, Some(past)).await.is_none(),
             "expired branch must time out"
         );
         hanging.as_ref().unwrap().handle.abort();
         // Завершившаяся задача в сроке: итог доходит.
-        let mut done = Some(manual_task(
-            command,
-            Instant::now() + Duration::from_secs(60),
-        ));
-        let resolved = settled_branch(&mut done, Some(Instant::now() + Duration::from_secs(5)))
+        let mut done = Some(manual_task(command, future_instant()));
+        let resolved = settled_branch(&mut done, Some(deadline_from_now(Duration::from_secs(5))))
             .await
             .expect("branch result");
         assert_eq!(resolved.command, command);
@@ -1560,10 +1562,7 @@ mod tests {
             error_category: None,
         };
         adapter.settled_finish = Some(vec![finished]);
-        adapter.settled_task = Some(manual_task(
-            command,
-            Instant::now() - Duration::from_secs(1),
-        ));
+        adapter.settled_task = Some(manual_task(command, past_instant()));
         let layout = DataLayout::for_execution(&OpenCodeConfig::default(), &adapter.exec_dir);
         let evidence = SettledEvidence {
             session_id: SESSION.into(),
