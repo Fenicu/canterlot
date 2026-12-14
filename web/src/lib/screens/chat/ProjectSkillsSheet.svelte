@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import type { ConnectionStatus } from '#lib/sync/connection.js';
 	import type { ChatStore } from '#lib/stores/chat.svelte.js';
 	import Sheet from '#lib/ui/Sheet.svelte';
 	import {
@@ -9,17 +10,44 @@
 		type ProjectSkillsState
 	} from './projectSkills.js';
 
-	let { chat, onclose }: { chat: ChatStore; onclose: () => void } = $props();
+	// `conversationId` захватывает хозяин в момент явного открытия: догрузка
+	// листа не должна перецелить запрос на другой разговор.
+	let {
+		chat,
+		conversationId,
+		connection = undefined,
+		onclose
+	}: {
+		chat: ChatStore;
+		conversationId: string;
+		connection?: ConnectionStatus;
+		onclose: () => void;
+	} = $props();
 
-	const execution = $derived(chat.execution as { execution_id?: string; generation?: number | string; state?: string } | null);
+	const execution = $derived(chat.execution as { execution_id?: string; generation?: number | string; state?: string; native_conversation_id?: string | null } | null);
+	const effective = $derived(chat.settings?.effective as { model?: string; effort?: string; permission_mode?: string } | null | undefined);
+	const activity = $derived(chat.activity as { state?: string; since?: string; evidence?: { last_turn_at?: string | null } } | null);
+	const detail = $derived(chat.detail as { side_of?: string | null; spawn_depth?: number } | null);
 	const source = $derived<ProjectSkillsFingerprintSource>({
-		id: chat.id,
-		activityState: String((chat.activity as { state?: string } | null)?.state ?? ''),
+		id: conversationId,
+		connectionPhase: String(connection?.phase ?? ''),
+		connectionSince: String(connection?.since ?? ''),
+		connectionAttempt: String(connection?.attempt ?? ''),
+		connectionResyncs: String(connection?.resyncs ?? ''),
+		activityState: String(activity?.state ?? ''),
+		activitySince: String(activity?.since ?? ''),
+		lastTurnAt: String(activity?.evidence?.last_turn_at ?? ''),
 		executionId: String(execution?.execution_id ?? ''),
 		executionGeneration: String(execution?.generation ?? ''),
 		executionState: String(execution?.state ?? ''),
-		model: String((chat.detail as { model?: string } | null)?.model ?? ''),
-		turnRecorded: chat.turnRecorded
+		nativeThreadId: String(execution?.native_conversation_id ?? ''),
+		settingsRev: String(chat.settings?.rev ?? ''),
+		effectiveModel: String(effective?.model ?? ''),
+		effectiveEffort: String(effective?.effort ?? ''),
+		effectivePermissionMode: String(effective?.permission_mode ?? ''),
+		runSlot: String(chat.queue?.run_slot ?? ''),
+		sideOf: String(detail?.side_of ?? ''),
+		spawnDepth: String(detail?.spawn_depth ?? '')
 	});
 	const fingerprint = $derived(projectSkillsFingerprint(source));
 
@@ -37,21 +65,23 @@
 	}
 
 	onMount(() => {
+		// Привязка фиксируется здесь, а не из живого chat.id: запрос уходит
+		// ровно в разговор, ради которого лист открыли.
+		const target = conversationId;
 		captured = fingerprint;
 		started = true;
 		const mine = ++generation;
 		controller = new AbortController();
 		const { signal } = controller;
-		const conversationId = chat.id;
-		void fetchProjectSkills(conversationId, signal).then((result) => {
+		void fetchProjectSkills(target, signal).then((result) => {
 			if (mine !== generation || signal.aborted) return;
 			controller = null;
 			state = result;
 		});
 	});
 
-	// Смена хода, модели, исполнения или разговора после открытия гасит показ:
-	// поздний ответ не должен воскреснуть в новом контексте.
+	// Связь, ход, модель, тред или исполнение изменились после открытия —
+	// имена отзываются и в показанном виде, и в ещё летящем ответе.
 	$effect(() => {
 		if (started && fingerprint !== captured) invalidate();
 	});

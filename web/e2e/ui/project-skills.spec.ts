@@ -12,12 +12,45 @@ const OWNER = '00000000-0000-4000-8000-0000000000d2';
 const SHOTS = process.env.PW_SKILL_SHOTS === '1';
 const SHOT_DIR = '../.superpowers/screenshots/task260';
 
-function codexConversation(api: FakeHubApi): string {
-	return seedConversation(api, {
+function codexConversation(
+	api: FakeHubApi,
+	patch: {
+		executionState?: string;
+		permissionMode?: string;
+		spawnDepth?: number;
+		parentId?: string | null;
+	} = {}
+): string {
+	// Форма — как у настоящего снимка хаба: живое исполнение и настройки с ревизией
+	// живут в детали разговора, а не в строке списка и событии создания.
+	const id = seedConversation(api, {
 		title: 'Сессия Codex',
 		harness: { id: 'codex', title: 'Codex', provider: 'openai' },
-		permission_mode: 'owner'
+		model: 'gpt-demo',
+		permission_mode: patch.permissionMode ?? 'owner',
+		spawn_depth: patch.spawnDepth ?? 0,
+		parent_id: patch.parentId ?? null
 	});
+	api.details.set(id, {
+		...api.details.get(id),
+		execution: {
+			execution_id: api.id(),
+			generation: 1,
+			state: patch.executionState ?? 'running',
+			native_conversation_id: 'thread-1',
+			created_at: '2026-10-28T12:00:00.000Z'
+		},
+		settings: {
+			effective: {
+				model: 'gpt-demo',
+				effort: 'medium',
+				permission_mode: patch.permissionMode ?? 'owner'
+			},
+			pending: null,
+			rev: 1
+		}
+	});
+	return id;
 }
 
 test('список навыков открывается явно, черновик не меняется, фона нет', async ({ page }) => {
@@ -126,6 +159,55 @@ test('занятость и недоступность — свои тексты
 	await expect(sheet).toBeHidden();
 
 	expect(api.sessionCatalogCalls).toEqual([id, id, id]);
+});
+
+test('обрыв связи в открытом листе отзывает имена и не возвращает их сам', async ({ page }) => {
+	const hub = new FakeHub();
+	const api = new FakeHubApi(hub);
+	const id = codexConversation(api);
+	await installChatRoutes(page, hub, api, OWNER);
+	await page.goto(`/c/${id}`);
+	await expect(page.locator('.chat-header')).toContainText('Сессия Codex');
+
+	await page.locator('.chat-header').getByRole('button', { name: 'Меню сессии' }).click();
+	await page.getByRole('menuitem', { name: 'Навыки проекта' }).click();
+	const sheet = page.getByRole('dialog', { name: 'Навыки проекта' });
+	await expect(sheet).toBeVisible();
+	await expect(sheet.getByText('Проверка', { exact: true })).toBeVisible();
+
+	hub.chaos.cut();
+	await expect(sheet).toContainText('Чат занят или обновляется');
+	await expect(sheet.getByText('Проверка', { exact: true })).toHaveCount(0);
+
+	// Связь вернётся сама, но лист заново ничего не читает: один явный запрос,
+	// а имена не воскресают ни при обрыве, ни при восстановлении.
+	await expect.poll(() => api.sessionCatalogCalls.length, { timeout: 3000 }).toBe(1);
+	await expect(sheet).toContainText('Чат занят или обновляется');
+	await expect(sheet.getByText('Проверка', { exact: true })).toHaveCount(0);
+});
+
+test('пункт меню только у живого основного чата Codex', async ({ page }) => {
+	const hub = new FakeHub();
+	const api = new FakeHubApi(hub);
+	await installChatRoutes(page, hub, api, OWNER);
+
+	const cases: { title: string; patch: Parameters<typeof codexConversation>[1] }[] = [
+		{ title: 'Остановленная', patch: { executionState: 'stopped' } },
+		{ title: 'Только чтение', patch: { permissionMode: 'read_only' } },
+		{ title: 'Делегат', patch: { spawnDepth: 1 } }
+	];
+	for (const { title, patch } of cases) {
+		const id = codexConversation(api, patch);
+		await page.goto(`/c/${id}`);
+		await expect(page.locator('.chat-header')).toContainText('Сессия Codex');
+		await page.locator('.chat-header').getByRole('button', { name: 'Меню сессии' }).click();
+		await expect(
+			page.getByRole('menuitem', { name: 'Навыки проекта' }),
+			title
+		).toHaveCount(0);
+		await page.keyboard.press('Escape');
+	}
+	expect(api.sessionCatalogCalls).toEqual([]);
 });
 
 test('у Claude пункта меню нет', async ({ page }) => {

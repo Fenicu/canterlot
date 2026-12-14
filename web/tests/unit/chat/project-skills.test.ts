@@ -7,7 +7,7 @@ import {
 	projectSkillsState,
 	type ProjectSkillsFingerprintSource
 } from '#lib/screens/chat/projectSkills.js';
-import type { ChatStore } from '#lib/stores/chat.svelte.js';
+import { reactiveSkillsChat } from './support/reactiveSkillsChat.svelte.js';
 
 const CONVERSATION = '00000000-0000-4000-8000-0000000000c5';
 
@@ -22,22 +22,34 @@ vi.mock('#lib/ui/Sheet.svelte', async () => ({
 	default: (await import('./support/SheetStub.svelte')).default
 }));
 
-function fakeChat(): ChatStore {
-	return {
-		id: CONVERSATION,
-		activity: { state: 'idle' },
-		execution: { execution_id: 'exec-1', generation: 3, state: 'running' },
-		detail: { model: 'gpt-demo' },
-		turnRecorded: true
-	} as unknown as ChatStore;
-}
-
 function deferred<T>() {
 	let resolve!: (value: T) => void;
 	const promise = new Promise<T>((res) => {
 		resolve = res;
 	});
 	return { promise, resolve };
+}
+
+function mountSheet() {
+	const { chat, connection } = reactiveSkillsChat();
+	const target = document.createElement('div');
+	document.body.appendChild(target);
+	const component = mount(ProjectSkillsSheet, {
+		target,
+		props: {
+			chat: chat as never,
+			conversationId: CONVERSATION,
+			connection: connection as never,
+			onclose: () => undefined
+		}
+	});
+	return { chat, connection, target, component };
+}
+
+async function settle() {
+	await tick();
+	await tick();
+	flushSync();
 }
 
 afterEach(() => {
@@ -57,25 +69,46 @@ describe('projectSkills state mapping', () => {
 		});
 	});
 
-	it('non-string names are dropped instead of rendered', () => {
-		expect(
-			projectSkillsState({
-				status: 'ready',
-				skills: [{ name: 'Проверка' }, { name: 7 }, {}] as never
-			})
-		).toEqual({ kind: 'ready', names: ['Проверка'] });
+	it('malformed ready payload is unavailable, never partial or empty', () => {
+		const bad: unknown[] = [
+			{ status: 'ready', skills: [{ name: 'ok' }, { name: 7 }] },
+			{ status: 'ready', skills: [{ name: 'a/b' }] },
+			{ status: 'ready', skills: [{ name: '' }] },
+			{ status: 'ready', skills: [{ name: 'ok' }, { name: 'ok' }] },
+			{ status: 'ready', skills: [{ name: 'Ok' }, { name: 'ok' }] },
+			{ status: 'ready', skills: [{ name: '..dot' }] },
+			{ status: 'ready', skills: 'Проверка' },
+			{ status: 'ready' },
+			{ status: 'weird', skills: [] },
+			null
+		];
+		for (const view of bad) {
+			expect(projectSkillsState(view as never)).toEqual({ kind: 'unavailable' });
+		}
 	});
 });
 
 describe('projectSkills fingerprint', () => {
 	const base: ProjectSkillsFingerprintSource = {
 		id: CONVERSATION,
+		connectionPhase: 'live',
+		connectionSince: '1000',
+		connectionAttempt: '0',
+		connectionResyncs: '0',
 		activityState: 'idle',
+		activitySince: '2026-12-14T00:00:00.000Z',
+		lastTurnAt: '2026-12-14T00:00:00.000Z',
 		executionId: 'exec-1',
 		executionGeneration: '3',
 		executionState: 'running',
-		model: 'gpt-demo',
-		turnRecorded: true
+		nativeThreadId: 'thread-1',
+		settingsRev: '1',
+		effectiveModel: 'gpt-demo',
+		effectiveEffort: 'medium',
+		effectivePermissionMode: 'owner',
+		runSlot: 'free',
+		sideOf: '',
+		spawnDepth: '0'
 	};
 
 	it('same source, same fingerprint', () => {
@@ -86,16 +119,34 @@ describe('projectSkills fingerprint', () => {
 		const before = projectSkillsFingerprint(base);
 		const variants: ProjectSkillsFingerprintSource[] = [
 			{ ...base, id: 'other' },
+			{ ...base, connectionPhase: 'reconnecting' },
+			{ ...base, connectionSince: '2000' },
+			{ ...base, connectionAttempt: '1' },
+			{ ...base, connectionResyncs: '1' },
 			{ ...base, activityState: 'working' },
+			{ ...base, activitySince: '2026-12-14T00:05:00.000Z' },
+			{ ...base, lastTurnAt: '2026-12-14T00:05:00.000Z' },
 			{ ...base, executionId: 'exec-2' },
 			{ ...base, executionGeneration: '4' },
 			{ ...base, executionState: 'stopped' },
-			{ ...base, model: 'other-model' },
-			{ ...base, turnRecorded: false }
+			{ ...base, nativeThreadId: 'thread-2' },
+			{ ...base, settingsRev: '2' },
+			{ ...base, effectiveModel: 'other-model' },
+			{ ...base, effectiveEffort: 'low' },
+			{ ...base, effectivePermissionMode: 'read_only' },
+			{ ...base, runSlot: 'running' },
+			{ ...base, sideOf: 'parent' },
+			{ ...base, spawnDepth: '1' }
 		];
 		for (const variant of variants) {
 			expect(projectSkillsFingerprint(variant)).not.toBe(before);
 		}
+	});
+
+	it('delimiter inside a value cannot collide with the next field', () => {
+		const a = projectSkillsFingerprint({ ...base, effectiveModel: 'x|3:run', runSlot: 'free' });
+		const b = projectSkillsFingerprint({ ...base, effectiveModel: 'x', runSlot: '3:run' });
+		expect(a).not.toBe(b);
 	});
 });
 
@@ -106,6 +157,15 @@ describe('fetchProjectSkills', () => {
 			fetchProjectSkills(CONVERSATION, new AbortController().signal)
 		).resolves.toEqual({ kind: 'unavailable' });
 	});
+
+	it('asks exactly the conversation captured at open', async () => {
+		mocks.projectSkills.mockResolvedValue({ data: { status: 'ready', skills: [] } });
+		await fetchProjectSkills(CONVERSATION, new AbortController().signal);
+		expect(mocks.projectSkills).toHaveBeenCalledWith(
+			CONVERSATION,
+			expect.objectContaining({ signal: expect.any(AbortSignal) })
+		);
+	});
 });
 
 describe('ProjectSkillsSheet', () => {
@@ -113,20 +173,93 @@ describe('ProjectSkillsSheet', () => {
 		mocks.projectSkills.mockResolvedValue({
 			data: { status: 'ready', skills: [{ name: 'Проверка' }, { name: 'review' }] }
 		});
-		const target = document.createElement('div');
-		document.body.appendChild(target);
-		const component = mount(ProjectSkillsSheet, {
-			target,
-			props: { chat: fakeChat(), onclose: () => undefined }
-		});
-		await tick();
-		await tick();
-		flushSync();
+		const { target, component } = mountSheet();
+		await settle();
 		expect(target.textContent).toContain('Только просмотр. Навыки не запускаются');
 		expect(target.textContent).toContain('Проверка');
 		expect(target.textContent).toContain('review');
 		expect(target.querySelectorAll('button')).toHaveLength(0);
 		expect(target.querySelectorAll('a')).toHaveLength(0);
+		await unmount(component);
+	});
+
+	it('disconnect after ready revokes the names', async () => {
+		mocks.projectSkills.mockResolvedValue({
+			data: { status: 'ready', skills: [{ name: 'Проверка' }] }
+		});
+		const { connection, target, component } = mountSheet();
+		await settle();
+		expect(target.textContent).toContain('Проверка');
+		connection.phase = 'reconnecting';
+		connection.since = 2000;
+		await settle();
+		expect(target.textContent).not.toContain('Проверка');
+		expect(target.textContent).toContain('Чат занят или обновляется');
+		await unmount(component);
+	});
+
+	it('late reply after disconnect and reconnect cannot restore the names', async () => {
+		const pending = deferred<{ data: { status: string; skills: { name: string }[] } }>();
+		mocks.projectSkills.mockImplementation(() => pending.promise);
+		const { connection, target, component } = mountSheet();
+		await settle();
+		expect(target.textContent).toContain('Загружаю');
+		connection.phase = 'reconnecting';
+		connection.since = 2000;
+		await settle();
+		connection.phase = 'live';
+		connection.since = 3000;
+		connection.resyncs += 1;
+		await settle();
+		pending.resolve({ data: { status: 'ready', skills: [{ name: 'Проверка' }] } });
+		await settle();
+		expect(target.textContent).not.toContain('Проверка');
+		expect(target.textContent).toContain('Чат занят или обновляется');
+		await unmount(component);
+	});
+
+	it('completed new turn revokes names even though turnRecorded was already true', async () => {
+		mocks.projectSkills.mockResolvedValue({
+			data: { status: 'ready', skills: [{ name: 'Проверка' }] }
+		});
+		const { chat, target, component } = mountSheet();
+		await settle();
+		expect(target.textContent).toContain('Проверка');
+		// Ход целиком внутри одного flush: busy→idle с новым моментом и ходом.
+		chat.activity.state = 'working';
+		chat.activity.state = 'idle';
+		chat.activity.since = '2026-12-14T00:05:00.000Z';
+		chat.activity.evidence.last_turn_at = '2026-12-14T00:05:00.000Z';
+		await settle();
+		expect(target.textContent).not.toContain('Проверка');
+		expect(target.textContent).toContain('Чат занят или обновляется');
+		await unmount(component);
+	});
+
+	it('model change through live settings revokes the names', async () => {
+		mocks.projectSkills.mockResolvedValue({
+			data: { status: 'ready', skills: [{ name: 'Проверка' }] }
+		});
+		const { chat, target, component } = mountSheet();
+		await settle();
+		expect(target.textContent).toContain('Проверка');
+		chat.settings.effective.model = 'other-model';
+		chat.settings.rev += 1;
+		await settle();
+		expect(target.textContent).not.toContain('Проверка');
+		await unmount(component);
+	});
+
+	it('native thread switch revokes the names', async () => {
+		mocks.projectSkills.mockResolvedValue({
+			data: { status: 'ready', skills: [{ name: 'Проверка' }] }
+		});
+		const { chat, target, component } = mountSheet();
+		await settle();
+		expect(target.textContent).toContain('Проверка');
+		chat.execution.native_conversation_id = 'thread-2';
+		await settle();
+		expect(target.textContent).not.toContain('Проверка');
 		await unmount(component);
 	});
 
@@ -139,13 +272,8 @@ describe('ProjectSkillsSheet', () => {
 				return pending.promise;
 			}
 		);
-		const target = document.createElement('div');
-		document.body.appendChild(target);
-		const component = mount(ProjectSkillsSheet, {
-			target,
-			props: { chat: fakeChat(), onclose: () => undefined }
-		});
-		await tick();
+		const { target, component } = mountSheet();
+		await settle();
 		expect(target.textContent).toContain('Загружаю');
 		await unmount(component);
 		expect(signal?.aborted).toBe(true);
@@ -155,28 +283,16 @@ describe('ProjectSkillsSheet', () => {
 	});
 
 	it('busy and unavailable are shown as their own texts, not as empty', async () => {
-		const target = document.createElement('div');
-		document.body.appendChild(target);
 		mocks.projectSkills.mockResolvedValue({ data: { status: 'busy', skills: [] } });
-		let component = mount(ProjectSkillsSheet, {
-			target,
-			props: { chat: fakeChat(), onclose: () => undefined }
-		});
-		await tick();
-		await tick();
-		flushSync();
-		expect(target.textContent).toContain('Чат занят или обновляется');
-		await unmount(component);
+		let mounted = mountSheet();
+		await settle();
+		expect(mounted.target.textContent).toContain('Чат занят или обновляется');
+		await unmount(mounted.component);
 
 		mocks.projectSkills.mockResolvedValue({ data: { status: 'unavailable', skills: [] } });
-		component = mount(ProjectSkillsSheet, {
-			target,
-			props: { chat: fakeChat(), onclose: () => undefined }
-		});
-		await tick();
-		await tick();
-		flushSync();
-		expect(target.textContent).toContain('Не удалось прочитать навыки');
-		await unmount(component);
+		mounted = mountSheet();
+		await settle();
+		expect(mounted.target.textContent).toContain('Не удалось прочитать навыки');
+		await unmount(mounted.component);
 	});
 });
