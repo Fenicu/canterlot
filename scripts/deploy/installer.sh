@@ -16,7 +16,7 @@
 #   installer.sh stable-payload --dist DIR --session DIR --version X.Y.Z --sha12 SHA \
 #                       --origin URL --compat-sha256 HASH --stable-sha256 HASH
 #   installer.sh window --dist DIR --session DIR --version X.Y.Z --sha12 SHA --origin URL \
-#                       --compat-sha256 HASH --stable-sha256 HASH
+#                       --compat-sha256 HASH --stable-sha256 HASH [--with-backup [--previous-window DIR]]
 #
 # Проверки только читают хост; пишет этот драйвер лишь точный staging на хосте хаба,
 # распакованную утилиту целевой версии у воркера и файлы сеанса под --session.
@@ -31,8 +31,13 @@ export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [[ ${1:-} == --prepared-here && ( ${2:-} == window || ${2:-} == hub ) ]]; then
+    # Новый драйвер, но конфигурация и HEAD — из проверенного чекаута выпуска.
+    REPO_ROOT=$PWD
+    shift
+fi
 # shellcheck disable=SC1091 # путь к deploy.conf задаётся рабочей копией
-source "${SCRIPT_DIR}/deploy.conf"
+source "${REPO_ROOT}/scripts/deploy/deploy.conf"
 
 HUB_ROOT="${INSTALLER_HUB_ROOT%/}"
 [[ -n ${HUB_ROOT} ]] || HUB_ROOT="/"
@@ -105,6 +110,9 @@ SHA12=""
 ORIGIN="${SITE_ORIGIN:-}"
 COMPAT_SHA256=""
 STABLE_SHA256=""
+WINDOW_SHA256=""
+WITH_BACKUP=no
+PREVIOUS_WINDOW=""
 MAX_AGE="${INSTALLER_SNAPSHOT_MAX_AGE_H:-24}"
 GRPC_PORT="${INSTALLER_GRPC_PORT:-7443}"
 SNAPSHOT_WAIT="${INSTALLER_SNAPSHOT_WAIT_S:-900}"
@@ -512,6 +520,10 @@ write_window_manifest() {
 
 verify_window_manifest_if_present() {
     local manifest="${SESSION}/window.manifest" facts="${SESSION}/window.facts" line sum name actual
+    if [[ -n $WINDOW_SHA256 ]]; then
+        [[ -f $facts && ! -L $facts && $(file_sha "$facts") == "$WINDOW_SHA256" ]] \
+            || die "the dispatch window no longer matches its pinned hash"
+    fi
     if [[ ! -f ${manifest} ]]; then
         [[ ! -f ${facts} ]] || die "window.facts exists without window.manifest; the baseline set is not trustworthy"
         return 0
@@ -548,18 +560,9 @@ require_split_window_evidence() {
 # Окно: перечитать стабильный снимок, проверить staging и только теперь снять
 # неизменную базу текущих исполнений и прогнать закреплённый тест. Cargo здесь
 # не вызывается.
-cmd_window() {
-    local stage new_worker current config hub_digest worker_digest snapshot_sha baseline pinned=no
+window_checks() {
+    local stage new_worker current config prior
     local -a names=()
-    require_version
-    need_value DIST "--dist"
-    need_value SESSION "--session"
-    need_value ORIGIN "SITE_ORIGIN"
-    require_sha256 COMPAT_SHA256 "--compat-sha256"
-    require_sha256 STABLE_SHA256 "--stable-sha256"
-    mkdir -p "${SESSION}"
-    chmod 700 "${SESSION}"
-    [[ -f ${SESSION}/window.manifest ]] && pinned=yes
     compat_verify_pinned "${COMPAT_SHA256}"
     stable_verify_pinned "${STABLE_SHA256}"
     verify_window_manifest_if_present
@@ -596,6 +599,12 @@ cmd_window() {
     if [[ -f ${SESSION}/identity.facts && ! -f ${SESSION}/worker-executions.json ]]; then
         die "identity facts exist without a pinned execution snapshot"
     fi
+    for prior in "${PREVIOUS_WINDOW:+$PREVIOUS_WINDOW/worker-executions.json}" "${1:-}"; do
+        [[ -n $prior ]] || continue
+        python3 -I "${SCRIPT_DIR}/installer-evidence.py" worker-retained \
+            --a "$prior" --b "${TMP}/window-executions.json" >/dev/null \
+            || die "a retained execution changed its supervisor since the previous check"
+    done
     # Живые проверки до любой постоянной фиксации: занятость не оставляет
     # полузакреплённое окно, а повтор после её снятия начинает с чистого места.
     check_worker_pid current
@@ -616,6 +625,28 @@ cmd_window() {
     worker_digest="$(file_fact "${TMP}/window-worker-baseline.facts" worker_ops_digest)"
     [[ -n ${worker_digest} && ${worker_digest} == "$(file_fact "$(session_stable_facts)" worker_ops_digest)" ]] \
         || die "the worker operation records changed since the stable snapshot"
+}
+
+cmd_window() {
+    local hub_digest worker_digest snapshot_sha baseline pinned=no before="" pbs_hash=""
+    require_version
+    need_value DIST "--dist"
+    need_value SESSION "--session"
+    need_value ORIGIN "SITE_ORIGIN"
+    require_sha256 COMPAT_SHA256 "--compat-sha256"
+    require_sha256 STABLE_SHA256 "--stable-sha256"
+    mkdir -p "${SESSION}"
+    chmod 700 "${SESSION}"
+    [[ -f ${SESSION}/window.manifest ]] && pinned=yes
+    if [[ $WITH_BACKUP == yes ]]; then
+        # До PBS проверяем и занятость, и совместимость, но этот набор ещё
+        # не разрешает отправку. После PBS перечитываем всё в чистый каталог.
+        before=$(fresh_dir before-pbs)
+        (TMP=$before window_checks)
+        snapshot_ensure
+        pbs_hash=$(file_sha "$SESSION/snapshot.json")
+    fi
+    window_checks "${before:+$before/window-executions.json}"
     if [[ ${pinned} == yes ]]; then
         cmp -s "${TMP}/window-hub-baseline.json" "${SESSION}/hub-baseline.json" \
             || die "the hub operation baseline changed since the window; it is not rebaselined"
@@ -665,6 +696,7 @@ cmd_window() {
             printf 'preflight_sha256=%s\n' "$(file_sha "${SESSION}/preflight.facts")"
             printf 'baseline_sha256=%s\nbaseline_files=7\n' "${baseline}"
             printf 'snapshot_sha256=%s\n' "${snapshot_sha}"
+            if [[ -n $pbs_hash ]]; then printf 'pbs_sha256=%s\n' "$pbs_hash"; fi
             printf 'hub_ops_digest=%s\nworker_ops_digest=%s\n' "${hub_digest}" "${worker_digest}"
             printf 'worker_executions=%s\n' "$(file_fact "${TMP}/window-status.facts" worker_executions)"
             printf 'identity_sha256=%s\n' "$(file_sha "${SESSION}/identity.facts")"
@@ -934,8 +966,8 @@ check_caller_context() {
         canterlot-worker | canterlot-worker.service) ;;
         *) die "WORKER_UNIT must be canterlot-worker[.service], not ${WORKER_UNIT}" ;;
     esac
-    [[ -f "${SCRIPT_DIR}/lib.sh" ]] || die "the caller scanner lib.sh is missing"
-    ctx="$(bash -c 'source "$1/lib.sh"; worker_caller_context "$2" "$3"' _ "${SCRIPT_DIR}" \
+    [[ -f "${REPO_ROOT}/scripts/deploy/lib.sh" ]] || die "the caller scanner lib.sh is missing"
+    ctx="$(bash -c 'source "$1/lib.sh"; worker_caller_context "$2" "$3"' _ "${REPO_ROOT}/scripts/deploy" \
         "${WORKER_HOME}" "$(snapshot_ids "${snapshot}")")" || rc=$?
     ((rc == 0)) || die "cannot establish the caller context"
     case "${ctx}" in
@@ -1031,8 +1063,8 @@ check_worker_live() {
 # чтобы set -e и ловушки библиотеки не попали в драйвер.
 worker_activity() {
     local file="${1:-${SESSION}/worker-executions.json}"
-    [[ -f "${SCRIPT_DIR}/lib.sh" ]] || { printf 'the activity scanner lib.sh is missing' >&2; return 2; }
-    bash -c 'source "$1/lib.sh"; worker_activity_under "$2" "$3"' _ "${SCRIPT_DIR}" "${WORKER_HOME}" "$(snapshot_ids "${file}")"
+    [[ -f "${REPO_ROOT}/scripts/deploy/lib.sh" ]] || { printf 'the activity scanner lib.sh is missing' >&2; return 2; }
+    bash -c 'source "$1/lib.sh"; worker_activity_under "$2" "$3"' _ "${REPO_ROOT}/scripts/deploy" "${WORKER_HOME}" "$(snapshot_ids "${file}")"
 }
 
 reject_activity() {
@@ -1054,6 +1086,10 @@ pre_mutation_worker_check() {
     check_worker_pid current "$(session_fact worker_previous_sha256)"
     check_caller_context
     check_worker_live 0 ""
+    if [[ -n $WINDOW_SHA256 ]]; then
+        verify_window_manifest_if_present
+        reject_activity
+    fi
     "${current}/bin/canterlot-worker" status --json --config "${config}" >"${TMP}/worker-status-before-mutation.json" \
         || die "cannot read the worker status before the mutation"
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" worker-after \
@@ -1083,17 +1119,29 @@ print(value)
 # Свежий снимок именно этого прогона: vzdump, затем ожидание проверки PBS по
 # записанному имени/времени. Повтор после таймаута ждёт тот же снимок, а не снимает второй.
 snapshot_ensure() {
-    local file="${SESSION}/snapshot.json" volid notes started now
+    local file="${SESSION}/snapshot.json" volid notes started now pinned_pbs=""
+    if [[ -f $SESSION/window.facts ]]; then
+        pinned_pbs=$(file_fact "$SESSION/window.facts" pbs_sha256)
+        if [[ -n $pinned_pbs ]]; then
+            [[ -f $file && ! -L $file && $(file_sha "$file") == "$pinned_pbs" ]] \
+                || die "the PBS snapshot record changed after the window"
+        fi
+    fi
     if [[ -f ${file} ]]; then
         volid="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("volid") or "")' "${file}")" || die "the saved snapshot record is unreadable"
         notes="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("notes") or "")' "${file}")"
         started="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("started") or 0)' "${file}")"
         now="$(date -u +%s)"
+        if [[ $WITH_BACKUP == yes || -n $pinned_pbs ]]; then
+            [[ -n $volid && $notes == pre-"$SHA12"-* && $started =~ ^[1-9][0-9]{0,10}$ && $started -le $now ]] \
+                || die "invalid PBS snapshot record for this window"
+        fi
         if [[ ${started} =~ ^[0-9]+$ ]] && ((now - started <= MAX_AGE * 3600)); then
             log "waiting for the recorded PBS snapshot ${volid:-${notes}}"
             snapshot_wait "${volid}" "${notes}" "${started}"
             return 0
         fi
+        [[ -z $pinned_pbs ]] || die "the verified PBS snapshot expired after the window; open another window"
         log "the saved snapshot is stale; taking a fresh one"
         rm -f "${file}"
     fi
@@ -1947,6 +1995,9 @@ while (($#)); do
         --origin) ORIGIN="${2:?}"; shift 2 ;;
         --compat-sha256) COMPAT_SHA256="${2:?}"; shift 2 ;;
         --stable-sha256) STABLE_SHA256="${2:?}"; shift 2 ;;
+        --window-sha256) [[ $command_name == hub ]] || usage; WINDOW_SHA256="${2:?}"; require_sha256 WINDOW_SHA256 "$1"; shift 2 ;;
+        --with-backup) [[ $command_name == window ]] || usage; WITH_BACKUP=yes; shift ;;
+        --previous-window) [[ $command_name == window ]] || usage; PREVIOUS_WINDOW="${2:?}"; shift 2 ;;
         --hub-record) HUB_RECORD="${2:-}"; shift 2 ;;
         --worker-record) WORKER_RECORD="${2:-}"; shift 2 ;;
         *) usage ;;

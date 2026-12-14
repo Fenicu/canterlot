@@ -334,7 +334,6 @@ case_end
 
 case_begin "an attached supervisor from another worker root is foreign"
 setup_installer foreign-caller
-setup_installer foreign-caller
 foreign_id="01900000-0000-7000-8000-0000000000cd"
 mkdir -p "${INSTALLER_WORKER_HOME}/data/executions/${foreign_id}"
 cat >"${INSTALLER_WORKER_HOME}/foreign-supervise" <<'SH'

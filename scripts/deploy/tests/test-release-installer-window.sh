@@ -264,6 +264,8 @@ SH
     date -u +%Y-%m-%dT%H:%M:%SZ >"${FAKE_ROOT}/state/unit-local-canterlot-worker.since"
     printf '/user.slice/fake/session.scope\n' >"${FAKE_ROOT}/state/unit-local-canterlot-worker.cgroup"
     printf 'available:0\n' >"${FAKE_ROOT}/state/installer-machine.txt"
+    printf 'exec_v1\n' >"${FAKE_ROOT}/state/installer-machine-caps.txt"
+    printf 'codex,opencode\n' >"${FAKE_ROOT}/state/installer-machine-harnesses.txt"
     python3 - "${FAKE_ROOT}/state/worker-status.json" "${worker}" <<'PY'
 import json, sys
 path, home = sys.argv[1:3]
@@ -298,8 +300,12 @@ make_dist() {
     printf 'compose\n' >"${pub}/compose.sandbox.yaml"
     printf 'compose\n' >"${pub}/compose.updater.yaml"
     printf '#!/bin/sh\necho hub\n' >"${work}/hub/canterlot-hub"
-    printf '#!/bin/sh\necho worker\n' >"${work}/worker/canterlot-worker"
-    printf '#!/bin/sh\necho ctl\n' >"${work}/ctl/canterlot"
+    cp "$FAKE_WORKER_BIN" "${work}/worker/canterlot-worker"
+    cat >"${work}/ctl/canterlot" <<'SH'
+#!/bin/sh
+CANTERLOT_FAKE_ROLE=worker exec "$FAKE_ROOT/fake-bin/canterlot" "$@"
+SH
+    printf 'format=1\ncapabilities=exec_v1\nharnesses=codex opencode\n' >"$dist/EXPECT"
     printf '<!doctype html>\n' >"${work}/web/200.html"
     printf '{"version":"%s"}\n' "${SOURCE_SHA12}" >"${work}/web/_app/version.json"
     printf '// new\n' >"${work}/web/_app/immutable/app.js"
@@ -315,7 +321,7 @@ make_dist() {
     )
     (
         cd "${FAKE_ROOT}/dist/${SOURCE_SHA12}" || exit 1
-        : >SHA256SUMS
+        sha256sum EXPECT >SHA256SUMS
         for name in $(find publish -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort); do
             printf '%s  publish/%s\n' "$(sha256sum "publish/${name}" | cut -d' ' -f1)" "${name}" >>SHA256SUMS
         done
@@ -582,7 +588,7 @@ case_end
 
 run_window_case() {
     run_installer window --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
-        --origin "${ORIGIN}" --compat-sha256 "${COMPAT}" --stable-sha256 "${STABLE}"
+        --origin "${ORIGIN}" --compat-sha256 "${COMPAT}" --stable-sha256 "${STABLE}" "$@"
 }
 
 prepare_window() {
@@ -599,8 +605,134 @@ prepare_window() {
 
 run_hub_case() {
     run_installer hub --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
-        --origin "${ORIGIN}"
+        --origin "${ORIGIN}" "$@"
 }
+
+case_begin "the dispatch snapshot follows attached execution churn during the verified backup"
+for change in replace add remove; do
+    prepare_window "pbs-${change}"
+    new_bin="${INSTALLER_WORKER_HOME}/.local/opt/canterlot/releases/333333333333/bin/canterlot-worker"
+    mkdir -p "${new_bin%/*}"
+    cp "${FAKE_WORKER_BIN}" "${new_bin}"
+    hook="${FAKE_ROOT}/state/change-set.sh"
+    cat >"${hook}" <<'SH'
+set -eu
+status="${FAKE_ROOT}/state/worker-status.json"
+jq --arg change "$CHANGE" --arg bin "$NEW_BIN" '
+    if $change != "add" then .executions |= .[1:] else . end |
+    if $change != "remove" then .executions += [
+        {id:"00000000-0000-7000-8000-0000000000dd",attached:true,supervisor_exe:$bin}
+    ] else . end' "$status" >"$status.new"
+mv "$status.new" "$status"
+SH
+    CHANGE=$change NEW_BIN=$new_bin FAKE_SSH_AFTER_CMD=vzdump FAKE_SSH_AFTER_HOOK="${hook}" run_window_case --with-backup
+    assert_eq "${IRC}" "0" "${change}: the verified window opens"
+    run_hub_case --window-sha256 "$(installer_fact window_sha256)"
+    assert_eq "${IRC}" "0" "${change}: the hub accepts the verified current set"
+    assert_eq "$(installer_calls | wc -l)" "1" "${change}: one dispatch"
+    assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "${change}: one backup"
+    assert_eq "$(jq -c '[.executions[].id]' "${SESSION}/worker-executions.json")" \
+        "$(jq -c '[.executions[].id]' "${FAKE_ROOT}/state/worker-status.json")" "${change}: the final set is pinned"
+    if [[ $change != remove ]]; then
+        assert_contains "${FAKE_ROOT}/state/calls.log" "compat ${new_bin}" "${change}: compat ran on the new supervisor"
+    fi
+    if [[ $change == replace ]]; then
+        run_installer worker --session "$SESSION" --dist "$DIST" --version "$RVER" --sha12 "$SOURCE_SHA12" \
+            --origin "$ORIGIN" --hub-record "$(installer_fact hub_record)"
+        assert_eq "$IRC" "0" "worker post-state matches the replacement set"
+        sed -i 's/0000000000dd/0000000000ee/' "$FAKE_ROOT/state/worker-status.json"
+        run_installer worker-verify --session "$SESSION" --dist "$DIST" --version "$RVER" --sha12 "$SOURCE_SHA12" --origin "$ORIGIN"
+        assert_contains "$FAKE_ROOT/state/installer.out" "executions missing" "worker verification rejects later churn"
+    fi
+    teardown_case
+done
+case_end
+
+case_begin "losing the attached caller during PBS refuses the new window"
+prepare_window lost-caller
+cat >"${INSTALLER_WORKER_HOME}/caller" <<'SH'
+#!/bin/bash
+bash scripts/deploy/installer.sh window "${@:4}"
+SH
+chmod 700 "${INSTALLER_WORKER_HOME}/caller"
+hook="${FAKE_ROOT}/state/drop-caller.sh"
+cat >"$hook" <<'SH'
+sed -i "s/0000000000aa/0000000000dd/" "$FAKE_ROOT/state/worker-status.json"
+SH
+IRC=0
+(cd "$WORKDIR" && FAKE_SSH_AFTER_CMD=vzdump FAKE_SSH_AFTER_HOOK="$hook" \
+    "$INSTALLER_WORKER_HOME/caller" supervise --exec-dir "$INSTALLER_WORKER_HOME/data/executions/01900000-0000-7000-8000-0000000000aa" \
+    --with-backup --session "$SESSION" --dist "$DIST" --version "$RVER" --sha12 "$SOURCE_SHA12" \
+    --origin "$ORIGIN" --compat-sha256 "$COMPAT" --stable-sha256 "$STABLE") >"$FAKE_ROOT/state/installer.out" 2>&1 || IRC=$?
+assert_eq "$IRC" "2" "the caller no longer belongs to the current set"
+assert_contains "$FAKE_ROOT/state/installer.out" "foreign" "the post-backup caller check ran"
+assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "the caller passed before PBS"
+teardown_case
+case_end
+
+case_begin "late pinning refuses retained binary drift and invalid post-backup evidence"
+prepare_window late-guards
+status="${FAKE_ROOT}/state/worker-status.json"
+cp "$status" "$status.orig"
+hook="${FAKE_ROOT}/state/late.sh"
+cat >"$hook" <<'SH'
+set -eu
+status="${FAKE_ROOT}/state/worker-status.json"
+case $CHANGE in
+    path) sed -i 's/222222222222/111111111111/' "$status" ;;
+    hash) printf 'drift\n' >>"${INSTALLER_WORKER_HOME}/.local/opt/canterlot/releases/222222222222/bin/canterlot-worker" ;;
+    detached) sed -i 's/"attached": true/"attached": false/' "$status" ;;
+    skip) echo skip >"${FAKE_ROOT}/state/compat-mode" ;;
+    host) echo '# drift' >>"${INSTALLER_HUB_ROOT}/etc/canterlot/install.toml" ;;
+esac
+SH
+for change in path hash detached skip host; do
+    CHANGE=$change FAKE_SSH_AFTER_CMD=/content FAKE_SSH_AFTER_HOOK=$hook run_window_case --with-backup
+    assert_eq "$IRC" "2" "$change: post-backup drift refused"
+    [[ ! -e $SESSION/window.facts ]] && case_ok "no pin" || case_fail "$change: invalid window pinned"
+    cp "$status.orig" "$status"
+    cp "${FAKE_WORKER_BIN}" "${INSTALLER_WORKER_HOME}/.local/opt/canterlot/releases/222222222222/bin/canterlot-worker"
+    rm -f "${FAKE_ROOT}/state/compat-mode"
+done
+assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "fresh backup reverified on retry"
+assert_eq "$(installer_calls | wc -l)" "0" "no dispatch"
+teardown_case
+case_end
+
+case_begin "a final race refuses dispatch and renewal still checks retained executions"
+prepare_window late-race
+run_window_case --with-backup
+assert_eq "$IRC" "0" "a verified window is ready"
+prior=$SESSION
+sha256sum "$prior"/{worker-executions.json,window.facts,window.manifest,snapshot.json} >"${FAKE_ROOT}/old.sha256"
+run_hub_case --window-sha256 "$(printf '%064d' 0)"
+assert_eq "$IRC" "2" "another window hash cannot authorize dispatch"
+cp "$SESSION/snapshot.json" "$SESSION/snapshot.orig"
+printf '\n' >>"$SESSION/snapshot.json"
+run_hub_case
+assert_eq "$IRC" "2" "a changed PBS record is refused"
+mv "$SESSION/snapshot.orig" "$SESSION/snapshot.json"
+status="${FAKE_ROOT}/state/worker-status.json"
+sed -i 's/0000000000aa/0000000000dd/' "$status"
+run_hub_case
+assert_eq "$IRC" "2" "last-moment churn stops the hub"
+assert_eq "$(installer_calls | wc -l)" "0" "nothing dispatched"
+SESSION=$(mktemp -d "${FAKE_ROOT}/state/next.XXXXXX")
+cp -p "$prior"/{preflight.facts,stable.facts,spec-compat.bin,spec-compat.facts,payload.manifest,snapshot.json} "$SESSION/"
+cp "$status" "$status.good"
+sed -i 's/222222222222/111111111111/' "$status"
+run_window_case --with-backup --previous-window "$prior"
+assert_eq "$IRC" "2" "retained path drift since the refused window fails"
+cp "$status.good" "$status"
+run_window_case --with-backup --previous-window "$prior"
+assert_eq "$IRC" "0" "new generation accepts the new execution"
+run_hub_case
+assert_eq "$IRC" "0" "new generation dispatches"
+assert_eq "$(installer_calls | wc -l)" "1" "one dispatch overall"
+assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "verified backup reused"
+sha256sum -c --quiet "${FAKE_ROOT}/old.sha256" && case_ok "old window intact" || case_fail "prior window changed"
+teardown_case
+case_end
 
 case_begin "window pins the current executions and the baseline set, then a repeat does not replace them"
 prepare_window window

@@ -350,18 +350,20 @@ def execution_snapshot(status, max_age):
     # connected_since — начало соединения, не heartbeat; свежесть доказывают
     # журнал юнита и строка machines в базе установщика.
     _ = max_age
-    executions = status.get("executions") or []
+    executions = status.get("executions")
+    if not isinstance(executions, list):
+        raise ValueError("worker status has no execution list")
     seen = set()
     snapshot = []
     for execution in executions:
         exec_id = execution.get("id")
-        if not exec_id or exec_id in seen:
+        if not isinstance(exec_id, str) or not exec_id or any(c in exec_id for c in ",\r\n") or exec_id in seen:
             raise ValueError(f"bad or duplicate execution id {exec_id!r}")
         seen.add(exec_id)
         if execution.get("attached") is not True:
             raise ValueError(f"execution {exec_id} is not attached")
         exe = execution.get("supervisor_exe")
-        if not exe or not os.path.isabs(exe):
+        if not exe or not os.path.isabs(exe) or any(c in exe for c in ",\r\n"):
             raise ValueError(f"execution {exec_id} has no absolute supervisor_exe")
         if not os.path.isfile(exe):
             raise ValueError(f"execution {exec_id}: supervisor binary {exe} is missing")
@@ -713,7 +715,7 @@ def cmd_pbs_state(args):
     return {"pbs_state": "missing"}
 
 
-def cmd_worker_same(args):
+def compare_snapshots(args, *, retained_only=False):
     """Нормализованное сравнение снимков исполнений.
 
     Переподключение (connected_since) и порядок списка не меняют набор; id,
@@ -727,7 +729,7 @@ def cmd_worker_same(args):
 
     def normalized(snapshot):
         found = {}
-        for item in snapshot.get("executions") or []:
+        for item in snapshot["executions"]:
             exec_id = item.get("id")
             if not exec_id or exec_id in found:
                 raise ValueError(f"bad or duplicate execution id {exec_id!r}")
@@ -740,14 +742,23 @@ def cmd_worker_same(args):
 
     left = normalized(first)
     right = normalized(second)
-    if left != right:
-        missing = sorted(set(left) - set(right))
-        extra = sorted(set(right) - set(left))
-        changed = sorted(key for key in set(left) & set(right) if left[key] != right[key])
+    missing = sorted(set(left) - set(right))
+    extra = sorted(set(right) - set(left))
+    changed = sorted(key for key in set(left) & set(right) if left[key] != right[key])
+    if changed or (not retained_only and (missing or extra)):
         raise ValueError(
             f"the worker execution snapshots differ (missing {missing}, extra {extra}, changed {changed})"
         )
-    return {"worker_snapshot": "same"}
+    return {"worker_snapshot": "retained" if retained_only else "same"}
+
+
+def cmd_worker_same(args):
+    return compare_snapshots(args)
+
+
+def cmd_worker_retained(args):
+    # Только между окнами до отправки: прежний id не может сменить сопровождение.
+    return compare_snapshots(args, retained_only=True)
 
 
 def cmd_web_version(args):
@@ -907,6 +918,11 @@ def main(argv):
     one.add_argument("--a", required=True)
     one.add_argument("--b", required=True)
     one.set_defaults(func=cmd_worker_same)
+
+    one = sub.add_parser("worker-retained")
+    one.add_argument("--a", required=True)
+    one.add_argument("--b", required=True)
+    one.set_defaults(func=cmd_worker_retained)
 
     one = sub.add_parser("old-chunks")
     one.add_argument("--current", required=True)
