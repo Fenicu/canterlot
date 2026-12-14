@@ -10,7 +10,9 @@ use canterlot_hub::{
     executions,
     http::{self, AppState},
     model::ExecutionState,
-    session::{CAPABILITY_SESSION_CATALOG_CODEX_V1, Registry},
+    session::{
+        CAPABILITY_SESSION_CATALOG_CODEX_V1, CAPABILITY_SESSION_CATALOG_PI_V1, Registry,
+    },
     testkit::{self, TestClient},
 };
 use canterlot_proto::worker::v1::{
@@ -50,21 +52,28 @@ struct Fixture {
     _dir: tempfile::TempDir,
 }
 
-fn entry(name: &str) -> SessionCatalogEntry {
+fn entry(name: &str, harness: &str) -> SessionCatalogEntry {
     SessionCatalogEntry {
         selection_id: Uuid::now_v7().to_string(),
-        kind: SessionCatalogEntryKind::CodexProjectSkill as i32,
+        kind: match harness {
+            "pi" => SessionCatalogEntryKind::PiProjectSkill as i32,
+            _ => SessionCatalogEntryKind::CodexProjectSkill as i32,
+        },
         name: name.to_owned(),
     }
 }
 
 fn reply(request: RequestSessionCatalog, mode: &Mode) -> Option<SessionCatalogReply> {
+    let harness = request.harness.clone();
     let (status, entries) = match mode {
         Mode::Ready(names) | Mode::Gated(_, names) => (
             SessionCatalogStatus::Ready as i32,
-            names.iter().map(|name| entry(name)).collect::<Vec<_>>(),
+            names
+                .iter()
+                .map(|name| entry(name, &harness))
+                .collect::<Vec<_>>(),
         ),
-        Mode::Malformed => (SessionCatalogStatus::Ready as i32, vec![entry("a/b")]),
+        Mode::Malformed => (SessionCatalogStatus::Ready as i32, vec![entry("a/b", &harness)]),
         Mode::Busy => (SessionCatalogStatus::Busy as i32, Vec::new()),
         Mode::Unavailable => (SessionCatalogStatus::Unavailable as i32, Vec::new()),
         Mode::Silent => return None,
@@ -136,6 +145,15 @@ async fn seed(
 
 impl Fixture {
     async fn new(pool: PgPool) -> Self {
+        Fixture::new_named(
+            pool,
+            "codex",
+            &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()],
+        )
+        .await
+    }
+
+    async fn new_named(pool: PgPool, harness: &str, capabilities: &[String]) -> Self {
         let (deps, dir) =
             testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
         let registry = deps.registry.clone();
@@ -144,11 +162,10 @@ impl Fixture {
         let router = http::router(state);
         let client = TestClient::in_process(router.clone()).as_owner();
         let anonymous = TestClient::in_process(router);
-        let (machine, conversation, execution) = seed(&pool, owner, "codex", 0, "owner").await;
+        let (machine, conversation, execution) = seed(&pool, owner, harness, 0, "owner").await;
         let mode = Arc::new(Mutex::new(Mode::Ready(vec!["Проверка".to_owned()])));
         let requests = Arc::new(Mutex::new(0usize));
-        let mut lease =
-            registry.connect_for_tests(machine, &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()]);
+        let mut lease = registry.connect_for_tests(machine, capabilities);
         let answering_registry = registry.clone();
         let mode_task = mode.clone();
         let requests_task = requests.clone();
@@ -614,4 +631,32 @@ async fn disconnect_during_the_read_ends_unavailable() {
     assert_eq!(response.status.as_u16(), 200);
     let body: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(body["status"], "unavailable");
+}
+
+#[tokio::test]
+async fn pi_ready_names_need_the_pi_capability() {
+    let pool = testkit::db().await;
+    let fx = Fixture::new_named(
+        pool.clone(),
+        "pi",
+        &[CAPABILITY_SESSION_CATALOG_PI_V1.to_owned()],
+    )
+    .await;
+    let ready = fx.get().await;
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["skills"], json!([{"name": "Проверка"}]));
+    assert_eq!(fx.request_count(), 1);
+
+    // Соединение только с возможностью Codex: запрос Pi воркеру не уходит,
+    // а отсутствие источника не подменяется пустым списком.
+    let fx = Fixture::new_named(
+        pool,
+        "pi",
+        &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()],
+    )
+    .await;
+    let denied = fx.get().await;
+    assert_eq!(denied["status"], "unavailable");
+    assert_eq!(denied["skills"], json!([]));
+    assert_eq!(fx.request_count(), 0);
 }

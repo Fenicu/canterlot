@@ -1,4 +1,4 @@
-//! Навыки проекта живого чата Codex: только просмотр по явному открытию.
+//! Навыки проекта живого чата Codex или Pi: только просмотр по явному открытию.
 //!
 //! Хаб до запроса и после ответа сверяет снимок разговора с БД: владелец,
 //! основной чат (без бокового, наследника и только-чтения), живое исполнение
@@ -80,6 +80,7 @@ impl SessionCatalogView {
 enum Snapshot {
     Eligible {
         machine: Uuid,
+        harness: String,
         execution: Uuid,
         generation: u64,
         since: Option<chrono::DateTime<chrono::Utc>>,
@@ -152,7 +153,8 @@ async fn snapshot(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Snapshot, ApiE
     {
         return Ok(Snapshot::NotFound);
     }
-    if row.try_get::<String, _>("harness")? != "codex" {
+    let harness: String = row.try_get("harness")?;
+    if !matches!(harness.as_str(), "codex" | "pi") {
         return Ok(Snapshot::Unavailable);
     }
     if row.try_get::<Option<Uuid>, _>("side_of")?.is_some()
@@ -247,6 +249,7 @@ async fn snapshot(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Snapshot, ApiE
     }
     Ok(Snapshot::Eligible {
         machine: row.try_get("machine_id")?,
+        harness,
         execution: exec_id,
         generation: generation as u64,
         since: row.try_get("activity_since")?,
@@ -263,7 +266,13 @@ async fn snapshot(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Snapshot, ApiE
 
 fn view_of(
     reply: Result<canterlot_proto::worker::v1::SessionCatalogReply, SessionCatalogFailure>,
+    harness: &str,
 ) -> SessionCatalogView {
+    let expected_kind = match harness {
+        "codex" => SessionCatalogEntryKind::CodexProjectSkill as i32,
+        "pi" => SessionCatalogEntryKind::PiProjectSkill as i32,
+        _ => return SessionCatalogView::unavailable(),
+    };
     match reply {
         Err(SessionCatalogFailure::Busy) => SessionCatalogView::busy(),
         Err(_) => SessionCatalogView::unavailable(),
@@ -273,9 +282,7 @@ fn view_of(
         Ok(reply) if reply.status == SessionCatalogStatus::Ready as i32 => {
             let mut skills = Vec::with_capacity(reply.entries.len());
             for entry in &reply.entries {
-                if entry.kind != SessionCatalogEntryKind::CodexProjectSkill as i32
-                    || !valid_session_catalog_name(&entry.name)
-                {
+                if entry.kind != expected_kind || !valid_session_catalog_name(&entry.name) {
                     return SessionCatalogView::unavailable();
                 }
                 skills.push(SessionCatalogSkillView {
@@ -291,7 +298,7 @@ fn view_of(
     }
 }
 
-#[utoipa::path(get,path="/api/v1/conversations/{id}/session-catalog",tag="conversations",params(("id"=Uuid,Path)),responses((status=200,description="Имена навыков проекта живого чата Codex только для просмотра: статус ready, busy или unavailable",body=SessionCatalogView),(status=404,description="Разговора нет у владельца")))]
+#[utoipa::path(get,path="/api/v1/conversations/{id}/session-catalog",tag="conversations",params(("id"=Uuid,Path)),responses((status=200,description="Имена навыков проекта живого чата только для просмотра: статус ready, busy или unavailable",body=SessionCatalogView),(status=404,description="Разговора нет у владельца")))]
 async fn get(
     State(s): State<AppState>,
     o: Owner,
@@ -300,6 +307,7 @@ async fn get(
     let before = snapshot(&s.pool, o.owner_id, id).await?;
     let (
         machine,
+        harness,
         execution,
         generation,
         since,
@@ -313,6 +321,7 @@ async fn get(
         Snapshot::Unavailable => return Ok(Json(SessionCatalogView::unavailable())),
         Snapshot::Eligible {
             machine,
+            harness,
             execution,
             generation,
             since,
@@ -322,6 +331,7 @@ async fn get(
             last_turn_at,
         } => (
             machine,
+            harness,
             execution,
             generation,
             since,
@@ -333,7 +343,7 @@ async fn get(
     };
     let reply = s
         .registry
-        .request_session_catalog(machine, id, execution, generation, "codex", WAIT)
+        .request_session_catalog(machine, id, execution, generation, &harness, WAIT)
         .await;
     // Второй снимок после ответа: то же исполнение и тот же момент простоя.
     // Сменившиеся момент активности, последний ход, родной тред или настройки
@@ -342,6 +352,7 @@ async fn get(
     let after = snapshot(&s.pool, o.owner_id, id).await?;
     match after {
         Snapshot::Eligible {
+            harness: after_harness,
             execution: after_execution,
             generation: after_generation,
             since: after_since,
@@ -350,7 +361,8 @@ async fn get(
             pending_settings: after_pending,
             last_turn_at: after_turn,
             ..
-        } if after_execution == execution
+        } if after_harness == harness
+            && after_execution == execution
             && after_generation == generation
             && after_since == since
             && after_thread == native_thread
@@ -358,7 +370,7 @@ async fn get(
             && after_pending == pending_settings
             && after_turn == last_turn_at =>
         {
-            Ok(Json(view_of(reply)))
+            Ok(Json(view_of(reply, &harness)))
         }
         Snapshot::Busy => Ok(Json(SessionCatalogView::busy())),
         _ => Ok(Json(SessionCatalogView::unavailable())),
