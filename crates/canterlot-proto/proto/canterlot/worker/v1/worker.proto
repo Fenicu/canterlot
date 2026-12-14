@@ -149,8 +149,9 @@ message ControlUp {
     // Только при согласованной возможности opencode_login_v1: состояние входа в OpenCode.
     // Непостоянное сообщение: в журнал не пишется, адрес и код живут только в нём.
     OpenCodeLoginState opencode_login = 26;
-    // Только при согласованной возможности session_catalog_codex_v1: ответ на
-    // `RequestSessionCatalog`. Непостоянное сообщение: в журнал не пишется,
+    // Только при согласованной возможности каталога сессии соответствующего
+    // харнесса (`session_catalog_codex_v1` или `session_catalog_pi_v1`): ответ
+    // на `RequestSessionCatalog`. Непостоянное сообщение: в журнал не пишется,
     // повтор после переподключения не делается.
     SessionCatalogReply session_catalog = 27;
   }
@@ -177,6 +178,9 @@ enum SessionCatalogStatus {
 enum SessionCatalogEntryKind {
   SESSION_CATALOG_ENTRY_KIND_UNSPECIFIED = 0;
   SESSION_CATALOG_ENTRY_KIND_CODEX_PROJECT_SKILL = 1;
+  // Проектный навык живого процесса Pi: согласовано только при возможности
+  // `session_catalog_pi_v1`; читатель Codex такую строку не принимает.
+  SESSION_CATALOG_ENTRY_KIND_PI_PROJECT_SKILL = 2;
 }
 
 // Одна строка каталога: непрозрачный ключ выбора, вид и имя навыка. Пути,
@@ -435,9 +439,9 @@ message ControlDown {
     RequestOpenCodeLogin request_opencode_login = 24;
     // Только при согласованной возможности opencode_login_v1: отменить идущую попытку.
     CancelOpenCodeLogin cancel_opencode_login = 25;
-    // Только при согласованной возможности session_catalog_codex_v1: запрос каталога
-    // активного исполнения. Не `Command`: в outbox и журнал не попадает и после
-    // переподключения не повторяется.
+    // Только при согласованной возможности каталога сессии соответствующего
+    // харнесса: запрос каталога активного исполнения. Не `Command`: в outbox
+    // и журнал не попадает и после переподключения не повторяется.
     RequestSessionCatalog request_session_catalog = 26;
   }
 }
