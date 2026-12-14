@@ -248,9 +248,7 @@ fn prune_catalog_outbound<F: Fn(&SessionCatalogBinding) -> bool>(
     current: &F,
 ) {
     let now = Instant::now();
-    outbound.retain(|item| {
-        now < item.deadline && item.binding.as_ref().is_none_or(|binding| current(binding))
-    });
+    outbound.retain(|item| now < item.deadline && item.binding.as_ref().is_none_or(current));
 }
 
 /// Следующий живой ответ. Привязка перепроверяется после ожидания permit:

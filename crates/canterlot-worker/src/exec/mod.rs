@@ -1057,7 +1057,7 @@ impl ExecutionManager {
     /// сопровождение. Привязка снята синхронно вызывающим; здесь она
     /// сверяется ещё раз до записи, до ответа и после ожидания. Отказ всегда
     /// приходит тем же запросом, эхо которого сверяет хаб.
-    pub async fn request_session_catalog(
+    pub(crate) async fn request_session_catalog(
         &self,
         request: RequestSessionCatalog,
         binding: SessionCatalogBinding,
