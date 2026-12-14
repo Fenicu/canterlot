@@ -182,14 +182,13 @@ pub fn parse_witness(text: &str) -> Option<Witness> {
     };
     // У принятого свидетеля итоги полны и в пределах тех же крышек, что у
     // захвата: свидетель не может обещать больше, чем файловая проверка примет.
-    if refused.is_none() {
-        if count.is_none_or(|count| count > 4096)
+    if refused.is_none()
+        && (count.is_none_or(|count| count > 4096)
             || canonical_bytes.is_none_or(|bytes| bytes > MAX_CHECKPOINT_BYTES as u64)
             || digest.is_none()
-            || leaf.is_none()
-        {
-            return None;
-        }
+            || leaf.is_none())
+    {
+        return None;
     }
     Some(Witness {
         kind,
