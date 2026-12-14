@@ -95,6 +95,7 @@ pub const KNOWN_OPTIONAL_CAPABILITIES: &[&str] = &[
     crate::memory::CAPABILITY_MEMORY_SCOPE_V1,
     crate::session::CAPABILITY_MCP_SERVERS_V1,
     crate::session::CAPABILITY_MCP_CONFIG_V1,
+    crate::session::CAPABILITY_SESSION_CATALOG_CODEX_V1,
     crate::session::CAPABILITY_OPENCODE_CATALOG_V1,
     crate::session::CAPABILITY_OPENCODE_LOGIN_V1,
     crate::session::CAPABILITY_FORK_AT_V1_CLAUDE_CODE,

@@ -32,7 +32,10 @@ use uuid::Uuid;
 use crate::{
     attachments::{AttachmentSource, ChunkStream, FetchError},
     config::{ConfigError, ConfigErrorCategory, WorkerConfig, read_token},
-    exec::{ExecutionManager, SjRelay},
+    exec::{
+        ExecutionManager, MAX_SESSION_CATALOGS_PER_MACHINE, SESSION_CATALOG_WAIT,
+        SessionCatalogBinding, SjRelay, valid_session_catalog_request,
+    },
     media::{MediaSink, PutError},
     session_store::{StoreThread, store_mut},
     store::{Accept, StoreError, WorkerStore},
@@ -109,6 +112,11 @@ pub const CAPABILITY_MCP_SERVERS_V1: &str = "mcp_servers_v1";
 /// Воркер правит пользовательские MCP-конфигурации по команде владельца.
 pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
 
+/// Воркер передаёт хабу разовый запрос каталога навыков активного исполнения
+/// Codex. Объявляется только при настроенном `[codex]`; само чтение возможно
+/// лишь на живом сопровождении с согласованной возможностью IPC.
+pub const CAPABILITY_SESSION_CATALOG_CODEX_V1: &str = "session_catalog_codex_v1";
+
 /// Воркер принимает настройку каталога моделей OpenCode из приложения и отвечает, какие
 /// провайдеры ему доступны. Объявляется и без таблицы `[opencode]`: тогда ответ на запрос
 /// честно говорит `not_configured`.
@@ -169,6 +177,194 @@ fn push_bounded<T>(queue: &mut std::collections::VecDeque<T>, item: T, max: usiz
     true
 }
 
+/// Ожидание каталога навыков, привязанное к этому управляющему соединению.
+/// Вместе с ответом едет абсолютный срок, чтобы затор отправки не отдал
+/// хабу запоздавший снимок.
+type SessionCatalogFuture<'a> = Pin<
+    Box<dyn Future<Output = (SessionCatalogBinding, Instant, SessionCatalogReply)> + Send + 'a>,
+>;
+
+/// Не больше машинного предела ожиданий: лишняя просьба получает отказ, а не
+/// вытесняет уже идущую.
+fn push_session_catalog<'a>(
+    operations: &mut Vec<SessionCatalogFuture<'a>>,
+    future: SessionCatalogFuture<'a>,
+) -> bool {
+    if operations.len() >= MAX_SESSION_CATALOGS_PER_MACHINE {
+        return false;
+    }
+    operations.push(future);
+    true
+}
+
+/// Готовый ответ снимает ровно своё ожидание; остальные продолжают идти.
+async fn next_session_catalog_reply<'a>(
+    operations: &mut Vec<SessionCatalogFuture<'a>>,
+) -> (SessionCatalogBinding, Instant, SessionCatalogReply) {
+    std::future::poll_fn(|cx| {
+        let mut index = 0;
+        while index < operations.len() {
+            if let std::task::Poll::Ready(reply) = operations[index].as_mut().poll(cx) {
+                drop(operations.swap_remove(index));
+                return std::task::Poll::Ready(reply);
+            }
+            index += 1;
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// Ответ каталога в очереди отправки: срок и привязка проверяются при
+/// постановке и при выдаче, поэтому затор не отдаёт снимок заменённого
+/// соединения.
+struct CatalogOutbound {
+    binding: Option<SessionCatalogBinding>,
+    deadline: Instant,
+    message: ControlUp,
+}
+
+fn push_catalog_outbound(
+    outbound: &mut VecDeque<CatalogOutbound>,
+    binding: Option<SessionCatalogBinding>,
+    deadline: Instant,
+    reply: SessionCatalogReply,
+) {
+    if Instant::now() < deadline && outbound.len() < MAX_SESSION_CATALOGS_PER_MACHINE {
+        outbound.push_back(CatalogOutbound {
+            binding,
+            deadline,
+            message: ControlUp {
+                msg: Some(control_up::Msg::SessionCatalog(reply)),
+            },
+        });
+    }
+}
+
+/// Снимает просроченные и относящиеся к заменённому соединению ответы:
+/// держать их до отправки нельзя, даже если канал освободится позже.
+fn prune_catalog_outbound<F: Fn(&SessionCatalogBinding) -> bool>(
+    outbound: &mut VecDeque<CatalogOutbound>,
+    current: &F,
+) {
+    let now = Instant::now();
+    outbound.retain(|item| now < item.deadline && item.binding.as_ref().is_none_or(current));
+}
+
+/// Следующий живой ответ. Привязка перепроверяется после ожидания permit:
+/// снимок, чьё соединение сменилось, не уходит хабу.
+fn pop_catalog_outbound<F: Fn(&SessionCatalogBinding) -> bool>(
+    outbound: &mut VecDeque<CatalogOutbound>,
+    current: &F,
+) -> Option<ControlUp> {
+    let now = Instant::now();
+    while let Some(item) = outbound.pop_front() {
+        if now >= item.deadline {
+            continue;
+        }
+        if let Some(binding) = &item.binding
+            && !current(binding)
+        {
+            continue;
+        }
+        return Some(item.message);
+    }
+    None
+}
+
+#[cfg(test)]
+mod session_catalog_queue_tests {
+    use super::*;
+
+    fn reply() -> SessionCatalogReply {
+        SessionCatalogReply {
+            request: None,
+            status: SessionCatalogStatus::Busy as i32,
+            snapshot_id: String::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    fn binding() -> SessionCatalogBinding {
+        SessionCatalogBinding {
+            execution_id: Uuid::now_v7(),
+            conversation_id: Uuid::now_v7(),
+            generation: 1,
+            attachment: 7,
+        }
+    }
+
+    #[test]
+    fn expired_catalog_replies_are_not_sent() {
+        let mut outbound = VecDeque::new();
+        let deadline = crate::exec::session_catalog_deadline(Duration::ZERO);
+        push_catalog_outbound(&mut outbound, None, deadline, reply());
+        let current = |_: &SessionCatalogBinding| true;
+        prune_catalog_outbound(&mut outbound, &current);
+        assert!(outbound.is_empty());
+        assert!(pop_catalog_outbound(&mut outbound, &current).is_none());
+    }
+
+    #[test]
+    fn live_catalog_reply_keeps_its_slot() {
+        let mut outbound = VecDeque::new();
+        push_catalog_outbound(
+            &mut outbound,
+            None,
+            crate::exec::session_catalog_deadline(Duration::from_secs(1)),
+            reply(),
+        );
+        let current = |_: &SessionCatalogBinding| true;
+        prune_catalog_outbound(&mut outbound, &current);
+        assert_eq!(outbound.len(), 1);
+        assert!(pop_catalog_outbound(&mut outbound, &current).is_some());
+        assert!(outbound.is_empty());
+    }
+
+    #[test]
+    fn a_reply_bound_to_a_replaced_link_is_dropped_even_when_ready() {
+        let mut outbound = VecDeque::new();
+        push_catalog_outbound(
+            &mut outbound,
+            Some(binding()),
+            crate::exec::session_catalog_deadline(Duration::from_secs(1)),
+            reply(),
+        );
+        let replaced = |_: &SessionCatalogBinding| false;
+        assert!(pop_catalog_outbound(&mut outbound, &replaced).is_none());
+        assert!(outbound.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_completed_operation_keeps_its_binding_until_final_dequeue() {
+        let binding = binding();
+        let deadline = crate::exec::session_catalog_deadline(Duration::from_secs(1));
+        let mut operations: Vec<SessionCatalogFuture<'_>> = Vec::new();
+        operations.push(Box::pin(async move { (binding, deadline, reply()) }));
+        let (binding, deadline, reply) = next_session_catalog_reply(&mut operations).await;
+        let mut outbound = VecDeque::new();
+        push_catalog_outbound(&mut outbound, Some(binding), deadline, reply);
+        let live = |_: &SessionCatalogBinding| true;
+        prune_catalog_outbound(&mut outbound, &live);
+        assert_eq!(outbound.len(), 1);
+        assert!(pop_catalog_outbound(&mut outbound, &live).is_some());
+    }
+
+    #[test]
+    fn a_replaced_link_is_pruned_before_waiting_for_a_permit() {
+        let mut outbound = VecDeque::new();
+        push_catalog_outbound(
+            &mut outbound,
+            Some(binding()),
+            crate::exec::session_catalog_deadline(Duration::from_secs(1)),
+            reply(),
+        );
+        let replaced = |_: &SessionCatalogBinding| false;
+        prune_catalog_outbound(&mut outbound, &replaced);
+        assert!(outbound.is_empty());
+    }
+}
+
 /// Воркер понимает `StartExecution.remote` и отказывает пути, не равному своему
 /// каноническому виду (`workdir_not_canonical`).
 pub const CAPABILITY_REMOTE_SPAWN_V1: &str = "remote_spawn_v1";
@@ -209,6 +405,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_MEMORY_SCOPE_V1,
     CAPABILITY_MCP_SERVERS_V1,
     CAPABILITY_MCP_CONFIG_V1,
+    CAPABILITY_SESSION_CATALOG_CODEX_V1,
     CAPABILITY_OPENCODE_CATALOG_V1,
     CAPABILITY_OPENCODE_LOGIN_V1,
     CAPABILITY_JOBS_INPLACE_V1,
@@ -232,6 +429,8 @@ pub fn advertised_capabilities(config: &WorkerConfig, opencode_login: bool) -> V
         .filter(|cap| **cap != "claude_histories_v1" || config.claude_code.is_some())
         .filter(|cap| **cap != CAPABILITY_RUNNERS_V1 || !config.runners.ssh.is_empty())
         .filter(|cap| **cap != CAPABILITY_OPENCODE_LOGIN_V1 || opencode_login)
+        // Каталог навыков Codex существует только при настроенном харнессе.
+        .filter(|cap| **cap != CAPABILITY_SESSION_CATALOG_CODEX_V1 || config.codex.is_some())
         .map(|cap| (*cap).to_owned())
         .collect()
 }
@@ -2500,6 +2699,13 @@ impl Worker {
             .capabilities
             .iter()
             .any(|cap| cap == "resource_lease_v1");
+        // Каталог навыков Codex: хаб согласовал возможность, харнесс настроен,
+        // а живое сопровождение докажет свою возможность IPC отдельно.
+        let session_catalog_enabled = self.config.codex.is_some()
+            && accepted
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_SESSION_CATALOG_CODEX_V1);
         // Задачи на месте включены ровно на время этого соединения: охрана выключает их
         // при любом выходе из сеанса, и факты задач больше не пишутся.
         let jobs_enabled = exec_enabled
@@ -2678,6 +2884,11 @@ impl Worker {
         let mut precheck_outbound: VecDeque<ControlUp> = VecDeque::new();
         type PrecheckFuture = Pin<Box<dyn Future<Output = PrecheckResult> + Send>>;
         let mut precheck_operation: Option<PrecheckFuture> = None;
+        // Каталог навыков активного исполнения: ожидания живут только на этом
+        // соединении и снимаются вместе с ним; ответы ограничены той же
+        // очередью, чтобы затор отправки не копил непостоянные кадры.
+        let mut catalog_operations: Vec<SessionCatalogFuture<'_>> = Vec::new();
+        let mut catalog_outbound: VecDeque<CatalogOutbound> = VecDeque::new();
         // Чтение инструкций владельца: тоже только последний запрос.
         let mut owner_next: Option<ReadOwnerInstructions> = None;
         let mut owner_outbound: Option<ControlUp> = None;
@@ -3230,6 +3441,9 @@ impl Worker {
                 .as_ref()
                 .map_or(heartbeat_at, |p| p.deadline.unwrap());
             let batch_deadline = pending_batches.front().and_then(|p| p.deadline);
+            prune_catalog_outbound(&mut catalog_outbound, &|binding| {
+                manager.session_catalog_binding_current(binding)
+            });
             let can_send = heartbeat_outbound.is_some()
                 || machine_outbound.is_some()
                 || limits_outbound.is_some()
@@ -3244,6 +3458,7 @@ impl Worker {
                 || mcp_config_outbound.is_some()
                 || !probe_outbound.is_empty()
                 || !precheck_outbound.is_empty()
+                || !catalog_outbound.is_empty()
                 || lease_outbound.is_some()
                 || jobs_outbound.is_some()
                 || !chunk_outbound.is_empty()
@@ -3471,9 +3686,75 @@ impl Worker {
                                 tracing::debug!(seq = ack.seq, "heartbeat acknowledged");
                             }
                         }
-                        // Каталог исполнения пока никем не согласован: запрос
-                        // игнорируется, а не роняет управляющий канал.
-                        Some(control_down::Msg::RequestSessionCatalog(_)) => {}
+                        // Каталог исполнения: только на согласованном соединении
+                        // после сверки, в точной форме и через актор живого
+                        // исполнения. Срок отсчитывается от приёма запроса.
+                        Some(control_down::Msg::RequestSessionCatalog(request)) => {
+                            if !session_catalog_enabled || !reconciled {
+                                // Старый хаб или ещё не сверенное соединение:
+                                // возможность не согласована, молча мимо.
+                            } else if !valid_session_catalog_request(&request) {
+                                tracing::debug!(
+                                    kind = "session_catalog_dropped",
+                                    "malformed session catalog request dropped"
+                                );
+                            } else if catalog_operations.len() + catalog_outbound.len()
+                                >= MAX_SESSION_CATALOGS_PER_MACHINE
+                            {
+                                // Предел машины покрывает и ожидания, и готовые,
+                                // ещё не отправленные ответы: лишнее получает
+                                // отказ, не занимая успешный слот.
+                                let deadline =
+                                    crate::exec::session_catalog_deadline(SESSION_CATALOG_WAIT);
+                                push_catalog_outbound(
+                                    &mut catalog_outbound,
+                                    None,
+                                    deadline,
+                                    crate::adapter::session_catalog_refusal(
+                                        request,
+                                        SessionCatalogStatus::Busy,
+                                    ),
+                                );
+                            } else {
+                                let deadline =
+                                    crate::exec::session_catalog_deadline(SESSION_CATALOG_WAIT);
+                                // Привязка снимается синхронно здесь, до любого
+                                // ленивого будущего: замена соединения после
+                                // приёма не должна достать запрос новому.
+                                if let Some(binding) = manager.session_catalog_binding(&request) {
+                                    let future = {
+                                        let request = request.clone();
+                                        async move {
+                                            let reply = manager
+                                                .request_session_catalog(
+                                                    request, binding, deadline,
+                                                )
+                                                .await;
+                                            (binding, deadline, reply)
+                                        }
+                                    };
+                                    if !push_session_catalog(
+                                        &mut catalog_operations,
+                                        Box::pin(future),
+                                    ) {
+                                        tracing::debug!(
+                                            kind = "session_catalog_dropped",
+                                            "session catalog operation limit reached"
+                                        );
+                                    }
+                                } else if Instant::now() < deadline {
+                                    push_catalog_outbound(
+                                        &mut catalog_outbound,
+                                        None,
+                                        deadline,
+                                        crate::adapter::session_catalog_refusal(
+                                            request,
+                                            SessionCatalogStatus::Unavailable,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                         _ => return Err(WorkerError::Protocol),
                     }
                 }
@@ -3529,6 +3810,7 @@ impl Worker {
                     else if let Some(message)=mcp_config_outbound.take() {message}
                     else if let Some(message)=probe_outbound.pop_front() {message}
                     else if let Some(message)=precheck_outbound.pop_front() {message}
+                    else if let Some(message)=pop_catalog_outbound(&mut catalog_outbound, &|binding| manager.session_catalog_binding_current(binding)) {message}
                     else if let Some(message)=lease_outbound.take() {message}
                     else if let Some(message)=jobs_outbound.take() {message}
                     else if let Some(message)=chunk_outbound.pop_front() {message}
@@ -3546,7 +3828,9 @@ impl Worker {
                     }
                     else if let Some(message) = range_outbound.take() { message }
                     else {
-                        let (message, last) = ready_batch.take().unwrap();
+                        // Живой кадр каталога мог истечь, пока ждали permit:
+                        // тогда отправлять нечего, цикл продолжается.
+                        let Some((message, last)) = ready_batch.take() else { continue; };
                         let mut pending = Pending::new(message.clone(), last, self.config.timers.range_ack);
                         if !pending_batches.is_empty() { pending.deadline = None; }
                         pending_batches.push_back(pending);
@@ -3677,6 +3961,10 @@ impl Worker {
                 reply=async{precheck_operation.as_mut().unwrap().await}, if precheck_operation.is_some()=>{
                     precheck_operation=None;
                     queue_precheck_result(&mut precheck_outbound, reply);
+                }
+                reply=next_session_catalog_reply(&mut catalog_operations), if !catalog_operations.is_empty()=>{
+                    let (binding, deadline, reply) = reply;
+                    push_catalog_outbound(&mut catalog_outbound, Some(binding), deadline, reply);
                 }
                 result = &mut data_loop => return result,
                 changed = data_attached.changed() => {

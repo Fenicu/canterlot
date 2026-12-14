@@ -2616,6 +2616,142 @@ fn remote_spawn_capability_is_advertised() {
 }
 
 #[tokio::test]
+async fn session_catalog_capability_is_not_advertised_without_codex() {
+    use crate::support::Observed;
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["session_catalog_codex_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    let (stop, mut state, join) = start(hub.config.clone(), store);
+    wait_state(&mut state, SessionState::Live).await;
+    let hello = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Observed::Hello(hello, _) = hub.event().await {
+                break hello;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !hello
+            .optional_capabilities
+            .iter()
+            .any(|capability| capability == "session_catalog_codex_v1"),
+        "no Codex table means no session catalog promise"
+    );
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
+async fn session_catalog_request_for_a_missing_execution_is_refused_with_the_same_request() {
+    use crate::support::Observed;
+    use canterlot_proto::worker::v1::{RequestSessionCatalog, SessionCatalogStatus, control_up};
+    use canterlot_worker::config::CodexConfig;
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["session_catalog_codex_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    hub.config.codex = Some(CodexConfig {
+        executable: hub.config.data_dir.join("no-codex"),
+        home_dir: Some(hub.config.data_dir.join("codex-home")),
+        ..Default::default()
+    });
+    let (stop, mut state, join) = start(hub.config.clone(), store);
+    wait_state(&mut state, SessionState::Live).await;
+    let valid = RequestSessionCatalog {
+        request_id: Uuid::now_v7().to_string(),
+        conversation_id: Uuid::now_v7().to_string(),
+        execution_id: Uuid::now_v7().to_string(),
+        execution_generation: 1,
+        harness: "codex".into(),
+    };
+    // Маскарад чужого харнесса не получает ответа: иначе он стал бы эхом запроса.
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::RequestSessionCatalog(
+            RequestSessionCatalog {
+                harness: "claude_code".into(),
+                ..valid.clone()
+            },
+        )),
+    })
+    .await;
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::RequestSessionCatalog(valid.clone())),
+    })
+    .await;
+    let reply = timeout(Duration::from_secs(8), async {
+        loop {
+            let Observed::Control(message) = hub.event().await else {
+                continue;
+            };
+            if let Some(control_up::Msg::SessionCatalog(reply)) = message.msg {
+                break reply;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply.request, Some(valid));
+    assert_eq!(reply.status, SessionCatalogStatus::Unavailable as i32);
+    assert!(reply.snapshot_id.is_empty());
+    assert!(reply.entries.is_empty());
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
+async fn session_catalog_unsolicited_by_old_hub_stays_silent_and_heartbeats_continue() {
+    use crate::support::Observed;
+    use canterlot_proto::worker::v1::{RequestSessionCatalog, control_up};
+    use canterlot_worker::config::CodexConfig;
+    let (mut hub, store) = ProtocolHub::start(Behavior::default()).await;
+    hub.config.codex = Some(CodexConfig {
+        executable: hub.config.data_dir.join("no-codex"),
+        home_dir: Some(hub.config.data_dir.join("codex-home")),
+        ..Default::default()
+    });
+    let (stop, mut state, join) = start(hub.config.clone(), store);
+    wait_state(&mut state, SessionState::Live).await;
+    let request = RequestSessionCatalog {
+        request_id: Uuid::now_v7().to_string(),
+        conversation_id: Uuid::now_v7().to_string(),
+        execution_id: Uuid::now_v7().to_string(),
+        execution_generation: 1,
+        harness: "codex".into(),
+    };
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::RequestSessionCatalog(request)),
+    })
+    .await;
+    let heartbeat = timeout(Duration::from_secs(8), async {
+        let mut beats = 0;
+        loop {
+            let Observed::Control(message) = hub.event().await else {
+                continue;
+            };
+            match message.msg {
+                Some(control_up::Msg::SessionCatalog(_)) => {
+                    panic!("old hub receives no unsolicited session catalog reply")
+                }
+                Some(control_up::Msg::Heartbeat(heartbeat)) => {
+                    beats += 1;
+                    if beats >= 3 {
+                        break heartbeat;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("heartbeats continue while the request is ignored");
+    assert!(heartbeat.seq > 0);
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
 async fn machine_watch_goes_out_at_once_when_free_disk_crosses_the_warn_threshold() {
     use canterlot_proto::worker::v1::control_up::Msg;
     assert!(canterlot_worker::session::OPTIONAL_CAPABILITIES.contains(&"watchdog_v1"));
