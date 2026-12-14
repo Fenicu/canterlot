@@ -689,6 +689,7 @@ async fn an_existing_nonempty_row_is_never_an_empty_state() {
     let pool = canterlot_hub::testkit::db().await;
     let f = Fixture::new(pool).await;
     let text_row = f.conversation().await;
+    let text_state = f.empty_state(text_row).await.expect("empty state");
     sqlx::query(
         "insert into composer_drafts(conversation_id,owner_id,text,revision) values($1,$2,'уже есть',1)",
     )
@@ -698,6 +699,7 @@ async fn an_existing_nonempty_row_is_never_an_empty_state() {
     .await
     .unwrap();
     let attachment_row = f.conversation().await;
+    let attachment_state = f.empty_state(attachment_row).await.expect("empty state");
     let attachment = Uuid::now_v7();
     sqlx::query(
         "insert into composer_drafts(conversation_id,owner_id,text,attachment_ids,revision)
@@ -710,8 +712,7 @@ async fn an_existing_nonempty_row_is_never_an_empty_state() {
     .await
     .unwrap();
 
-    let expected = f.empty_state(f.conversation).await.expect("empty state");
-    for conversation in [text_row, attachment_row] {
+    for (conversation, expected) in [(text_row, text_state), (attachment_row, attachment_state)] {
         assert!(f.empty_state(conversation).await.is_none());
         let refused = f
             .insert(f.owner, conversation, expected, "Нельзя.")
