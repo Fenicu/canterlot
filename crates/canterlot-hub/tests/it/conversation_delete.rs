@@ -444,6 +444,37 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
         &[job, scheduled],
     )
     .await;
+    // Основание общей квоты: эпизод, назначение выдачи, разрешение резерва и
+    // проверка пробуждения — новые таблицы, доходящие до разговора.
+    let quota_episode = Uuid::now_v7();
+    exec(
+        pool,
+        "insert into quota_episodes(id,owner_id,subscription,account,kind,window_kind,resets_at,config_generation,state)
+         values($1,$2,'codex','seed-'||left(replace($3::text,'-',''),32),'quota','weekly',now()+interval '3 days',0,'active')",
+        &[quota_episode, owner, conversation],
+    )
+    .await;
+    exec(
+        pool,
+        "insert into quota_dispatch_assignments(command_id,dispatch_attempt,owner_id,conversation_id,machine_id,execution_id,execution_generation,harness,group_kind,provider_group,physical_account,sent_model,model_evidence,binding_generation,override_revision,config_generation,target_kind,subscription,account,episode_id)
+         values($1,1,$2,$3,$4,$5,1,'synthetic','native','','owner','synthetic-large','confirmed',0,null,0,'outside',null,null,$6)",
+        &[command, owner, conversation, machine, execution, quota_episode],
+    )
+    .await;
+    exec(
+        pool,
+        "insert into quota_reserve_grants(id,owner_id,conversation_id,subscription,account,window_kind,episode_id,binding_machine_id,binding_harness,binding_group_kind,binding_provider_group,binding_physical_account,binding_generation,override_revision,config_generation,granted_at,expires_at)
+         values($1,$2,$3,'codex','seed-'||left(replace($3::text,'-',''),32),'weekly',$4,$5,'synthetic','native','','owner',0,null,0,now(),now()+interval '3 days')",
+        &[Uuid::now_v7(), owner, conversation, quota_episode, machine],
+    )
+    .await;
+    exec(
+        pool,
+        "insert into quota_wake_rechecks(job_id,owner_id,conversation_id,subscription,account,episode_kind,window_kind,episode_id,binding_machine_id,binding_harness,binding_group_kind,binding_provider_group,binding_physical_account,binding_generation,override_revision,config_generation)
+         values($1,$2,$3,'codex','seed-'||left(replace($3::text,'-',''),32),'quota','weekly',$4,$5,'synthetic','native','','owner',0,null,0)",
+        &[job, owner, conversation, quota_episode, machine],
+    )
+    .await;
     exec(
         pool,
         "insert into conversation_group_members(group_id,conversation_id) values($1,$2)",
