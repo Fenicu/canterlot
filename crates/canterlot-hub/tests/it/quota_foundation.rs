@@ -227,7 +227,6 @@ struct RealDispatch {
     execution: Uuid,
     generation: i64,
     command: Uuid,
-    input: Uuid,
     attempt: i32,
 }
 
@@ -273,7 +272,6 @@ async fn real_dispatch(
             execution: started.execution_id,
             generation: started.generation as i64,
             command: submitted.command_id,
-            input: submitted.input_id,
             attempt: 0,
         });
     }
@@ -286,7 +284,6 @@ async fn real_dispatch(
         .await
         .unwrap();
     let DispatchOutcome::Dispatched {
-        input_id,
         command_id,
         attempt,
         execution_id,
@@ -303,7 +300,6 @@ async fn real_dispatch(
         execution: execution_id,
         generation,
         command: command_id,
-        input: input_id,
         attempt,
     })
 }
@@ -1880,10 +1876,9 @@ async fn snapshot_reads_are_coherent_and_guarded(pool: PgPool) -> TestResult {
 
     // В REPEATABLE READ транзакция видит один старый снимок даже после коммита
     // писателя; страж внутри её снимка остаётся согласован со снимком.
-    let mut rr = pool.begin().await?;
-    sqlx::query("set transaction isolation level repeatable read, read only")
-        .execute(&mut *rr)
-        .await?;
+    let mut rr =
+        canterlot_hub::db::begin_with(&pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
     let old_guard = guard_in_tx(&mut rr, owner).await?;
     let old_rr_snapshot = load_snapshot_in_tx(&mut rr, owner).await?;
     let mut writer = pool.begin().await?;

@@ -217,10 +217,8 @@ pub async fn load_snapshot_in_tx(
 /// Когерентный отдельный снимок: короткая read-only транзакция `REPEATABLE READ`,
 /// поэтому набор SELECT видит одну ревизию без замков на строках владельца.
 pub async fn load_snapshot(pool: &PgPool, owner_id: Uuid) -> Result<QuotaSnapshot, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("set transaction isolation level repeatable read, read only")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx =
+        crate::db::begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
     let snapshot = load_snapshot_in_tx(&mut tx, owner_id).await?;
     tx.commit().await?;
     Ok(snapshot)
