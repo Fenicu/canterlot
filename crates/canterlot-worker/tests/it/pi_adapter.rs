@@ -4129,11 +4129,7 @@ async fn catalog_reply(
             tokio::time::Instant::now() < deadline,
             "live catalog reply timed out"
         );
-        let _ = tokio::time::timeout(
-            Duration::from_millis(20),
-            bench.adapter.next_event(),
-        )
-        .await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), bench.adapter.next_event()).await;
     }
 }
 
@@ -4171,11 +4167,7 @@ async fn live_catalog_lists_project_skills_without_prompting() {
                  "baseDir": "/synthetic/agent"}},
         ]},
     });
-    let script = format!(
-        "> {}\n{}\n",
-        json!({"type": "get_commands"}),
-        response
-    );
+    let script = format!("> {}\n{}\n", json!({"type": "get_commands"}), response);
     let script_path = root.path().join("script.jsonl");
     fs::write(&script_path, script).unwrap();
     let mut bench = Bench::with_root(root, &script_path, &[]);
@@ -4185,11 +4177,15 @@ async fn live_catalog_lists_project_skills_without_prompting() {
         json!({"name": "@earendil-works/pi-coding-agent", "version": "1.10.0"}).to_string(),
     )
     .unwrap();
-    bench.adapter = PiAdapter::new(bench.cfg.clone(), bench.exec.clone(), Duration::from_secs(10))
-        .with_ready_wait(WAIT)
-        .with_data_dir(bench.data.clone())
-        .with_env(vec![("HOME".into(), bench.home.clone().into_os_string())])
-        .with_catalog_timeout(Duration::from_secs(5));
+    bench.adapter = PiAdapter::new(
+        bench.cfg.clone(),
+        bench.exec.clone(),
+        Duration::from_secs(10),
+    )
+    .with_ready_wait(WAIT)
+    .with_data_dir(bench.data.clone())
+    .with_env(vec![("HOME".into(), bench.home.clone().into_os_string())])
+    .with_catalog_timeout(Duration::from_secs(5));
     bench.start_ok().await;
 
     let request = catalog_request(&bench);
@@ -4213,7 +4209,10 @@ async fn live_catalog_lists_project_skills_without_prompting() {
         SessionCatalogEntryKind::PiProjectSkill as i32
     );
     let log = fs::read_to_string(&bench.log).unwrap_or_default();
-    assert!(log.contains("get_commands"), "one live read goes to pi: {log}");
+    assert!(
+        log.contains("get_commands"),
+        "one live read goes to pi: {log}"
+    );
     assert!(
         !log.contains("\"prompt\""),
         "catalog read must never prompt: {log}"
@@ -4225,10 +4224,14 @@ async fn live_catalog_lists_project_skills_without_prompting() {
 async fn live_catalog_is_unavailable_on_unverified_version() {
     // Стенд пишет пакет версии 1.7.0: каталог на нём не доказан и кадр в Pi
     // не уходит вовсе.
-    let script = format!("> {}\n{}\n", json!({"type": "get_commands"}), json!({
-        "type": "response", "command": "get_commands", "success": true,
-        "data": {"commands": []},
-    }));
+    let script = format!(
+        "> {}\n{}\n",
+        json!({"type": "get_commands"}),
+        json!({
+            "type": "response", "command": "get_commands", "success": true,
+            "data": {"commands": []},
+        })
+    );
     let mut bench = Bench::scripted(&script, &[]);
     bench.start_ok().await;
     let request = catalog_request(&bench);

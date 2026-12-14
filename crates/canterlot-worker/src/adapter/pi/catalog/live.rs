@@ -49,8 +49,7 @@ const MAX_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Префикс одноразового RPC-идентификатора запроса каталога.
 const RPC_ID_PREFIX: &str = "canterlot_pi_catalog_";
 
-type ProjectionReceiver =
-    Arc<std::sync::Mutex<mpsc::Receiver<Option<SessionCommandsProjection>>>>;
+type ProjectionReceiver = Arc<std::sync::Mutex<mpsc::Receiver<Option<SessionCommandsProjection>>>>;
 
 /// Привязка запроса к моменту отправки. Пути и имена сессии в `Debug` не
 /// выходят: токен никуда не сериализуется и наружу не уходит.
@@ -170,11 +169,7 @@ impl LiveCatalog {
 
     /// Токен живого процесса при текущих политике и экземпляре рантайма.
     /// Нет точной версии, сессии или доверенного каталога — токена нет.
-    pub fn current_token(
-        &self,
-        control_generation: u64,
-        runtime_seq: u64,
-    ) -> Option<CatalogToken> {
+    pub fn current_token(&self, control_generation: u64, runtime_seq: u64) -> Option<CatalogToken> {
         if self.version.as_deref() != Some(CATALOG_VERSION_LABEL) || !self.primary {
             return None;
         }
@@ -217,6 +212,21 @@ impl LiveCatalog {
     ) -> Result<(String, SessionCatalogHandle), SessionCatalogStatus> {
         use SessionCatalogStatus::{Busy, Unavailable};
         self.discard_finished();
+        // Просроченное ожидание без единого кадра Pi насос мог так и не
+        // разобрать: срок решает `begin` следующего явного открытия, а не
+        // вечная занятость до первого события процесса.
+        let now = Instant::now();
+        let expired = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline)
+            || self
+                .inflight
+                .as_ref()
+                .is_some_and(|inflight| now >= inflight.deadline);
+        if expired {
+            self.abort(Busy);
+        }
         if self.is_active() {
             return Err(Busy);
         }
@@ -324,19 +334,17 @@ impl LiveCatalog {
     /// Уведомление готовности фоновой проекции для ожидания насоса событий.
     /// Пробуждение ничего не забирает: итог читает только `settle`.
     pub fn projection_notify(&self) -> Option<Arc<Notify>> {
-        self.inflight.as_ref().map(|inflight| inflight.notify.clone())
+        self.inflight
+            .as_ref()
+            .map(|inflight| inflight.notify.clone())
     }
 
     /// Завершённая фоновая проекция без живой ручки больше место не держит.
     pub fn discard_finished(&mut self) {
-        if self
-            .inflight
-            .as_ref()
-            .is_some_and(|inflight| {
-                inflight.sender.is_none()
-                    && inflight.task.as_ref().is_none_or(|task| task.is_finished())
-            })
-        {
+        if self.inflight.as_ref().is_some_and(|inflight| {
+            inflight.sender.is_none()
+                && inflight.task.as_ref().is_none_or(|task| task.is_finished())
+        }) {
             self.inflight = None;
         }
     }
@@ -363,20 +371,25 @@ impl LiveCatalog {
                 && sender.is_closed()
             {
                 if let Some(task) = &inflight.task {
-                task.abort();
-            }
+                    task.abort();
+                }
                 inflight.sender = None;
                 return;
             }
-            match inflight.receiver.lock().expect("projection rx lock").try_recv() {
+            match inflight
+                .receiver
+                .lock()
+                .expect("projection rx lock")
+                .try_recv()
+            {
                 Ok(projection) => Some(projection),
                 Err(mpsc::error::TryRecvError::Empty) => {
                     if now >= inflight.deadline
                         && let Some(sender) = inflight.sender.take()
                     {
                         if let Some(task) = &inflight.task {
-                task.abort();
-            }
+                            task.abort();
+                        }
                         let _ = sender.send(session_catalog_refusal(
                             inflight.request.clone(),
                             SessionCatalogStatus::Busy,
@@ -504,9 +517,7 @@ fn response_shape_ok(frame: &Value) -> bool {
     frame.get("type").and_then(Value::as_str) == Some("response")
         && frame.get("command").and_then(Value::as_str) == Some("get_commands")
         && frame.get("success").and_then(Value::as_bool) == Some(true)
-        && frame
-            .get("error")
-            .is_none_or(|error| error.is_null())
+        && frame.get("error").is_none_or(|error| error.is_null())
         && frame.get("data").is_some_and(Value::is_object)
 }
 
@@ -621,9 +632,38 @@ mod tests {
             true,
         );
         assert_eq!(
-            live.begin(yours, token(), Duration::from_secs(5)).map(|_| ()),
+            live.begin(yours, token(), Duration::from_secs(5))
+                .map(|_| ()),
             Err(SessionCatalogStatus::Unavailable)
         );
+    }
+
+    #[test]
+    fn expired_pending_does_not_block_the_next_begin() {
+        let mut live = LiveCatalog::new();
+        let yours = request();
+        live.note_started(
+            Uuid::parse_str(&yours.execution_id).unwrap(),
+            1,
+            "/synthetic/session.jsonl",
+            Path::new("/srv/synthetic/project"),
+            Some(CATALOG_VERSION_LABEL.into()),
+            true,
+        );
+        let (_id, mut first) = live
+            .begin(yours.clone(), token(), Duration::ZERO)
+            .expect("first begin");
+        // Нулевой срок уже вышел к следующему открытию: первый получает
+        // занятость, второй занимает место без ожидания кадра Pi.
+        let mut second_request = yours.clone();
+        second_request.request_id = Uuid::now_v7().to_string();
+        let (_id, second) = live
+            .begin(second_request, token(), Duration::from_secs(5))
+            .expect("second begin after expiry");
+        let refusal = first.try_take().expect("first answered");
+        assert_eq!(refusal.status, SessionCatalogStatus::Busy as i32);
+        assert_eq!(refusal.request.as_ref(), Some(&yours));
+        drop(second);
     }
 
     #[test]
@@ -659,10 +699,8 @@ mod tests {
         assert!(canonical_uuid(&reply.entries[0].selection_id));
         assert!(canonical_uuid(&reply.snapshot_id));
 
-        let empty = LiveCatalog::reply_from_projection(
-            request(),
-            Some(SessionCommandsProjection::Empty),
-        );
+        let empty =
+            LiveCatalog::reply_from_projection(request(), Some(SessionCommandsProjection::Empty));
         assert_eq!(empty.status, SessionCatalogStatus::Ready as i32);
         assert!(empty.entries.is_empty() && canonical_uuid(&empty.snapshot_id));
 

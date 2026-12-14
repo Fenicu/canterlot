@@ -5766,7 +5766,10 @@ mod tests {
         assert!(supervisor.pending_catalog.is_none());
     }
 
-    fn catalog_ready_reply_pi(request: &RequestSessionCatalog, names: &[&str]) -> SessionCatalogReply {
+    fn catalog_ready_reply_pi(
+        request: &RequestSessionCatalog,
+        names: &[&str],
+    ) -> SessionCatalogReply {
         let mut reply = catalog_ready_reply(request, names);
         for entry in &mut reply.entries {
             entry.kind = SessionCatalogEntryKind::PiProjectSkill as i32;

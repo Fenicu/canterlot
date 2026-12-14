@@ -10,9 +10,7 @@ use canterlot_hub::{
     executions,
     http::{self, AppState},
     model::ExecutionState,
-    session::{
-        CAPABILITY_SESSION_CATALOG_CODEX_V1, CAPABILITY_SESSION_CATALOG_PI_V1, Registry,
-    },
+    session::{CAPABILITY_SESSION_CATALOG_CODEX_V1, CAPABILITY_SESSION_CATALOG_PI_V1, Registry},
     testkit::{self, TestClient},
 };
 use canterlot_proto::worker::v1::{
@@ -73,7 +71,10 @@ fn reply(request: RequestSessionCatalog, mode: &Mode) -> Option<SessionCatalogRe
                 .map(|name| entry(name, &harness))
                 .collect::<Vec<_>>(),
         ),
-        Mode::Malformed => (SessionCatalogStatus::Ready as i32, vec![entry("a/b", &harness)]),
+        Mode::Malformed => (
+            SessionCatalogStatus::Ready as i32,
+            vec![entry("a/b", &harness)],
+        ),
         Mode::Busy => (SessionCatalogStatus::Busy as i32, Vec::new()),
         Mode::Unavailable => (SessionCatalogStatus::Unavailable as i32, Vec::new()),
         Mode::Silent => return None,

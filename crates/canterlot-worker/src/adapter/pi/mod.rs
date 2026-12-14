@@ -541,8 +541,7 @@ impl PiAdapter {
     /// свежесть, ручка получает временный отказ.
     fn invalidate_live_catalog(&mut self) {
         if self.live_catalog.is_active() {
-            self.live_catalog
-                .invalidate(SessionCatalogStatus::Busy);
+            self.live_catalog.invalidate(SessionCatalogStatus::Busy);
         }
     }
 
@@ -3712,11 +3711,14 @@ impl Adapter for PiAdapter {
             && catalog::live::canonical_uuid(&request.request_id)
             && catalog::live::canonical_uuid(&request.conversation_id)
             && catalog::live::canonical_uuid(&request.execution_id)
-            && self.live_catalog.execution().is_some_and(|(execution, generation)| {
-                request.execution_id == execution.to_string()
-                    && request.execution_generation == generation
-                    && generation != 0
-            });
+            && self
+                .live_catalog
+                .execution()
+                .is_some_and(|(execution, generation)| {
+                    request.execution_id == execution.to_string()
+                        && request.execution_generation == generation
+                        && generation != 0
+                });
         if !identity_ok {
             // Неизвестный запрос снимок живого уточнения не снимает.
             if !self.live_catalog.is_active() {
@@ -3729,16 +3731,14 @@ impl Adapter for PiAdapter {
         }
         if self.live_catalog.is_active() {
             return SessionCatalogHandle::ready(crate::adapter::session_catalog_refusal(
-                request,
-                Busy,
+                request, Busy,
             ));
         }
         // Новый запрос и любой отказ после него снимают прежний снимок.
         self.live_catalog.clear_snapshot();
         if self.catalog_busy_now() {
             return SessionCatalogHandle::ready(crate::adapter::session_catalog_refusal(
-                request,
-                Busy,
+                request, Busy,
             ));
         }
         let alive = self.proc.is_some()
@@ -3761,7 +3761,10 @@ impl Adapter for PiAdapter {
             ));
         }
         let request_clone = request.clone();
-        match self.live_catalog.begin(request, token, self.catalog_timeout) {
+        match self
+            .live_catalog
+            .begin(request, token, self.catalog_timeout)
+        {
             Ok((rpc_id, handle)) => {
                 let frame = json!({"id": rpc_id, "type": "get_commands"});
                 let written = self

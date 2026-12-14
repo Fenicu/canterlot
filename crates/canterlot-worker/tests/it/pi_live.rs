@@ -2843,15 +2843,15 @@ async fn live_project_skill_catalog_lists_names_without_a_turn() {
             tokio::time::Instant::now() < deadline,
             "live pi catalog reply timed out"
         );
-        let _ = tokio::time::timeout(
-            Duration::from_millis(20),
-            bench.adapter.next_event(),
-        )
-        .await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), bench.adapter.next_event()).await;
     };
     assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
     assert_eq!(reply.request.as_ref(), Some(&request));
-    let names: Vec<&str> = reply.entries.iter().map(|entry| entry.name.as_str()).collect();
+    let names: Vec<&str> = reply
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
     assert_eq!(names, ["triage"]);
     assert!(
         reply

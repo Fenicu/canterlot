@@ -10,8 +10,7 @@ use canterlot_proto::{
     limits::{
         IPC_CAP_COMPACT, IPC_CAP_GOALS, IPC_CAP_GUARDED_INTERRUPT,
         IPC_CAP_SESSION_CATALOG_CODEX_V1, IPC_CAP_SESSION_CATALOG_PI_V1, IPC_CAP_SHUTDOWN_STOP,
-        IPC_CAP_STEER,
-        IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION,
+        IPC_CAP_STEER, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION,
     },
     worker::{
         ipc::{
@@ -6189,7 +6188,10 @@ mod tests {
             read_message::<ControlToSupervisor, _>(&mut peer),
         )
         .await;
-        assert!(silence.is_err(), "pi frame must not reach a codex-only supervisor");
+        assert!(
+            silence.is_err(),
+            "pi frame must not reach a codex-only supervisor"
+        );
         actor.abort();
         drop(peer);
         manager.shutdown().await;
