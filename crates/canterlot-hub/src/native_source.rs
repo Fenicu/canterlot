@@ -51,6 +51,16 @@ struct PurposeInternal {
     active_dispatch_attempt: i32,
 }
 
+/// Активный ход `B` для боковой копии: только идентификаторы и попытка, без текста.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeSourceActiveTurn {
+    pub input_id: Uuid,
+    pub command_id: Uuid,
+    pub dispatch_attempt: i32,
+    pub input_seq: i64,
+    pub feed_seq: i64,
+}
+
 /// Запрос выбора. `owner_id`, ожидаемое текущее исполнение и поколение приходят от
 /// доверенного вызывающего; функция всё равно сверяет их с базой и ничему не верит
 /// по одному слову.
@@ -280,7 +290,7 @@ async fn settled_boundary(
     harness: &str,
     input_id: Uuid,
 ) -> Result<BoundaryTurn, NativeSourceError> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "select i.id input_id,i.command_id,i.state,i.origin is not null has_origin,
                 i.service_note,i.owner_authored,i.retry_of is not null has_retry,
                 i.input_seq,i.feed_seq,
@@ -305,7 +315,7 @@ async fn settled_boundary(
            left join input_fork_cuts f on f.input_id=i.id
            left join runs r on r.input_command_id=c.id
           where i.id=$1 and i.conversation_id=$2 and i.owner_id=$3"
-    ))
+    )))
     .bind(input_id)
     .bind(request.source_conversation_id)
     .bind(request.owner_id)
@@ -440,7 +450,7 @@ async fn prefix_inputs(
             and ($3::bigint is null or i.feed_seq<$3)
             and ($4::bigint is null or i.feed_seq<=$4)"
     );
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(request.source_conversation_id)
         .bind(machine_id)
         .bind(before_feed_seq)
@@ -740,7 +750,7 @@ pub async fn select_native_source_in_tx(
             }
             // Активный `B`: принятый обычным путём именно ожидаемым исполнением и
             // попыткой, без точки (её у активного хода ещё нет) и без влитого соседа.
-            let active_row = sqlx::query(&format!(
+            let active_row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "select i.command_id,i.state,i.origin is not null has_origin,
                         i.service_note,i.owner_authored,i.retry_of is not null has_retry,
                         i.input_seq,i.feed_seq,c.kind,c.machine_id,c.conversation_id cmd_conversation,
@@ -756,7 +766,7 @@ pub async fn select_native_source_in_tx(
                    join commands c on c.id=i.command_id
                    left join runs r on r.input_command_id=c.id
                   where i.id=$1 and i.conversation_id=$2 and i.owner_id=$3"
-            ))
+            )))
             .bind(active_input_id)
             .bind(request.source_conversation_id)
             .bind(request.owner_id)
