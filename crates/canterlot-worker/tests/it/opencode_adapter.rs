@@ -4,12 +4,15 @@
 //! Сценарии собраны из записей этапа 0.
 
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
+use canterlot_proto::worker::v1::{
+    RequestSessionCatalog, SessionCatalogEntryKind, SessionCatalogStatus,
+};
 use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, CloseMode, CompactOutcome,
         DecisionOutcome, ForkSpec, InstructionMode, InstructionSpec, InterruptOutcome, LimitFact,
-        LimitWindow, Phase, SettingsChange, StartSpec, Started, SteerOutcome, Transmission,
-        TransmitOutcome,
+        LimitWindow, Phase, SessionCatalogHandle, SettingsChange, StartSpec, Started, SteerOutcome,
+        Transmission, TransmitOutcome,
         opencode::{
             DiscoverError, OpenCodeAdapter,
             catalog::ModelEntry,
@@ -67,6 +70,19 @@ impl Bench {
         deadline: Duration,
         change: impl FnOnce(&mut OpenCodeConfig),
     ) -> Self {
+        Self::with_timeouts(script, deadline, Duration::from_secs(10), change)
+    }
+
+    fn with_catalog_timeout(script: Script, timeout: Duration) -> Self {
+        Self::with_timeouts(script, Duration::from_secs(10), timeout, |_| {})
+    }
+
+    fn with_timeouts(
+        script: Script,
+        deadline: Duration,
+        catalog_timeout: Duration,
+        change: impl FnOnce(&mut OpenCodeConfig),
+    ) -> Self {
         let fake = Fake::new(script);
         let exec_dir = fake.dir.path().join("data/executions/one");
         std::fs::create_dir_all(&exec_dir).unwrap();
@@ -77,7 +93,8 @@ impl Bench {
         };
         change(&mut cfg);
         let adapter = OpenCodeAdapter::new(cfg, exec_dir.clone(), deadline)
-            .with_relay_executable(PathBuf::from("/opt/relay"));
+            .with_relay_executable(PathBuf::from("/opt/relay"))
+            .with_catalog_timeout(catalog_timeout);
         let spec = StartSpec {
             execution_id: Uuid::now_v7(),
             generation: 1,
@@ -3432,6 +3449,543 @@ async fn slash_catalog_probe_suppresses_side_effect_plugins_on_verified_versions
         content,
         json!({"plugins": ["-opencode.fork-notice", "-opencode.goal"]})
     );
+}
+
+fn catalog_session_only() -> Script {
+    let mut script = session_only();
+    script.version = "opencode v2.4.6".into();
+    script.set_route(
+        "GET",
+        "/api/info",
+        vec![Reply {
+            body: Some(json!({"version": "2.4.6", "pid": "$PID"})),
+            ..Default::default()
+        }],
+    );
+    script
+}
+
+fn catalog_request(bench: &Bench) -> RequestSessionCatalog {
+    RequestSessionCatalog {
+        request_id: Uuid::now_v7().to_string(),
+        conversation_id: Uuid::now_v7().to_string(),
+        execution_id: bench.spec.execution_id.to_string(),
+        execution_generation: bench.spec.generation,
+        harness: "opencode".into(),
+    }
+}
+
+async fn live_catalog_reply(
+    bench: &mut Bench,
+    handle: &mut SessionCatalogHandle,
+) -> canterlot_proto::worker::v1::SessionCatalogReply {
+    use std::future::poll_fn;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            tokio::select! {
+                _ = poll_fn(|cx| handle.poll_ready(cx)) => {
+                    if let Some(reply) = handle.try_take() {
+                        return reply;
+                    }
+                }
+                _ = bench.adapter.next_event() => {}
+            }
+        }
+    })
+    .await
+    .expect("live opencode catalog reply timed out")
+}
+
+fn opencode_catalog_response(cwd: &std::path::Path, rows: Vec<Value>) -> Value {
+    json!({"location": {"directory": cwd.to_str().unwrap()}, "data": rows})
+}
+
+#[tokio::test]
+async fn live_catalog_lists_verified_project_skills_without_prompting() {
+    let mut bench = Bench::new(catalog_session_only());
+    let cwd = std::fs::canonicalize(opencode::workdir(&bench.fake)).unwrap();
+    let skill_dir = cwd.join(".opencode/skills/p168-review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), b"P168-BODY-review\n").unwrap();
+    let rows = vec![
+        json!({
+            "id": "opencode", "name": "opencode",
+            "description": "builtin", "path": "skill://opencode/SKILL.md",
+            "content": "builtin body",
+        }),
+        json!({
+            "id": "p168-review", "name": "p168-visible",
+            "description": "P168-DESC-review", "path": skill_dir.join("SKILL.md"),
+            "content": "P168-BODY-review\n",
+        }),
+        json!({
+            "id": "p168-global", "name": "p168-global",
+            "description": "global", "path": "/synthetic/global/skills/p168-global/SKILL.md",
+            "content": "global body",
+        }),
+    ];
+    bench
+        .fake
+        .set_override("GET", "/api/skill", &opencode_catalog_response(&cwd, rows));
+    bench.start_ok().await;
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request.clone());
+
+    let reply = live_catalog_reply(&mut bench, &mut handle).await;
+    assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+    assert_eq!(reply.request.as_ref(), Some(&request));
+    let names: Vec<&str> = reply
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["p168-visible"]);
+    assert_eq!(
+        reply.entries[0].kind,
+        SessionCatalogEntryKind::OpencodeProjectSkill as i32
+    );
+    let requests = bench.fake.requests();
+    let skill_requests: Vec<&Value> = requests
+        .iter()
+        .filter(|request| request["method"] == "GET" && request["path"] == "/api/skill")
+        .collect();
+    assert_eq!(skill_requests.len(), 1);
+    let query = skill_requests[0]["query"].as_str().unwrap();
+    assert!(query.starts_with("location%5Bdirectory%5D="), "{query}");
+    assert!(
+        requests
+            .iter()
+            .all(|request| !path_of(request).contains("/prompt"))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !path_of(request).contains("/command"))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !path_of(request).contains("/experimental"))
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn live_catalog_waits_for_correlated_event_before_ready_empty() {
+    let base = catalog_session_only();
+    let mut bench = Bench::new(base);
+    let cwd = std::fs::canonicalize(opencode::workdir(&bench.fake)).unwrap();
+    let skill_dir = cwd.join(".opencode/skills/p168-review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), b"P168-BODY-review\n").unwrap();
+    let mut script = catalog_session_only();
+    script.steps.push(Step::Expect {
+        method: "GET".into(),
+        path: "/api/skill".into(),
+        reply: Reply {
+            body: Some(opencode_catalog_response(&cwd, Vec::new())),
+            ..Default::default()
+        },
+        bind: Default::default(),
+    });
+    script.steps.push(Step::Emit {
+        events: vec![json!({
+            "type": "skill.updated",
+            "location": {"directory": cwd.to_str().unwrap()},
+            "data": {},
+        })],
+    });
+    script.set_route(
+        "GET",
+        "/api/skill",
+        vec![Reply {
+            body: Some(opencode_catalog_response(
+                &cwd,
+                vec![json!({
+                    "id": "p168-review", "name": "p168-review",
+                    "description": "P168-DESC-review",
+                    "path": skill_dir.join("SKILL.md"),
+                    "content": "P168-BODY-review\n",
+                })],
+            )),
+            ..Default::default()
+        }],
+    );
+    bench.fake.rewrite(script);
+    bench.start_ok().await;
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request.clone());
+    let reply = live_catalog_reply(&mut bench, &mut handle).await;
+    assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+    let names: Vec<&str> = reply
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["p168-review"]);
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn live_catalog_concurrent_request_is_busy_until_reply() {
+    let base = catalog_session_only();
+    let mut bench = Bench::new(base);
+    let cwd = std::fs::canonicalize(opencode::workdir(&bench.fake)).unwrap();
+    let skill_dir = cwd.join(".opencode/skills/p168-review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), b"P168-BODY-review\n").unwrap();
+    let mut script = catalog_session_only();
+    script.steps.push(Step::Expect {
+        method: "GET".into(),
+        path: "/api/skill".into(),
+        reply: Reply {
+            body: Some(opencode_catalog_response(
+                &cwd,
+                vec![json!({
+                    "id": "p168-review", "name": "p168-review",
+                    "description": "P168-DESC-review",
+                    "path": skill_dir.join("SKILL.md"),
+                    "content": "P168-BODY-review\n",
+                })],
+            )),
+            stall_ms: 200,
+            ..Default::default()
+        },
+        bind: Default::default(),
+    });
+    bench.fake.rewrite(script);
+    bench.start_ok().await;
+    let first = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(first.clone());
+    let second = catalog_request(&bench);
+    let mut second_handle = bench.adapter.request_session_catalog(second.clone());
+    let refused = second_handle.try_take().expect("second request answered");
+    assert_eq!(refused.status, SessionCatalogStatus::Busy as i32);
+    assert_eq!(refused.request.as_ref(), Some(&second));
+    let reply = live_catalog_reply(&mut bench, &mut handle).await;
+    assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+    assert_eq!(reply.request.as_ref(), Some(&first));
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn live_catalog_event_during_final_read_refuses_stale_names() {
+    let base = catalog_session_only();
+    let mut bench = Bench::new(base);
+    let cwd = std::fs::canonicalize(opencode::workdir(&bench.fake)).unwrap();
+    let skill_dir = cwd.join(".opencode/skills/p168-review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), b"P168-BODY-review\n").unwrap();
+    let mut script = catalog_session_only();
+    script.steps.push(Step::Expect {
+        method: "GET".into(),
+        path: "/api/skill".into(),
+        reply: Reply {
+            body: Some(opencode_catalog_response(
+                &cwd,
+                vec![json!({
+                    "id": "p168-review", "name": "p168-review",
+                    "description": "P168-DESC-review",
+                    "path": skill_dir.join("SKILL.md"),
+                    "content": "P168-BODY-review\n",
+                })],
+            )),
+            stall_ms: 200,
+            ..Default::default()
+        },
+        bind: Default::default(),
+    });
+    script.steps.push(Step::Emit {
+        events: vec![json!({
+            "type": "skill.updated",
+            "location": {"directory": cwd.to_str().unwrap()},
+            "data": {},
+        })],
+    });
+    bench.fake.rewrite(script);
+    bench.start_ok().await;
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request);
+    let reply = live_catalog_reply(&mut bench, &mut handle).await;
+    assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+    assert!(reply.entries.is_empty());
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn live_catalog_event_during_bounded_second_read_refuses_stale_names() {
+    let base = catalog_session_only();
+    let mut bench = Bench::new(base);
+    let cwd = std::fs::canonicalize(opencode::workdir(&bench.fake)).unwrap();
+    let skill_dir = cwd.join(".opencode/skills/p168-review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), b"P168-BODY-review\n").unwrap();
+    let mut script = catalog_session_only();
+    script.steps.push(Step::Expect {
+        method: "GET".into(),
+        path: "/api/skill".into(),
+        reply: Reply {
+            body: Some(opencode_catalog_response(&cwd, Vec::new())),
+            ..Default::default()
+        },
+        bind: Default::default(),
+    });
+    script.steps.push(Step::Emit {
+        events: vec![json!({
+            "type": "skill.updated",
+            "location": {"directory": cwd.to_str().unwrap()},
+            "data": {},
+        })],
+    });
+    script.steps.push(Step::Expect {
+        method: "GET".into(),
+        path: "/api/skill".into(),
+        reply: Reply {
+            body: Some(opencode_catalog_response(
+                &cwd,
+                vec![json!({
+                    "id": "p168-review", "name": "p168-review",
+                    "description": "P168-DESC-review",
+                    "path": skill_dir.join("SKILL.md"),
+                    "content": "P168-BODY-review\n",
+                })],
+            )),
+            stall_ms: 200,
+            ..Default::default()
+        },
+        bind: Default::default(),
+    });
+    script.steps.push(Step::Emit {
+        events: vec![json!({
+            "type": "skill.updated",
+            "location": {"directory": cwd.to_str().unwrap()},
+            "data": {},
+        })],
+    });
+    bench.fake.rewrite(script);
+    bench.start_ok().await;
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request);
+    let reply = live_catalog_reply(&mut bench, &mut handle).await;
+    assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+    assert!(reply.entries.is_empty());
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn live_catalog_event_during_first_read_preserves_cold_initialization() {
+    let base = catalog_session_only();
+    let mut bench = Bench::new(base);
+    let cwd = std::fs::canonicalize(opencode::workdir(&bench.fake)).unwrap();
+    let skill_dir = cwd.join(".opencode/skills/p168-review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), b"P168-BODY-review\n").unwrap();
+    let mut script = catalog_session_only();
+    script.steps.push(Step::Expect {
+        method: "GET".into(),
+        path: "/api/skill".into(),
+        reply: Reply {
+            body: Some(opencode_catalog_response(&cwd, Vec::new())),
+            stall_ms: 200,
+            ..Default::default()
+        },
+        bind: Default::default(),
+    });
+    script.steps.push(Step::Emit {
+        events: vec![json!({
+            "type": "skill.updated",
+            "location": {"directory": cwd.to_str().unwrap()},
+            "data": {},
+        })],
+    });
+    script.set_route(
+        "GET",
+        "/api/skill",
+        vec![Reply {
+            body: Some(opencode_catalog_response(
+                &cwd,
+                vec![json!({
+                    "id": "p168-review", "name": "p168-review",
+                    "description": "P168-DESC-review",
+                    "path": skill_dir.join("SKILL.md"),
+                    "content": "P168-BODY-review\n",
+                })],
+            )),
+            ..Default::default()
+        }],
+    );
+    bench.fake.rewrite(script);
+    bench.start_ok().await;
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request);
+    let reply = live_catalog_reply(&mut bench, &mut handle).await;
+    assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+    let names: Vec<&str> = reply
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["p168-review"]);
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn live_catalog_warm_empty_response_needs_no_extra_event() {
+    let mut bench = Bench::with_catalog_timeout(catalog_session_only(), Duration::from_millis(500));
+    let cwd = std::fs::canonicalize(opencode::workdir(&bench.fake)).unwrap();
+    let builtin = json!({
+        "id": "opencode", "name": "opencode",
+        "description": "builtin", "path": "skill://opencode/SKILL.md",
+        "content": "builtin body",
+    });
+    bench.fake.set_override(
+        "GET",
+        "/api/skill",
+        &opencode_catalog_response(&cwd, vec![builtin]),
+    );
+    bench.start_ok().await;
+    let first_request = catalog_request(&bench);
+    let mut first_handle = bench.adapter.request_session_catalog(first_request);
+    let first = live_catalog_reply(&mut bench, &mut first_handle).await;
+    assert_eq!(first.status, SessionCatalogStatus::Ready as i32);
+    assert!(first.entries.is_empty());
+
+    bench.fake.set_override(
+        "GET",
+        "/api/skill",
+        &opencode_catalog_response(&cwd, Vec::new()),
+    );
+    let second_request = catalog_request(&bench);
+    let mut second_handle = bench.adapter.request_session_catalog(second_request);
+    let second = live_catalog_reply(&mut bench, &mut second_handle).await;
+    assert_eq!(second.status, SessionCatalogStatus::Ready as i32);
+    assert!(second.entries.is_empty());
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn live_catalog_uncorrelated_event_does_not_make_ready_empty() {
+    let base = catalog_session_only();
+    let mut bench = Bench::with_catalog_timeout(base, Duration::from_millis(80));
+    let cwd = std::fs::canonicalize(opencode::workdir(&bench.fake)).unwrap();
+    let mut script = catalog_session_only();
+    script.steps.push(Step::Expect {
+        method: "GET".into(),
+        path: "/api/skill".into(),
+        reply: Reply {
+            body: Some(opencode_catalog_response(&cwd, Vec::new())),
+            ..Default::default()
+        },
+        bind: Default::default(),
+    });
+    script.steps.push(Step::Emit {
+        events: vec![json!({
+            "type": "skill.updated",
+            "location": {"directory": "/synthetic/other"},
+            "data": {},
+        })],
+    });
+    bench.fake.rewrite(script);
+    bench.start_ok().await;
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request.clone());
+    let reply = live_catalog_reply(&mut bench, &mut handle).await;
+    assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+    assert!(reply.entries.is_empty());
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn live_catalog_is_unavailable_on_other_verified_opencode_version() {
+    let mut script = session_only();
+    script.version = "opencode v2.4.1".into();
+    script.set_route(
+        "GET",
+        "/api/info",
+        vec![Reply {
+            body: Some(json!({"version": "2.4.1", "pid": "$PID"})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = Bench::new(script);
+    bench.start_ok().await;
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request.clone());
+    let reply = handle
+        .try_take()
+        .expect("unverified catalog version answered");
+    assert_eq!(reply.status, SessionCatalogStatus::Unavailable as i32);
+    assert_eq!(reply.request.as_ref(), Some(&request));
+    let requests = bench.fake.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|request| !(request["method"] == "GET" && request["path"] == "/api/skill"))
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn live_catalog_refuses_wrong_location_and_binding() {
+    let mut bench = Bench::new(catalog_session_only());
+    bench.fake.set_override(
+        "GET",
+        "/api/skill",
+        &json!({"location": {"directory": "/synthetic/other"}, "data": []}),
+    );
+    bench.start_ok().await;
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request.clone());
+    let reply = live_catalog_reply(&mut bench, &mut handle).await;
+    assert_eq!(reply.status, SessionCatalogStatus::Unavailable as i32);
+    assert!(reply.entries.is_empty());
+
+    let mutations: [fn(&mut RequestSessionCatalog); 3] = [
+        |request| request.harness = "codex".into(),
+        |request| request.execution_id = Uuid::now_v7().to_string(),
+        |request| request.execution_generation += 1,
+    ];
+    for mutate in mutations {
+        let mut wrong = request.clone();
+        mutate(&mut wrong);
+        let mut handle = bench.adapter.request_session_catalog(wrong.clone());
+        let reply = handle.try_take().expect("invalid binding answered at once");
+        assert_eq!(reply.status, SessionCatalogStatus::Unavailable as i32);
+        assert_eq!(reply.request.as_ref(), Some(&wrong));
+    }
+    let requests = bench.fake.requests();
+    let skill_reads = requests
+        .iter()
+        .filter(|request| request["method"] == "GET" && request["path"] == "/api/skill")
+        .count();
+    assert_eq!(skill_reads, 1, "invalid bindings must not reach the server");
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn live_catalog_is_unavailable_in_read_only_and_revokes_pending_on_input() {
+    let mut bench = Bench::new(catalog_session_only());
+    bench.spec.permission_mode = "read_only".into();
+    bench.start_ok().await;
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request);
+    let reply = handle.try_take().expect("read_only answered at once");
+    assert_eq!(reply.status, SessionCatalogStatus::Unavailable as i32);
+    bench.close(CloseMode::Graceful).await;
+
+    let mut bench = Bench::new(catalog_session_only());
+    bench.start_ok().await;
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request);
+    let input = bench.input("new input");
+    assert!(matches!(
+        bench.adapter.steer(&input).await,
+        SteerOutcome::NotApplicable(_)
+    ));
+    let reply = handle.try_take().expect("pending catalog revoked at once");
+    assert_eq!(reply.status, SessionCatalogStatus::Busy as i32);
+    assert!(reply.entries.is_empty());
+    bench.close(CloseMode::Graceful).await;
 }
 
 // Проба каталога тоже поднимает сервер на общей базе: с 2.4.1 она обязана нести слой.

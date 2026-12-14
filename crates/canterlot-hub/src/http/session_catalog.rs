@@ -1,4 +1,4 @@
-//! Навыки проекта живого чата Codex или Pi: только просмотр по явному открытию.
+//! Навыки проекта живого чата Codex, Pi или OpenCode 2.4.6: только просмотр по явному открытию.
 //!
 //! Хаб до запроса и после ответа сверяет снимок разговора с БД: владелец,
 //! основной чат (без бокового, наследника и только-чтения), живое исполнение
@@ -154,7 +154,7 @@ async fn snapshot(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Snapshot, ApiE
         return Ok(Snapshot::NotFound);
     }
     let harness: String = row.try_get("harness")?;
-    if !matches!(harness.as_str(), "codex" | "pi") {
+    if !matches!(harness.as_str(), "codex" | "pi" | "opencode") {
         return Ok(Snapshot::Unavailable);
     }
     if row.try_get::<Option<Uuid>, _>("side_of")?.is_some()
@@ -271,6 +271,7 @@ fn view_of(
     let expected_kind = match harness {
         "codex" => SessionCatalogEntryKind::CodexProjectSkill as i32,
         "pi" => SessionCatalogEntryKind::PiProjectSkill as i32,
+        "opencode" => SessionCatalogEntryKind::OpencodeProjectSkill as i32,
         _ => return SessionCatalogView::unavailable(),
     };
     match reply {

@@ -150,9 +150,10 @@ message ControlUp {
     // Непостоянное сообщение: в журнал не пишется, адрес и код живут только в нём.
     OpenCodeLoginState opencode_login = 26;
     // Только при согласованной возможности каталога сессии соответствующего
-    // харнесса (`session_catalog_codex_v1` или `session_catalog_pi_v1`): ответ
-    // на `RequestSessionCatalog`. Непостоянное сообщение: в журнал не пишется,
-    // повтор после переподключения не делается.
+    // харнесса (`session_catalog_codex_v1`, `session_catalog_pi_v1` или
+    // `session_catalog_opencode_v1`): ответ на `RequestSessionCatalog`.
+    // Непостоянное сообщение: в журнал не пишется, повтор после
+    // переподключения не делается.
     SessionCatalogReply session_catalog = 27;
   }
 }
@@ -181,6 +182,9 @@ enum SessionCatalogEntryKind {
   // Проектный навык живого процесса Pi: согласовано только при возможности
   // `session_catalog_pi_v1`; читатель Codex такую строку не принимает.
   SESSION_CATALOG_ENTRY_KIND_PI_PROJECT_SKILL = 2;
+  // Проектный навык живого сервера OpenCode 2.4.6: только при возможности
+  // `session_catalog_opencode_v1`; прежние читатели такую строку не принимают.
+  SESSION_CATALOG_ENTRY_KIND_OPENCODE_PROJECT_SKILL = 3;
 }
 
 // Одна строка каталога: непрозрачный ключ выбора, вид и имя навыка. Пути,

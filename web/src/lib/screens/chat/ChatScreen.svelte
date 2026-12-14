@@ -377,8 +377,8 @@
 		(chat.settings.effective as { permission_mode?: string } | null | undefined)?.permission_mode ??
 			((chat.detail?.permission_mode as string | undefined) ?? '')
 	);
-	// Пункт навыков — только у основного живого чата Codex или Pi: не боковой, не делегат
-	// (`spawn_depth`/`parent_id`), не только-чтение, исполнение именно работает.
+	// Пункт навыков — только у основного живого чата Codex, Pi или OpenCode: не боковой,
+	// не делегат (`spawn_depth`/`parent_id`), не только-чтение, исполнение именно работает.
 	// Занятость хода пункт не прячет: занятость покажет уже лист. Выпускной
 	// рубильник выключен, поэтому ни телефона, ни компьютера пункт не касается.
 	const skillsEligible = $derived(

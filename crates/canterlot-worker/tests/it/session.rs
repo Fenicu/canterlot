@@ -2659,6 +2659,8 @@ data_dir = "/srv/store"
 executable = "/opt/codex"
 [pi]
 executable = "/opt/pi"
+[opencode]
+executable = "/opt/opencode"
 "#,
     )
     .unwrap();
@@ -2673,6 +2675,152 @@ executable = "/opt/pi"
             .iter()
             .any(|cap| cap == "session_catalog_pi_v1")
     );
+    assert!(
+        !capabilities
+            .iter()
+            .any(|cap| cap == "session_catalog_opencode_v1")
+    );
+}
+
+#[tokio::test]
+async fn session_catalog_opencode_capability_is_not_advertised_without_opencode() {
+    use crate::support::Observed;
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["session_catalog_opencode_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    let (stop, mut state, join) = start(hub.config.clone(), store);
+    wait_state(&mut state, SessionState::Live).await;
+    let hello = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Observed::Hello(hello, _) = hub.event().await {
+                break hello;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !hello
+            .optional_capabilities
+            .iter()
+            .any(|capability| capability == "session_catalog_opencode_v1"),
+        "no OpenCode table means no session catalog promise"
+    );
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
+async fn opencode_session_catalog_relay_reaches_only_the_live_seam() {
+    use crate::support::Observed;
+    use canterlot_proto::worker::v1::{RequestSessionCatalog, SessionCatalogStatus, control_up};
+    use canterlot_worker::config::OpenCodeConfig;
+    // Выпуск не согласует запрос даже при настроенном харнессе.
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["session_catalog_opencode_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    hub.config.opencode = Some(OpenCodeConfig {
+        executable: hub.config.data_dir.join("no-opencode"),
+        ..Default::default()
+    });
+    let (stop, mut state, join) = start(hub.config.clone(), store);
+    wait_state(&mut state, SessionState::Live).await;
+    let request = RequestSessionCatalog {
+        request_id: Uuid::now_v7().to_string(),
+        conversation_id: Uuid::now_v7().to_string(),
+        execution_id: Uuid::now_v7().to_string(),
+        execution_generation: 1,
+        harness: "opencode".into(),
+    };
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::RequestSessionCatalog(request)),
+    })
+    .await;
+    let heartbeat = timeout(Duration::from_secs(8), async {
+        let mut beats = 0;
+        loop {
+            let Observed::Control(message) = hub.event().await else {
+                continue;
+            };
+            match message.msg {
+                Some(control_up::Msg::SessionCatalog(_)) => {
+                    panic!("released worker receives no unsolicited opencode catalog reply")
+                }
+                Some(control_up::Msg::Heartbeat(heartbeat)) => {
+                    beats += 1;
+                    if beats >= 2 {
+                        break heartbeat;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("heartbeats continue while released opencode request is ignored");
+    assert!(heartbeat.seq > 0);
+    stop_worker(stop, join).await;
+
+    // Положительный шов: возможность объявлена, запрос без исполнения
+    // получает отказ с той же привязкой, без выдуманного списка.
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["session_catalog_opencode_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    hub.config.opencode = Some(OpenCodeConfig {
+        executable: hub.config.data_dir.join("no-opencode"),
+        ..Default::default()
+    });
+    let (stop, mut state, join) = start_with_catalog(hub.config.clone(), store);
+    wait_state(&mut state, SessionState::Live).await;
+    let hello = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Observed::Hello(hello, _) = hub.event().await {
+                break hello;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        hello
+            .optional_capabilities
+            .iter()
+            .any(|capability| capability == "session_catalog_opencode_v1"),
+        "explicit seam advertises opencode catalog only with its config"
+    );
+    let valid = RequestSessionCatalog {
+        request_id: Uuid::now_v7().to_string(),
+        conversation_id: Uuid::now_v7().to_string(),
+        execution_id: Uuid::now_v7().to_string(),
+        execution_generation: 1,
+        harness: "opencode".into(),
+    };
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::RequestSessionCatalog(valid.clone())),
+    })
+    .await;
+    let reply = timeout(Duration::from_secs(8), async {
+        loop {
+            let Observed::Control(message) = hub.event().await else {
+                continue;
+            };
+            if let Some(control_up::Msg::SessionCatalog(reply)) = message.msg {
+                break reply;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply.request, Some(valid));
+    assert_eq!(reply.status, SessionCatalogStatus::Unavailable as i32);
+    assert!(reply.snapshot_id.is_empty());
+    assert!(reply.entries.is_empty());
+    stop_worker(stop, join).await;
 }
 
 #[tokio::test]

@@ -13,14 +13,14 @@ const OWNER = '00000000-0000-4000-8000-0000000000d2';
 
 function conversation(
 	api: FakeHubApi,
-	harness: { id: 'codex' | 'pi'; title: string; model: string }
+	harness: { id: 'codex' | 'pi' | 'opencode'; title: string; model: string }
 ): string {
 	const id = seedConversation(api, {
 		title: `Сессия ${harness.title}`,
 		harness: {
 			id: harness.id,
 			title: harness.title,
-			provider: harness.id === 'pi' ? 'pi' : 'openai'
+			provider: harness.id === 'pi' ? 'pi' : harness.id === 'opencode' ? 'opencode' : 'openai'
 		},
 		model: harness.model,
 		permission_mode: 'owner',
@@ -33,7 +33,12 @@ function conversation(
 			execution_id: api.id(),
 			generation: 1,
 			state: 'running',
-			native_conversation_id: harness.id === 'pi' ? 'session-pi-1' : 'thread-1',
+			native_conversation_id:
+				harness.id === 'pi'
+					? 'session-pi-1'
+					: harness.id === 'opencode'
+						? 'ses_opencode-1'
+						: 'thread-1',
 			created_at: '2026-10-28T12:00:00.000Z'
 		},
 		settings: {
@@ -56,7 +61,11 @@ test('выпуск не показывает пункт навыков прое�
 	const api = new FakeHubApi(hub);
 	const chats = [
 		{ title: 'Codex', id: conversation(api, { id: 'codex', title: 'Codex', model: 'gpt-demo' }) },
-		{ title: 'Pi', id: conversation(api, { id: 'pi', title: 'Pi', model: 'mock/m' }) }
+		{ title: 'Pi', id: conversation(api, { id: 'pi', title: 'Pi', model: 'mock/m' }) },
+		{
+			title: 'OpenCode',
+			id: conversation(api, { id: 'opencode', title: 'OpenCode', model: 'fake/fake-1' })
+		}
 	];
 	api.sessionCatalogView = {
 		status: 'ready',

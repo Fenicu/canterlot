@@ -89,12 +89,16 @@ pub const CAPABILITY_SESSION_CATALOG_CODEX_V1: &str = "session_catalog_codex_v1"
 /// Воркер отвечает на `RequestSessionCatalog` каталогом активного исполнения Pi,
 /// согласованным отдельно от Codex на том же соединении.
 pub const CAPABILITY_SESSION_CATALOG_PI_V1: &str = "session_catalog_pi_v1";
+/// Воркер отвечает на `RequestSessionCatalog` проектной проекцией живого
+/// сервера OpenCode 2.4.6, согласованной отдельно на том же соединении.
+pub const CAPABILITY_SESSION_CATALOG_OPENCODE_V1: &str = "session_catalog_opencode_v1";
 
 /// Возможность каталога сессии ровно для этого харнесса; прочие не поддержаны.
 pub fn session_catalog_capability(harness: &str) -> Option<&'static str> {
     match harness {
         "codex" => Some(CAPABILITY_SESSION_CATALOG_CODEX_V1),
         "pi" => Some(CAPABILITY_SESSION_CATALOG_PI_V1),
+        "opencode" => Some(CAPABILITY_SESSION_CATALOG_OPENCODE_V1),
         _ => None,
     }
 }
@@ -247,6 +251,10 @@ fn valid_session_catalog_reply(reply: &SessionCatalogReply) -> bool {
                 }
                 Some("pi") => {
                     canterlot_proto::worker::v1::SessionCatalogEntryKind::PiProjectSkill as i32
+                }
+                Some("opencode") => {
+                    canterlot_proto::worker::v1::SessionCatalogEntryKind::OpencodeProjectSkill
+                        as i32
                 }
                 _ => return false,
             };
@@ -1159,9 +1167,9 @@ impl Registry {
     /// Запрос каталога активного исполнения у живого воркера. Идентификатор
     /// запроса чеканит хаб; привязка (разговор, исполнение, поколение, харнесс)
     /// приходит от будущего вызывающего с хаба и сверяется с ответом целиком.
-    /// Путь и имя навыка с клиента не принимаются никогда. Поддержаны Codex
-    /// и Pi, каждый со своей согласованной возможностью; прочие харнессы —
-    /// `Unsupported` без запроса воркеру.
+    /// Путь и имя навыка с клиента не принимаются никогда. Поддержаны Codex,
+    /// Pi и OpenCode, каждый со своей согласованной возможностью; прочие
+    /// харнессы — `Unsupported` без запроса воркеру.
     pub async fn request_session_catalog(
         &self,
         machine_id: Uuid,
@@ -2885,7 +2893,7 @@ mod tests {
                 .await,
             Err(SessionCatalogFailure::Invalid)
         );
-        for harness in ["claude_code", "opencode"] {
+        for harness in ["claude_code", "unknown_harness"] {
             assert_eq!(
                 registry
                     .request_session_catalog(machine, conversation, execution, 1, harness, wait)
@@ -3038,6 +3046,77 @@ mod tests {
         assert!(registry.has_session_catalog_capability(machine, "pi"));
         assert!(registry.has_session_catalog_capability(machine, "codex"));
         assert!(!registry.has_session_catalog_capability(machine, "opencode"));
+    }
+
+    #[tokio::test]
+    async fn session_catalog_opencode_needs_its_own_capability_and_kind() {
+        let (registry, machine, connection, _lease, mut commands) = catalog_registry();
+        let conversation = Uuid::now_v7();
+        let execution = Uuid::now_v7();
+        assert_eq!(
+            registry
+                .request_session_catalog(
+                    machine,
+                    conversation,
+                    execution,
+                    1,
+                    "opencode",
+                    std::time::Duration::from_secs(1)
+                )
+                .await,
+            Err(SessionCatalogFailure::CapabilityMissing)
+        );
+        assert!(commands.try_recv().is_err());
+
+        registry.mark_accepted(
+            machine,
+            connection,
+            &[
+                CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned(),
+                CAPABILITY_SESSION_CATALOG_PI_V1.to_owned(),
+                CAPABILITY_SESSION_CATALOG_OPENCODE_V1.to_owned(),
+            ],
+        );
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            conversation,
+            execution,
+            1,
+            "opencode",
+            std::time::Duration::from_secs(5),
+        );
+        let request = recv_catalog_request(&mut commands).await;
+        assert_eq!(request.harness, "opencode");
+        registry.finish_session_catalog(
+            machine,
+            connection,
+            ready_reply(request.clone(), &["review"]),
+        );
+        let opencode_ready = catalog_reply(
+            request.clone(),
+            SessionCatalogStatus::Ready as i32,
+            &Uuid::now_v7().to_string(),
+            vec![SessionCatalogEntry {
+                selection_id: Uuid::now_v7().to_string(),
+                kind: SessionCatalogEntryKind::OpencodeProjectSkill as i32,
+                name: "deploy".to_owned(),
+            }],
+        );
+        registry.finish_session_catalog(machine, connection, opencode_ready);
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("opencode answer arrives")
+            .expect("opencode catalog task runs")
+            .expect("opencode ready reply accepted");
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.entries.len(), 1);
+        assert_eq!(reply.entries[0].name, "deploy");
+        assert_eq!(
+            reply.entries[0].kind,
+            SessionCatalogEntryKind::OpencodeProjectSkill as i32
+        );
+        assert!(registry.has_session_catalog_capability(machine, "opencode"));
     }
 
     #[tokio::test]

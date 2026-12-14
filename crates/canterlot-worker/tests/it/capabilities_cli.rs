@@ -90,8 +90,13 @@ fn capabilities_prints_optional_capabilities_and_production_harnesses() {
         !capabilities.contains(&"session_catalog_pi_v1"),
         "выпуск не должен требовать session_catalog_pi_v1: {capabilities:?}"
     );
+    assert!(
+        !capabilities.contains(&"session_catalog_opencode_v1"),
+        "выпуск не должен требовать session_catalog_opencode_v1: {capabilities:?}"
+    );
     assert!(!OPTIONAL_CAPABILITIES.contains(&"session_catalog_codex_v1"));
     assert!(!OPTIONAL_CAPABILITIES.contains(&"session_catalog_pi_v1"));
+    assert!(!OPTIONAL_CAPABILITIES.contains(&"session_catalog_opencode_v1"));
     assert_eq!(harnesses, ["claude_code", "codex", "opencode", "pi"]);
     assert!(std::fs::read_dir(empty.path()).unwrap().next().is_none());
 }

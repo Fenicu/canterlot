@@ -1787,13 +1787,34 @@ fn session_catalog_messages_roundtrip_and_hide_names_and_ids() {
                     conversation_id: "44444444-4444-4444-8444-444444444444".into(),
                     execution_id: "55555555-5555-4555-8555-555555555555".into(),
                     execution_generation: 7,
-                    harness: "codex".into(),
+                    harness: "opencode".into(),
                 },
             ),
         ),
     };
     assert_eq!(&ipc_down.encode_to_vec()[..2], &[0x92, 0x01]);
     assert_roundtrip(ipc_down);
+    let opencode_reply = SessionCatalogReply {
+        request: Some(RequestSessionCatalog {
+            request_id: "33333333-3333-4333-8333-333333333333".into(),
+            conversation_id: "44444444-4444-4444-8444-444444444444".into(),
+            execution_id: "55555555-5555-4555-8555-555555555555".into(),
+            execution_generation: 7,
+            harness: "opencode".into(),
+        }),
+        status: SessionCatalogStatus::Ready as i32,
+        snapshot_id: "66666666-6666-4666-8666-666666666666".into(),
+        entries: vec![SessionCatalogEntry {
+            selection_id: "77777777-7777-4777-8777-777777777777".into(),
+            kind: SessionCatalogEntryKind::OpencodeProjectSkill as i32,
+            name: "review".into(),
+        }],
+    };
+    assert_eq!(SessionCatalogEntryKind::OpencodeProjectSkill as i32, 3);
+    let encoded = ControlUp {
+        msg: Some(control_up::Msg::SessionCatalog(opencode_reply)),
+    };
+    assert_roundtrip(encoded);
 }
 
 #[test]
