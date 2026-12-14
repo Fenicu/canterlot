@@ -1039,7 +1039,7 @@ mod tests {
         // Откат транзакции вызывающего не оставляет привязки.
         let mut tx = crate::db::begin(&pool).await.unwrap();
         let _ = register_in_tx(
-            &mut *tx,
+            &mut tx,
             &RegisterGuardedCopy {
                 child_conversation_id: child,
                 selection: selection.clone(),
@@ -1055,7 +1055,7 @@ mod tests {
         // Вторая регистрация ждёт очередь первой и получает ту же привязку.
         let mut first = crate::db::begin(&pool).await.unwrap();
         let first_binding = register_in_tx(
-            &mut *first,
+            &mut first,
             &RegisterGuardedCopy {
                 child_conversation_id: child,
                 selection: selection.clone(),
@@ -1071,7 +1071,7 @@ mod tests {
             started2.notify_one();
             let mut tx = crate::db::begin(&pool2).await.unwrap();
             let result = register_in_tx(
-                &mut *tx,
+                &mut tx,
                 &RegisterGuardedCopy {
                     child_conversation_id: child2,
                     selection,
