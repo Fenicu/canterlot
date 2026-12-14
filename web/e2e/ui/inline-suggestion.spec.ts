@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test';
+import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { FakeHub, FakeHubApi, seedConversation } from '../../testing/fake-hub';
@@ -67,6 +68,10 @@ interface Boot {
   emptyFence: number;
 }
 
+function sha256(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
 function markerView(
   blockId: string,
   text: string,
@@ -77,6 +82,7 @@ function markerView(
     consent_revision: number;
   },
   emptyRevision: number,
+  rev = 1,
 ) {
   const open = '⟦next: ';
   const marker = text.lastIndexOf(open);
@@ -88,7 +94,7 @@ function markerView(
   const end = start + encoder.encode(phrase).length;
   const origin = {
     block_id: blockId,
-    block_revision: 1,
+    block_revision: rev,
     execution_id: source.execution_id,
     execution_generation: 1,
     input_command_id: source.input_command_id,
@@ -97,7 +103,7 @@ function markerView(
   };
   return {
     block_id: blockId,
-    revision: 1,
+    revision: rev,
     suggestion: {
       text: phrase,
       start,
@@ -112,7 +118,7 @@ function markerView(
   };
 }
 
-function historyBlock(blockId: string, text: string, command: string, seq = '1') {
+function historyBlock(blockId: string, text: string, command: string, seq = '1', rev = 1) {
   return {
     kind: 'block' as const,
     id: blockId,
@@ -122,7 +128,7 @@ function historyBlock(blockId: string, text: string, command: string, seq = '1')
     content_truncated: false,
     created_seq: seq,
     created_at: AT,
-    rev: 1,
+    rev,
     state: 'final',
     // Главный поток Pi помечается `orchestrator`, как и в настоящем журнале.
     agent: 'orchestrator',
@@ -181,73 +187,108 @@ async function bootChat(page: Page, opts: { history?: string; harness?: 'pi' | '
   return { hub, api, id, execution, input, command, draftRevision: draft.revision, emptyFence };
 }
 
+interface SentInput {
+  input: string;
+  prompt: string;
+  idempotencyKey: string;
+}
+
+/** Настоящая отправка из композера: перехват ответа POST inputs, чтобы живой ход вёл настоящий ввод. */
+function watchSentInputs(page: Page): SentInput[] {
+  const sent: SentInput[] = [];
+  page.on('response', (response) => {
+    void (async () => {
+      const request = response.request();
+      if (request.method() !== 'POST' || !/\/conversations\/[^/]+\/inputs$/.test(response.url())) return;
+      const body = (await response.json()) as { id: string; idempotency_key: string };
+      const sentBody = request.postDataJSON() as { content?: { type: string; text?: string }[] };
+      const prompt = (sentBody.content ?? [])
+        .filter((part) => part.type === 'text')
+        .map((part) => part.text ?? '')
+        .join('');
+      sent.push({ input: body.id, prompt, idempotencyKey: body.idempotency_key });
+    })();
+  });
+  return sent;
+}
+
 function liveEvents(
   boot: Boot,
   text: string,
   blockId: string,
-  turn: { execution?: string; input?: string; command?: string; seq?: string } = {},
+  turn: { execution?: string; input?: string; command?: string; seq?: string; sent?: SentInput; inputSeq?: string } = {},
 ): void {
   const scope = `conversation:${boot.id}`;
   const execution = turn.execution ?? boot.execution;
-  const input = turn.input ?? boot.input;
+  const sent = turn.sent;
+  const input = sent?.input ?? turn.input ?? boot.input;
   const command = turn.command ?? boot.command;
-  boot.api.setInlineSuggestion(boot.id, markerView(blockId, text, {
-    execution_id: execution,
-    input_command_id: command,
-    input_id: input,
-    consent_revision: 5,
-  }, boot.api.emptyFence(boot.id)));
-  // Порядок настоящего хода Pi: ввод принят, очередь занята, работа и рассуждение,
-  // затем текст; очередь освобождается до конца хода, последним приходит простой.
+  // Порядок настоящего хода Pi по журналу хаба: ввод, очередь и доставка, работа,
+  // рассуждение и текст, финал без текста (тело собрано дельтой и сверяется по checksum),
+  // свободная очередь, конец хода и простой. Очереди в derived_changed поля run_slot нет:
+  // живёт только в queue_state_changed, как в схеме. Фазу хода даёт evidence derived_changed.
   const reasoningId = boot.api.id();
-  boot.api.hub.append(scope, {
-    kind: 'queue_state_changed',
-    conversation_id: boot.id,
-    payload: { pause_reasons: [], hold_reasons: [], run_slot: { running: { input_id: input } } },
-  });
   boot.api.hub.append(scope, {
     kind: 'input_queued',
     conversation_id: boot.id,
     payload: {
       input_id: input,
-      input_seq: '1',
-      idempotency_key: `live-${input}`,
+      input_seq: turn.inputSeq ?? '1',
+      idempotency_key: sent?.idempotencyKey ?? `live-${input}`,
       state: 'queued',
-      content: [{ type: 'text', text: 'Вопрос' }],
+      content: [{ type: 'text', text: sent?.prompt ?? 'Вопрос' }],
     },
+  });
+  if (sent) {
+    // Пустой черновик после настоящей отправки: putDraft сам ставит draft_changed в журнал.
+    boot.api.putDraft(boot.id, { text: '', attachment_ids: [], device_id: 'seed', base_revision: 0 });
+  }
+  boot.api.setInlineSuggestion(boot.id, markerView(blockId, text, {
+    execution_id: execution,
+    input_command_id: command,
+    input_id: input,
+    consent_revision: 5,
+  }, boot.api.emptyFence(boot.id), 3));
+  boot.api.hub.append(scope, {
+    kind: 'queue_state_changed',
+    conversation_id: boot.id,
+    payload: { pause_reasons: [], hold_reasons: [], run_slot: { dispatching: { input_id: input, attempt: 1, command_id: command } } },
+  });
+  for (const state of ['dispatched', 'on_machine', 'transmitting']) {
+    boot.api.hub.append(scope, {
+      kind: 'input_state_changed',
+      conversation_id: boot.id,
+      payload: { input_id: input, state, attempt: 1, command_id: command },
+    });
+  }
+  boot.api.hub.append(scope, {
+    kind: 'queue_state_changed',
+    conversation_id: boot.id,
+    payload: { pause_reasons: [], hold_reasons: [], run_slot: { running: { input_id: input, command_id: command } } },
   });
   boot.api.hub.append(scope, {
     kind: 'input_state_changed',
     conversation_id: boot.id,
-    payload: { input_id: input, state: 'accepted' },
+    payload: { input_id: input, state: 'accepted', attempt: 1, command_id: command },
   });
-  boot.api.hub.append(scope, {
-    kind: 'derived_changed',
+  const working = {
     conversation_id: boot.id,
-    payload: {
-      conversation_id: boot.id,
-      activity: { state: 'working', evidence: { phase: 'generating' }, since: AT },
-      unread_count: 0,
-      queue: { queued: 0, pause_reasons: [], hold_reasons: [], run_slot: { running: { input_id: input } } },
-      last_activity_at: AT,
-      settings: { model: 'mock/m', effort: 'medium', permission_mode: 'owner' },
-      crunch: { enabled: false },
-      working_ms: 0,
-    },
-  });
-  boot.api.hub.append(scope, {
-    kind: 'phase_changed',
-    conversation_id: boot.id,
-    execution_id: execution,
-    payload: { phase: 'generating' },
-  });
+    activity: { state: 'working', evidence: { phase: 'awaiting_input' }, since: AT },
+    unread_count: 0,
+    queue: { queued: 0, pause_reasons: [], hold_reasons: [] },
+    last_activity_at: AT,
+    settings: { model: 'mock/m', effort: 'medium', permission_mode: 'owner' },
+    crunch: { enabled: false },
+    working_ms: 0,
+  };
+  boot.api.hub.append(scope, { kind: 'derived_changed', conversation_id: boot.id, payload: working });
   boot.api.hub.append(scope, {
     kind: 'block_started',
     conversation_id: boot.id,
     execution_id: execution,
     payload: {
       block_id: reasoningId,
-      rev: 0,
+      rev: 1,
       kind: 'reasoning',
       input_command_id: command,
       parent_block_id: null,
@@ -260,18 +301,12 @@ function liveEvents(
     },
   });
   boot.api.hub.append(scope, {
-    kind: 'block_final',
-    conversation_id: boot.id,
-    execution_id: execution,
-    payload: { block_id: reasoningId, rev: 1, text: 'Рассуждение.', checksum: 'r', text_omitted: false, summary: null },
-  });
-  boot.api.hub.append(scope, {
     kind: 'block_started',
     conversation_id: boot.id,
     execution_id: execution,
     payload: {
       block_id: blockId,
-      rev: 0,
+      rev: 1,
       kind: 'text',
       input_command_id: command,
       parent_block_id: null,
@@ -284,21 +319,28 @@ function liveEvents(
     },
   });
   boot.api.hub.append(scope, {
+    kind: 'block_delta',
+    conversation_id: boot.id,
+    execution_id: execution,
+    payload: { block_id: blockId, base_rev: 1, rev: 2, append: text },
+  });
+  boot.api.hub.append(scope, { kind: 'derived_changed', conversation_id: boot.id, payload: working });
+  boot.api.hub.append(scope, {
     kind: 'block_final',
     conversation_id: boot.id,
     execution_id: execution,
-    payload: { block_id: blockId, rev: 1, text, checksum: 'c', text_omitted: false, summary: null },
+    payload: { block_id: reasoningId, rev: 2, checksum: sha256(''), text_omitted: true, summary: null },
+  });
+  boot.api.hub.append(scope, {
+    kind: 'block_final',
+    conversation_id: boot.id,
+    execution_id: execution,
+    payload: { block_id: blockId, rev: 3, checksum: sha256(text), text_omitted: true, summary: null },
   });
   boot.api.hub.append(scope, {
     kind: 'queue_state_changed',
     conversation_id: boot.id,
     payload: { pause_reasons: [], hold_reasons: [], run_slot: 'free' },
-  });
-  boot.api.hub.append(scope, {
-    kind: 'phase_changed',
-    conversation_id: boot.id,
-    execution_id: execution,
-    payload: { phase: 'awaiting_input' },
   });
   boot.api.hub.append(scope, {
     kind: 'run_finished',
@@ -313,15 +355,16 @@ function liveEvents(
       conversation_id: boot.id,
       activity: { state: 'idle', evidence: {}, since: AT },
       unread_count: 0,
-      queue: { queued: 0, pause_reasons: [], hold_reasons: [], run_slot: 'free' },
+      queue: { queued: 0, pause_reasons: [], hold_reasons: [] },
       last_activity_at: AT,
       settings: { model: 'mock/m', effort: 'medium', permission_mode: 'owner' },
       crunch: { enabled: false },
       working_ms: 0,
     },
   });
-  boot.api.blocks.set(blockId, { text, rev: 1, state: 'final' });
-  boot.api.histories.set(boot.id, [...(boot.api.histories.get(boot.id) ?? []), historyBlock(blockId, text, command, turn.seq ?? '2')]);
+  boot.api.blocks.set(blockId, { text, rev: 3, state: 'final' });
+  boot.api.blocks.set(reasoningId, { text: '', rev: 2, state: 'final' });
+  boot.api.histories.set(boot.id, [...(boot.api.histories.get(boot.id) ?? []), historyBlock(blockId, text, command, turn.seq ?? '2', 3)]);
   boot.api.hub.flush();
 }
 
@@ -378,6 +421,7 @@ for (const width of [360, 384, 412]) {
 test('реальная отправка очищает поле с забором ≠ GET, следующий ход снова даёт подсказку', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'phone', 'сценарий с отправкой проверяется на телефоне');
   const boot = await bootChat(page);
+  const sentInputs = watchSentInputs(page);
   await page.goto(`/c/${boot.id}`);
   const field = page.getByRole('textbox', { name: 'Сообщение' });
   await expect(field).toBeVisible({ timeout: 15_000 });
@@ -392,8 +436,9 @@ test('реальная отправка очищает поле с заборо�
   await expect.poll(() => boot.api.emptyFence(boot.id)).toBeGreaterThan(boot.emptyFence);
   expect(boot.api.draft(boot.id).revision).toBe(0);
 
+  await expect.poll(() => sentInputs.length).toBeGreaterThanOrEqual(1);
   await waitSubscribed(boot);
-  liveEvents(boot, LIVE_TEXT, boot.api.id(), { seq: '2' });
+  liveEvents(boot, LIVE_TEXT, boot.api.id(), { seq: '2', sent: sentInputs[0] });
   await expectLivePlaceholder(page, /^Проверить CRLF/);
   await page.locator('[data-suggestion-accept]').click();
   await expect(field).toHaveValue(PHRASE);
@@ -405,12 +450,14 @@ test('реальная отправка очищает поле с заборо�
   await expect.poll(() => boot.api.emptyFence(boot.id)).toBeGreaterThan(afterFirst);
 
   const second = 'Второй ответ.\n\n⟦next: Вторая фраза после отправки.⟧';
+  await expect.poll(() => sentInputs.length).toBeGreaterThanOrEqual(2);
   await waitSubscribed(boot);
   liveEvents(boot, second, boot.api.id(), {
     execution: boot.api.id(),
-    input: boot.api.id(),
     command: boot.api.id(),
-    seq: '3'
+    seq: '3',
+    sent: sentInputs[1],
+    inputSeq: '2',
   });
   await expectLivePlaceholder(page, /^Вторая фраза после отправки\./);
   expect(await describedText(page)).toContain('Вторая фраза после отправки.');
