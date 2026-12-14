@@ -100,6 +100,7 @@ pub(super) async fn settled_done(task: &mut Option<SettledCaptureTask>) -> Settl
 /// Снимок сервера-владельца: процесс, версия и простаивание по его же виду.
 struct OwnerSnapshot {
     server_pid: u32,
+    ticks: u64,
     epoch: String,
     idle: bool,
 }
@@ -143,6 +144,7 @@ async fn owner_snapshot(
     let data = active.get("data")?.as_object()?;
     Some(OwnerSnapshot {
         server_pid,
+        ticks,
         epoch: format!("{server_pid}:{ticks}"),
         idle: !data.contains_key(session),
     })
