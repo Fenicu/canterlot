@@ -20,6 +20,7 @@ pub mod process;
 pub mod replay;
 pub mod rpc;
 pub mod sessions;
+pub mod settled;
 pub mod usage;
 pub mod version;
 
@@ -31,7 +32,17 @@ use self::{
     events::{RunMode, Translator},
     gate::{AckOutcome, ConfirmAction, ForeignMethod, Gate, NoticeAction, UiFrame},
     process::{ExecLayout, PiProcess},
-    sessions::{ResumeError, check_resume},
+    sessions::{
+        ResumeError,
+        capture::{
+            FreshProcessProof, FreshSpawnFacts, PinnedSessionExpectation, PreTurnCursor,
+            capture_pre_turn_cursor, confirm_settled_file, verify_settled_after_turn,
+        },
+        check_resume,
+        checkpoint::{UserInputFingerprint, user_input_fingerprint},
+        session_id_from_path,
+    },
+    settled::{SETTLED_STATUS_KEY, SettledBinding, SettledSourceEvidence, Witness, WitnessKind},
 };
 use crate::adapter::canterlot_mcp::{Broker, BrokerEvent, ToolSet};
 use crate::adapter::{
@@ -100,6 +111,77 @@ struct Finishing {
     /// id запроса статистики: ответ приходит обычным кадром и сверяется с ним.
     stats_id: String,
     deadline: Instant,
+    /// Числа контекста, уже пришедшие кадром: конец хода ждёт только
+    /// доказательства свидетеля, а не повторного ответа статистики.
+    stats_result: Option<(u64, u64)>,
+    /// Ожидающее доказательство устоявшейся границы, если ход был кандидатом.
+    settled: Option<FinishingSettled>,
+    /// Доказательство закрыто (собрано либо отклонено): `RunFinished` можно
+    /// отдать, как только придёт статистика или истечёт срок.
+    settled_closed: bool,
+    /// Канал исхода фоновой сверки с файлом: заполняется ровно один раз.
+    settled_verify_rx: Option<SettledVerifyRx>,
+    /// Задача фоновой сверки; гасится отменой при любом закрытии окна.
+    settled_verify_task: Option<tokio::task::JoinHandle<()>>,
+    /// Собранное доказательство, ещё не опубликованное: отдаётся владельцу
+    /// только в момент фактического `RunFinished`, не раньше.
+    settled_ready: Option<SettledSourceEvidence>,
+}
+
+type SettledVerifyRx =
+    Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Option<SettledSourceEvidence>>>>;
+type SettledFailRx = Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<()>>>;
+
+/// Кандидат доказательства в окне конца хода: устоявшийся свидетель уже
+/// принят, осталось два подтверждения по приватному каналу и сверка с файлом.
+/// Задача подтверждения владеется здесь и гасится при любом закрытии окна.
+struct FinishingSettled {
+    pending: SettledPending,
+    witness: Witness,
+    req: String,
+    confirms_seen: u8,
+    last_confirm: Option<Witness>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    fail_rx: Option<SettledFailRx>,
+}
+
+/// Кандидат доказательства на время хода: курсор перед передачей, привязка
+/// запуска и команды, отпечаток переданного текста. Любое встречное событие
+/// вне обычного текстового хода помечает кандидата испорченным.
+struct SettledPending {
+    binding: SettledBinding,
+    cursor: PreTurnCursor,
+    fingerprint: UserInputFingerprint,
+    command_id: Uuid,
+    attempt: u32,
+    spoiled: bool,
+    agent_starts: u32,
+    settled_witness: Option<Witness>,
+}
+
+/// Состояние свидетеля одного процесса: nonce и сокет запуска, эпоха
+/// процесса, стартовая привязка и монотонный номер кадров свидетеля.
+struct SettledRuntime {
+    nonce: String,
+    socket: PathBuf,
+    /// Собственный каталог сокета (0700): удаляется только целиком и только
+    /// если создан этим запуском.
+    socket_dir: PathBuf,
+    socket_dir_owned: bool,
+    /// Доверенный корень сессий из данных запуска адаптера, а не из ответа Pi.
+    creator_root: PathBuf,
+    execution_id: Uuid,
+    generation: u64,
+    process_epoch: Uuid,
+    pid: u32,
+    start_ticks: u64,
+    version: (u32, u32, u32),
+    cwd: String,
+    fresh_spawn: bool,
+    start_witness: Option<Witness>,
+    last_seq: u64,
+    confirm_seq: u64,
+    poisoned: bool,
 }
 
 pub struct PiAdapter {
@@ -178,6 +260,22 @@ pub struct PiAdapter {
     exit_status: Option<Option<std::process::ExitStatus>>,
     /// Просроченный `prompt` в ожидании запоздалого доказательства приёма.
     late_prompt: Option<LatePrompt>,
+    /// Частный opt-in доказательства устоявшейся границы: в обычном запуске
+    /// выключен, и адаптер не делает ни одной дополнительной операции.
+    settled_opt_in: bool,
+    /// Состояние свидетеля живого процесса; живёт только в его пределах.
+    settled_runtime: Option<SettledRuntime>,
+    /// Кандидат текущего хода, если передача была обычным принятым текстом.
+    settled_pending: Option<SettledPending>,
+    /// Собранные доказательства по командам: отдаются ровно один раз методом
+    /// `take_settled_source_evidence` и сбрасываются перед новым вводом.
+    settled_evidence: HashMap<Uuid, SettledSourceEvidence>,
+    /// В этом процессе уже отправлялся ввод: свежий первый ход этим закрыт.
+    settled_inputs_sent: bool,
+    /// Только для юнит-тестов: синтетическая идентичность процесса вместо
+    /// живого (в продукции поля нет, и проверка всегда идёт по живому процессу).
+    #[cfg(test)]
+    settled_synthetic_identity: bool,
 }
 
 impl PiAdapter {
@@ -228,6 +326,94 @@ impl PiAdapter {
             stats_seq: 0,
             exit_status: None,
             late_prompt: None,
+            settled_opt_in: false,
+            settled_runtime: None,
+            settled_pending: None,
+            settled_evidence: HashMap::new(),
+            settled_inputs_sent: false,
+            #[cfg(test)]
+            settled_synthetic_identity: false,
+        }
+    }
+
+    /// Включить частное доказательство устоявшейся границы для следующих
+    /// запусков: точная версия 1.10.0, только гейты canterlot, свидетель в
+    /// гейте и подтверждение по приватному сокету. Обычный запуск не меняется.
+    /// В обычной сборке этого включения не существует: только тесты и
+    /// синтетический профиль (`synthetic-adapter`), как у прочих отладочных
+    /// включений адаптеров.
+    #[cfg(any(test, feature = "synthetic-adapter"))]
+    pub fn with_settled_source(mut self) -> Self {
+        self.settled_opt_in = true;
+        self
+    }
+
+    /// Забрать собранное доказательство ровно один раз: повторный вызов и
+    /// вызов для чужой команды возвращают `None`. Живой процесс обязан быть
+    /// всё ещё тем же, что назван в доказательстве, и в момент забора:
+    /// недействительное доказательство сбрасывается, а не отдаётся.
+    /// Потребитель — будущая публикация манифеста вне адаптера; до неё метод
+    /// живёт для тестов.
+    #[allow(dead_code)]
+    pub(crate) fn take_settled_source_evidence(
+        &mut self,
+        command_id: Uuid,
+    ) -> Option<SettledSourceEvidence> {
+        let valid = self
+            .settled_evidence
+            .get(&command_id)
+            .is_some_and(|evidence| self.settled_matches_runtime(evidence));
+        let taken = self.settled_evidence.remove(&command_id);
+        if valid { taken } else { None }
+    }
+
+    /// Закрыть ожидание доказательства в окне конца хода: задачи отменены,
+    /// готовое доказательство сброшено, канал исхода забыт.
+    fn abandon_settled_finishing(&mut self) {
+        if let Some(finishing) = self.finishing.as_mut() {
+            if let Some(active) = finishing.settled.take()
+                && let Some(task) = active.task
+            {
+                task.abort();
+            }
+            finishing.settled_verify_rx = None;
+            if let Some(task) = finishing.settled_verify_task.take() {
+                task.abort();
+            }
+            finishing.settled_ready = None;
+            finishing.settled_closed = true;
+        }
+    }
+
+    fn clear_settled_candidate(&mut self) {
+        self.settled_pending = None;
+        self.settled_evidence.clear();
+        self.abandon_settled_finishing();
+    }
+
+    fn clear_settled_runtime(&mut self) {
+        if let Some(runtime) = self.settled_runtime.take()
+            && runtime.socket_dir_owned
+        {
+            // Только собственный каталог этого запуска: имя со случайным
+            // суффиксом, создан каталог адаптером с 0700, чужие не трогаем.
+            let _ = fs::remove_file(runtime.socket_dir.join("csettled.sock"));
+            let _ = fs::remove_dir(&runtime.socket_dir);
+        }
+        self.settled_inputs_sent = false;
+        self.clear_settled_candidate();
+    }
+
+    /// Событие вне обычного хода портит кандидата и закрывает ожидание в
+    /// конце хода: доказательство не собирается, ход завершается как обычно.
+    fn spoil_settled(&mut self) {
+        if let Some(pending) = self.settled_pending.as_mut() {
+            pending.spoiled = true;
+        }
+        self.abandon_settled_finishing();
+        if let Some(finishing) = self.finishing.as_ref() {
+            let command_id = finishing.input_command_id;
+            self.settled_evidence.remove(&command_id);
         }
     }
 
@@ -488,6 +674,10 @@ impl PiAdapter {
                     .get("statusText")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if key == SETTLED_STATUS_KEY {
+                    self.observe_settled_status(text);
+                    continue;
+                }
                 if key == RUNTIME_STATUS_KEY {
                     if let Some((runtime, seq)) = Self::runtime_status(&frame) {
                         self.observe_runtime(runtime, seq);
@@ -607,6 +797,14 @@ impl PiAdapter {
     fn observe_runtime(&mut self, runtime: &str, seq: u64) {
         if seq <= self.runtime_seq {
             return;
+        }
+        // Замена экземпляра расширения в том же процессе — смена сессии:
+        // доказательство прежней границы при этом умирает без продолжения.
+        if self.runtime_seq >= 1 {
+            if let Some(runtime_state) = self.settled_runtime.as_mut() {
+                runtime_state.poisoned = true;
+            }
+            self.clear_settled_candidate();
         }
         self.runtime_seq = seq;
         if self
@@ -745,6 +943,12 @@ impl PiAdapter {
             let Some(frame) = frame else {
                 break;
             };
+            if frame.get("statusKey").and_then(Value::as_str) == Some(SETTLED_STATUS_KEY)
+                && let Some(text) = frame.get("statusText").and_then(Value::as_str)
+            {
+                self.observe_settled_status(text);
+                continue;
+            }
             if let Some((runtime, seq)) = Self::runtime_status(&frame) {
                 self.observe_runtime(runtime, seq);
                 continue;
@@ -829,6 +1033,7 @@ impl PiAdapter {
     ) -> Result<Started, AdapterError> {
         // Новый процесс: удержание прошлого канала уже не доказательство.
         self.clear_late_prompt();
+        self.clear_settled_runtime();
         let started_at = Instant::now();
         let home = self
             .env("HOME")
@@ -842,6 +1047,16 @@ impl PiAdapter {
                 owner_agent_dir(&self.cfg, &home, &env),
             )
         };
+        // Свидетель доказан только для точной версии: прочие выпуски в этом
+        // режиме не запускаются вовсе, а не запускаются без доказательства.
+        if self.settled_opt_in && install.version != settled::SETTLED_VERSION {
+            return Err(AdapterError::StartFailed("pi_settled_version"));
+        }
+        // Дополнительные аргументы загрузчика в этом режиме недопустимы:
+        // любой лишний `-e` ломает единственность цепочки гейтов.
+        if self.settled_opt_in && !self.extra_args.is_empty() {
+            return Err(AdapterError::StartFailed("pi_settled_extensions"));
+        }
         let layout = ExecLayout::new(self.exec_dir.clone(), spec.workdir.clone());
         let assets = write_assets(&self.exec_dir)
             .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
@@ -970,21 +1185,51 @@ impl PiAdapter {
         self.gate = self.gate.next_process(nonce.clone(), self.mode, generation);
         let root = sessions::session_root(&self.data_root(), &spec.execution_id.to_string());
         fs::create_dir_all(&root).map_err(|_| AdapterError::StartFailed("session_root_failed"))?;
+        // Доверенный корень берётся только из данных запуска адаптера и
+        // только у свежего создания: путь из ответа Pi селектором не
+        // становится, а заголовок произвольного валидного файла корнем
+        // создателя не является. Продолжение и форк доказательство не
+        // получают вовсе (обычный запуск при этом не меняется).
+        // В обычном запуске лишних файловых операций нет: всё ниже — только
+        // для частного режима свидетеля.
+        let root_canonical = if self.settled_opt_in {
+            fs::canonicalize(&root).ok()
+        } else {
+            None
+        };
+        let settled_root = if self.settled_opt_in {
+            settled::settled_creator_root(spec, root_canonical.clone())
+        } else {
+            None
+        };
+        let creator_root = settled_root.clone().unwrap_or_default();
         let assets = self
             .assets
             .clone()
             .ok_or(AdapterError::StartFailed("exec_dir_failed"))?;
+        let session_dir_arg = if self.settled_opt_in {
+            root_canonical.clone().unwrap_or_else(|| root.clone())
+        } else {
+            root.clone()
+        };
         let mut args: Vec<OsString> = vec![
             OsString::from("--agent-dir"),
             layout.agent_dir.clone().into_os_string(),
             OsString::from("--session-dir"),
-            root.into_os_string(),
+            session_dir_arg.into_os_string(),
             // Первый гейт — путём через `-e`: загрузчик ставит его до обнаруженных
             // расширений, поэтому он видит исходный объект входа.
             OsString::from("-e"),
             assets.first_gate.clone().into_os_string(),
         ];
-        if !owner_trust {
+        if self.settled_opt_in {
+            // Только цепочка canterlot: `--no-extensions` оставляет лишь пути
+            // `-e` (первый гейт), а гейт загрузчика идёт встроенной фабрикой
+            // последним. Лишнее расширение здесь не доказуемо — значит, запуск
+            // такого режима не предлагается вовсе.
+            args.push(OsString::from("--no-extensions"));
+        }
+        if !owner_trust || self.settled_opt_in {
             args.push(OsString::from("--no-approve"));
         }
         if spec.instructions.mode != crate::adapter::InstructionMode::Owner {
@@ -1032,19 +1277,76 @@ impl PiAdapter {
             (None, None) => false,
         };
         args.extend(self.extra_args.iter().cloned());
-        let proc = PiProcess::spawn_contained(
-            &install,
-            &assets,
-            args,
-            &layout,
-            group,
-            &self.env_overrides,
-        )
-        .await
-        .map_err(|error| AdapterError::StartFailed(failure::process_start_code(&error)))?;
+        // Свежий nonce процесса — независимо от имени пути. Сокет живёт в
+        // собственном коротком каталоге 0700 в коротком tempdir (путь длиннее
+        // `SUN_LEN` гейт слушать не сможет): каталог создаётся без уноса
+        // существующего, чужие файлы не трогаются и не удаляются.
+        // Несозданный каталог не используется никогда: запуск в этом режиме
+        // отказывает до старта процесса, а не стартует с мёртвым свидетелем.
+        let settled_spawn: Option<(String, PathBuf, PathBuf)> = if self.settled_opt_in {
+            let nonce = Uuid::new_v4().simple().to_string();
+            let socket_dir =
+                std::env::temp_dir().join(format!("csettled-{}", Uuid::new_v4().simple()));
+            let owned = {
+                use std::os::unix::fs::DirBuilderExt as _;
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&socket_dir)
+                    .is_ok()
+            };
+            if !owned {
+                return Err(AdapterError::StartFailed("pi_settled_socket_dir"));
+            }
+            let socket = socket_dir.join("csettled.sock");
+            Some((nonce, socket_dir, socket))
+        } else {
+            None
+        };
+        let settled_cwd = if self.settled_opt_in {
+            fs::canonicalize(&spec.workdir)
+                .ok()
+                .and_then(|path| path.to_str().map(str::to_owned))
+        } else {
+            None
+        };
+        let mut spawn_env = self.env_overrides.clone();
+        if let Some((nonce, _dir, socket)) = &settled_spawn {
+            spawn_env.push((
+                OsString::from("CANTERLOT_PI_SETTLED_NONCE"),
+                OsString::from(nonce.clone()),
+            ));
+            spawn_env.push((
+                OsString::from("CANTERLOT_PI_SETTLED_SOCKET"),
+                socket.clone().into_os_string(),
+            ));
+        }
+        let proc = PiProcess::spawn_contained(&install, &assets, args, &layout, group, &spawn_env)
+            .await
+            .map_err(|error| AdapterError::StartFailed(failure::process_start_code(&error)))?;
         let pid = proc.pid;
         let start_ticks = proc.start_ticks;
         self.proc = Some(proc);
+        if let Some((nonce, socket_dir, socket)) = &settled_spawn {
+            self.settled_runtime = Some(SettledRuntime {
+                nonce: nonce.clone(),
+                socket: socket.clone(),
+                socket_dir: socket_dir.clone(),
+                socket_dir_owned: true,
+                creator_root: creator_root.clone(),
+                execution_id: spec.execution_id,
+                generation: spec.generation,
+                process_epoch: Uuid::now_v7(),
+                pid,
+                start_ticks,
+                version: settled::SETTLED_VERSION,
+                cwd: settled_cwd.clone().unwrap_or_default(),
+                fresh_spawn: spec.native_conversation_id.is_none() && spec.fork.is_none(),
+                start_witness: None,
+                last_seq: 0,
+                confirm_seq: 0,
+                poisoned: settled_cwd.is_none() || settled_root.is_none() || start_ticks == 0,
+            });
+        }
         // Пока ждём ответ RPC, чужой диалог надо погасить: иначе Pi не ответит
         // на команду. Гейтовые кадры только откладываются.
         let service_nonce = nonce.clone();
@@ -1080,7 +1382,11 @@ impl PiAdapter {
             .await
             .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
         self.handshake(&nonce).await?;
-        self.wait_relay(started_at, &nonce, !side).await?;
+        // В частном режиме свидетеля грузится только пара гейтов: relay-MCP
+        // там нет по построению, поэтому ожидание relay не выполняется.
+        if !self.settled_opt_in {
+            self.wait_relay(started_at, &nonce, !side).await?;
+        }
         let state = self.apply_start_settings(spec, state).await?;
         let state = if state.get("sessionFile").is_none() {
             self.get_state()
@@ -1118,6 +1424,7 @@ impl PiAdapter {
     /// этого процесса больше не нужен, сокет освобождается для нового.
     async fn stop_for_restart(&mut self) {
         self.clear_late_prompt();
+        self.clear_settled_runtime();
         self.running = false;
         if let Some(proc) = self.proc.take() {
             let _ = proc.close(CloseMode::Graceful, self.stop_grace).await;
@@ -1403,6 +1710,8 @@ impl PiAdapter {
         // Новый ввод отравляет удержание прежнего: два доказательства в одном
         // процессе не делят ни ход, ни ответ с тем же положением в канале.
         self.clear_late_prompt();
+        // Доказательство прежнего хода новому вводу не достаётся.
+        self.clear_settled_candidate();
         if let Err(reason) = self.apply_settings(input.settings.as_ref(), group).await {
             return TransmitOutcome::Rejected(reason.into());
         }
@@ -1414,6 +1723,10 @@ impl PiAdapter {
         // Имя команды берётся из отправляемого кадра, а не из исходного текста:
         // вложения меняют текст, и именно кадр увидит Pi.
         let watch = command_extension_path(&input::visible_text(&body));
+        // Курсор перед ходом берётся до передачи, только для обычного
+        // принятого текста: сбой курсора не мешает самой передаче.
+        self.settled_pending = self.prepare_settled_pending(input, &body);
+        self.settled_inputs_sent = true;
         if let Some(translator) = self.translator.as_mut() {
             translator.begin_run(input.command_id);
         }
@@ -1432,6 +1745,7 @@ impl PiAdapter {
                         })
                     }
                     "handled" => {
+                        self.settled_pending = None;
                         self.running = false;
                         // Отказ команды виден только когда пришёл до ответа на
                         // этот самый `prompt`: приём всё равно подтверждён,
@@ -1456,6 +1770,7 @@ impl PiAdapter {
                         })
                     }
                     "queued" => {
+                        self.settled_pending = None;
                         self.running = true;
                         self.diagnostic("prompt_queued", false);
                         TransmitOutcome::Accepted(Proof {
@@ -1464,6 +1779,7 @@ impl PiAdapter {
                         })
                     }
                     _ => {
+                        self.settled_pending = None;
                         if let Some(translator) = self.translator.as_mut() {
                             translator.abandon_run();
                         }
@@ -1472,12 +1788,16 @@ impl PiAdapter {
                 }
             }
             Err(rpc::RpcError::Refused(text)) => {
+                self.settled_pending = None;
                 if let Some(translator) = self.translator.as_mut() {
                     translator.abandon_run();
                 }
                 TransmitOutcome::Rejected(text)
             }
             Err(rpc::RpcError::Timeout(command_failed)) => {
+                // Приём не подтверждён в срок: доказательство границы не
+                // строится, даже если запоздалый ответ позже подтвердит приём.
+                self.settled_pending = None;
                 // Кадр `prompt` уже полностью записан: срок ждёт только ответ,
                 // а ошибки записи и закрытие канала сюда не попадают. Ввод мог
                 // быть принят, но живого доказательства пока нет; исходный ход
@@ -1504,12 +1824,119 @@ impl PiAdapter {
                 TransmitOutcome::Undetermined
             }
             Err(_) => {
+                self.settled_pending = None;
                 if let Some(translator) = self.translator.as_mut() {
                     translator.abandon_run();
                 }
                 TransmitOutcome::Undetermined
             }
         }
+    }
+
+    /// Кандидат доказательства перед передачей: только покойный процесс с
+    /// верным стартовым свидетелем, обычный текст без вложений, картинок,
+    /// команды и смены настроек, и курсор закреплённого файла под дескриптором
+    /// корня. Любой сбой означает «без доказательства», а не отказ передаче.
+    fn prepare_settled_pending(
+        &self,
+        input: &Transmission,
+        body: &Value,
+    ) -> Option<SettledPending> {
+        if !self.settled_opt_in {
+            return None;
+        }
+        let runtime = self.settled_runtime.as_ref()?;
+        if runtime.poisoned
+            || !runtime.fresh_spawn
+            || runtime.version != settled::SETTLED_VERSION
+            || runtime.cwd.is_empty()
+        {
+            return None;
+        }
+        // Живой процесс обязан быть тем, кого назвал свидетель; без процесса
+        // передача всё равно не уходит (`transmit` это запрещает раньше).
+        if let Some(proc) = self.proc.as_ref()
+            && proc.pid != runtime.pid
+        {
+            return None;
+        }
+        if self.running
+            || self.finishing.is_some()
+            || self.compacting
+            || self.aborting.load(Ordering::Relaxed)
+            || self.gate.has_open()
+        {
+            return None;
+        }
+        if input.settings.is_some() || !input.files.is_empty() || body.get("images").is_some() {
+            return None;
+        }
+        let visible = input::visible_text(body);
+        if visible.is_empty() || command_extension_path(&visible).is_some() {
+            return None;
+        }
+        let spec = self.spec.as_ref()?;
+        let pinned_text = self.translator.as_ref()?.session().to_owned();
+        let pinned_path = PathBuf::from(&pinned_text);
+        let session_id = session_id_from_path(&pinned_path)?;
+        // Корень доверия — из данных запуска адаптера (только свежее создание):
+        // ответ Pi обязан лечь прямым ребёнком именно туда, иначе кандидат
+        // не готовится вовсе.
+        let root = runtime.creator_root.clone();
+        if pinned_path.parent() != Some(root.as_path()) {
+            return None;
+        }
+        // Стартовый свидетель обязан называть тот же процесс, файл, сессию и
+        // фактический каталог, что известны адаптеру из собственного запуска.
+        let start = runtime.start_witness.as_ref()?;
+        if start.kind != WitnessKind::Start
+            || start.is_refused()
+            || start.bound_mismatch()
+            || !start.counts_agree()
+            || start.nonce() != runtime.nonce
+            || start.pid() != runtime.pid
+            || start.session_id() != session_id
+            || start.session_file() != pinned_text
+            || start.cwd() != runtime.cwd
+        {
+            return None;
+        }
+        let expectation = PinnedSessionExpectation {
+            session_root: &root,
+            pinned_session_path: &pinned_path,
+            session_id: &session_id,
+            cwd: &runtime.cwd,
+        };
+        let facts = FreshSpawnFacts {
+            fresh_process: runtime.fresh_spawn,
+            resumed: !runtime.fresh_spawn,
+            forked: spec.fork.is_some(),
+            earlier_input_sent: self.settled_inputs_sent,
+        };
+        let fresh_proof = FreshProcessProof::new(&session_id, facts);
+        let cursor = capture_pre_turn_cursor(&expectation, Some(&fresh_proof)).ok()?;
+        Some(SettledPending {
+            binding: SettledBinding::new(
+                spec.execution_id,
+                spec.generation,
+                runtime.process_epoch,
+                runtime.nonce.clone(),
+                runtime.pid,
+                runtime.start_ticks,
+                runtime.version,
+                root,
+                pinned_path,
+                session_id,
+                runtime.cwd.clone(),
+            ),
+            cursor,
+            fingerprint: user_input_fingerprint(&visible),
+            command_id: input.command_id,
+            attempt: input.attempt,
+            spoiled: false,
+            agent_starts: 0,
+            settled_witness: None,
+        })
     }
 
     /// Числа контекста из ответа `get_session_stats`; нет полей — нули, как и
@@ -1541,6 +1968,12 @@ impl PiAdapter {
         proc.channel().write_raw(&Value::Object(fields))
     }
 
+    /// Срок конца хода от текущего момента: единственный источник этого
+    /// момента для окна конца хода.
+    fn finishing_deadline(&self) -> Instant {
+        Instant::now() + self.deadline
+    }
+
     /// Начать конец хода: запросить статистику и запомнить, что `RunFinished`
     /// ещё не отдан. Ответ придёт кадром в `next_event`; срок обрывает ожидание.
     fn begin_finishing(
@@ -1555,35 +1988,82 @@ impl PiAdapter {
         self.clear_late_prompt();
         // Незакрытый прошлый конец не должен зависнуть: отдаём его без чисел.
         if self.finishing.is_some() {
-            self.finish_run(0, 0, true);
+            self.finish_run(0, 0, true, false);
         }
         let stats_id = format!("canterlot_stats_{}", self.stats_seq);
         self.stats_seq += 1;
+        let deadline = self.finishing_deadline();
+        let (settled, settled_closed) =
+            self.take_settled_for_finishing(input_command_id, end, error_category, deadline);
         self.finishing = Some(Finishing {
             input_command_id,
             usage,
             end,
             error_category,
             stats_id: stats_id.clone(),
-            deadline: Instant::now() + self.deadline,
+            deadline,
+            stats_result: None,
+            settled,
+            settled_closed,
+            settled_verify_rx: None,
+            settled_verify_task: None,
+            settled_ready: None,
         });
         if self
             .write_request(&stats_id, "get_session_stats", json!({}))
             .is_err()
         {
             // Канал в Pi закрыт: следом придёт выход процесса, готовности нет.
-            self.finish_run(0, 0, false);
+            self.finish_run(0, 0, false, false);
         }
     }
 
     /// Отдать ждущий `RunFinished` ровно один раз; `tokens`/`window` — числа
     /// контекста из ответа или нули, если ответа нет. `ready` ложно, когда
-    /// процесс уходит: готовность к вводу тогда не наступает.
-    fn finish_run(&mut self, context_tokens: u64, context_window_tokens: u64, ready: bool) {
+    /// процесс уходит: готовность к вводу тогда не наступает. `publish`
+    /// разрешает публикацию готового доказательства: только обычный финиш
+    /// со статистикой внутри абсолютного срока; срок, вынужденный финиш и
+    /// уход процесса доказательство всегда сбрасывают.
+    fn finish_run(
+        &mut self,
+        context_tokens: u64,
+        context_window_tokens: u64,
+        ready: bool,
+        publish: bool,
+    ) {
         self.clear_late_prompt();
-        let Some(finishing) = self.finishing.take() else {
+        let Some(mut finishing) = self.finishing.take() else {
             return;
         };
+        if let Some(task) = finishing.settled_verify_task.take() {
+            task.abort();
+        }
+        if let Some(active) = finishing.settled.take()
+            && let Some(task) = active.task
+        {
+            task.abort();
+        }
+        // Доказательство публикуется только сейчас, в момент фактического
+        // успешного `RunFinished`, только по обычному финишу внутри
+        // абсолютного срока, только для этой команды и только если живой
+        // процесс всё ещё тот.
+        let publishing = publish
+            && ready
+            && Instant::now() <= finishing.deadline
+            && finishing.end == RunEnd::Completed
+            && finishing.settled_ready.as_ref().is_some_and(|evidence| {
+                evidence.command_id() == finishing.input_command_id
+                    && self.settled_matches_runtime(evidence)
+            });
+        if publishing && let Some(evidence) = finishing.settled_ready.take() {
+            self.settled_evidence
+                .insert(evidence.command_id(), evidence);
+        }
+        // Пришедшие кадром числа важнее нулей вызывающего: статистика могла
+        // прийти, пока ждали подтверждения свидетеля.
+        let (context_tokens, context_window_tokens) = finishing
+            .stats_result
+            .unwrap_or((context_tokens, context_window_tokens));
         self.push_run_finished(
             AdapterEvent::RunFinished {
                 input_command_id: finishing.input_command_id,
@@ -1611,11 +2091,472 @@ impl PiAdapter {
         }
     }
 
+    /// Отдать конец хода, если статистика уже есть и ожидание свидетеля
+    /// закрыто: числа лишь запоминаются кадром, срок остаётся прежним.
+    fn maybe_finish_run(&mut self) {
+        if let Some(finishing) = self.finishing.as_ref()
+            && finishing.settled.is_none()
+            && finishing.settled_closed
+            && let Some((tokens, window)) = finishing.stats_result
+        {
+            self.finish_run(tokens, window, true, true);
+        }
+    }
+
+    fn close_settled_finishing(&mut self) {
+        self.abandon_settled_finishing();
+        self.maybe_finish_run();
+    }
+
+    /// Живой процесс и запуск всё ещё те, что названы в доказательстве:
+    /// ненулевые pid и время старта, эпоха, исполнение и поколение, а в
+    /// продукции — ещё и фактическая живость процесса с теми же тиками
+    /// старта из `/proc`. Отсутствующий или умерший процесс — всегда отказ.
+    /// Синтетическая идентичность существует только в тестовой сборке.
+    fn settled_matches_runtime(&self, evidence: &SettledSourceEvidence) -> bool {
+        if evidence.pid() == 0 || evidence.start_ticks() == 0 {
+            return false;
+        }
+        let Some(runtime) = self.settled_runtime.as_ref() else {
+            return false;
+        };
+        if runtime.poisoned
+            || runtime.pid == 0
+            || runtime.start_ticks == 0
+            || evidence.execution_id() != runtime.execution_id
+            || evidence.generation() != runtime.generation
+            || evidence.process_epoch() != runtime.process_epoch
+            || evidence.pid() != runtime.pid
+            || evidence.start_ticks() != runtime.start_ticks
+            || evidence.nonce() != runtime.nonce
+        {
+            return false;
+        }
+        #[cfg(test)]
+        if self.settled_synthetic_identity {
+            return true;
+        }
+        let Some(proc) = self.proc.as_ref() else {
+            return false;
+        };
+        if proc.finished()
+            || proc.pid != evidence.pid()
+            || proc.start_ticks != evidence.start_ticks()
+        {
+            return false;
+        }
+        crate::containment::start_ticks(proc.pid).is_ok_and(|ticks| ticks == evidence.start_ticks())
+    }
+
+    /// Взять кандидата в окно конца хода: только успешный конец без ошибки,
+    /// неиспорченный кандидат и годный устоявшийся свидетель той же
+    /// привязки запуска. Тогда сразу уходит первое подтверждение.
+    fn take_settled_for_finishing(
+        &mut self,
+        command_id: Uuid,
+        end: RunEnd,
+        error_category: Option<&'static str>,
+        deadline: Instant,
+    ) -> (Option<FinishingSettled>, bool) {
+        let Some(mut pending) = self.settled_pending.take() else {
+            return (None, true);
+        };
+        let Some(witness) = pending.settled_witness.take() else {
+            return (None, true);
+        };
+        if pending.command_id != command_id
+            || pending.spoiled
+            || end != RunEnd::Completed
+            || error_category.is_some()
+            || !witness.usable_settled()
+        {
+            return (None, true);
+        }
+        let Some(runtime) = self.settled_runtime.as_ref() else {
+            return (None, true);
+        };
+        let pinned_text = pending.binding.pinned_path().to_str().unwrap_or_default();
+        if witness.nonce() != runtime.nonce
+            || witness.pid() != runtime.pid
+            || witness.session_id() != pending.binding.session_id()
+            || witness.session_file() != pinned_text
+            || witness.cwd() != pending.binding.cwd()
+            || pending.binding.execution_id() != runtime.execution_id
+            || pending.binding.generation() != runtime.generation
+            || pending.binding.process_epoch() != runtime.process_epoch
+            || pending.binding.start_ticks() != runtime.start_ticks
+        {
+            return (None, true);
+        }
+        let req = self.next_settled_req();
+        let (task, fail_rx) = self.spawn_settled_confirm(&req, deadline);
+        let Some(task) = task else {
+            // Нет рантайна, нет времени или нет процесса: окно закрывается
+            // сразу, а не держит ход до полного срока.
+            return (None, true);
+        };
+        (
+            Some(FinishingSettled {
+                pending,
+                witness,
+                req,
+                confirms_seen: 0,
+                last_confirm: None,
+                task: Some(task),
+                fail_rx,
+            }),
+            false,
+        )
+    }
+
+    fn next_settled_req(&mut self) -> String {
+        match self.settled_runtime.as_mut() {
+            Some(runtime) => {
+                runtime.confirm_seq += 1;
+                format!("s{}", runtime.confirm_seq)
+            }
+            None => "s0".to_owned(),
+        }
+    }
+
+    /// Подтверждение по приватному сокету гейта: владеемая задача целиком
+    /// ограничена тем же абсолютным сроком конца хода; неудача соединения,
+    /// записи, чтения или срока приходит по каналу отказа, чтобы окно
+    /// закрылось сразу, а не по полному сроку. Успех канала не шлёт:
+    /// подтверждение всё равно придёт кадром через `next_event`.
+    fn spawn_settled_confirm(
+        &self,
+        req: &str,
+        deadline: Instant,
+    ) -> (Option<tokio::task::JoinHandle<()>>, Option<SettledFailRx>) {
+        let Some(runtime) = self.settled_runtime.as_ref() else {
+            return (None, None);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return (None, None);
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return (None, None);
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel::<()>(1);
+        let socket = runtime.socket.clone();
+        let nonce = runtime.nonce.clone();
+        let req = req.to_owned();
+        let task = handle.spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let run = async {
+                let mut stream = tokio::net::UnixStream::connect(&socket).await.ok()?;
+                let line = format!(
+                    "{{\"v\":1,\"op\":\"confirm\",\"nonce\":\"{nonce}\",\"req\":\"{req}\"}}\n"
+                );
+                stream.write_all(line.as_bytes()).await.ok()?;
+                let mut buffer = [0u8; 256];
+                stream
+                    .read(&mut buffer)
+                    .await
+                    .ok()
+                    .filter(|amount| *amount > 0)?;
+                Some(())
+            };
+            if tokio::time::timeout(remaining, run)
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                let _ = tx.send(()).await;
+            }
+        });
+        (Some(task), Some(Arc::new(tokio::sync::Mutex::new(rx))))
+    }
+
+    /// Неудача подтверждения закрывает доказательство сразу; ход при этом
+    /// завершается обычным путём, как только будет статистика или срок.
+    fn on_settled_confirm_failed(&mut self) {
+        self.abandon_settled_finishing();
+        self.maybe_finish_run();
+    }
+
+    /// Исход фоновой сверки с файлом: доказательство удерживается готовым до
+    /// фактического `RunFinished` и только в пределах абсолютного срока.
+    fn on_settled_verify_outcome(&mut self, outcome: Option<SettledSourceEvidence>) {
+        let Some(deadline) = self.finishing.as_ref().map(|finishing| finishing.deadline) else {
+            return;
+        };
+        let within = Instant::now() <= deadline;
+        let ready = outcome.filter(|evidence| within && self.settled_matches_runtime(evidence));
+        if let Some(finishing) = self.finishing.as_mut() {
+            finishing.settled_verify_rx = None;
+            if let Some(task) = finishing.settled_verify_task.take() {
+                task.abort();
+            }
+            finishing.settled_ready = ready;
+            finishing.settled_closed = true;
+        }
+        self.maybe_finish_run();
+    }
+
+    fn observe_settled_status(&mut self, text: &str) {
+        if !self.settled_opt_in {
+            return;
+        }
+        match settled::parse_witness(text) {
+            Some(witness) => self.on_settled_witness(witness),
+            None => self.spoil_settled(),
+        }
+    }
+
+    /// Маршрутизация свидетелей по монотонному номеру процесса. Повтор,
+    /// откат номера или новый старт после ввода отравляют доказательство;
+    /// сам ход при этом не трогается.
+    fn on_settled_witness(&mut self, witness: Witness) {
+        let stale = match self.settled_runtime.as_ref() {
+            None => return,
+            Some(runtime) => runtime.poisoned || witness.seq <= runtime.last_seq,
+        };
+        if stale {
+            if let Some(runtime) = self.settled_runtime.as_mut() {
+                runtime.poisoned = true;
+            }
+            self.spoil_settled();
+            return;
+        }
+        if let Some(runtime) = self.settled_runtime.as_mut() {
+            runtime.last_seq = witness.seq;
+        }
+        match witness.kind {
+            WitnessKind::Start => {
+                let poison = self
+                    .settled_runtime
+                    .as_ref()
+                    .is_none_or(|runtime| runtime.start_witness.is_some())
+                    || self.settled_inputs_sent
+                    || self.settled_pending.is_some();
+                if poison {
+                    if let Some(runtime) = self.settled_runtime.as_mut() {
+                        runtime.poisoned = true;
+                    }
+                    self.spoil_settled();
+                    return;
+                }
+                if let Some(runtime) = self.settled_runtime.as_mut() {
+                    runtime.start_witness = Some(witness);
+                }
+            }
+            WitnessKind::Settled => {
+                if self.finishing.is_some() {
+                    // Запоздалое после `agent_settled`: окно уже закрыто.
+                    self.spoil_settled();
+                    return;
+                }
+                if let Some(pending) = self.settled_pending.as_mut() {
+                    if pending.settled_witness.is_some() {
+                        pending.spoiled = true;
+                    } else {
+                        pending.settled_witness = Some(witness);
+                    }
+                }
+            }
+            WitnessKind::Confirm => {
+                enum ConfirmStep {
+                    First,
+                    Second,
+                    Reject,
+                }
+                let step = {
+                    let Some(finishing) = self.finishing.as_ref() else {
+                        return;
+                    };
+                    let Some(active) = finishing.settled.as_ref() else {
+                        return;
+                    };
+                    let matches = witness.req() == Some(active.req.as_str())
+                        && witness.usable_settled()
+                        && witness.core_matches(&active.witness)
+                        && witness.seq > active.witness.seq;
+                    if !matches {
+                        ConfirmStep::Reject
+                    } else if active.confirms_seen == 0 {
+                        ConfirmStep::First
+                    } else {
+                        ConfirmStep::Second
+                    }
+                };
+                match step {
+                    ConfirmStep::Reject => self.close_settled_finishing(),
+                    ConfirmStep::First => {
+                        let deadline = self.finishing.as_ref().map(|f| f.deadline);
+                        let req = self.next_settled_req();
+                        let spawned = deadline.and_then(|deadline| {
+                            let (task, fail_rx) = self.spawn_settled_confirm(&req, deadline);
+                            task.map(|task| (task, fail_rx))
+                        });
+                        match spawned {
+                            Some((task, fail_rx)) => {
+                                if let Some(finishing) = self.finishing.as_mut()
+                                    && let Some(active) = finishing.settled.as_mut()
+                                {
+                                    if let Some(old) = active.task.take() {
+                                        old.abort();
+                                    }
+                                    active.task = Some(task);
+                                    active.fail_rx = fail_rx;
+                                    active.confirms_seen = 1;
+                                    active.last_confirm = Some(witness);
+                                    active.req = req.clone();
+                                }
+                            }
+                            None => self.close_settled_finishing(),
+                        }
+                    }
+                    ConfirmStep::Second => {
+                        let active = self
+                            .finishing
+                            .as_mut()
+                            .and_then(|finishing| finishing.settled.take());
+                        if let Some(active) = active {
+                            self.spawn_settled_verify(active, witness);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Финальная сверка после двух подтверждений — вне насоса адаптера:
+    /// блокирующая задача читает файл по правилам захвата дважды, сверяет
+    /// свидетеля с телом без заголовка и возвращает исход по каналу. Срок
+    /// проверяется после процессорной работы внутри задачи и ещё раз при
+    /// приёме исхода; задача подтверждения при этом уже не нужна.
+    fn spawn_settled_verify(&mut self, active: FinishingSettled, confirm: Witness) {
+        let FinishingSettled {
+            pending,
+            witness,
+            task,
+            ..
+        } = active;
+        if let Some(task) = task {
+            task.abort();
+        }
+        let Some(deadline) = self.finishing.as_ref().map(|f| f.deadline) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.close_settled_finishing();
+            return;
+        };
+        let SettledPending {
+            binding,
+            cursor,
+            fingerprint,
+            command_id,
+            attempt,
+            ..
+        } = pending;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Option<SettledSourceEvidence>>(1);
+        let blocking = handle.spawn_blocking(move || -> Option<SettledSourceEvidence> {
+            let expectation = PinnedSessionExpectation {
+                session_root: binding.session_root(),
+                pinned_session_path: binding.pinned_path(),
+                session_id: binding.session_id(),
+                cwd: binding.cwd(),
+            };
+            let file = verify_settled_after_turn(&cursor, &expectation, fingerprint).ok()?;
+            confirm_settled_file(&file, &expectation).ok()?;
+            if Instant::now() > deadline {
+                return None;
+            }
+            let evidence = settled::complete(
+                binding,
+                command_id,
+                attempt,
+                fingerprint,
+                &witness,
+                &confirm,
+                file,
+            )?;
+            if Instant::now() > deadline {
+                return None;
+            }
+            Some(evidence)
+        });
+        let forwarder = handle.spawn(async move {
+            let outcome = blocking.await.ok().flatten();
+            let _ = tx.send(outcome).await;
+        });
+        if let Some(finishing) = self.finishing.as_mut() {
+            finishing.settled_verify_rx = Some(Arc::new(tokio::sync::Mutex::new(rx)));
+            finishing.settled_verify_task = Some(forwarder);
+        }
+    }
+
+    /// События хода вне обычного текстового сценария: инструменты, сжатие,
+    /// повторы, а также второй старт или сообщение после устоявшегося
+    /// свидетеля (отложенное действие) портят доказательство.
+    fn observe_settled_run_frame(&mut self, frame: &Value) {
+        let kind = frame.get("type").and_then(Value::as_str);
+        if self.finishing.is_some() {
+            if matches!(
+                kind,
+                Some(
+                    "agent_start"
+                        | "message_start"
+                        | "tool_execution_start"
+                        | "compaction_start"
+                        | "compaction_end"
+                        | "auto_retry_start"
+                        | "auto_retry_end"
+                )
+            ) {
+                self.spoil_settled();
+            }
+            return;
+        }
+        let Some(pending) = self.settled_pending.as_mut() else {
+            return;
+        };
+        match kind {
+            Some(
+                "tool_execution_start"
+                | "compaction_start"
+                | "compaction_end"
+                | "auto_retry_start"
+                | "auto_retry_end",
+            ) => pending.spoiled = true,
+            Some("agent_start") => {
+                pending.agent_starts += 1;
+                if pending.agent_starts > 1 || pending.settled_witness.is_some() {
+                    pending.spoiled = true;
+                }
+            }
+            Some("message_start") if pending.settled_witness.is_some() => {
+                pending.spoiled = true;
+            }
+            _ => {}
+        }
+    }
+
     /// Разобрать кадр целиком синхронно: всё, что нужно пережить отмену
     /// `next_event`, лежит в `self` или в буфере канала, а не в локальных
     /// переменных будущего. Ответы на диалоги только буферизуются: ближайший
     /// `flush`/`next_event` отправит их, и отмена ничего не потеряет.
     fn handle_frame(&mut self, frame: Value) {
+        // Свидетель gated ключом статуса: без opt-in таких кадров не бывает,
+        // а при opt-in кадр уходит свидетелю и переводчика не касается.
+        if frame.get("type").and_then(Value::as_str) == Some("extension_ui_request")
+            && frame.get("method").and_then(Value::as_str) == Some("setStatus")
+            && frame.get("statusKey").and_then(Value::as_str) == Some(SETTLED_STATUS_KEY)
+        {
+            if self.settled_opt_in {
+                match frame.get("statusText").and_then(Value::as_str) {
+                    Some(text) => self.observe_settled_status(text),
+                    None => self.spoil_settled(),
+                }
+            }
+            return;
+        }
+        self.observe_settled_run_frame(&frame);
         let kind = frame.get("type").and_then(Value::as_str);
         if kind == Some("response") {
             self.on_response(frame);
@@ -1636,6 +2577,9 @@ impl PiAdapter {
                     if !self.gate.belongs(&notice.runtime) {
                         return;
                     }
+                    // Уведомление гейта значит вызов инструмента: обычный
+                    // текстовый ход этим уже не является.
+                    self.spoil_settled();
                     let events = match self.translator.as_mut() {
                         Some(translator) => translator.on_gate_notice(&notice),
                         None => Vec::new(),
@@ -1897,7 +2841,12 @@ impl PiAdapter {
         } else {
             (0, 0)
         };
-        self.finish_run(tokens, window, true);
+        // Конец хода ждёт ещё и свидетеля, если кандидат был: числа просто
+        // запоминаются, а срок конца хода остаётся прежним.
+        if let Some(finishing) = self.finishing.as_mut() {
+            finishing.stats_result = Some((tokens, window));
+        }
+        self.maybe_finish_run();
     }
 
     /// Разложить события перевода по очереди и закрыть ход, если он кончился.
@@ -2525,6 +3474,7 @@ impl Adapter for PiAdapter {
         // Прерывание закрывает удержание: доказательство, пришедшее после
         // прерывания, уже не перед концом этого хода.
         self.clear_late_prompt();
+        self.spoil_settled();
         // Сначала отказ открытым и будущим подтверждениям гейта, затем `abort`:
         // Pi разрешает confirm отменой, а новый confirm до `agent_settled` тоже
         // должен получить отмену, а не ждать владельца. Карточки закрывает
@@ -2585,6 +3535,9 @@ impl Adapter for PiAdapter {
         if self.gate.has_open() {
             return SteerOutcome::NotApplicable("request_open".into());
         }
+        // Любое вливание делает ход не единственным обычным: доказательство
+        // умирает, сама передача идёт обычным путём.
+        self.spoil_settled();
         let body = match input::steer_frame(input, self.attach_images()) {
             Ok(body) => body,
             Err(reason) => return SteerOutcome::Rejected(reason.into()),
@@ -2648,6 +3601,7 @@ impl Adapter for PiAdapter {
         if self.running || self.compacting {
             return CompactOutcome::NotApplicable;
         }
+        self.spoil_settled();
         self.compact_pending = true;
         match self.request("compact", json!({})).await {
             Ok(_) => CompactOutcome::Accepted,
@@ -2695,8 +3649,9 @@ impl Adapter for PiAdapter {
                 .as_ref()
                 .map(|finishing| finishing.deadline.saturating_duration_since(Instant::now()));
             if remaining.is_some_and(|remaining| remaining.is_zero()) {
-                // Ответа нет: конец хода важнее чисел контекста.
-                self.finish_run(0, 0, true);
+                // Ответа нет: конец хода важнее чисел контекста. Срок истёк —
+                // готовое доказательство при этом не публикуется.
+                self.finish_run(0, 0, true, false);
                 continue;
             }
             // Брокер ждём вместе с кадром: вызов MCP во время конца хода не должен
@@ -2706,13 +3661,50 @@ impl Adapter for PiAdapter {
                 Broker(BrokerEvent),
                 Frame(Option<Value>),
                 StatsTimeout,
+                SettledVerify(Box<Option<SettledSourceEvidence>>),
+                SettledFailed,
+                SettledGone,
             }
+            // Каналы свидетеля клонируются дугами до ожидания: их всего два,
+            // и только в окне конца хода при включённом opt-in.
+            let verify_rx: Option<SettledVerifyRx> = if self.settled_opt_in {
+                self.finishing
+                    .as_ref()
+                    .and_then(|finishing| finishing.settled_verify_rx.clone())
+            } else {
+                None
+            };
+            let fail_rx = if self.settled_opt_in {
+                self.finishing
+                    .as_ref()
+                    .and_then(|finishing| finishing.settled.as_ref())
+                    .and_then(|active| active.fail_rx.clone())
+            } else {
+                None
+            };
             let wake = {
                 let broker_event = async {
                     match self.broker.as_mut() {
                         Some(broker) => Some(broker.next().await),
                         None => std::future::pending().await,
                     }
+                };
+                let settled_wake = async {
+                    if let Some(rx) = &verify_rx {
+                        let mut guard = rx.lock().await;
+                        return match guard.recv().await {
+                            Some(outcome) => Wake::SettledVerify(Box::new(outcome)),
+                            None => Wake::SettledGone,
+                        };
+                    }
+                    if let Some(rx) = &fail_rx {
+                        let mut guard = rx.lock().await;
+                        return match guard.recv().await {
+                            Some(()) => Wake::SettledFailed,
+                            None => Wake::SettledGone,
+                        };
+                    }
+                    std::future::pending().await
                 };
                 let next_frame = async {
                     match (self.proc.as_mut(), remaining) {
@@ -2733,17 +3725,41 @@ impl Adapter for PiAdapter {
                         None => Wake::Frame(None),
                     },
                     wake = next_frame => wake,
+                    wake = settled_wake => wake,
                 }
             };
             let frame = match wake {
+                Wake::SettledVerify(outcome) => {
+                    self.on_settled_verify_outcome(*outcome);
+                    continue;
+                }
+                Wake::SettledFailed => {
+                    self.on_settled_confirm_failed();
+                    continue;
+                }
+                Wake::SettledGone => {
+                    // Канал закрыт без исхода: снять его из окна, чтобы цикл
+                    // не будился впустую; успех подтверждения придёт кадром.
+                    if let Some(finishing) = self.finishing.as_mut() {
+                        if finishing.settled_verify_rx.is_some() {
+                            finishing.settled_verify_rx = None;
+                            finishing.settled_closed = true;
+                        } else if let Some(active) = finishing.settled.as_mut() {
+                            active.fail_rx = None;
+                        }
+                    }
+                    self.maybe_finish_run();
+                    continue;
+                }
                 Wake::Broker(event) => {
                     // Событие уже в `self`: отмена `next_event` его не теряет.
                     self.on_broker(event);
                     continue;
                 }
                 Wake::StatsTimeout => {
-                    // Ответа нет: конец хода важнее чисел контекста.
-                    self.finish_run(0, 0, true);
+                    // Ответа нет: конец хода важнее чисел контекста. Срок истёк —
+                    // готовое доказательство при этом не публикуется.
+                    self.finish_run(0, 0, true, false);
                     continue;
                 }
                 Wake::Frame(frame) => frame,
@@ -2752,11 +3768,12 @@ impl Adapter for PiAdapter {
                 // stdout закрыт: сначала отдаём ждущий конец хода, потом выход.
                 // Готовности нет: ввод в умерший процесс ушёл бы в никуда.
                 if self.finishing.is_some() {
-                    self.finish_run(0, 0, false);
+                    self.finish_run(0, 0, false, false);
                     continue;
                 }
                 if !self.exited {
                     self.clear_late_prompt();
+                    self.clear_settled_runtime();
                     self.exited = true;
                     let stderr = self
                         .proc
@@ -2787,6 +3804,31 @@ impl Adapter for PiAdapter {
                 continue;
             };
             if self.finishing.is_some() {
+                // Отложенное действие или новый ход в окне конца хода убивают
+                // доказательство; сам кадр уходит в очередь после `RunFinished`.
+                if matches!(
+                    frame.get("type").and_then(Value::as_str),
+                    Some(
+                        "agent_start"
+                            | "message_start"
+                            | "tool_execution_start"
+                            | "compaction_start"
+                            | "compaction_end"
+                            | "auto_retry_start"
+                            | "auto_retry_end"
+                    )
+                ) {
+                    self.spoil_settled();
+                }
+                // Кадр свидетеля разбирается сейчас же: подтверждение ждёт
+                // ровно это окно, а не очередь после `RunFinished`.
+                if frame.get("type").and_then(Value::as_str) == Some("extension_ui_request")
+                    && frame.get("method").and_then(Value::as_str) == Some("setStatus")
+                    && frame.get("statusKey").and_then(Value::as_str) == Some(SETTLED_STATUS_KEY)
+                {
+                    self.handle_frame(frame);
+                    continue;
+                }
                 if frame.get("type").and_then(Value::as_str) == Some("response") {
                     // Единственный кадр, который можно разобрать сейчас: ответ на
                     // статистику. Просроченные ответы `on_response` отбросит.
@@ -2810,6 +3852,7 @@ impl Adapter for PiAdapter {
         _group: &dyn Containment,
     ) -> Result<(), AdapterError> {
         self.clear_late_prompt();
+        self.clear_settled_runtime();
         let Some(proc) = self.proc.take() else {
             return Ok(());
         };
@@ -3347,5 +4390,807 @@ mod tests {
         assert!(adapter.late_prompt.is_none());
         adapter.on_response(late_frame(command, 1, json!({"disposition": "started"})));
         assert!(drain(&mut adapter).is_empty());
+    }
+
+    // --- Доказательство устоявшейся границы: синтетические кадры и файл ---
+
+    const SETTLED_TEST_NONCE: &str = "0123456789abcdef0123456789abcdef";
+    const SETTLED_TEST_NAME: &str =
+        "2026-12-02T05-47-05-674Z_00000000-0000-0000-0000-000000000001.jsonl";
+    const SETTLED_TEST_SID: &str = "00000000-0000-0000-0000-000000000001";
+
+    fn settled_line(value: Value) -> String {
+        value.to_string()
+    }
+
+    fn settled_pair(
+        user_id: &str,
+        parent: Option<&str>,
+        assistant_id: &str,
+        text: &str,
+        answer: &str,
+        msg: &str,
+    ) -> Vec<String> {
+        vec![
+            settled_line(json!({"type": "message", "id": user_id, "parentId": parent,
+                        "timestamp": "2026-12-02T05:47:05.674Z",
+                        "message": {"role": "user",
+                                    "content": [{"type": "text", "text": text}],
+                                    "timestamp": 1760000000000i64}})),
+            settled_line(
+                json!({"type": "message", "id": assistant_id, "parentId": user_id,
+                        "timestamp": "2026-12-02T05:47:06.674Z",
+                        "message": {"role": "assistant",
+                                    "content": [{"type": "text", "text": answer,
+                                                 "textSignature": json!({"v": 1, "id": msg}).to_string()}],
+                                    "api": "openai-responses", "provider": "fake-provider",
+                                    "model": "fake-model", "stopReason": "stop",
+                                    "timestamp": 1760000001000i64}}),
+            ),
+        ]
+    }
+
+    fn settled_preamble(cwd: &str) -> Vec<String> {
+        vec![
+            settled_line(
+                json!({"type": "session", "version": 3, "id": SETTLED_TEST_SID,
+                        "timestamp": "2026-12-02T05:47:05.674Z", "cwd": cwd}),
+            ),
+            settled_line(json!({"type": "model_change", "id": "m1", "parentId": null,
+                        "timestamp": "2026-12-02T05:47:05.674Z",
+                        "provider": "fake-provider", "modelId": "fake-model"})),
+            settled_line(
+                json!({"type": "thinking_level_change", "id": "t1", "parentId": "m1",
+                        "timestamp": "2026-12-02T05:47:05.674Z", "thinkingLevel": "off"}),
+            ),
+            settled_line(json!({"type": "message", "id": "s1", "parentId": "t1",
+                        "timestamp": "2026-12-02T05:47:05.674Z",
+                        "message": {"role": "system", "content": "",
+                                    "sections": {"preamble": "boot", "cwd": "work"},
+                                    "timestamp": 1760000000000i64}})),
+        ]
+    }
+
+    fn settled_bytes(lines: &[String]) -> Vec<u8> {
+        let mut text = lines.join("\n");
+        text.push('\n');
+        text.into_bytes()
+    }
+
+    struct SettledFx {
+        adapter: PiAdapter,
+        _dir: tempfile::TempDir,
+        pinned: PathBuf,
+        command: Uuid,
+        final_bytes: Vec<u8>,
+        leaf: &'static str,
+        count: u64,
+        anchor: &'static str,
+    }
+
+    fn settled_fx(fresh: bool, opt_in: bool, text: &str) -> SettledFx {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let sessions = root.join("sessions");
+        let project = root.join("project");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let sessions = fs::canonicalize(&sessions).unwrap();
+        let project = fs::canonicalize(&project).unwrap();
+        let cwd = project.to_string_lossy().to_string();
+        let pinned = sessions.join(SETTLED_TEST_NAME);
+        let mut lines = settled_preamble(&cwd);
+        if !fresh {
+            let first = settled_pair("u1", Some("s1"), "a1", "alpha", "answer one", "msg1");
+            let baseline: Vec<String> = settled_preamble(&cwd)
+                .into_iter()
+                .chain(first.iter().cloned())
+                .collect();
+            fs::write(&pinned, settled_bytes(&baseline)).unwrap();
+            lines.extend(first);
+            lines.extend(settled_pair(
+                "u2",
+                Some("a1"),
+                "a2",
+                text,
+                "answer two",
+                "msg2",
+            ));
+            settled_adapter(
+                dir, root, project, pinned, cwd, fresh, opt_in, lines, "a2", 7, "u2",
+            )
+        } else {
+            lines.extend(settled_pair(
+                "u1",
+                Some("s1"),
+                "a1",
+                text,
+                "answer one",
+                "msg1",
+            ));
+            settled_adapter(
+                dir, root, project, pinned, cwd, fresh, opt_in, lines, "a1", 5, "u1",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settled_adapter(
+        dir: tempfile::TempDir,
+        _root: PathBuf,
+        project: PathBuf,
+        pinned: PathBuf,
+        cwd: String,
+        fresh: bool,
+        opt_in: bool,
+        lines: Vec<String>,
+        leaf: &'static str,
+        count: u64,
+        anchor: &'static str,
+    ) -> SettledFx {
+        let command = Uuid::parse_str("00000000-0000-0000-0000-0000000000aa").unwrap();
+        let final_bytes = settled_bytes(&lines);
+        let mut adapter = PiAdapter::new(
+            PiConfig::default(),
+            dir.path().join("exec"),
+            Duration::from_secs(5),
+        );
+        if opt_in {
+            adapter = adapter.with_settled_source();
+        }
+        let pinned_text = pinned.to_string_lossy().to_string();
+        let mut translator = Translator::new(&pinned_text, Uuid::now_v7(), "mock/m");
+        translator.begin_run(command);
+        adapter.translator = Some(translator);
+        // Фикстура всегда моделирует свежее создание: `fresh` здесь лишь
+        // «файла ещё нет» (первый ход) против «первый ход уже был в этом же
+        // процессе» (второй обычный ввод, файл уже на месте).
+        adapter.settled_inputs_sent = !fresh;
+        adapter.spec = Some(StartSpec {
+            execution_id: Uuid::parse_str("00000000-0000-0000-0000-0000000000e1").unwrap(),
+            generation: 1,
+            workdir: project,
+            native_conversation_id: None,
+            profile: "pi".into(),
+            model: "mock/m".into(),
+            effort: "low".into(),
+            permission_mode: "owner".into(),
+            instructions: crate::adapter::InstructionSpec {
+                mode: crate::adapter::InstructionMode::Clean,
+                text: String::new(),
+                preset_id: None,
+                revision: 0,
+                title: String::new(),
+            },
+            isolate_mcp: false,
+            prompt_suggestions: false,
+            disable_claude_auto_memory: false,
+            fork: None,
+        });
+        let start_count = 2;
+        let start_text = json!({
+            "v": 1, "kind": "start", "seq": 1, "nonce": SETTLED_TEST_NONCE, "pid": 4242,
+            "sessionId": SETTLED_TEST_SID, "sessionFile": pinned_text, "cwd": cwd,
+            "leaf": "t1", "idle": true, "pending": false,
+            "hasCountApi": true, "countApi": start_count, "count": start_count,
+            "digest": "00".repeat(32), "canonicalBytes": 10,
+        })
+        .to_string();
+        let creator_root = pinned.parent().expect("pinned parent").to_path_buf();
+        // Тестовая инъекция идентичности: только в cfg(test), только здесь.
+        adapter.settled_synthetic_identity = true;
+        adapter.settled_runtime = Some(SettledRuntime {
+            nonce: SETTLED_TEST_NONCE.to_owned(),
+            socket: dir.path().join("settled.sock"),
+            socket_dir: dir.path().to_path_buf(),
+            socket_dir_owned: false,
+            creator_root,
+            execution_id: Uuid::parse_str("00000000-0000-0000-0000-0000000000e1").unwrap(),
+            generation: 1,
+            process_epoch: Uuid::parse_str("00000000-0000-0000-0000-0000000000e2").unwrap(),
+            pid: 4242,
+            start_ticks: 9,
+            version: settled::SETTLED_VERSION,
+            cwd,
+            fresh_spawn: true,
+            start_witness: settled::parse_witness(&start_text),
+            last_seq: 1,
+            confirm_seq: 0,
+            poisoned: false,
+        });
+        SettledFx {
+            adapter,
+            _dir: dir,
+            pinned,
+            command,
+            final_bytes,
+            leaf,
+            count,
+            anchor,
+        }
+    }
+
+    fn settled_witness_frame(fx: &SettledFx, kind: &str, seq: u64, req: Option<&str>) -> Value {
+        use sha2::{Digest as _, Sha256};
+        let all = &fx.final_bytes;
+        let header_end = all.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let body = &all[header_end..];
+        let mut text = json!({
+            "v": 1, "kind": kind, "seq": seq, "nonce": SETTLED_TEST_NONCE, "pid": 4242,
+            "sessionId": SETTLED_TEST_SID,
+            "sessionFile": fx.pinned.to_string_lossy().to_string(),
+            "cwd": fx.adapter.settled_runtime.as_ref().expect("runtime").cwd.clone(),
+            "leaf": fx.leaf, "idle": true, "pending": false,
+            "hasCountApi": true, "countApi": fx.count, "count": fx.count,
+            "digest": body.iter().fold(String::new(), |acc, _| acc),
+            "canonicalBytes": body.len(),
+        });
+        text["digest"] = Value::String(
+            Sha256::digest(body)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        );
+        if let Some(req) = req {
+            text["req"] = Value::String(req.to_owned());
+        }
+        json!({
+            "type": "extension_ui_request", "method": "setStatus",
+            "statusKey": SETTLED_STATUS_KEY, "statusText": text.to_string(),
+        })
+    }
+
+    fn settled_input(command: Uuid, text: &str) -> Transmission {
+        Transmission {
+            command_id: command,
+            attempt: 1,
+            text: text.into(),
+            files: Vec::new(),
+            settings: None,
+        }
+    }
+
+    /// Подготовить кандидата, «дописать» ход в файл и принять устоявшегося
+    /// свидетеля; возвращает адаптер, готовый к окну конца хода.
+    fn settled_ready(fresh: bool, text: &str) -> SettledFx {
+        settled_ready_with(settled_fx(fresh, true, text), fresh, text)
+    }
+
+    fn settled_ready_with(mut fx: SettledFx, fresh: bool, text: &str) -> SettledFx {
+        let input = settled_input(fx.command, text);
+        let body = input::prompt_frame(&input, true).unwrap();
+        let pending = fx
+            .adapter
+            .prepare_settled_pending(&input, &body)
+            .expect("ordinary text is a settled candidate");
+        if fresh {
+            assert!(pending.cursor.is_first_input());
+        }
+        fx.adapter.settled_pending = Some(pending);
+        fs::write(&fx.pinned, &fx.final_bytes).unwrap();
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "settled", 2, None));
+        fx
+    }
+
+    fn settled_open_finishing(fx: &mut SettledFx) {
+        let deadline = fx.adapter.finishing_deadline();
+        let (settled, closed) =
+            fx.adapter
+                .take_settled_for_finishing(fx.command, RunEnd::Completed, None, deadline);
+        assert!(settled.is_some() && !closed, "candidate enters finishing");
+        fx.adapter.finishing = Some(Finishing {
+            input_command_id: fx.command,
+            usage: Vec::new(),
+            end: RunEnd::Completed,
+            error_category: None,
+            stats_id: "canterlot_stats_0".to_owned(),
+            deadline,
+            stats_result: None,
+            settled,
+            settled_closed: closed,
+            settled_verify_rx: None,
+            settled_verify_task: None,
+            settled_ready: None,
+        });
+    }
+
+    /// Исход фоновой сверки по каналу, как его читает `next_event`.
+    async fn settled_outcome(adapter: &PiAdapter) -> Option<SettledSourceEvidence> {
+        let rx = adapter
+            .finishing
+            .as_ref()
+            .and_then(|finishing| finishing.settled_verify_rx.clone())
+            .expect("verify receiver installed");
+        let mut guard = rx.lock().await;
+        match tokio::time::timeout(Duration::from_secs(10), guard.recv()).await {
+            Ok(Some(outcome)) => outcome,
+            _ => None,
+        }
+    }
+
+    /// Сигнал неудачи подтверждения по каналу задачи соединения.
+    async fn settled_fail_signal(adapter: &PiAdapter) {
+        let rx = adapter
+            .finishing
+            .as_ref()
+            .and_then(|finishing| finishing.settled.as_ref())
+            .and_then(|active| active.fail_rx.clone())
+            .expect("confirm failure receiver installed");
+        let mut guard = rx.lock().await;
+        let signal = tokio::time::timeout(Duration::from_secs(10), guard.recv()).await;
+        assert!(
+            matches!(signal, Ok(Some(()))),
+            "failed confirmation signals promptly"
+        );
+    }
+
+    fn settled_stats_frame() -> Value {
+        json!({"type": "response", "id": "canterlot_stats_0",
+               "command": "get_session_stats", "success": true,
+               "data": {"contextUsage": {"tokens": 123, "contextWindow": 999}}})
+    }
+
+    #[tokio::test]
+    async fn settled_evidence_completes_once_for_first_and_second_turns() {
+        for (fresh, text) in [(true, "alpha"), (false, "beta")] {
+            let mut fx = settled_ready(fresh, text);
+            settled_open_finishing(&mut fx);
+            // Статистика пришла раньше подтверждений: конец хода ждёт.
+            fx.adapter.handle_frame(settled_stats_frame());
+            assert!(
+                !drain(&mut fx.adapter)
+                    .iter()
+                    .any(|event| matches!(event, AdapterEvent::RunFinished { .. })),
+                "RunFinished waits for the settled evidence"
+            );
+            fx.adapter
+                .handle_frame(settled_witness_frame(&fx, "confirm", 3, Some("s1")));
+            assert!(
+                fx.adapter
+                    .take_settled_source_evidence(fx.command)
+                    .is_none()
+            );
+            fx.adapter
+                .handle_frame(settled_witness_frame(&fx, "confirm", 4, Some("s2")));
+            // Фоновая сверка ещё не принята: доказательство не опубликовано.
+            assert!(
+                fx.adapter
+                    .take_settled_source_evidence(fx.command)
+                    .is_none(),
+                "evidence is held until the matching RunFinished"
+            );
+            let outcome = settled_outcome(&fx.adapter).await;
+            fx.adapter.on_settled_verify_outcome(outcome);
+            let events = drain(&mut fx.adapter);
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    AdapterEvent::RunFinished {
+                        context_tokens: 123,
+                        context_window_tokens: 999,
+                        ..
+                    }
+                )),
+                "stats survive the evidence wait: {events:?}"
+            );
+            let evidence = fx
+                .adapter
+                .take_settled_source_evidence(fx.command)
+                .expect("evidence completes after two confirms and file proof");
+            assert_eq!(evidence.anchor_entry_id(), fx.anchor);
+            assert_eq!(evidence.command_id(), fx.command);
+            assert!(
+                fx.adapter
+                    .take_settled_source_evidence(fx.command)
+                    .is_none(),
+                "evidence is taken exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn settled_non_fresh_runtime_never_prepares_a_candidate() {
+        // Решение запуска (`settled::settled_creator_root`) этот случай
+        // отклоняет до рантайма; здесь — вторая линия обороны на случай
+        // собранного вручную состояния.
+        let mut fx = settled_fx(false, true, "beta");
+        fx.adapter
+            .settled_runtime
+            .as_mut()
+            .expect("runtime")
+            .fresh_spawn = false;
+        let input = settled_input(fx.command, "beta");
+        let body = input::prompt_frame(&input, true).unwrap();
+        assert!(
+            fx.adapter.prepare_settled_pending(&input, &body).is_none(),
+            "non-fresh launches are ineligible even with a bound runtime"
+        );
+    }
+
+    #[test]
+    fn settled_disabled_adapter_never_prepares_a_candidate() {
+        let fx = settled_fx(false, false, "beta");
+        let input = settled_input(fx.command, "beta");
+        let body = input::prompt_frame(&input, true).unwrap();
+        assert!(fx.adapter.prepare_settled_pending(&input, &body).is_none());
+    }
+
+    #[tokio::test]
+    async fn settled_late_and_duplicate_witnesses_poison_the_candidate() {
+        // Дубликат устоявшегося свидетеля до конца хода.
+        let mut fx = settled_ready(false, "beta");
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "settled", 3, None));
+        assert!(
+            fx.adapter
+                .settled_pending
+                .as_ref()
+                .is_some_and(|pending| pending.spoiled),
+            "a second settled witness spoils the candidate"
+        );
+        // Запоздалый свидетель уже в окне конца хода.
+        let mut fx = settled_ready(false, "beta");
+        settled_open_finishing(&mut fx);
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "settled", 3, None));
+        fx.adapter.handle_frame(settled_stats_frame());
+        let events = drain(&mut fx.adapter);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+        );
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none()
+        );
+        // Подтверждение с неверным запросом отклоняется без доказательства.
+        let mut fx = settled_ready(false, "beta");
+        settled_open_finishing(&mut fx);
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 3, Some("other")));
+        fx.adapter.handle_frame(settled_stats_frame());
+        assert!(
+            drain(&mut fx.adapter)
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+        );
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_agent_start_in_finishing_abandons_evidence_but_not_the_run() {
+        let mut fx = settled_ready(false, "beta");
+        settled_open_finishing(&mut fx);
+        fx.adapter.handle_frame(json!({"type": "agent_start"}));
+        fx.adapter.handle_frame(settled_stats_frame());
+        let events = drain(&mut fx.adapter);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+        );
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn settled_response_outside_creator_root_is_ineligible() {
+        let mut fx = settled_fx(true, true, "alpha");
+        // Ответ Pi называет файл вне корня запуска:prepare обязан отказать,
+        // даже если стартовый свидетель подстроен под этот же путь.
+        let outside = fx
+            .adapter
+            .settled_runtime
+            .as_ref()
+            .expect("runtime")
+            .creator_root
+            .parent()
+            .expect("creator parent")
+            .join(format!("outside_{SETTLED_TEST_SID}.jsonl"));
+        let outside_text = outside.to_string_lossy().to_string();
+        let cwd = fx
+            .adapter
+            .settled_runtime
+            .as_ref()
+            .expect("runtime")
+            .cwd
+            .clone();
+        let start_text = json!({
+            "v": 1, "kind": "start", "seq": 1, "nonce": SETTLED_TEST_NONCE, "pid": 4242,
+            "sessionId": SETTLED_TEST_SID, "sessionFile": outside_text, "cwd": cwd,
+            "leaf": "t1", "idle": true, "pending": false,
+            "hasCountApi": true, "countApi": 2, "count": 2,
+            "digest": "00".repeat(32), "canonicalBytes": 10,
+        })
+        .to_string();
+        fx.adapter.translator = Some(Translator::new(&outside_text, Uuid::now_v7(), "mock/m"));
+        fx.adapter
+            .settled_runtime
+            .as_mut()
+            .expect("runtime")
+            .start_witness = settled::parse_witness(&start_text);
+        let input = settled_input(fx.command, "alpha");
+        let body = input::prompt_frame(&input, true).unwrap();
+        assert!(
+            fx.adapter.prepare_settled_pending(&input, &body).is_none(),
+            "RPC path outside the creator root never becomes trusted"
+        );
+    }
+
+    /// Настоящий сокетный сервер свидетельского протокола для теста:
+    /// принимает соединение, отдаёт строку запроса тесту, отвечает успехом.
+    fn settled_test_server(
+        path: PathBuf,
+    ) -> (
+        Arc<std::sync::Mutex<std::sync::mpsc::Receiver<String>>>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let requests = Arc::new(std::sync::Mutex::new(rx));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            use std::io::{BufRead as _, BufReader, Write as _};
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let mut reader = BufReader::new(&stream);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
+                            let _ = tx.send(line);
+                        }
+                        let mut writer = &stream;
+                        let _ = writer.write_all(b"{\"ok\":true,\"seq\":99}\n");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (requests, stop, handle)
+    }
+
+    async fn settled_next_request(
+        requests: &Arc<std::sync::Mutex<std::sync::mpsc::Receiver<String>>>,
+    ) -> Value {
+        let requests = requests.clone();
+        let line = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || requests.lock().unwrap().recv()),
+        )
+        .await
+        .expect("socket request within the deadline")
+        .expect("request receiver task")
+        .expect("socket request delivered");
+        serde_json::from_str(line.trim()).expect("socket request is json")
+    }
+
+    #[tokio::test]
+    async fn settled_connected_socket_confirmations_complete_evidence() {
+        let mut fx = settled_fx(false, true, "beta");
+        let socket_path = fx._dir.path().join("real-sock").join("csettled.sock");
+        fs::create_dir_all(socket_path.parent().expect("socket parent")).unwrap();
+        let (requests, stop, server) = settled_test_server(socket_path.clone());
+        {
+            let runtime = fx.adapter.settled_runtime.as_mut().expect("runtime");
+            runtime.socket = socket_path;
+            runtime.socket_dir_owned = false;
+        }
+        let mut fx = settled_ready_with(fx, false, "beta");
+        settled_open_finishing(&mut fx);
+        // Первая задача подтверждения реально соединяется и шлёт nonce+req.
+        let first = settled_next_request(&requests).await;
+        assert_eq!(first["nonce"], SETTLED_TEST_NONCE);
+        assert_eq!(first["req"], "s1");
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 3, Some("s1")));
+        let second = settled_next_request(&requests).await;
+        assert_eq!(second["nonce"], SETTLED_TEST_NONCE);
+        assert_eq!(second["req"], "s2");
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 4, Some("s2")));
+        let outcome = settled_outcome(&fx.adapter).await;
+        fx.adapter.on_settled_verify_outcome(outcome);
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none(),
+            "ready evidence stays held until RunFinished is emitted"
+        );
+        fx.adapter.handle_frame(settled_stats_frame());
+        let evidence = fx
+            .adapter
+            .take_settled_source_evidence(fx.command)
+            .expect("connected confirmations complete the evidence");
+        assert_eq!(evidence.anchor_entry_id(), fx.anchor);
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn settled_failed_confirmation_closes_without_holding_the_turn() {
+        let mut fx = settled_fx(false, true, "beta");
+        {
+            let runtime = fx.adapter.settled_runtime.as_mut().expect("runtime");
+            runtime.socket = fx._dir.path().join("no-listener.sock");
+        }
+        let mut fx = settled_ready_with(fx, false, "beta");
+        settled_open_finishing(&mut fx);
+        settled_fail_signal(&fx.adapter).await;
+        fx.adapter.on_settled_confirm_failed();
+        fx.adapter.handle_frame(settled_stats_frame());
+        let events = drain(&mut fx.adapter);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+        );
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_ready_evidence_dropped_by_late_activity_before_stats() {
+        let mut fx = settled_ready(false, "beta");
+        settled_open_finishing(&mut fx);
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 3, Some("s1")));
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 4, Some("s2")));
+        let outcome = settled_outcome(&fx.adapter).await;
+        fx.adapter.on_settled_verify_outcome(outcome);
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none(),
+            "held until RunFinished, not visible between confirm and stats"
+        );
+        fx.adapter.handle_frame(json!({"type": "agent_start"}));
+        fx.adapter.handle_frame(settled_stats_frame());
+        let events = drain(&mut fx.adapter);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+        );
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none(),
+            "late activity before RunFinished drops the held evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_timeout_finish_never_publishes_ready_evidence() {
+        // Готовое доказательство без статистики: срок истекает обычным финишем
+        // по таймауту — `RunFinished` ровно один, доказательства нет.
+        let mut fx = settled_ready(false, "beta");
+        settled_open_finishing(&mut fx);
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 3, Some("s1")));
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 4, Some("s2")));
+        let outcome = settled_outcome(&fx.adapter).await;
+        fx.adapter.on_settled_verify_outcome(outcome);
+        assert!(
+            fx.adapter
+                .finishing
+                .as_ref()
+                .is_some_and(|finishing| finishing.settled_ready.is_some()),
+            "evidence completed before the deadline"
+        );
+        fx.adapter.finish_run(0, 0, true, false);
+        let events = drain(&mut fx.adapter);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+                .count(),
+            1,
+            "timeout finish emits RunFinished exactly once: {events:?}"
+        );
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none(),
+            "timeout finish never publishes ready evidence"
+        );
+
+        // Тот же готовый свидетель, но финиш уже после абсолютного срока:
+        // публикация запрещена даже на обычном пути со статистикой.
+        let mut fx = settled_ready(false, "beta");
+        settled_open_finishing(&mut fx);
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 3, Some("s1")));
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 4, Some("s2")));
+        let outcome = settled_outcome(&fx.adapter).await;
+        fx.adapter.on_settled_verify_outcome(outcome);
+        {
+            let finishing = fx.adapter.finishing.as_mut().expect("finishing");
+            finishing.stats_result = Some((7, 7));
+            finishing.deadline = finishing
+                .deadline
+                .checked_sub(Duration::from_secs(10))
+                .expect("deadline stays representable");
+        }
+        fx.adapter.maybe_finish_run();
+        let events = drain(&mut fx.adapter);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+                .count(),
+            1,
+            "late finish still emits RunFinished exactly once: {events:?}"
+        );
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none(),
+            "emission after the absolute deadline never publishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_take_rechecks_the_live_identity() {
+        let mut fx = settled_ready(false, "beta");
+        settled_open_finishing(&mut fx);
+        fx.adapter.handle_frame(settled_stats_frame());
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 3, Some("s1")));
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 4, Some("s2")));
+        let outcome = settled_outcome(&fx.adapter).await;
+        fx.adapter.on_settled_verify_outcome(outcome);
+        // Доказательство опубликовано финишем; без живой идентичности
+        // (синтетика выключена, процесса нет) забор обязан отказать.
+        fx.adapter.settled_synthetic_identity = false;
+        assert!(
+            fx.adapter
+                .take_settled_source_evidence(fx.command)
+                .is_none(),
+            "a missing process is never a valid identity at take time"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_restart_removes_only_the_owned_socket_dir() {
+        let mut fx = settled_ready(false, "beta");
+        let owned = fx._dir.path().join("csettled-owned");
+        fs::create_dir_all(&owned).unwrap();
+        let socket_file = owned.join("csettled.sock");
+        fs::write(&socket_file, b"").unwrap();
+        let foreign = fx._dir.path().join("foreign.sock");
+        fs::write(&foreign, b"").unwrap();
+        {
+            let runtime = fx.adapter.settled_runtime.as_mut().expect("runtime");
+            runtime.socket_dir = owned.clone();
+            runtime.socket = socket_file.clone();
+            runtime.socket_dir_owned = true;
+        }
+        fx.adapter.stop_for_restart().await;
+        assert!(fx.adapter.settled_runtime.is_none());
+        assert!(!owned.exists(), "owned socket dir removed on restart");
+        assert!(foreign.exists(), "foreign files are never touched");
     }
 }

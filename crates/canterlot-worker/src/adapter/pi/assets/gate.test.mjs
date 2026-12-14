@@ -1,7 +1,9 @@
 // Проверки гейта без Pi: те же файлы расширений, что уезжают в воркер,
 // поддельные `pi` и `ctx`. Запускается из Rust-теста `assets::tests`.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1171,6 +1173,259 @@ test("a_confirmation_resolving_after_replacement_does_not_allow_the_call", async
   const decision = nextCtx.notices.find((notice) => notice.marker === "canterlot.decision");
   assert.ok(decision, "the new runtime acknowledges its own decision");
   assert.notEqual(decision.runtime, oldCtx.notices.at(-1)?.runtime);
+});
+
+// --- Свидетель устоявшейся границы: только при полном окружении ---
+const SETTLED_NONCE = "0123456789abcdef0123456789abcdef";
+
+function settledEntries() {
+  return [
+    { type: "model_change", id: "m1", parentId: null },
+    { type: "message", id: "u1", parentId: "m1", message: { role: "user", content: "alpha" } },
+    { type: "message", id: "a1", parentId: "u1", message: { role: "assistant", content: "answer" } },
+  ];
+}
+
+function settledCtx(entries, overrides = {}) {
+  const statuses = [];
+  const sessionManager = {
+    getSessionId: () => "sid-1",
+    getSessionFile: () => join(root, "s.jsonl"),
+    getCwd: () => root,
+    getLeafId: () => entries.at(-1)?.id ?? null,
+    getEntries: () => entries.slice(),
+  };
+  if (!overrides.noCountApi) sessionManager.getEntryCount = () => entries.length;
+  return {
+    statuses,
+    sessionManager,
+    signal: undefined,
+    isIdle: () => overrides.idle ?? true,
+    hasPendingMessages: () => overrides.pending ?? false,
+    ui: {
+      setStatus(key, text) {
+        statuses.push([key, text]);
+      },
+      notify() {},
+      confirm: async () => true,
+    },
+  };
+}
+
+function settledWitnesses(ctx) {
+  return ctx.statuses
+    .filter(([key]) => key === "canterlot-settled")
+    .map(([, text]) => JSON.parse(text));
+}
+
+function settledDigest(entries) {
+  const hash = createHash("sha256");
+  for (const entry of entries) hash.update(JSON.stringify(entry) + "\n");
+  return hash.digest("hex");
+}
+
+let settledSocketCounter = 0;
+
+function enableSettled(socketName) {
+  process.env.CANTERLOT_PI_SETTLED_NONCE = SETTLED_NONCE;
+  // Путь unix-сокета ограничен `SUN_LEN`: длинный временный корень теста его не влезает.
+  settledSocketCounter += 1;
+  const socketPath = join("/tmp", `csettled-${process.pid}-${settledSocketCounter}.sock`);
+  assert.ok(socketName.length > 0);
+  process.env.CANTERLOT_PI_SETTLED_SOCKET = socketPath;
+  return socketPath;
+}
+
+function disableSettled() {
+  delete process.env.CANTERLOT_PI_SETTLED_NONCE;
+  delete process.env.CANTERLOT_PI_SETTLED_SOCKET;
+}
+
+test("settled_witness_is_absent_without_the_opt_in_env", async () => {
+  disableSettled();
+  const last = fakePi();
+  gate(last);
+  assert.equal(last.handlers.agent_settled, undefined);
+});
+
+test("settled_witness_binds_start_and_settled_to_canonical_bytes", async () => {
+  writeControl(control());
+  const socketPath = enableSettled("settled-a.sock");
+  try {
+    const last = fakePi();
+    gate(last);
+    const ctx = settledCtx(settledEntries());
+    await startSession(last, ctx);
+    for (const handler of last.handlers.agent_settled ?? []) await handler({}, ctx);
+    const witnesses = settledWitnesses(ctx);
+    assert.equal(witnesses.length, 2);
+    assert.equal(witnesses[0].kind, "start");
+    assert.equal(witnesses[1].kind, "settled");
+    assert.equal(witnesses[1].seq, witnesses[0].seq + 1);
+    assert.equal(witnesses[1].nonce, SETTLED_NONCE);
+    assert.equal(witnesses[1].pid, process.pid);
+    assert.equal(witnesses[1].sessionId, "sid-1");
+    assert.equal(witnesses[1].leaf, "a1");
+    assert.equal(witnesses[1].count, 3);
+    assert.equal(witnesses[1].idle, true);
+    assert.equal(witnesses[1].pending, false);
+    assert.equal(witnesses[1].refused, undefined);
+    assert.equal(witnesses[1].digest, settledDigest(settledEntries()));
+    const body = settledEntries().map((entry) => JSON.stringify(entry) + "\n").join("");
+    assert.equal(witnesses[1].canonicalBytes, Buffer.byteLength(body));
+    await stopSession(last, ctx);
+    assert.ok(socketPath.length > 0);
+  } finally {
+    disableSettled();
+  }
+});
+
+test("settled_confirm_runs_only_over_the_nonce_bound_socket", async () => {
+  writeControl(control());
+  const socketPath = enableSettled("settled-b.sock");
+  try {
+    const last = fakePi();
+    gate(last);
+    const ctx = settledCtx(settledEntries());
+    await startSession(last, ctx);
+    for (const handler of last.handlers.agent_settled ?? []) await handler({}, ctx);
+    const settled = settledWitnesses(ctx).at(-1);
+
+    const ask = (payload) =>
+      new Promise((resolve, reject) => {
+        const socket = createConnection(socketPath);
+        let buffer = "";
+        socket.on("data", (chunk) => {
+          buffer += chunk;
+          const line = buffer.split("\n")[0];
+          if (line) {
+            socket.destroy();
+            resolve(JSON.parse(line));
+          }
+        });
+        socket.on("error", reject);
+        socket.write(JSON.stringify(payload) + "\n");
+      });
+
+    const wrong = await ask({ v: 1, op: "confirm", nonce: "f".repeat(32), req: "bad" });
+    assert.equal(wrong.ok, false);
+    assert.equal(settledWitnesses(ctx).at(-1).kind, "settled");
+
+    const reply = await ask({ v: 1, op: "confirm", nonce: SETTLED_NONCE, req: "r1" });
+    assert.equal(reply.ok, true);
+    const confirm = settledWitnesses(ctx).at(-1);
+    assert.equal(confirm.kind, "confirm");
+    assert.equal(confirm.req, "r1");
+    assert.equal(confirm.digest, settled.digest);
+    assert.equal(confirm.leaf, settled.leaf);
+    assert.equal(confirm.count, settled.count);
+    assert.ok(confirm.seq > settled.seq);
+    await stopSession(last, ctx);
+  } finally {
+    disableSettled();
+  }
+});
+
+test("settled_socket_serves_one_request_per_connection_and_caps_concurrency", async () => {
+  writeControl(control());
+  const socketPath = enableSettled("settled-d.sock");
+  try {
+    const last = fakePi();
+    gate(last);
+    const ctx = settledCtx(settledEntries());
+    await startSession(last, ctx);
+    for (const handler of last.handlers.agent_settled ?? []) await handler({}, ctx);
+
+    // One connection, two lines: only the first is answered and witnessed.
+    const single = await new Promise((resolve, reject) => {
+      const socket = createConnection(socketPath);
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk;
+      });
+      socket.on("error", reject);
+      socket.on("close", () => resolve(buffer));
+      socket.on("connect", () => {
+        socket.write(JSON.stringify({ v: 1, op: "confirm", nonce: SETTLED_NONCE, req: "one" }) + "\n");
+        socket.write(JSON.stringify({ v: 1, op: "confirm", nonce: SETTLED_NONCE, req: "two" }) + "\n");
+      });
+    });
+    const replies = single.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].ok, true);
+    const confirms = settledWitnesses(ctx).filter((w) => w.kind === "confirm");
+    assert.deepEqual(confirms.map((w) => w.req), ["one"]);
+
+    // Six simultaneous connections: at most four are served.
+    const sockets = [];
+    await Promise.all(
+      Array.from({ length: 6 }, () =>
+        new Promise((resolve, reject) => {
+          const socket = createConnection(socketPath);
+          socket.on("error", () => resolve(null));
+          socket.on("connect", () => {
+            sockets.push(socket);
+            resolve(socket);
+          });
+        }),
+      ),
+    );
+    for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+    const outcomes = await Promise.all(
+      sockets.map((socket, index) =>
+        new Promise((resolve) => {
+          let buffer = "";
+          socket.on("data", (chunk) => {
+            buffer += chunk;
+          });
+          socket.on("close", () => resolve(buffer ? JSON.parse(buffer.trim().split("\n")[0]) : null));
+          socket.write(
+            JSON.stringify({ v: 1, op: "confirm", nonce: SETTLED_NONCE, req: `cap${index}` }) + "\n",
+          );
+        }),
+      ),
+    );
+    const served = outcomes.filter((outcome) => outcome && outcome.ok === true);
+    assert.equal(served.length, 4);
+    await stopSession(last, ctx);
+  } finally {
+    disableSettled();
+  }
+});
+
+test("settled_witness_refuses_unbounded_shapes_without_invoking_getters", async () => {
+  writeControl(control());
+  enableSettled("settled-c.sock");
+  try {
+    const last = fakePi();
+    gate(last);
+    const huge = settledCtx([{ type: "message", id: "e1", data: "x".repeat(5_000_000) }]);
+    await startSession(last, huge);
+    for (const handler of last.handlers.agent_settled ?? []) await handler({}, huge);
+    assert.equal(settledWitnesses(huge).at(-1).refused, "size");
+
+    let calls = 0;
+    const evil = {};
+    Object.defineProperty(evil, "g", {
+      enumerable: true,
+      get() {
+        calls += 1;
+        return "GV";
+      },
+    });
+    const getterEntries = [{ type: "message", id: "e2", data: evil }];
+    const getterCtx = settledCtx(getterEntries);
+    for (const handler of last.handlers.agent_settled ?? []) await handler({}, getterCtx);
+    assert.equal(settledWitnesses(getterCtx).at(-1).refused, "accessor");
+    assert.equal(calls, 0);
+
+    const noApiCtx = settledCtx(settledEntries(), { noCountApi: true });
+    for (const handler of last.handlers.agent_settled ?? []) await handler({}, noApiCtx);
+    assert.equal(settledWitnesses(noApiCtx).at(-1).refused, "nocountapi");
+    await stopSession(last, noApiCtx);
+  } finally {
+    disableSettled();
+  }
 });
 
 let failed = 0;
