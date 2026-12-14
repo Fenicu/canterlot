@@ -943,7 +943,7 @@
       {:else if row.kind === 'request' && first?.kind === 'request'}
         <RequestCard request={first.request} onDecision={async () => undefined} {harnessId} {permissionMode} {now} open={folds.isOpen(row.key)} onToggle={() => folds.toggle(row.key)} />
       {:else if row.kind === 'answer'}
-        <AnswerCard cardKey={row.key} {laneRoot} entries={row.entries} {folds} {links} {harness} {activeRun} {turnLine} settled={settledCards.has(row.key)} notLast={earlierCards.has(row.key)} conversationId={chat.id} {now} {onInfo} costs={laneRoot ? null : chat.runCosts} load={loadBlock} interrupt={feed || laneRoot ? null : interrupt} {leaseWait} {bookmarks} markable={markable && !dimmed} dilEnabled={dilChat && !dimmed} />
+        <AnswerCard cardKey={row.key} {laneRoot} entries={row.entries} {folds} {links} {harness} {activeRun} {turnLine} settled={settledCards.has(row.key)} notLast={earlierCards.has(row.key)} conversationId={chat.id} {now} {onInfo} costs={laneRoot ? null : chat.runCosts} load={loadBlock} interrupt={feed || laneRoot ? null : interrupt} {leaseWait} {bookmarks} markable={markable && !dimmed} dilEnabled={dilChat && !dimmed} suggestions={feed || laneRoot ? null : chat.inlineProjections} liveSuggestionBlock={feed || laneRoot ? null : chat.inlineOfferBlock} />
       {:else if row.kind === 'report' && row.report}
         <RoutineReportCard report={row.report} onDismissed={(id) => chat.routineReports.dismiss(id)} />
       {:else if row.kind === 'compaction' && row.entries[0]?.kind === 'compaction'}

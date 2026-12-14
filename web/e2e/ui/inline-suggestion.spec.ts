@@ -1,0 +1,322 @@
+import type { Page } from '@playwright/test';
+import { mkdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { FakeHub, FakeHubApi, seedConversation } from '../../testing/fake-hub';
+import { installChatRoutes } from '../../testing/fake-hub/http-playwright';
+import { expect, resizeViewport, test } from './fixtures';
+
+test.use({ reducedMotion: 'reduce' });
+
+const SHOTS = process.env.PW_216_SHOTS === '1';
+const SHOT_DIR = resolve(import.meta.dirname, '../../../.superpowers/screenshots/task216');
+
+async function shot(page: Page, name: string): Promise<void> {
+  if (!SHOTS) return;
+  await mkdir(SHOT_DIR, { recursive: true });
+  await page.screenshot({ path: resolve(SHOT_DIR, name) });
+}
+
+const OWNER = '00000000-0000-4000-8000-0000000000e1';
+const AT = '2026-12-14T09:00:00.000Z';
+
+interface Boot {
+  hub: FakeHub;
+  api: FakeHubApi;
+  id: string;
+  execution: string;
+  input: string;
+  command: string;
+  draftRevision: number;
+}
+
+function markerView(
+  blockId: string,
+  text: string,
+  source: {
+    execution_id: string;
+    input_command_id: string;
+    input_id: string;
+    consent_revision: number;
+  },
+  emptyRevision: number,
+) {
+  const open = '⟦next: ';
+  const marker = text.lastIndexOf(open);
+  const phraseStart = marker + open.length;
+  const phraseEnd = text.lastIndexOf('⟧');
+  const phrase = text.slice(phraseStart, phraseEnd);
+  const encoder = new TextEncoder();
+  const start = encoder.encode(text.slice(0, phraseStart)).length;
+  const end = start + encoder.encode(phrase).length;
+  const origin = {
+    block_id: blockId,
+    block_revision: 1,
+    execution_id: source.execution_id,
+    execution_generation: 1,
+    input_command_id: source.input_command_id,
+    input_id: source.input_id,
+    consent_revision: source.consent_revision,
+  };
+  return {
+    block_id: blockId,
+    revision: 1,
+    suggestion: {
+      text: phrase,
+      start,
+      end,
+      source: origin,
+    },
+    insert: {
+      binding: 'a'.repeat(64),
+      empty_revision: emptyRevision,
+      source: origin,
+    },
+  };
+}
+
+function historyBlock(blockId: string, text: string, command: string, seq = '1') {
+  return {
+    kind: 'block' as const,
+    id: blockId,
+    block_kind: 'text' as const,
+    content: text,
+    content_bytes: new TextEncoder().encode(text).length,
+    content_truncated: false,
+    created_seq: seq,
+    created_at: AT,
+    rev: 1,
+    state: 'final',
+    agent: 'main',
+    model: 'mock/m',
+    tool_name: null,
+    summary: null,
+    parent_block_id: null,
+    input_command_id: command,
+    main_assistant_text: true,
+  };
+}
+
+async function bootChat(page: Page, opts: { history?: string; harness?: 'pi' | 'codex' | 'opencode' } = {}): Promise<Boot> {
+  const hub = new FakeHub();
+  const api = new FakeHubApi(hub);
+  const harness = opts.harness ?? 'pi';
+  const id = seedConversation(api, {
+    title: 'Подсказка в ответе',
+    harness: { id: harness, title: harness === 'pi' ? 'Pi' : harness === 'codex' ? 'Codex' : 'OpenCode', provider: harness },
+    model: 'mock/m',
+    permission_mode: 'owner',
+    spawn_depth: 0,
+    parent_id: null,
+  });
+  const execution = api.id();
+  const input = api.id();
+  const command = api.id();
+  api.details.set(id, {
+    ...api.details.get(id),
+    execution: { execution_id: execution, generation: 1, state: 'running' },
+    activity: { state: 'idle', evidence: {}, since: AT },
+    settings: {
+      effective: { model: 'mock/m', effort: 'medium', permission_mode: 'owner' },
+      pending: null,
+      rev: 1,
+    },
+  });
+  const draft = api.draft(id);
+  if (opts.history) {
+    const block = api.id();
+    const historyCommand = api.id();
+    const historyInput = api.id();
+    api.histories.set(id, [historyBlock(block, opts.history, historyCommand)]);
+    api.blocks.set(block, { text: opts.history, rev: 1, state: 'final' });
+    api.setInlineSuggestion(id, markerView(block, opts.history, {
+      execution_id: execution,
+      input_command_id: historyCommand,
+      input_id: historyInput,
+      consent_revision: 5,
+    }, draft.revision));
+  }
+  await installChatRoutes(page, hub, api, OWNER);
+  return { hub, api, id, execution, input, command, draftRevision: draft.revision };
+}
+
+function liveEvents(
+  boot: Boot,
+  text: string,
+  blockId: string,
+): void {
+  const scope = `conversation:${boot.id}`;
+  boot.api.setInlineSuggestion(boot.id, markerView(blockId, text, {
+    execution_id: boot.execution,
+    input_command_id: boot.command,
+    input_id: boot.input,
+    consent_revision: 5,
+  }, boot.draftRevision));
+  boot.api.hub.append(scope, {
+    kind: 'block_started',
+    conversation_id: boot.id,
+    execution_id: boot.execution,
+    payload: {
+      block_id: blockId,
+      rev: 0,
+      kind: 'text',
+      input_command_id: boot.command,
+      parent_block_id: null,
+      agent: 'main',
+      model: 'mock/m',
+      tool_name: null,
+      summary: null,
+      approved_by: null,
+      main_assistant_text: true,
+    },
+  });
+  boot.api.hub.append(scope, {
+    kind: 'block_final',
+    conversation_id: boot.id,
+    execution_id: boot.execution,
+    payload: { block_id: blockId, rev: 1, text, checksum: 'c', text_omitted: false, summary: null },
+  });
+  boot.api.hub.append(scope, {
+    kind: 'run_finished',
+    conversation_id: boot.id,
+    execution_id: boot.execution,
+    payload: { input_id: boot.input, input_command_id: boot.command },
+  });
+  boot.api.hub.append(scope, {
+    kind: 'derived_changed',
+    conversation_id: boot.id,
+    payload: {
+      conversation_id: boot.id,
+      activity: { state: 'idle', evidence: {}, since: AT },
+      unread_count: 0,
+      queue: { queued: 0, pause_reasons: [], hold_reasons: [] },
+      last_activity_at: AT,
+      settings: { model: 'mock/m', effort: 'medium', permission_mode: 'owner' },
+      crunch: { enabled: false },
+      working_ms: 0,
+    },
+  });
+  boot.api.blocks.set(blockId, { text, rev: 1, state: 'final' });
+  boot.api.histories.set(boot.id, [...(boot.api.histories.get(boot.id) ?? []), historyBlock(blockId, text, boot.command, '2')]);
+  boot.api.hub.flush();
+}
+
+const PHRASE = 'Проверить CRLF, эмодзи 🚀 и очень длинную фразу, чтобы хвост не прятался за краем панели поля ввода';
+const LIVE_TEXT = `Готово.\n\n⟦next: ${PHRASE}⟧`;
+
+test('телефон: целая фраза видна и подставляется одним настоящим касанием на 360/384/412', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'phone', 'касание проверяется на телефоне');
+  const boot = await bootChat(page, { history: 'Исторический ответ.\n\n⟦next: Старая фраза.⟧' });
+  await page.goto(`/c/${boot.id}`);
+  await expect(page.locator('[data-next-suggestion]')).toContainText('Старая фраза.', { timeout: 15_000 });
+  // Историческая фраза не даёт живой кнопки и не показывает служебную строку.
+  await expect(page.locator('[data-next-offer]')).toHaveCount(0);
+  await expect(page.locator('.feed')).not.toContainText('⟦next:');
+
+  liveEvents(boot, LIVE_TEXT, boot.api.id());
+  const offer = page.locator('[data-next-offer]');
+  await expect(offer, 'живое предложение после свежего хода').toBeVisible({ timeout: 15_000 });
+  await expect(offer.locator('[data-next-offer-text]')).toHaveText(PHRASE);
+  // Историческая подпись того же экрана не дублирует живую фразу.
+  await expect(page.locator('[data-next-suggestion]')).toHaveCount(1);
+
+  for (const width of [360, 384, 412]) {
+    await resizeViewport(page, { width, height: 820 });
+    const accept = offer.locator('[data-next-suggestion-accept]');
+    await expect(accept).toBeVisible();
+    const box = await accept.boundingBox();
+    expect(box?.height ?? 0, `высота кнопки при ${width}`).toBeGreaterThanOrEqual(44);
+    const clipped = await offer.locator('[data-next-offer-text]').evaluate((node) => node.scrollHeight > node.clientHeight + 1);
+    expect(clipped, `фраза не обрезана при ${width}`).toBe(false);
+    if (width === 412) await shot(page, 'phone-412-offer.png');
+  }
+
+  await offer.locator('[data-next-suggestion-accept]').tap();
+  await expect(page.getByRole('textbox', { name: 'Сообщение' })).toHaveValue(PHRASE);
+  await expect(offer).toHaveCount(0);
+  expect(boot.api.inlineInsertCalls).toHaveLength(1);
+  const call = boot.api.inlineInsertCalls[0]!;
+  expect(call.body).not.toHaveProperty('text');
+  expect(JSON.stringify(call.body)).not.toContain(PHRASE);
+  expect(call.key).not.toBe('');
+});
+
+test('Firefox: Tab подставляет, уход и возврат не воскрешают старое предложение', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'Tab подставляет только на столе');
+  const boot = await bootChat(page, { history: 'Ответ.\n\n⟦next: Из истории.⟧' });
+  await page.goto(`/c/${boot.id}`);
+  await expect(page.locator('[data-next-suggestion]')).toContainText('Из истории.');
+  liveEvents(boot, LIVE_TEXT, boot.api.id());
+  await expect(page.locator('[data-next-offer]')).toBeVisible({ timeout: 15_000 });
+  await shot(page, 'desktop-firefox-offer.png');
+
+  const field = page.getByRole('textbox', { name: 'Сообщение' });
+  await field.focus();
+  await page.keyboard.press('Tab');
+  await expect(field).toHaveValue(PHRASE);
+  expect(boot.api.inlineInsertCalls).toHaveLength(1);
+
+  // Согласие сняли в другом месте: живое предложение не возвращается после ухода и возврата.
+  boot.api.setSuggestionConsent('pi', false, 6);
+  await page.goto('/sessions');
+  await page.goBack();
+  await expect(page.locator('.feed')).toBeVisible();
+  await expect(page.locator('[data-next-offer]')).toHaveCount(0);
+});
+
+test('два клиента: правка второго устройства убирает предложение без перезаписи', async ({ browser, page }) => {
+  const boot = await bootChat(page, { history: 'Ответ.\n\n⟦next: Из истории.⟧' });
+  await page.goto(`/c/${boot.id}`);
+  await expect(page.locator('[data-next-suggestion]')).toContainText('Из истории.');
+  liveEvents(boot, LIVE_TEXT, boot.api.id());
+  await expect(page.locator('[data-next-offer]')).toBeVisible({ timeout: 15_000 });
+
+  const otherContext = await browser.newContext();
+  const other = await otherContext.newPage();
+  await installChatRoutes(other, boot.hub, boot.api, OWNER);
+  await other.goto(`/c/${boot.id}`);
+  const otherField = other.getByRole('textbox', { name: 'Сообщение' });
+  await expect(otherField).toBeVisible({ timeout: 15_000 });
+  await otherField.fill('Правка со второго устройства');
+  await otherField.blur();
+
+  // Первое устройство видит чужую правку и сразу теряет живую кнопку.
+  await expect(page.locator('[data-next-offer]')).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByRole('textbox', { name: 'Сообщение' })).toHaveValue('Правка со второго устройства');
+  expect(boot.api.inlineInsertCalls).toHaveLength(0);
+  // Чужая правка не отправляется и остаётся обычным черновиком.
+  await otherContext.close();
+});
+
+test('DIL и обычная проза: карточка остаётся, метка не исполняется, лишних запросов нет', async ({ page }) => {
+  const boot = await bootChat(page);
+  const dilText = '{@body\n# Проверка\n\nОбычный текст карточки.\n}\n\n⟦next: Продолжить с DIL.⟧';
+  const dilBlock = boot.api.id();
+  boot.api.histories.set(boot.id, [historyBlock(dilBlock, dilText, boot.command)]);
+  boot.api.blocks.set(dilBlock, { text: dilText, rev: 1, state: 'final' });
+  boot.api.setInlineSuggestion(boot.id, markerView(dilBlock, dilText, {
+    execution_id: boot.execution,
+    input_command_id: boot.command,
+    input_id: boot.input,
+    consent_revision: 5,
+  }, boot.draftRevision));
+  const plain = boot.api.id();
+  boot.api.histories.set(boot.id, [
+    ...(boot.api.histories.get(boot.id) ?? []),
+    historyBlock(plain, 'Обычный ответ без метки.', boot.command, '2'),
+  ]);
+  boot.api.blocks.set(plain, { text: 'Обычный ответ без метки.', rev: 1, state: 'final' });
+
+  await page.goto(`/c/${boot.id}`);
+  await expect(page.locator('[data-dil-document="final"]')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-next-suggestion]')).toContainText('Продолжить с DIL.');
+  await expect(page.locator('.feed')).not.toContainText('⟦next:');
+  await shot(page, 'dil-passive-suggestion.png');
+  // По обычной прозе проекция не запрашивается: только DIL-блок.
+  expect(boot.api.inlineSuggestionReads).toHaveLength(1);
+  expect(boot.api.inlineSuggestionReads[0]!.block).toBe(dilBlock);
+
+  const field = page.getByRole('textbox', { name: 'Сообщение' });
+  await field.fill('Обычное сообщение');
+  await page.locator('.composer button.send').click();
+  await expect(field).toHaveValue('');
+});

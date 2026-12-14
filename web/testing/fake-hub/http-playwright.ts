@@ -1,6 +1,6 @@
 import type { Page, Route } from '@playwright/test';
 import type { FakeHub } from './hub';
-import { FakeDraftConflict, FakeLimitDisplayError, FakeMemoryError, NUDGE_BUILTIN_TEXT, type FakeHubApi } from './api';
+import { FakeDraftConflict, FakeInlineSuggestionError, FakeLimitDisplayError, FakeMemoryError, NUDGE_BUILTIN_TEXT, type FakeHubApi } from './api';
 import { APP_VERSION } from '../version';
 import { answerRange } from './range';
 import { installAuthRoutes } from './auth';
@@ -88,6 +88,54 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
       if (route.request().method() === 'DELETE') {
         api.deleteSideChat(id);
         await route.fulfill({ status: 204, headers });
+        return;
+      }
+    }
+    if (kind === 'inline-suggestion') {
+      const method = route.request().method();
+      if (!api.details.has(id)) {
+        await route.fulfill({ status: 404, headers, json: { error: { code: 'not_found', message: 'Не найдено', scope: 'browser', retry: 'never', correlation_id: '00000000-0000-4000-8000-0000000000e7' } } });
+        return;
+      }
+      if (method === 'GET') {
+        const block = url.searchParams.get('block_id') ?? '';
+        const raw = url.searchParams.get('revision') ?? '';
+        const revision = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+        if (!block || !Number.isSafeInteger(revision) || revision < 0) {
+          await route.fulfill({ status: 400, headers, json: { error: { code: 'invalid_request', message: 'Негодная привязка', scope: 'browser', retry: 'never', correlation_id: '00000000-0000-4000-8000-0000000000e7' } } });
+          return;
+        }
+        await route.fulfill({
+          headers: { ...headers, 'cache-control': 'no-store' },
+          json: api.inlineSuggestion(id, block, revision)
+        });
+        return;
+      }
+      if (method === 'POST') {
+        const key = route.request().headers()['idempotency-key'] ?? '';
+        if (!key) {
+          await route.fulfill({ status: 400, headers, json: { error: { code: 'invalid_request', message: 'Нужен Idempotency-Key', scope: 'browser', retry: 'never', correlation_id: '00000000-0000-4000-8000-0000000000e7' } } });
+          return;
+        }
+        try {
+          const body = route.request().postDataJSON() as Parameters<FakeHubApi['insertSuggestion']>[1];
+          await route.fulfill({ headers: { ...headers, 'cache-control': 'no-store' }, json: api.insertSuggestion(id, body, key) });
+        } catch (err) {
+          if (!(err instanceof FakeInlineSuggestionError)) throw err;
+          await route.fulfill({
+            status: err.status,
+            headers,
+            json: {
+              error: {
+                code: err.code,
+                message: err.code,
+                scope: 'browser',
+                retry: 'never',
+                correlation_id: '00000000-0000-4000-8000-0000000000e7'
+              }
+            }
+          });
+        }
         return;
       }
     }

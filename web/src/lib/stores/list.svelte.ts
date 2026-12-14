@@ -158,6 +158,8 @@ export class ListStore {
   /** Последний статус каждого провайдера по событиям, в том числе ещё не попавшего в полосу. */
   providerStatus: Record<string, ProviderStatus> = {};
   presets = $state<PresetSummary[]>([]);
+  /** Согласие на подсказки Pi, Codex и OpenCode по харнессу: приходит из области владельца. */
+  suggestionConsent = $state<Record<string, { enabled: boolean; revision: number }>>({});
   /** Открытые карточки облачных окон: у служебного разговора нет своей ленты, баннер берёт их отсюда. */
   cloudCards = $state<components["schemas"]["RequestView"][]>([]);
   /** Ревизия политики маршрутизации по событию: редактор и подписи маршрута перечитывают её. */
@@ -169,6 +171,7 @@ export class ListStore {
   #onDeleted: ((id: string) => void)[] = [];
   #onBookmark: ((change: BookmarkChange) => void)[] = [];
   #onSnippet: ((payload: { snippet: unknown; deleted: boolean }) => void)[] = [];
+  #onSuggestionConsent: ((change: { harness: string; enabled: boolean; revision: number }) => void)[] = [];
 
   constructor(
     private deps: {
@@ -223,6 +226,16 @@ export class ListStore {
     this.#onSnippet.push(fn);
     return () => {
       this.#onSnippet = this.#onSnippet.filter((item) => item !== fn);
+    };
+  }
+
+  /** Согласие на подсказки меняется в области владельца: открытые чаты снимают живое предложение. */
+  onSuggestionConsent(
+    fn: (change: { harness: string; enabled: boolean; revision: number }) => void,
+  ): () => void {
+    this.#onSuggestionConsent.push(fn);
+    return () => {
+      this.#onSuggestionConsent = this.#onSuggestionConsent.filter((item) => item !== fn);
     };
   }
 
@@ -284,6 +297,15 @@ export class ListStore {
   #apply(event: HubEvent): void {
     const kind = event.kind as string;
     if (kind === "hidden") return;
+    if (kind === "suggestion_consent_changed" && event.kind === "suggestion_consent_changed") {
+      const change = event.payload;
+      this.suggestionConsent = {
+        ...this.suggestionConsent,
+        [change.harness]: { enabled: change.enabled, revision: change.revision },
+      };
+      for (const fn of this.#onSuggestionConsent) fn(change);
+      return;
+    }
     if (
       kind === "conversation_created" &&
       event.kind === "conversation_created"

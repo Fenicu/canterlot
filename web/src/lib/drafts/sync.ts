@@ -278,9 +278,34 @@ export class DraftSync {
     this.#scheduleIdle();
   }
 
-  /** Немедленная запись: потеря фокуса, скрытие вкладки, уход с экрана, возврат сети. */
-  async flush(): Promise<void> {
+  /**
+   * Подстановка подсказки уже легла в общий черновик на хабе. База сдвигается на
+   * новую ревизию; сам текст ставим только если владелец ничего не набрал в это
+   * время. Новые локальные правки остаются и уйдут обычной записью поверх базы.
+   */
+  adoptInserted(text: string, revision: number, applied: boolean): void {
+    if (this.#stopped || !Number.isSafeInteger(revision) || revision < 0) return;
     this.#cancelSave();
+    this.#cancelIdle();
+    this.#pending = null;
+    if (applied) {
+      this.#applyRemote({ text, attachment_ids: [], revision });
+      return;
+    }
+    this.#revision = Math.max(this.#revision, revision);
+    this.#savedText = text;
+    this.#savedAttachments = [];
+    this.#dirty =
+      this.#options.current() !== text || this.#options.currentAttachments().length > 0;
+    this.#options.local.set(this.#options.current(), {
+      baseRevision: this.#revision,
+      unsynced: this.#dirty,
+    });
+    if (this.#dirty) this.#scheduleSave();
+  }
+
+  /** Немедленная запись: потеря фокуса, скрытие вкладки, уход с экрана, возврат сети. */
+  async flush(): Promise<void> {    this.#cancelSave();
     if (this.#stopped || !this.#dirty || !this.#options.online()) return;
     if (this.#saving) {
       this.#queued = true;

@@ -41,6 +41,9 @@ type PatchSchedule = components['schemas']['PatchSchedule'];
 type MemoryEntryView = components['schemas']['MemoryEntryView'];
 type MemoryUsageView = components['schemas']['MemoryUsageView'];
 type MemoryRevisionView = components['schemas']['MemoryRevisionView'];
+type InlineSuggestionView = components['schemas']['InlineSuggestionView'];
+type InlineSuggestionInserted = components['schemas']['InlineSuggestionInserted'];
+type InsertSuggestion = components['schemas']['InsertSuggestion'];
 
 /** Отказ памяти в форме ответа хаба: статус, код и детали. */
 export class FakeMemoryError extends Error {
@@ -69,6 +72,14 @@ export class FakeDraftConflict extends Error {
 		super('draft_revision_conflict');
 		this.name = 'FakeDraftConflict';
 		this.record = record;
+	}
+}
+
+/** Отказ подстановки подсказки в закрытой форме хаба: статус и код без текста и черновика. */
+export class FakeInlineSuggestionError extends Error {
+	constructor(readonly status: number, readonly code: string) {
+		super(code);
+		this.name = 'FakeInlineSuggestionError';
 	}
 }
 
@@ -317,6 +328,11 @@ export class FakeHubApi {
 	secretAnswerLimit = false;
 	readonly deleted = new Set<string>();
 	readonly drafts = new Map<string, DraftRecord>();
+	/** Проверенные проекции подсказки по ключу «разговор:блок». */
+	readonly inlineSuggestions = new Map<string, InlineSuggestionView>();
+	readonly inlineSuggestionReads: { conversation: string; block: string; revision: number }[] = [];
+	readonly inlineInsertCalls: { body: InsertSuggestion; key: string }[] = [];
+	readonly inlineInsertReplies = new Map<string, InlineSuggestionInserted>();
 	readonly attachments = new Map<string, { size: number; offset: number; key: string; name: string; mime: string; conversation_id: string }>();
 	/** Готовые вложения с содержимым: `GET /attachments/{id}/content` отдаёт их с диапазонами. */
 	readonly blobs = new Map<string, { bytes: Uint8Array; mime: string }>();
@@ -1440,9 +1456,81 @@ export class FakeHubApi {
 		return record;
 	}
 
+	/** Кладёт проверенную проекцию подсказки; тест задаёт её вместе с живой привязкой. */
+	setInlineSuggestion(conversation: string, view: InlineSuggestionView): void {
+		this.inlineSuggestions.set(`${conversation}:${view.block_id}`, structuredClone(view));
+	}
+
+	/** Проекция как у хаба: устаревшая ревизия и отсутствие записи дают пустой ответ. */
+	inlineSuggestion(conversation: string, block: string, revision: number): InlineSuggestionView {
+		this.inlineSuggestionReads.push({ conversation, block, revision });
+		const view = this.inlineSuggestions.get(`${conversation}:${block}`);
+		if (!view || view.revision !== revision) {
+			return { block_id: block, revision, suggestion: null, insert: null };
+		}
+		return structuredClone(view);
+	}
+
+	/**
+	 * Подстановка в пустое поле: одноразовый ключ, закрытое тело без текста, тот же
+	 * источник и привязка; успех — обычная ревизия черновика и одно `draft_changed`.
+	 */
+	insertSuggestion(conversation: string, body: InsertSuggestion, key: string): InlineSuggestionInserted {
+		const prior = this.inlineInsertReplies.get(key);
+		if (prior) return structuredClone(prior);
+		this.inlineInsertCalls.push({ body: structuredClone(body), key });
+		if (!/^[0-9a-f]{64}$/.test(body.binding)) {
+			throw new FakeInlineSuggestionError(400, 'invalid_request');
+		}
+		const view = this.inlineSuggestions.get(`${conversation}:${body.block_id}`);
+		const live = view?.insert;
+		if (!view?.suggestion || !live) throw new FakeInlineSuggestionError(409, 'invalid_state');
+		const source = live.source;
+		const same =
+			source.block_id === body.block_id &&
+			source.block_revision === body.block_revision &&
+			source.execution_id === body.execution_id &&
+			source.execution_generation === body.execution_generation &&
+			source.input_command_id === body.input_command_id &&
+			source.input_id === body.input_id &&
+			source.consent_revision === body.consent_revision;
+		if (!same || live.binding !== body.binding || live.empty_revision !== body.empty_revision) {
+			throw new FakeInlineSuggestionError(409, 'invalid_state');
+		}
+		const current = this.draft(conversation);
+		if (current.revision !== body.empty_revision) {
+			throw new FakeInlineSuggestionError(409, 'invalid_state');
+		}
+		if (current.text !== '' || (current.attachment_ids ?? []).length > 0) {
+			throw new FakeInlineSuggestionError(409, 'invalid_state');
+		}
+		const record = this.putDraft(conversation, {
+			text: view.suggestion.text,
+			attachment_ids: [],
+			device_id: body.device_id ?? null,
+			base_revision: body.empty_revision
+		});
+		const reply: InlineSuggestionInserted = {
+			draft_revision: record.revision,
+			draft_updated_at: record.updated_at ?? null,
+			binding: body.binding,
+			source: structuredClone(source)
+		};
+		this.inlineInsertReplies.set(key, reply);
+		return structuredClone(reply);
+	}
+
+	/** Согласие меняется в области владельца: остальные устройства сразу снимают живое предложение. */
+	setSuggestionConsent(harness: string, enabled: boolean, revision: number): void {
+		this.hub.append('conversations', {
+			kind: 'suggestion_consent_changed',
+			payload: { harness, enabled, revision }
+		});
+		this.hub.flush();
+	}
+
 	/** Подсказка следующего сообщения, как её пишет хаб: `null` стирает и тоже шлёт событие. */
-	setPromptSuggestion(id: string, text: string | null): void {
-		const had = this.promptSuggestions.has(id);
+	setPromptSuggestion(id: string, text: string | null): void {		const had = this.promptSuggestions.has(id);
 		if (text === null) {
 			if (!had) return;
 			this.promptSuggestions.delete(id);

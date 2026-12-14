@@ -1,0 +1,262 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import type { DraftRecord } from '#lib/drafts/sync.js';
+import type { ChatStore, InlineLive } from '#lib/stores/chat.svelte.js';
+
+const mocks = vi.hoisted(() => ({
+  insert: vi.fn(),
+  getDraft: vi.fn(),
+  put: vi.fn(),
+  drafts: { load: vi.fn(async () => null), set: vi.fn(), clear: vi.fn(async () => undefined) }
+}));
+
+const connection = $state({ status: { phase: 'live' } });
+vi.mock('#lib/app/runtime.js', () => ({
+  getRuntime: () => ({
+    journal: {},
+    drafts: mocks.drafts,
+    deviceId: 'device-1',
+    connection,
+    machines: { items: new Map() }
+  })
+}));
+vi.mock('#lib/screens/chat/open.js', () => ({
+  sessionUploads: () => ({ list: () => [], restore: vi.fn(), retry: vi.fn(), cancel: vi.fn(async () => undefined) })
+}));
+vi.mock('#lib/api/client.js', async (original) => ({
+  ...(await original<typeof import('#lib/api/client.js')>()),
+  getConversationDraft: mocks.getDraft,
+  insertInlineSuggestion: mocks.insert,
+  putConversationDraft: mocks.put
+}));
+vi.mock('#lib/api/config.js', () => ({ loadConfig: () => new Promise(() => undefined) }));
+vi.mock('#lib/dictation/status.svelte.js', () => ({
+  dictationStatus: {
+    available: false,
+    missing: false,
+    refresh: () => Promise.resolve(),
+    hideForMissingMicrophone: vi.fn(),
+    noteUnavailable: vi.fn()
+  }
+}));
+
+const { default: Composer } = await import('#lib/composer/Composer.svelte');
+
+const TEXT = 'Продолжить с проверкой.';
+
+function liveOffer(): InlineLive {
+  const source = {
+    block_id: '00000000-0000-4000-8000-000000000101',
+    block_revision: 1,
+    execution_id: '00000000-0000-4000-8000-000000000201',
+    execution_generation: 1,
+    input_command_id: '00000000-0000-4000-8000-000000000301',
+    input_id: '00000000-0000-4000-8000-000000000401',
+    consent_revision: 5
+  };
+  return {
+    token: 1,
+    blockId: source.block_id,
+    blockRevision: 1,
+    text: TEXT,
+    source,
+    insert: { binding: 'a'.repeat(64), empty_revision: 0, source }
+  };
+}
+
+class LiveChat {
+  id = 'conv-1';
+  detail = { harness: { id: 'pi', title: 'Pi', provider: 'pi' }, machine: { id: 'm1', name: 'workstation' } };
+  activity = { state: 'idle', evidence: {} };
+  queue = { pause_reasons: [], hold_reasons: [], run_slot: 'free', queued: 0 };
+  promptSuggestion = null;
+  context = null;
+  draft = $state<DraftRecord | null>(null);
+  draftSerial = $state(1);
+  inlineLive = $state<InlineLive | null>(null);
+  inlineEligible = true;
+  inlineOfferBlock = $state<string | null>(null);
+  inlineProjections = new Map([
+    [
+      '00000000-0000-4000-8000-000000000101',
+      {
+        blockId: '00000000-0000-4000-8000-000000000101',
+        rev: 1,
+        text: TEXT,
+        start: 0,
+        end: TEXT.length,
+        source: liveOffer().source,
+        display: 'Ответ.',
+        marker: {
+          text: TEXT,
+          start: 0,
+          end: TEXT.length,
+          charStart: 0,
+          charEnd: TEXT.length,
+          line: 0,
+          display: 'Ответ.'
+        }
+      }
+    ]
+  ]);
+
+  constructor(draft: DraftRecord | null = null) {
+    this.draft = draft;
+  }
+
+  snapshot(draft: DraftRecord | null): void {
+    this.draft = draft;
+    this.draftSerial += 1;
+  }
+
+  dismissInlineLive(): void {
+    this.inlineLive = null;
+  }
+
+  noteInsertStarted(): void {}
+  noteInsertFinished(): void {}
+}
+
+describe('composer/inline offer', () => {
+  let instance: ReturnType<typeof mount> | undefined;
+
+  beforeEach(() => {
+    connection.status = { phase: 'live' };
+    mocks.drafts.set.mockClear();
+    mocks.insert.mockReset();
+    mocks.put.mockReset();
+    mocks.getDraft.mockResolvedValue({ data: { text: '', attachment_ids: [], revision: 0 } });
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe(): void {}
+        disconnect(): void {}
+      }
+    );
+  });
+
+  afterEach(() => {
+    if (instance) void unmount(instance);
+    instance = undefined;
+    document.body.textContent = '';
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  async function show(chat: LiveChat): Promise<HTMLElement> {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    instance = mount(Composer, { target, props: { chat: chat as unknown as ChatStore } });
+    flushSync();
+    await vi.waitFor(() => expect(mocks.drafts.set).toHaveBeenCalled());
+    return target;
+  }
+
+  const field = (target: HTMLElement) => target.querySelector<HTMLTextAreaElement>('textarea')!;
+  const accept = (target: HTMLElement) =>
+    target.querySelector<HTMLButtonElement>('[data-next-suggestion-accept]')!;
+
+  function type(target: HTMLElement, text: string): void {
+    const node = field(target);
+    node.value = text;
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+  }
+
+  it('shows_the_whole_phrase_and_submits_only_closed_binding_fields', async () => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    chat.inlineLive = liveOffer();
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+    expect(target.querySelector('[data-next-offer-text]')?.textContent).toBe(TEXT);
+
+    mocks.insert.mockResolvedValue({
+      data: {
+        draft_revision: 1,
+        draft_updated_at: null,
+        binding: 'a'.repeat(64),
+        source: liveOffer().source
+      }
+    });
+    accept(target).click();
+    await vi.waitFor(() => expect(mocks.insert).toHaveBeenCalledOnce());
+    const body = mocks.insert.mock.calls[0]![1] as Record<string, unknown>;
+    expect(body).not.toHaveProperty('text');
+    expect(JSON.stringify(body)).not.toContain(TEXT);
+    await vi.waitFor(() => expect(field(target).value).toBe(TEXT));
+  });
+
+  it('takes_its_own_draft_echo_before_the_post_reply_without_a_second_write', async () => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    chat.inlineLive = liveOffer();
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+
+    let reply: ((value: unknown) => void) | undefined;
+    mocks.insert.mockReturnValue(new Promise((resolve) => { reply = resolve; }));
+    accept(target).click();
+    flushSync();
+
+    // Эхо своего устройства приходит раньше ответа POST: текст встаёт один раз.
+    chat.snapshot({ text: TEXT, attachment_ids: [], revision: 1, device_id: 'device-1' });
+    flushSync();
+    await vi.waitFor(() => expect(field(target).value).toBe(TEXT));
+
+    reply?.({
+      data: {
+        draft_revision: 1,
+        draft_updated_at: null,
+        binding: 'a'.repeat(64),
+        source: liveOffer().source
+      }
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(field(target).value).toBe(TEXT);
+    expect(mocks.insert).toHaveBeenCalledOnce();
+  });
+
+  it('keeps_local_typing_during_the_pending_insert_and_moves_only_the_baseline', async () => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    chat.inlineLive = liveOffer();
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+
+    let reply: ((value: unknown) => void) | undefined;
+    mocks.insert.mockReturnValue(new Promise((resolve) => { reply = resolve; }));
+    accept(target).click();
+    flushSync();
+    type(target, 'своя правка');
+
+    reply?.({
+      data: {
+        draft_revision: 1,
+        draft_updated_at: null,
+        binding: 'a'.repeat(64),
+        source: liveOffer().source
+      }
+    });
+    await vi.waitFor(() => expect(field(target).value).toBe('своя правка'));
+    expect(mocks.drafts.set).toHaveBeenLastCalledWith(
+      'conv-1',
+      expect.objectContaining({ text: 'своя правка', baseRevision: 1, unsynced: true })
+    );
+    expect(mocks.insert).toHaveBeenCalledOnce();
+  });
+
+  it('hides_a_stale_offer_on_a_foreign_draft_change_and_never_retries_the_post', async () => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    chat.inlineLive = liveOffer();
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+    chat.snapshot({ text: 'с другого устройства', attachment_ids: [], revision: 1, device_id: 'device-2' });
+    chat.dismissInlineLive();
+    flushSync();
+    expect(target.querySelector('[data-next-offer]')).toBeNull();
+    expect(mocks.insert).not.toHaveBeenCalled();
+  });
+});

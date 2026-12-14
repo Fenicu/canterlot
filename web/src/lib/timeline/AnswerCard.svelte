@@ -25,6 +25,7 @@
   import { cardFold, cardLabel, cardNoise, cardYieldsToRequest } from '#lib/timeline/cards/registry.js';
   import TextBlock from '#lib/timeline/TextBlock.svelte';
   import DilAnswer from '#lib/timeline/DilAnswer.svelte';
+  import type { InlineProjection } from '#lib/composer/inlineSuggestion.js';
   import IconButton from '#lib/ui/IconButton.svelte';
   import { timeTip } from '#lib/ui/time-tip.js';
   import type { ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
@@ -50,7 +51,9 @@
     leaseWait = null,
     bookmarks = null,
     markable = true,
-    dilEnabled = false
+    dilEnabled = false,
+    suggestions = null,
+    liveSuggestionBlock = null
   }: {
     cardKey: string;
     laneRoot?: string;
@@ -79,6 +82,10 @@
     markable?: boolean;
     /** Карточкам DIL разрешена только основная лента нормального чата; ставит Timeline, ветка запрещает сама. */
     dilEnabled?: boolean;
+    /** Проверенные исторические подсказки по блоку. */
+    suggestions?: ReadonlyMap<string, InlineProjection> | null;
+    /** Блок, у которого композер уже показывает ту же фразу: подпись не дублируется. */
+    liveSuggestionBlock?: string | null;
   } = $props();
   const today = $derived(ticker.day);
 
@@ -162,7 +169,12 @@
       <ReasoningBlock {block} {folds} {now} />
     {:else}
       {#if block.state === 'incomplete'}<p class="incomplete">Неполный ответ</p>{/if}
-      <DilAnswer {block} contextOk={dilEnabled && !laneRoot} />
+      <DilAnswer
+        {block}
+        contextOk={dilEnabled && !laneRoot}
+        suggestion={suggestions?.get(block.id) ?? null}
+        hideSuggestion={liveSuggestionBlock === block.id}
+      />
       {#if block.state === 'incomplete' && block.incompleteReason}<p class="incomplete">{blockEndLabel(block.incompleteReason)}</p>{/if}
     {/if}
   {/if}

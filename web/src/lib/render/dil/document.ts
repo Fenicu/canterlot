@@ -291,6 +291,46 @@ function buildDocument(source: string, final: boolean): { document: DilDocument;
   };
 }
 
+// Отдельный экземпляр для проверки абзаца: общий `sharedMarkdown` умеет только рендер.
+const paragraphMarkdown = createMarkdownIt();
+
+/**
+ * Строка `line` (с нуля) — отдельный абзац верхнего уровня, а не цитата, список,
+ * код и не содержимое карточки DIL. Проверка нужна подсказке следующего сообщения:
+ * служебная строка не должна прятаться в разметке, которую лента толкует иначе.
+ */
+export function standaloneTopLevelParagraph(source: string, line: number): boolean {
+  if (!Number.isInteger(line) || line < 0) return false;
+  let start = 0;
+  for (let index = 0; index < line; index += 1) {
+    const next = source.indexOf('\n', start);
+    if (next < 0) return false;
+    start = next + 1;
+  }
+  const breakAt = source.indexOf('\n', start);
+  const end = breakAt < 0 ? source.length : breakAt;
+  // Карточка DIL забирает строки до пустой: маркер внутри неё — не обычный абзац.
+  if (hasDilCandidate(source)) {
+    const { document, hasDil } = buildDocument(source, true);
+    if (hasDil) {
+      const part = document.parts.find((item) => start >= item.start && end <= item.end);
+      if (!part || part.kind !== 'markdown') return false;
+    }
+  }
+  // Настоящий разбор Markdown: абзац ровно на этой строке и последним блоком.
+  const tokens = paragraphMarkdown.parse(source, {});
+  const open = tokens.findIndex(
+    (token) => token.type === 'paragraph_open' && token.level === 0 && token.map?.[0] === line && token.map?.[1] === line + 1
+  );
+  if (open < 0) return false;
+  const inline = tokens[open + 1];
+  const close = tokens[open + 2];
+  if (inline?.type !== 'inline' || close?.type !== 'paragraph_close') return false;
+  if (inline.content !== source.slice(start, end)) return false;
+  // После закрытия абзаца не остаётся ни одного блочного токена.
+  return !tokens.slice(open + 3).some((token) => !['inline', 'text'].includes(token.type));
+}
+
 /**
  * Разбирает ответ в устойчивые участки. Обычный Markdown без DIL получает
  * ровно один участок, а `tryDilDocument` на нём возвращает null.

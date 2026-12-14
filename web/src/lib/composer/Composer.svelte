@@ -2,7 +2,7 @@
   import { onMount, tick, untrack } from 'svelte';
   import { canSendNow } from '#lib/api/gate.js';
   import { loadConfig } from '#lib/api/config.js';
-  import { getAttachment, getConversationDraft, putConversationDraft } from '#lib/api/client.js';
+  import { getAttachment, getConversationDraft, insertInlineSuggestion, putConversationDraft } from '#lib/api/client.js';
   import { ApiError } from '#lib/api/http.js';
   import { DraftConflict, type DraftRecord } from '#lib/drafts/sync.js';
   import { clock } from '#lib/clock.js';
@@ -31,11 +31,12 @@
   import { decideEnter, isTouchPrimary, turnIsLive } from '#lib/composer/sendRules.js';
   import { steerSupported } from '#lib/timeline/QueueActions.js';
   import { acceptsWithTab, visibleSuggestion } from '#lib/composer/suggestion.js';
+  import { insertBody, isInlineHarness, validateInserted } from '#lib/composer/inlineSuggestion.js';
   import { getRuntime } from '#lib/app/runtime.js';
   import { dilSession } from '#lib/timeline/dilContext.js';
   import { dilChatContext, type DilChatDetail } from '#lib/timeline/dilGate.js';
   import { sessionUploads } from '#lib/screens/chat/open.js';
-  import type { ChatStore } from '#lib/stores/chat.svelte.js';
+  import type { ChatStore, InlineLive } from '#lib/stores/chat.svelte.js';
   import SlashPicker from '#lib/composer/SlashPicker.svelte';
   import { filterSlashCatalog, insertSlash, slashQuery, type SlashItem } from '#lib/composer/slash.js';
   import Icon from '#lib/ui/Icon.svelte';
@@ -183,6 +184,7 @@
   const projectKey = $derived((chat.detail?.workdir as string | undefined) ?? '');
 
   function pickSnippet(body: string): void {
+    dismissUserLive();
     const start = node?.selectionStart ?? model.text.length;
     const end = node?.selectionEnd ?? model.text.length;
     const result = insertSnippet(model.text, body, start, end);
@@ -219,6 +221,7 @@
   const reasonId = $props.id();
   const laterId = `${reasonId}-later`;
   const suggestionId = `${reasonId}-suggestion`;
+  const offerId = `${reasonId}-next-offer`;
   const slashId = `${reasonId}-slash`;
 
   const uploadsPending = $derived.by(() => {
@@ -252,6 +255,26 @@
     if (model.errorMessage) return model.errorMessage;
     const gate = model.gate;
     return gate.ok || gate.reason === EMPTY_DRAFT_REASON ? '' : gate.reason;
+  });
+  /**
+   * Живое предложение следующего сообщения. Оно есть только у текущего хода,
+   * в пустом синхронизированном поле без вложений, диктовки и IME; черновик всегда важнее.
+   */
+  const liveOffer = $derived.by<InlineLive | null>(() => {
+    const live = chat.inlineLive;
+    if (!live) return null;
+    const projection = chat.inlineProjections.get(live.blockId);
+    if (!projection || projection.rev !== live.blockRevision || projection.text !== live.text) return null;
+    const harness = (chat.detail?.harness as { id?: string } | undefined)?.id;
+    if (!isInlineHarness(harness)) return null;
+    if (model.text !== '' || composing || dictation || dictationView || editorFile) return null;
+    if (hasAttachments || uploadsPending) return null;
+    if (model.sending) return null;
+    if (!chat.inlineEligible) return null;
+    const revision = model.draftRevision;
+    if (revision === null || revision !== live.insert.empty_revision) return null;
+    if (!model.draftIdle) return null;
+    return live;
   });
   // Ход идёт: отправка ставит сообщение в очередь, а рядом появляется «Влить в ход».
   const turnLive = $derived(turnIsLive(chat.activity, chat.queue.run_slot));
@@ -294,6 +317,14 @@
   // текст остаётся в описании для экранных читалок и у «Подставить».
   let fieldVersion = $state(0);
   let shownSuggestion = $state<string | null>(null);
+  /** Живая подсказка Pi, Codex или OpenCode: та же фраза, что уйдёт в черновик по явному действию. */
+  let acceptingOffer = $state(false);
+  let offerNotice = $state('');
+  let pendingOffer = $state<{
+    offer: InlineLive;
+    generation: number;
+    settled: boolean;
+  } | null>(null);
   // Покой возможен только в телефонной раскладке (`pane.mode`), не по одному сенсорному указателю:
   // большой сенсорный стол остаётся развёрнутым, как раньше. Тот же textarea и модель не перемонтируются —
   // компактность меняет только атрибут секции, а видимость строк переключает CSS.
@@ -306,7 +337,7 @@
       composing,
       dictating: !!dictationView || !!dictation,
       hasAttachments,
-      suggestion: !!suggestion,
+      suggestion: !!suggestion || !!liveOffer,
       slashOpen,
       snippetsOpen,
       laterOpen: later,
@@ -333,6 +364,29 @@
     const el = node;
     const text = suggestion;
     shownSuggestion = text && el ? capToField(el, text) : text;
+  });
+
+  // Композер сам сообщает ленте, что показывает фразу: историческая подпись тогда
+  // не дублирует её рядом. Снимается вместе с предложением и при уходе экрана.
+  $effect(() => {
+    const id = liveOffer?.blockId ?? null;
+    chat.inlineOfferBlock = id;
+    return () => {
+      if (chat.inlineOfferBlock === id) chat.inlineOfferBlock = null;
+    };
+  });
+
+  // Эхо собственной подстановки может прийти раньше ответа POST: тогда успех
+  // фиксируется по обычному событию черновика, без второго POST и без потери ввода.
+  $effect(() => {
+    const record = chat.draft;
+    void chat.draftSerial;
+    const pending = pendingOffer;
+    if (!pending || pending.settled || !record) return;
+    if (record.revision <= pending.offer.insert.empty_revision) return;
+    if (record.text !== pending.offer.text) return;
+    if ((record.attachment_ids ?? []).length > 0) return;
+    finishAccepted(pending.offer, record.revision, pending.generation);
   });
 
   // Приглашение покоя на узком окне обрезается только с многоточием на границе знака:
@@ -527,6 +581,7 @@
   });
 
   function acceptSuggestion() {
+    dismissUserLive();
     const text = suggestion;
     if (!text) return;
     model.text = text;
@@ -538,7 +593,90 @@
     model.typed();
   }
 
+  /** Любое действие владельца в поле снимает живое предложение этого хода без возврата. */
+  function dismissUserLive(): void {
+    offerNotice = '';
+    chat.dismissInlineLive?.();
+  }
+
+  /** Успех POST или его WS-эха: база черновика сдвигается, новые правки не затираются. */
+  function finishAccepted(offer: InlineLive, revision: number, generation: number): void {
+    const pending = pendingOffer;
+    if (!pending || pending.settled || pending.offer.insert.binding !== offer.insert.binding) return;
+    pendingOffer = { ...pending, settled: true };
+    const applied = model.dilGeneration === generation && model.text === '';
+    model.adoptInserted(offer.text, revision, applied);
+    chat.noteInsertFinished();
+    chat.dismissInlineLive();
+    acceptingOffer = false;
+    pendingOffer = null;
+  }
+
+  /**
+   * Явная подстановка: один POST на одно предложение, без повторов. При
+   * неопределённом исходе читаем свежий черновик; текст в POST не уходит.
+   */
+  async function acceptLiveOffer(): Promise<void> {
+    const offer = liveOffer ?? pendingOffer?.offer ?? null;
+    if (!offer || acceptingOffer) return;
+    const generation = model.dilGeneration;
+    acceptingOffer = true;
+    offerNotice = '';
+    pendingOffer = { offer, generation, settled: false };
+    chat.noteInsertStarted();
+    const key = crypto.randomUUID();
+    const body = insertBody(offer.insert, runtime.deviceId);
+    try {
+      const response = await insertInlineSuggestion(chat.id, body, key);
+      if (!pendingOffer || pendingOffer.settled) return;
+      const revision = validateInserted(body, response.data);
+      if (revision === null) throw new Error("invalid_insert_reply");
+      finishAccepted(offer, revision, generation);
+    } catch (err) {
+      await failAccept(offer, generation, err);
+    }
+  }
+
+  async function failAccept(offer: InlineLive, generation: number, err: unknown): Promise<void> {
+    const pending = pendingOffer;
+    if (!pending || pending.settled) {
+      acceptingOffer = false;
+      chat.noteInsertFinished();
+      pendingOffer = null;
+      return;
+    }
+    pendingOffer = { ...pending, settled: true };
+    acceptingOffer = false;
+    chat.noteInsertFinished();
+    chat.dismissInlineLive();
+    let reconciled = false;
+    try {
+      const fresh = (await getConversationDraft(chat.id)).data;
+      const hit =
+        fresh.revision > offer.insert.empty_revision &&
+        fresh.text === offer.text &&
+        (fresh.attachment_ids ?? []).length === 0;
+      if (hit) {
+        const applied = model.dilGeneration === generation && model.text === '';
+        model.adoptInserted(offer.text, fresh.revision, applied);
+        reconciled = true;
+      } else {
+        model.snapshotDraft(fresh);
+      }
+    } catch {
+      // Без связи локальный черновик остаётся как есть; повтор запускает только владелец.
+    }
+    pendingOffer = null;
+    if (!reconciled) {
+      offerNotice =
+        err instanceof ApiError && err.status === 409
+          ? 'Предложение устарело: черновик уже изменился'
+          : 'Не удалось подставить подсказку: проверьте черновик';
+    }
+  }
+
   function pickSlash(item: SlashItem) {
+    dismissUserLive();
     const text = insertSlash(item.name);
     model.text = text;
     if (node) {
@@ -581,6 +719,11 @@
     if (suggestion && !touch && acceptsWithTab(event)) {
       event.preventDefault();
       acceptSuggestion();
+      return;
+    }
+    if (liveOffer && !acceptingOffer && !touch && acceptsWithTab(event)) {
+      event.preventDefault();
+      void acceptLiveOffer();
       return;
     }
     const decision = decideEnter({
@@ -646,12 +789,16 @@
       return;
     }
     if (sideCommand()) return;
-    if (model.gate.ok && !model.sending) launch(event.currentTarget as HTMLElement | null);
+    if (model.gate.ok && !model.sending) {
+      dismissUserLive();
+      launch(event.currentTarget as HTMLElement | null);
+    }
     void model.send();
   }
 
   function startDictation() {
     if (!canDictate || dictation) return;
+    dismissUserLive();
     const start = node?.selectionStart ?? model.text.length;
     const end = node?.selectionEnd ?? model.text.length;
     dictationAnchor = { text: model.text, start, end };
@@ -674,6 +821,7 @@
 
   // Вставка ровно одна: её решает сессия, а черновик сохраняется обычным путём поля ввода.
   async function insertDictation(text: string, notice: string) {
+    dismissUserLive();
     const anchor = dictationAnchor ?? { text: model.text, start: model.text.length, end: model.text.length };
     const result = insertDictated(model.text, anchor, text);
     dictationAnchor = null;
@@ -697,18 +845,25 @@
   }
 
   function picked() {
-    if (file?.files?.length) model.attach(file.files);
+    if (file?.files?.length) {
+      dismissUserLive();
+      model.attach(file.files);
+    }
     if (file) file.value = '';
   }
 
   function pasted(event: ClipboardEvent) {
     const files = filesFromPayload(event.clipboardData);
-    if (files.length) model.attach(files);
+    if (files.length) {
+      dismissUserLive();
+      model.attach(files);
+    }
   }
 
   function dragEnter(event: DragEvent) {
     if (!hasFileDrag(event.dataTransfer)) return;
     event.preventDefault();
+    dismissUserLive();
     dropDepth += 1;
     receiving = true;
   }
@@ -849,6 +1004,7 @@
     receiving = false;
     if (!files.length) return;
     event.preventDefault();
+    dismissUserLive();
     model.attach(files);
   }
 </script>
@@ -871,6 +1027,28 @@
   {:else}
     <p class="sr-only" id={reasonId}>{model.gate.ok ? '' : EMPTY_DRAFT_REASON}</p>
   {/if}
+  {#if liveOffer}
+    <section
+      class="next-offer"
+      id={offerId}
+      data-next-offer
+      role="group"
+      aria-label="Подсказка следующего сообщения"
+      aria-busy={acceptingOffer}
+    >
+      <p class="next-offer-caption">Следующее сообщение</p>
+      <p class="next-offer-text" data-next-offer-text>{liveOffer.text}</p>
+      <button
+        type="button"
+        class="next-offer-accept"
+        data-next-suggestion-accept
+        aria-busy={acceptingOffer}
+        onmousedown={(event) => event.preventDefault()}
+        onclick={() => void acceptLiveOffer()}
+      >{acceptingOffer ? 'Подставляю…' : 'Подставить'}</button>
+    </section>
+  {/if}
+  {#if offerNotice}<p class="next-offer-notice" role="status">{offerNotice}</p>{/if}
   <!-- Капсула не интерактивна: обработчики только не дают ей сложиться под нажатием до клика кнопки. -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
@@ -896,18 +1074,18 @@
         bind:this={node}
         bind:value={model.text}
         use:keepCaret
-        oninput={() => model.typed()}
+        oninput={() => { dismissUserLive(); model.typed(); }}
         onfocus={() => warmDictationIfAvailable()}
         onblur={() => void model.flushDraft()}
         rows="1"
         enterkeyhint="enter"
         placeholder={shownPlaceholder}
         aria-label="Сообщение"
-        aria-describedby={suggestion ? `${reasonId} ${suggestionId}` : reasonId}
+        aria-describedby={suggestion ? `${reasonId} ${suggestionId}` : liveOffer ? `${reasonId} ${offerId}` : reasonId}
         aria-autocomplete={slashOpen ? 'list' : undefined}
         aria-controls={slashOpen ? slashId : undefined}
         aria-activedescendant={slashOpen && slashActive >= 0 ? `${slashId}-${slashActive}` : undefined}
-        oncompositionstart={() => (composing = true)}
+        oncompositionstart={() => { dismissUserLive(); composing = true; }}
         oncompositionend={() => (composing = false)}
         onkeydown={onKey}
         onpaste={pasted}
@@ -923,7 +1101,7 @@
       {#if goalSupported}
         <button type="button" class="goal" class:off={!model.text.trim() || model.sending}
           aria-label="Отправить как цель" title="Отправить как цель"
-          onclick={() => void model.sendAsGoal()}><Icon name="rocket" /></button>
+          onclick={() => { dismissUserLive(); void model.sendAsGoal(); }}><Icon name="rocket" /></button>
       {/if}
       {#if suggestion}
         <p class="sr-only" id={suggestionId}>Подсказка: {suggestion}. {touch ? 'Кнопка «Подставить» вставит её в поле' : 'Tab вставит её в поле'}</p>
@@ -957,7 +1135,7 @@
           title="Влить в ход"
           use:markSend
           onmousedown={(event) => event.preventDefault()}
-          onclick={() => void model.sendSteer()}
+          onclick={() => { dismissUserLive(); void model.sendSteer(); }}
         >
           <Icon name="down" />
         </button>
@@ -985,7 +1163,7 @@
       {/if}
   </div>
   {#if dictationNotice}<p class="notice" role="status" data-dictation-notice>{dictationNotice}</p>{/if}
-  {#if !touch && !dictationView}<p class="hint">{suggestion ? 'Tab: подставить подсказку · ' : ''}Enter: отправить · Shift+Enter: новая строка · Ctrl+Shift+Enter: отправить позже</p>{/if}
+  {#if !touch && !dictationView}<p class="hint">{suggestion || liveOffer ? 'Tab: подставить подсказку · ' : ''}Enter: отправить · Shift+Enter: новая строка · Ctrl+Shift+Enter: отправить позже</p>{/if}
   {#if SnippetsSheet}
     <SnippetsSheet
       open={snippetsOpen}
@@ -1112,6 +1290,39 @@
   }
   .steer :global(svg) { width: var(--icon-small); height: var(--icon-small); }
   .accept { grid-area: clock; min-height: var(--target); padding-inline: var(--s5); border: var(--s0); border-radius: var(--radius-round); background: var(--raised); color: var(--text); font-size: var(--fs-meta); }
+  /* Живое предложение: целая фраза обычным текстом, без обрезки и скрытого хвоста. */
+  .next-offer {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+    padding: var(--s3) var(--s4);
+    border: var(--hairline) solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    min-width: 0;
+  }
+  .next-offer-caption { margin: 0; color: var(--muted); font-size: var(--fs-sm); }
+  .next-offer-text {
+    margin: 0;
+    color: var(--text);
+    font-size: var(--fs-body);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .next-offer-accept {
+    align-self: flex-start;
+    min-height: var(--target);
+    min-width: var(--target);
+    padding-inline: var(--s6);
+    border: var(--s0);
+    border-radius: var(--radius-round);
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-size: var(--fs-meta);
+  }
+  .next-offer-accept[aria-busy='true'] { background: var(--raised); color: var(--muted); }
+  .next-offer-accept:focus-visible { outline: var(--focus-width) solid var(--accent); outline-offset: var(--s1); }
+  .next-offer-notice { margin: 0; padding-inline: var(--s5); color: var(--muted); font-size: var(--fs-sm); }
   .off { background: var(--raised); color: var(--muted); }
   .reason, .hint, .notice { margin: 0; padding-inline: var(--s5); color: var(--muted); font-size: var(--fs-sm); }
   .reason { color: var(--danger); }

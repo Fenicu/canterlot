@@ -12,19 +12,32 @@
   import { theme } from '#lib/theme.js';
   import { isMainAgent } from '#lib/timeline/present.js';
   import type { BlockModel } from '#lib/stores/blocks.js';
+  import type { InlineProjection } from '#lib/composer/inlineSuggestion.js';
   import TextBlock from '#lib/timeline/TextBlock.svelte';
 
   let {
     block,
-    contextOk = false
+    contextOk = false,
+    suggestion = null,
+    hideSuggestion = false
   }: {
     block: BlockModel;
     /** Контекст ставит Timeline: только основная лента нормального чата, без ветки, подачи и боковой копии. */
     contextOk?: boolean;
+    /** Проверенная историческая фраза закрытого ответа: показывается отдельной подписью. */
+    suggestion?: InlineProjection | null;
+    /** Композер уже показывает эту фразу у поля: историческая подпись не дублируется. */
+    hideSuggestion?: boolean;
   } = $props();
 
   // Сеанс ставит экран открытого чата; поток и чужие экраны его не получают и остаются предпросмотром.
   const session = dilSession();
+  // Служебная строка снята только после проверки ответа хаба и настоящего разбора;
+  // ревизия блока сверяется ещё раз, чтобы старый ответ не описывал новый текст.
+  const shownSuggestion = $derived(
+    suggestion && block.state === 'final' && suggestion.rev === block.rev ? suggestion : null
+  );
+  const text = $derived(shownSuggestion ? shownSuggestion.display : block.text);
 
   /** Разбор потока не чаще этого интервала: дельты объединяются, а не разбираются по одной. */
   const STREAM_PARSE_MS = 200;
@@ -56,13 +69,13 @@
 
   // Первый разбор — синхронно при появлении: уже готовый ответ не мигает обычным Markdown.
   let doc = $state<DilDocument | null>(
-    untrack(() => (eligibleNow() ? tryDilDocument(block.text, block.state === 'final') : null))
+    untrack(() => (eligibleNow() ? tryDilDocument(text, block.state === 'final') : null))
   );
   let lastParseAt = Date.now();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
   // Просмотренный кандидатами хвост потока: обычная проза проверяется только по новому суффиксу.
-  let prevText = untrack(() => block.text);
+  let prevText = untrack(() => text);
   let scannedUpTo = prevText.length;
 
   function cancelTimer(): void {
@@ -74,7 +87,7 @@
 
   $effect(() => {
     const ok = eligibleNow();
-    const text = block.text;
+    const currentText = text;
     const state = block.state;
     void block.rev;
     if (!ok) {
@@ -88,7 +101,7 @@
     if (state === 'final') {
       // Канонический снимок разбирается сразу — даже той же длины, что промежуточный.
       cancelTimer();
-      const parsed = tryDilDocument(text, true);
+      const parsed = tryDilDocument(currentText, true);
       doc = parsed;
       // Финал: удержанное состояние сверяется с текущим разбором блока сразу —
       // исчезнувшие и переехавшие карточки своих правок и предпросмотров не сохраняют.
@@ -103,8 +116,8 @@
         untrack(() => session.reconcileBlock(block.id, current));
       }
       lastParseAt = Date.now();
-      prevText = text;
-      scannedUpTo = text.length;
+      prevText = currentText;
+      scannedUpTo = currentText.length;
       return;
     }
     // Поток после финала: прежнее согласие и правки отзываются в момент перехода,
@@ -112,11 +125,11 @@
     if (session) untrack(() => session.revokeBlock(block.id));
     // Поток: кандидата ищем только в новом суффиксе (с заходом на границу дельт),
     // обычного текста разбора не навязываем вовсе.
-    const appended = text.startsWith(prevText);
+    const appended = currentText.startsWith(prevText);
     const from = appended ? Math.max(0, scannedUpTo - 8) : 0;
-    const found = hasDilCandidate(text.slice(from));
-    prevText = text;
-    scannedUpTo = text.length;
+    const found = hasDilCandidate(currentText.slice(from));
+    prevText = currentText;
+    scannedUpTo = currentText.length;
     if (!appended && !found) {
       // Замена снимка убрала кандидата: прежний документ больше не описывает текст.
       cancelTimer();
@@ -127,7 +140,7 @@
       // Первая встреча кандидата: разбираем сейчас, иначе TextBlock успеет показать сырые теги;
       // дальнейшие обновления идут укрупнённо ниже.
       cancelTimer();
-      doc = tryDilDocument(text, false);
+      doc = tryDilDocument(currentText, false);
       lastParseAt = Date.now();
       return;
     }
@@ -140,7 +153,7 @@
       untrack(() => {
         // Отложенный разбор сверяется с текущим снимком: устаревший не публикуется.
         if (!eligibleNow() || block.state !== 'streaming') return;
-        const current = block.text;
+        const current = text;
         doc = tryDilDocument(current, false);
         lastParseAt = Date.now();
         prevText = current;
@@ -175,7 +188,7 @@
 </script>
 
 {#if !eligible || !doc}
-  <TextBlock {block} />
+  <TextBlock {block} text={text} />
 {:else}
   <div
     class="text prose dil-answer"
@@ -220,6 +233,13 @@
   </div>
 {/if}
 
+{#if shownSuggestion && !hideSuggestion}
+  <aside class="next-suggestion" data-next-suggestion aria-label="Подсказка следующего сообщения">
+    <p class="next-suggestion-caption">Следующее сообщение</p>
+    <p class="next-suggestion-text" data-next-suggestion-text>{shownSuggestion.text}</p>
+  </aside>
+{/if}
+
 <style>
   .dil-answer { min-width: 0; }
   /* Растяжение по умолчанию: карточка-figure уже решает свою ширину, а от flex-start она сжималась в минимальную. */
@@ -260,5 +280,27 @@
     height: var(--s3);
     border-radius: var(--radius-round);
     background: var(--muted);
+  }
+  /* Отделённая фраза — обычный неактивный текст: не ссылка, не разметка, не кнопка. */
+  .next-suggestion {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s1);
+    margin-top: var(--s4);
+    padding: var(--s3) var(--s4);
+    border-left: var(--hairline) solid var(--line);
+    min-width: 0;
+  }
+  .next-suggestion-caption {
+    margin: 0;
+    color: var(--muted);
+    font-size: var(--fs-sm);
+  }
+  .next-suggestion-text {
+    margin: 0;
+    color: var(--secondary);
+    font-size: var(--fs-body);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 </style>

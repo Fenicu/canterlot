@@ -4,6 +4,7 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { onDestroy, onMount, untrack } from 'svelte';
+	import { clock } from '#lib/clock.js';
 	import { browserRuntime } from '#lib/app/browser.js';
 	import { getRuntime, type Runtime } from '#lib/app/runtime.js';
 	import { loadConfig } from '#lib/api/config.js';
@@ -101,7 +102,39 @@
 	setDilSession(dilChatSession);
 	onDestroy(() => {
 		dilChatSession.clear();
+		chat.markInlineVisible(false);
+		chat.markDisconnected();
 		window.clearTimeout(dockPressTimer);
+	});
+	// Живое предложение подсказки существует, только пока экран действительно виден:
+	// скрытая вкладка и уход из чата не должны показывать его позже.
+	let screenVisible = $state(false);
+	onMount(() => {
+		screenVisible = document.visibilityState === 'visible';
+		const onVisibility = () => {
+			screenVisible = document.visibilityState === 'visible';
+		};
+		document.addEventListener('visibilitychange', onVisibility);
+		return () => document.removeEventListener('visibilitychange', onVisibility);
+	});
+	$effect(() => {
+		chat.markInlineVisible(screenVisible);
+	});
+	$effect(() => {
+		const phase = runtime?.connection.status.phase;
+		if (phase === 'live') chat.markConnected(clock.serverNow());
+		else if (phase && phase !== 'connecting') chat.markDisconnected();
+	});
+	// Историческая проекция появляется у закрытого блока и после догрузки тела:
+	// чтение состояния будит эффект, но текст идёт в проверку только у финала.
+	$effect(() => {
+		for (const entry of chat.timeline.entries) {
+			if (entry.kind !== 'block') continue;
+			if (entry.block.state !== 'final') continue;
+			void entry.block.rev;
+			void entry.block.text;
+		}
+		chat.scanInlineProjections();
 	});
 	const turn = $derived(turnIsLive(chat.activity, chat.queue.run_slot));
 	let armReset = false;
