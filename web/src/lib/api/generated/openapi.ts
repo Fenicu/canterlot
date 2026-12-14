@@ -12904,7 +12904,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Имена навыков проекта живого чата Codex только для просмотра: статус ready, busy или unavailable */
+            /** @description Имена навыков проекта живого чата только для просмотра: статус ready, busy или unavailable */
             200: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */
