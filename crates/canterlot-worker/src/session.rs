@@ -414,8 +414,6 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_MEMORY_SCOPE_V1,
     CAPABILITY_MCP_SERVERS_V1,
     CAPABILITY_MCP_CONFIG_V1,
-    CAPABILITY_SESSION_CATALOG_CODEX_V1,
-    CAPABILITY_SESSION_CATALOG_PI_V1,
     CAPABILITY_OPENCODE_CATALOG_V1,
     CAPABILITY_OPENCODE_LOGIN_V1,
     CAPABILITY_JOBS_INPLACE_V1,
@@ -434,32 +432,31 @@ pub const CAPABILITY_JOURNAL_SEAL_V1: &str = "journal_seal_v1";
 /// игнорируется целиком, поэтому истории его бесед не объявляются. Вход OpenCode — только
 /// на версии CLI, которую проверили T0: на другой API входа не обещан.
 pub fn advertised_capabilities(config: &WorkerConfig, opencode_login: bool) -> Vec<String> {
-    advertised_capabilities_with(config, opencode_login, ReleaseGates::RELEASE)
-}
-
-/// Возможности с явным выпускным набором: выпуск выключает отложенный каталог
-/// навыков и на рукопожатии, и в согласовании запросов.
-fn advertised_capabilities_with(
-    config: &WorkerConfig,
-    opencode_login: bool,
-    release: ReleaseGates,
-) -> Vec<String> {
     OPTIONAL_CAPABILITIES
         .iter()
         .filter(|cap| **cap != "claude_histories_v1" || config.claude_code.is_some())
         .filter(|cap| **cap != CAPABILITY_RUNNERS_V1 || !config.runners.ssh.is_empty())
         .filter(|cap| **cap != CAPABILITY_OPENCODE_LOGIN_V1 || opencode_login)
-        // Каталог навыков Codex/Pi отложен: в выпуске он не объявляется вовсе,
-        // а тестовый набор включает его только при настроенном харнессе.
-        .filter(|cap| {
-            release.project_skills_catalog()
-                || (**cap != CAPABILITY_SESSION_CATALOG_CODEX_V1
-                    && **cap != CAPABILITY_SESSION_CATALOG_PI_V1)
-        })
-        .filter(|cap| **cap != CAPABILITY_SESSION_CATALOG_CODEX_V1 || config.codex.is_some())
-        .filter(|cap| **cap != CAPABILITY_SESSION_CATALOG_PI_V1 || config.pi.is_some())
         .map(|cap| (*cap).to_owned())
         .collect()
+}
+
+/// Возможности с явным выпускным набором: выпуск выключает отложенный каталог
+/// навыков и на рукопожатии, и в согласовании запросов. Тестовый шов добавляет
+/// каталоги только при включённом рубильнике и настроенном харнессе.
+fn advertised_capabilities_with(
+    config: &WorkerConfig,
+    opencode_login: bool,
+    release: ReleaseGates,
+) -> Vec<String> {
+    let mut capabilities = advertised_capabilities(config, opencode_login);
+    if release.project_skills_catalog() && config.codex.is_some() {
+        capabilities.push(CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned());
+    }
+    if release.project_skills_catalog() && config.pi.is_some() {
+        capabilities.push(CAPABILITY_SESSION_CATALOG_PI_V1.to_owned());
+    }
+    capabilities
 }
 
 /// Нативный форк родной сессии для «Ветки отсюда». Как и в контракте хаба, возможность
