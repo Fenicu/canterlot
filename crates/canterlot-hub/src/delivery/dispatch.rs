@@ -36,6 +36,8 @@ pub enum BlockReason {
     InputTooLarge {
         input_id: Uuid,
     },
+    /// Защищённая копия: обычная выдача запрещена, включая приставку родителя.
+    GuardedCopy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +107,11 @@ pub async fn dispatch_next(
             .bind(conversation_id)
             .fetch_one(&mut *conn)
             .await?;
+    // Защита проверяется первой под очередью: дальше выдача правит настройки,
+    // собирает приставку родителя и заметки — всё это защищённой копии не нужно.
+    if crate::guarded_copy::is_guarded_in_tx(&mut *conn, conversation_id).await? {
+        return Ok(DispatchOutcome::Blocked(vec![BlockReason::GuardedCopy]));
+    }
     let slot = queue.slot()?;
     let live = executions::live(&mut *conn, conversation_id).await?;
     // Повторная проверка ожидающих настроек идёт раньше решения об освобождении: модель,

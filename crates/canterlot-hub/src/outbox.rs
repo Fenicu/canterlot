@@ -969,6 +969,40 @@ async fn claim_for_send_inner(
                 .execute(&mut *conn)
                 .await?;
             }
+            // Защищённая копия: ни одна старая команда не уходит воркеру и не
+            // переписывается в текстовый путь. Проверка стоит раньше перепроверки
+            // старта, которая иначе переписала бы рецепт. Команды остановки, отзыва
+            // и уборки пропускаются: они работу не начинают, а только прекращают её
+            // или убирают файлы при удалении разговора.
+            let protective = matches!(
+                kind.as_str(),
+                "interrupt"
+                    | "stop_execution"
+                    | "withdraw_input"
+                    | "cancel_input"
+                    | "resolve_owner_lost"
+                    | "forget_conversation"
+                    | "remove_worktree"
+            );
+            if !protective {
+                let target = match conversation_id {
+                    Some(id) => Some(id),
+                    None => match execution_id {
+                        Some(id) => {
+                            sqlx::query_scalar("select conversation_id from executions where id=$1")
+                                .bind(id)
+                                .fetch_optional(&mut *conn)
+                                .await?
+                        }
+                        None => None,
+                    },
+                };
+                if let Some(target) = target
+                    && crate::guarded_copy::is_guarded_in_tx(&mut *conn, target).await?
+                {
+                    return Ok(None);
+                }
+            }
             // Перепроверка старта с рецептом форка. Свежий захват ещё не уходил воркеру:
             // его payload можно поправить на месте. Повторный захват мог уже дойти до
             // воркера, и живое исполнение применило именно то, что было в старом payload:

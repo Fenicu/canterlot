@@ -68,6 +68,9 @@ pub enum SideError {
     /// Замок вне порядка не достался: удаление повторяют целиком.
     #[error("side chat is busy")]
     Busy,
+    /// Родитель — защищённая копия: обычная боковая копия от него запрещена.
+    #[error("guarded copy is protected")]
+    GuardedCopy,
     #[error("database error")]
     Db(#[from] sqlx::Error),
 }
@@ -215,6 +218,9 @@ pub async fn create(
             .ok_or(SideError::NotFound)?;
             if parent.try_get::<Option<Uuid>, _>("side_of")?.is_some() {
                 return Err(SideError::ParentIsSide);
+            }
+            if crate::guarded_copy::is_guarded_in_tx(&mut *conn, parent_id).await? {
+                return Err(SideError::GuardedCopy);
             }
             if !capability {
                 return Err(SideError::CapabilityMissing);
@@ -566,6 +572,13 @@ pub async fn compose_preface(
     conn: &mut PgConnection,
     conversation_id: Uuid,
 ) -> Result<Option<String>, sqlx::Error> {
+    // Материал родителя защищённой копии не сочиняется никогда, даже если вызов
+    // обошёл выдачу: префикс такой копии несёт только будущая выдача.
+    if crate::guarded_copy::is_guarded_in_tx(conn, conversation_id).await? {
+        return Err(sqlx::Error::Protocol(
+            "guarded copy has no side preface".into(),
+        ));
+    }
     let row = sqlx::query(
         "select c.side_of, c.side_boundary, p.title,
                 coalesce(d.activity_state,'idle') state, d.activity_evidence evidence

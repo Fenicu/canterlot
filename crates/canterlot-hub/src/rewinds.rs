@@ -969,6 +969,10 @@ async fn create_in_tx(
             .ok_or(RewindError::NotFound)?;
     // Строка разговора сериализует откат с новым запросом секрета.
     lock_row(conn, conversation_id).await?;
+    // Защищённая копия откатом не переписывается: её обычный путь закрыт целиком.
+    if crate::guarded_copy::is_guarded_in_tx(conn, conversation_id).await? {
+        return Err(RewindError::Refused(RewindRefusal::NotStartable));
+    }
     let side = side_chat(conn, owner_id, conversation_id).await?;
     let cut = cut(conn, conversation_id, side, request.input_id)
         .await?

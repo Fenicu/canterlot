@@ -731,6 +731,7 @@ impl From<SubmitError> for ApiError {
             SubmitError::ConversationNotFound => ApiError::new(ErrorCode::NotFound),
             SubmitError::SystemConversation => ApiError::new(ErrorCode::SystemConversation),
             SubmitError::ConversationClosed => ApiError::new(ErrorCode::ConversationClosed),
+            SubmitError::GuardedCopy => ApiError::new(ErrorCode::InvalidState),
             SubmitError::CodexSandboxUnavailable => {
                 ApiError::new(ErrorCode::CodexSandboxUnavailable)
             }
@@ -748,6 +749,7 @@ impl From<ControlError> for ApiError {
             ControlError::CodexSandboxUnavailable => {
                 ApiError::new(ErrorCode::CodexSandboxUnavailable)
             }
+            ControlError::GuardedCopy => ApiError::new(ErrorCode::InvalidState),
             ControlError::Db(error) => error.into(),
         }
     }
@@ -788,6 +790,7 @@ impl From<ExecutionError> for ApiError {
             ExecutionError::ParentRewinding => refusal("side_parent_busy"),
             ExecutionError::ProviderBusy => ApiError::new(ErrorCode::DbUnavailable),
             ExecutionError::BranchUnconfirmed => refusal("unconfirmed_delivery"),
+            ExecutionError::GuardedCopy => ApiError::new(ErrorCode::InvalidState),
             ExecutionError::InvalidTransition { .. } => ApiError::new(ErrorCode::InvalidState),
             ExecutionError::Db(error) => error.into(),
         }

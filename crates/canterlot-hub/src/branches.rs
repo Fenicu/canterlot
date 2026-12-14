@@ -1193,6 +1193,10 @@ async fn flip_start_to_text_in_tx(
     conversation_id: Uuid,
     reason: BranchStartReason,
 ) -> Result<(), sqlx::Error> {
+    // Защищённая копия не становится текстовой задним числом и по отказу форка.
+    if crate::guarded_copy::is_guarded_in_tx(conn, conversation_id).await? {
+        return Ok(());
+    }
     sqlx::query(
         "update conversation_branches
             set start_path='text', start_reason=$2, fork_harness=null,
@@ -1259,6 +1263,11 @@ pub(crate) async fn fallback_to_text_in_tx(
     conversation_id: Uuid,
     correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
+    // Защищённая копия текстовой не становится: ни заметки, ни перезапуска.
+    // Вызывающие стороны пропускают перезапуск при Ok(false), как у удалённого разговора.
+    if crate::guarded_copy::is_guarded_in_tx(conn, conversation_id).await? {
+        return Ok(false);
+    }
     let owner_id: Option<Uuid> =
         sqlx::query_scalar("select owner_id from conversations where id=$1 and trashed_at is null")
             .bind(conversation_id)
@@ -1318,6 +1327,18 @@ pub(crate) async fn mark_fork_consumed_in_tx(
     conn: &mut PgConnection,
     command_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // У защищённой копии рецепта обычного пути нет: помечать нечего.
+    let guarded: bool = sqlx::query_scalar(
+        "select exists(select 1 from guarded_copy_bindings g
+                         join commands c on c.conversation_id=g.child_conversation_id
+                        where c.id=$1)",
+    )
+    .bind(command_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if guarded {
+        return Ok(());
+    }
     sqlx::query(
         "update conversation_branches b set fork_consumed=true
            from inputs i
@@ -1361,6 +1382,10 @@ pub(crate) async fn fail_branch_execution_in_tx(
     restart: bool,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // Защищённая копия не перезапускается текстом после отказа форка.
+    if crate::guarded_copy::is_guarded_in_tx(conn, conversation_id).await? {
+        return Ok(());
+    }
     match crate::executions::set_state_in_tx(
         conn,
         execution_id,
@@ -1417,6 +1442,11 @@ pub(crate) async fn create_in_tx(
     let owner_id = req.owner_id;
     // Владелец раньше строк разговоров: тот же порядок у создания, удаления и архивации.
     conversations::lock_owner(conn, owner_id).await?;
+    // Текстовый путь от защищённой копии не строится: её префикс не уходит
+    // ни в новую ветку, ни в боковую копию обычным путём.
+    if crate::guarded_copy::is_guarded_in_tx(conn, from.conversation_id).await? {
+        return Err(CreateError::Invalid("guarded_copy"));
+    }
     let derived = derive(conn, owner_id, from.conversation_id, from.input_id).await?;
     // Предисловие делает ввод непустым само по себе, поэтому пустоту проверяет ветка.
     if from.text.is_empty() && from.attachment_ids.is_empty() {
