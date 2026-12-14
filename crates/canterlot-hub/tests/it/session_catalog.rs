@@ -38,12 +38,10 @@ enum Mode {
 }
 
 struct Fixture {
-    pool: PgPool,
     client: TestClient,
     anonymous: TestClient,
     registry: Registry,
     owner: Uuid,
-    machine: Uuid,
     conversation: Uuid,
     execution: Uuid,
     mode: Arc<Mutex<Mode>>,
@@ -174,12 +172,10 @@ impl Fixture {
             }
         });
         Self {
-            pool,
             client,
             anonymous,
             registry,
             owner,
-            machine,
             conversation,
             execution,
             mode,
@@ -378,7 +374,7 @@ async fn lost_execution_and_fence_are_unavailable() {
     assert_eq!(fx.get().await["status"], "unavailable");
     assert_eq!(fx.request_count(), 0);
 
-    sqlx::query("update executions set state='running', retired_reason='rewind' where id=$1")
+    sqlx::query("update executions set state='running', retired_reason='rewound' where id=$1")
         .bind(fx.execution)
         .execute(&pool)
         .await
