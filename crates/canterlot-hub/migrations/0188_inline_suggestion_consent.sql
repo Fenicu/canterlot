@@ -9,7 +9,7 @@ alter table suggestion_consent
   add constraint suggestion_consent_notice
     check (notice_version is null or notice_version = 2),
   add constraint suggestion_consent_enable_notice
-    check (not enabled or notice_version = 2);
+    check (not enabled or (notice_version is not null and notice_version = 2));
 update suggestion_consent
    set enabled = false,
        notice_version = null,
