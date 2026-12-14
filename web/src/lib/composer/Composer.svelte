@@ -50,6 +50,11 @@
   // `holdExpanded` — нажатие по нижнему ряду поверх поля ещё не отпущено: покой ждёт,
   // иначе ряд уезжает из-под пальца до клика (см. ChatScreen).
   let { chat, onside, hint, compactPhone = true, holdExpanded = false }: { chat: ChatStore; onside?: (question: string) => boolean | void; hint?: string; compactPhone?: boolean; holdExpanded?: boolean } = $props();
+  // Свой экземпляр хранилища перехватывается при монтаже (как и модель ниже):
+  // родительский `{#key id}` при смене чата успевает обнулить/сменить живой проп
+  // раньше teardown этого редактора, и очистки черновика/подсказки иначе читали бы
+  // null или трогали уже входящий чат. Рендер по-прежнему следит за живым пропом.
+  const ownChat = untrack(() => chat);
   // Сеанс карточек DIL ставит экран этого чата; боковая копия и чужие экраны его не получают.
   const dil = dilSession();
   const runtime = getRuntime();
@@ -63,8 +68,8 @@
   const model = untrack(
     () =>
       new ComposerModel({
-        conversationId: chat.id,
-        chat,
+        conversationId: ownChat.id,
+        chat: ownChat,
         ops: runtime.journal,
         drafts: runtime.drafts,
         uploads,
@@ -75,10 +80,10 @@
         serverNow: () => clock.serverNow(),
         deviceId: runtime.deviceId,
         serverDrafts: {
-          get: async () => (await getConversationDraft(chat.id)).data,
+          get: async () => (await getConversationDraft(ownChat.id)).data,
           put: async (text, attachmentIds, baseRevision) => {
             try {
-              const response = await putConversationDraft(chat.id, {
+              const response = await putConversationDraft(ownChat.id, {
                 text,
                 attachment_ids: attachmentIds,
                 base_revision: baseRevision,
@@ -108,15 +113,15 @@
       })
   );
 
-  untrack(() => { model.errorMessage = takeAttachmentNotice(chat.id); });
+  untrack(() => { model.errorMessage = takeAttachmentNotice(ownChat.id); });
 
   // Этот редактор — единственная привязка присоединения DIL для своего разговора:
   // живёт, пока смонтирован редактор основного чата, и снимается с него же.
   $effect(() => {
-    if (!dil || dil.conversationId !== chat.id) return;
-    if (!dilChatContext(chat.detail as DilChatDetail | null, false)) return;
+    if (!dil || dil.conversationId !== ownChat.id) return;
+    if (!dilChatContext(ownChat.detail as DilChatDetail | null, false)) return;
     return dil.registerBinding({
-      conversationId: chat.id,
+      conversationId: ownChat.id,
       capture: () => {
         if (composing || dictationView || dictation || editorFile) return null;
         return model.dilDraftSnapshot();
@@ -262,19 +267,19 @@
    */
   let boundOffer = $state<{ token: number; revision: number; mutation: number } | null>(null);
   function offerConditions(live: InlineLive): boolean {
-    const projection = chat.inlineProjections.get(live.blockId);
+    const projection = ownChat.inlineProjections.get(live.blockId);
     if (!projection || projection.rev !== live.blockRevision || projection.text !== live.text) return false;
-    const harness = (chat.detail?.harness as { id?: string } | undefined)?.id;
+    const harness = (ownChat.detail?.harness as { id?: string } | undefined)?.id;
     if (!isInlineHarness(harness)) return false;
     if (model.text !== '' || composing || dictation || dictationView || editorFile) return false;
     if (hasAttachments || uploadsPending) return false;
     if (model.sending) return false;
-    if (!chat.inlineEligible) return false;
+    if (!ownChat.inlineEligible) return false;
     if (model.draftRevision === null || !model.draftIdle) return false;
     return true;
   }
   const liveOffer = $derived.by<InlineLive | null>(() => {
-    const live = chat.inlineLive;
+    const live = ownChat.inlineLive;
     const bound = boundOffer;
     if (!live || !bound || bound.token !== live.token) return null;
     if (!offerConditions(live)) return null;
@@ -384,7 +389,8 @@
   // Живое предложение привязывается к ревизии и поколению содержимого поля.
   // Правка, IME, вложение, чужая очистка или возврат A→B→A снимают его насовсем.
   $effect(() => {
-    const live = chat.inlineLive;
+    const mine = ownChat;
+    const live = mine.inlineLive;
     void model.draftRevision;
     void model.draftMutation;
     if (!live) {
@@ -399,7 +405,7 @@
         bound.token === live.token &&
         (bound.revision !== model.draftRevision || bound.mutation !== model.draftMutation)
       ) {
-        chat.dismissInlineLive?.();
+        mine.dismissInlineLive?.();
         boundOffer = null;
       }
       return;
@@ -411,26 +417,29 @@
         mutation: model.draftMutation
       };
     } else if (boundOffer.revision !== model.draftRevision || boundOffer.mutation !== model.draftMutation) {
-      chat.dismissInlineLive?.();
+      mine.dismissInlineLive?.();
       boundOffer = null;
     }
   });
 
   // Композер сам сообщает ленте, что показывает фразу: историческая подпись тогда
   // не дублирует её рядом. Снимается вместе с предложением и при уходе экрана.
+  // Снимок хранилища на запуск эффекта: очистка обязана снять метку именно со
+  // своего чата, а не с того, что проп укажет к моменту teardown.
   $effect(() => {
+    const mine = ownChat;
     const id = liveOffer?.blockId ?? null;
-    chat.inlineOfferBlock = id;
+    mine.inlineOfferBlock = id;
     return () => {
-      if (chat.inlineOfferBlock === id) chat.inlineOfferBlock = null;
+      if (mine.inlineOfferBlock === id) mine.inlineOfferBlock = null;
     };
   });
 
   // Эхо собственной подстановки может прийти раньше ответа POST: тогда успех
   // фиксируется по событию черновика своего устройства, без второго POST и без потери ввода.
   $effect(() => {
-    const record = chat.draft;
-    void chat.draftSerial;
+    const record = ownChat.draft;
+    void ownChat.draftSerial;
     const pending = pendingOffer;
     if (!pending || pending.settled || !record) return;
     if (record.device_id !== runtime.deviceId) return;
@@ -535,7 +544,7 @@
       if (node) node.value = text;
       model.typed();
     });
-    const stopReturned = bindReturned(chat.id, (returned) => model.takeBack(returned), () => model.empty);
+    const stopReturned = bindReturned(ownChat.id, (returned) => model.takeBack(returned), () => model.empty);
     // Файл, брошенный мимо композера, не должен уводить приложение на этот файл.
     const blockDrop = (event: DragEvent) => {
       if (hasFileDrag(event.dataTransfer)) event.preventDefault();
@@ -575,9 +584,9 @@
     window.addEventListener('pointercancel', cancelPointerPress);
     window.addEventListener('click', endClick);
     // Снимок мог смениться, пока грузился черновик: применяем его один раз после старта.
-    const serialAtStart = chat.draftSerial;
-    void model.startDraft(chat.draft ?? null).then(() => {
-      if (chat.draftSerial !== serialAtStart) model.snapshotDraft(chat.draft);
+    const serialAtStart = ownChat.draftSerial;
+    void model.startDraft(ownChat.draft ?? null).then(() => {
+      if (ownChat.draftSerial !== serialAtStart) model.snapshotDraft(ownChat.draft);
     });
     return () => {
       stop();
@@ -600,8 +609,8 @@
   });
 
   $effect(() => {
-    if (chat.draftSerial === 0) return;
-    const record = chat.draft;
+    if (ownChat.draftSerial === 0) return;
+    const record = ownChat.draft;
     // Применение черновика читает и пишет состояние модели: зависимостью эффекта оно стать не должно.
     untrack(() => model.snapshotDraft(record));
   });
@@ -622,7 +631,7 @@
   $effect(() => {
     void ticker.now;
     const signature = uploads
-      .list(chat.id)
+      .list(ownChat.id)
       .filter((item) => item.phase === 'ready' && item.attachmentId)
       .map((item) => item.attachmentId)
       .join('|');
@@ -647,7 +656,7 @@
   /** Любое действие владельца в поле снимает живое предложение этого хода без возврата. */
   function dismissUserLive(): void {
     offerNotice = '';
-    chat.dismissInlineLive?.();
+    ownChat.dismissInlineLive?.();
   }
 
   /** Успех POST или его WS-эха: база черновика сдвигается, новые правки не затираются. */
@@ -662,8 +671,8 @@
     pendingOffer = { ...pending, settled: true };
     const applied = model.draftMutation === mutation && model.text === '';
     const adopted = model.adoptInserted(offer.text, revision, applied);
-    chat.noteInsertFinished();
-    chat.dismissInlineLive();
+    ownChat.noteInsertFinished();
+    ownChat.dismissInlineLive();
     acceptingOffer = false;
     if (pendingOffer?.key === key) pendingOffer = null;
     // Более новая чужая ревизия не даёт применить старую вставку: сверяемся, не угадываем.
@@ -674,7 +683,7 @@
   async function reconcileAccepted(key: string, mutation: number): Promise<void> {
     const mine = acceptGeneration;
     try {
-      const fresh = (await getConversationDraft(chat.id)).data;
+      const fresh = (await getConversationDraft(ownChat.id)).data;
       if (acceptGeneration !== mine) return;
       // Правки владельца после начала подстановки fetched-текст не затирает.
       model.reconcileDraft(fresh, model.draftMutation !== mutation);
@@ -704,10 +713,10 @@
     };
     pendingOffer = pending;
     const { key } = pending;
-    chat.noteInsertStarted();
+    ownChat.noteInsertStarted();
     const body = insertBody(offer.insert, runtime.deviceId);
     try {
-      const response = await insertInlineSuggestion(chat.id, body, crypto.randomUUID());
+      const response = await insertInlineSuggestion(ownChat.id, body, crypto.randomUUID());
       const pending = pendingOffer;
       if (!pending || pending.key !== key || pending.settled) return;
       const revision = validateInserted(body, response.data);
@@ -729,10 +738,10 @@
     if (!pending || pending.key !== key || pending.settled) return;
     pendingOffer = { ...pending, settled: true };
     acceptingOffer = false;
-    chat.noteInsertFinished();
-    chat.dismissInlineLive();
+    ownChat.noteInsertFinished();
+    ownChat.dismissInlineLive();
     try {
-      const fresh = (await getConversationDraft(chat.id)).data;
+      const fresh = (await getConversationDraft(ownChat.id)).data;
       if (acceptGeneration !== generation) return;
       // Никакого вывода «это наш успех» из совпадения текста: только авторитетная сверка.
       // Счётчик правок вырос после начала подстановки — новая локальная правка важнее fetched-текста.

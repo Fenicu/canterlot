@@ -93,17 +93,24 @@
 		void authApi.methods().then((value) => (methods = value)).catch(() => {});
 	});
 
+	// Свой экземпляр хранилища перехватывается при монтаже: при смене ключа маршрута
+	// `{#key id}` сначала успевает обнулить/сменить проп `chat` родителя, и teardown
+	// исходящего экрана, читая живой проп, трогал бы null или уже входящий чат.
+	// Рендер и производные по-прежнему следят за живым пропом; все очистки, эффекты
+	// жизненного цикла и запоздалые колбэки работают только со снимком при монтаже.
+	const ownChat = untrack(() => chat);
+
 	// Прервать ход можно из живой строки хода и из меню сессии: у них одно состояние.
-	const interrupt = untrack(() => new InterruptControl({ conversationId: chat.id }));
+	const interrupt = untrack(() => new InterruptControl({ conversationId: ownChat.id }));
 
 	// Локальное состояние карточек DIL живёт вместе с открытым разговором:
 	// экран ставит сеанс в контекст ленты, закрытие экрана его очищает.
-	const dilChatSession = untrack(() => new DilSession(chat.id));
+	const dilChatSession = untrack(() => new DilSession(ownChat.id));
 	setDilSession(dilChatSession);
 	onDestroy(() => {
 		dilChatSession.clear();
-		chat.markInlineVisible(false);
-		chat.markDisconnected();
+		ownChat.markInlineVisible(false);
+		ownChat.markDisconnected();
 		window.clearTimeout(dockPressTimer);
 	});
 	// Живое предложение подсказки существует, только пока экран действительно виден:
@@ -118,34 +125,34 @@
 		return () => document.removeEventListener('visibilitychange', onVisibility);
 	});
 	$effect(() => {
-		chat.markInlineVisible(screenVisible);
+		ownChat.markInlineVisible(screenVisible);
 	});
 	$effect(() => {
 		const phase = runtime?.connection.status.phase;
-		if (phase === 'live') chat.markConnected(clock.serverNow());
-		else if (phase && phase !== 'connecting') chat.markDisconnected();
+		if (phase === 'live') ownChat.markConnected(clock.serverNow());
+		else if (phase && phase !== 'connecting') ownChat.markDisconnected();
 	});
 	// Историческая проекция появляется у закрытого блока и после догрузки тела:
 	// чтение состояния будит эффект, но текст идёт в проверку только у финала.
 	$effect(() => {
-		for (const entry of chat.timeline.entries) {
+		for (const entry of ownChat.timeline.entries) {
 			if (entry.kind !== 'block') continue;
 			if (entry.block.state !== 'final') continue;
 			void entry.block.rev;
 			void entry.block.text;
 		}
-		chat.scanInlineProjections();
+		ownChat.scanInlineProjections();
 	});
 	const turn = $derived(turnIsLive(chat.activity, chat.queue.run_slot));
 	let armReset = false;
 	$effect(() => {
-		const status = chat.interrupt && typeof chat.interrupt.status === 'string' ? chat.interrupt.status : '';
-		const commandId = chat.interrupt && typeof chat.interrupt.command_id === 'string' ? chat.interrupt.command_id : null;
+		const status = ownChat.interrupt && typeof ownChat.interrupt.status === 'string' ? ownChat.interrupt.status : '';
+		const commandId = ownChat.interrupt && typeof ownChat.interrupt.command_id === 'string' ? ownChat.interrupt.command_id : null;
 		if (status) interrupt.applyStatus(status, commandId);
 	});
 	$effect(() => {
 		// Хранилище сняло прерывание: начался новый ход, ждать итог старой команды незачем.
-		if (interrupt.command && chat.interruptDismissed(interrupt.command)) interrupt.drop();
+		if (interrupt.command && ownChat.interruptDismissed(interrupt.command)) interrupt.drop();
 	});
 	$effect(() => {
 		if (!turn) armReset = true;
@@ -274,7 +281,7 @@
 	}
 	// Другой разговор или уход с телефонной раскладки: листы не переносятся и не всплывают сами.
 	$effect(() => {
-		void chat.id;
+		void ownChat.id;
 		showSkills = false;
 		skillsTarget = null;
 		queueOpen = false;
@@ -291,7 +298,7 @@
 	const marks = $derived(sessionBookmarks.get(chat.id));
 	const bookmarkError = $derived(marks?.toggleError ?? null);
 	$effect(() => {
-		const id = chat.id;
+		const id = ownChat.id;
 		untrack(() => sessionBookmarks.open(id));
 		return () => sessionBookmarks.close(id);
 	});
@@ -335,7 +342,7 @@
 	const childRunning = $derived(childSessions.filter(childLive).length);
 	// Задачи плана живут в списке владельца: вкладка «План» открывается в панели делегирования.
 	const hasPlan = $derived(runtime?.list.plan.has(chat.id) ?? false);
-	$effect.pre(() => pane.forChat(chat.id));
+	$effect.pre(() => pane.forChat(ownChat.id));
 	function openPlan(): void {
 		pane.openPlan();
 		if (pane.desktop) pane.open('delegation');
@@ -391,7 +398,7 @@
 	async function runAccept(force: boolean) {
 		acceptError = null;
 		try {
-			await acceptSession(chat.id, { force });
+			await acceptSession(ownChat.id, { force });
 		} catch (err: unknown) {
 			acceptError = errorText(err, 'Не удалось принять результат');
 		}
@@ -400,7 +407,7 @@
 	onMount(async () => {
 		try {
 			const runtime = await browserRuntime();
-			const detail = chat.detail as ChatDetailWithMachine | null;
+			const detail = ownChat.detail as ChatDetailWithMachine | null;
 			if (!machine && detail?.machine?.id) {
 				const mid = detail.machine.id;
 				machine = runtime.machines.items.get(mid) ?? [...runtime.machines.items.values()][0] ?? null;
@@ -428,11 +435,11 @@
 	let jumpedTo: string | null = null;
 	$effect(() => {
 		const link = jumpLink;
-		if (!link || !chat.detail || jumpedTo === link.key) return;
+		if (!link || !ownChat.detail || jumpedTo === link.key) return;
 		jumpedTo = link.key;
 		untrack(() => {
-			if (link.block) chat.requestBlockJump(link.block, link.seq);
-			else chat.requestJump(link.input, link.seq);
+			if (link.block) ownChat.requestBlockJump(link.block, link.seq);
+			else ownChat.requestJump(link.input, link.seq);
 		});
 	});
 
