@@ -314,9 +314,25 @@ pub fn thread_start_params(
     workdir: &Path,
     developer_instructions: &str,
 ) -> Value {
+    thread_start_params_with_dynamic_tools(mode, model, workdir, developer_instructions, None)
+}
+
+/// `thread/start` с необязательным списком динамических инструментов. Поле
+/// `dynamicTools` есть только у нового `thread/start`: resume/fork его не
+/// принимают, поэтому регистрация не повторяется на возобновлении и копии.
+pub fn thread_start_params_with_dynamic_tools(
+    mode: PermissionMode,
+    model: Option<&str>,
+    workdir: &Path,
+    developer_instructions: &str,
+    dynamic_tools: Option<&Value>,
+) -> Value {
     let mut params = base_params(mode, model, workdir, developer_instructions);
     params.insert("ephemeral".to_owned(), false.into());
     params.insert("serviceName".to_owned(), "canterlot".into());
+    if let Some(tools) = dynamic_tools {
+        params.insert("dynamicTools".to_owned(), tools.clone());
+    }
     Value::Object(params)
 }
 

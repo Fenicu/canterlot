@@ -2,7 +2,7 @@
 """Требования релиза к воркеру из EXPECT и worker.toml.
 
 Один источник для scripts/deploy/verify.sh и установщика: условные возможности
-(claude_histories_v1, runners_v1, opencode_login_v1) и включённые харнессы.
+(claude_histories_v1, codex_multiple_choice_v1, runners_v1, opencode_login_v1) и включённые харнессы.
 Печатает только имена и причины; значения конфигурации не читает дальше таблиц.
 """
 import os
@@ -11,11 +11,13 @@ import tomllib
 
 CONDITIONAL = set(
     os.environ.get(
-        "CONDITIONAL_CAPABILITIES", "claude_histories_v1 opencode_login_v1 runners_v1"
+        "CONDITIONAL_CAPABILITIES",
+        "claude_histories_v1 codex_multiple_choice_v1 opencode_login_v1 runners_v1",
     ).split()
 )
 REASONS = {
     "claude_histories_v1": "worker.toml has no [claude_code] table, so the worker does not declare it",
+    "codex_multiple_choice_v1": "worker.toml has no [codex] table, so the worker does not declare it",
     "runners_v1": "worker.toml has no [[runners.ssh]] entry, so the worker is not a carrier",
     "opencode_login_v1": "the worker declares it only for a supported OpenCode version, which worker.toml does not name",
 }
@@ -29,6 +31,8 @@ def fail(message):
 def declared(config, name):
     if name == "claude_histories_v1":
         return isinstance(config.get("claude_code"), dict)
+    if name == "codex_multiple_choice_v1":
+        return isinstance(config.get("codex"), dict)
     if name == "runners_v1":
         runners = config.get("runners")
         return isinstance(runners, dict) and bool(runners.get("ssh"))

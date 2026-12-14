@@ -1219,6 +1219,7 @@ pub(crate) async fn start_child(
         correlation_id,
         registry,
         None,
+        false,
     )
     .await
     .map_err(create_error)?;

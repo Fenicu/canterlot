@@ -190,6 +190,8 @@ struct Input {
     settings: Option<SettingsChange>,
     /// Ветки делегатов для пробы слияния на конец хода этого ввода (`git_merge_probe_v1`).
     merge_branches: Vec<String>,
+    /// Обычный прямой ввод владельца для Codex multiple-choice (`codex_multiple_choice_v1`).
+    direct_owner_input: bool,
 }
 
 #[derive(Clone)]
@@ -831,6 +833,17 @@ async fn catalog_reply_ready(pending: &mut Option<PendingSessionCatalog>) {
         None => std::task::Poll::Pending,
     })
     .await
+}
+
+/// Хаб подтвердил корень Codex multiple-choice; старое сопровождение поле не знает,
+/// а форк, боковая копия и делегированный запуск права не получают даже с флагом.
+fn multiple_choice_scope(start: &canterlot_proto::worker::ipc::StartCli) -> bool {
+    start.multiple_choice_root
+        && start.profile == "codex"
+        && !start.isolate_mcp
+        && start.canterlot_mcp != "side"
+        && start.fork_recipe.is_none()
+        && start.fork_from_native.is_empty()
 }
 
 impl Supervisor {
@@ -2690,6 +2703,7 @@ impl Supervisor {
                 .parent()
                 .map(|dir| dir.join(".cli-versions.json"))
         }));
+        adapter.set_multiple_choice_scope(self.spec.conversation_id, multiple_choice_scope(&start));
         adapter.set_fork_at(start.fork_at_v1);
         adapter.set_source_workdir(
             (!start.source_workdir.is_empty()).then(|| PathBuf::from(&start.source_workdir)),
@@ -2859,6 +2873,12 @@ impl Supervisor {
             }
             _ => Vec::new(),
         };
+        let direct_owner_input = match &command.kind {
+            Some(canterlot_proto::worker::v1::command::Kind::DeliverInput(input)) => {
+                input.direct_owner_input
+            }
+            _ => false,
+        };
         let attempt = command.dispatch_attempt;
         let key = (id, attempt);
         let result = if command.execution_id != self.spec.execution_id.to_string()
@@ -2885,6 +2905,7 @@ impl Supervisor {
                     files: Vec::new(),
                     settings: None,
                     merge_branches: Vec::new(),
+                    direct_owner_input: false,
                 },
             );
             "duplicate"
@@ -2908,6 +2929,7 @@ impl Supervisor {
                         .collect(),
                     settings,
                     merge_branches,
+                    direct_owner_input,
                 },
             );
             self.queue.push_back(key);
@@ -3029,6 +3051,7 @@ impl Supervisor {
                     .collect(),
                 settings,
                 merge_branches: Vec::new(),
+                direct_owner_input: false,
             },
         );
         let transmission = Transmission {
@@ -3039,6 +3062,7 @@ impl Supervisor {
             settings: self.inputs.get_mut(&key).unwrap().settings.take(),
         };
         self.inputs.get_mut(&key).unwrap().state = InputState::Transmitting;
+        adapter.set_direct_owner_input(sid, false);
         // Снимка влитому вводу не нужно: он испортит доказательство
         // родительского хода пометкой ниже, а не отдельной записью.
         let outcome = adapter.steer(&transmission).await;
@@ -3172,6 +3196,7 @@ impl Supervisor {
                     files: Vec::new(),
                     settings: None,
                     merge_branches: Vec::new(),
+                    direct_owner_input: false,
                 },
             );
             self.record(Body::CancelWon(InputCancelWon {
@@ -3210,6 +3235,7 @@ impl Supervisor {
                         files: Vec::new(),
                         settings: None,
                         merge_branches: Vec::new(),
+                        direct_owner_input: false,
                     },
                 );
                 self.record(Body::InputWithdrawn(InputWithdrawn {
@@ -3300,6 +3326,7 @@ impl Supervisor {
                     "[canterlot] This branch runs in a new working copy at {workdir}. Paths in the inherited history refer to the original copy.\n\n{text}"
                 );
             }
+            let direct_owner_input = input.direct_owner_input;
             let transmission = Transmission {
                 command_id: key.0,
                 attempt: key.1,
@@ -3377,6 +3404,7 @@ impl Supervisor {
             let Some(adapter) = self.adapter.as_mut() else {
                 break;
             };
+            adapter.set_direct_owner_input(key.0, direct_owner_input);
             let outcome = adapter.transmit(&transmission, &*self.containment).await;
             match outcome {
                 TransmitOutcome::Accepted(_) => {
@@ -4901,6 +4929,34 @@ mod tests {
     use canterlot_proto::worker::v1::SessionCatalogEntry;
 
     use super::*;
+
+    #[test]
+    fn multiple_choice_scope_needs_flag_ordinary_codex_and_no_copy() {
+        use canterlot_proto::worker::ipc::StartCli;
+        let start = |flag: bool, profile: &str, isolate: bool, side: bool| StartCli {
+            profile: profile.into(),
+            multiple_choice_root: flag,
+            isolate_mcp: isolate,
+            canterlot_mcp: if side { "side".into() } else { String::new() },
+            ..Default::default()
+        };
+        assert!(multiple_choice_scope(&start(true, "codex", false, false)));
+        assert!(!multiple_choice_scope(&start(false, "codex", false, false)));
+        assert!(!multiple_choice_scope(&start(
+            true,
+            "claude_code",
+            false,
+            false
+        )));
+        assert!(!multiple_choice_scope(&start(true, "codex", true, false)));
+        assert!(!multiple_choice_scope(&start(true, "codex", false, true)));
+        let mut fork = start(true, "codex", false, false);
+        fork.fork_recipe = Some(canterlot_proto::worker::v1::ForkRecipe::default());
+        assert!(!multiple_choice_scope(&fork));
+        let mut native = start(true, "codex", false, false);
+        native.fork_from_native = "thread-parent".into();
+        assert!(!multiple_choice_scope(&native));
+    }
 
     async fn start_text_block(supervisor: &mut Supervisor) -> Uuid {
         let block_id = Uuid::now_v7();
@@ -6690,6 +6746,7 @@ mod tests {
                 files: Vec::new(),
                 settings: None,
                 merge_branches: Vec::new(),
+                direct_owner_input: false,
             },
         );
         supervisor.queue.push_back((id, 1));
@@ -6881,6 +6938,7 @@ mod tests {
                     }],
                     settings: None,
                     merge_branches: Vec::new(),
+                    direct_owner_input: false,
                 })),
             }),
             files: Vec::new(),
@@ -8522,6 +8580,7 @@ mod tests {
                 }],
                 settings: None,
                 merge_branches: Vec::new(),
+                direct_owner_input: false,
             },
         );
         supervisor.queue.push_back((id, 1));
@@ -8597,6 +8656,7 @@ mod tests {
                 files: Vec::new(),
                 settings: None,
                 merge_branches: Vec::new(),
+                direct_owner_input: false,
             },
         );
         supervisor.late_transmitted.insert(

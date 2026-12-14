@@ -12,6 +12,7 @@ use canterlot_worker::adapter::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use uuid::Uuid;
 
 fn evidence_data(name: &str, line: usize) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1333,6 +1334,212 @@ fn new_generation_frees_rpc_id_but_stale_pending_cannot_be_answered() {
             request_id: fresh.clone()
         })
     );
+}
+
+fn dynamic_call_params(call_id: &str, option_ids: &[&str]) -> Value {
+    json!({
+        "threadId": "thread-main",
+        "turnId": "turn-main",
+        "callId": call_id,
+        "namespace": null,
+        "tool": "canterlot_ask_multiple_choice",
+        "supportedResultFormat": "structuredContent",
+        "arguments": {
+            "question": "Pick?",
+            "options": option_ids.iter().map(|id| json!({"id": id, "label": id.to_uppercase()})).collect::<Vec<_>>(),
+        }
+    })
+}
+
+fn open_dynamic_call(requests: &mut Requests, id: RpcId, card_id: &str) -> (String, String, Value) {
+    let params = dynamic_call_params("call-1", &["alpha", "beta", "gamma"]);
+    let question =
+        canterlot_worker::adapter::codex::multiple_choice::MultipleChoiceQuestion::parse_arguments(
+            &params["arguments"],
+        )
+        .expect("arguments");
+    match requests.open_dynamic(
+        id,
+        "item/tool/call",
+        &params,
+        card_id.to_owned(),
+        question,
+        "call-1".into(),
+        "thread-main".into(),
+        "turn-main".into(),
+        Uuid::now_v7(),
+        params["arguments"].clone(),
+    ) {
+        Intake::Open(AdapterEvent::RequestOpened {
+            request_id,
+            kind,
+            payload,
+        }) => (request_id, kind, payload),
+        other => panic!("expected dynamic Open, got {other:?}"),
+    }
+}
+
+fn multiple_labels(labels: &[&str]) -> DecisionPayload {
+    DecisionPayload::Question {
+        answers: BTreeMap::from([(
+            "q0".to_owned(),
+            AnswerValue::Multiple(labels.iter().map(|s| (*s).to_owned()).collect()),
+        )]),
+    }
+}
+
+#[test]
+fn dynamic_question_opens_typed_card_and_returns_only_selected_ids() {
+    let mut requests = Requests::new();
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let (request_id, kind, payload) = open_dynamic_call(&mut requests, RpcId::Int(0), &card_id);
+    assert_eq!(request_id, card_id);
+    assert_eq!(kind, "question");
+    assert_eq!(payload["questions"][0]["id"], "q0");
+    assert_eq!(payload["questions"][0]["multi_select"], true);
+    assert_eq!(payload["questions"][0]["allow_custom"], false);
+    assert_eq!(
+        payload["questions"][0]["notice"],
+        "Ответ сохранится в истории и может попасть в ветку. Не передавайте секреты"
+    );
+    assert!(requests.has_dynamic_pending());
+    assert_eq!(
+        requests.dynamic_expectation(&request_id).unwrap().selected,
+        None
+    );
+    let line = requests
+        .answer(&request_id, &multiple_labels(&["GAMMA", "ALPHA"]))
+        .unwrap();
+    assert_eq!(line["id"], 0);
+    assert_eq!(
+        line["result"],
+        json!({"success": true, "structuredContent": {"selected": ["gamma", "alpha"]}})
+    );
+    assert_eq!(
+        requests.dynamic_expectation(&request_id).unwrap().selected,
+        Some(vec!["gamma".into(), "alpha".into()])
+    );
+    assert_eq!(
+        requests.answer(&request_id, &multiple_labels(&["BETA"])),
+        Err("request_not_pending")
+    );
+    assert!(!format!("{requests:?}").contains("GAMMA"));
+    assert!(!format!("{line:?}").contains("question"));
+}
+
+#[test]
+fn dynamic_question_rejects_forged_answers_and_refusals_keep_the_id() {
+    let mut requests = Requests::new();
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let (request_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &card_id);
+    for decision in [
+        multiple_labels(&[]),
+        multiple_labels(&["alpha"]),
+        multiple_labels(&["ALPHA", "ALPHA"]),
+        multiple_labels(&["Custom"]),
+        DecisionPayload::Permission {
+            behavior: PermissionBehavior::Allow,
+            message: None,
+        },
+    ] {
+        assert_eq!(
+            requests.answer(&request_id, &decision),
+            Err("decision_mismatch")
+        );
+    }
+    let refusal = requests.refuse(&request_id).expect("dynamic refusal");
+    assert_eq!(refusal["id"], 0);
+    assert_eq!(
+        refusal["result"],
+        json!({"success": false, "errorMessage": "Multiple-choice question was closed."})
+    );
+    assert!(!requests.has_dynamic_pending());
+    // До конца поколения id остаётся занятым: повтор кадра не открывает карточку.
+    let params = dynamic_call_params("call-1", &["alpha", "beta"]);
+    let question =
+        canterlot_worker::adapter::codex::multiple_choice::MultipleChoiceQuestion::parse_arguments(
+            &params["arguments"],
+        )
+        .unwrap();
+    assert!(matches!(
+        requests.open_dynamic(
+            RpcId::Int(0),
+            "item/tool/call",
+            &params,
+            format!("dyn-{}", Uuid::now_v7()),
+            question,
+            "call-1".into(),
+            "thread-main".into(),
+            "turn-main".into(),
+            Uuid::now_v7(),
+            params["arguments"].clone(),
+        ),
+        Intake::Dropped { .. }
+    ));
+}
+
+#[test]
+fn dynamic_and_native_requests_share_rpc_id_reservation_in_both_orders() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    let params = dynamic_call_params("call-1", &["alpha", "beta"]);
+    assert!(matches!(
+        requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &params),
+        Intake::Dropped { .. }
+    ));
+    assert!(requests.is_pending(&first));
+    assert_eq!(requests.answer(&first, &allow()), Err("rpc_id_collision"));
+
+    let mut requests = Requests::new();
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let dynamic = open_dynamic_call(&mut requests, RpcId::Int(0), &card_id);
+    assert_eq!(dynamic.0, card_id);
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-2", "second-secret"),
+        ),
+        "other"
+    );
+    assert_eq!(
+        requests.answer(&card_id, &multiple_labels(&["ALPHA"])),
+        Err("rpc_id_collision")
+    );
+}
+
+#[test]
+fn dynamic_refusal_is_fixed_and_bounded_without_raw_arguments() {
+    let mut requests = Requests::new();
+    let params = json!({
+        "threadId": "thread-main",
+        "turnId": "turn-main",
+        "callId": "call-1",
+        "namespace": null,
+        "tool": "canterlot_ask_multiple_choice",
+        "supportedResultFormat": "structuredContent",
+        "arguments": {"question": "SECRET-ARG", "options": []},
+    });
+    match requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &params) {
+        Intake::Reply(line) => {
+            assert_eq!(
+                line["result"],
+                json!({"success": false, "errorMessage": "Multiple-choice questions are not available in this session."})
+            );
+            assert!(!format!("{line:?}").contains("SECRET-ARG"));
+        }
+        other => panic!("expected fixed refusal, got {other:?}"),
+    }
+    assert!(requests.drain_diagnostics().is_empty());
+    // Повтор того же кадра не отвечает второй раз.
+    assert!(matches!(
+        requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &params),
+        Intake::Dropped {
+            conflict: false,
+            ..
+        }
+    ));
 }
 
 #[test]

@@ -30,6 +30,36 @@ executable = "/opt/opencode"
     assert!(OPTIONAL_CAPABILITIES.contains(&"opencode_login_v1"));
 }
 
+/// Множественный выбор Codex объявляется только при таблице `[codex]` в worker.toml.
+#[test]
+fn the_codex_multiple_choice_capability_is_advertised_only_with_the_codex_table() {
+    use canterlot_worker::session::CAPABILITY_CODEX_MULTIPLE_CHOICE_V1;
+    let base = r#"
+hub_url = "https://localhost:1"
+ca_cert = "/srv/ca.pem"
+token_file = "/srv/token"
+machine_id = "00000000-0000-0000-0000-000000000001"
+installation_id = "00000000-0000-0000-0000-000000000002"
+restore_generation = "00000000-0000-0000-0000-000000000003"
+data_dir = "/srv/store"
+"#;
+    let without: WorkerConfig = toml::from_str(base).unwrap();
+    assert!(
+        !advertised_capabilities(&without, false)
+            .iter()
+            .any(|cap| cap == CAPABILITY_CODEX_MULTIPLE_CHOICE_V1)
+    );
+    let with: WorkerConfig = toml::from_str(&format!(
+        "{base}\n[codex]\nexecutable = \"/usr/bin/codex\"\n"
+    ))
+    .unwrap();
+    assert!(
+        advertised_capabilities(&with, false)
+            .iter()
+            .any(|cap| cap == CAPABILITY_CODEX_MULTIPLE_CHOICE_V1)
+    );
+}
+
 /// Хаб сохраняет у машины только знакомые ему возможности: предложенная воркером, но не
 /// внесённая в список хаба молча пропадает из `machines.capabilities`, и функция не
 /// включается (так 27.11 на проде не включилась проба слияния `git_merge_probe_v1`).

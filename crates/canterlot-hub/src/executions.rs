@@ -750,6 +750,18 @@ async fn start_in_tx_with_native_impl(
             "base": worktree["base"],
         });
     }
+    // Положительное происхождение Codex multiple-choice: только обычный корневой
+    // разговор владельца, без делегата, боковой копии, форка и отката. Старый хаб
+    // это поле не знает, а старый воркер без возможности его не получает.
+    if row.try_get::<String, _>("harness")? == "codex"
+        && fork.is_none()
+        && fork_recipe.is_none()
+        && !delegated
+        && row.try_get::<Option<Uuid>, _>("side_of")?.is_none()
+        && crate::multiple_choice::eligible_in_tx(conn, conversation_id).await?
+    {
+        payload["multiple_choice_root"] = json!(true);
+    }
     // Боковой чат: read-only форк от текущей нативной записи родителя. Поля собираются
     // здесь, потому что нативный id читается заново при каждом старте.
     if let Some((parent_id, parent_native)) = fork {

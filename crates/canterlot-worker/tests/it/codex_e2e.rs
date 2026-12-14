@@ -1183,6 +1183,659 @@ async fn replay_question_end_to_end() {
     fake.close().await;
 }
 
+fn mc_thread_result(thread: &str, model: &str) -> Value {
+    json!({
+        "approvalPolicy": "on-request",
+        "model": model,
+        "sandbox": {"networkAccess": false, "type": "readOnly"},
+        "instructionSources": [],
+        "thread": {"id": thread, "model": model, "cliVersion": "0.177.4"},
+    })
+}
+
+fn mc_handshake(thread: &str) -> Vec<String> {
+    let mut lines = handshake(thread);
+    lines[8] = w_out(json!({"id": 3, "result": mc_thread_result(thread, "gpt-6-luna")}));
+    lines
+}
+
+fn mc_resume_handshake(thread: &str) -> Vec<String> {
+    vec![
+        w_in(0, "initialize", json!({"clientInfo": {"name": "t"}})),
+        w_out(json!({"id": 0, "result": {"codexHome": "/h"}})),
+        w_in_notification("initialized"),
+        w_in(1, "account/read", json!({"refreshToken": false})),
+        w_out(
+            json!({"id": 1, "result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true}}),
+        ),
+        w_in(2, "config/read", json!({})),
+        w_out(json!({"id": 2, "result": "<omitted: test>"})),
+        w_in(3, "thread/resume", json!({})),
+        w_out(json!({"id": 3, "result": mc_thread_result(thread, "gpt-6-luna")})),
+    ]
+}
+
+fn mc_version(dir: &TempDir) {
+    std::fs::write(dir.path().join("version"), "codex-cli 0.177.4").unwrap();
+}
+
+fn mc_args() -> Value {
+    json!({
+        "question": "Pick?",
+        "options": [
+            {"id": "alpha", "label": "Alpha"},
+            {"id": "beta", "label": "Beta"},
+            {"id": "gamma", "label": "Gamma"},
+        ],
+    })
+}
+
+fn mc_started(thread: &str, turn: &str, call_id: &str, arguments: &Value) -> String {
+    note(
+        "item/started",
+        json!({
+            "threadId": thread,
+            "turnId": turn,
+            "item": {
+                "type": "dynamicToolCall",
+                "id": call_id,
+                "namespace": null,
+                "tool": "canterlot_ask_multiple_choice",
+                "arguments": arguments,
+                "status": "inProgress",
+                "contentItems": null,
+                "success": null,
+            },
+        }),
+    )
+}
+
+fn mc_request(thread: &str, turn: &str, call_id: &str, arguments: &Value) -> Value {
+    json!({
+        "id": 0,
+        "method": "item/tool/call",
+        "params": {
+            "supportedResultFormat": "structuredContent",
+            "threadId": thread,
+            "turnId": turn,
+            "callId": call_id,
+            "namespace": null,
+            "tool": "canterlot_ask_multiple_choice",
+            "arguments": arguments,
+        },
+    })
+}
+
+fn mc_completed(
+    thread: &str,
+    turn: &str,
+    call_id: &str,
+    arguments: &Value,
+    text: &str,
+    status: &str,
+    success: bool,
+) -> String {
+    note(
+        "item/completed",
+        json!({
+            "threadId": thread,
+            "turnId": turn,
+            "item": {
+                "type": "dynamicToolCall",
+                "id": call_id,
+                "namespace": null,
+                "tool": "canterlot_ask_multiple_choice",
+                "arguments": arguments,
+                "status": status,
+                "success": success,
+                "contentItems": [{"type": "inputText", "text": text}],
+            },
+        }),
+    )
+}
+
+fn mc_question(labels: &[&str]) -> DecisionPayload {
+    DecisionPayload::Question {
+        answers: std::collections::BTreeMap::from([(
+            "q0".to_owned(),
+            canterlot_proto::requests::AnswerValue::Multiple(
+                labels.iter().map(|s| (*s).to_owned()).collect(),
+            ),
+        )]),
+    }
+}
+
+async fn transmit_direct(fake: &mut Fake, text: &str, direct: bool) -> (Uuid, TransmitOutcome) {
+    let t = fake.tx(text);
+    let id = t.command_id;
+    fake.adapter.set_direct_owner_input(id, direct);
+    let outcome = tokio::time::timeout(WAIT, fake.adapter.transmit(&t, &fake.group))
+        .await
+        .unwrap();
+    (id, outcome)
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_fresh_root_answer_has_completion_proof() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["gamma", "alpha"]}},
+    })));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "{\"selected\":[\"gamma\",\"alpha\"]}",
+        "completed",
+        true,
+    ));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = Fake::with_home(lines);
+    mc_version(&fake.dir);
+    let conversation = Uuid::now_v7();
+    fake.adapter.set_multiple_choice_scope(conversation, true);
+    fake.start().await;
+    let entries = stdin_entries(&fake.dir);
+    let start = entries
+        .iter()
+        .find(|entry| entry["method"] == "thread/start")
+        .expect("thread/start");
+    let tools = &start["params"]["dynamicTools"];
+    assert_eq!(tools[0]["type"], "function");
+    assert_eq!(tools[0]["name"], "canterlot_ask_multiple_choice");
+    assert_eq!(tools.as_array().map(Vec::len), Some(1));
+    let (id, outcome) = transmit_direct(&mut fake, "ask me", true).await;
+    match outcome {
+        TransmitOutcome::Accepted(proof) => assert_eq!(proof.kind, "codex_user_message_item"),
+        other => panic!("delivery: {other:?}"),
+    }
+    let mut events = vec![];
+    let (request_id, payload) = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened {
+                request_id,
+                kind,
+                payload,
+            } if kind == "question" => break (request_id, payload),
+            AdapterEvent::RunFinished { .. } => panic!("dynamic question never opened"),
+            event => events.push(event),
+        }
+    };
+    assert!(request_id.starts_with("dyn-"));
+    assert_eq!(payload["questions"][0]["id"], "q0");
+    assert_eq!(payload["questions"][0]["multi_select"], true);
+    assert_eq!(payload["questions"][0]["allow_custom"], false);
+    assert_eq!(
+        payload["questions"][0]["notice"],
+        "Ответ сохранится в истории и может попасть в ветку. Не передавайте секреты"
+    );
+    let outcome = tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .deliver_decision(&request_id, &mc_question(&["Gamma", "Alpha"])),
+    )
+    .await
+    .unwrap();
+    match outcome {
+        canterlot_worker::adapter::DecisionOutcome::Applied(proof) => {
+            assert_eq!(proof.proof_kind, "codex_dynamic_tool_completed");
+            assert_eq!(proof.payload["decision_kind"], "answer");
+            assert_eq!(proof.payload["item_status"], "completed");
+            let debug = format!("{proof:?}");
+            assert!(!debug.contains("Gamma") && !debug.contains("Alpha"));
+        }
+        other => panic!("decision: {other:?}"),
+    }
+    events.extend(fake.finish(id).await);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::ToolCall,
+                tool_name: Some(name),
+                ..
+            } if name == "canterlot_ask_multiple_choice"
+        )),
+        "raw dynamic tool card leaked: {events:?}"
+    );
+    let log = fake.stdin_log();
+    let replies = replies_with_id(&log, &json!(0));
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(
+        replies[0]["result"],
+        json!({"success": true, "structuredContent": {"selected": ["gamma", "alpha"]}})
+    );
+    assert!(!log.contains("Pick?"));
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_requires_verified_version_and_root_scope() {
+    for (version, scope) in [("codex-cli 0.177.3", true), ("codex-cli 0.177.4", false)] {
+        let lines = mc_handshake("thread-mc");
+        let mut fake = Fake::with_home(lines);
+        std::fs::write(fake.dir.path().join("version"), version).unwrap();
+        fake.adapter
+            .set_multiple_choice_scope(Uuid::now_v7(), scope);
+        fake.start().await;
+        let entries = stdin_entries(&fake.dir);
+        let start = entries
+            .iter()
+            .find(|entry| entry["method"] == "thread/start")
+            .expect("thread/start");
+        assert!(
+            start["params"].get("dynamicTools").is_none(),
+            "{version} scope={scope}: tool must not register"
+        );
+        assert!(
+            !fake
+                .dir
+                .path()
+                .join("codex-home-multiple-choice/thread-mc.json")
+                .exists()
+        );
+        fake.close().await;
+    }
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_denies_and_never_registers_a_copied_thread() {
+    let args = mc_args();
+    let mut lines =
+        fork_handshake_with("thread-fork", json!({"thread": {"cliVersion": "0.177.4"}}));
+    lines.extend(turn_exchange(10, "thread-fork", "turn-1"));
+    lines.push(mc_started("thread-fork", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-fork", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
+    })));
+    lines.push(turn_end("thread-fork", "turn-1", "completed"));
+    let mut fake = Fake::with_home(lines);
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.spec.native_conversation_id = None;
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: None,
+        side_mcp: true,
+    });
+    fake.start().await;
+    let entries = stdin_entries(&fake.dir);
+    let fork = entries
+        .iter()
+        .find(|entry| entry["method"] == "thread/fork")
+        .expect("thread/fork");
+    assert!(fork["params"].get("dynamicTools").is_none());
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["method"] != "thread/start")
+    );
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    match outcome {
+        TransmitOutcome::Accepted(_) => {}
+        other => panic!("delivery: {other:?}"),
+    }
+    let (_events) = fake.finish(id).await;
+    assert!(
+        !_events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. }))
+    );
+    let log = fake.stdin_log();
+    let replies = replies_with_id(&log, &json!(0));
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(
+        replies[0]["result"],
+        json!({"success": false, "errorMessage": "Multiple-choice questions are not available in this session."})
+    );
+    assert!(!log.contains("Pick?"));
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_resume_requires_our_stored_registration() {
+    let root = TempDir::new().unwrap();
+    let exe = root.path().join("fake-codex");
+    fake_exec::write_executable(&exe, REPLAY, 0o700);
+    std::os::unix::fs::symlink(repo_fixtures(), root.path().join("fixtures")).unwrap();
+    let owner = root.path().join("owner-home");
+    std::fs::create_dir_all(&owner).unwrap();
+    std::fs::write(owner.join("config.toml"), "model = \"x\"\n").unwrap();
+    let codex = CodexConfig {
+        executable: exe.clone(),
+        home_dir: Some(root.path().join("codex-home")),
+        owner_home: Some(owner),
+        home_policy: TempDirPolicy::Allow,
+        ..Default::default()
+    };
+    std::fs::write(root.path().join("version"), "codex-cli 0.177.4").unwrap();
+    let exec_dir = root.path().join("exec");
+    let conversation = Uuid::now_v7();
+    let group = TreeContainment::new().unwrap();
+    let spec = |native: Option<&str>| StartSpec {
+        execution_id: Uuid::now_v7(),
+        generation: 1,
+        workdir: root.path().into(),
+        native_conversation_id: native.map(str::to_owned),
+        profile: "codex".into(),
+        model: "gpt-6-luna".into(),
+        effort: "low".into(),
+        permission_mode: "ask".into(),
+        instructions: canterlot_worker::adapter::InstructionSpec {
+            mode: canterlot_worker::adapter::InstructionMode::Owner,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        },
+        isolate_mcp: false,
+        prompt_suggestions: false,
+        inline_suggestion_revision: 0,
+        disable_claude_auto_memory: false,
+        fork: None,
+    };
+    let adapter = |conversation: Uuid| {
+        let mut adapter = canterlot_worker::adapter::codex::CodexAdapter::new(
+            codex.clone(),
+            exec_dir.clone(),
+            WAIT,
+        );
+        adapter.set_multiple_choice_scope(conversation, true);
+        adapter
+    };
+    // Сначала настоящий новый корень: регистрация сохраняется.
+    write_lines(&root, "evidence.jsonl", &mc_handshake("thread-mc"));
+    let mut first = adapter(conversation);
+    let started = tokio::time::timeout(WAIT, first.start(&spec(None), &group))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.native_conversation_id, "thread-mc");
+    tokio::time::timeout(WAIT, first.close(CloseMode::Graceful, &group))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        root.path()
+            .join("codex-home-multiple-choice/thread-mc.json")
+            .is_file()
+    );
+    // Возобновление с той же записью открывает карточку и подтверждает ответ.
+    let args = mc_args();
+    let mut lines = mc_resume_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
+    })));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "{\"selected\":[\"alpha\"]}",
+        "completed",
+        true,
+    ));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    write_lines(&root, "evidence.jsonl", &lines);
+    let mut second: Box<dyn Adapter> = Box::new(adapter(conversation));
+    let started = tokio::time::timeout(WAIT, second.start(&spec(Some("thread-mc")), &group))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.native_conversation_id, "thread-mc");
+    let t = Transmission {
+        command_id: Uuid::now_v7(),
+        attempt: 1,
+        text: "ask".into(),
+        files: vec![],
+        settings: None,
+    };
+    let command = t.command_id;
+    second.set_direct_owner_input(command, true);
+    match tokio::time::timeout(WAIT, second.transmit(&t, &group))
+        .await
+        .unwrap()
+    {
+        TransmitOutcome::Accepted(_) => {}
+        other => panic!("resume delivery: {other:?}"),
+    }
+    let request_id = loop {
+        match tokio::time::timeout(WAIT, second.next_event())
+            .await
+            .unwrap()
+        {
+            AdapterEvent::RequestOpened {
+                request_id, kind, ..
+            } if kind == "question" => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("resumed dynamic question never opened"),
+            _ => {}
+        }
+    };
+    match tokio::time::timeout(
+        WAIT,
+        second.deliver_decision(&request_id, &mc_question(&["Alpha"])),
+    )
+    .await
+    .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Applied(proof) => {
+            assert_eq!(proof.proof_kind, "codex_dynamic_tool_completed")
+        }
+        other => panic!("resume decision: {other:?}"),
+    }
+    tokio::time::timeout(WAIT, second.close(CloseMode::Graceful, &group))
+        .await
+        .unwrap()
+        .unwrap();
+    // Без записи тот же тред возобновляется, но вызов получает фиксированный отказ.
+    std::fs::remove_file(
+        root.path()
+            .join("codex-home-multiple-choice/thread-mc.json"),
+    )
+    .unwrap();
+    let mut lines = mc_resume_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
+    })));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    write_lines(&root, "evidence.jsonl", &lines);
+    let mut third: Box<dyn Adapter> = Box::new(adapter(conversation));
+    tokio::time::timeout(WAIT, third.start(&spec(Some("thread-mc")), &group))
+        .await
+        .unwrap()
+        .unwrap();
+    let t = Transmission {
+        command_id: Uuid::now_v7(),
+        attempt: 1,
+        text: "ask".into(),
+        files: vec![],
+        settings: None,
+    };
+    third.set_direct_owner_input(t.command_id, true);
+    match tokio::time::timeout(WAIT, third.transmit(&t, &group))
+        .await
+        .unwrap()
+    {
+        TransmitOutcome::Accepted(_) => {}
+        other => panic!("unregistered resume delivery: {other:?}"),
+    }
+    let mut saw_open = false;
+    loop {
+        match tokio::time::timeout(WAIT, third.next_event())
+            .await
+            .unwrap()
+        {
+            AdapterEvent::RequestOpened { .. } => saw_open = true,
+            AdapterEvent::RunFinished { .. } => break,
+            AdapterEvent::Phase {
+                phase: Phase::AwaitingInput,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(!saw_open, "resume without our record must not open a card");
+    let log = std::fs::read_to_string(root.path().join("stdin.log")).unwrap_or_default();
+    assert!(log.contains("Multiple-choice questions are not available in this session."));
+    tokio::time::timeout(WAIT, third.close(CloseMode::Graceful, &group))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_requires_direct_owner_input_for_the_turn() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
+    })));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = Fake::with_home(lines);
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", false).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let events = fake.finish(id).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. }))
+    );
+    let log = fake.stdin_log();
+    let replies = replies_with_id(&log, &json!(0));
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(
+        replies[0]["result"],
+        json!({"success": false, "errorMessage": "Multiple-choice questions are not available in this session."})
+    );
+    assert!(!log.contains("Pick?"));
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_missing_completion_is_undetermined_without_retry() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
+    })));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = Fake::with_home(lines);
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("question never opened"),
+            _ => {}
+        }
+    };
+    match tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .deliver_decision(&request_id, &mc_question(&["Alpha"])),
+    )
+    .await
+    .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Undetermined => {}
+        other => panic!("missing completion must be undetermined: {other:?}"),
+    }
+    let _ = fake.finish(id).await;
+    let log = fake.stdin_log();
+    assert_eq!(
+        replies_with_id(&log, &json!(0)).len(),
+        1,
+        "no retry after a missing completion"
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_malformed_completion_is_undetermined_without_retry() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
+    })));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "{\"selected\":[\"beta\"]}",
+        "completed",
+        true,
+    ));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = Fake::with_home(lines);
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("question never opened"),
+            _ => {}
+        }
+    };
+    match tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .deliver_decision(&request_id, &mc_question(&["Alpha"])),
+    )
+    .await
+    .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Undetermined => {}
+        other => panic!("mismatched completion must be undetermined: {other:?}"),
+    }
+    let _ = fake.finish(id).await;
+    let log = fake.stdin_log();
+    let replies = replies_with_id(&log, &json!(0));
+    assert_eq!(
+        replies.len(),
+        1,
+        "no second answer after uncertainty: {replies:?}"
+    );
+    fake.close().await;
+}
+
 #[tokio::test]
 async fn replay_interrupt_end_to_end() {
     use canterlot_worker::adapter::InterruptOutcome;

@@ -23,6 +23,9 @@ use self::{
     home::{CodexHome, HomeError},
     input::{CurrentSettings, ModelEntry, Outbox, PendingInstructions, model_entries},
     limits::{CrunchContext, LimitTracker, ReachedDecision},
+    multiple_choice::{
+        MultipleChoiceQuestion, Registration, RegistrationStore, rollout_store_digest,
+    },
     process::{AppServerProcess, LaunchSpec, StdoutLine},
     requests::{Intake, Requests, Resolved},
     rpc::{Incoming, RpcClient, RpcError, RpcId},
@@ -290,6 +293,40 @@ pub struct CodexAdapter {
     catalog_execution: Option<(Uuid, u64)>,
     /// Исполнение началось форком: первичным оно не является никогда.
     catalog_was_fork: bool,
+    /// Хаб подтвердил обычный корневой разговор владельца для этого запуска.
+    multiple_choice_root_allowed: bool,
+    multiple_choice_conversation: Option<Uuid>,
+    multiple_choice_store: Option<RegistrationStore>,
+    multiple_choice_rollout_digest: Option<String>,
+    /// Право открывать карточки этого процесса: только после проверенной
+    /// регистрации на своём треде и точной версии CLI.
+    multiple_choice_registration: Option<Registration>,
+    multiple_choice_version_verified: bool,
+    /// Прямой ввод владельца, переданный сопровождением для этой команды.
+    multiple_choice_direct_input: Option<Uuid>,
+    /// Ход, подтверждённый ответом turn/start именно на прямой ввод владельца.
+    multiple_choice_confirmed_turn: Option<DirectTurn>,
+    multiple_choice_live: HashMap<String, LiveDynamicItem>,
+    multiple_choice_consumed: HashSet<String>,
+    multiple_choice_proofs: HashMap<String, Option<bool>>,
+    multiple_choice_diagnostic_noted: bool,
+}
+
+const MAX_DYNAMIC_LIVE: usize = 8;
+const MAX_DYNAMIC_CONSUMED: usize = 64;
+
+struct DirectTurn {
+    turn_id: String,
+    command_id: Uuid,
+}
+
+struct LiveDynamicItem {
+    call_id: String,
+    thread_id: String,
+    turn_id: String,
+    tool: String,
+    namespace_is_null: bool,
+    arguments: Value,
 }
 
 /// Ход, кончившийся лимитом без исчерпанного окна в снимке: свежее чтение
@@ -315,6 +352,7 @@ struct PendingTurn {
     rpc_id: i64,
     command_id: Uuid,
     settings: Option<SettingsChange>,
+    direct_owner_input: bool,
 }
 
 /// Забрать строку каталога из слота и отдать писателю одним вызовом.
@@ -434,6 +472,18 @@ impl CodexAdapter {
             catalog_guard: None,
             catalog_execution: None,
             catalog_was_fork: false,
+            multiple_choice_root_allowed: false,
+            multiple_choice_conversation: None,
+            multiple_choice_store: None,
+            multiple_choice_rollout_digest: None,
+            multiple_choice_registration: None,
+            multiple_choice_version_verified: false,
+            multiple_choice_direct_input: None,
+            multiple_choice_confirmed_turn: None,
+            multiple_choice_live: HashMap::new(),
+            multiple_choice_consumed: HashSet::new(),
+            multiple_choice_proofs: HashMap::new(),
+            multiple_choice_diagnostic_noted: false,
         }
     }
 
@@ -980,6 +1030,9 @@ impl CodexAdapter {
                     }
                 }
                 Incoming::Notification { method, params } => {
+                    if self.handle_multiple_choice_notification(&method, &params) {
+                        return;
+                    }
                     let translated = self.feed_notification(&method, &params);
                     let markable = (method == "item/started")
                         .then(|| params.get("item"))
@@ -1089,7 +1142,274 @@ impl CodexAdapter {
         self.hold.release(item_id, mark, &mut self.events);
     }
 
+    fn apply_request_intake(&mut self, intake: Intake, id: &RpcId) {
+        match intake {
+            Intake::Open(event) => {
+                let phase = match &event {
+                    AdapterEvent::RequestOpened { kind, .. } if kind == "question" => {
+                        Some(Phase::AwaitingAnswer)
+                    }
+                    AdapterEvent::RequestOpened { .. } => Some(Phase::AwaitingPermission),
+                    _ => None,
+                };
+                self.events.push_back(event);
+                if let Some(phase) = phase {
+                    self.events.push_back(AdapterEvent::Phase {
+                        phase,
+                        tool_name: None,
+                        summary: None,
+                    });
+                }
+            }
+            Intake::Reply(line) => self.pending_writes.push_back(line),
+            Intake::Dropped { close, conflict } => {
+                if conflict {
+                    let wire_id = id.to_value();
+                    self.pending_writes
+                        .retain(|line| line.get("id") != Some(&wire_id));
+                }
+                if let Some(request_id) = close {
+                    self.events.push_back(AdapterEvent::RequestClosed {
+                        request_id,
+                        reason: "rpc_id_collision".into(),
+                    });
+                }
+            }
+        }
+        for diagnostic in self.requests.drain_diagnostics() {
+            self.events.push_back(diagnostic);
+        }
+    }
+
+    fn refuse_dynamic_call_intake(&mut self, id: &RpcId, params: &Value) {
+        self.note_multiple_choice_refusal();
+        let intake = self
+            .requests
+            .refuse_dynamic_call(id.clone(), "item/tool/call", params);
+        self.apply_request_intake(intake, id);
+    }
+
+    fn consume_multiple_choice_call(&mut self, call_id: &str) -> bool {
+        if self.multiple_choice_consumed.contains(call_id)
+            || self.multiple_choice_consumed.len() >= MAX_DYNAMIC_CONSUMED
+        {
+            return false;
+        }
+        self.multiple_choice_consumed.insert(call_id.to_owned());
+        true
+    }
+
+    fn on_dynamic_tool_call(&mut self, id: RpcId, params: &Value) {
+        let Some(object) = params.as_object() else {
+            return self.refuse_dynamic_call_intake(&id, params);
+        };
+        const KEYS: [&str; 7] = [
+            "arguments",
+            "callId",
+            "namespace",
+            "supportedResultFormat",
+            "threadId",
+            "turnId",
+            "tool",
+        ];
+        if object.len() != KEYS.len() || KEYS.iter().any(|key| !object.contains_key(*key)) {
+            return self.refuse_dynamic_call_intake(&id, params);
+        }
+        if !object.get("namespace").is_some_and(Value::is_null)
+            || object.get("tool").and_then(Value::as_str) != Some(multiple_choice::TOOL_NAME)
+            || object.get("supportedResultFormat").and_then(Value::as_str)
+                != Some("structuredContent")
+        {
+            return self.refuse_dynamic_call_intake(&id, params);
+        }
+        let (Some(thread_id), Some(turn_id), Some(call_id), Some(arguments)) = (
+            object.get("threadId").and_then(Value::as_str),
+            object.get("turnId").and_then(Value::as_str),
+            object.get("callId").and_then(Value::as_str),
+            object.get("arguments"),
+        ) else {
+            return self.refuse_dynamic_call_intake(&id, params);
+        };
+        if thread_id.is_empty()
+            || turn_id.is_empty()
+            || call_id.is_empty()
+            || call_id.len() > 128
+            || call_id.chars().any(char::is_control)
+            || !arguments.is_object()
+        {
+            return self.refuse_dynamic_call_intake(&id, params);
+        }
+        if !self.multiple_choice_open_eligible(thread_id, turn_id) {
+            self.multiple_choice_live.remove(call_id);
+            self.consume_multiple_choice_call(call_id);
+            return self.refuse_dynamic_call_intake(&id, params);
+        }
+        if self.multiple_choice_consumed.contains(call_id)
+            || self.multiple_choice_consumed.len() >= MAX_DYNAMIC_CONSUMED
+        {
+            return self.refuse_dynamic_call_intake(&id, params);
+        }
+        let matches_live = self.multiple_choice_live.get(call_id).is_some_and(|live| {
+            live.call_id == call_id
+                && live.thread_id == thread_id
+                && live.turn_id == turn_id
+                && live.tool == multiple_choice::TOOL_NAME
+                && live.namespace_is_null
+                && &live.arguments == arguments
+        });
+        if !matches_live {
+            self.multiple_choice_live.remove(call_id);
+            self.consume_multiple_choice_call(call_id);
+            return self.refuse_dynamic_call_intake(&id, params);
+        }
+        let Ok(question) = MultipleChoiceQuestion::parse_arguments(arguments) else {
+            self.multiple_choice_live.remove(call_id);
+            self.consume_multiple_choice_call(call_id);
+            return self.refuse_dynamic_call_intake(&id, params);
+        };
+        self.multiple_choice_live.remove(call_id);
+        self.consume_multiple_choice_call(call_id);
+        if self.requests.has_dynamic_pending() {
+            return self.refuse_dynamic_call_intake(&id, params);
+        }
+        let command_id = self
+            .multiple_choice_confirmed_turn
+            .as_ref()
+            .map(|turn| turn.command_id)
+            .unwrap_or_default();
+        let card_id = format!("dyn-{}", Uuid::now_v7());
+        let intake = self.requests.open_dynamic(
+            id.clone(),
+            "item/tool/call",
+            params,
+            card_id,
+            question,
+            call_id.to_owned(),
+            thread_id.to_owned(),
+            turn_id.to_owned(),
+            command_id,
+            arguments.clone(),
+        );
+        self.apply_request_intake(intake, &id);
+    }
+
+    fn handle_multiple_choice_notification(&mut self, method: &str, params: &Value) -> bool {
+        if method != "item/started" && method != "item/completed" {
+            return false;
+        }
+        let Some(item) = params.get("item") else {
+            return false;
+        };
+        if item.get("type").and_then(Value::as_str) != Some("dynamicToolCall") {
+            return false;
+        }
+        if item.get("tool").and_then(Value::as_str) != Some(multiple_choice::TOOL_NAME) {
+            return false;
+        }
+        if item.get("namespace").is_none_or(Value::is_null) {
+            if method == "item/started" {
+                self.note_dynamic_item_started(params, item);
+            } else {
+                self.note_dynamic_item_completed(params, item);
+            }
+        }
+        // Ни один кадр нашего динамического инструмента не идёт в общую карточку
+        // инструмента и не раскрывает аргументы или результат в диагностике.
+        true
+    }
+
+    fn note_dynamic_item_started(&mut self, params: &Value, item: &Value) {
+        let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(turn_id) = params.get("turnId").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(call_id) = item.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        if call_id.is_empty()
+            || call_id.len() > 128
+            || call_id.chars().any(char::is_control)
+            || item.get("namespace").is_none_or(|value| !value.is_null())
+            || item.get("tool").and_then(Value::as_str) != Some(multiple_choice::TOOL_NAME)
+            || item.get("status").and_then(Value::as_str) != Some("inProgress")
+        {
+            return;
+        }
+        let Some(arguments) = item.get("arguments").filter(|value| value.is_object()) else {
+            return;
+        };
+        // Кадр запуска ещё не разобран как вопрос; не держим в памяти больше
+        // допустимого размера аргументов.
+        let Ok(encoded) = serde_json::to_vec(arguments) else {
+            return;
+        };
+        if encoded.len() > multiple_choice::MAX_SERIALIZED_BYTES
+            || !self.multiple_choice_open_eligible(thread_id, turn_id)
+            || self.multiple_choice_consumed.contains(call_id)
+            || self.multiple_choice_live.contains_key(call_id)
+            || self.multiple_choice_live.len() >= MAX_DYNAMIC_LIVE
+        {
+            return;
+        }
+        self.multiple_choice_live.insert(
+            call_id.to_owned(),
+            LiveDynamicItem {
+                call_id: call_id.to_owned(),
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                tool: multiple_choice::TOOL_NAME.to_owned(),
+                namespace_is_null: true,
+                arguments: arguments.clone(),
+            },
+        );
+    }
+
+    fn note_dynamic_item_completed(&mut self, params: &Value, item: &Value) {
+        let Some(call_id) = item.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(request_id) = self.requests.dynamic_request_id_for_call(call_id) else {
+            self.multiple_choice_live.remove(call_id);
+            return;
+        };
+        let Some(expectation) = self.requests.dynamic_expectation(&request_id) else {
+            return;
+        };
+        let thread_id = params.get("threadId").and_then(Value::as_str);
+        let turn_id = params.get("turnId").and_then(Value::as_str);
+        let matches = item.get("type").and_then(Value::as_str) == Some("dynamicToolCall")
+            && item.get("tool").and_then(Value::as_str) == Some(multiple_choice::TOOL_NAME)
+            && item.get("namespace").is_none_or(Value::is_null)
+            && thread_id == Some(expectation.thread_id.as_str())
+            && turn_id == Some(expectation.turn_id.as_str())
+            && item.get("arguments") == Some(&expectation.arguments);
+        if !matches {
+            return;
+        }
+        self.multiple_choice_live.remove(call_id);
+        let Some(selected) = expectation.selected.as_ref() else {
+            if self.requests.retire_dynamic(&request_id) {
+                self.events.push_back(AdapterEvent::RequestClosed {
+                    request_id,
+                    reason: "cli_cancelled".into(),
+                });
+            }
+            return;
+        };
+        let confirmed = item.get("status").and_then(Value::as_str) == Some("completed")
+            && item.get("success").and_then(Value::as_bool) == Some(true)
+            && completion_matches_content_items(item, selected);
+        self.multiple_choice_proofs
+            .insert(request_id, Some(confirmed));
+    }
+
     fn on_server_request(&mut self, id: RpcId, method: &str, params: &Value) {
+        if method == "item/tool/call" {
+            self.on_dynamic_tool_call(id, params);
+            return;
+        }
         // Занятый RPC id: общая обработка чужого элемента не делается — решает
         // `Requests`, который коллизию отбросит без карточки и ответа.
         let blocked = self.requests.collides(&id, method, params);
@@ -1258,6 +1578,7 @@ impl CodexAdapter {
             Translated::TurnStarted { turn_id } => {
                 // Ход, начатый при открытой команде сжатия, — ход самого сжатия.
                 let compaction = self.compact_pending.is_some() && !self.turn_running();
+                self.multiple_choice_direct_input = None;
                 if compaction {
                     self.compact_turn = true;
                 }
@@ -1355,6 +1676,7 @@ impl CodexAdapter {
             .active()
             .filter(|active| active.turn_id == turn_id)
             .map(|active| active.command_id);
+        self.clear_multiple_choice_turn();
         let was_active = self.outbox.on_turn_completed(&turn_id);
         if let Some(command) = command {
             self.unconfirmed.remove(&command);
@@ -1773,12 +2095,30 @@ impl CodexAdapter {
         self.models = self.list_models().await?;
         self.workdir = spec.workdir.clone();
         self.instructions = spec.instructions.clone();
-        self.seen = CodexHome::resolve(&self.cfg, &self.exec_dir, &owner_env(&self.cfg))
-            .ok()
+        let resolved_home =
+            CodexHome::resolve(&self.cfg, &self.exec_dir, &owner_env(&self.cfg)).ok();
+        self.seen = resolved_home
+            .as_ref()
             .and_then(|home| SeenStore::beside_home(&home.path));
+        self.multiple_choice_store = resolved_home
+            .as_ref()
+            .and_then(|home| RegistrationStore::beside_home(&home.path));
+        self.multiple_choice_rollout_digest = resolved_home
+            .as_ref()
+            .map(|home| rollout_store_digest(&home.owner_home.join("sessions")));
         // Эфемерный только боковой чат: нативная ветка живёт своим тредом и переживает
         // перезапуск.
         self.ephemeral_thread = spec.fork.as_ref().is_some_and(|fork| !fork.is_branch());
+        let fresh_multiple_choice = self.multiple_choice_root_allowed
+            && !self.isolate_mcp
+            && !self.ephemeral_thread
+            && spec.fork.is_none()
+            && spec.native_conversation_id.is_none()
+            && spec.generation == 1
+            && self.multiple_choice_version_verified
+            && self.multiple_choice_store.is_some()
+            && self.multiple_choice_rollout_digest.is_some();
+        self.multiple_choice_registration = None;
         self.dil_hint = crate::adapter::dil_guidance::eligible(spec);
         self.inline_revision = crate::adapter::inline_next_guidance::revision(spec);
         let (instructions, composed_inline) = thread::compose_developer_instructions_and_revision(
@@ -1889,19 +2229,20 @@ impl CodexAdapter {
                 dev: &without_inline,
                 home: None,
             };
-            (self.resume_thread(native, launch).await?, false)
+            let effective = self.resume_thread(native, launch).await?;
+            self.verify_multiple_choice_resume(native, &effective);
+            (effective, false)
         } else {
+            let dynamic_tools = json!([multiple_choice::dynamic_tool()]);
+            let params = thread::thread_start_params_with_dynamic_tools(
+                self.mode,
+                model.as_deref(),
+                &spec.workdir,
+                &instructions,
+                fresh_multiple_choice.then_some(&dynamic_tools),
+            );
             let result = self
-                .rpc_round(
-                    "thread/start",
-                    thread::thread_start_params(
-                        self.mode,
-                        model.as_deref(),
-                        &spec.workdir,
-                        &instructions,
-                    ),
-                    self.handshake_step,
-                )
+                .rpc_round("thread/start", params, self.handshake_step)
                 .await
                 .ok_or(AdapterError::StartFailed("app_server_failed"))?
                 .map_err(|_| AdapterError::StartFailed("thread_start_failed"))?;
@@ -1918,6 +2259,9 @@ impl CodexAdapter {
                 Seen::of_guidance(&spec.instructions, self.dil_hint, composed_inline),
             );
             self.inline_installed = composed_inline;
+            if fresh_multiple_choice {
+                self.register_fresh_multiple_choice(&result, &effective);
+            }
             (effective, false)
         };
         let mut translator = Translator::new(&effective.thread_id, &effective.model);
@@ -1942,6 +2286,199 @@ impl CodexAdapter {
         self.note_effective_cwd(&effective, expected_thread);
         self.effective = Some(effective);
         Ok(started)
+    }
+
+    // --- множественный выбор Codex ---------------------------------------------
+    // Регистрация инструмента и право открывать карточки проверяются независимо:
+    // хаб подтверждает обычный корневой разговор, воркер — собственную регистрацию
+    // на точном треде и прямом вводе владельца для подтверждённого хода.
+
+    fn register_fresh_multiple_choice(&mut self, result: &Value, effective: &thread::Effective) {
+        if effective.cli_version != "0.177.4" || !self.multiple_choice_version_verified {
+            return;
+        }
+        if result
+            .get("thread")
+            .and_then(|thread| thread.get("forkedFromId"))
+            .is_some_and(|value| !value.is_null())
+        {
+            return;
+        }
+        let (Some(conversation_id), Some(store), Some(digest)) = (
+            self.multiple_choice_conversation,
+            self.multiple_choice_store.as_ref(),
+            self.multiple_choice_rollout_digest.as_ref(),
+        ) else {
+            return;
+        };
+        let registration = Registration {
+            contract_version: multiple_choice::CONTRACT_VERSION,
+            conversation_id,
+            thread_id: effective.thread_id.clone(),
+            rollout_store_sha256: digest.clone(),
+        };
+        if let Err(error) = store.write(&registration) {
+            tracing::warn!(
+                kind = "codex_multiple_choice_registration_failed",
+                error_kind = ?error.kind(),
+                "failed to record the multiple-choice tool registration"
+            );
+            self.multiple_choice_registration = None;
+            return;
+        }
+        self.multiple_choice_registration = Some(registration);
+    }
+
+    fn verify_multiple_choice_resume(&mut self, requested: &str, effective: &thread::Effective) {
+        self.multiple_choice_registration = None;
+        if !self.multiple_choice_root_allowed
+            || self.isolate_mcp
+            || self.ephemeral_thread
+            || !self.multiple_choice_version_verified
+            || effective.cli_version != "0.177.4"
+            || effective.thread_id != requested
+        {
+            return;
+        }
+        let (Some(conversation_id), Some(store), Some(digest)) = (
+            self.multiple_choice_conversation,
+            self.multiple_choice_store.as_ref(),
+            self.multiple_choice_rollout_digest.as_ref(),
+        ) else {
+            return;
+        };
+        let Some(registration) = store.read(requested) else {
+            return;
+        };
+        if registration.contract_version == multiple_choice::CONTRACT_VERSION
+            && registration.conversation_id == conversation_id
+            && registration.thread_id == requested
+            && registration.rollout_store_sha256 == *digest
+        {
+            self.multiple_choice_registration = Some(registration);
+        }
+    }
+
+    fn multiple_choice_active(&self) -> bool {
+        if self.eof
+            || self.exited
+            || self.proc.is_none()
+            || self.isolate_mcp
+            || self.ephemeral_thread
+            || !self.multiple_choice_version_verified
+        {
+            return false;
+        }
+        let Some(registration) = self.multiple_choice_registration.as_ref() else {
+            return false;
+        };
+        if registration.contract_version != multiple_choice::CONTRACT_VERSION
+            || self.multiple_choice_conversation != Some(registration.conversation_id)
+            || self.multiple_choice_rollout_digest.as_deref()
+                != Some(registration.rollout_store_sha256.as_str())
+        {
+            return false;
+        }
+        let Some(effective) = self.effective.as_ref() else {
+            return false;
+        };
+        if effective.thread_id != registration.thread_id || effective.cli_version != "0.177.4" {
+            return false;
+        }
+        self.multiple_choice_store
+            .as_ref()
+            .and_then(|store| store.read(&registration.thread_id))
+            .is_some_and(|stored| &stored == registration)
+    }
+
+    fn multiple_choice_open_eligible(&self, thread_id: &str, turn_id: &str) -> bool {
+        if !self.multiple_choice_active() {
+            return false;
+        }
+        let Some(registration) = self.multiple_choice_registration.as_ref() else {
+            return false;
+        };
+        let Some(active) = self.outbox.active() else {
+            return false;
+        };
+        registration.thread_id == thread_id
+            && active.turn_id == turn_id
+            && self
+                .multiple_choice_confirmed_turn
+                .as_ref()
+                .is_some_and(|turn| turn.turn_id == turn_id && turn.command_id == active.command_id)
+    }
+
+    fn multiple_choice_write_eligible(
+        &self,
+        request_id: &str,
+        expectation: &requests::DynamicExpectation,
+    ) -> bool {
+        let Some(registration) = self.multiple_choice_registration.as_ref() else {
+            return false;
+        };
+        self.multiple_choice_active()
+            && registration.thread_id == expectation.thread_id
+            && self.effective.as_ref().is_some_and(|effective| {
+                effective.thread_id == expectation.thread_id && effective.cli_version == "0.177.4"
+            })
+            && self.outbox.active().is_some_and(|active| {
+                active.turn_id == expectation.turn_id && active.command_id == expectation.command_id
+            })
+            && self
+                .multiple_choice_confirmed_turn
+                .as_ref()
+                .is_some_and(|turn| {
+                    turn.turn_id == expectation.turn_id && turn.command_id == expectation.command_id
+                })
+            && self.requests.dynamic_expectation(request_id).is_some()
+            && self
+                .requests
+                .dynamic_request_id_for_call(&expectation.call_id)
+                .is_some_and(|id| id.as_str() == request_id)
+    }
+
+    fn multiple_choice_confirm_turn(&mut self, turn_id: &str, command_id: Uuid) {
+        if !self.multiple_choice_active() {
+            return;
+        }
+        let Some(registration) = self.multiple_choice_registration.as_ref() else {
+            return;
+        };
+        if registration.thread_id
+            != self
+                .effective
+                .as_ref()
+                .map(|effective| effective.thread_id.as_str())
+                .unwrap_or_default()
+        {
+            return;
+        }
+        self.multiple_choice_confirmed_turn = Some(DirectTurn {
+            turn_id: turn_id.to_owned(),
+            command_id,
+        });
+    }
+
+    fn clear_multiple_choice_turn(&mut self) {
+        self.multiple_choice_direct_input = None;
+        self.multiple_choice_confirmed_turn = None;
+        self.multiple_choice_live.clear();
+        self.multiple_choice_consumed.clear();
+        self.multiple_choice_proofs.clear();
+        self.requests.end_dynamic_turn();
+    }
+
+    fn clear_multiple_choice_process(&mut self) {
+        self.multiple_choice_registration = None;
+        self.clear_multiple_choice_turn();
+    }
+
+    fn note_multiple_choice_refusal(&mut self) {
+        if !self.multiple_choice_diagnostic_noted {
+            self.multiple_choice_diagnostic_noted = true;
+            self.diagnostic("multiple_choice_unavailable", false);
+        }
     }
 
     // --- передача ---------------------------------------------------------------
@@ -1984,7 +2521,13 @@ impl CodexAdapter {
         )
         .await
         {
-            Ok(found) => self.catalog_probe_version = Some(found.label().to_owned()),
+            Ok(found) => {
+                self.multiple_choice_version_verified = matches!(
+                    &found,
+                    version::CliVersion::Verified(label) if label == "0.177.4"
+                );
+                self.catalog_probe_version = Some(found.label().to_owned());
+            }
             Err(_) => return None,
         }
         let relay = self
@@ -2160,6 +2703,7 @@ impl CodexAdapter {
             self.events.extend(translator.abandon_children());
         }
         self.requests.next_generation();
+        self.clear_multiple_choice_process();
         self.rpc = RpcClient::new();
         self.responses.clear();
         self.pending_writes.clear();
@@ -2183,6 +2727,7 @@ impl CodexAdapter {
         self.handshake_base().await?;
         let thread_id = self.thread_id();
         let effective = self.resume_thread(&thread_id, launch).await?;
+        self.verify_multiple_choice_resume(&thread_id, &effective);
         self.note_effective_cwd(&effective, Some(&thread_id));
         self.confirm_mcp_statuses(&effective.thread_id);
         Ok(effective)
@@ -2369,6 +2914,7 @@ impl CodexAdapter {
     fn begin_turn(&mut self, turn_id: &str, command_id: Uuid) {
         // Новый ход в любом процессе эпохи: каталог до него не доказан.
         self.invalidate_catalog(SessionCatalogStatus::Busy);
+        self.clear_multiple_choice_turn();
         if let Some(translator) = self.translator.as_mut() {
             translator.begin_turn(turn_id, command_id);
         }
@@ -2460,8 +3006,59 @@ impl CodexAdapter {
         let Some((kind, payload, item_id)) = self.requests.pending_info(request_id) else {
             return DecisionOutcome::NotApplied("request_not_pending".into());
         };
+        let dynamic = self.requests.dynamic_expectation(request_id);
         if !requests::check_decision(&kind, &payload, decision) {
             return DecisionOutcome::NotApplied("decision_invalid".into());
+        }
+        if let Some(expectation) = dynamic {
+            if !self.multiple_choice_write_eligible(request_id, &expectation) {
+                if let Some(line) = self.requests.refuse(request_id) {
+                    self.pending_writes.push_back(line);
+                }
+                return DecisionOutcome::NotApplied("request_not_eligible".into());
+            }
+            let line = match self.requests.answer(request_id, decision) {
+                Ok(line) => line,
+                Err(reason) => return DecisionOutcome::NotApplied(reason.into()),
+            };
+            self.multiple_choice_proofs
+                .insert(request_id.to_owned(), None);
+            if !self.write_request(line).await {
+                self.multiple_choice_proofs.remove(request_id);
+                self.requests.retire_dynamic(request_id);
+                return DecisionOutcome::Undetermined;
+            }
+            let limit = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(Some(confirmed)) = self.multiple_choice_proofs.get(request_id).copied()
+                {
+                    self.multiple_choice_proofs.remove(request_id);
+                    self.requests.retire_dynamic(request_id);
+                    if !confirmed {
+                        return DecisionOutcome::Undetermined;
+                    }
+                    let mut proof = serde_json::Map::new();
+                    proof.insert("request_id".to_owned(), request_id.into());
+                    proof.insert("decision_kind".to_owned(), "answer".into());
+                    proof.insert("item_status".to_owned(), "completed".into());
+                    return DecisionOutcome::Applied(DecisionProof {
+                        proof_kind: "codex_dynamic_tool_completed".into(),
+                        payload: Value::Object(proof),
+                    });
+                }
+                if self.outbox.active().is_none() || self.eof || self.exited {
+                    self.multiple_choice_proofs.remove(request_id);
+                    self.requests.retire_dynamic(request_id);
+                    return DecisionOutcome::Undetermined;
+                }
+                if timeout_at(limit, self.flush_writes()).await.is_err()
+                    || timeout_at(limit, self.pump_once()).await.is_err()
+                {
+                    self.multiple_choice_proofs.remove(request_id);
+                    self.requests.retire_dynamic(request_id);
+                    return DecisionOutcome::Undetermined;
+                }
+            }
         }
         let line = match self.requests.answer(request_id, decision) {
             Ok(line) => line,
@@ -2541,11 +3138,27 @@ impl CodexAdapter {
                 // Поздний ответ turn/start тоже доказывает, что ход с вводом пошёл.
                 self.settle_pending_instructions(pending.command_id);
                 if self.outbox.take_adopted(&turn_id) {
+                    if pending.direct_owner_input
+                        && self.outbox.active().is_some_and(|active| {
+                            active.turn_id == turn_id && active.command_id == pending.command_id
+                        })
+                    {
+                        self.multiple_choice_confirm_turn(&turn_id, pending.command_id);
+                    }
                     return;
                 }
                 match self.outbox.on_turn_response(pending.command_id, &turn_id) {
                     Some(diagnostic) => self.events.push_back(diagnostic),
-                    None => self.begin_turn(&turn_id, pending.command_id),
+                    None => {
+                        self.begin_turn(&turn_id, pending.command_id);
+                        if pending.direct_owner_input
+                            && self.outbox.active().is_some_and(|active| {
+                                active.turn_id == turn_id && active.command_id == pending.command_id
+                            })
+                        {
+                            self.multiple_choice_confirm_turn(&turn_id, pending.command_id);
+                        }
+                    }
                 }
             }
             _ => {
@@ -2634,6 +3247,7 @@ impl CodexAdapter {
         if self.translator.is_none() {
             return TransmitOutcome::Undetermined;
         }
+        let direct_owner_input = self.multiple_choice_direct_input.take() == Some(input.command_id);
         if let Err(reason) = input::validate_settings(
             input
                 .settings
@@ -2738,6 +3352,7 @@ impl CodexAdapter {
             rpc_id: id,
             command_id: input.command_id,
             settings: input.settings.clone(),
+            direct_owner_input: direct_owner_input && input.attempt <= 1,
         });
         if !self.write_request(message).await {
             self.proof_for = None;
@@ -2783,6 +3398,13 @@ impl CodexAdapter {
                 return TransmitOutcome::Undetermined;
             }
             self.begin_turn(&turn_id, input.command_id);
+        }
+        if direct_owner_input
+            && self.outbox.active().is_some_and(|active| {
+                active.turn_id == turn_id && active.command_id == input.command_id
+            })
+        {
+            self.multiple_choice_confirm_turn(&turn_id, input.command_id);
         }
         loop {
             if self.proof_seen {
@@ -2841,6 +3463,22 @@ impl CodexAdapter {
             .map(|effective| effective.thread_id.clone())
             .unwrap_or_default()
     }
+}
+
+fn completion_matches_content_items(item: &Value, selected: &[String]) -> bool {
+    let Some(items) = item.get("contentItems").and_then(Value::as_array) else {
+        return false;
+    };
+    if items.len() != 1 {
+        return false;
+    }
+    let entry = &items[0];
+    entry.get("type").and_then(Value::as_str) == Some("inputText")
+        && entry
+            .get("text")
+            .and_then(Value::as_str)
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .is_some_and(|value| value == json!({ "selected": selected }))
 }
 
 /// Окружение для дома владельца: явный корень из конфигурации подменяет $CODEX_HOME.
@@ -2957,6 +3595,17 @@ async fn drain_to_eof(proc: &mut AppServerProcess, adapter: &mut CodexAdapter) {
 impl Adapter for CodexAdapter {
     fn isolates_mcp(&self) -> bool {
         true
+    }
+
+    fn set_multiple_choice_scope(&mut self, conversation_id: Uuid, enabled: bool) {
+        let enabled = enabled && !conversation_id.is_nil();
+        self.multiple_choice_root_allowed = enabled;
+        self.multiple_choice_conversation = enabled.then_some(conversation_id);
+        self.multiple_choice_registration = None;
+    }
+
+    fn set_direct_owner_input(&mut self, command_id: Uuid, direct: bool) {
+        self.multiple_choice_direct_input = (direct && !command_id.is_nil()).then_some(command_id);
     }
 
     fn inline_suggestion_revision(&self) -> u64 {
@@ -3114,6 +3763,11 @@ impl Adapter for CodexAdapter {
         if matches!(found, version::CliVersion::UntestedNewer(_)) {
             self.diagnostic("untested_cli_version", false);
         }
+        self.multiple_choice_version_verified = matches!(
+            &found,
+            version::CliVersion::Verified(label) if label == "0.177.4"
+        );
+        self.clear_multiple_choice_process();
         self.catalog_probe_version = Some(found.label().to_owned());
         self.mode = PermissionMode::parse(&spec.permission_mode)
             .map_err(|_| AdapterError::StartFailed("unknown_permission_mode"))?;
@@ -3215,6 +3869,13 @@ impl Adapter for CodexAdapter {
     }
 
     async fn refuse_request(&mut self, request_id: &str, _message: &str) {
+        if self.requests.dynamic_expectation(request_id).is_some() {
+            if let Some(line) = self.requests.refuse(request_id) {
+                self.pending_writes.push_back(line);
+            }
+            self.multiple_choice_proofs.remove(request_id);
+            return;
+        }
         let Some((kind, ..)) = self.requests.pending_info(request_id) else {
             return;
         };
@@ -3293,6 +3954,7 @@ impl Adapter for CodexAdapter {
         // сервер уже снял сам, лишний ответ переживает.
         if !self.write_request(message).await {
             self.pending_writes.extend(self.requests.refuse_all());
+            self.clear_multiple_choice_turn();
             return InterruptOutcome::Undetermined;
         }
         let acknowledged = matches!(
@@ -3302,6 +3964,7 @@ impl Adapter for CodexAdapter {
         );
         if !acknowledged {
             self.pending_writes.extend(self.requests.refuse_all());
+            self.clear_multiple_choice_turn();
             return InterruptOutcome::Undetermined;
         }
         let thread_id = self.thread_id();
@@ -3336,6 +3999,7 @@ impl Adapter for CodexAdapter {
         }
         self.pending_writes.extend(self.requests.refuse_subagents());
         self.requests.drop_all();
+        self.clear_multiple_choice_turn();
         InterruptOutcome::Acknowledged
     }
 

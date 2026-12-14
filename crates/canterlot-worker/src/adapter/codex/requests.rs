@@ -56,6 +56,41 @@ struct Pending {
     fingerprint: [u8; 32],
     // На этом типизированном id наблюдён конфликт: ответ сюда больше не доказуем.
     ambiguous: bool,
+    dynamic: Option<DynamicQuestion>,
+}
+
+/// Ожидающий ответ динамический инструмент Codex: отдельная область карточек
+/// `dyn-<uuid>` поверх обычного вопроса. Аргументы и выбранные id не попадают
+/// в `Debug` и диагностику.
+struct DynamicQuestion {
+    question: super::multiple_choice::MultipleChoiceQuestion,
+    call_id: String,
+    thread_id: String,
+    turn_id: String,
+    command_id: uuid::Uuid,
+    arguments: Value,
+    selected: Option<Vec<String>>,
+}
+
+impl fmt::Debug for DynamicQuestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicQuestion")
+            .field("call_id_len", &self.call_id.len())
+            .field("turn_id_len", &self.turn_id.len())
+            .field("command_id", &self.command_id)
+            .field("answered", &self.selected.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub struct DynamicExpectation {
+    pub call_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub command_id: uuid::Uuid,
+    pub arguments: Value,
+    pub selected: Option<Vec<String>>,
 }
 
 // Бронирование типизированного id. Надгробие после отказа или немедленного
@@ -394,15 +429,104 @@ impl Requests {
     // Немедленный ответ (ошибка, отказ elicitation) тоже бронирует id до resolved:
     // до него сервер второй запрос на тот же id законно прислать не может.
     fn reserve_immediate(&mut self, id: &RpcId, fingerprint: [u8; 32]) {
+        self.reserve_immediate_as(id, fingerprint, String::new());
+    }
+
+    fn reserve_immediate_as(&mut self, id: &RpcId, fingerprint: [u8; 32], request_id: String) {
         self.rpc_index.insert(
             id.clone(),
             Occupant {
-                request_id: String::new(),
+                request_id,
                 generation: self.generation,
                 fingerprint,
                 ambiguous: false,
             },
         );
+    }
+
+    fn reject_collision(
+        &mut self,
+        id: RpcId,
+        fingerprint: [u8; 32],
+        method: &str,
+        params: &Value,
+        collision: Collision,
+    ) -> Intake {
+        if matches!(collision, Collision::Duplicate) {
+            return Intake::Dropped {
+                close: None,
+                conflict: false,
+            };
+        }
+        if matches!(collision, Collision::Capacity) {
+            self.capacity_latched = true;
+        }
+        let mut close = None;
+        // Чужой запрос на занятом типизированном id: получатель любого
+        // будущего ответа на этот id больше не доказуем. Живого владельца
+        // без ответа помечаем и просим адаптер закрыть его карточку;
+        // уже отвеченный не трогаем снаружи — исход честно неопределён.
+        if let Some(occupant) = self.rpc_index.get_mut(&id) {
+            occupant.ambiguous = true;
+            let request_id = occupant.request_id.clone();
+            if let Some(pending) = self.pending.get_mut(&request_id)
+                && pending.rpc_id == id
+                && pending.generation == occupant.generation
+            {
+                if !pending.answered && !pending.ambiguous {
+                    close = Some(request_id);
+                }
+                pending.ambiguous = true;
+            }
+        } else if matches!(collision, Collision::Conflict) {
+            // Бронирования на этом типизированном id нет: кадр отклонён по
+            // рендер-ключу (или ключу прежнего поколения). Бронируем сам id
+            // независимо — иначе следующий кадр на нём получил бы ответ
+            // не тому запросу. Первый владелец ключа при этом не страдает.
+            let candidate = self.candidate_request_id(&id, method, params);
+            let mut faulted = false;
+            if let Some(candidate) = &candidate
+                && let Some(pending) = self.pending.get_mut(candidate)
+                && pending.rpc_id == id
+                && pending.generation == self.generation
+            {
+                if !pending.answered && !pending.ambiguous {
+                    close = Some(candidate.clone());
+                }
+                pending.ambiguous = true;
+                faulted = true;
+            }
+            if self.rpc_index.len() < MAX_RESERVATIONS {
+                self.rpc_index.insert(
+                    id.clone(),
+                    Occupant {
+                        request_id: candidate.unwrap_or_default(),
+                        generation: self.generation,
+                        fingerprint,
+                        ambiguous: faulted,
+                    },
+                );
+            } else {
+                self.capacity_latched = true;
+            }
+        }
+        if self.collision_diagnostics < MAX_COLLISION_DIAGNOSTICS {
+            self.collision_diagnostics += 1;
+            self.diagnostics.push(AdapterEvent::Diagnostic {
+                kind: "rpc_id_collision",
+                event_type: if matches!(collision, Collision::Capacity) {
+                    "capacity_exhausted".into()
+                } else {
+                    "conflicting_reuse".into()
+                },
+                required: false,
+                field_names: Vec::new(),
+            });
+        }
+        Intake::Dropped {
+            close,
+            conflict: true,
+        }
     }
 
     pub fn on_server_request(
@@ -416,81 +540,7 @@ impl Requests {
         // Проверка до любых веток, включая немедленные ответы: ответ на занятый
         // id ушёл бы ожидающему запросу, а не этому.
         if let Some(collision) = self.collision(&id, fingerprint, method, params) {
-            if matches!(collision, Collision::Duplicate) {
-                return Intake::Dropped {
-                    close: None,
-                    conflict: false,
-                };
-            }
-            if matches!(collision, Collision::Capacity) {
-                self.capacity_latched = true;
-            }
-            let mut close = None;
-            // Чужой запрос на занятом типизированном id: получатель любого
-            // будущего ответа на этот id больше не доказуем. Живого владельца
-            // без ответа помечаем и просим адаптер закрыть его карточку;
-            // уже отвеченный не трогаем снаружи — исход честно неопределён.
-            if let Some(occupant) = self.rpc_index.get_mut(&id) {
-                occupant.ambiguous = true;
-                let request_id = occupant.request_id.clone();
-                if let Some(pending) = self.pending.get_mut(&request_id)
-                    && pending.rpc_id == id
-                    && pending.generation == occupant.generation
-                {
-                    if !pending.answered && !pending.ambiguous {
-                        close = Some(request_id);
-                    }
-                    pending.ambiguous = true;
-                }
-            } else if matches!(collision, Collision::Conflict) {
-                // Бронирования на этом типизированном id нет: кадр отклонён по
-                // рендер-ключу (или ключу прежнего поколения). Бронируем сам id
-                // независимо — иначе следующий кадр на нём получил бы ответ
-                // не тому запросу. Первый владелец ключа при этом не страдает.
-                let candidate = self.candidate_request_id(&id, method, params);
-                let mut faulted = false;
-                if let Some(candidate) = &candidate
-                    && let Some(pending) = self.pending.get_mut(candidate)
-                    && pending.rpc_id == id
-                    && pending.generation == self.generation
-                {
-                    if !pending.answered && !pending.ambiguous {
-                        close = Some(candidate.clone());
-                    }
-                    pending.ambiguous = true;
-                    faulted = true;
-                }
-                if self.rpc_index.len() < MAX_RESERVATIONS {
-                    self.rpc_index.insert(
-                        id.clone(),
-                        Occupant {
-                            request_id: candidate.unwrap_or_default(),
-                            generation: self.generation,
-                            fingerprint,
-                            ambiguous: faulted,
-                        },
-                    );
-                } else {
-                    self.capacity_latched = true;
-                }
-            }
-            if self.collision_diagnostics < MAX_COLLISION_DIAGNOSTICS {
-                self.collision_diagnostics += 1;
-                self.diagnostics.push(AdapterEvent::Diagnostic {
-                    kind: "rpc_id_collision",
-                    event_type: if matches!(collision, Collision::Capacity) {
-                        "capacity_exhausted".into()
-                    } else {
-                        "conflicting_reuse".into()
-                    },
-                    required: false,
-                    field_names: Vec::new(),
-                });
-            }
-            return Intake::Dropped {
-                close,
-                conflict: true,
-            };
+            return self.reject_collision(id, fingerprint, method, params, collision);
         }
         match method {
             "item/commandExecution/requestApproval" => {
@@ -515,6 +565,7 @@ impl Requests {
                         generation: self.generation,
                         fingerprint,
                         ambiguous: false,
+                        dynamic: None,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -545,6 +596,7 @@ impl Requests {
                         generation: self.generation,
                         fingerprint,
                         ambiguous: false,
+                        dynamic: None,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -575,6 +627,7 @@ impl Requests {
                         generation: self.generation,
                         fingerprint,
                         ambiguous: false,
+                        dynamic: None,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -605,6 +658,7 @@ impl Requests {
                         generation: self.generation,
                         fingerprint,
                         ambiguous: false,
+                        dynamic: None,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -654,6 +708,7 @@ impl Requests {
                         generation: self.generation,
                         fingerprint,
                         ambiguous: false,
+                        dynamic: None,
                     },
                 );
                 Intake::Open(AdapterEvent::RequestOpened {
@@ -679,6 +734,137 @@ impl Requests {
         }
     }
 
+    /// Открыть карточку динамического вопроса: отдельный типизированный id
+    /// `dyn-<uuid>` и обычный JSON-RPC id в общей области бронирований.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_dynamic(
+        &mut self,
+        id: RpcId,
+        method: &str,
+        params: &Value,
+        card_id: String,
+        question: super::multiple_choice::MultipleChoiceQuestion,
+        call_id: String,
+        thread_id: String,
+        turn_id: String,
+        command_id: uuid::Uuid,
+        arguments: Value,
+    ) -> Intake {
+        let Some(uuid) = card_id
+            .strip_prefix("dyn-")
+            .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+        else {
+            return Intake::Dropped {
+                close: None,
+                conflict: false,
+            };
+        };
+        if format!("dyn-{uuid}") != card_id || self.pending.contains_key(&card_id) {
+            return Intake::Dropped {
+                close: None,
+                conflict: false,
+            };
+        }
+        let fingerprint = request_fingerprint(&id, method, params);
+        if let Some(collision) = self.collision(&id, fingerprint, method, params) {
+            return self.reject_collision(id, fingerprint, method, params, collision);
+        }
+        let payload = question.card_payload();
+        self.track(
+            card_id.clone(),
+            Pending {
+                rpc_id: id,
+                kind: "question".into(),
+                payload: payload.clone(),
+                perm: None,
+                item_id: call_id.clone(),
+                available_decisions: None,
+                question_map: Vec::new(),
+                requested: Value::Null,
+                answered: false,
+                generation: self.generation,
+                fingerprint,
+                ambiguous: false,
+                dynamic: Some(DynamicQuestion {
+                    question,
+                    call_id,
+                    thread_id,
+                    turn_id,
+                    command_id,
+                    arguments,
+                    selected: None,
+                }),
+            },
+        );
+        Intake::Open(AdapterEvent::RequestOpened {
+            request_id: card_id,
+            kind: "question".into(),
+            payload,
+        })
+    }
+
+    /// Запрещённый динамический вызов получает фиксированный отказ, но его RPC id
+    /// всё равно бронируется до конца поколения (или разрешённого конфликта).
+    pub fn refuse_dynamic_call(&mut self, id: RpcId, method: &str, params: &Value) -> Intake {
+        let fingerprint = request_fingerprint(&id, method, params);
+        if let Some(collision) = self.collision(&id, fingerprint, method, params) {
+            return self.reject_collision(id, fingerprint, method, params, collision);
+        }
+        let result = serde_json::json!({
+            "success": false,
+            "errorMessage": "Multiple-choice questions are not available in this session.",
+        });
+        // Надгробие помечено как динамическое и снимается вместе с концом хода;
+        // повтор кадра до конца хода всё равно не получит второго ответа.
+        self.reserve_immediate_as(&id, fingerprint, "dyn-refused".into());
+        Intake::Reply(RpcClient::result(&id, result))
+    }
+
+    pub fn dynamic_expectation(&self, request_id: &str) -> Option<DynamicExpectation> {
+        let dynamic = self.pending.get(request_id)?.dynamic.as_ref()?;
+        Some(DynamicExpectation {
+            call_id: dynamic.call_id.clone(),
+            thread_id: dynamic.thread_id.clone(),
+            turn_id: dynamic.turn_id.clone(),
+            command_id: dynamic.command_id,
+            arguments: dynamic.arguments.clone(),
+            selected: dynamic.selected.clone(),
+        })
+    }
+
+    pub fn has_dynamic_pending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| pending.dynamic.is_some())
+    }
+
+    pub fn dynamic_request_id_for_call(&self, call_id: &str) -> Option<String> {
+        self.pending.iter().find_map(|(request_id, pending)| {
+            pending
+                .dynamic
+                .as_ref()
+                .is_some_and(|dynamic| dynamic.call_id == call_id)
+                .then(|| request_id.clone())
+        })
+    }
+
+    /// Убрать динамическую карточку из ожидания, сохранив надгробие RPC id:
+    /// повтор кадра не откроет вторую карточку, ответа больше не будет.
+    pub fn retire_dynamic(&mut self, request_id: &str) -> bool {
+        self.pending
+            .get(request_id)
+            .is_some_and(|pending| pending.dynamic.is_some())
+            && self.pending.remove(request_id).is_some()
+    }
+
+    /// Середина хода сменилась: динамические ожидания и их бронирования прошлого
+    /// хода больше не нужны. Обычные запросы не затрагиваются.
+    pub fn end_dynamic_turn(&mut self) {
+        self.pending.retain(|_, pending| pending.dynamic.is_none());
+        self.rpc_index
+            .retain(|_, occupant| !occupant.request_id.starts_with("dyn-") || occupant.ambiguous);
+    }
+
     // Строка ответа для записи в app-server; ожидание `resolved` — в задаче 7.
     pub fn answer(
         &mut self,
@@ -698,6 +884,19 @@ impl Requests {
         if pending.answered || pending.generation != self.generation {
             return Err("request_not_pending");
         }
+        if let Some(dynamic) = pending.dynamic.as_mut() {
+            let selected = dynamic
+                .question
+                .map_decision(decision)
+                .map_err(|_| "decision_mismatch")?;
+            let result = serde_json::json!({
+                "success": true,
+                "structuredContent": { "selected": selected.clone() },
+            });
+            dynamic.selected = Some(selected);
+            pending.answered = true;
+            return Ok(RpcClient::result(&pending.rpc_id, result));
+        }
         let result = match (pending.perm, decision) {
             (Some(perm), DecisionPayload::Permission { behavior, .. }) => {
                 permission_answer(perm, pending, behavior.clone())
@@ -710,6 +909,16 @@ impl Requests {
     }
 
     pub fn on_resolved(&mut self, rpc_id: &RpcId) -> Option<Resolved> {
+        if let Some(occupant) = self.rpc_index.get(rpc_id)
+            && self
+                .pending
+                .get(&occupant.request_id)
+                .is_some_and(|pending| pending.dynamic.is_some())
+        {
+            // У динамического вызова нет serverRequest/resolved; чужой resolved
+            // не закрывает ожидание и не заменяет доказательство завершения.
+            return None;
+        }
         let occupant = self.rpc_index.remove(rpc_id)?;
         if occupant.generation != self.generation {
             return None;
@@ -750,6 +959,13 @@ impl Requests {
         // повторное использование id и поздний resolved не должны встретить чужой запрос.
         if pending.answered || pending.ambiguous || pending.generation != self.generation {
             return None;
+        }
+        if pending.dynamic.is_some() {
+            let result = serde_json::json!({
+                "success": false,
+                "errorMessage": "Multiple-choice question was closed.",
+            });
+            return Some(RpcClient::result(&pending.rpc_id, result));
         }
         let result = match pending.perm {
             Some(perm) => permission_answer(perm, &pending, PermissionBehavior::Deny),

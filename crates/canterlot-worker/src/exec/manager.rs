@@ -2200,6 +2200,7 @@ impl Actor {
                 send_now_v1: start.capabilities.iter().any(|c| c == "send_now_v1"),
                 prompt_suggestions: prompt_suggestions_enabled(start),
                 inline_suggestion_revision: inline_suggestion_revision(start),
+                multiple_choice_root: multiple_choice_root(start),
                 fork_from_native: start.fork_from_native.clone(),
                 fork_recipe: start.fork_recipe.clone(),
                 fork_at_v1: start.fork_at,
@@ -3805,6 +3806,21 @@ pub fn prompt_suggestions_enabled(start: &StartExecution) -> bool {
             .any(|c| c == crate::session::CAPABILITY_PROMPT_SUGGESTIONS_V1)
 }
 
+/// Происхождение корня Codex multiple-choice передаётся только на согласованном
+/// соединении и только обычному небоковому запуску Codex.
+pub fn multiple_choice_root(start: &StartExecution) -> bool {
+    start.multiple_choice_root
+        && start.harness == "codex"
+        && !start.isolate_mcp
+        && start.canterlot_mcp != "side"
+        && start.fork_from_native.is_empty()
+        && start.fork_recipe.is_none()
+        && start
+            .capabilities
+            .iter()
+            .any(|c| c == crate::session::CAPABILITY_CODEX_MULTIPLE_CHOICE_V1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3927,6 +3943,33 @@ mod tests {
         assert!(!prompt_suggestions_enabled(&start(false, true, false)));
         assert!(!prompt_suggestions_enabled(&start(true, false, false)));
         assert!(!prompt_suggestions_enabled(&start(true, true, true)));
+    }
+
+    #[test]
+    fn multiple_choice_root_needs_the_capability_and_an_ordinary_codex_start() {
+        let start = |flag: bool, capability: bool, isolate: bool, side: bool| StartExecution {
+            harness: "codex".into(),
+            multiple_choice_root: flag,
+            isolate_mcp: isolate,
+            canterlot_mcp: if side { "side".into() } else { String::new() },
+            capabilities: if capability {
+                vec!["pilot_v1".into(), "codex_multiple_choice_v1".into()]
+            } else {
+                vec!["pilot_v1".into()]
+            },
+            ..Default::default()
+        };
+        assert!(multiple_choice_root(&start(true, true, false, false)));
+        assert!(!multiple_choice_root(&start(false, true, false, false)));
+        assert!(!multiple_choice_root(&start(true, false, false, false)));
+        assert!(!multiple_choice_root(&start(true, true, true, false)));
+        assert!(!multiple_choice_root(&start(true, true, false, true)));
+        let mut fork = start(true, true, false, false);
+        fork.fork_recipe = Some(canterlot_proto::worker::v1::ForkRecipe::default());
+        assert!(!multiple_choice_root(&fork));
+        let mut other = start(true, true, false, false);
+        other.harness = "claude_code".into();
+        assert!(!multiple_choice_root(&other));
     }
 
     #[test]

@@ -1348,6 +1348,7 @@ fn n_minus_one_decoders_skip_new_fields() {
         }),
         fork_at: true,
         inline_suggestion_revision: 0,
+        multiple_choice_root: false,
     };
     assert_eq!(
         OldStartExecution::decode(new.encode_to_vec().as_slice()).unwrap(),
@@ -1630,6 +1631,7 @@ fn start_execution_capabilities_machine_report_os_and_limits_snapshot_roundtrip(
         }),
         fork_at_v1: true,
         inline_suggestion_revision: 7,
+        multiple_choice_root: true,
     });
     assert_roundtrip(ipc::CompactRequest {
         command_id: "command".into(),
@@ -3300,6 +3302,32 @@ fn enroll_debug_redacts_code_and_token() {
     };
     assert!(!format!("{request:?}").contains("SECRETCODE"));
     assert!(!format!("{response:?}").contains("SECRETTOKEN"));
+}
+
+#[test]
+fn multiple_choice_transport_fields_are_additive_and_default_false() {
+    use canterlot_proto::worker::ipc;
+    let start = StartExecution {
+        multiple_choice_root: true,
+        ..Default::default()
+    };
+    assert_eq!(start.encode_to_vec(), [0xB0, 0x01, 1]);
+    assert_roundtrip(start);
+    let cli = ipc::StartCli {
+        multiple_choice_root: true,
+        ..Default::default()
+    };
+    assert_eq!(cli.encode_to_vec(), [0xC8, 0x01, 1]);
+    assert_roundtrip(cli);
+    let input = DeliverInput {
+        direct_owner_input: true,
+        ..Default::default()
+    };
+    assert_eq!(input.encode_to_vec(), [0x30, 1]);
+    assert_roundtrip(input);
+    assert!(StartExecution::default().encode_to_vec().is_empty());
+    assert!(ipc::StartCli::default().encode_to_vec().is_empty());
+    assert!(DeliverInput::default().encode_to_vec().is_empty());
 }
 
 #[test]

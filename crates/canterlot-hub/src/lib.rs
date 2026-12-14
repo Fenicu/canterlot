@@ -65,6 +65,7 @@ pub mod model;
 pub mod model_benchmarks;
 pub mod model_resolution;
 pub mod model_usage;
+pub mod multiple_choice;
 pub mod native_source;
 pub mod notify;
 pub mod opencode_catalog;

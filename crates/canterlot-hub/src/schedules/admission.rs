@@ -1290,6 +1290,7 @@ async fn dispatch(
                 Uuid::now_v7(),
                 scheduler.registry().expect("registry checked earlier"),
                 None,
+                false,
             )
             .await
             .map_err(|error| match error {

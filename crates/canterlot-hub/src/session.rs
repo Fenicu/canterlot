@@ -48,6 +48,9 @@ pub const CAPABILITY_PROMPT_SUGGESTIONS_V1: &str = "prompt_suggestions_v1";
 /// Воркер устанавливает статическую инструкцию подсказки в основном ответе Pi, Codex
 /// и OpenCode и подтверждает фактически установленную ревизию согласия в блоке.
 pub const CAPABILITY_INLINE_NEXT_V1: &str = "inline_next_v1";
+/// Воркер регистрирует typed multiple-choice инструмент Codex на доказанном обычном
+/// корневом треде владельца и проверяет прямой ввод для хода.
+pub const CAPABILITY_CODEX_MULTIPLE_CHOICE_V1: &str = "codex_multiple_choice_v1";
 pub const CAPABILITY_SIDE_CHAT_V1: &str = "side_chat_v1";
 /// Воркер присылает конец хода в `RunFinished`; без неё отчёт рутины собрать нельзя.
 pub const CAPABILITY_RUN_OUTCOME_V1: &str = "run_outcome_v1";
