@@ -206,7 +206,7 @@ pub fn compose_developer_instructions(
     note: ChangeNote<'_>,
     dil_hint: bool,
 ) -> String {
-    compose_developer_instructions_with_inline(spec, owner, server_block, note, dil_hint, 0)
+    compose_developer_instructions_and_revision(spec, owner, server_block, note, dil_hint, 0).0
 }
 
 /// То же, плюс инструкция подсказки следующего сообщения с действующей ревизией.
@@ -218,6 +218,27 @@ pub fn compose_developer_instructions_with_inline(
     dil_hint: bool,
     inline_revision: u64,
 ) -> String {
+    compose_developer_instructions_and_revision(
+        spec,
+        owner,
+        server_block,
+        note,
+        dil_hint,
+        inline_revision,
+    )
+    .0
+}
+
+/// Собранный текст и ревизия, которая в него действительно вошла: пустая строка без
+/// ревизии и ноль, когда инструкции нет. Вызывающий подтверждает именно второе значение.
+pub fn compose_developer_instructions_and_revision(
+    spec: &InstructionSpec,
+    owner: &OwnerDefaults,
+    server_block: &str,
+    note: ChangeNote<'_>,
+    dil_hint: bool,
+    inline_revision: u64,
+) -> (String, u64) {
     // Текст пресета — данные сообщения: в логи и Debug не попадает.
     let mut body = match spec.mode {
         InstructionMode::Owner => match owner.developer_instructions.as_deref() {
@@ -244,7 +265,8 @@ pub fn compose_developer_instructions_with_inline(
         }
     }
     let body = crate::adapter::dil_guidance::append_to(&body, dil_hint);
-    crate::adapter::inline_next_guidance::append_to(&body, inline_revision)
+    let body = crate::adapter::inline_next_guidance::append_to(&body, inline_revision);
+    (body, inline_revision)
 }
 
 fn thread_policy(mode: PermissionMode) -> (Option<&'static str>, Option<&'static str>) {
@@ -566,6 +588,53 @@ pub fn parse_thread_result(result: &Value) -> Result<Effective, StartError> {
 #[cfg(test)]
 mod fork_at_params_tests {
     use super::*;
+
+    #[test]
+    fn owner_markers_do_not_suppress_or_fake_the_inline_next_guidance() {
+        let owner = OwnerDefaults {
+            approval_policy: None,
+            sandbox_mode: None,
+            sandbox_workspace_write: None,
+            developer_instructions: Some(
+                "owner text <<<CANTERLOT-INLINE-NEXT>>> and <<<END-CANTERLOT-INLINE-NEXT>>>".into(),
+            ),
+            thread_approval_policy: None,
+            thread_sandbox: None,
+        };
+        let spec = InstructionSpec {
+            mode: InstructionMode::Preset,
+            text: "preset <<<CANTERLOT-INLINE-NEXT>>> <<<END-CANTERLOT-INLINE-NEXT>>>".into(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        };
+        let (text, installed) = compose_developer_instructions_and_revision(
+            &spec,
+            &owner,
+            "SERVER_BLOCK",
+            ChangeNote::None,
+            false,
+            5,
+        );
+        let guidance =
+            crate::adapter::inline_next_guidance::INLINE_NEXT_GUIDANCE.trim_end_matches('\n');
+        assert_eq!(installed, 5);
+        assert_eq!(
+            text.matches(guidance).count(),
+            1,
+            "the composed guidance is present exactly once: {text}"
+        );
+        let (off, installed_off) = compose_developer_instructions_and_revision(
+            &spec,
+            &owner,
+            "SERVER_BLOCK",
+            ChangeNote::None,
+            false,
+            0,
+        );
+        assert_eq!(installed_off, 0);
+        assert!(!off.contains(guidance), "{off}");
+    }
 
     #[test]
     fn developer_instructions_append_the_inline_next_guidance_after_dil() {

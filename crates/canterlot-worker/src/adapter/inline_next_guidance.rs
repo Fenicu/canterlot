@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 /// Текст инструкции целиком, включая delimiters; единственный источник правды.
 pub(crate) const INLINE_NEXT_GUIDANCE: &str = include_str!("inline_next_guidance.txt");
 
+#[cfg(test)]
 const OPEN: &str = "<<<CANTERLOT-INLINE-NEXT>>>";
+#[cfg(test)]
 const CLOSE: &str = "<<<END-CANTERLOT-INLINE-NEXT>>>";
 
 /// Обычный разговор владельца с разрешённой подсказкой: не делегат и не боковой чат.
@@ -33,10 +35,13 @@ pub(crate) fn revision(spec: &StartSpec) -> u64 {
     }
 }
 
-/// Инструкция для текста одной композиции: пустая строка, когда она не положена или
-/// уже есть (ровно один раз на старт, перезапуск, возобновление и ветку).
-pub(crate) fn framed_for(text: &str, revision: u64) -> &'static str {
-    if revision > 0 && !text.contains(OPEN) && !text.contains(CLOSE) {
+/// Инструкция для текста одной композиции: пустая строка, когда ревизии нет.
+///
+/// Наличие маркеров в пользовательском пресете или контексте ничего не доказывает:
+/// владелец может написать их сам, поэтому инструкция не пропускается по тексту.
+/// Однократность обеспечивает вызывающий: каждая композиция собирается заново.
+pub(crate) fn framed_for(_text: &str, revision: u64) -> &'static str {
+    if revision > 0 {
         INLINE_NEXT_GUIDANCE.trim_end_matches('\n')
     } else {
         ""
@@ -173,10 +178,11 @@ mod tests {
         assert_eq!(once.matches(OPEN).count(), 1, "{once}");
         assert_eq!(once.matches(CLOSE).count(), 1, "{once}");
         assert!(once.ends_with(CLOSE), "{once}");
-        assert_eq!(
-            append_to(&once, 4),
-            once,
-            "a second composition adds nothing"
+        // Маркеры в пользовательском тексте не отменяют инструкцию.
+        let with_marker = append_to(&format!("PRESET {OPEN} {CLOSE}"), 4);
+        assert!(
+            with_marker.contains(INLINE_NEXT_GUIDANCE.trim_end_matches('\n')),
+            "{with_marker}"
         );
         assert_eq!(append_to("PRESET", 0), "PRESET");
         assert_eq!(append_to("", 0), "");

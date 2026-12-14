@@ -1781,7 +1781,7 @@ impl CodexAdapter {
         self.ephemeral_thread = spec.fork.as_ref().is_some_and(|fork| !fork.is_branch());
         self.dil_hint = crate::adapter::dil_guidance::eligible(spec);
         self.inline_revision = crate::adapter::inline_next_guidance::revision(spec);
-        let instructions = thread::compose_developer_instructions_with_inline(
+        let (instructions, composed_inline) = thread::compose_developer_instructions_and_revision(
             &spec.instructions,
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
@@ -1905,9 +1905,9 @@ impl CodexAdapter {
             // thread/start применил developerInstructions: тред видел их с начала.
             self.record_seen(
                 &effective.thread_id,
-                Seen::of_guidance(&spec.instructions, self.dil_hint, self.inline_revision),
+                Seen::of_guidance(&spec.instructions, self.dil_hint, composed_inline),
             );
-            self.inline_installed = self.inline_revision;
+            self.inline_installed = composed_inline;
             (effective, false)
         };
         let mut translator = Translator::new(&effective.thread_id, &effective.model);
@@ -2047,7 +2047,7 @@ impl CodexAdapter {
             None
         };
         self.configure_mcp_statuses();
-        let dev = thread::compose_developer_instructions_with_inline(
+        let (dev, composed_inline) = thread::compose_developer_instructions_and_revision(
             &next,
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
@@ -2077,9 +2077,12 @@ impl CodexAdapter {
                 self.effort = effort;
                 // 0.172.0 применяет developerInstructions только на thread/start:
                 // новые инструкции доедут блоком в следующем ходе.
-                self.pending_instructions = Some(PendingInstructions::new(&dev).with_seen(
-                    Seen::of_guidance(&next, self.dil_hint, self.inline_revision),
-                ));
+                self.pending_instructions =
+                    Some(PendingInstructions::new(&dev).with_seen(Seen::of_guidance(
+                        &next,
+                        self.dil_hint,
+                        composed_inline,
+                    )));
                 self.instructions = next;
                 self.codex_home = new_home;
                 self.events.push_back(AdapterEvent::CliRestarted {
@@ -2403,7 +2406,7 @@ impl CodexAdapter {
             revision = self.instructions.revision,
             "thread has not seen the current instructions; sending them with the next turn"
         );
-        let dev = thread::compose_developer_instructions_with_inline(
+        let (dev, composed_inline) = thread::compose_developer_instructions_and_revision(
             &self.instructions,
             &self.owner,
             mcp::SERVER_INSTRUCTIONS,
@@ -2412,7 +2415,7 @@ impl CodexAdapter {
             self.inline_revision,
         );
         self.pending_instructions = Some(PendingInstructions::new(&dev).with_seen(
-            Seen::of_guidance(&self.instructions, self.dil_hint, self.inline_revision),
+            Seen::of_guidance(&self.instructions, self.dil_hint, composed_inline),
         ));
     }
 

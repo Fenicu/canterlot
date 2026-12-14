@@ -188,7 +188,11 @@ impl PresetHarness {
         native: Option<&str>,
         setup: impl FnOnce(&std::path::Path),
     ) -> Self {
-        Self::start_full(instructions, native, "ask", setup).await
+        Self::start_full(instructions, native, "ask", setup, 0).await
+    }
+
+    async fn start_with_inline(instructions: InstructionSpec, inline_revision: u64) -> Self {
+        Self::start_full(instructions, None, "ask", |_| {}, inline_revision).await
     }
 
     async fn start_full(
@@ -196,10 +200,11 @@ impl PresetHarness {
         native: Option<&str>,
         permission: &str,
         setup: impl FnOnce(&std::path::Path),
+        inline_revision: u64,
     ) -> Self {
         let dir = TempDir::new().unwrap();
         setup(dir.path());
-        Self::start_in(dir, instructions, native, permission, None).await
+        Self::start_in(dir, instructions, native, permission, None, inline_revision).await
     }
 
     /// Запуск в готовом каталоге: второе исполнение видит дом и записи первого.
@@ -209,6 +214,7 @@ impl PresetHarness {
         native: Option<&str>,
         permission: &str,
         fork: Option<ForkSpec>,
+        inline_revision: u64,
     ) -> Self {
         let exe = dir.path().join("fake-codex");
         if !exe.exists() {
@@ -248,7 +254,7 @@ impl PresetHarness {
             instructions,
             isolate_mcp: false,
             prompt_suggestions: false,
-            inline_suggestion_revision: 0,
+            inline_suggestion_revision: inline_revision,
             disable_claude_auto_memory: false,
             fork,
         };
@@ -705,6 +711,44 @@ async fn developer_instructions_include_the_dil_guidance_once_by_mode() {
     guided(&preset);
 }
 
+/// Синтетический Codex: инструкция с ревизией едет в запуск и в перезапуск смены
+/// инструкций, а подтверждение остаётся ровно той ревизией, которая в них вошла.
+#[tokio::test]
+async fn inline_guidance_reaches_launch_and_instruction_change() {
+    let mut h = PresetHarness::start_with_inline(owner_spec(), 7).await;
+    let started = h.method_params("thread/start");
+    assert!(
+        started[0]["developerInstructions"]
+            .as_str()
+            .is_some_and(|text| text.contains("<<<CANTERLOT-INLINE-NEXT>>>")),
+        "launch payload lacks the guidance: {}",
+        started[0]["developerInstructions"]
+    );
+    assert_eq!(h.adapter.inline_suggestion_revision(), 7);
+
+    let out = h.transmit(None).await;
+    assert!(matches!(out, TransmitOutcome::Accepted(_)), "{out:?}");
+    h.until_finished().await;
+
+    let out = h.transmit(Some(change(preset_spec("CANARY-DEV-B")))).await;
+    assert!(matches!(out, TransmitOutcome::Accepted(_)), "{out:?}");
+    let resumes = h.method_params("thread/resume");
+    assert!(
+        resumes
+            .last()
+            .is_some_and(|params| params["developerInstructions"]
+                .as_str()
+                .is_some_and(|text| text.contains("<<<CANTERLOT-INLINE-NEXT>>>"))),
+        "resume after the change lacks the guidance: {resumes:?}"
+    );
+    assert_eq!(
+        h.adapter.inline_suggestion_revision(),
+        7,
+        "the acknowledgement stays the revision actually installed"
+    );
+    h.until_finished().await;
+}
+
 #[tokio::test]
 async fn instructions_change_restarts_app_server_and_resumes_with_new_developer_instructions() {
     let mut h = PresetHarness::new().await;
@@ -960,17 +1004,23 @@ async fn switching_back_to_owner_restores_owner_policy_from_config() {
 
 #[tokio::test]
 async fn switching_back_to_owner_restores_policy_seen_at_owner_thread_start() {
-    let mut h = PresetHarness::start_full(owner_spec(), None, "owner", |dir| {
-        write_json(dir, "config.json", json!({"config": {}, "origins": {}}));
-        write_json(
-            dir,
-            "thread.json",
-            json!({"thread": {"id": "thread-1"}, "model": "gpt-6-luna",
+    let mut h = PresetHarness::start_full(
+        owner_spec(),
+        None,
+        "owner",
+        |dir| {
+            write_json(dir, "config.json", json!({"config": {}, "origins": {}}));
+            write_json(
+                dir,
+                "thread.json",
+                json!({"thread": {"id": "thread-1"}, "model": "gpt-6-luna",
                 "approvalPolicy": "untrusted",
                 "sandbox": {"type": "workspaceWrite", "networkAccess": false},
                 "instructionSources": []}),
-        );
-    })
+            );
+        },
+        0,
+    )
     .await;
     assert!(
         h.method_params("thread/start")[0]
@@ -1445,7 +1495,7 @@ async fn deferred_block_reaches_the_thread_in_the_next_execution() {
 
     // Исполнение кончилось раньше следующего хода; новое стартует с пресетом хаба.
     let dir = h.close().await;
-    let mut h = PresetHarness::start_in(dir, spec.clone(), Some(THREAD), "ask", None).await;
+    let mut h = PresetHarness::start_in(dir, spec.clone(), Some(THREAD), "ask", None, 0).await;
     let first = h.one_turn(None, "after-restart").await;
     assert!(first.starts_with(BLOCK_OPEN), "{first}");
     assert!(first.contains("CANARY-DEFERRED"), "{first}");
@@ -1463,7 +1513,7 @@ async fn side_chat_fork_compares_with_the_parent_record_and_writes_none() {
         cut: None,
         side_mcp: true,
     };
-    let mut h = PresetHarness::start_in(dir, spec.clone(), None, "ask", Some(fork)).await;
+    let mut h = PresetHarness::start_in(dir, spec.clone(), None, "ask", Some(fork), 0).await;
     let first = h.one_turn(None, "side-words").await;
     assert!(first.starts_with(BLOCK_OPEN), "{first}");
     assert!(first.contains("CANARY-FORK"), "{first}");
@@ -1483,7 +1533,7 @@ async fn side_chat_fork_compares_with_the_parent_record_and_writes_none() {
         cut: None,
         side_mcp: true,
     };
-    let mut h = PresetHarness::start_in(dir, spec, None, "ask", Some(fork)).await;
+    let mut h = PresetHarness::start_in(dir, spec, None, "ask", Some(fork), 0).await;
     assert_eq!(h.one_turn(None, "side-again").await, "side-again");
 }
 

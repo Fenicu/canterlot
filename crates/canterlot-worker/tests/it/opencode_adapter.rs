@@ -550,6 +550,23 @@ fn session_only() -> Script {
     script
 }
 
+/// Положительный путь OpenCode: ненулевая ревизия пишет отдельный файл инструкции и
+/// подтверждается ровно ею после успешного старта сервера.
+#[tokio::test]
+async fn inline_guidance_revision_is_acked_after_start() {
+    let mut bench = Bench::new(session_only());
+    bench.spec.inline_suggestion_revision = 9;
+    bench.start_ok().await;
+    assert_eq!(bench.adapter.inline_suggestion_revision(), 9);
+    let guidance = std::fs::read_to_string(bench.exec_dir.join("inline-next-guidance.md"))
+        .expect("inline guidance file");
+    assert!(
+        guidance.contains("<<<CANTERLOT-INLINE-NEXT>>>"),
+        "{guidance}"
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
 #[tokio::test]
 async fn start_path_runs_in_the_recorded_order() {
     let mut bench = Bench::new(session_only());

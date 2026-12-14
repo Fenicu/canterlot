@@ -609,6 +609,27 @@ mod tests {
     }
 
     #[test]
+    fn owner_markers_do_not_suppress_the_inline_next_guidance() {
+        let td = TempDir::new().unwrap();
+        let home = td.path().join("home");
+        let workdir = td.path().join("work");
+        fs::create_dir_all(&workdir).unwrap();
+        let spec = InstructionSpec {
+            mode: InstructionMode::Preset,
+            text: "preset <<<CANTERLOT-INLINE-NEXT>>> <<<END-CANTERLOT-INLINE-NEXT>>>".into(),
+            preset_id: None,
+            revision: 1,
+            title: String::new(),
+        };
+        let prepared = prepare(&td.path().join("exec"), &workdir, &home, &spec, false, 4).unwrap();
+        assert!(prepared.inline_included);
+        let text = fs::read_to_string(prepared.path.expect("instructions file")).unwrap();
+        let guidance =
+            crate::adapter::inline_next_guidance::INLINE_NEXT_GUIDANCE.trim_end_matches('\n');
+        assert_eq!(text.matches(guidance).count(), 1, "{text}");
+    }
+
+    #[test]
     fn owner_mode_carries_only_the_inline_next_guidance_when_dil_is_off() {
         let td = TempDir::new().unwrap();
         let home = td.path().join("home");

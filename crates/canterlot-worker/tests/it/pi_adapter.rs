@@ -1623,6 +1623,24 @@ async fn owner_start_keeps_pis_own_discovery_and_appends_only_the_hint() {
     bench.close().await;
 }
 
+/// Положительный путь Pi: ненулевая ревизия едет в файл добавки и подтверждается
+/// после успешного старта ровно этой ревизией.
+#[tokio::test]
+async fn inline_guidance_revision_is_acked_after_start() {
+    let mut bench = Bench::fixture("turn");
+    bench.spec.inline_suggestion_revision = 8;
+    bench.start_ok().await;
+    assert_eq!(bench.adapter.inline_suggestion_revision(), 8);
+    let args = bench.starts().pop().expect("start args");
+    let path = arg_value(&args, "--append-system-prompt").expect("hint file");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("<<<CANTERLOT-INLINE-NEXT>>>"),
+        "guidance missing: {text}"
+    );
+    bench.close().await;
+}
+
 #[tokio::test]
 async fn instruction_change_from_owner_to_clean_restarts_with_the_new_arguments() {
     let mut bench = Bench::fixture("turn");
