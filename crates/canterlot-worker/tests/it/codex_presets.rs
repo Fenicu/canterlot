@@ -742,12 +742,12 @@ async fn inline_guidance_reaches_launch_and_instruction_change() {
         "resume after the change must not carry the guidance: {resumes:?}"
     );
     let turns = h.method_params("turn/start");
-    let turn_carries = turns.last().is_some_and(|params| {
+    let turn_carries = turns.iter().any(|params| {
         params["input"].as_array().is_some_and(|input| {
-            input.iter().all(|item| {
+            input.iter().any(|item| {
                 item["text"]
                     .as_str()
-                    .is_some_and(|text| !text.contains("<<<CANTERLOT-INLINE-NEXT>>>"))
+                    .is_some_and(|text| text.contains("<<<CANTERLOT-INLINE-NEXT>>>"))
             })
         })
     });
