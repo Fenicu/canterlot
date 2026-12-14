@@ -1153,6 +1153,10 @@ export class ChatStore {
     if (!known || known.rev !== projection.rev || known.text !== projection.text) {
       this.inlineProjections.set(blockId, projection);
     }
+    // Живой ответ новее любого незавершённого исторического запроса этого блока:
+    // его поздний ответ не должен стирать проекцию, а повтор того же запроса не нужен.
+    this.#inlineTokens.set(blockId, (this.#inlineTokens.get(blockId) ?? 0) + 1);
+    this.#inlineAsked.set(blockId, `${rev}:${block.text.length}`);
     const insert = safeInlineInsert(view.insert);
     if (!insert) return;
     const facts = this.#runFacts;

@@ -213,6 +213,37 @@ describe('подсказка в основном ответе', () => {
     expect(chat.inlineLive?.insert.source.input_command_id).toBe(CMD);
   });
 
+  it('поздний исторический ответ без предложения не стирает живую проекцию', async () => {
+    let releaseHistorical: ((value: InlineSuggestionView) => void) | undefined;
+    let calls = 0;
+    const inlineSuggestion = vi.fn(async () => {
+      calls += 1;
+      // Первый запрос — исторический до RunFinished: хаб вернёт пусто, но ответ придёт поздно.
+      if (calls === 1)
+        return new Promise<InlineSuggestionView>((resolve) => {
+          releaseHistorical = resolve;
+        });
+      return view(insert());
+    });
+    const chat = chatOf({ inlineSuggestion });
+    chat.markInlineVisible(true);
+    snapshot(chat, { detail: detail('working'), queue: snapshotQueue });
+    apply(chat, startBlock(), finalBlock());
+    await vi.waitFor(() => expect(calls).toBe(1));
+
+    apply(chat, runFinished(), idle());
+    await vi.waitFor(() => expect(chat.inlineLive).not.toBeNull());
+    expect(chat.inlineProjections.get(BLOCK)?.text).toBe('Проверить 日本語 и 🚀.');
+
+    // Старый исторический ответ добирается после живого: проекцию и предложение он не трогает.
+    releaseHistorical?.({ ...view(null), suggestion: null });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(chat.inlineProjections.get(BLOCK)?.text).toBe('Проверить 日本語 и 🚀.');
+    expect(chat.inlineLive?.text).toBe('Проверить 日本語 и 🚀.');
+  });
+
   it('делает событийную финальную проверку, если проекция пришла до простоя', async () => {
     let calls = 0;
     const inlineSuggestion = vi.fn(async () => {
