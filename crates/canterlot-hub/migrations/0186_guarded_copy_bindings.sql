@@ -17,12 +17,14 @@ create table guarded_copy_bindings (
   boundary_input_id uuid not null,
   boundary_command_id uuid not null,
   boundary_dispatch_attempt integer not null check (boundary_dispatch_attempt > 0),
-  boundary_input_seq bigint not null,
-  boundary_feed_seq bigint not null,
-  -- Ключ воркера c2:<64 строчных hex> хранится байт в байт; хаб его не пересчитывает.
+  boundary_input_seq bigint not null check (boundary_input_seq > 0),
+  boundary_feed_seq bigint not null check (boundary_feed_seq > 0),
+  -- Ключ воркера c2:<64 строчных hex, не нулевой> хранится байт в байт; хаб его
+  -- не пересчитывает, а форму сверяет и код, и это ограничение.
   worker_cut_key text not null
-    check (length(worker_cut_key) = 67 and worker_cut_key like 'c2:%'),
-  visible_prefix_input_count bigint not null check (visible_prefix_input_count >= 0),
+    check (worker_cut_key ~ '^c2:[0-9a-f]{64}$'
+       and worker_cut_key <> 'c2:' || repeat('0', 64)),
+  visible_prefix_input_count bigint not null check (visible_prefix_input_count > 0),
   active_input_id uuid,
   active_command_id uuid,
   active_dispatch_attempt integer,
@@ -34,17 +36,23 @@ create table guarded_copy_bindings (
   policy_permission_mode text not null,
   policy_instruction_profile text not null,
   policy_instruction_revision bigint,
-  policy_digest text not null check (length(policy_digest) = 64),
+  -- Отпечаток рабочего каталога ребёнка: путь не хранится, каноничность каталога
+  -- по-прежнему обязана доказать поздняя выдача воркера.
+  workdir_digest text not null check (workdir_digest ~ '^[0-9a-f]{64}$'),
+  policy_digest text not null check (policy_digest ~ '^[0-9a-f]{64}$'),
   -- Отдельный от ключа воркера отпечаток всего рецепта с ребёнком и политикой.
-  recipe_digest text not null check (length(recipe_digest) = 64),
+  recipe_digest text not null check (recipe_digest ~ '^[0-9a-f]{64}$'),
   created_at timestamptz not null default clock_timestamp(),
+  -- Каждая ветка формы названа с явными IS NOT NULL: сравнение с null дало бы UNKNOWN,
+  -- и строка с недостающим активным ходом прошла бы проверку молча.
   check (
     (purpose = 'branch' and active_input_id is null and active_command_id is null
        and active_dispatch_attempt is null and active_input_seq is null
        and active_feed_seq is null)
     or (purpose = 'side' and active_input_id is not null and active_command_id is not null
-       and active_dispatch_attempt > 0 and active_input_seq is not null
-       and active_feed_seq is not null)
+       and active_dispatch_attempt is not null and active_dispatch_attempt > 0
+       and active_input_seq is not null and active_input_seq > 0
+       and active_feed_seq is not null and active_feed_seq > 0)
   )
 );
 create index guarded_copy_bindings_source on guarded_copy_bindings (source_conversation_id);

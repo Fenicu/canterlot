@@ -67,6 +67,9 @@ pub struct GuardedCopyBinding {
     pub policy_permission_mode: String,
     pub policy_instruction_profile: String,
     pub policy_instruction_revision: Option<i64>,
+    /// Отпечаток рабочего каталога ребёнка: сам путь не хранится, а его
+    /// каноничность по-прежнему обязана доказать поздняя выдача воркера.
+    pub workdir_digest: String,
     pub policy_digest: String,
     pub recipe_digest: String,
 }
@@ -110,6 +113,7 @@ impl std::fmt::Debug for GuardedCopyBinding {
                 "policy_instruction_revision",
                 &self.policy_instruction_revision,
             )
+            .field("workdir_digest", &self.workdir_digest)
             .field("policy_digest", &self.policy_digest)
             .field("recipe_digest", &self.recipe_digest)
             .finish_non_exhaustive()
@@ -185,6 +189,7 @@ fn binding_from_row(row: &sqlx::postgres::PgRow) -> Result<GuardedCopyBinding, s
         policy_permission_mode: row.try_get("policy_permission_mode")?,
         policy_instruction_profile: row.try_get("policy_instruction_profile")?,
         policy_instruction_revision: row.try_get("policy_instruction_revision")?,
+        workdir_digest: row.try_get("workdir_digest")?,
         policy_digest: row.try_get("policy_digest")?,
         recipe_digest: row.try_get("recipe_digest")?,
     })
@@ -203,7 +208,7 @@ pub async fn binding_in_tx(
          boundary_feed_seq,worker_cut_key,visible_prefix_input_count,active_input_id,\
          active_command_id,active_dispatch_attempt,active_input_seq,active_feed_seq,policy_model,\
          policy_effort,policy_permission_mode,policy_instruction_profile,\
-         policy_instruction_revision,policy_digest,recipe_digest \
+         policy_instruction_revision,workdir_digest,policy_digest,recipe_digest \
          from guarded_copy_bindings where child_conversation_id=$1",
     )
     .bind(child_conversation_id)
@@ -338,8 +343,16 @@ fn recipe_digest_of(binding: &GuardedCopyBinding) -> String {
             "child_conversation_id",
             binding.child_conversation_id.to_string(),
         ),
+        ("workdir_digest", binding.workdir_digest.clone()),
         ("policy_digest", binding.policy_digest.clone()),
     ])
+}
+
+fn sha256_hex(value: &str) -> String {
+    Sha256::digest(value.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn request_from_selection(
@@ -369,7 +382,9 @@ fn request_from_selection(
 
 /// Регистрация внутри транзакции вызывающего.
 ///
-/// Порядок замков повторяет общий порядок хаба: владелец, затем очередь ребёнка.
+/// Порядок замков повторяет общий порядок хаба: владелец, затем очередь ребёнка,
+/// затем строка самого ребёнка. Без открытой транзакции вызывающего регистрация
+/// запрещена: её замки обязаны держаться до конца записи одной транзакцией.
 /// Очередь ребёнка держится до конца транзакции вызывающего, поэтому обычный старт,
 /// ввод или выдача ребёнка не могут разойтись с регистрацией; выбор источника при
 /// этом берёт свои замки внутри селектора. Дедлок на встречном порядке откатывает
@@ -378,6 +393,11 @@ pub async fn register_in_tx(
     conn: &mut PgConnection,
     request: &RegisterGuardedCopy,
 ) -> Result<GuardedCopyBinding, GuardedCopyError> {
+    // Замки регистрации держатся только внутри транзакции вызывающего: в автокоммите
+    // каждый запрос фиксировался бы сам по себе, и проверка разошлась бы с записью.
+    if !conn.is_in_transaction() {
+        return Err(GuardedCopyError::InvalidRequest);
+    }
     let selection = &request.selection;
     let child_id = request.child_conversation_id;
     if child_id == Uuid::nil()
@@ -399,26 +419,56 @@ pub async fn register_in_tx(
     if !queued {
         return Err(GuardedCopyError::ChildNotFound);
     }
+    // Строка ребёнка берётся сразу за его очередью, как в общем порядке хаба
+    // (очередь, разговор): роль и политика ниже читаются уже под этим замком и
+    // не могут измениться между проверкой и вставкой привязки.
+    let child = sqlx::query(
+        "select c.owner_id,c.machine_id,c.harness,c.side_of,c.side_kind,c.spawn_depth,\
+         c.parent_conversation_id,c.trashed_at,c.workdir,c.model,c.effort,c.permission_mode,\
+         c.instruction_profile,c.instruction_preset_revision,c.crunch_enabled,\
+         c.pending_settings,m.role
+           from conversations c join machines m on m.id=c.machine_id
+          where c.id=$1 for update of c",
+    )
+    .bind(child_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(GuardedCopyError::ChildNotFound)?;
     // Выбор не принимается от вызывающего: те же идентификаторы заново проверяются
     // селектором под его замками в этой же транзакции.
     let fresh = select_native_source_in_tx(conn, &source_request).await?;
     if fresh != *selection {
         return Err(GuardedCopyError::SelectionMismatch);
     }
-    let child = sqlx::query(
-        "select c.owner_id,c.machine_id,c.harness,c.side_of,c.trashed_at,m.role
-           from conversations c join machines m on m.id=c.machine_id
-          where c.id=$1",
-    )
-    .bind(child_id)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or(GuardedCopyError::ChildNotFound)?;
     let side_of: Option<Uuid> = child.try_get("side_of")?;
+    let side_kind: String = child.try_get("side_kind")?;
+    let permission_mode: String = child.try_get("permission_mode")?;
+    let instruction_profile: String = child.try_get("instruction_profile")?;
+    let instruction_revision: Option<i64> = child.try_get("instruction_preset_revision")?;
+    let workdir: String = child.try_get("workdir")?;
+    let pending: serde_json::Value = child.try_get("pending_settings")?;
+    // Роль ребёнка обязана быть ровно создаваемой целью, а не похожей строкой:
+    // делегат и сирота (глубина или родитель), копия отчёта и боковая копия вместо
+    // ветки, а также незастывшая политика (ожидающие настройки) привязку не дают.
+    // Канонический вид боковой копии повторяет `side::insert_copy_in_tx`.
     let purpose_ok = match selection.purpose {
-        NativeSourcePurposeKind::Branch => side_of.is_none(),
-        NativeSourcePurposeKind::Side => side_of == Some(selection.source_conversation_id),
+        NativeSourcePurposeKind::Branch => side_of.is_none() && side_kind != "report",
+        NativeSourcePurposeKind::Side => {
+            side_of == Some(selection.source_conversation_id)
+                && side_kind == "chat"
+                && permission_mode == "read_only"
+                && instruction_profile == "clean"
+                && instruction_revision.is_none()
+                && !child.try_get::<bool, _>("crunch_enabled")?
+        }
     };
+    let source_workdir: String =
+        sqlx::query_scalar("select workdir from conversations where id=$1 and owner_id=$2")
+            .bind(selection.source_conversation_id)
+            .bind(selection.owner_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(GuardedCopyError::ChildMismatch)?;
     if child.try_get::<Uuid, _>("owner_id")? != selection.owner_id
         || child.try_get::<Uuid, _>("machine_id")? != selection.machine_id
         || child.try_get::<String, _>("harness")? != selection.harness
@@ -426,17 +476,18 @@ pub async fn register_in_tx(
             .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("trashed_at")?
             .is_some()
         || child.try_get::<String, _>("role")? == crate::machines::ROLE_RUNNER
+        || child.try_get::<i32, _>("spawn_depth")? != 0
+        || child
+            .try_get::<Option<Uuid>, _>("parent_conversation_id")?
+            .is_some()
+        || !pending
+            .as_object()
+            .is_some_and(|settings| settings.is_empty())
+        || (selection.purpose == NativeSourcePurposeKind::Side && workdir != source_workdir)
         || !purpose_ok
     {
         return Err(GuardedCopyError::ChildMismatch);
     }
-    let policy: (String, String, String, String, Option<i64>) = sqlx::query_as(
-        "select model,effort,permission_mode,instruction_profile,instruction_preset_revision \
-           from conversations where id=$1",
-    )
-    .bind(child_id)
-    .fetch_one(&mut *conn)
-    .await?;
     let (active_input, active_command, active_attempt, active_seq, active_feed) =
         match &selection.active {
             Some(active) => (
@@ -471,11 +522,12 @@ pub async fn register_in_tx(
         active_dispatch_attempt: active_attempt,
         active_input_seq: active_seq,
         active_feed_seq: active_feed,
-        policy_model: policy.0,
-        policy_effort: policy.1,
-        policy_permission_mode: policy.2,
-        policy_instruction_profile: policy.3,
-        policy_instruction_revision: policy.4,
+        policy_model: child.try_get("model")?,
+        policy_effort: child.try_get("effort")?,
+        policy_permission_mode: permission_mode,
+        policy_instruction_profile: instruction_profile,
+        policy_instruction_revision: instruction_revision,
+        workdir_digest: sha256_hex(&workdir),
         policy_digest: String::new(),
         recipe_digest: String::new(),
     };
@@ -519,8 +571,8 @@ pub async fn register_in_tx(
           boundary_feed_seq,worker_cut_key,visible_prefix_input_count,active_input_id,\
           active_command_id,active_dispatch_attempt,active_input_seq,active_feed_seq,\
           policy_model,policy_effort,policy_permission_mode,policy_instruction_profile,\
-          policy_instruction_revision,policy_digest,recipe_digest) \
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29) \
+          policy_instruction_revision,workdir_digest,policy_digest,recipe_digest) \
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30) \
          on conflict (child_conversation_id) do nothing",
     )
     .bind(binding.child_conversation_id)
@@ -553,6 +605,7 @@ pub async fn register_in_tx(
     .bind(&binding.policy_permission_mode)
     .bind(&binding.policy_instruction_profile)
     .bind(binding.policy_instruction_revision)
+    .bind(&binding.workdir_digest)
     .bind(&binding.policy_digest)
     .bind(&binding.recipe_digest)
     .execute(&mut *conn)
@@ -713,6 +766,18 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+        if side_of.is_some() {
+            // Канонический вид боковой копии из `side::insert_copy_in_tx`.
+            sqlx::query(
+                "update conversations set side_kind='chat',permission_mode='read_only',\
+                   instruction_profile='clean',instruction_preset_revision=null,\
+                   crunch_enabled=false,spawn_depth=0,parent_conversation_id=null where id=$1",
+            )
+            .bind(child)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
         child
     }
 
@@ -779,6 +844,7 @@ mod tests {
         assert_eq!(binding.boundary_input_id, history.m2);
         assert_eq!(binding.worker_cut_key, CUT2);
         assert_eq!(binding.policy_model, "synthetic-model");
+        assert_eq!(binding.workdir_digest.len(), 64);
         assert_eq!(binding.policy_digest.len(), 64);
         assert_eq!(binding.recipe_digest.len(), 64);
         assert_ne!(binding.recipe_digest, CUT2[3..]);
@@ -1093,6 +1159,319 @@ mod tests {
         first.commit().await.unwrap();
         let second = handle.await.unwrap().unwrap();
         assert_eq!(second, first_binding);
+    }
+
+    async fn side_selection(pool: &PgPool, history: &History) -> NativeSourceSelection {
+        let (b_input, _) = insert_turn(pool, history, 3, 30, 1, false, None).await;
+        sqlx::query(
+            "update conversation_derived set activity_state='working',activity_evidence='{\"kind\":\"working\",\"phase\":\"generating\"}' where conversation_id=$1",
+        )
+        .bind(history.seed.conversation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=1,hold_reasons='[{\"reason\":\"run_in_progress\"}]' where conversation_id=$1",
+        )
+        .bind(history.seed.conversation_id)
+        .bind(b_input)
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        select_native_source_in_tx(
+            &mut conn,
+            &NativeSourceRequest::side(
+                history.seed.owner_id,
+                history.seed.conversation_id,
+                history.execution,
+                1,
+                b_input,
+                1,
+            ),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn autocommit_and_unsuitable_children_are_refused() {
+        let pool = crate::testkit::db().await;
+        let history = seed_history(&pool).await;
+        let selection = branch_selection(&pool, &history).await;
+        let child = new_child(&pool, &history, None).await;
+
+        // Без открытой транзакции регистрация запрещена до любых чтений и замков.
+        let mut conn = pool.acquire().await.unwrap();
+        let refused = register_in_tx(
+            &mut conn,
+            &RegisterGuardedCopy {
+                child_conversation_id: child,
+                selection: selection.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(refused, Err(GuardedCopyError::InvalidRequest)));
+        assert!(binding_in_tx(&mut conn, child).await.unwrap().is_none());
+        drop(conn);
+
+        // Делегат, сирота и незастывшая политика ветке не подходят.
+        for sql in [
+            "update conversations set spawn_depth=1 where id=$1",
+            "update conversations set parent_conversation_id=$2 where id=$1",
+            "update conversations set pending_settings='{\"model\":\"x\"}'::jsonb where id=$1",
+        ] {
+            let bad = new_child(&pool, &history, None).await;
+            let mut query = sqlx::query(sql).bind(bad);
+            if sql.contains("$2") {
+                query = query.bind(history.seed.conversation_id);
+            }
+            query.execute(&pool).await.unwrap();
+            assert!(
+                matches!(
+                    register(&pool, bad, selection.clone()).await,
+                    Err(GuardedCopyError::ChildMismatch)
+                ),
+                "{sql}"
+            );
+        }
+
+        // Боковой копии нужны ровно канонические вид, режим, изоляция и каталог.
+        let sided = side_selection(&pool, &history).await;
+        for sql in [
+            "update conversations set side_kind='report' where id=$1",
+            "update conversations set permission_mode='owner' where id=$1",
+            "update conversations set instruction_profile='owner' where id=$1",
+            "update conversations set workdir='/tmp/other' where id=$1",
+        ] {
+            let bad = new_child(&pool, &history, Some(history.seed.conversation_id)).await;
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+                .bind(bad)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    register(&pool, bad, sided.clone()).await,
+                    Err(GuardedCopyError::ChildMismatch)
+                ),
+                "{sql}"
+            );
+            // У источника одна боковая копия: испорченную строку убираем до следующей.
+            sqlx::query("delete from queue_state where conversation_id=$1")
+                .bind(bad)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("delete from conversations where id=$1")
+                .bind(bad)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_uses_fresh_row_not_stale_snapshot() {
+        let pool = crate::testkit::db().await;
+        let history = seed_history(&pool).await;
+        let selection = branch_selection(&pool, &history).await;
+        let guarded = new_child(&pool, &history, None).await;
+        register(&pool, guarded, selection).await.unwrap();
+        let plain = new_child(&pool, &history, None).await;
+
+        let guarded_cmd = Uuid::now_v7();
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,dispatch_attempt) \
+             values($1,$2,$3,'start_execution','{}','pending',1)",
+        )
+        .bind(guarded_cmd)
+        .bind(history.seed.machine_id)
+        .bind(guarded)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Устаревший снимок называет команду защитной и чужой разговор: захват
+        // всё равно обязан смотреть в живую строку и отказать.
+        let stale = crate::outbox::CommandRow {
+            id: guarded_cmd,
+            machine_id: history.seed.machine_id,
+            conversation_id: Some(plain),
+            execution_id: None,
+            execution_generation: None,
+            kind: "interrupt".to_owned(),
+            payload: json!({}),
+            dispatch_attempt: 1,
+        };
+        assert!(
+            crate::outbox::claim_for_send(&pool, &stale)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let claimed_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("select dispatch_claimed_at from commands where id=$1")
+                .bind(guarded_cmd)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(claimed_at.is_none());
+
+        // Тот же приём на незащищённом разговоре захватывает по живой строке,
+        // и застрявшая защищённая команда не держит очередь остальных.
+        let plain_cmd = Uuid::now_v7();
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,dispatch_attempt) \
+             values($1,$2,$3,'deliver_input',$4,'pending',1)",
+        )
+        .bind(plain_cmd)
+        .bind(history.seed.machine_id)
+        .bind(plain)
+        .bind(json!({"conversation_id": plain, "content": []}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stale_plain = crate::outbox::CommandRow {
+            id: plain_cmd,
+            machine_id: history.seed.machine_id,
+            conversation_id: Some(guarded),
+            execution_id: None,
+            execution_generation: None,
+            kind: "interrupt".to_owned(),
+            payload: json!({}),
+            dispatch_attempt: 1,
+        };
+        let claimed = crate::outbox::claim_for_send(&pool, &stale_plain)
+            .await
+            .unwrap();
+        assert!(claimed.is_some());
+
+        // Разговор в полезной нагрузке не совпадает со строкой: захват запрещён.
+        let mismatched = Uuid::now_v7();
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,dispatch_attempt) \
+             values($1,$2,$3,'deliver_input',$4,'pending',1)",
+        )
+        .bind(mismatched)
+        .bind(history.seed.machine_id)
+        .bind(plain)
+        .bind(json!({"conversation_id": guarded, "content": []}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let row = crate::outbox::CommandRow {
+            id: mismatched,
+            machine_id: history.seed.machine_id,
+            conversation_id: Some(plain),
+            execution_id: None,
+            execution_generation: None,
+            kind: "deliver_input".to_owned(),
+            payload: json!({}),
+            dispatch_attempt: 1,
+        };
+        assert!(
+            crate::outbox::claim_for_send(&pool, &row)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_checks_reject_bad_binding_shapes() {
+        let pool = crate::testkit::db().await;
+        let history = seed_history(&pool).await;
+        #[allow(clippy::too_many_arguments)]
+        async fn raw_insert(
+            pool: &PgPool,
+            history: &History,
+            child: Uuid,
+            purpose: &str,
+            key: &str,
+            active_attempt: Option<i32>,
+            policy_digest: &str,
+            workdir_digest: &str,
+            boundary_seq: i64,
+            visible: i64,
+        ) -> Result<(), sqlx::Error> {
+            let active = purpose == "side";
+            sqlx::query(
+                "insert into guarded_copy_bindings(child_conversation_id,purpose,owner_id,machine_id,\
+                   source_conversation_id,harness,expected_execution_id,expected_generation,\
+                   accepting_execution_id,accepting_generation,boundary_input_id,boundary_command_id,\
+                   boundary_dispatch_attempt,boundary_input_seq,boundary_feed_seq,worker_cut_key,\
+                   visible_prefix_input_count,active_input_id,active_command_id,active_dispatch_attempt,\
+                   active_input_seq,active_feed_seq,policy_model,policy_effort,policy_permission_mode,\
+                   policy_instruction_profile,workdir_digest,policy_digest,recipe_digest) \
+                 values($1,$2,$3,$4,$5,'pi',$6,1,$6,1,$7,$8,1,$9,10,$10,$11, \
+                   case when $16 then $7 else null end, case when $16 then $8 else null end, $12, \
+                   case when $16 then 2 else null end, case when $16 then 20 else null end, \
+                   'm','e','owner','owner',$13,$14,$15)",
+            )
+            .bind(child)
+            .bind(purpose)
+            .bind(history.seed.owner_id)
+            .bind(history.seed.machine_id)
+            .bind(history.seed.conversation_id)
+            .bind(history.execution)
+            .bind(Uuid::now_v7())
+            .bind(Uuid::now_v7())
+            .bind(boundary_seq)
+            .bind(key)
+            .bind(visible)
+            .bind(active_attempt)
+            .bind(workdir_digest)
+            .bind(policy_digest)
+            .bind("a".repeat(64))
+            .bind(active)
+            .execute(pool)
+            .await?;
+            Ok(())
+        }
+        let hex64 = "a".repeat(64);
+        let good_key = format!("c2:{}", "1".repeat(64));
+        // Исправная строка проходит; каждая испорченная форма отклоняется базой.
+        let ok_child = new_child(&pool, &history, None).await;
+        raw_insert(
+            &pool, &history, ok_child, "branch", &good_key, None, &hex64, &hex64, 1, 1,
+        )
+        .await
+        .unwrap();
+        let cases: Vec<(&str, Option<i32>, &str, &str, &str, i64, i64)> = vec![
+            // purpose, active_attempt, key, policy, workdir, boundary_seq, visible
+            ("side", None, &good_key, &hex64, &hex64, 1, 1),
+            (
+                "branch",
+                None,
+                &format!("c2:{}", "A".repeat(64)),
+                &hex64,
+                &hex64,
+                1,
+                1,
+            ),
+            (
+                "branch",
+                None,
+                &format!("c2:{}", "0".repeat(64)),
+                &hex64,
+                &hex64,
+                1,
+                1,
+            ),
+            ("branch", None, "c2:short", &hex64, &hex64, 1, 1),
+            ("branch", None, &good_key, "Z", &hex64, 1, 1),
+            ("branch", None, &good_key, &hex64, "short", 1, 1),
+            ("branch", None, &good_key, &hex64, &hex64, 0, 1),
+            ("branch", None, &good_key, &hex64, &hex64, 1, 0),
+        ];
+        for (purpose, attempt, key, policy, workdir, seq, visible) in cases {
+            let bad = new_child(&pool, &history, None).await;
+            let result = raw_insert(
+                &pool, &history, bad, purpose, key, attempt, policy, workdir, seq, visible,
+            )
+            .await;
+            assert!(result.is_err(), "{purpose} {key}");
+        }
     }
 
     #[tokio::test]
