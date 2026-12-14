@@ -331,7 +331,8 @@ async fn load_source(
     conversation_id: Uuid,
     block_id: Uuid,
 ) -> Result<Option<SourceRow>, sqlx::Error> {
-    sqlx::query_as(&source_sql())
+    let sql = source_sql();
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(block_id)
         .bind(conversation_id)
         .bind(owner_id)
