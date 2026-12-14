@@ -18,7 +18,7 @@ use tokio::sync::Barrier;
 use uuid::Uuid;
 
 /// Единственная версия предупреждения о цене и полном контексте.
-const NOTICE: i32 = 1;
+const NOTICE: i32 = 2;
 
 struct App {
     owner: Uuid,
@@ -301,6 +301,8 @@ async fn closed_strict_body_rejects_coercion_extra_fields_and_missing_notice() {
         json!({"enabled": true, "expected_revision": 0, "notice_version": null}),
         json!({"enabled": true, "expected_revision": 0, "notice_version": 0}),
         json!({"enabled": true, "expected_revision": 0, "notice_version": NOTICE + 1}),
+        // Старое тело версии 1: прежнее предупреждение больше не даёт согласия.
+        json!({"enabled": true, "expected_revision": 0, "notice_version": 1}),
         json!({"enabled": "true", "expected_revision": 0, "notice_version": NOTICE}),
         json!({"enabled": 1, "expected_revision": 0, "notice_version": NOTICE}),
         json!({"enabled": true, "expected_revision": "0", "notice_version": NOTICE}),
@@ -620,4 +622,129 @@ async fn consent_grants_no_model_call_and_leaves_the_legacy_setting_alone() {
         consent("pi", true, 1, Some(NOTICE)),
         "старая настройка Claude не трогает согласие"
     );
+}
+
+/// Миграция 0188: согласие версии 1 не переносится ни одной строке, включая уже
+/// выключенные, а ревизия только растёт. Подтверждённая ревизия блока необязательна,
+/// но ноль и отрицательное значение запрещены.
+#[sqlx::test(migrations = false)]
+async fn migration_0188_clears_version_one_consent_and_adds_block_revision(pool: PgPool) {
+    let old = sqlx::migrate::Migrator {
+        migrations: canterlot_hub::db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < 188)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(&pool).await.unwrap();
+    let seed = testkit::seed(&pool).await;
+    for (harness, enabled, revision, notice) in [
+        ("pi", true, 5_i64, Some(1)),
+        ("codex", false, 2, Some(1)),
+        ("opencode", false, 1, None),
+    ] {
+        sqlx::query(
+            "insert into suggestion_consent
+                 (owner_id, harness, enabled, revision, notice_version)
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(seed.owner_id)
+        .bind(harness)
+        .bind(enabled)
+        .bind(revision)
+        .bind(notice)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    canterlot_hub::db::MIGRATOR.run(&pool).await.unwrap();
+
+    let rows: Vec<(String, bool, i64, Option<i32>)> = sqlx::query_as(
+        "select harness, enabled, revision, notice_version from suggestion_consent
+          where owner_id = $1 order by harness",
+    )
+    .bind(seed.owner_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("codex".to_owned(), false, 3, None),
+            ("opencode".to_owned(), false, 2, None),
+            ("pi".to_owned(), false, 6, None),
+        ],
+        "every row, including a disabled one, loses version 1 consent"
+    );
+
+    // Включение снова требует именно версию 2; версия 1 не даёт разрешения.
+    for (notice, ok) in [(Some(1), false), (None, false), (Some(2), true)] {
+        let result = sqlx::query(
+            "insert into suggestion_consent
+                 (owner_id, harness, enabled, revision, notice_version)
+             values ($1, 'pi', true, 10, $2)
+             on conflict (owner_id, harness) do update
+                 set enabled = true, revision = 11, notice_version = excluded.notice_version",
+        )
+        .bind(seed.owner_id)
+        .bind(notice)
+        .execute(&pool)
+        .await;
+        assert_eq!(result.is_ok(), ok, "notice {notice:?}");
+        if ok {
+            sqlx::query("delete from suggestion_consent where owner_id = $1")
+                .bind(seed.owner_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    let execution = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions (id, conversation_id, generation, state)
+         values ($1, $2, 1, 'running')",
+    )
+    .bind(execution)
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let block = Uuid::now_v7();
+    sqlx::query(
+        "insert into blocks (block_id, execution_id, conversation_id, kind, state, rev)
+         values ($1, $2, $3, 'text', 'final', 1)",
+    )
+    .bind(block)
+    .bind(execution)
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let stored: Option<i64> =
+        sqlx::query_scalar("select inline_suggestion_revision from blocks where block_id = $1")
+            .bind(block)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, None, "old blocks are not backfilled");
+    for value in [0_i64, -1] {
+        assert!(
+            sqlx::query("update blocks set inline_suggestion_revision = $2 where block_id = $1")
+                .bind(block)
+                .bind(value)
+                .execute(&pool)
+                .await
+                .is_err(),
+            "{value} must violate the check"
+        );
+    }
+    sqlx::query("update blocks set inline_suggestion_revision = 2 where block_id = $1")
+        .bind(block)
+        .execute(&pool)
+        .await
+        .unwrap();
 }

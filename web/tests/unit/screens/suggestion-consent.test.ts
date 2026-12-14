@@ -33,7 +33,7 @@ function view(harness: string, patch: Record<string, unknown> = {}) {
     enabled: false,
     revision: 0,
     notice_version: null,
-    required_notice_version: 1,
+    required_notice_version: 2,
     ...patch,
   };
 }
@@ -160,7 +160,7 @@ describe("settings/SuggestionConsentSetting", () => {
   });
 
   it("refuses_an_unknown_notice_version_without_claiming_off", async () => {
-    respondByHarness({ pi: () => consentResponse("pi", { required_notice_version: 2 }) });
+    respondByHarness({ pi: () => consentResponse("pi", { required_notice_version: 3 }) });
     const target = render();
     const pi = harnessRow(target, "pi");
     await vi.waitFor(() => expect(pi.textContent).toContain("не знает действующей версии"));
@@ -215,21 +215,22 @@ describe("settings/SuggestionConsentSetting", () => {
     expect(group!.getAttribute("aria-label")).toBe("Включение подсказок для Pi");
 
     const terms = [...group!.querySelectorAll("li")].map((item) => item.textContent ?? "");
-    expect(terms).toHaveLength(4);
-    expect(terms[0]).toContain("контекстом этого разговора");
-    expect(terms[1]).toContain("ту же квоту провайдера и тарифа");
+    expect(terms).toHaveLength(5);
+    expect(terms[0]).toContain("отдельного запроса к модели");
+    expect(terms[0]).toContain("отдельной платы нет");
+    expect(terms[1]).toContain("обычные токены этого хода");
     expect(terms[1]).toContain("остаток подписки может уменьшиться");
-    expect(terms[2]).toContain("повторить запрос сам");
-    expect(terms[2]).toContain("после отмены");
-    expect(terms[3]).toContain("Платный API и доплата за превышение не используются");
-    expect(terms[3]).toContain("маршрут или тариф не подтверждён");
+    expect(terms[2]).toContain("Исходный ответ целиком сохраняется в истории");
+    expect(terms[2]).toContain("строкой подсказки");
+    expect(terms[3]).toContain("только по явному действию «Подставить»");
+    expect(terms[3]).toContain("сама она не отправляется");
+    expect(terms[4]).toContain("со следующего исполнения сессии");
+    expect(terms[4]).toContain("сразу запрещает показ и подстановку");
+    expect(terms[4]).toContain("до перезапуска");
     expect(terms.join(" ")).not.toContain("дополнительную квоту");
-    expect(terms.join(" ")).not.toContain("подписки Pi");
-    expect(group!.textContent).toContain("появляются автоматически");
-    expect(group!.textContent).toContain("вручную вы только вставляете или отправляете");
-    expect(group!.textContent).toContain("низком остатке квоты");
-    expect(group!.textContent).toContain("ошибок подряд");
-    expect(group!.textContent).toContain("не гарантирует, что открытая сессия поддерживает");
+    expect(terms.join(" ")).not.toContain("повторить запрос сам");
+    expect(group!.textContent).toContain("в черновик она попадает только по кнопке «Подставить»");
+    expect(group!.textContent).toContain("Ответ может быть без подсказки");
 
     button(pi, "Отмена").click();
     flushSync();
@@ -243,7 +244,7 @@ describe("settings/SuggestionConsentSetting", () => {
   it("enables_only_after_confirmation_with_the_seen_revision_and_notice_version", async () => {
     respondByHarness({ pi: () => consentResponse("pi", { revision: 3 }) });
     putSuggestionConsent.mockResolvedValue(
-      consentResponse("pi", { enabled: true, revision: 4, notice_version: 1 }),
+      consentResponse("pi", { enabled: true, revision: 4, notice_version: 2 }),
     );
     const target = render();
     const pi = harnessRow(target, "pi");
@@ -256,24 +257,24 @@ describe("settings/SuggestionConsentSetting", () => {
     expect(putSuggestionConsent.mock.calls[0]![1]).toEqual({
       enabled: true,
       expected_revision: 3,
-      notice_version: 1,
+      notice_version: 2,
     });
     expect(typeof putSuggestionConsent.mock.calls[0]![2]).toBe("string");
     expect(putSuggestionConsent.mock.calls[0]![2]).not.toBe("");
     expect(putPromptSuggestionSettings).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(switchOf(pi).getAttribute("aria-checked")).toBe("true"));
     expect(stateOf(pi)).toBe("Включено");
-    expect(pi.textContent).toContain("появляются без нового включения");
-    expect(pi.textContent).toContain("не доказывает готовность открытой сессии");
+    expect(pi.textContent).toContain("действует со следующего исполнения сессии");
+    expect(pi.textContent).toContain("выключение сразу запрещает показ и подстановку");
   });
 
   it("disables_without_a_confirmation_and_uses_a_fresh_key_per_action", async () => {
     respondByHarness({
-      codex: () => consentResponse("codex", { enabled: true, revision: 7, notice_version: 1 }),
+      codex: () => consentResponse("codex", { enabled: true, revision: 7, notice_version: 2 }),
     });
     putSuggestionConsent
-      .mockResolvedValueOnce(consentResponse("codex", { enabled: false, revision: 8, notice_version: 1 }))
-      .mockResolvedValueOnce(consentResponse("codex", { enabled: true, revision: 9, notice_version: 1 }));
+      .mockResolvedValueOnce(consentResponse("codex", { enabled: false, revision: 8, notice_version: 2 }))
+      .mockResolvedValueOnce(consentResponse("codex", { enabled: true, revision: 9, notice_version: 2 }));
     const target = render();
     await ready(target, "codex");
     const codex = harnessRow(target, "codex");
@@ -290,7 +291,7 @@ describe("settings/SuggestionConsentSetting", () => {
     expect(putSuggestionConsent.mock.calls[1]![1]).toEqual({
       enabled: true,
       expected_revision: 8,
-      notice_version: 1,
+      notice_version: 2,
     });
     expect(putSuggestionConsent.mock.calls[1]![2]).not.toBe(putSuggestionConsent.mock.calls[0]![2]);
     expect(putSuggestionConsent.mock.calls.every((call) => call[0] === "codex")).toBe(true);
@@ -299,7 +300,7 @@ describe("settings/SuggestionConsentSetting", () => {
 
   it("rejects_a_save_reply_that_reports_the_opposite_value", async () => {
     respondByHarness({});
-    putSuggestionConsent.mockResolvedValue(consentResponse("pi", { enabled: false, revision: 4, notice_version: 1 }));
+    putSuggestionConsent.mockResolvedValue(consentResponse("pi", { enabled: false, revision: 4, notice_version: 2 }));
     const target = render();
     await ready(target);
     const pi = harnessRow(target, "pi");
@@ -309,14 +310,14 @@ describe("settings/SuggestionConsentSetting", () => {
     await vi.waitFor(() => expect(pi.textContent).toContain("не подтверждено"));
     expect(stateOf(pi)).toBe("Не подтверждено");
     expect(pi.querySelector('button[role="switch"]')).toBeNull();
-    expect(pi.textContent).not.toContain("появляются без нового включения");
+    expect(pi.textContent).not.toContain("действует со следующего исполнения сессии");
     expect(putSuggestionConsent).toHaveBeenCalledOnce();
   });
 
   it("rejects_a_save_reply_with_a_stale_or_jumped_revision", async () => {
     for (const revision of [3, 5]) {
       respondByHarness({});
-      putSuggestionConsent.mockResolvedValue(consentResponse("pi", { enabled: true, revision, notice_version: 1 }));
+      putSuggestionConsent.mockResolvedValue(consentResponse("pi", { enabled: true, revision, notice_version: 2 }));
       const target = render();
       await ready(target);
       const pi = harnessRow(target, "pi");
@@ -324,7 +325,7 @@ describe("settings/SuggestionConsentSetting", () => {
       await vi.waitFor(() => expect(pi.textContent).toContain("не подтверждено"));
       expect(stateOf(pi)).toBe("Не подтверждено");
       expect(pi.querySelector('button[role="switch"]')).toBeNull();
-      expect(pi.textContent).not.toContain("появляются без нового включения");
+      expect(pi.textContent).not.toContain("действует со следующего исполнения сессии");
       if (instance) void unmount(instance);
       instance = undefined;
       document.body.textContent = "";
@@ -336,7 +337,7 @@ describe("settings/SuggestionConsentSetting", () => {
 
   it("rejects_a_disable_reply_that_drops_the_persisted_notice", async () => {
     respondByHarness({
-      pi: () => consentResponse("pi", { enabled: true, revision: 7, notice_version: 1 }),
+      pi: () => consentResponse("pi", { enabled: true, revision: 7, notice_version: 2 }),
     });
     putSuggestionConsent.mockResolvedValue(consentResponse("pi", { enabled: false, revision: 8, notice_version: null }));
     const target = render();
@@ -357,7 +358,7 @@ describe("settings/SuggestionConsentSetting", () => {
         reads += 1;
         return reads === 1
           ? consentResponse("pi", { revision: 1 })
-          : consentResponse("pi", { enabled: true, revision: 2, notice_version: 1 });
+          : consentResponse("pi", { enabled: true, revision: 2, notice_version: 2 });
       },
     });
     putSuggestionConsent.mockRejectedValue(apiError(409, "version_conflict"));
@@ -422,7 +423,7 @@ describe("settings/SuggestionConsentSetting", () => {
         reads += 1;
         return reads === 1
           ? consentResponse("pi", { revision: 1 })
-          : consentResponse("pi", { enabled: true, revision: 2, notice_version: 1 });
+          : consentResponse("pi", { enabled: true, revision: 2, notice_version: 2 });
       },
     });
     putSuggestionConsent.mockRejectedValue(new NetworkError("connection dropped"));
@@ -447,7 +448,7 @@ describe("settings/SuggestionConsentSetting", () => {
 
   it("keeps_a_failed_disable_unknown_and_does_not_retry", async () => {
     respondByHarness({
-      pi: () => consentResponse("pi", { enabled: true, revision: 7, notice_version: 1 }),
+      pi: () => consentResponse("pi", { enabled: true, revision: 7, notice_version: 2 }),
     });
     putSuggestionConsent.mockRejectedValue(new NetworkError("connection dropped"));
     const target = render();
@@ -464,7 +465,7 @@ describe("settings/SuggestionConsentSetting", () => {
 
   it("sends_one_put_for_repeated_clicks_while_the_first_is_in_flight", async () => {
     respondByHarness({
-      pi: () => consentResponse("pi", { enabled: true, revision: 7, notice_version: 1 }),
+      pi: () => consentResponse("pi", { enabled: true, revision: 7, notice_version: 2 }),
     });
     const reply = deferred<unknown>();
     putSuggestionConsent.mockReturnValue(reply.promise);
@@ -479,7 +480,7 @@ describe("settings/SuggestionConsentSetting", () => {
     expect(putSuggestionConsent).toHaveBeenCalledOnce();
     expect(putSuggestionConsent.mock.calls[0]![1]).toEqual({ enabled: false, expected_revision: 7 });
 
-    reply.resolve(consentResponse("pi", { enabled: false, revision: 8, notice_version: 1 }));
+    reply.resolve(consentResponse("pi", { enabled: false, revision: 8, notice_version: 2 }));
     await vi.waitFor(() => expect(switchOf(pi).getAttribute("aria-checked")).toBe("false"));
     expect(putSuggestionConsent).toHaveBeenCalledOnce();
   });
@@ -513,7 +514,7 @@ describe("settings/SuggestionConsentSetting", () => {
     void unmount(instance!);
     instance = undefined;
     expect(() =>
-      resolvePi?.(consentResponse("pi", { enabled: true, revision: 5, notice_version: 1 })),
+      resolvePi?.(consentResponse("pi", { enabled: true, revision: 5, notice_version: 2 })),
     ).not.toThrow();
     await Promise.resolve();
     await Promise.resolve();
@@ -558,23 +559,23 @@ describe("settings/PromptSuggestionSetting stays the Claude setting", () => {
 });
 
 function consent(patch: Partial<Consent> = {}): Consent {
-  return { enabled: false, revision: 0, noticeVersion: null, requiredNoticeVersion: 1, ...patch };
+  return { enabled: false, revision: 0, noticeVersion: null, requiredNoticeVersion: 2, ...patch };
 }
 
 describe("suggestionConsent model", () => {
   it("enforces_the_absent_row_invariants", () => {
     expect(readConsent("pi", view("pi"))).toEqual({ ok: true, consent: consent() });
-    expect(readConsent("pi", view("pi", { enabled: true, notice_version: 1 })).ok).toBe(false);
-    expect(readConsent("pi", view("pi", { notice_version: 1 })).ok).toBe(false);
+    expect(readConsent("pi", view("pi", { enabled: true, notice_version: 2 })).ok).toBe(false);
+    expect(readConsent("pi", view("pi", { notice_version: 2 })).ok).toBe(false);
   });
 
   it("accepts_only_a_supported_notice_version_on_a_persisted_row", () => {
     expect(readConsent("pi", view("pi", { enabled: false, revision: 1 })).ok).toBe(true);
-    expect(readConsent("pi", view("pi", { enabled: false, revision: 2, notice_version: 1 })).ok).toBe(true);
-    expect(readConsent("pi", view("pi", { enabled: true, revision: 3, notice_version: 1 })).ok).toBe(true);
-    expect(readConsent("pi", view("pi", { enabled: true, revision: 3, notice_version: 2 })).ok).toBe(false);
+    expect(readConsent("pi", view("pi", { enabled: false, revision: 2, notice_version: 2 })).ok).toBe(true);
+    expect(readConsent("pi", view("pi", { enabled: true, revision: 3, notice_version: 2 })).ok).toBe(true);
+    expect(readConsent("pi", view("pi", { enabled: true, revision: 3, notice_version: 1 })).ok).toBe(false);
     expect(readConsent("pi", view("pi", { enabled: true, revision: 3, notice_version: null })).ok).toBe(false);
-    expect(readConsent("pi", view("pi", { enabled: false, revision: 3, notice_version: 2 })).ok).toBe(false);
+    expect(readConsent("pi", view("pi", { enabled: false, revision: 3, notice_version: 1 })).ok).toBe(false);
   });
 
   it("rejects_malformed_fields_and_foreign_harnesses", () => {
@@ -589,22 +590,22 @@ describe("suggestionConsent model", () => {
   });
 
   it("reports_a_future_notice_version_as_unsupported", () => {
-    expect(readConsent("pi", view("pi", { required_notice_version: 2 }))).toEqual({
+    expect(readConsent("pi", view("pi", { required_notice_version: 3 }))).toEqual({
       ok: false,
       reason: "unsupported",
     });
   });
 
   it("confirms_only_the_exact_requested_write", () => {
-    expect(confirmsWrite(consent({ enabled: true, revision: 4, noticeVersion: 1 }), {
+    expect(confirmsWrite(consent({ enabled: true, revision: 4, noticeVersion: 2 }), {
       enabled: true,
       expectedRevision: 3,
-      noticeVersion: 1,
+      noticeVersion: 2,
     })).toBe(true);
-    expect(confirmsWrite(consent({ enabled: false, revision: 8, noticeVersion: 1 }), {
+    expect(confirmsWrite(consent({ enabled: false, revision: 8, noticeVersion: 2 }), {
       enabled: false,
       expectedRevision: 7,
-      noticeVersion: 1,
+      noticeVersion: 2,
     })).toBe(true);
     expect(confirmsWrite(consent({ enabled: false, revision: 8 }), {
       enabled: false,
@@ -612,35 +613,35 @@ describe("suggestionConsent model", () => {
       noticeVersion: null,
     })).toBe(true);
 
-    expect(confirmsWrite(consent({ enabled: false, revision: 4, noticeVersion: 1 }), {
+    expect(confirmsWrite(consent({ enabled: false, revision: 4, noticeVersion: 2 }), {
       enabled: true,
       expectedRevision: 3,
-      noticeVersion: 1,
+      noticeVersion: 2,
     })).toBe(false);
-    expect(confirmsWrite(consent({ enabled: true, revision: 3, noticeVersion: 1 }), {
+    expect(confirmsWrite(consent({ enabled: true, revision: 3, noticeVersion: 2 }), {
       enabled: true,
       expectedRevision: 3,
-      noticeVersion: 1,
+      noticeVersion: 2,
     })).toBe(false);
-    expect(confirmsWrite(consent({ enabled: true, revision: 5, noticeVersion: 1 }), {
+    expect(confirmsWrite(consent({ enabled: true, revision: 5, noticeVersion: 2 }), {
       enabled: true,
       expectedRevision: 3,
-      noticeVersion: 1,
+      noticeVersion: 2,
     })).toBe(false);
-    expect(confirmsWrite(consent({ enabled: true, revision: 4, noticeVersion: 1 }), {
+    expect(confirmsWrite(consent({ enabled: true, revision: 4, noticeVersion: 2 }), {
       enabled: true,
       expectedRevision: Number.MAX_SAFE_INTEGER,
-      noticeVersion: 1,
+      noticeVersion: 2,
     })).toBe(false);
-    expect(confirmsWrite(consent({ enabled: false, revision: 8, noticeVersion: 1 }), {
+    expect(confirmsWrite(consent({ enabled: false, revision: 8, noticeVersion: 2 }), {
       enabled: false,
       expectedRevision: 7,
-      noticeVersion: 1,
+      noticeVersion: 2,
     })).toBe(true);
     expect(confirmsWrite(consent({ enabled: false, revision: 8, noticeVersion: null }), {
       enabled: false,
       expectedRevision: 7,
-      noticeVersion: 1,
+      noticeVersion: 2,
     })).toBe(false);
   });
 });

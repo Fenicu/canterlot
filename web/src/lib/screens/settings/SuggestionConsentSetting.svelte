@@ -6,7 +6,7 @@
   import { ApiError, NetworkError } from '#lib/api/http.js';
   import Button from '#lib/ui/Button.svelte';
   import {
-    AUTOMATIC_NOTE, ENABLED_NOTE, PAUSE_NOTE, PERMISSION_NOTE, SUGGESTION_HARNESSES,
+    ENABLED_NOTE, INSERT_NOTE, OPTIONAL_NOTE, RESTART_NOTE, SUGGESTION_HARNESSES,
     SUPPORTED_NOTICE_VERSION, conflictRereadFailedText, conflictShownText, conflictText,
     confirmsWrite, loadFailureText, noticeLines, readConsent, repeatConflictText,
     unconfirmedResponseText, unknownOutcomeText,
@@ -245,8 +245,8 @@
             <ul class="terms">
               {#each noticeLines() as line (line)}<li>{line}</li>{/each}
             </ul>
-            <p class="note">{AUTOMATIC_NOTE}</p>
-            <p class="note">{PERMISSION_NOTE}</p>
+            <p class="note">{INSERT_NOTE}</p>
+            <p class="note">{OPTIONAL_NOTE}</p>
             <div class="actions">
               <Button variant="primary" onclick={() => void save(row.id, true)}>Включить подсказки для {row.title}</Button>
               <Button onclick={() => cancelConfirm(row.id)}>Отмена</Button>
@@ -263,7 +263,7 @@
           {#if row.error}<p class="note" role="status">{row.error}</p>{/if}
           {#if row.enabled}
             <p class="note">{ENABLED_NOTE}</p>
-            <p class="note">{PAUSE_NOTE}</p>
+            <p class="note">{RESTART_NOTE}</p>
           {/if}
         {:else}
           <p class="note">Загружаю разрешение…</p>
