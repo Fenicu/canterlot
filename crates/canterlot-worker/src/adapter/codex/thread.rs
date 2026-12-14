@@ -610,7 +610,7 @@ mod fork_at_params_tests {
         );
         assert!(!off.contains("CANTERLOT-INLINE-NEXT"), "{off}");
         assert!(!off.contains("CANTERLOT-DIL-GUIDANCE"), "{off}");
-        assert_eq!(off, "SERVER_BLOCK");
+        assert_eq!(off, "", "«Без инструкций» stays empty without hints");
     }
 
     #[test]
