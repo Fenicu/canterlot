@@ -7,7 +7,7 @@ use canterlot_hub::{
     http::{self, AppState},
     testkit::{self, TestClient, TestResponse},
 };
-use canterlot_proto::worker::v1::BlockStarted;
+use canterlot_proto::worker::v1::{BlockStarted, JournalOpened};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use sqlx::PgPool;
@@ -623,10 +623,26 @@ async fn a_marker_inside_a_streaming_block_is_not_a_projection() {
     });
     let records = canterlot_proto::worker::v1::JournalRecords {
         journal_id: journal.to_string(),
-        records: vec![canterlot_proto::worker::v1::JournalRecord {
-            seq: 1,
-            body: Some(canterlot_proto::worker::v1::RecordBody { body: Some(body) }),
-        }],
+        records: vec![
+            canterlot_proto::worker::v1::JournalRecord {
+                seq: 1,
+                body: Some(canterlot_proto::worker::v1::RecordBody {
+                    body: Some(
+                        canterlot_proto::worker::v1::record_body::Body::JournalOpened(
+                            JournalOpened {
+                                execution_id: turn.execution_id.to_string(),
+                                generation: turn.generation as u64,
+                                supervisor_protocol_version: 1,
+                            },
+                        ),
+                    ),
+                }),
+            },
+            canterlot_proto::worker::v1::JournalRecord {
+                seq: 2,
+                body: Some(canterlot_proto::worker::v1::RecordBody { body: Some(body) }),
+            },
+        ],
     };
     let digest = sha2::Sha256::digest(app.machine.as_bytes());
     canterlot_hub::ingest::Ingest::new(app.pool.clone())
