@@ -740,7 +740,10 @@ mod tests {
                             && state.hang_message
                         {
                             drop(state);
-                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            // Ответа нет и не будет: соединение держит ожидание,
+                            // клиент доказательства уходит по своему сроку.
+                            std::future::pending::<()>().await;
+                            #[allow(unreachable_code)]
                             (
                                 200,
                                 json!({"data": [], "cursor": {"previous": null, "next": null}}),
