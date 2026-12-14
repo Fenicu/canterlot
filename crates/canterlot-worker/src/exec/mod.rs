@@ -158,7 +158,7 @@ pub(crate) fn valid_session_catalog_reply(reply: &SessionCatalogReply) -> bool {
             let expected_kind = match request.harness.as_str() {
                 "codex" => SessionCatalogEntryKind::CodexProjectSkill as i32,
                 "pi" => SessionCatalogEntryKind::PiProjectSkill as i32,
-                "opencode" => SessionCatalogEntryKind::OpenCodeProjectSkill as i32,
+                "opencode" => SessionCatalogEntryKind::OpencodeProjectSkill as i32,
                 _ => return false,
             };
             let mut selections = std::collections::HashSet::new();

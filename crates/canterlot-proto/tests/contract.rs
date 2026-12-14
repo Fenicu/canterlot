@@ -1806,11 +1806,11 @@ fn session_catalog_messages_roundtrip_and_hide_names_and_ids() {
         snapshot_id: Uuid::now_v7().to_string(),
         entries: vec![SessionCatalogEntry {
             selection_id: Uuid::now_v7().to_string(),
-            kind: SessionCatalogEntryKind::OpenCodeProjectSkill as i32,
+            kind: SessionCatalogEntryKind::OpencodeProjectSkill as i32,
             name: "review".into(),
         }],
     };
-    assert_eq!(SessionCatalogEntryKind::OpenCodeProjectSkill as i32, 3);
+    assert_eq!(SessionCatalogEntryKind::OpencodeProjectSkill as i32, 3);
     let encoded = ControlUp {
         msg: Some(control_up::Msg::SessionCatalog(opencode_reply)),
     };

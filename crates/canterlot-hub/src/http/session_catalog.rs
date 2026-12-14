@@ -271,7 +271,7 @@ fn view_of(
     let expected_kind = match harness {
         "codex" => SessionCatalogEntryKind::CodexProjectSkill as i32,
         "pi" => SessionCatalogEntryKind::PiProjectSkill as i32,
-        "opencode" => SessionCatalogEntryKind::OpenCodeProjectSkill as i32,
+        "opencode" => SessionCatalogEntryKind::OpencodeProjectSkill as i32,
         _ => return SessionCatalogView::unavailable(),
     };
     match reply {

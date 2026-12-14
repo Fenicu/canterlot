@@ -60,7 +60,7 @@ fn entry(name: &str, harness: &str) -> SessionCatalogEntry {
         selection_id: Uuid::now_v7().to_string(),
         kind: match harness {
             "pi" => SessionCatalogEntryKind::PiProjectSkill as i32,
-            "opencode" => SessionCatalogEntryKind::OpenCodeProjectSkill as i32,
+            "opencode" => SessionCatalogEntryKind::OpencodeProjectSkill as i32,
             _ => SessionCatalogEntryKind::CodexProjectSkill as i32,
         },
         name: name.to_owned(),

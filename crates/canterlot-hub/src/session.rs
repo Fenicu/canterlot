@@ -253,7 +253,7 @@ fn valid_session_catalog_reply(reply: &SessionCatalogReply) -> bool {
                     canterlot_proto::worker::v1::SessionCatalogEntryKind::PiProjectSkill as i32
                 }
                 Some("opencode") => {
-                    canterlot_proto::worker::v1::SessionCatalogEntryKind::OpenCodeProjectSkill
+                    canterlot_proto::worker::v1::SessionCatalogEntryKind::OpencodeProjectSkill
                         as i32
                 }
                 _ => return false,
@@ -3099,7 +3099,7 @@ mod tests {
             &Uuid::now_v7().to_string(),
             vec![SessionCatalogEntry {
                 selection_id: Uuid::now_v7().to_string(),
-                kind: SessionCatalogEntryKind::OpenCodeProjectSkill as i32,
+                kind: SessionCatalogEntryKind::OpencodeProjectSkill as i32,
                 name: "deploy".to_owned(),
             }],
         );
@@ -3114,7 +3114,7 @@ mod tests {
         assert_eq!(reply.entries[0].name, "deploy");
         assert_eq!(
             reply.entries[0].kind,
-            SessionCatalogEntryKind::OpenCodeProjectSkill as i32
+            SessionCatalogEntryKind::OpencodeProjectSkill as i32
         );
         assert!(registry.has_session_catalog_capability(machine, "opencode"));
     }

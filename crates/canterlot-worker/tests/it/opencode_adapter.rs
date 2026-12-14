@@ -3542,7 +3542,7 @@ async fn live_catalog_lists_verified_project_skills_without_prompting() {
     assert_eq!(names, ["p168-visible"]);
     assert_eq!(
         reply.entries[0].kind,
-        SessionCatalogEntryKind::OpenCodeProjectSkill as i32
+        SessionCatalogEntryKind::OpencodeProjectSkill as i32
     );
     let requests = bench.fake.requests();
     let skill_requests: Vec<&Value> = requests

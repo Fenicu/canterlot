@@ -385,9 +385,9 @@ impl LiveCatalog {
                 return;
             };
             match pending.receiver.try_recv() {
-                Ok(attempt) => Some(attempt),
+                Ok(attempt) => attempt,
                 Err(mpsc::error::TryRecvError::Empty) => return,
-                Err(mpsc::error::TryRecvError::Disconnected) => Some(CatalogAttempt::Unavailable),
+                Err(mpsc::error::TryRecvError::Disconnected) => CatalogAttempt::Unavailable,
             }
         };
         let Some(mut pending) = self.pending.take() else {
@@ -546,7 +546,7 @@ fn reply_from_attempt(
         }
         entries.push(SessionCatalogEntry {
             selection_id: Uuid::now_v7().to_string(),
-            kind: SessionCatalogEntryKind::OpenCodeProjectSkill as i32,
+            kind: SessionCatalogEntryKind::OpencodeProjectSkill as i32,
             name,
         });
     }

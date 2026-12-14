@@ -6347,7 +6347,7 @@ mod tests {
         .await;
         let opencode_entry = canterlot_proto::worker::v1::SessionCatalogEntry {
             selection_id: Uuid::now_v7().to_string(),
-            kind: canterlot_proto::worker::v1::SessionCatalogEntryKind::OpenCodeProjectSkill as i32,
+            kind: canterlot_proto::worker::v1::SessionCatalogEntryKind::OpencodeProjectSkill as i32,
             name: "deploy".into(),
         };
         write_catalog_up(

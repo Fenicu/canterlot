@@ -443,7 +443,7 @@ fn valid_session_catalog_reply(reply: &SessionCatalogReply, harness: &str) -> bo
     let expected_kind = match harness {
         "codex" => SessionCatalogEntryKind::CodexProjectSkill as i32,
         "pi" => SessionCatalogEntryKind::PiProjectSkill as i32,
-        "opencode" => SessionCatalogEntryKind::OpenCodeProjectSkill as i32,
+        "opencode" => SessionCatalogEntryKind::OpencodeProjectSkill as i32,
         _ => return false,
     };
     if reply.status == SessionCatalogStatus::Ready as i32 {
@@ -6109,7 +6109,7 @@ mod tests {
     ) -> SessionCatalogReply {
         let mut reply = catalog_ready_reply(request, names);
         for entry in &mut reply.entries {
-            entry.kind = SessionCatalogEntryKind::OpenCodeProjectSkill as i32;
+            entry.kind = SessionCatalogEntryKind::OpencodeProjectSkill as i32;
         }
         reply
     }
@@ -6150,7 +6150,7 @@ mod tests {
         assert_eq!(reply.entries.len(), 1);
         assert_eq!(
             reply.entries[0].kind,
-            SessionCatalogEntryKind::OpenCodeProjectSkill as i32
+            SessionCatalogEntryKind::OpencodeProjectSkill as i32
         );
         assert_eq!(state.lock().unwrap().catalog_calls, vec![request]);
     }
