@@ -113,6 +113,20 @@ export function conversationSnapshot(
   );
 }
 
+export function projectSkills(
+	conversationId: string,
+	opts?: RequestOptions,
+): Promise<
+	HttpResponse<Ok<operations["get__api_v1_conversations__id__session_catalog"]>>
+> {
+	return http(
+		"GET",
+		`/api/v1/conversations/${id(conversationId)}/session-catalog`,
+		undefined,
+		opts,
+	);
+}
+
 export function getConversationDraft(
   conversationId: string,
   opts?: RequestOptions,

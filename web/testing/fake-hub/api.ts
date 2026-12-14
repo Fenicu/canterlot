@@ -1867,6 +1867,20 @@ export class FakeHubApi {
 		return this.bookmarks.has(`${conversation}:${this.bookmarkKey(kind, target)}`);
 	}
 
+	/** Ответ каталога навыков проекта: задаёт тест (готовность, занятость, недоступность). */
+	sessionCatalogView: components['schemas']['SessionCatalogView'] = {
+		status: 'ready',
+		skills: [{ name: 'Проверка' }]
+	};
+	/** Запросы каталога навыков в порядке прихода: тест отличает явный запрос от фонового. */
+	readonly sessionCatalogCalls: string[] = [];
+
+	/** Каталог навыков проекта разговора; ответ теста, а не хранимое состояние. */
+	sessionCatalog(conversation: string): components['schemas']['SessionCatalogView'] {
+		this.sessionCatalogCalls.push(conversation);
+		return structuredClone(this.sessionCatalogView);
+	}
+
 	/** Все закладки разговора в порядке ленты. */
 	conversationBookmarks(conversation: string): BookmarkView[] {
 		return [...this.bookmarks.values()]

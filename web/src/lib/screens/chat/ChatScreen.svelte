@@ -191,6 +191,8 @@
 	let NudgeSheet = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
 	let RouteSheet = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
 	let GoalSheet = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
+	let showSkills = $state(false);
+	let ProjectSkillsSheet = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
 	const todos = $derived(chat.todos.lane(null));
 	// Телефонная раскладка из общего состояния оболочки, не по браузеру: задачи, план и очередь
 	// собираются в один ряд над полем, а подробности открываются листами по зонам этого ряда.
@@ -236,6 +238,7 @@
 	// Другой разговор или уход с телефонной раскладки: листы не переносятся и не всплывают сами.
 	$effect(() => {
 		void chat.id;
+		showSkills = false;
 		queueOpen = false;
 		todoDetailsOpen = false;
 		queueProblem = null;
@@ -277,6 +280,7 @@
 		if (showNudge && !NudgeSheet) void loadLazy(() => import('./NudgeSheet.svelte'), (value) => { NudgeSheet = value; });
 		if (showRoute && !RouteSheet) void loadLazy(() => import('./RouteSheet.svelte'), (value) => { RouteSheet = value; });
 		if (showGoal && !GoalSheet) void loadLazy(() => import('./GoalSheet.svelte'), (value) => { GoalSheet = value; });
+		if (showSkills && !ProjectSkillsSheet) void loadLazy(() => import('./ProjectSkillsSheet.svelte'), (value) => { ProjectSkillsSheet = value; });
 		if (showSide && !SideChat) void loadLazy(() => import('./SideChat.svelte'), (value) => { SideChat = value; });
 	});
 	$effect(() => {
@@ -424,6 +428,7 @@
 		onOpenAlarms={() => (showAlarms = true)}
 		onOpenNudge={() => (showNudge = true)}
 		onOpenRoute={() => (showRoute = true)}
+		onOpenSkills={sessionHarnessId === 'codex' && !sideIsParent && !systemChat ? () => (showSkills = true) : undefined}
 		onOpenGoal={() => (showGoal = true)}
 		onAccept={() => {
 			acceptError = null;
@@ -651,6 +656,10 @@
 
 	{#if showGoal && GoalSheet}
 		<GoalSheet {chat} onclose={() => (showGoal = false)} />
+	{/if}
+
+	{#if showSkills && ProjectSkillsSheet}
+		<ProjectSkillsSheet {chat} onclose={() => (showSkills = false)} />
 	{/if}
 
 	{#if infoRunId && InfoSheet}
