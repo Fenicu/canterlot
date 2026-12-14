@@ -151,8 +151,8 @@ async fn confirmed_inline_revision(
     let Some(input) = input else {
         return Ok(None);
     };
-    sqlx::query_scalar(
-        "select requested.revision
+    let found: Option<i32> = sqlx::query_scalar(
+        "select 1
            from commands delivered
            join inputs i on i.command_id = delivered.id
            join executions e on e.id = delivered.execution_id
@@ -191,7 +191,8 @@ async fn confirmed_inline_revision(
     .bind(run.conversation_id)
     .bind(claimed.to_string())
     .fetch_optional(conn)
-    .await
+    .await?;
+    Ok(found.map(|_| claimed))
 }
 
 pub async fn start_block(
