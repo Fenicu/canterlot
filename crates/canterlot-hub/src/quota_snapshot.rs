@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use crate::quota_identity::{
     BindingKey, BindingOverride, BindingTarget, ProviderGroup, QuotaIdentity, QuotaPair,
-    QuotaSnapshot, ReadingState, ResolveQuery, SnapshotHarness, SnapshotMachine, SourcePair,
-    resolve_batch,
+    QuotaSnapshot, ReadingState, ResolveQuery, SnapshotGuard, SnapshotHarness, SnapshotMachine,
+    SourcePair, resolve_batch,
 };
 use crate::subscription_registry;
 
@@ -33,6 +33,19 @@ fn add_source(snapshot: &mut QuotaSnapshot, pair: QuotaPair, machine_id: Uuid) {
 
 /// Снимок владельца из текущих таблиц. Старые строки без новых таблиц читаются
 /// как ревизия 0, поколение 0 и отсутствие ручных правил.
+///
+/// Контракт вызывающего: это чтение в его транзакции. При `REPEATABLE READ`
+/// или `SERIALIZABLE` снимок когерентен. В `READ COMMITTED` отдельные SELECT
+/// могут видеть разные ревизии, поэтому вызывающий обязан либо уже держать
+/// замок владельца (`conversations::lock_owner`) или сериализовать всех
+/// писателей привязок/каталога/правил, либо использовать
+/// [`load_snapshot_guarded_in_tx`]/[`snapshot_still_current_in_tx`] и повторять
+/// чтение при смене стража. Под очередью замок владельца не берётся (обратный
+/// порядок запрещён): там подходит `REPEATABLE READ`-чтение или страж.
+/// Писатель обязан поднимать `binding_revision` на привязках,
+/// `config_generation` на правилах и поколения ключей
+/// (`quota_store::bump_binding_generation(s)_in_tx`) на каталоге/метках в той же
+/// транзакции; одного времени недостаточно из-за A→B→A.
 pub async fn load_snapshot_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -201,9 +214,79 @@ pub async fn load_snapshot_in_tx(
     Ok(snapshot)
 }
 
+/// Когерентный отдельный снимок: короткая read-only транзакция `REPEATABLE READ`,
+/// поэтому набор SELECT видит одну ревизию без замков на строках владельца.
 pub async fn load_snapshot(pool: &PgPool, owner_id: Uuid) -> Result<QuotaSnapshot, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    load_snapshot_in_tx(&mut conn, owner_id).await
+    let mut tx = pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read, read only")
+        .execute(&mut *tx)
+        .await?;
+    let snapshot = load_snapshot_in_tx(&mut tx, owner_id).await?;
+    tx.commit().await?;
+    Ok(snapshot)
+}
+
+/// Текущий страж владельца без блокировок: ревизия привязок, поколение правил
+/// и поколения всех ключей. Читает только таблицы квоты; очередь/задачи не
+/// запирает и замок владельца не берёт.
+pub async fn guard_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<SnapshotGuard, sqlx::Error> {
+    let state: Option<(i64, i64)> = sqlx::query_as(
+        "select binding_revision, config_generation
+           from quota_owner_state where owner_id=$1",
+    )
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (binding_revision, config_generation) = state.unwrap_or((0, 0));
+    let rows: Vec<(Uuid, String, String, String, i64)> = sqlx::query_as(
+        "select machine_id, harness, group_kind, provider_group, generation
+           from quota_binding_generations where owner_id=$1",
+    )
+    .bind(owner_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut generations = BTreeMap::new();
+    for (machine_id, harness, group_kind, provider_group, generation) in rows {
+        let group = ProviderGroup::parse(&group_kind, &provider_group).ok_or_else(invalid)?;
+        let key = BindingKey::new(machine_id, &harness, group).map_err(|_| invalid())?;
+        generations.insert(key, generation);
+    }
+    Ok(SnapshotGuard {
+        owner_id,
+        binding_revision,
+        config_generation,
+        generations,
+    })
+}
+
+/// Проверить, что снимок всё ещё соответствует текущему стражу владельца. При
+/// `false` вызывающий обязан не принимать решение/не побочный эффект и
+/// повторить чтение; ABA-смена метки или привязки поднимает поколения и даёт
+/// `false`, даже если метка вернулась к прежней. Замков не берёт.
+pub async fn snapshot_still_current_in_tx(
+    conn: &mut PgConnection,
+    snapshot: &QuotaSnapshot,
+) -> Result<bool, sqlx::Error> {
+    Ok(guard_in_tx(&mut *conn, snapshot.owner_id).await? == snapshot.guard())
+}
+
+/// Читать снимок со стражем до и после: `Some` только если за время чтения не
+/// было коммита писателя привязок/правил/каталога. Если `None`, вызывающий
+/// повторяет чтение целиком (без ожидания и без замка владельца под очередью).
+pub async fn load_snapshot_guarded_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<Option<QuotaSnapshot>, sqlx::Error> {
+    let before = guard_in_tx(&mut *conn, owner_id).await?;
+    let snapshot = load_snapshot_in_tx(&mut *conn, owner_id).await?;
+    let after = guard_in_tx(&mut *conn, owner_id).await?;
+    if before != after || snapshot.guard() != after {
+        return Ok(None);
+    }
+    Ok(Some(snapshot))
 }
 
 /// Загрузить снимок один раз и разрешить пачку запросов владельца.

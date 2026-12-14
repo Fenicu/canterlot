@@ -108,7 +108,9 @@ create table quota_dispatch_assignments (
   target_kind text not null check (target_kind in ('pair', 'outside')),
   subscription text,
   account text,
-  episode_id uuid references quota_episodes(id) on delete set null,
+  -- Эпизод нельзя обнулить или удалить под неизменяемой строкой: история
+  -- назначения сохраняет ссылку на эпизод (NO ACTION), а не правится UPDATE.
+  episode_id uuid references quota_episodes(id),
   created_at timestamptz not null default clock_timestamp(),
   primary key (command_id, dispatch_attempt),
   check (

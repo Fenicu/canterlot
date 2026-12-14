@@ -17,7 +17,8 @@ use uuid::Uuid;
 use crate::limits::Window;
 use crate::quota_identity::{
     BindingIdentity, BindingKey, BindingOverride, BindingTarget, BindingValidationError,
-    ModelEvidence, ProviderGroup, QuotaPair, key_present, validate_key, validate_target,
+    ModelEvidence, ProviderGroup, QuotaIdentity, QuotaPair, ResolveQuery, key_present,
+    validate_key, validate_target,
 };
 use crate::subscription_registry;
 
@@ -37,6 +38,10 @@ pub enum QuotaStoreError {
     StaleConfig,
     #[error("stale quota episode")]
     StaleEpisode,
+    #[error("dispatch is not a legal first claim: {0}")]
+    NotFirstClaim(&'static str),
+    #[error("quota snapshot changed while reading")]
+    SnapshotChanged,
     #[error("immutable dispatch assignment conflict")]
     AssignmentConflict,
     #[error("immutable wake recheck conflict")]
@@ -260,11 +265,7 @@ async fn current_override_revision_in_tx(
     .await
 }
 
-async fn check_binding_current_in_tx(
-    conn: &mut PgConnection,
-    owner_id: Uuid,
-    binding: &BindingIdentity,
-) -> Result<(), QuotaStoreError> {
+fn check_binding_shape(owner_id: Uuid, binding: &BindingIdentity) -> Result<(), QuotaStoreError> {
     if binding.owner_id != owner_id {
         return Err(QuotaStoreError::StaleBinding);
     }
@@ -280,6 +281,15 @@ async fn check_binding_current_in_tx(
     {
         return Err(QuotaStoreError::Invalid("invalid binding identity"));
     }
+    Ok(())
+}
+
+async fn check_binding_current_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    binding: &BindingIdentity,
+) -> Result<(), QuotaStoreError> {
+    check_binding_shape(owner_id, binding)?;
     let key = binding.key();
     let generation = current_generation_in_tx(&mut *conn, owner_id, &key).await?;
     let override_revision = current_override_revision_in_tx(&mut *conn, owner_id, &key).await?;
@@ -581,19 +591,37 @@ pub async fn record_dispatch_assignment_in_tx(
     conn: &mut PgConnection,
     assignment: &DispatchAssignment,
 ) -> Result<AssignmentRecord, QuotaStoreError> {
+    if assignment.command_id.is_nil() || assignment.dispatch_attempt <= 0 {
+        return Err(QuotaStoreError::Invalid("invalid dispatch assignment"));
+    }
+    // Повтор точного исторического назначения не перепроверяет изменчивое
+    // состояние: истёкший эпизод, новый байндинг/правило или новая попытка
+    // команды не переписывают уже сохранённую строку и не мешают её чтению.
+    if let Some(existing) = load_attempt_in_tx(
+        &mut *conn,
+        assignment.command_id,
+        assignment.dispatch_attempt,
+    )
+    .await?
+    {
+        return if existing == *assignment {
+            Ok(AssignmentRecord::Replayed(existing))
+        } else {
+            Err(QuotaStoreError::AssignmentConflict)
+        };
+    }
     if assignment.owner_id.is_nil()
-        || assignment.command_id.is_nil()
-        || assignment.dispatch_attempt <= 0
         || assignment.conversation_id.is_nil()
         || assignment.machine_id.is_nil()
         || assignment.execution_id.is_nil()
         || assignment.execution_generation <= 0
         || assignment.sent_model.is_empty()
+        || assignment.episode_id == Some(Uuid::nil())
     {
         return Err(QuotaStoreError::Invalid("invalid dispatch assignment"));
     }
-    if assignment.binding.owner_id != assignment.owner_id
-        || assignment.binding.machine_id != assignment.machine_id
+    check_binding_shape(assignment.owner_id, &assignment.binding)?;
+    if assignment.binding.machine_id != assignment.machine_id
         || assignment.binding.harness != assignment.harness
         || assignment.binding.group != assignment.group
         || assignment.binding.physical_account != assignment.physical_account
@@ -602,52 +630,204 @@ pub async fn record_dispatch_assignment_in_tx(
             "binding does not match assignment",
         ));
     }
-    if let BindingTarget::Pair(pair) = &assignment.target {
-        pair.validate()
-            .map_err(|_| QuotaStoreError::Invalid("invalid effective pair"))?;
-    }
-    check_binding_current_in_tx(&mut *conn, assignment.owner_id, &assignment.binding).await?;
-    let config_generation = owner_config_generation_in_tx(&mut *conn, assignment.owner_id).await?;
-    if config_generation != assignment.config_generation {
-        return Err(QuotaStoreError::StaleConfig);
-    }
-    if let Some(episode_id) = assignment.episode_id {
-        let owner: Option<Uuid> =
-            sqlx::query_scalar("select owner_id from quota_episodes where id=$1")
-                .bind(episode_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-        if owner != Some(assignment.owner_id) {
-            return Err(QuotaStoreError::Invalid("invalid assignment episode"));
+    assignment
+        .target
+        .validate()
+        .map_err(|_| QuotaStoreError::Invalid("invalid effective target"))?;
+
+    // Один когерентный снимок со стражем: новая запись судится по нему, а не по
+    // набору независимых чтений READ COMMITTED. Замка владельца здесь не берём
+    // (под очередью это был бы обратный порядок); при смене просто повторяем.
+    let mut snapshot = None;
+    for _ in 0..4 {
+        if let Some(current) =
+            crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, assignment.owner_id)
+                .await?
+        {
+            snapshot = Some(current);
+            break;
         }
     }
-    let command: Option<sqlx::postgres::PgRow> = sqlx::query(
-        "select c.conversation_id, c.machine_id, c.execution_id, c.execution_generation,
-                conv.owner_id
-           from commands c join conversations conv on conv.id=c.conversation_id
-          where c.id=$1 and c.kind='deliver_input'",
+    let snapshot = snapshot.ok_or(QuotaStoreError::SnapshotChanged)?;
+    if snapshot.config_generation != assignment.config_generation {
+        return Err(QuotaStoreError::StaleConfig);
+    }
+    check_binding_in_snapshot(&snapshot, assignment.owner_id, &assignment.binding)?;
+    if assignment.model_evidence == ModelEvidence::PendingListed
+        && !snapshot
+            .harness(assignment.machine_id, &assignment.harness)
+            .is_some_and(|harness| harness.lists_model(&assignment.sent_model))
+    {
+        return Err(QuotaStoreError::Invalid(
+            "pending dispatch model is not listed",
+        ));
+    }
+    let resolved = crate::quota_identity::resolve(
+        &snapshot,
+        &ResolveQuery {
+            owner_id: assignment.owner_id,
+            machine_id: assignment.machine_id,
+            harness: &assignment.harness,
+            model: &assignment.sent_model,
+            evidence: assignment.model_evidence,
+        },
+    );
+    let Some(identity) = resolved.binding_identity() else {
+        return Err(QuotaStoreError::Invalid("dispatch model is not resolved"));
+    };
+    if identity != &assignment.binding {
+        return Err(QuotaStoreError::Invalid(
+            "binding does not match the resolved identity",
+        ));
+    }
+    match (&resolved, &assignment.target) {
+        (QuotaIdentity::Subscription { pair, .. }, BindingTarget::Pair(target))
+            if pair == target => {}
+        (QuotaIdentity::Outside { .. }, BindingTarget::Outside) => {}
+        _ => {
+            return Err(QuotaStoreError::Invalid(
+                "target does not match the resolved identity",
+            ));
+        }
+    }
+    if let Some(episode_id) = assignment.episode_id {
+        let target_pair = match &assignment.target {
+            BindingTarget::Pair(pair) => pair,
+            BindingTarget::Outside => {
+                return Err(QuotaStoreError::Invalid(
+                    "outside dispatch cannot reference an episode",
+                ));
+            }
+        };
+        let Some(episode) = episode_in_tx(&mut *conn, assignment.owner_id, episode_id).await?
+        else {
+            return Err(QuotaStoreError::StaleEpisode);
+        };
+        if !episode.active
+            || episode.closed_at.is_some()
+            || &episode.pair != target_pair
+            || episode.config_generation != snapshot.config_generation
+        {
+            return Err(QuotaStoreError::Invalid(
+                "dispatch episode does not match the assignment",
+            ));
+        }
+    }
+
+    // Первый захват проверяется по самой строке команды и связанным очереди/вводу/
+    // исполнению: подменённые клиентом номер попытки, held-команда, чужая метка
+    // или несовпавшая модель не получают новую печать.
+    let row: Option<sqlx::postgres::PgRow> = sqlx::query(
+        "select c.kind, c.delivery_state, c.dispatch_attempt,
+                c.machine_id, c.conversation_id, c.execution_id, c.execution_generation,
+                c.stored_at, c.completed_at, c.last_status, c.last_status_rank,
+                c.payload->'settings'->>'model' as settings_model,
+                conv.owner_id, conv.harness, conv.machine_id as conversation_machine,
+                conv.model as conversation_model,
+                i.id as input_id, i.state as input_state,
+                i.conversation_id as input_conversation,
+                q.run_slot, q.run_slot_input_id, q.run_slot_attempt,
+                e.id as execution_row_id, e.generation as execution_row_generation,
+                e.conversation_id as execution_conversation, e.state as execution_state
+           from commands c
+           join conversations conv on conv.id=c.conversation_id
+           join queue_state q on q.conversation_id=c.conversation_id
+           left join inputs i on i.command_id=c.id
+           left join executions e on e.id=c.execution_id
+          where c.id=$1",
     )
     .bind(assignment.command_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(command) = command else {
+    let Some(row) = row else {
         return Err(QuotaStoreError::NotFound);
     };
-    let conversation_id: Uuid = command.try_get("conversation_id")?;
-    let machine_id: Uuid = command.try_get("machine_id")?;
-    let execution_id: Option<Uuid> = command.try_get("execution_id")?;
-    let execution_generation: Option<i64> = command.try_get("execution_generation")?;
-    let owner_id: Uuid = command.try_get("owner_id")?;
-    if owner_id != assignment.owner_id
-        || conversation_id != assignment.conversation_id
-        || machine_id != assignment.machine_id
-        || execution_id != Some(assignment.execution_id)
-        || execution_generation != Some(assignment.execution_generation)
-    {
-        return Err(QuotaStoreError::Invalid(
-            "assignment does not match the posted command",
+    let kind: String = row.try_get("kind")?;
+    let delivery_state: String = row.try_get("delivery_state")?;
+    let actual_attempt: i32 = row.try_get("dispatch_attempt")?;
+    let command_machine: Uuid = row.try_get("machine_id")?;
+    let command_conversation: Uuid = row.try_get("conversation_id")?;
+    let command_execution: Option<Uuid> = row.try_get("execution_id")?;
+    let command_generation: Option<i64> = row.try_get("execution_generation")?;
+    let stored_at: Option<DateTime<Utc>> = row.try_get("stored_at")?;
+    let completed_at: Option<DateTime<Utc>> = row.try_get("completed_at")?;
+    let last_status: Option<String> = row.try_get("last_status")?;
+    let last_status_rank: i32 = row.try_get("last_status_rank")?;
+    let settings_model: Option<String> = row.try_get("settings_model")?;
+    let (owner_id, harness): (Uuid, String) = (row.try_get("owner_id")?, row.try_get("harness")?);
+    let conversation_machine: Uuid = row.try_get("conversation_machine")?;
+    let conversation_model: String = row.try_get("conversation_model")?;
+    let input_id: Option<Uuid> = row.try_get("input_id")?;
+    let input_state: Option<String> = row.try_get("input_state")?;
+    let input_conversation: Option<Uuid> = row.try_get("input_conversation")?;
+    let run_slot: String = row.try_get("run_slot")?;
+    let run_slot_input_id: Option<Uuid> = row.try_get("run_slot_input_id")?;
+    let run_slot_attempt: Option<i32> = row.try_get("run_slot_attempt")?;
+    let execution_row_id: Option<Uuid> = row.try_get("execution_row_id")?;
+    let execution_row_generation: Option<i64> = row.try_get("execution_row_generation")?;
+    let execution_conversation: Option<Uuid> = row.try_get("execution_conversation")?;
+    let execution_state: Option<String> = row.try_get("execution_state")?;
+    if kind != "deliver_input" {
+        return Err(QuotaStoreError::NotFirstClaim(
+            "not a deliver_input command",
         ));
     }
+    if delivery_state != "pending" {
+        return Err(QuotaStoreError::NotFirstClaim("command is not pending"));
+    }
+    if actual_attempt != assignment.dispatch_attempt {
+        return Err(QuotaStoreError::NotFirstClaim("dispatch attempt mismatch"));
+    }
+    if command_machine != assignment.machine_id
+        || conversation_machine != assignment.machine_id
+        || command_conversation != assignment.conversation_id
+        || owner_id != assignment.owner_id
+        || harness != assignment.harness
+    {
+        return Err(QuotaStoreError::NotFirstClaim(
+            "command owner, machine, conversation or harness mismatch",
+        ));
+    }
+    if command_execution != Some(assignment.execution_id)
+        || command_generation != Some(assignment.execution_generation)
+        || execution_row_id != Some(assignment.execution_id)
+        || execution_row_generation != Some(assignment.execution_generation)
+        || execution_conversation != Some(assignment.conversation_id)
+        || execution_state.as_deref() != Some("running")
+    {
+        return Err(QuotaStoreError::NotFirstClaim(
+            "execution is not the matching live one",
+        ));
+    }
+    let sent_model: String = settings_model
+        .filter(|model| !model.is_empty())
+        .unwrap_or(conversation_model);
+    if sent_model != assignment.sent_model {
+        return Err(QuotaStoreError::NotFirstClaim("sent model mismatch"));
+    }
+    if stored_at.is_some()
+        || completed_at.is_some()
+        || last_status.is_some()
+        || last_status_rank != 0
+    {
+        return Err(QuotaStoreError::NotFirstClaim(
+            "command has already progressed past first claim",
+        ));
+    }
+    let Some(input_id) = input_id else {
+        return Err(QuotaStoreError::NotFirstClaim("command has no input row"));
+    };
+    if input_state.as_deref() != Some("dispatched")
+        || input_conversation != Some(assignment.conversation_id)
+        || run_slot != "dispatching"
+        || run_slot_input_id != Some(input_id)
+        || run_slot_attempt != Some(assignment.dispatch_attempt)
+    {
+        return Err(QuotaStoreError::NotFirstClaim(
+            "queue is not dispatching this input attempt",
+        ));
+    }
+
     let (target_kind, subscription, account) = match &assignment.target {
         BindingTarget::Pair(pair) => (
             "pair",
@@ -704,6 +884,21 @@ pub async fn record_dispatch_assignment_in_tx(
     } else {
         Err(QuotaStoreError::AssignmentConflict)
     }
+}
+
+fn check_binding_in_snapshot(
+    snapshot: &crate::quota_identity::QuotaSnapshot,
+    owner_id: Uuid,
+    binding: &BindingIdentity,
+) -> Result<(), QuotaStoreError> {
+    check_binding_shape(owner_id, binding)?;
+    let key = binding.key();
+    let generation = snapshot.generations.get(&key).copied().unwrap_or(0);
+    let override_revision = snapshot.overrides.get(&key).map(|rule| rule.revision);
+    if generation != binding.generation || override_revision != binding.override_revision {
+        return Err(QuotaStoreError::StaleBinding);
+    }
+    Ok(())
 }
 
 pub async fn dispatch_assignment_for_attempt_in_tx(
@@ -795,9 +990,11 @@ pub async fn episode_in_tx(
 }
 
 /// Открыть эпизод или вернуть действующий. Новый id появляется при смене
-/// `resets_at` (новое окно), прошедшем сбросе или смене поколения правил;
-/// прежний активный эпизод закрывается. Вызывающий уже взял замки пары и
-/// очереди, если помощник вызывается под очередью.
+/// `resets_at` (новое окно или новая метка окна), смене поколения правил или
+/// закрытии; один лишь срок сброса не пересоздаёт эпизод, чтобы пробуждение
+/// после сброса и его повторы до нового окна оставались привязаны к тому же
+/// эпизоду. Вызывающий уже взял замки пары и очереди, если помощник вызывается
+/// под очередью.
 #[allow(clippy::too_many_arguments)]
 pub async fn ensure_active_episode_in_tx(
     conn: &mut PgConnection,
@@ -834,7 +1031,6 @@ pub async fn ensure_active_episode_in_tx(
     if let Some((id, stored_resets, stored_generation)) = &active
         && *stored_resets == resets_at
         && *stored_generation == config_generation
-        && stored_resets.is_none_or(|at| at > now)
     {
         return episode_in_tx(&mut *conn, owner_id, *id)
             .await?
@@ -904,15 +1100,18 @@ pub async fn close_active_episode_in_tx(
     Ok(changed > 0)
 }
 
+/// Эпизод всё ещё текущий по идентичности: активен, не закрыт, совпадает с
+/// парой/видом/окном и текущим поколением правил. Срок сброса здесь не
+/// проверяется: после `resets_at` эпизод ещё нужен сверке сброса, поздним
+/// повторам и разбору старых фактов; новое окно закрывает его отдельно.
 #[allow(clippy::too_many_arguments)]
-async fn validate_episode_in_tx(
+pub async fn validate_current_episode_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     episode_id: Uuid,
     pair: &QuotaPair,
     kind: EpisodeKind,
     window: Window,
-    now: DateTime<Utc>,
 ) -> Result<QuotaEpisode, QuotaStoreError> {
     let Some(episode) = episode_in_tx(&mut *conn, owner_id, episode_id).await? else {
         return Err(QuotaStoreError::StaleEpisode);
@@ -926,9 +1125,30 @@ async fn validate_episode_in_tx(
         return Err(QuotaStoreError::StaleEpisode);
     }
     let config_generation = owner_config_generation_in_tx(&mut *conn, owner_id).await?;
-    if episode.config_generation != config_generation
-        || episode.resets_at.is_some_and(|at| at <= now)
-    {
+    if episode.config_generation != config_generation {
+        return Err(QuotaStoreError::StaleEpisode);
+    }
+    Ok(episode)
+}
+
+/// Текущий эпизод, в пределах которого ещё можно тратить резерв: тот же
+/// текущий эпизод и срок сброса не прошедший. Устаревший по времени эпизод
+/// запрещает новое разрешение и трату, но не мешает сверке сброса и replay
+/// исторического назначения.
+#[allow(clippy::too_many_arguments)]
+pub async fn validate_spendable_episode_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    episode_id: Uuid,
+    pair: &QuotaPair,
+    kind: EpisodeKind,
+    window: Window,
+    now: DateTime<Utc>,
+) -> Result<QuotaEpisode, QuotaStoreError> {
+    let episode =
+        validate_current_episode_in_tx(&mut *conn, owner_id, episode_id, pair, kind, window)
+            .await?;
+    if episode.resets_at.is_some_and(|at| at <= micros(now)) {
         return Err(QuotaStoreError::StaleEpisode);
     }
     Ok(episode)
@@ -1016,7 +1236,7 @@ pub async fn grant_reserve_in_tx(
         return Err(QuotaStoreError::NotFound);
     }
     check_binding_current_in_tx(&mut *conn, owner_id, request.binding).await?;
-    let episode = validate_episode_in_tx(
+    let episode = validate_spendable_episode_in_tx(
         &mut *conn,
         owner_id,
         request.episode_id,
@@ -1169,7 +1389,7 @@ pub async fn validate_reserve_grant_in_tx(
             reason: "config",
         });
     }
-    match validate_episode_in_tx(
+    match validate_spendable_episode_in_tx(
         &mut *conn,
         owner_id,
         grant.episode_id,
@@ -1293,14 +1513,13 @@ pub async fn record_wake_recheck_in_tx(
         ));
     }
     check_binding_current_in_tx(&mut *conn, owner_id, request.binding).await?;
-    let episode = validate_episode_in_tx(
+    let episode = validate_current_episode_in_tx(
         &mut *conn,
         owner_id,
         request.episode_id,
         request.pair,
         request.episode_kind,
         request.window,
-        now,
     )
     .await?;
     let recheck = WakeRecheck {
@@ -1367,16 +1586,18 @@ pub enum WakeCheck {
 }
 
 /// Проверить задание пробуждения после замков: эпизод, привязка и поколение
-/// правил обязаны совпасть. Задание без строки — старое, его разбирает прежний
-/// путь; новая строка не переносит разрешение на другое окно или метку.
+/// правил обязаны совпасть. Срок сброса здесь не отсекает задание: штатное
+/// пробуждение приходит на `wake_at + reset_grace`, повторяет проверку сброса
+/// позже и не означает разрешения тратить резерв. Закрытый, заменённый,
+/// пересозданный или перепривязанный (включая A→B→A) эпизод отклоняется, как и
+/// устаревшая привязка/правила; задание без строки — старое, его разбирает
+/// прежний путь.
 pub async fn validate_wake_recheck_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     job_id: Uuid,
     expected_binding: &BindingIdentity,
-    now: DateTime<Utc>,
 ) -> Result<WakeCheck, sqlx::Error> {
-    let now = micros(now);
     let Some(recheck) = wake_recheck_in_tx(&mut *conn, job_id).await? else {
         return Ok(WakeCheck::Missing);
     };
@@ -1406,14 +1627,13 @@ pub async fn validate_wake_recheck_in_tx(
             reason: "config",
         });
     }
-    match validate_episode_in_tx(
+    match validate_current_episode_in_tx(
         &mut *conn,
         owner_id,
         recheck.episode_id,
         &recheck.pair,
         recheck.episode_kind,
         recheck.window,
-        now,
     )
     .await
     {

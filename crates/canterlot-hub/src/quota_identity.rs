@@ -437,6 +437,18 @@ pub struct SourcePair {
     pub machines: BTreeSet<Uuid>,
 }
 
+/// Монотонный страж снимка владельца: ревизия привязок, поколение правил и
+/// поколения ключей. Сравнение до/после решения обнаруживает смену даже при
+/// возврате метки A→B→A; время сюда не входит. Писатели привязок, правил и
+/// каталога обязаны поднимать эти счётчики в той же транзакции, что и данные.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotGuard {
+    pub owner_id: Uuid,
+    pub binding_revision: i64,
+    pub config_generation: i64,
+    pub generations: BTreeMap<BindingKey, i64>,
+}
+
 /// Снимок владельца: физические источники, потребители, показания, ручные
 /// привязки и поколения ключей. Загружается один раз на владельца; резолвер
 /// чистый и не смешивает второй аккаунт того же провайдера с первым.
@@ -470,6 +482,15 @@ impl QuotaSnapshot {
 
     pub fn offered_pairs(&self) -> Vec<QuotaPair> {
         self.sources.keys().cloned().collect()
+    }
+
+    pub fn guard(&self) -> SnapshotGuard {
+        SnapshotGuard {
+            owner_id: self.owner_id,
+            binding_revision: self.binding_revision,
+            config_generation: self.config_generation,
+            generations: self.generations.clone(),
+        }
     }
 }
 
