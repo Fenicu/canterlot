@@ -48,6 +48,7 @@ pub mod health;
 pub mod hibernate;
 pub mod history;
 pub mod hub_release;
+pub mod inline_suggestion;
 pub mod instructions;
 pub mod jobs;
 pub mod layers;
@@ -340,6 +341,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(limits::routes())
         .merge(snapshot::routes())
         .merge(history::routes())
+        .merge(inline_suggestion::routes())
         .merge(instructions::routes())
         .merge(ws::routes())
         .merge(attachments::routes())

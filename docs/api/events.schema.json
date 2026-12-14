@@ -100,6 +100,9 @@
       "$ref": "#/$defs/prompt_suggestion_changed"
     },
     {
+      "$ref": "#/$defs/suggestion_consent_changed"
+    },
+    {
       "$ref": "#/$defs/alarm_changed"
     },
     {
@@ -7451,6 +7454,99 @@
       ],
       "additionalProperties": false
     },
+    "suggestion_consent_changed": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "scope_seq": {
+          "$ref": "#/$defs/Seq"
+        },
+        "scope_seq_from": {
+          "$ref": "#/$defs/Seq"
+        },
+        "committed_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "committed_at_from": {
+          "$ref": "#/$defs/Time"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "kind": {
+          "const": "suggestion_consent_changed"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Согласие на подсказку в основном ответе для Pi, Codex или OpenCode изменилось: харнесс, признак и ревизия без текста. Другие устройства сразу убирают активное предложение.",
+          "properties": {
+            "harness": {
+              "enum": [
+                "pi",
+                "codex",
+                "opencode"
+              ]
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "harness",
+            "enabled",
+            "revision"
+          ]
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "scope",
+        "scope_seq",
+        "scope_seq_from",
+        "committed_at",
+        "committed_at_from",
+        "conversation_id",
+        "execution_id",
+        "correlation_id",
+        "kind",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
     "todo_updated": {
       "type": "object",
       "properties": {
@@ -8686,6 +8782,9 @@
                 },
                 {
                   "$ref": "#/$defs/prompt_suggestion_changed"
+                },
+                {
+                  "$ref": "#/$defs/suggestion_consent_changed"
                 },
                 {
                   "$ref": "#/$defs/alarm_changed"

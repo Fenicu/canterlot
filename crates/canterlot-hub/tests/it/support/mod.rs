@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod cases;
 pub mod fake_yandex;
+pub mod inline;
 pub mod locks;
 pub mod mmdb;
 pub mod opencode;

@@ -567,6 +567,55 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         rewindable.push((conversation, input));
     }
     let client = TestClient::in_process(http::router(AppState::new(deps))).as_owner();
+    // Отдельный разговор с настоящим успешным ходом Codex: согласие pi выше по списку
+    // остаётся нетронутым, а подстановка проверяется на живой привязке.
+    let suggestion_conversation = testkit::seed_conversation(&pool, owner, machine).await;
+    let suggestion_turn = crate::support::inline::complete_owner_turn(
+        &pool,
+        &client,
+        owner,
+        machine,
+        suggestion_conversation,
+        "codex",
+        "Вопрос владельца",
+        "Ответ.\n\n⟦next: Продолжить с тестом.⟧",
+    )
+    .await;
+    let suggestion_revision: i64 = sqlx::query_scalar("select rev from blocks where block_id=$1")
+        .bind(suggestion_turn.block_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let suggestion_view = client
+        .send(
+            Method::GET,
+            &format!(
+                "/api/v1/conversations/{suggestion_conversation}/inline-suggestion?block_id={}&revision={suggestion_revision}",
+                suggestion_turn.block_id
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert!(suggestion_view.status.is_success());
+    let suggestion_view: Value = suggestion_view.json();
+    assert!(
+        !suggestion_view["insert"].is_null(),
+        "live binding: {suggestion_view}"
+    );
+    let suggestion_body = json!({
+        "block_id": suggestion_turn.block_id,
+        "block_revision": suggestion_revision,
+        "execution_id": suggestion_turn.execution_id,
+        "execution_generation": suggestion_turn.generation,
+        "input_command_id": suggestion_turn.command_id,
+        "input_id": suggestion_turn.input_id,
+        "consent_revision": suggestion_turn.consent_revision,
+        "empty_revision": suggestion_view["insert"]["empty_revision"],
+        "binding": suggestion_view["insert"]["binding"],
+    });
+    let mut suggestion_changed = suggestion_body.clone();
+    suggestion_changed["binding"] = json!("0".repeat(64));
     let setup = async |method: Method, path: String, key: &str, body: Option<Value>| -> Value {
         let response = client.send(method, &path, Some(key), body).await;
         assert!(
@@ -1178,6 +1227,13 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
             format!("/api/v1/conversations/{id}/settings"),
             Some(json!({"effort":"low"})),
             Some(json!({"effort":"high"})),
+        ),
+        case(
+            Method::POST,
+            "/api/v1/conversations/{id}/inline-suggestion",
+            format!("/api/v1/conversations/{suggestion_conversation}/inline-suggestion"),
+            Some(suggestion_body),
+            Some(suggestion_changed),
         ),
         case(
             Method::POST,

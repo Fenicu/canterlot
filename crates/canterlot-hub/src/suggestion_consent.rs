@@ -12,8 +12,11 @@
 
 use std::str::FromStr;
 
+use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
+
+use crate::events::{self, NewEvent, Scope};
 
 /// Единственная версия предупреждения о подсказке в основном ответе, которую принимает хаб.
 ///
@@ -283,6 +286,34 @@ pub async fn put_in_tx(
         notice_version,
     })
     .ok_or(ConsentError::Stale)
+}
+
+/// Смена согласия видна всем устройствам сразу: другого канала для отзыва активной
+/// подсказки нет. Текста в событии нет, только харнесс, признак и ревизия.
+pub async fn publish_changed_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    harness: Harness,
+    consent: Consent,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    events::append(
+        conn,
+        NewEvent {
+            scope: Scope::Conversations { owner_id },
+            kind: "suggestion_consent_changed",
+            conversation_id: None,
+            execution_id: None,
+            payload: json!({
+                "harness": harness.as_str(),
+                "enabled": consent.enabled,
+                "revision": consent.revision,
+            }),
+            correlation_id,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

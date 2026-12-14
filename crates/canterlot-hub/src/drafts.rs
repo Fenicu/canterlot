@@ -15,6 +15,9 @@ pub const MAX_TEXT_BYTES: usize = 65_536;
 /// Предел явной подсказки следующего сообщения в байтах UTF-8.
 pub const MAX_SUGGESTION_BYTES: usize = canterlot_proto::limits::MAX_PROMPT_SUGGESTION_BYTES;
 
+/// Предел фразы терминальной метки в основном ответе в байтах UTF-8.
+pub const MAX_INLINE_MARKER_BYTES: usize = 512;
+
 /// Проверенная подсказка для вставки в пустое поле ввода.
 ///
 /// Текст — данные владельца: в отладочном выводе только длина.
@@ -40,7 +43,31 @@ impl SuggestionText {
         Ok(Self(text))
     }
 
+    /// Фраза из терминальной метки основного ответа: одна строка без краевых
+    /// пробелов, не длиннее 512 байт, без управления, невидимых и двунаправленных
+    /// знаков. Переводы строки и табуляция здесь уже не текст ответа, а разметка.
+    pub fn from_marker(text: &str) -> Result<Self, SuggestionDraftError> {
+        if text.is_empty() {
+            return Err(SuggestionDraftError::InvalidText);
+        }
+        if text.len() > MAX_INLINE_MARKER_BYTES {
+            return Err(SuggestionDraftError::TooLong);
+        }
+        if text.trim() != text
+            || text
+                .chars()
+                .any(|ch| matches!(ch, '\n' | '\t') || is_hidden_char(ch) || ch == '⟦' || ch == '⟧')
+        {
+            return Err(SuggestionDraftError::InvalidText);
+        }
+        Self::new(text)
+    }
+
     fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn text(&self) -> &str {
         &self.0
     }
 }
@@ -519,6 +546,7 @@ pub async fn insert_suggestion_in_tx(
     conversation_id: Uuid,
     expected: EmptyDraftState,
     suggestion: &SuggestionText,
+    device_id: Option<&str>,
     correlation_id: Uuid,
 ) -> Result<DraftView, SuggestionDraftError> {
     if !conn.is_in_transaction() {
@@ -584,7 +612,7 @@ pub async fn insert_suggestion_in_tx(
         revision,
         suggestion.as_str(),
         &[],
-        None,
+        device_id,
         correlation_id,
     )
     .await?;

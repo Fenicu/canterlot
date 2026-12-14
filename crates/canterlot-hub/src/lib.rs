@@ -45,6 +45,7 @@ pub mod http;
 pub mod idempotency;
 pub mod images;
 pub mod ingest;
+pub mod inline_suggestion;
 pub mod inplace_jobs;
 pub mod installation;
 pub mod leases;

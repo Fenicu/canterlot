@@ -122,6 +122,7 @@ impl Fixture {
             conversation,
             expected,
             &suggestion,
+            None,
             Uuid::now_v7(),
         )
         .await
@@ -186,6 +187,7 @@ async fn insert_committed(
         conversation,
         expected,
         &suggestion,
+        None,
         Uuid::now_v7(),
     )
     .await
@@ -452,6 +454,7 @@ async fn stale_empty_state_is_refused_after_another_device_creates_and_clears() 
         f.conversation,
         stale,
         &suggestion,
+        None,
         Uuid::now_v7(),
     )
     .await
@@ -580,6 +583,7 @@ async fn purging_the_conversation_removes_the_draft_and_its_fence() {
             f.conversation,
             state,
             &suggestion,
+            None,
             Uuid::now_v7()
         )
         .await,
@@ -676,6 +680,7 @@ async fn empty_state_and_insert_exclude_foreign_side_delegated_orphan_and_trashe
             Uuid::nil(),
             expected,
             &suggestion,
+            None,
             Uuid::now_v7()
         )
         .await,
@@ -750,6 +755,7 @@ async fn rollback_leaves_no_draft_or_event_and_keeps_the_fence() {
         f.conversation,
         state,
         &suggestion,
+        None,
         Uuid::now_v7(),
     )
     .await
@@ -798,6 +804,7 @@ async fn transaction_bound_functions_refuse_autocommit() {
             f.conversation,
             state,
             &suggestion,
+            None,
             Uuid::now_v7()
         )
         .await,
@@ -910,6 +917,7 @@ async fn migration_0187_adds_a_zero_fence_without_making_existing_rows_empty(poo
         empty,
         state,
         &suggestion,
+        None,
         Uuid::now_v7(),
     )
     .await

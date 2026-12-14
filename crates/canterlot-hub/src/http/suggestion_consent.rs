@@ -6,7 +6,7 @@
 
 use super::{
     AppState,
-    auth::{IdempotencyKey, Owner},
+    auth::{Correlation, IdempotencyKey, Owner},
     error::{ApiError, ErrorCode},
     extract::{ApiJson, ApiPath},
 };
@@ -159,6 +159,7 @@ async fn replace(
     o: Owner,
     ApiPath(harness): ApiPath<String>,
     IdempotencyKey(key): IdempotencyKey,
+    Correlation(correlation): Correlation,
     ApiJson(b): ApiJson<SuggestionConsentBody>,
 ) -> Result<Json<SuggestionConsentView>, ApiError> {
     let harness = parse_harness(&harness)?;
@@ -186,6 +187,14 @@ async fn replace(
                 let consent = suggestion_consent::put_in_tx(conn, owner, harness, put)
                     .await
                     .map_err(consent_error)?;
+                suggestion_consent::publish_changed_in_tx(
+                    conn,
+                    owner,
+                    harness,
+                    consent,
+                    correlation,
+                )
+                .await?;
                 Ok::<_, ApiError>(SuggestionConsentView::new(harness, consent))
             })
         },

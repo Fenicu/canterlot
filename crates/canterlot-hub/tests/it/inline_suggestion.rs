@@ -1,0 +1,646 @@
+//! Подсказка следующего сообщения в основном ответе через HTTP: проекция закрытого
+//! ответа, живая привязка к пустому полю и явная подстановка. Ход собирается настоящими
+//! запуском, отправкой из композера, выдачей и типизированными фактами SJ.
+
+use axum::http::Method;
+use canterlot_hub::{
+    http::{self, AppState},
+    testkit::{self, TestClient, TestResponse},
+};
+use canterlot_proto::worker::v1::BlockStarted;
+use serde_json::{Value, json};
+use sha2::Digest as _;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::support::inline::{CompletedTurn, complete_owner_turn};
+
+struct App {
+    pool: PgPool,
+    router: axum::Router,
+    client: TestClient,
+    owner: Uuid,
+    machine: Uuid,
+    conversation: Uuid,
+    _dir: tempfile::TempDir,
+}
+
+impl App {
+    async fn new(pool: PgPool) -> Self {
+        let (deps, dir) =
+            testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+        let owner = deps.installation.owner_id;
+        let machine = Uuid::now_v7();
+        sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'test')")
+            .bind(machine)
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        testkit::seed_catalog(&pool, machine).await;
+        let conversation = testkit::seed_conversation(&pool, owner, machine).await;
+        let router = http::router(AppState::new(deps));
+        let client = TestClient::in_process(router.clone()).as_owner();
+        Self {
+            pool,
+            router,
+            client,
+            owner,
+            machine,
+            conversation,
+            _dir: dir,
+        }
+    }
+
+    fn device(&self) -> TestClient {
+        TestClient::in_process(self.router.clone()).as_owner()
+    }
+
+    async fn new_conversation(&self) -> Uuid {
+        testkit::seed_conversation(&self.pool, self.owner, self.machine).await
+    }
+
+    async fn complete_in(&self, conversation: Uuid, reply: &str) -> CompletedTurn {
+        complete_owner_turn(
+            &self.pool,
+            &self.client,
+            self.owner,
+            self.machine,
+            conversation,
+            "pi",
+            "Вопрос владельца",
+            reply,
+        )
+        .await
+    }
+
+    async fn complete(&self, reply: &str) -> CompletedTurn {
+        self.complete_in(self.conversation, reply).await
+    }
+
+    async fn get_in(&self, conversation: Uuid, block: Uuid, revision: i64) -> TestResponse {
+        self.client
+            .send(
+                Method::GET,
+                &format!(
+                    "/api/v1/conversations/{conversation}/inline-suggestion?block_id={block}&revision={revision}"
+                ),
+                None,
+                None,
+            )
+            .await
+    }
+
+    async fn get(&self, block: Uuid, revision: i64) -> TestResponse {
+        self.get_in(self.conversation, block, revision).await
+    }
+
+    async fn insert_in(
+        &self,
+        conversation: Uuid,
+        client: &TestClient,
+        key: &str,
+        body: Value,
+    ) -> TestResponse {
+        client
+            .send(
+                Method::POST,
+                &format!("/api/v1/conversations/{conversation}/inline-suggestion"),
+                Some(key),
+                Some(body),
+            )
+            .await
+    }
+
+    async fn insert(&self, client: &TestClient, key: &str, body: Value) -> TestResponse {
+        self.insert_in(self.conversation, client, key, body).await
+    }
+
+    async fn block_revision(&self, block: Uuid) -> i64 {
+        sqlx::query_scalar("select rev from blocks where block_id=$1")
+            .bind(block)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn draft(&self) -> Option<String> {
+        sqlx::query_scalar("select text from composer_drafts where conversation_id=$1")
+            .bind(self.conversation)
+            .fetch_optional(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn draft_events(&self) -> Vec<Value> {
+        sqlx::query_scalar(
+            "select payload from events where scope=$1 and kind='draft_changed' order by scope_seq",
+        )
+        .bind(format!("conversation:{}", self.conversation))
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn consent_events(&self) -> Vec<(String, Value)> {
+        sqlx::query_as(
+            "select scope, payload from events
+              where kind='suggestion_consent_changed' and scope=$1 order by scope_seq",
+        )
+        .bind(format!("owner:{}:conversations", self.owner))
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn put_consent(&self, key: &str, body: Value) -> TestResponse {
+        self.client
+            .send(
+                Method::PUT,
+                "/api/v1/suggestion-consent/pi",
+                Some(key),
+                Some(body),
+            )
+            .await
+    }
+
+    async fn put_draft(&self, client: &TestClient, text: &str, base: i64) -> Value {
+        let response = client
+            .send(
+                Method::PUT,
+                &format!("/api/v1/conversations/{}/draft", self.conversation),
+                Some(&Uuid::now_v7().to_string()),
+                Some(json!({"text": text, "base_revision": base, "device_id": "desktop"})),
+            )
+            .await;
+        assert_eq!(response.status.as_u16(), 200);
+        response.json()
+    }
+
+    async fn send_input(&self, text: &str) {
+        let response = self
+            .client
+            .send(
+                Method::POST,
+                &format!("/api/v1/conversations/{}/inputs", self.conversation),
+                Some(&Uuid::now_v7().to_string()),
+                Some(json!({"content":[{"type":"text","text":text}]})),
+            )
+            .await;
+        assert_eq!(
+            response.status.as_u16(),
+            201,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+    }
+}
+
+fn insert_body(turn: &CompletedTurn, view: &Value) -> Value {
+    let insert = &view["insert"];
+    assert!(!insert.is_null(), "live binding: {view}");
+    json!({
+        "block_id": turn.block_id,
+        "block_revision": view["revision"],
+        "execution_id": turn.execution_id,
+        "execution_generation": turn.generation,
+        "input_command_id": turn.command_id,
+        "input_id": turn.input_id,
+        "consent_revision": turn.consent_revision,
+        "empty_revision": insert["empty_revision"],
+        "binding": insert["binding"],
+        "device_id": "phone",
+    })
+}
+
+fn error_code(response: &TestResponse) -> String {
+    response.json::<Value>()["error"]["code"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+const REPLY: &str = "Ответ модели.\n\n⟦next: Продолжить с тестом.⟧";
+const SUGGESTION: &str = "Продолжить с тестом.";
+
+#[tokio::test]
+async fn projection_and_insert_use_the_stored_text_once() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+    let turn = app.complete(REPLY).await;
+    let revision = app.block_revision(turn.block_id).await;
+
+    let response = app.get(turn.block_id, revision).await;
+    assert_eq!(response.status.as_u16(), 200);
+    assert_eq!(
+        response.headers["cache-control"].to_str().unwrap(),
+        "no-store"
+    );
+    let view: Value = response.json();
+    assert_eq!(view["block_id"], json!(turn.block_id));
+    assert_eq!(view["revision"], revision);
+    assert_eq!(view["suggestion"]["text"], SUGGESTION);
+    assert_eq!(
+        view["suggestion"]["source"]["execution_id"],
+        json!(turn.execution_id)
+    );
+    assert_eq!(
+        view["suggestion"]["source"]["input_command_id"],
+        json!(turn.command_id)
+    );
+    assert_eq!(
+        view["suggestion"]["source"]["input_id"],
+        json!(turn.input_id)
+    );
+    assert_eq!(
+        view["suggestion"]["source"]["consent_revision"],
+        turn.consent_revision
+    );
+    let start = view["suggestion"]["start"].as_i64().unwrap() as usize;
+    let end = view["suggestion"]["end"].as_i64().unwrap() as usize;
+    assert_eq!(&REPLY[start..end], SUGGESTION);
+    assert_eq!(view["insert"]["binding"].as_str().unwrap().len(), 64);
+    assert!(view["insert"]["empty_revision"].as_i64().unwrap() >= 0);
+
+    let body = insert_body(&turn, &view);
+    let key = "inline-once";
+    let first = app.insert(&app.client, key, body.clone()).await;
+    assert_eq!(
+        first.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    let inserted: Value = first.json();
+    assert!(inserted.get("text").is_none());
+    assert_eq!(inserted["source"]["block_id"], json!(turn.block_id));
+    let body_text = String::from_utf8_lossy(&first.body);
+    assert!(!body_text.contains(SUGGESTION), "{body_text}");
+    assert_eq!(app.draft().await.as_deref(), Some(SUGGESTION));
+    let events = app.draft_events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["device_id"], "phone");
+    assert_eq!(events[0]["text"], SUGGESTION);
+    assert_eq!(events[0]["attachment_ids"], json!([]));
+
+    // В ключе идемпотентности тоже нет текста черновика.
+    let stored: Value =
+        sqlx::query_scalar("select response from idempotency_keys where owner_id=$1 and key=$2")
+            .bind(app.owner)
+            .bind(key)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(!stored.to_string().contains(SUGGESTION), "{stored}");
+
+    // Повтор ключа не пишет второй раз и возвращает тот же ответ.
+    let replay = app.insert(&app.client, key, body.clone()).await;
+    assert_eq!(replay.status, first.status);
+    assert_eq!(replay.body, first.body);
+    assert_eq!(app.draft_events().await.len(), 1);
+
+    // Другое тело с тем же ключом — конфликт до любых проверок.
+    let mut changed = body;
+    changed["binding"] = json!("0".repeat(64));
+    let conflict = app.insert(&app.client, key, changed).await;
+    assert_eq!(conflict.status.as_u16(), 409);
+    assert_eq!(error_code(&conflict), "idempotency_conflict");
+
+    // Занятое поле больше не даёт живой привязки, история остаётся.
+    let occupied: Value = app.get(turn.block_id, revision).await.json();
+    assert!(occupied["suggestion"]["text"] == SUGGESTION);
+    assert!(occupied["insert"].is_null());
+
+    // Другое устройство видит обычный общий черновик.
+    let draft: Value = app
+        .device()
+        .send(
+            Method::GET,
+            &format!("/api/v1/conversations/{}/draft", app.conversation),
+            None,
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(draft["text"], SUGGESTION);
+
+    // Устаревшая ревизия блока — пустая проекция, но не ошибка.
+    let stale: Value = app.get(turn.block_id, revision - 1).await.json();
+    assert!(stale["suggestion"].is_null());
+    assert!(stale["insert"].is_null());
+}
+
+#[tokio::test]
+async fn historical_projection_survives_consent_change_but_insert_does_not() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+    let turn = app.complete(REPLY).await;
+    let revision = app.block_revision(turn.block_id).await;
+    let view: Value = app.get(turn.block_id, revision).await.json();
+    let body = insert_body(&turn, &view);
+
+    let disabled = app
+        .put_consent(
+            "consent-off",
+            json!({"enabled":false,"expected_revision":turn.consent_revision}),
+        )
+        .await;
+    assert_eq!(disabled.status.as_u16(), 200);
+    let after: Value = app.get(turn.block_id, revision).await.json();
+    assert_eq!(after["suggestion"]["text"], SUGGESTION);
+    assert!(after["insert"].is_null());
+    let refused = app.insert(&app.client, "insert-after-off", body).await;
+    assert_eq!(refused.status.as_u16(), 409);
+    assert_eq!(error_code(&refused), "invalid_state");
+    assert!(app.draft().await.is_none());
+    assert!(app.draft_events().await.is_empty());
+
+    let events = app.consent_events().await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].0.starts_with("owner:"));
+    assert_eq!(events[0].1["harness"], "pi");
+    assert_eq!(events[0].1["enabled"], false);
+    assert!(events[0].1.get("text").is_none());
+
+    let enabled = app
+        .put_consent(
+            "consent-on",
+            json!({"enabled":true,"expected_revision":turn.consent_revision + 1,"notice_version":2}),
+        )
+        .await;
+    assert_eq!(enabled.status.as_u16(), 200);
+    let new_revision = turn.consent_revision + 2;
+    assert_eq!(enabled.json::<Value>()["revision"], new_revision);
+    // Новое согласие не оживляет подтверждение старого блока.
+    let still: Value = app.get(turn.block_id, revision).await.json();
+    assert!(still["suggestion"]["text"] == SUGGESTION);
+    assert!(still["insert"].is_null());
+    let refused = app
+        .insert(
+            &app.client,
+            "insert-after-on",
+            json!({
+                "block_id": turn.block_id,
+                "block_revision": revision,
+                "execution_id": turn.execution_id,
+                "execution_generation": turn.generation,
+                "input_command_id": turn.command_id,
+                "input_id": turn.input_id,
+                "consent_revision": new_revision,
+                "empty_revision": 0,
+                "binding": "0".repeat(64),
+            }),
+        )
+        .await;
+    assert_eq!(refused.status.as_u16(), 409);
+    assert_eq!(error_code(&refused), "invalid_state");
+}
+
+#[tokio::test]
+async fn create_and_clear_advances_the_fence_and_only_a_fresh_binding_works() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+    let turn = app.complete(REPLY).await;
+    let revision = app.block_revision(turn.block_id).await;
+    let view: Value = app.get(turn.block_id, revision).await.json();
+    let old_body = insert_body(&turn, &view);
+
+    let desktop = app.device();
+    let created = app.put_draft(&desktop, "с компьютера", 0).await;
+    let cleared = app
+        .put_draft(&desktop, "", created["revision"].as_i64().unwrap())
+        .await;
+    assert!(cleared["revision"].as_i64().unwrap() > created["revision"].as_i64().unwrap());
+    assert!(app.draft().await.is_none());
+    let before = app.draft_events().await.len();
+
+    let stale = app.insert(&app.client, "insert-aba", old_body).await;
+    assert_eq!(stale.status.as_u16(), 409);
+    assert_eq!(error_code(&stale), "invalid_state");
+    assert!(app.draft().await.is_none());
+    assert_eq!(app.draft_events().await.len(), before);
+
+    let fresh: Value = app.get(turn.block_id, revision).await.json();
+    assert!(!fresh["insert"].is_null());
+    assert_ne!(
+        fresh["insert"]["empty_revision"],
+        view["insert"]["empty_revision"]
+    );
+    let fresh_body = insert_body(&turn, &fresh);
+    let inserted = app.insert(&app.client, "insert-fresh", fresh_body).await;
+    assert_eq!(inserted.status.as_u16(), 200);
+    assert_eq!(app.draft().await.as_deref(), Some(SUGGESTION));
+}
+
+#[tokio::test]
+async fn a_newer_input_removes_the_live_binding() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+    let turn = app.complete(REPLY).await;
+    let revision = app.block_revision(turn.block_id).await;
+    let view: Value = app.get(turn.block_id, revision).await.json();
+    let body = insert_body(&turn, &view);
+
+    app.send_input("Следующее сообщение").await;
+    let after: Value = app.get(turn.block_id, revision).await.json();
+    assert_eq!(after["suggestion"]["text"], SUGGESTION);
+    assert!(after["insert"].is_null());
+    let refused = app.insert(&app.client, "insert-newer", body).await;
+    assert_eq!(refused.status.as_u16(), 409);
+    assert_eq!(error_code(&refused), "invalid_state");
+    assert!(app.draft().await.is_none());
+}
+
+#[tokio::test]
+async fn simultaneous_devices_insert_exactly_one_draft() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+    let turn = app.complete(REPLY).await;
+    let revision = app.block_revision(turn.block_id).await;
+    let view: Value = app.get(turn.block_id, revision).await.json();
+    let body = insert_body(&turn, &view);
+    let left = app.device();
+    let right = app.device();
+    let (first, second) = tokio::join!(
+        app.insert(&left, "insert-left", body.clone()),
+        app.insert(&right, "insert-right", body),
+    );
+    let mut statuses = [first.status.as_u16(), second.status.as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409], "one winner");
+    assert_eq!(app.draft().await.as_deref(), Some(SUGGESTION));
+    assert_eq!(app.draft_events().await.len(), 1);
+}
+
+#[tokio::test]
+async fn owner_mismatch_stale_revisions_and_bad_bodies_fail_closed() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+    let turn = app.complete(REPLY).await;
+    let revision = app.block_revision(turn.block_id).await;
+    let view: Value = app.get(turn.block_id, revision).await.json();
+    let body = insert_body(&turn, &view);
+
+    // Чужой разговор и чужой блок того же владельца — 404.
+    let other = testkit::seed_conversation(&app.pool, app.owner, app.machine).await;
+    let foreign = app
+        .client
+        .send(
+            Method::GET,
+            &format!(
+                "/api/v1/conversations/{other}/inline-suggestion?block_id={}&revision={revision}",
+                turn.block_id
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(foreign.status.as_u16(), 404);
+    let foreign_post = app
+        .client
+        .send(
+            Method::POST,
+            &format!("/api/v1/conversations/{other}/inline-suggestion"),
+            Some("foreign-post"),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(foreign_post.status.as_u16(), 404);
+
+    // Лишнее поле в закрытой форме.
+    let mut extra = body.clone();
+    extra["text"] = json!("Вставить это");
+    let invalid = app.insert(&app.client, "extra-field", extra).await;
+    assert_eq!(invalid.status.as_u16(), 400);
+    assert_eq!(error_code(&invalid), "invalid_request");
+
+    // Неверная привязка и неверная ревизия — отказ без записи.
+    for (key, mutate) in [("bad-binding", 0), ("bad-revision", 1)] {
+        let mut changed = body.clone();
+        if mutate == 0 {
+            changed["binding"] = json!("0".repeat(64));
+        } else {
+            changed["block_revision"] = json!(revision + 1);
+        }
+        let refused = app.insert(&app.client, key, changed).await;
+        assert_eq!(refused.status.as_u16(), 409, "{key}");
+        assert_eq!(error_code(&refused), "invalid_state");
+    }
+    // Управляющий символ в имени устройства — негодная форма.
+    let mut bad_device = body;
+    bad_device["device_id"] = json!("ph\u{7}one");
+    let refused = app.insert(&app.client, "bad-device", bad_device).await;
+    assert_eq!(refused.status.as_u16(), 400);
+    assert!(app.draft().await.is_none());
+    assert!(app.draft_events().await.is_empty());
+}
+
+#[tokio::test]
+async fn ineligible_provenance_and_markers_are_not_projected() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+
+    let markers = app.new_conversation().await;
+    let two_markers = app
+        .complete_in(markers, "Ответ.\n\n⟦next: Первая.⟧\n\n⟦next: Вторая.⟧")
+        .await;
+    let revision = app.block_revision(two_markers.block_id).await;
+    let none: Value = app
+        .get_in(markers, two_markers.block_id, revision)
+        .await
+        .json();
+    assert!(none["suggestion"].is_null());
+
+    let fenced_conversation = app.new_conversation().await;
+    let fenced = app
+        .complete_in(fenced_conversation, "Ответ.\n\n~~~\nкод\n\n⟦next: В коде.⟧")
+        .await;
+    let revision = app.block_revision(fenced.block_id).await;
+    let none: Value = app
+        .get_in(fenced_conversation, fenced.block_id, revision)
+        .await
+        .json();
+    assert!(none["suggestion"].is_null());
+
+    let turn = app.complete(REPLY).await;
+    let revision = app.block_revision(turn.block_id).await;
+
+    // Сломанная контрольная сумма закрытого блока не даёт проекции.
+    sqlx::query("update blocks set checksum='bad' where block_id=$1")
+        .bind(turn.block_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let none: Value = app.get(turn.block_id, revision).await.json();
+    assert!(none["suggestion"].is_null());
+
+    // Claude и откат источника отсекаются, даже если строка блока цела.
+    sqlx::query("update blocks set checksum=$2 where block_id=$1")
+        .bind(turn.block_id)
+        .bind(canterlot_hub::blocks::checksum(REPLY))
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("update conversations set harness='claude_code' where id=$1")
+        .bind(app.conversation)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let none: Value = app.get(turn.block_id, revision).await.json();
+    assert!(none["suggestion"].is_null());
+    sqlx::query("update conversations set harness='pi' where id=$1")
+        .bind(app.conversation)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("update executions set retired_reason='rewound' where id=$1")
+        .bind(turn.execution_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let none: Value = app.get(turn.block_id, revision).await.json();
+    assert!(none["suggestion"].is_null());
+}
+
+#[tokio::test]
+async fn a_marker_inside_a_streaming_block_is_not_a_projection() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+    let turn = app.complete(REPLY).await;
+    let revision = app.block_revision(turn.block_id).await;
+    let streaming = Uuid::now_v7();
+    let journal = Uuid::now_v7();
+    let body = canterlot_proto::worker::v1::record_body::Body::BlockStarted(BlockStarted {
+        block_id: streaming.to_string(),
+        rev: 0,
+        kind: "text".into(),
+        input_command_id: turn.command_id.to_string(),
+        agent: "main".into(),
+        model: "demo".into(),
+        main_assistant_text: true,
+        inline_suggestion_revision: turn.consent_revision as u64,
+        ..Default::default()
+    });
+    let records = canterlot_proto::worker::v1::JournalRecords {
+        journal_id: journal.to_string(),
+        records: vec![canterlot_proto::worker::v1::JournalRecord {
+            seq: 1,
+            body: Some(canterlot_proto::worker::v1::RecordBody { body: Some(body) }),
+        }],
+    };
+    let digest = sha2::Sha256::digest(app.machine.as_bytes());
+    canterlot_hub::ingest::Ingest::new(app.pool.clone())
+        .apply_batch(
+            app.machine,
+            digest.as_slice(),
+            canterlot_hub::ingest::JournalKind::Sj,
+            &records,
+        )
+        .await
+        .unwrap();
+    let none: Value = app.get(streaming, 0).await.json();
+    assert!(none["suggestion"].is_null());
+    // Закрытый ответ по-прежнему виден.
+    let view: Value = app.get(turn.block_id, revision).await.json();
+    assert_eq!(view["suggestion"]["text"], SUGGESTION);
+}

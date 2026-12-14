@@ -48,6 +48,8 @@ mod history;
 mod history_search;
 #[path = "it/ingest.rs"]
 mod ingest;
+#[path = "it/inline_suggestion.rs"]
+mod inline_suggestion;
 #[path = "it/model_usage.rs"]
 mod model_usage;
 #[path = "it/model_usage_http.rs"]
