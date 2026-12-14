@@ -550,20 +550,94 @@ fn session_only() -> Script {
     script
 }
 
-/// Положительный путь OpenCode: ненулевая ревизия пишет отдельный файл инструкции и
-/// подтверждается ровно ею после успешного старта сервера.
+fn last_boot_config(bench: &Bench) -> Value {
+    let boot = bench
+        .fake
+        .entries()
+        .into_iter()
+        .rfind(|entry| entry["boot"] == true)
+        .expect("boot");
+    serde_json::from_str(boot["env"]["OPENCODE_CONFIG_CONTENT"].as_str().unwrap()).unwrap()
+}
+
+fn instruction_paths(config: &Value) -> Vec<String> {
+    config["instructions"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn has_instruction(config: &Value, suffix: &str) -> bool {
+    instruction_paths(config)
+        .iter()
+        .any(|path| path.ends_with(suffix))
+}
+
+/// Положительный путь OpenCode: ненулевая ревизия пишет отдельный файл инструкции,
+/// попадает в фактическую конфигурацию запуска и подтверждается после старта.
 #[tokio::test]
 async fn inline_guidance_revision_is_acked_after_start() {
     let mut bench = Bench::new(session_only());
     bench.spec.inline_suggestion_revision = 9;
     bench.start_ok().await;
     assert_eq!(bench.adapter.inline_suggestion_revision(), 9);
+    let config = last_boot_config(&bench);
+    assert!(has_instruction(&config, "dil-guidance.md"), "{config}");
+    assert!(
+        has_instruction(&config, "inline-next-guidance.md"),
+        "{config}"
+    );
     let guidance = std::fs::read_to_string(bench.exec_dir.join("inline-next-guidance.md"))
         .expect("inline guidance file");
     assert!(
         guidance.contains("<<<CANTERLOT-INLINE-NEXT>>>"),
         "{guidance}"
     );
+    bench.close(CloseMode::Graceful).await;
+}
+
+/// Возобновление и форк не подтверждают подсказку и не подкладывают новую
+/// инструкцию в фактическое окружение запуска; DIL остаётся.
+#[tokio::test]
+async fn resume_and_fork_do_not_inject_the_inline_guidance() {
+    let (script, session) = resumable(ready());
+    let mut bench = Bench::new(script);
+    bench.spec.native_conversation_id = Some(session);
+    bench.spec.inline_suggestion_revision = 9;
+    bench.start_ok().await;
+    assert_eq!(bench.adapter.inline_suggestion_revision(), 0);
+    let config = last_boot_config(&bench);
+    assert!(has_instruction(&config, "dil-guidance.md"), "{config}");
+    assert!(
+        !has_instruction(&config, "inline-next-guidance.md"),
+        "{config}"
+    );
+    assert!(!bench.exec_dir.join("inline-next-guidance.md").exists());
+    bench.close(CloseMode::Graceful).await;
+
+    let parent = "ses_11112222333344445555666677778888";
+    let forked = "ses_99990000111122223333444455556666";
+    let mut bench = Bench::new(fork_script(parent, forked, None));
+    bench.spec.inline_suggestion_revision = 9;
+    bench.spec.fork = Some(ForkSpec {
+        parent_native_id: parent.into(),
+        side_mcp: false,
+        cut: Some("turn-1".into()),
+    });
+    bench.start_ok().await;
+    assert_eq!(bench.adapter.inline_suggestion_revision(), 0);
+    let config = last_boot_config(&bench);
+    assert!(has_instruction(&config, "dil-guidance.md"), "{config}");
+    assert!(
+        !has_instruction(&config, "inline-next-guidance.md"),
+        "{config}"
+    );
+    assert!(!bench.exec_dir.join("inline-next-guidance.md").exists());
     bench.close(CloseMode::Graceful).await;
 }
 
