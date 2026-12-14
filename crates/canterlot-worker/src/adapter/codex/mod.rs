@@ -1789,6 +1789,16 @@ impl CodexAdapter {
             self.dil_hint,
             self.inline_revision,
         );
+        // Возобновление и форк не подтверждают подсказку: не кладём её и в
+        // developerInstructions, даже если версия CLI поле на этом пути игнорирует.
+        let (without_inline, _) = thread::compose_developer_instructions_and_revision(
+            &spec.instructions,
+            &self.owner,
+            mcp::SERVER_INSTRUCTIONS,
+            thread::ChangeNote::None,
+            self.dil_hint,
+            0,
+        );
         let model = (!spec.model.is_empty()).then(|| spec.model.clone());
         // Боковой чат: эфемерный форк умирает вместе с процессом сервера, поэтому
         // каждый старт форкает заново от родителя и докладывает свежий форк —
@@ -1810,7 +1820,7 @@ impl CodexAdapter {
                             fork.cut.as_deref().unwrap_or_default(),
                             model.as_deref(),
                             &spec.workdir,
-                            &instructions,
+                            &without_inline,
                         ),
                         self.handshake_step,
                     )
@@ -1851,7 +1861,7 @@ impl CodexAdapter {
                             &fork.parent_native_id,
                             model.as_deref(),
                             &spec.workdir,
-                            &instructions,
+                            &without_inline,
                         ),
                         self.handshake_step,
                     )
@@ -1876,7 +1886,7 @@ impl CodexAdapter {
                 mode: self.mode,
                 launch_mode: spec.instructions.mode,
                 model: model.as_deref(),
-                dev: &instructions,
+                dev: &without_inline,
                 home: None,
             };
             (self.resume_thread(native, launch).await?, false)
