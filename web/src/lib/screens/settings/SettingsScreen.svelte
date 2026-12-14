@@ -51,7 +51,7 @@
     type UpdatesView
   } from '#lib/updates/updatesStore.js';
   import SignInSettings from '../signin/SignInSettings.svelte';
-  import { SETTINGS_CATEGORIES, settingsCategory, type SettingsCategory } from './settingsNav.js';
+  import { SETTINGS_CATEGORIES, settingsCategory, settingsGroups, type SettingsCategory } from './settingsNav.js';
   import { motionPref, reasoningPref, saveMotion, saveReasoningPref, type MotionPref, type ReasoningPref } from './preferences.js';
   import '../secondary.css';
 
@@ -59,6 +59,9 @@
   const desktop = $derived(pane.mode === 'desktop');
   const category = $derived(settingsCategory(page.url.searchParams.get('c'), pane.mode));
   const categoryTitle = $derived(SETTINGS_CATEGORIES.find((entry) => entry.id === category)?.title ?? 'Настройки');
+  // Фильтр живёт только в компоненте: не пишется в адрес, историю или хранилище и не пересоздаёт открытую панель.
+  let query = $state('');
+  const groups = $derived(settingsGroups(query));
 
   let ready = $state(false);
   let runtime = $state<Runtime | null>(null); let config = $state<components['schemas']['ConfigView'] | null>(null);
@@ -157,6 +160,15 @@
   }
   const href = (id: SettingsCategory) => `${resolve('/settings')}?c=${id}`;
   const hint = (id: SettingsCategory, text: string) => id === 'appearance' ? `${themeLabel}, тема, анимации` : text;
+  function clearSearch(): void {
+    query = '';
+  }
+  function searchKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape' && query !== '') {
+      event.preventDefault();
+      clearSearch();
+    }
+  }
   const busyProps = $derived(busy ? { disabled: true as const, reason: 'Очистка уже выполняется' } : { disabled: false as const });
 </script>
 
@@ -177,16 +189,57 @@
     {/if}
     {#if desktop || !category}
       <div class="index">
+        <div class="search" role="search">
+          <div class="search-field">
+            <span class="search-icon" aria-hidden="true"><Icon name="search" /></span>
+            <label class="sr-only" for="settings-search">Найти настройку</label>
+            <input
+              id="settings-search"
+              type="search"
+              placeholder="Найти настройку"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              enterkeyhint="search"
+              bind:value={query}
+              onkeydown={searchKeydown}
+            />
+            {#if query}
+              <button type="button" class="search-clear" aria-label="Очистить поиск" onclick={clearSearch}><Icon name="close" /></button>
+            {/if}
+          </div>
+        </div>
         <nav class="cats" aria-label="Разделы настроек">
-          {#each SETTINGS_CATEGORIES as entry (entry.id)}
-            <!-- Адрес собран из resolve('/settings') и раздела: правило не видит resolve внутри шаблонной строки. -->
-            <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
-            <a class="cat" href={href(entry.id)} aria-current={category === entry.id ? 'page' : undefined} data-category={entry.id}>
-              <span class="cat-text"><span class="cat-title">{entry.title}</span><span class="cat-hint">{hint(entry.id, entry.hint)}</span></span>
-              {#if entry.id === 'app' && showReleaseDot}<span class="dot" role="img" aria-label="Есть обновление"></span>{/if}
-              {#if !desktop}<span class="chevron" aria-hidden="true"><Icon name="chevron" /></span>{/if}
-            </a>
-          {/each}
+          {#if groups.length === 0}
+            <div class="empty" role="status">
+              <p class="empty-title">Ничего не найдено</p>
+              <p class="empty-note">Попробуйте другое слово или очистите поиск</p>
+              <button type="button" class="empty-clear" onclick={clearSearch}>Очистить поиск</button>
+            </div>
+          {:else}
+            {#each groups as group (group.id)}
+              <section class="cat-group" data-settings-group={group.id} aria-labelledby={`settings-group-${group.id}`}>
+                <h3 class="nav-title" id={`settings-group-${group.id}`}>{group.title}</h3>
+                <div class="cat-card" data-settings-card>
+                  {#each group.hits as hit (hit.entry.id)}
+                    {@const entry = hit.entry}
+                    <!-- Адрес собран из resolve('/settings') и раздела: правило не видит resolve внутри шаблонной строки. -->
+                    <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
+                    <a class="cat" href={href(entry.id)} aria-current={category === entry.id ? 'page' : undefined} data-category={entry.id} onclick={clearSearch}>
+                      <span class="cat-icon" aria-hidden="true"><Icon name={entry.icon} /></span>
+                      <span class="cat-text">
+                        <span class="cat-title">{entry.title}</span>
+                        <span class="cat-hint">{hint(entry.id, entry.hint)}</span>
+                        {#if hit.context}<span class="cat-match">Совпадение: {hit.context}</span>{/if}
+                      </span>
+                      {#if entry.id === 'app' && showReleaseDot}<span class="dot" role="img" aria-label="Есть обновление"></span>{/if}
+                      {#if !desktop}<span class="chevron" aria-hidden="true"><Icon name="chevron" /></span>{/if}
+                    </a>
+                  {/each}
+                </div>
+              </section>
+            {/each}
+          {/if}
         </nav>
         {#if !desktop}<p class="foot">{[`Canterlot ${APP_VERSION}`, hubVersion ? `хаб ${hubVersion}` : '', login].filter(Boolean).join(' · ')}</p>{/if}
       </div>
@@ -290,20 +343,42 @@
   .frame-title { margin: var(--s0) var(--s0) var(--s6); padding: var(--s0) var(--s6); font-size: var(--fs-title); font-weight: var(--weight-semibold); }
   .pane-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); min-height: var(--target); margin-bottom: var(--s6); }
   .pane-head h2 { margin: var(--s0); font-size: var(--fs-title); font-weight: var(--weight-semibold); }
-  .desktop .index { position: sticky; top: var(--s0); }
-  .cats { display: flex; flex-direction: column; gap: var(--s1); }
-  .cat { display: flex; align-items: center; gap: var(--s5); min-height: var(--target); padding: var(--s4) var(--s6); border-radius: var(--radius-sm); color: var(--text); text-decoration: none; }
-  .cat-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--s1); }
+  /* На столе индекс не длиннее окна: если группы не помещаются, прокручивается сам список. */
+  .desktop .index { position: sticky; top: var(--s0); max-height: calc(100dvh - var(--s15) - var(--s12)); overflow: auto; overscroll-behavior: contain; padding-inline-end: var(--s2); }
+  .search { margin-bottom: var(--s10); }
+  .search-field { position: relative; display: flex; align-items: center; gap: var(--s2); min-height: var(--target); padding-inline-end: var(--s2); border-radius: var(--radius-card); background: var(--raised); }
+  .search-icon { position: absolute; inset-inline-start: var(--s6); display: inline-flex; color: var(--muted); pointer-events: none; }
+  .search input { flex: 1; min-width: 0; min-height: var(--target); padding-block: var(--s4); padding-inline: var(--s13) var(--s4); border: var(--s0); background: var(--transparent); color: var(--text); font-size: var(--fs-input); }
+  .search input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+  .search input:focus-visible { outline: none; }
+  .search-field:has(input:focus-visible) { outline: var(--focus-width) solid var(--accent); outline-offset: var(--s1); }
+  .search-clear { flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: var(--target); min-height: var(--target); padding: var(--s0); border-radius: var(--radius-round); background: var(--transparent); color: var(--muted); }
+  @media (hover: hover) and (pointer: fine) { .search-clear:hover { background: var(--hover); } }
+  .search-clear:active { background: var(--hover); }
+  .cats { display: flex; flex-direction: column; }
+  .cat-group { margin-bottom: var(--s6); }
+  .cat-group:last-child { margin-bottom: var(--s0); }
+  .nav-title { margin: var(--s6) var(--s2) var(--s4); color: var(--secondary); font-size: var(--fs-meta); font-weight: var(--weight-semibold); }
+  .cat-group:first-child .nav-title { margin-top: var(--s0); }
+  /* Группа — своя поверхность: строки внутри разделены линией, а не отдельными карточками. */
+  .cat-card { overflow: hidden; border-radius: var(--radius-card); background: var(--surface); }
+  .cat { display: flex; align-items: center; gap: var(--s4); min-height: var(--target); padding: var(--s6) var(--s7); color: var(--text); text-decoration: none; }
+  .cat + .cat { border-top: var(--hairline) solid var(--line); }
+  .cat-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--secondary); }
+  .cat-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--s1); overflow-wrap: anywhere; }
   .cat-title { font-weight: var(--weight-semibold); }
-  .cat-hint { display: -webkit-box; overflow: hidden; color: var(--muted); font-size: var(--fs-sm); -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
-  .chevron { display: inline-flex; color: var(--muted); }
+  .cat-hint { color: var(--muted); font-size: var(--fs-sm); }
+  .cat-match { color: var(--secondary); font-size: var(--fs-sm); font-weight: var(--weight-medium); }
+  .chevron { flex: none; display: inline-flex; color: var(--muted); }
   .dot { flex: none; width: var(--s3); height: var(--s3); border-radius: 50%; background: var(--accent); }
   .cat[aria-current='page'] { background: var(--selected); }
   .cat[aria-current='page'] .cat-title { color: var(--accent-link); }
   @media (hover: hover) and (pointer: fine) { .cat:not([aria-current='page']):hover { background: var(--hover); } }
   .cat:focus-visible { outline: var(--focus-width) solid var(--accent); outline-offset: calc(var(--focus-width) * -1); }
-  /* Телефон: разделы — одна поверхность со строками, как список системных настроек. */
-  .settings:not(.desktop) .cats { padding: var(--s2); border-radius: var(--radius-card); background: var(--surface); }
+  .empty { display: flex; flex-direction: column; align-items: center; gap: var(--s4); padding: var(--s10) var(--s8); border-radius: var(--radius-card); background: var(--surface); text-align: center; overflow-wrap: anywhere; }
+  .empty-title { font-weight: var(--weight-semibold); }
+  .empty-note { color: var(--muted); font-size: var(--fs-sm); }
+  .empty-clear { min-height: var(--target); padding: var(--s4) var(--s8); border-radius: var(--radius-pill); white-space: nowrap; }
   .foot { margin: var(--s6) var(--s6) var(--s2); color: var(--muted); font-size: var(--fs-sm); }
   .pane { margin-block: var(--s0); }
   .desktop .pane { max-width: none; margin: var(--s0); }
