@@ -501,7 +501,7 @@ async fn prefix_inputs(
                     and f.execution_id=c.execution_id
                     and f.harness=$6
                     and f.native_session_id=$7
-                    and f.cut ~ '^c2:[0-9a-f]{64}$'
+                    and f.cut ~ '^c2:[0-9a-f]{{64}}$'
                     and f.cut <> ('c2:' || repeat('0',64))
                 ), false))::bigint bad_cut_mismatch
            from inputs i
