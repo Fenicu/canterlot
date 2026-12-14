@@ -315,6 +315,7 @@ pub async fn capture_settled_evidence(
     if transmission.command_id.is_nil()
         || request.execution_id.is_nil()
         || request.server_pid == 0
+        || request.server_start_ticks == 0
         || request.cwd_digest == [0; 32]
         || request.store_digest == [0; 32]
         || transmission.attempt == 0
@@ -1095,6 +1096,7 @@ mod tests {
         for spoil in [
             |req: &mut SettledCaptureRequest<'_>| req.execution_id = Uuid::nil(),
             |req: &mut SettledCaptureRequest<'_>| req.server_pid = 0,
+            |req: &mut SettledCaptureRequest<'_>| req.server_start_ticks = 0,
             |req: &mut SettledCaptureRequest<'_>| req.cwd_digest = [0; 32],
             |req: &mut SettledCaptureRequest<'_>| req.store_digest = [0; 32],
         ] {
