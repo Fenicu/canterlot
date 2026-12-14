@@ -5,11 +5,7 @@
 -- очищается, а ревизия только растёт. Без строки включения нет.
 alter table suggestion_consent drop constraint suggestion_consent_notice;
 alter table suggestion_consent drop constraint suggestion_consent_enable_notice;
-alter table suggestion_consent
-  add constraint suggestion_consent_notice
-    check (notice_version is null or notice_version = 2),
-  add constraint suggestion_consent_enable_notice
-    check (not enabled or (notice_version is not null and notice_version = 2));
+-- Сначала снимаются прежние согласия: новая проверка не примет строки версии 1.
 update suggestion_consent
    set enabled = false,
        notice_version = null,
@@ -18,6 +14,11 @@ update suggestion_consent
                     else revision + 1
                   end,
        updated_at = clock_timestamp();
+alter table suggestion_consent
+  add constraint suggestion_consent_notice
+    check (notice_version is null or notice_version = 2),
+  add constraint suggestion_consent_enable_notice
+    check (not enabled or (notice_version is not null and notice_version = 2));
 
 -- Подтверждённая воркером ревизия согласия, с которой главный ответ действительно
 -- получил статическую инструкцию. Пусто у старых строк, выключенных ответов и любого
