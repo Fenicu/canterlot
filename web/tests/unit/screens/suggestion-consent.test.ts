@@ -224,9 +224,13 @@ describe("settings/SuggestionConsentSetting", () => {
     expect(terms[2]).toContain("строкой подсказки");
     expect(terms[3]).toContain("только по явному действию «Подставить»");
     expect(terms[3]).toContain("сама она не отправляется");
-    expect(terms[4]).toContain("со следующего исполнения сессии");
+    expect(terms[4]).toContain("появляется в новом чате");
+    expect(terms[4]).toContain("может не примениться");
     expect(terms[4]).toContain("сразу запрещает показ и подстановку");
-    expect(terms[4]).toContain("до перезапуска");
+    expect(terms[4]).toContain("может остаться в истории сессии");
+    expect(terms[4]).toContain("даже после возобновления");
+    expect(terms[4]).toContain("нужен новый чат");
+    expect(terms[4]).not.toContain("до перезапуска");
     expect(terms.join(" ")).not.toContain("дополнительную квоту");
     expect(terms.join(" ")).not.toContain("повторить запрос сам");
     expect(group!.textContent).toContain("в черновик она попадает только по кнопке «Подставить»");
@@ -264,8 +268,10 @@ describe("settings/SuggestionConsentSetting", () => {
     expect(putPromptSuggestionSettings).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(switchOf(pi).getAttribute("aria-checked")).toBe("true"));
     expect(stateOf(pi)).toBe("Включено");
-    expect(pi.textContent).toContain("действует со следующего исполнения сессии");
-    expect(pi.textContent).toContain("выключение сразу запрещает показ и подстановку");
+    expect(pi.textContent).toContain("появляется в новом чате");
+    expect(pi.textContent).toContain("в уже существующей сессии она может не примениться");
+    expect(pi.textContent).toContain("Выключение сразу запрещает показ и подстановку");
+    expect(pi.textContent).toContain("может остаться в истории сессии");
   });
 
   it("disables_without_a_confirmation_and_uses_a_fresh_key_per_action", async () => {
@@ -310,7 +316,7 @@ describe("settings/SuggestionConsentSetting", () => {
     await vi.waitFor(() => expect(pi.textContent).toContain("не подтверждено"));
     expect(stateOf(pi)).toBe("Не подтверждено");
     expect(pi.querySelector('button[role="switch"]')).toBeNull();
-    expect(pi.textContent).not.toContain("действует со следующего исполнения сессии");
+    expect(pi.textContent).not.toContain("появляется в новом чате");
     expect(putSuggestionConsent).toHaveBeenCalledOnce();
   });
 
@@ -325,7 +331,7 @@ describe("settings/SuggestionConsentSetting", () => {
       await vi.waitFor(() => expect(pi.textContent).toContain("не подтверждено"));
       expect(stateOf(pi)).toBe("Не подтверждено");
       expect(pi.querySelector('button[role="switch"]')).toBeNull();
-      expect(pi.textContent).not.toContain("действует со следующего исполнения сессии");
+      expect(pi.textContent).not.toContain("появляется в новом чате");
       if (instance) void unmount(instance);
       instance = undefined;
       document.body.textContent = "";
