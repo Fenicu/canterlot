@@ -350,6 +350,7 @@ impl From<crate::side::SideError> for ApiError {
             E::ParentBusy => refusal("side_parent_busy"),
             E::Live => refusal("run_in_progress"),
             E::Busy => ApiError::new(ErrorCode::DbUnavailable),
+            E::GuardedCopy => ApiError::new(ErrorCode::InvalidState),
             E::Db(error) => error.into(),
         }
     }

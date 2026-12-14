@@ -586,6 +586,7 @@ fn submit_failure(error: &SubmitError) -> (&'static str, bool) {
         SubmitError::InvalidRequest { .. } => ("invalid_request", true),
         SubmitError::IdempotencyConflict => ("idempotency_conflict", true),
         SubmitError::KeyRaceLost => ("key_race_lost", false),
+        SubmitError::GuardedCopy => ("guarded_copy", true),
         SubmitError::Db(_) => ("database_error", false),
         SubmitError::Attachment(error) => match error {
             crate::attachments::AttachmentError::Db(_) => ("database_error", false),

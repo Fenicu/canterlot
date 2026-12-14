@@ -153,14 +153,6 @@ impl From<GuardedCopyError> for sqlx::Error {
     }
 }
 
-const BINDING_COLUMNS: &str = "child_conversation_id,purpose,owner_id,machine_id,\
-    source_conversation_id,harness,expected_execution_id,expected_generation,\
-    accepting_execution_id,accepting_generation,boundary_input_id,boundary_command_id,\
-    boundary_dispatch_attempt,boundary_input_seq,boundary_feed_seq,worker_cut_key,\
-    visible_prefix_input_count,active_input_id,active_command_id,active_dispatch_attempt,\
-    active_input_seq,active_feed_seq,policy_model,policy_effort,policy_permission_mode,\
-    policy_instruction_profile,policy_instruction_revision,policy_digest,recipe_digest";
-
 fn binding_from_row(row: &sqlx::postgres::PgRow) -> Result<GuardedCopyBinding, sqlx::Error> {
     Ok(GuardedCopyBinding {
         child_conversation_id: row.try_get("child_conversation_id")?,
@@ -204,9 +196,16 @@ pub async fn binding_in_tx(
     conn: &mut PgConnection,
     child_conversation_id: Uuid,
 ) -> Result<Option<GuardedCopyBinding>, sqlx::Error> {
-    let row = sqlx::query(&format!(
-        "select {BINDING_COLUMNS} from guarded_copy_bindings where child_conversation_id=$1"
-    ))
+    let row = sqlx::query(
+        "select child_conversation_id,purpose,owner_id,machine_id,source_conversation_id,harness,\
+         expected_execution_id,expected_generation,accepting_execution_id,accepting_generation,\
+         boundary_input_id,boundary_command_id,boundary_dispatch_attempt,boundary_input_seq,\
+         boundary_feed_seq,worker_cut_key,visible_prefix_input_count,active_input_id,\
+         active_command_id,active_dispatch_attempt,active_input_seq,active_feed_seq,policy_model,\
+         policy_effort,policy_permission_mode,policy_instruction_profile,\
+         policy_instruction_revision,policy_digest,recipe_digest \
+         from guarded_copy_bindings where child_conversation_id=$1",
+    )
     .bind(child_conversation_id)
     .fetch_optional(&mut *conn)
     .await?;
@@ -910,7 +909,7 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         let flipped =
             crate::branches::fallback_to_text_in_tx(&mut conn, child, Uuid::now_v7()).await;
-        assert_eq!(flipped, Ok(false));
+        assert!(matches!(flipped, Ok(false)));
         let path: String = sqlx::query_scalar(
             "select start_path from conversation_branches where conversation_id=$1",
         )
