@@ -601,47 +601,16 @@ async fn inline_guidance_revision_is_acked_after_start() {
     bench.close(CloseMode::Graceful).await;
 }
 
-/// Возобновление и форк не подтверждают подсказку и не подкладывают новую
-/// инструкцию в фактическое окружение запуска; DIL остаётся.
+/// Возобновление не подтверждает подсказку и не подкладывает новую
+/// инструкцию в фактическое окружение запуска; DIL остаётся. Форк идёт тем
+/// же путём `inject_inline = false`, его фактическую конфигурацию проверяет
+/// unit-тест `launch_env_injects_inline_only_when_requested`.
 #[tokio::test]
-async fn resume_and_fork_do_not_inject_the_inline_guidance() {
+async fn resume_does_not_inject_the_inline_guidance() {
     let (script, session) = resumable(ready());
     let mut bench = Bench::new(script);
     bench.spec.native_conversation_id = Some(session);
     bench.spec.inline_suggestion_revision = 9;
-    bench.start_ok().await;
-    assert_eq!(bench.adapter.inline_suggestion_revision(), 0);
-    let config = last_boot_config(&bench);
-    assert!(has_instruction(&config, "dil-guidance.md"), "{config}");
-    assert!(
-        !has_instruction(&config, "inline-next-guidance.md"),
-        "{config}"
-    );
-    assert!(!bench.exec_dir.join("inline-next-guidance.md").exists());
-    bench.close(CloseMode::Graceful).await;
-
-    let parent = "ses_11112222333344445555666677778888";
-    let forked = "ses_99990000111122223333444455556666";
-    let mut script = fork_script(parent, forked, None);
-    script.set_route(
-        "GET",
-        &format!("/api/session/{forked}"),
-        vec![Reply {
-            body: Some(json!({"data": {
-                "id": forked,
-                "permissions": PermissionMode::ReadOnly.session_rules(),
-            }})),
-            ..Default::default()
-        }],
-    );
-    let mut bench = Bench::new(script);
-    bench.spec.inline_suggestion_revision = 9;
-    bench.spec.permission_mode = "read_only".into();
-    bench.spec.fork = Some(ForkSpec {
-        parent_native_id: parent.into(),
-        side_mcp: false,
-        cut: Some("turn-1".into()),
-    });
     bench.start_ok().await;
     assert_eq!(bench.adapter.inline_suggestion_revision(), 0);
     let config = last_boot_config(&bench);

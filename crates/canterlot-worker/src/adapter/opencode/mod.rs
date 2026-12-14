@@ -3597,6 +3597,59 @@ mod tests {
         assert_eq!(inline_installed_on_launch(false, 0), 0);
     }
 
+    fn has_instruction(config: &Value, suffix: &str) -> bool {
+        config["instructions"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.as_str().is_some_and(|path| path.ends_with(suffix)))
+        })
+    }
+
+    #[tokio::test]
+    async fn launch_env_injects_inline_only_when_requested() {
+        let td = tempfile::tempdir().unwrap();
+        let exec = td.path().join("exec");
+        let mut adapter =
+            OpenCodeAdapter::new(OpenCodeConfig::default(), exec, Duration::from_secs(5));
+        adapter.relay_executable = Some(PathBuf::from("/bin/true"));
+        adapter.inline_revision = 9;
+        let spec = InstructionSpec {
+            mode: InstructionMode::Clean,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        };
+        let config = |env: &[(OsString, OsString)]| -> Value {
+            let text = env
+                .iter()
+                .find(|(key, _)| key.to_string_lossy() == "OPENCODE_CONFIG_CONTENT")
+                .map(|(_, value)| value.to_string_lossy().into_owned())
+                .expect("config layer");
+            serde_json::from_str(&text).unwrap()
+        };
+        let (fresh, _) = adapter.launch_env(&spec, true).await.unwrap();
+        let fresh_config = config(&fresh);
+        assert!(
+            has_instruction(&fresh_config, "dil-guidance.md"),
+            "{fresh_config}"
+        );
+        assert!(
+            has_instruction(&fresh_config, "inline-next-guidance.md"),
+            "{fresh_config}"
+        );
+        let (resumed, _) = adapter.launch_env(&spec, false).await.unwrap();
+        let resumed_config = config(&resumed);
+        assert!(
+            has_instruction(&resumed_config, "dil-guidance.md"),
+            "{resumed_config}"
+        );
+        assert!(
+            !has_instruction(&resumed_config, "inline-next-guidance.md"),
+            "{resumed_config}"
+        );
+    }
+
     #[test]
     fn quiet_list_without_expected_go_ends_the_wait() {
         let providers = ["opencode".to_owned()];
