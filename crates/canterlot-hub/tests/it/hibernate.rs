@@ -16,16 +16,18 @@ use canterlot_hub::{
     hibernate::{self},
     http,
     ingest::{Ingest, JournalKind},
-    model::ExecutionState,
+    model::{ExecutionState, PauseReason},
     presence::Presence,
     testkit::{self, Seed, TestClient},
 };
 use canterlot_proto::worker::v1::{
-    ExecutionState as ExecutionFact, JournalRecord, JournalRecords, RecordBody, record_body::Body,
+    CommandStored, ExecutionState as ExecutionFact, InputAcceptanceUnconfirmed, InputAccepted,
+    InputTransmissionStarted, JournalOpened, JournalRecord, JournalRecords, RecordBody,
+    RunFinished, record_body::Body,
 };
 use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
 use crate::support::locks::{assert_free, finishes_without_waiting, pid, waiting_behind};
@@ -152,6 +154,59 @@ fn execution_fact(run: &StartedExecution, state: &str, outcome: &str) -> Body {
         canonical_workdir: String::new(),
         canonical_source: String::new(),
         interrupted_git: None,
+    })
+}
+
+/// Те же типизированные факты SJ, которые пишет сопровождение: тест не подменяет
+/// итоговое состояние строк напрямую, а проводит его через приём журнала.
+fn opened_fact(run: &StartedExecution) -> Body {
+    Body::JournalOpened(JournalOpened {
+        execution_id: run.execution_id.to_string(),
+        generation: run.generation as u64,
+        supervisor_protocol_version: 1,
+    })
+}
+
+fn stored_fact(command: Uuid, attempt: u32) -> Body {
+    Body::CommandStored(CommandStored {
+        command_id: command.to_string(),
+        dispatch_attempt: attempt,
+        machine_time_ms: 0,
+    })
+}
+
+fn transmission_started_fact(command: Uuid, attempt: u32) -> Body {
+    Body::TransmissionStarted(InputTransmissionStarted {
+        command_id: command.to_string(),
+        dispatch_attempt: attempt,
+        machine_time_ms: 0,
+    })
+}
+
+fn accepted_fact(command: Uuid, attempt: u32) -> Body {
+    Body::InputAccepted(InputAccepted {
+        command_id: command.to_string(),
+        dispatch_attempt: attempt,
+        machine_time_ms: 0,
+        fork_cut: None,
+    })
+}
+
+fn unconfirmed_fact(command: Uuid, attempt: u32) -> Body {
+    Body::AcceptanceUnconfirmed(InputAcceptanceUnconfirmed {
+        command_id: command.to_string(),
+        dispatch_attempt: attempt,
+        reason: "undetermined".into(),
+    })
+}
+
+fn finished_fact(run: &StartedExecution, command: Uuid) -> Body {
+    Body::RunFinished(RunFinished {
+        execution_id: run.execution_id.to_string(),
+        input_command_id: command.to_string(),
+        duration_ms: 1000,
+        end: canterlot_proto::worker::v1::RunEnd::Completed as i32,
+        ..Default::default()
     })
 }
 
@@ -586,6 +641,425 @@ async fn undetermined_acceptance_blocks_hibernation() -> TestResult {
             .fetch_one(&pool)
             .await?;
     assert!(!requested);
+    Ok(())
+}
+
+/// Одна прямая выдача: передача началась, приём остался неопределён. Поздняя
+/// настоящая квитанция Pi с той же командой и попыткой снимает только свою
+/// паузу, ход доказанно кончается, сессия сама засыпает и просыпается одним
+/// новым сообщением. Старый ввод не передаётся повторно, а повторные факты и
+/// квитанции после конца хода ничего не добавляют.
+#[tokio::test]
+async fn late_acceptance_releases_pause_then_hibernates_and_wakes_with_one_new_input() -> TestResult
+{
+    let pool = canterlot_hub::testkit::db().await;
+    let (seed, run) = setup(&pool).await;
+    let ingest = Ingest::new(pool.clone());
+    let credential = seed.credential_digest();
+    let submitted = owner_input(&pool, seed.conversation_id, "работай").await?;
+    let (input, command, attempt) =
+        match dispatch_next(&pool, seed.conversation_id, gate(), Uuid::now_v7()).await? {
+            DispatchOutcome::Dispatched {
+                input_id,
+                command_id,
+                attempt,
+                ..
+            } => {
+                assert_eq!(input_id, submitted.input_id);
+                (input_id, command_id, attempt)
+            }
+            other => panic!("not dispatched: {other:?}"),
+        };
+    assert_eq!(attempt, 1, "one delivery with the first attempt");
+    let attempt = u32::try_from(attempt).unwrap();
+    let started = batch(
+        Uuid::now_v7(),
+        vec![
+            opened_fact(&run),
+            stored_fact(command, attempt),
+            transmission_started_fact(command, attempt),
+            unconfirmed_fact(command, attempt),
+        ],
+    );
+    ingest
+        .apply_batch(seed.machine_id, &credential, JournalKind::Sj, &started)
+        .await?;
+    let pause = PauseReason::UnconfirmedDelivery { input_id: input };
+    assert_eq!(input_state(&pool, input).await?, "acceptance_unconfirmed");
+    let pauses: Json<Vec<PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(pauses.0, vec![pause.clone()], "the matching pause is set");
+    assert_eq!(
+        slot_and_state(&pool, &seed, input).await,
+        ("free".to_owned(), "acceptance_unconfirmed".to_owned())
+    );
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
+
+    // Повтор того же неподтверждения новым журналом паузу и счётчики не плодит.
+    let duplicate = batch(
+        Uuid::now_v7(),
+        vec![opened_fact(&run), unconfirmed_fact(command, attempt)],
+    );
+    ingest
+        .apply_batch(seed.machine_id, &credential, JournalKind::Sj, &duplicate)
+        .await?;
+    let pauses: Json<Vec<PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(pauses.0, vec![pause.clone()]);
+    let deliveries: Vec<(i32, String)> =
+        sqlx::query_as("select dispatch_attempt, delivery_state from commands where id=$1")
+            .bind(command)
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(
+        deliveries,
+        vec![(attempt as i32, "completed".into())],
+        "exactly one delivery, once"
+    );
+
+    // Позднее настоящее доказательство той же попытки: ввод принят, пауза снята,
+    // слот снова занят начавшимся ходом.
+    let late = batch(
+        Uuid::now_v7(),
+        vec![opened_fact(&run), accepted_fact(command, attempt)],
+    );
+    ingest
+        .apply_batch(seed.machine_id, &credential, JournalKind::Sj, &late)
+        .await?;
+    assert_eq!(input_state(&pool, input).await?, "accepted");
+    assert_eq!(
+        slot_and_state(&pool, &seed, input).await,
+        ("running".to_owned(), "accepted".to_owned())
+    );
+    let pauses: Json<Vec<PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(pauses.0, vec![], "only the matching uncertainty is cleared");
+    let runs: i64 = sqlx::query_scalar("select count(*) from runs where input_command_id=$1")
+        .bind(command)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(runs, 1, "the accepted turn opens exactly one run");
+
+    // Повтор квитанции ничего не добавляет: ни состояния, ни второго хода.
+    ingest
+        .apply_batch(
+            seed.machine_id,
+            &credential,
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![opened_fact(&run), accepted_fact(command, attempt)],
+            ),
+        )
+        .await?;
+    assert_eq!(
+        slot_and_state(&pool, &seed, input).await,
+        ("running".to_owned(), "accepted".to_owned())
+    );
+    let runs: i64 = sqlx::query_scalar("select count(*) from runs where input_command_id=$1")
+        .bind(command)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(runs, 1);
+
+    // Конец доказанного хода: слот свободен, ход записан завершённым.
+    ingest
+        .apply_batch(
+            seed.machine_id,
+            &credential,
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![opened_fact(&run), finished_fact(&run, command)],
+            ),
+        )
+        .await?;
+    assert_eq!(
+        slot_and_state(&pool, &seed, input).await,
+        ("free".to_owned(), "accepted".to_owned())
+    );
+    let (finished, outcome): (bool, Option<String>) = sqlx::query_as(
+        "select finished_at is not null, outcome from runs where input_command_id=$1",
+    )
+    .bind(command)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((finished, outcome.as_deref()), (true, Some("completed")));
+
+    // Квитанция, пришедшая после конца хода, ход заново не открывает.
+    ingest
+        .apply_batch(
+            seed.machine_id,
+            &credential,
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![opened_fact(&run), accepted_fact(command, attempt)],
+            ),
+        )
+        .await?;
+    assert_eq!(
+        slot_and_state(&pool, &seed, input).await,
+        ("free".to_owned(), "accepted".to_owned())
+    );
+
+    // Доказанный простой: сессия засыпает сама, ровно одной командой остановки.
+    idle_since(&pool, seed.conversation_id, Duration::from_secs(61 * 60)).await;
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 1);
+    assert_eq!(
+        stop_command(&pool, seed.conversation_id).await,
+        Some(json!({"force": false, "reason": "hibernated"}))
+    );
+    assert_eq!(hibernated_stop_count(&pool, seed.conversation_id).await?, 1);
+    let pauses: Json<Vec<PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(pauses.0, vec![PauseReason::Hibernated]);
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
+
+    // Остановка применилась, и одно новое сообщение поднимает ту же родную
+    // сессию: новый ввод получает новое поколение и ровно одну выдачу.
+    ingest
+        .apply_batch(
+            seed.machine_id,
+            &credential,
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![
+                    opened_fact(&run),
+                    execution_fact(&run, "stopping", ""),
+                    execution_fact(&run, "stopped", "user_stop"),
+                ],
+            ),
+        )
+        .await?;
+    assert_eq!(live_executions(&pool, seed.conversation_id).await?, 0);
+    let wake = owner_input(&pool, seed.conversation_id, "проснись").await?;
+    let resumed = resumed_execution(&pool, &seed, &run).await;
+    assert_eq!(queued_pauses(&pool, seed.conversation_id).await?, json!([]));
+    deliver_once(&pool, &seed, resumed, wake.input_id).await?;
+    let (new_execution, _) = resumed;
+    let old: (i32, String) =
+        sqlx::query_as("select dispatch_attempt, delivery_state from commands where id=$1")
+            .bind(command)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        old,
+        (attempt as i32, "completed".into()),
+        "the old delivery is not repeated"
+    );
+    let new_deliveries: i64 = sqlx::query_scalar(
+        "select count(*) from commands where execution_id=$1 and kind='deliver_input'",
+    )
+    .bind(new_execution)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(new_deliveries, 1, "the wake input is delivered once");
+    assert_eq!(
+        input_state(&pool, input).await?,
+        "accepted",
+        "the old input keeps its truthful state and is not replayed"
+    );
+    assert_eq!(hibernated_stop_count(&pool, seed.conversation_id).await?, 1);
+    Ok(())
+}
+
+/// Завершённый ход сам по себе не доказывает приём, а квитанция с чужой
+/// попыткой не снимает паузу: выборка и перепроверка под замком очереди
+/// отказывают, команды остановки нет.
+#[tokio::test]
+async fn completed_run_alone_and_wrong_attempt_leave_the_pause() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let (seed, run) = setup(&pool).await;
+    let ingest = Ingest::new(pool.clone());
+    let credential = seed.credential_digest();
+    let submitted = owner_input(&pool, seed.conversation_id, "работай").await?;
+    let (input, command, attempt) =
+        match dispatch_next(&pool, seed.conversation_id, gate(), Uuid::now_v7()).await? {
+            DispatchOutcome::Dispatched {
+                input_id,
+                command_id,
+                attempt,
+                ..
+            } => {
+                assert_eq!(input_id, submitted.input_id);
+                (input_id, command_id, attempt)
+            }
+            other => panic!("not dispatched: {other:?}"),
+        };
+    let attempt = u32::try_from(attempt).unwrap();
+    ingest
+        .apply_batch(
+            seed.machine_id,
+            &credential,
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![
+                    opened_fact(&run),
+                    stored_fact(command, attempt),
+                    transmission_started_fact(command, attempt),
+                    unconfirmed_fact(command, attempt),
+                ],
+            ),
+        )
+        .await?;
+    // Конец хода без квитанции: строка `runs` появляется, но приёма не доказывает.
+    ingest
+        .apply_batch(
+            seed.machine_id,
+            &credential,
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![opened_fact(&run), finished_fact(&run, command)],
+            ),
+        )
+        .await?;
+    let (finished, outcome): (bool, Option<String>) = sqlx::query_as(
+        "select finished_at is not null, outcome from runs where input_command_id=$1",
+    )
+    .bind(command)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((finished, outcome.as_deref()), (true, Some("completed")));
+    let pause = PauseReason::UnconfirmedDelivery { input_id: input };
+    let pauses: Json<Vec<PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(pauses.0, vec![pause.clone()]);
+    assert_eq!(input_state(&pool, input).await?, "acceptance_unconfirmed");
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
+    let mut conn = pool.acquire().await?;
+    assert!(!hibernate::hibernate_in_tx(&mut conn, seed.conversation_id).await?);
+    drop(conn);
+    assert!(stop_command(&pool, seed.conversation_id).await.is_none());
+
+    // Чужая попытка: квитанция не та, пауза и состояние не меняются.
+    ingest
+        .apply_batch(
+            seed.machine_id,
+            &credential,
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![opened_fact(&run), accepted_fact(command, attempt + 1)],
+            ),
+        )
+        .await?;
+    let pauses: Json<Vec<PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(pauses.0, vec![pause]);
+    assert_eq!(input_state(&pool, input).await?, "acceptance_unconfirmed");
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
+    let mut conn = pool.acquire().await?;
+    assert!(!hibernate::hibernate_in_tx(&mut conn, seed.conversation_id).await?);
+    drop(conn);
+    assert!(stop_command(&pool, seed.conversation_id).await.is_none());
+    let requested: bool =
+        sqlx::query_scalar("select hibernate_requested from executions where id=$1")
+            .bind(run.execution_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(!requested);
+    Ok(())
+}
+
+/// Живой ребёнок с неразрешённым приёмом держит родителя: кандидат не может
+/// усыпить сессию, пока процесс ребёнка жив, даже если сам родитель доказанно
+/// простаивает.
+#[tokio::test]
+async fn active_uncertain_child_keeps_parent_from_hibernating() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let (parent, parent_run) = setup(&pool).await;
+    let child_id = testkit::seed_conversation(&pool, parent.owner_id, parent.machine_id).await;
+    sqlx::query("update conversations set parent_conversation_id=$2 where id=$1")
+        .bind(child_id)
+        .bind(parent.conversation_id)
+        .execute(&pool)
+        .await?;
+    let child = Seed {
+        owner_id: parent.owner_id,
+        machine_id: parent.machine_id,
+        conversation_id: child_id,
+    };
+    let child_run = start_running(&pool, &child).await;
+    idle_since(&pool, child_id, Duration::from_secs(61 * 60)).await;
+    let ingest = Ingest::new(pool.clone());
+    let credential = child.credential_digest();
+    let submitted = owner_input(&pool, child_id, "ребёнок").await?;
+    let (child_input, child_command, child_attempt) =
+        match dispatch_next(&pool, child_id, gate(), Uuid::now_v7()).await? {
+            DispatchOutcome::Dispatched {
+                input_id,
+                command_id,
+                attempt,
+                ..
+            } => {
+                assert_eq!(input_id, submitted.input_id);
+                (input_id, command_id, attempt)
+            }
+            other => panic!("not dispatched: {other:?}"),
+        };
+    let child_attempt = u32::try_from(child_attempt).unwrap();
+    ingest
+        .apply_batch(
+            child.machine_id,
+            &credential,
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![
+                    opened_fact(&child_run),
+                    stored_fact(child_command, child_attempt),
+                    transmission_started_fact(child_command, child_attempt),
+                    unconfirmed_fact(child_command, child_attempt),
+                ],
+            ),
+        )
+        .await?;
+    assert_eq!(
+        input_state(&pool, child_input).await?,
+        "acceptance_unconfirmed"
+    );
+    // Живой ребёнок отсекает родителя уже в выборке; собственную паузу
+    // ребёнка подтверждает и перепроверка под замком очереди.
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 0);
+    let mut conn = pool.acquire().await?;
+    assert!(
+        !hibernate::hibernate_in_tx(&mut conn, child_id).await?,
+        "the child's own uncertainty is not overlooked"
+    );
+    drop(conn);
+    for conversation in [parent.conversation_id, child_id] {
+        assert!(stop_command(&pool, conversation).await.is_none());
+    }
+    for execution in [parent_run.execution_id, child_run.execution_id] {
+        let requested: bool =
+            sqlx::query_scalar("select hibernate_requested from executions where id=$1")
+                .bind(execution)
+                .fetch_one(&pool)
+                .await?;
+        assert!(!requested);
+    }
     Ok(())
 }
 
