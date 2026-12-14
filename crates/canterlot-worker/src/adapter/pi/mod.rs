@@ -1173,8 +1173,16 @@ impl PiAdapter {
         // адаптера: путь из ответа Pi селектором не становится. Продолжение
         // требует канонического родителя ожидаемого файла; свежий запуск и
         // форк получают корень `--session-dir` этого запуска.
-        let root_canonical = fs::canonicalize(&root).ok();
-        let (creator_root, expected_file, creator_root_ok) =
+        // В обычном запуске лишних файловых операций нет: всё ниже — только
+        // для частного режима свидетеля.
+        let root_canonical = if self.settled_opt_in {
+            fs::canonicalize(&root).ok()
+        } else {
+            None
+        };
+        let (creator_root, expected_file, creator_root_ok) = if !self.settled_opt_in {
+            (PathBuf::new(), None, false)
+        } else {
             match (&spec.native_conversation_id, &spec.fork) {
                 (Some(native), _) if check_resume(Path::new(native)).is_ok() => {
                     let native_path = PathBuf::from(native);
@@ -1196,7 +1204,8 @@ impl PiAdapter {
                     None,
                     root_canonical.is_some(),
                 ),
-            };
+            }
+        };
         let assets = self
             .assets
             .clone()
