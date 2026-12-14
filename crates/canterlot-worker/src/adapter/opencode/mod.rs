@@ -974,6 +974,8 @@ pub struct OpenCodeAdapter {
     settled_task: Option<settled::SettledCaptureTask>,
     /// Готовое доказательство последнего завершённого хода: один `take`.
     settled_ready: Option<reconcile::capture::SettledEvidence>,
+    /// Привязки готового доказательства: `take` сверяет их с текущим адаптером.
+    settled_ready_bindings: Option<settled::SettledBindings>,
     /// События конца хода, удержанные завершающей фазой до разрешения захвата:
     /// `RunFinished` первым, дальше фон, `AwaitingInput` и последующие.
     settled_finish: Option<Vec<AdapterEvent>>,
@@ -1063,6 +1065,7 @@ impl OpenCodeAdapter {
             settled_pending: None,
             settled_task: None,
             settled_ready: None,
+            settled_ready_bindings: None,
             settled_finish: None,
             settled_finish_wait: settled::SETTLED_FINISH_WAIT,
             #[cfg(test)]
@@ -2337,6 +2340,13 @@ impl OpenCodeAdapter {
     }
 
     fn on_translated(&mut self, item: Translated) {
+        // Новый или завершённый прогон во время удержанной фазы: доказательство
+        // снято и удержанный конец хода отдан раньше этого события.
+        if self.settled_finish.is_some()
+            && matches!(item, Translated::RunStarted | Translated::RunEnded(_))
+        {
+            self.clear_settled();
+        }
         match item {
             Translated::Event(mut event) => {
                 // Пометка итога: запрос, если ему быть, приходит раньше конца вызова,
@@ -2546,6 +2556,10 @@ impl OpenCodeAdapter {
 
     fn on_resynced(&mut self, done: Option<Resynced>) {
         self.resync = None;
+        // Сверка поверх удержанной фазы: доказательство снято, её события раньше снимка.
+        if self.settled_finish.is_some() {
+            self.clear_settled();
+        }
         let Some(done) = done else {
             if self.stream.is_none() {
                 self.give_up_stream();
@@ -3037,6 +3051,10 @@ impl OpenCodeAdapter {
     }
 
     fn on_stream_end(&mut self) {
+        // Разрыв потока во время фазы: доказательство снято, конец хода раньше сверки.
+        if self.settled_finish.is_some() {
+            self.clear_settled();
+        }
         self.stream = None;
         if let Some((status, _)) = self.exit.take() {
             self.finish_exit(status);
@@ -3102,8 +3120,7 @@ impl OpenCodeAdapter {
             .as_ref()
             .is_some_and(|task| Instant::now() >= task.deadline)
         {
-            self.settled_task = None;
-            self.flush_settled_finish();
+            self.clear_settled();
             return;
         }
         if let Some((status, until)) = self.exit {
@@ -3130,24 +3147,16 @@ impl OpenCodeAdapter {
             // Без процесса захват всё равно дожимается в пределах того же срока:
             // иначе готовое доказательство висело бы за ранним ожиданием.
             if self.settled_task.is_some() {
-                let wait = self.settled_task.as_ref().map_or(Duration::ZERO, |task| {
-                    task.deadline.saturating_duration_since(Instant::now())
-                });
-                match tokio::time::timeout(wait, settled::settled_done(&mut self.settled_task))
-                    .await
-                {
-                    Ok(done) => self.on_settled_capture_done(done),
-                    Err(_) => {
-                        self.settled_task = None;
-                        self.flush_settled_finish();
-                    }
-                }
+                let deadline = self.settled_task.as_ref().map(|task| task.deadline);
+                let done = settled::settled_branch(&mut self.settled_task, deadline).await;
+                self.on_settled_capture_done(done);
                 return;
             }
             return std::future::pending().await;
         };
-        // Пока идёт сверка, поток ждёт: конец хода не должен обогнать потерянное.
-        let reading = self.resync.is_none();
+        // Пока идёт сверка или удержанная фаза, поток ждёт: конец хода не должен
+        // обогнать потерянное, а новое не должно обогнать удержанное.
+        let reading = self.resync.is_none() && self.settled_finish.is_none();
         let item = async {
             match stream {
                 Some(stream) if reading => stream.items.recv().await,
@@ -3160,6 +3169,7 @@ impl OpenCodeAdapter {
         let resync = &mut self.resync;
         let db_retry = &mut self.db_retry;
         let settled_task = &mut self.settled_task;
+        let settled_deadline = settled_task.as_ref().map(|task| task.deadline);
         let mcp_refresh = &mut self.mcp_refresh;
         let kill_at = self.kill_at;
         let http = self.http.clone();
@@ -3179,10 +3189,14 @@ impl OpenCodeAdapter {
             biased;
             // Завершённая фаза захвата выходит раньше потока: доказательство обязано
             // стоять в слоте до возврата удержанного `RunFinished` из `next_event`.
-            settled = settled::settled_done(settled_task) => self.on_settled_capture_done(settled),
+            settled = settled::settled_branch(settled_task, settled_deadline) => {
+                self.on_settled_capture_done(settled)
+            }
             item = item => self.on_stream(item),
-            refreshed = mcp_refresh_done(mcp_refresh) => self.on_mcp_refreshed(refreshed),
-            event = broker.next() => self.on_broker(event),
+            refreshed = mcp_refresh_done(mcp_refresh), if self.settled_finish.is_none() => {
+                self.on_mcp_refreshed(refreshed)
+            }
+            event = broker.next(), if self.settled_finish.is_none() => self.on_broker(event),
             found = lookup_done(lookup) => self.on_lookup(found),
             found = steers_done(steer_lookups) => self.on_steer_lookup(found),
             list = shells_done(shells) => self.on_shells(list),
@@ -3484,7 +3498,11 @@ impl Adapter for OpenCodeAdapter {
 
     async fn next_event(&mut self) -> AdapterEvent {
         loop {
-            if let Some(event) = self.events.pop_front() {
+            // Удержанная фаза: очередь не отдаётся наружу, пока её события не
+            // встанут первыми. Новое, уже лежащее в очереди, ждёт ниже них.
+            if self.settled_finish.is_none()
+                && let Some(event) = self.events.pop_front()
+            {
                 return event;
             }
             self.pump_once().await;

@@ -78,6 +78,22 @@ pub(super) struct SettledCaptureDone {
     pub(super) evidence: Option<SettledEvidence>,
 }
 
+/// Привязки принятого доказательства до `take`: сверяются с текущим живым
+/// состоянием адаптера в момент отдачи, а не верятся снимку задачи.
+#[derive(Clone)]
+pub(super) struct SettledBindings {
+    pub(super) execution_id: Uuid,
+    pub(super) generation: u64,
+    pub(super) session_id: String,
+    pub(super) cwd_digest: [u8; 32],
+    pub(super) store_digest: [u8; 32],
+    pub(super) server_pid: u32,
+    pub(super) server_start_ticks: u64,
+    pub(super) model: String,
+    pub(super) effort: String,
+    pub(super) mode: PermissionMode,
+}
+
 /// Фоновая задача, которая не переживает владельца: брошенный адаптер или
 /// смена процесса снимают её, а не оставляют читателем чужой истории. Привязки
 /// продублированы из `pending`, чтобы завершение сверялось с текущим состоянием
@@ -102,6 +118,20 @@ pub(super) struct SettledCaptureTask {
 impl Drop for SettledCaptureTask {
     fn drop(&mut self) {
         self.handle.abort();
+    }
+}
+
+/// Единый путь ожидания задачи для обеих ветвей насоса: тот же абсолютный срок
+/// `begin_settled_finish`, `None` — срок вышел, доказательство не принимается.
+pub(super) async fn settled_branch(
+    task: &mut Option<SettledCaptureTask>,
+    deadline: Option<Instant>,
+) -> Option<SettledCaptureDone> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, settled_done(task))
+            .await
+            .ok(),
+        None => Some(settled_done(task).await),
     }
 }
 
@@ -215,17 +245,19 @@ async fn run_capture(
     pending: SettledPending,
     proc_pid_ticks: (u32, u64),
     model_changed: bool,
-    wait: Duration,
+    deadline: Instant,
 ) -> Option<SettledEvidence> {
     if model_changed {
         return None;
     }
-    let deadline = deadline_from_now(wait);
     let first = owner_snapshot(&http, &session, proc_pid_ticks, deadline).await?;
     if !first.idle || first.epoch != pending.epoch || first.server_pid != pending.server_pid {
         return None;
     }
     if !session_belongs(&http, &session, &pending.workdir, deadline).await {
+        return None;
+    }
+    if !inbox_empty(&http, &session, deadline).await {
         return None;
     }
     let live = LiveServer {
@@ -268,6 +300,9 @@ async fn run_capture(
     if !session_belongs(&http, &session, &pending.workdir, deadline).await {
         return None;
     }
+    if !inbox_empty(&http, &session, deadline).await {
+        return None;
+    }
     if evidence.execution_id != pending.execution_id
         || evidence.generation != pending.generation
         || evidence.server_pid != pending.server_pid
@@ -290,27 +325,35 @@ impl super::OpenCodeAdapter {
     pub(super) fn clear_settled(&mut self) {
         self.settled_pending = None;
         self.settled_ready = None;
+        self.settled_ready_bindings = None;
         self.settled_task = None;
         self.flush_settled_finish();
     }
 
-    /// Отдать удержанные события конца хода в очередь в исходном порядке.
+    /// Отдать удержанные события конца хода раньше всего, что успело лечь в
+    /// очередь во время фазы: порядок сохранён, новое не обгоняет `RunFinished`.
     pub(super) fn flush_settled_finish(&mut self) {
         if let Some(held) = self.settled_finish.take() {
+            let queued: std::collections::VecDeque<_> = std::mem::take(&mut self.events);
             self.events.extend(held);
+            self.events.extend(queued);
         }
     }
 
-    /// Доверенный процесс владельца: живой `ServerProcess` с положительными
-    /// PID и тиками. Тестовый двойник существует только под `cfg(test)` адаптера
-    /// и никогда не подменяет отсутствующий или мёртвый настоящий процесс в
-    /// продакшне: там нет процесса — нет и доказательства.
+    /// Доверенный процесс владельца: живой `ServerProcess`, чей PID и тики
+    /// подтверждает текущий `/proc`-stat того же процесса (не зомби, не другой
+    /// процесс с тем же номером). Закэшированные числа сами доказательством не
+    /// считаются. Тестовый двойник существует только под `cfg(test)`.
     pub(super) fn settled_owner_process(&self) -> Option<(u32, u64)> {
-        let real = self.proc.as_ref().and_then(|proc| {
-            (proc.pid != 0 && proc.start_ticks != 0).then_some((proc.pid, proc.start_ticks))
-        });
-        if real.is_some() {
-            return real;
+        if let Some(proc) = self.proc.as_ref() {
+            if proc.pid == 0 || proc.start_ticks == 0 {
+                return None;
+            }
+            let live = crate::containment::stat(proc.pid).ok()?;
+            return (!live.zombie
+                && live.member.pid == proc.pid
+                && live.member.start_ticks == proc.start_ticks)
+                .then_some((proc.pid, proc.start_ticks));
         }
         #[cfg(test)]
         let double = self
@@ -322,23 +365,28 @@ impl super::OpenCodeAdapter {
     }
 
     /// Одно доказательство ровно на одно завершение: второй вызов без нового
-    /// хода даёт `None`, а не повтор того же снимка. Текущее состояние при
-    /// `take` сверяется заново: та же спека исполнения и сессии и тот же живой
-    /// процесс, иначе доказательство снято и не отдаётся.
+    /// хода даёт `None`, а не повтор того же снимка. Привязки из слота сверяются
+    /// с текущим живым адаптером целиком: спека, сессия, модель/усилие/режим,
+    /// отпечатки каталога и хранилища по текущим путям и живой процесс.
     // Потребитель — будущий вызов сопровождения; до его подключения метод держат тесты.
     #[allow(dead_code)]
     pub(crate) fn take_settled_evidence(&mut self) -> Option<SettledEvidence> {
         let evidence = self.settled_ready.take()?;
-        let spec_ok = self.spec.as_ref().is_some_and(|spec| {
-            spec.execution_id == evidence.execution_id && spec.generation == evidence.generation
-        });
-        let proc_ok = self.settled_owner_process()
-            == Some((evidence.server_pid, evidence.server_start_ticks));
-        if spec_ok && proc_ok && evidence.session_id == self.session {
-            Some(evidence)
-        } else {
-            None
-        }
+        let bindings = self.settled_ready_bindings.take()?;
+        let spec = self.spec.as_ref()?;
+        let layout = DataLayout::for_execution(&self.cfg, &self.exec_dir);
+        let ok = spec.execution_id == bindings.execution_id
+            && spec.generation == bindings.generation
+            && self.session == bindings.session_id
+            && evidence.session_id == bindings.session_id
+            && self.model == bindings.model
+            && self.effort == bindings.effort
+            && self.mode == bindings.mode
+            && path_digest(&spec.workdir) == bindings.cwd_digest
+            && path_digest(layout.root()) == bindings.store_digest
+            && self.settled_owner_process()
+                == Some((bindings.server_pid, bindings.server_start_ticks));
+        ok.then_some(evidence)
     }
 
     /// Подготовка до передачи: эпоха владельца, принадлежность сессии, пустая
@@ -457,6 +505,7 @@ impl super::OpenCodeAdapter {
             || pending.mode != self.mode;
         let session = self.session.clone();
         let epoch = pending.epoch.clone();
+        // Один абсолютный срок на задачу, насос и завершение: фаза не продлевается.
         let deadline = deadline_from_now(self.settled_finish_wait);
         let task = SettledCaptureTask {
             command,
@@ -478,7 +527,7 @@ impl super::OpenCodeAdapter {
                 pending,
                 proc_pid_ticks,
                 model_changed,
-                self.settled_finish_wait,
+                deadline,
             )),
         };
         self.settled_task = Some(task);
@@ -486,15 +535,27 @@ impl super::OpenCodeAdapter {
         self.settled_finish = Some(held);
     }
 
-    pub(super) fn on_settled_capture_done(&mut self, done: SettledCaptureDone) {
+    /// `None` — срок фазы вышел до разрешения задачи: доказательство не принимается.
+    pub(super) fn on_settled_capture_done(&mut self, done: Option<SettledCaptureDone>) {
         let task = self.settled_task.take();
-        if let Some(evidence) = done.evidence {
+        if let Some(done) = done
+            && let Some(evidence) = done.evidence
+        {
             // Эпоха задачи обязана быть той самой, чей отпечаток несёт доказательство,
-            // а текущие спека, сессия и настройки адаптера — теми же, что у задачи.
+            // срок фазы не истёк, а текущие спека, сессия, настройки, каталог,
+            // хранилище и живой процесс — теми же, что у задачи.
             let epoch_digest: [u8; 32] = Sha256::digest(done.epoch.as_bytes()).into();
-            let spec_ok = self.spec.as_ref().is_some_and(|spec| {
+            let layout = DataLayout::for_execution(&self.cfg, &self.exec_dir);
+            let spec = self.spec.as_ref();
+            let spec_ok = spec.is_some_and(|spec| {
                 task.as_ref().is_some_and(|task| {
                     spec.execution_id == task.execution_id && spec.generation == task.generation
+                })
+            });
+            let paths_ok = spec.is_some_and(|spec| {
+                task.as_ref().is_some_and(|task| {
+                    path_digest(&spec.workdir) == task.cwd_digest
+                        && path_digest(layout.root()) == task.store_digest
                 })
             });
             let current_ok = task.as_ref().is_some_and(|task| {
@@ -502,6 +563,9 @@ impl super::OpenCodeAdapter {
                     && self.model == task.model
                     && self.effort == task.effort
                     && self.mode == task.mode
+                    && self.settled_owner_process()
+                        == Some((task.server_pid, task.server_start_ticks))
+                    && Instant::now() < task.deadline
             });
             let bindings_ok = task.as_ref().is_some_and(|task| {
                 evidence.command_id == done.command
@@ -515,10 +579,24 @@ impl super::OpenCodeAdapter {
             });
             if epoch_digest == evidence.server_epoch_digest
                 && spec_ok
+                && paths_ok
                 && current_ok
                 && bindings_ok
                 && self.settled_ready.is_none()
+                && let Some(task) = task.as_ref()
             {
+                self.settled_ready_bindings = Some(SettledBindings {
+                    execution_id: task.execution_id,
+                    generation: task.generation,
+                    session_id: task.session_id.clone(),
+                    cwd_digest: task.cwd_digest,
+                    store_digest: task.store_digest,
+                    server_pid: task.server_pid,
+                    server_start_ticks: task.server_start_ticks,
+                    model: task.model.clone(),
+                    effort: task.effort.clone(),
+                    mode: task.mode,
+                });
                 self.settled_ready = Some(evidence);
             }
         }
@@ -531,7 +609,7 @@ impl super::OpenCodeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::opencode::events::{RunFailure, RunOutcome, Translator};
+    use crate::adapter::opencode::events::{RunFailure, RunOutcome, Translated, Translator};
     use crate::adapter::opencode::input::{READ_ONLY_EXIT_NOTE, message_id};
     use crate::adapter::{
         Adapter, AdapterEvent, LocalFile, RunEnd, SettingsChange, StartSpec, SteerOutcome,
@@ -1413,6 +1491,282 @@ mod tests {
         assert!(adapter.settled_pending.is_none());
         assert_eq!(mock.message_gets(), 0);
         assert_eq!(mock.prompt_posts(), 1);
+        mock.stop();
+    }
+
+    fn manual_task(command: Uuid, deadline: Instant) -> SettledCaptureTask {
+        SettledCaptureTask {
+            command,
+            epoch: "4242:777".into(),
+            execution_id: EXECUTION,
+            generation: 7,
+            session_id: SESSION.into(),
+            cwd_digest: path_digest(Path::new(WORKDIR)),
+            store_digest: path_digest(
+                DataLayout::for_execution(
+                    &OpenCodeConfig::default(),
+                    &PathBuf::from("/tmp/fake-data/executions/one"),
+                )
+                .root(),
+            ),
+            server_pid: 4242,
+            server_start_ticks: 777,
+            model: "fake/fake-1".into(),
+            effort: "high".into(),
+            mode: PermissionMode::Bypass,
+            deadline,
+            handle: tokio::spawn(async { None }),
+        }
+    }
+
+    #[tokio::test]
+    async fn settled_branch_uses_absolute_deadline() {
+        let command = Uuid::from_u128(0x2590_0000_0000_0000_0000_0000_0000_00a0);
+        // Висящая задача и истёкший срок: `None` сразу, ожидания нет.
+        let mut hanging = Some(manual_task(
+            command,
+            Instant::now() + Duration::from_secs(60),
+        ));
+        hanging.as_mut().unwrap().handle =
+            tokio::spawn(async { std::future::pending::<Option<SettledEvidence>>().await });
+        let past = Instant::now() - Duration::from_secs(1);
+        assert!(
+            settled_branch(&mut hanging, Some(past)).await.is_none(),
+            "expired branch must time out"
+        );
+        hanging.as_ref().unwrap().handle.abort();
+        // Завершившаяся задача в сроке: итог доходит.
+        let mut done = Some(manual_task(
+            command,
+            Instant::now() + Duration::from_secs(60),
+        ));
+        let resolved = settled_branch(&mut done, Some(Instant::now() + Duration::from_secs(5)))
+            .await
+            .expect("branch result");
+        assert_eq!(resolved.command, command);
+        assert!(resolved.evidence.is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_completion_is_flushed_without_proof() {
+        let (mock, mut adapter) = bench(true).await;
+        let command = Uuid::from_u128(0x2590_0000_0000_0000_0000_0000_0000_00a1);
+        let finished = AdapterEvent::RunFinished {
+            input_command_id: command,
+            usage: Vec::new(),
+            context_tokens: 0,
+            context_window_tokens: 0,
+            end: RunEnd::Completed,
+            error_category: None,
+        };
+        adapter.settled_finish = Some(vec![finished]);
+        adapter.settled_task = Some(manual_task(
+            command,
+            Instant::now() - Duration::from_secs(1),
+        ));
+        let layout = DataLayout::for_execution(&OpenCodeConfig::default(), &adapter.exec_dir);
+        let evidence = SettledEvidence {
+            session_id: SESSION.into(),
+            execution_id: EXECUTION,
+            command_id: command,
+            attempt: 1,
+            generation: 7,
+            version: (2, 4, 6),
+            server_pid: 4242,
+            server_start_ticks: 777,
+            cwd_digest: path_digest(Path::new(WORKDIR)),
+            store_digest: path_digest(layout.root()),
+            server_epoch_digest: Sha256::digest(b"4242:777").into(),
+            anchor_message_id: message_id(command),
+            user_text_digest: [0; 32],
+            body_digest: [0; 32],
+            fresh_empty: true,
+            before_digest: [0; 32],
+            before_count: 0,
+            through_digest: [0; 32],
+            through_count: 3,
+            suffix_count: 2,
+        };
+        adapter.on_settled_capture_done(Some(SettledCaptureDone {
+            command,
+            epoch: "4242:777".into(),
+            evidence: Some(evidence),
+        }));
+        assert!(
+            adapter.take_settled_evidence().is_none(),
+            "expired proof dropped"
+        );
+        assert!(
+            matches!(
+                adapter.events.front(),
+                Some(AdapterEvent::RunFinished { .. })
+            ),
+            "held finish flushed first: {:?}",
+            adapter.events
+        );
+        mock.stop();
+    }
+
+    #[tokio::test]
+    async fn newer_queued_event_never_overtakes_held_finish() {
+        let (mock, mut adapter) = bench(true).await;
+        let command = Uuid::from_u128(0x2590_0000_0000_0000_0000_0000_0000_00a2);
+        assert!(matches!(
+            transmit(&mut adapter, &tx(command, SECRET)).await,
+            TransmitOutcome::Accepted(_)
+        ));
+        adapter.on_run_ended(RunOutcome::Succeeded);
+        // Событие вне очереди фазы легло в очередь раньше разрешения захвата.
+        adapter.diagnostic("test_marker", false);
+        let events = collect_until_finished(&mut adapter).await;
+        assert_finished(&events, command, RunEnd::Completed);
+        assert!(
+            adapter.take_settled_evidence().is_some(),
+            "unrelated queued event does not abandon proof"
+        );
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            let event = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+                .await
+                .expect("queued event");
+            kinds.push(match event {
+                AdapterEvent::Phase {
+                    phase: crate::adapter::Phase::AwaitingInput,
+                    ..
+                } => "awaiting",
+                AdapterEvent::Diagnostic { kind, .. } => kind,
+                _ => "other",
+            });
+            if kinds.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(kinds, ["awaiting", "test_marker"], "held events stay first");
+        mock.stop();
+    }
+
+    #[tokio::test]
+    async fn foreign_run_start_during_finishing_abandons_proof_in_order() {
+        let (mock, mut adapter) = bench(true).await;
+        let command = Uuid::from_u128(0x2590_0000_0000_0000_0000_0000_0000_00a3);
+        assert!(matches!(
+            transmit(&mut adapter, &tx(command, SECRET)).await,
+            TransmitOutcome::Accepted(_)
+        ));
+        adapter.on_run_ended(RunOutcome::Succeeded);
+        adapter.on_translated(Translated::RunStarted);
+        let events = collect_until_finished(&mut adapter).await;
+        assert_finished(&events, command, RunEnd::Completed);
+        assert!(
+            adapter.take_settled_evidence().is_none(),
+            "foreign run abandons proof"
+        );
+        // Удержанный конец хода раньше событий нового прогона.
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            if matches!(adapter.events.front(), None) {
+                break;
+            }
+            let event = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+                .await
+                .expect("post-finish event");
+            seen.push(match event {
+                AdapterEvent::Phase {
+                    phase: crate::adapter::Phase::AwaitingInput,
+                    ..
+                } => "awaiting",
+                AdapterEvent::RunAdopted { .. } => "adopted",
+                _ => "other",
+            });
+            if seen.last() == Some(&"adopted") {
+                break;
+            }
+        }
+        let awaiting = seen.iter().position(|kind| *kind == "awaiting");
+        let adopted = seen.iter().position(|kind| *kind == "adopted");
+        assert!(
+            awaiting.is_some() && adopted.is_some_and(|at| awaiting.unwrap() < at),
+            "held finish before foreign run events: {seen:?}"
+        );
+        mock.stop();
+    }
+
+    #[tokio::test]
+    async fn settings_or_cwd_change_after_capture_invalidates_take() {
+        let (mock, mut adapter) = bench(true).await;
+        let command = Uuid::from_u128(0x2590_0000_0000_0000_0000_0000_0000_00a4);
+        assert!(matches!(
+            transmit(&mut adapter, &tx(command, SECRET)).await,
+            TransmitOutcome::Accepted(_)
+        ));
+        let events = finish(&mut adapter, RunOutcome::Succeeded).await;
+        assert_finished(&events, command, RunEnd::Completed);
+        adapter.model = "fake/other".into();
+        assert!(
+            adapter.take_settled_evidence().is_none(),
+            "model changed since capture"
+        );
+        mock.stop();
+
+        let (mock, mut adapter) = bench(true).await;
+        let command = Uuid::from_u128(0x2590_0000_0000_0000_0000_0000_0000_00a5);
+        assert!(matches!(
+            transmit(&mut adapter, &tx(command, SECRET)).await,
+            TransmitOutcome::Accepted(_)
+        ));
+        let events = finish(&mut adapter, RunOutcome::Succeeded).await;
+        assert_finished(&events, command, RunEnd::Completed);
+        adapter.spec.as_mut().unwrap().workdir = PathBuf::from("/srv/other-place");
+        assert!(
+            adapter.take_settled_evidence().is_none(),
+            "cwd changed since capture"
+        );
+        mock.stop();
+    }
+
+    #[tokio::test]
+    async fn live_owner_process_must_match_procfs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("oc259-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-server");
+        std::fs::write(&script, "#!/bin/sh\nexec tail -f /dev/null\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let group = TreeContainment::new().unwrap();
+        let proc = super::super::process::ServerProcess::spawn(&script, &dir, &[], &group)
+            .await
+            .unwrap();
+        let (pid, ticks) = (proc.pid, proc.start_ticks);
+        assert!(
+            pid != 0 && ticks != 0,
+            "live stat ticks required: {pid}:{ticks}"
+        );
+        let (mock, mut adapter) = bench(true).await;
+        adapter.settled_proc_double = None;
+        adapter.proc = Some(proc);
+        assert_eq!(adapter.settled_owner_process(), Some((pid, ticks)));
+        adapter.proc.as_mut().unwrap().start_ticks = ticks + 1;
+        assert_eq!(
+            adapter.settled_owner_process(),
+            None,
+            "stale cached ticks rejected"
+        );
+        adapter.proc.as_mut().unwrap().start_ticks = ticks;
+        {
+            let proc = adapter.proc.as_mut().unwrap();
+            proc.signal(rustix::process::Signal::TERM);
+        }
+        let mut proc = adapter.proc.take().unwrap();
+        let _ = proc.wait().await;
+        adapter.proc = Some(proc);
+        assert_eq!(
+            adapter.settled_owner_process(),
+            None,
+            "dead process rejected"
+        );
+        drop(adapter.proc.take());
+        let _ = group.terminate(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(&dir);
         mock.stop();
     }
 }
