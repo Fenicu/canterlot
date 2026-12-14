@@ -144,26 +144,93 @@
   // поэтому там одна кнопка «⋯» открывает то же меню. Кнопка и ожидание живут здесь,
   // а видна эта пара только в узком контейнере ленты (см. стили ниже).
   let menuOpen = $state(false);
-  let menuAbove = $state(false);
+  let menuPos = $state<{ left: number; top: number; maxHeight: number } | null>(null);
   let host = $state<HTMLElement | undefined>(undefined);
   let moreButton = $state<HTMLButtonElement | undefined>(undefined);
   let menuHost = $state<HTMLElement | undefined>(undefined);
 
+  /**
+   * Видимая часть ближайшей прокручиваемой области: лента обрезает меню по своему краю,
+   * который стоит выше низа окна (композер и док ниже), а маска ленты гасит ещё --s6 у краёв.
+   * Окно целиком здесь не граница: меню под пузырём оказалось бы под композером.
+   */
+  function clipRect(): DOMRect {
+    let node: HTMLElement | null = host?.parentElement ?? null;
+    while (node && node !== document.body && node !== document.documentElement) {
+      const style = getComputedStyle(node);
+      if (/(auto|scroll)/.test(style.overflowY)) {
+        const rect = node.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const inset = parseFloat(style.getPropertyValue('--s6')) || 0;
+          return new DOMRect(rect.left, rect.top + inset, rect.width, Math.max(0, rect.height - inset * 2));
+        }
+      }
+      node = node.parentElement;
+    }
+    return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+  }
+
   function openMenu() {
-    if (!hasActions || menuOpen) return;
-    if (host) {
-      const rect = host.getBoundingClientRect();
-      const target = parseFloat(getComputedStyle(host).getPropertyValue('--target')) || 44;
+    if (!hasActions || menuOpen || !moreButton) return;
+    const trigger = moreButton.getBoundingClientRect();
+    if (trigger.width > 0) {
+      const style = getComputedStyle(moreButton);
+      const token = (name: string, fallback: number) => parseFloat(style.getPropertyValue(name)) || fallback;
+      const clip = clipRect();
+      const gap = token('--s2', 4);
+      const gutter = token('--gutter', token('--s6', 12));
       const count = [canRewind, canBranch, canBookmark].filter(Boolean).length;
-      // Меню под пузырём не должно уезжать за край прокрутки ленты: внизу оно открывается вверх.
-      const estimate = (count + 1) * target;
-      menuAbove = window.innerHeight - rect.bottom < estimate && rect.top > estimate;
+      // Высота меню известна из числа пунктов до рендера; ширина уточняется по факту в tick ниже.
+      const height = count * token('--target', 44) + token('--s3', 6) * 2;
+      const width = Math.min(
+        Math.max(token('--preview-height', trigger.width), trigger.width),
+        Math.max(0, clip.width - gutter * 2)
+      );
+      const maxHeight = Math.max(0, clip.height - gutter * 2);
+      let top = trigger.bottom + gap;
+      if (top + height > clip.bottom - gap) top = trigger.top - gap - height;
+      top = Math.min(Math.max(top, clip.top + gutter), Math.max(clip.top + gutter, clip.bottom - gutter - height));
+      const left = Math.min(
+        Math.max(trigger.right - width, clip.left + gutter),
+        Math.max(clip.left + gutter, clip.right - gutter - width)
+      );
+      menuPos = { left, top, maxHeight };
     }
     menuOpen = true;
     void tick().then(() => {
-      menuHost?.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+      if (!menuOpen || !menuHost || !moreButton) return;
+      // Фактическая ширина меню может отличаться от оценки по токену: правый край держим у кнопки.
+      const rect = menuHost.getBoundingClientRect();
+      const trigger = moreButton.getBoundingClientRect();
+      if (rect.width > 0 && trigger.width > 0 && menuPos) {
+        const clip = clipRect();
+        const gutter = parseFloat(getComputedStyle(moreButton).getPropertyValue('--gutter')) || 12;
+        const left = Math.min(
+          Math.max(trigger.right - rect.width, clip.left + gutter),
+          Math.max(clip.left + gutter, clip.right - gutter - rect.width)
+        );
+        if (Math.abs(left - menuPos.left) > 1) menuPos = { ...menuPos, left };
+      }
+      menuHost.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
     });
   }
+
+  // Открытое меню не следует за лентой: прокрутка или смена размера закрывают его,
+  // иначе неподвижный блок повис бы не у своей кнопки. Открытие прокрутку не запускает.
+  $effect(() => {
+    if (!menuOpen) return;
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && menuHost?.contains(event.target)) return;
+      closeMenu();
+    };
+    const onResize = () => closeMenu();
+    window.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onResize);
+    };
+  });
 
   function closeMenu(reason?: DismissReason) {
     if (!menuOpen) return;
@@ -181,12 +248,15 @@
     if (!hasActions) menuOpen = false;
   });
 
-  // Долгое нажатие пальцем — второй вход в то же меню. Мышь не ждём: у неё есть кнопка «⋯»,
-  // а медленное нажатие не должно закрывать пути к выделению и прокрутке. Движение раньше
-  // срока отменяет ожидание, поэтому жест прокрутки или выделения не превращается в меню.
+  // Долгое нажатие пальцем — второй вход в то же меню, только в узкой ленте, где видна «⋯»:
+  // на широкой ленте касание открывает невидимую кнопку-ловушку, а выделение и подсказка
+  // времени там принадлежат тексту и отметке. Мышь не ждём вовсе. Движение раньше срока
+  // отменяет ожидание, поэтому прокрутка и выделение текста не превращаются в меню,
+  // а контекстное меню после такого движения браузеру не перехватываем.
   let pressTimer: number | undefined;
   let pressX = 0;
   let pressY = 0;
+  let pressMoved = false;
   let lastPointerType = '';
 
   function cancelPress() {
@@ -194,15 +264,24 @@
     pressTimer = undefined;
   }
 
+  /** Та же граница, что у контейнерного запроса ниже: шире 40rem кнопка «⋯» скрыта. */
+  function narrowFeed(): boolean {
+    const wrap = host?.closest('.feed-wrap');
+    if (!wrap) return true;
+    const rootSize = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    return wrap.getBoundingClientRect().width <= 40 * rootSize;
+  }
+
   function pressTarget(event: PointerEvent | MouseEvent): boolean {
     const target = event.target;
-    return target instanceof Element && target.closest('button, a, [role="menu"]') !== null;
+    return target instanceof Element && target.closest('button, a, time, textarea, input, select, [role="menu"]') !== null;
   }
 
   function pressStart(event: PointerEvent) {
     lastPointerType = event.pointerType;
+    pressMoved = false;
     cancelPress();
-    if (menuOpen || editing || !hasActions || event.pointerType === 'mouse' || pressTarget(event)) return;
+    if (menuOpen || editing || !hasActions || event.pointerType === 'mouse' || pressTarget(event) || !narrowFeed()) return;
     pressX = event.clientX;
     pressY = event.clientY;
     pressTimer = window.setTimeout(() => {
@@ -214,14 +293,19 @@
   function pressMove(event: PointerEvent) {
     if (pressTimer === undefined) return;
     // Десять CSS px — уверенное движение пальца, а не дрожание на месте.
-    if (Math.hypot(event.clientX - pressX, event.clientY - pressY) > 10) cancelPress();
+    if (Math.hypot(event.clientX - pressX, event.clientY - pressY) > 10) {
+      pressMoved = true;
+      cancelPress();
+    }
   }
 
   function pressContext(event: MouseEvent) {
     cancelPress();
-    // Контекстное меню пальца приходит после долгого нажатия: родное не нужно, уже открыто наше.
-    // Мышиную правую кнопку не перехватываем — у неё своё меню браузера.
-    if (lastPointerType === 'mouse' || editing || !hasActions || pressTarget(event)) return;
+    // Контекстное событие пальца без движения приходит вместо нашей выдержки: открываем то же меню.
+    // После движения, мышью или на широкой ленте родное поведение (выделение, подсказка
+    // времени, меню браузера) не трогаем.
+    if (lastPointerType !== 'touch' && lastPointerType !== 'pen') return;
+    if (pressMoved || editing || !hasActions || pressTarget(event) || !narrowFeed()) return;
     event.preventDefault();
     openMenu();
   }
@@ -329,12 +413,16 @@
     {#if menuOpen}
       <div
         class="bubble-menu"
-        class:above={menuAbove}
         bind:this={menuHost}
-        use:dismissable={{ onclose: (reason) => closeMenu(reason), keep: (target) => target.closest('[data-bubble-more]') !== null }}
+        style:left={menuPos ? `${menuPos.left}px` : undefined}
+        style:top={menuPos ? `${menuPos.top}px` : undefined}
+        style:max-height={menuPos ? `${menuPos.maxHeight}px` : undefined}
+        use:dismissable={{ onclose: (reason) => closeMenu(reason), keep: (target) => moreButton?.contains(target) ?? false }}
         onfocusout={(event) => {
+          // Уход фокуса на саму «⋯» закрытием не считается: следующее нажатие по ней
+          // должно именно закрыть меню, а не открыть заново следом за focusout.
           const next = event.relatedTarget;
-          if (next instanceof Node && !event.currentTarget.contains(next)) closeMenu();
+          if (next instanceof Node && !event.currentTarget.contains(next) && next !== moreButton) closeMenu();
         }}
       >
         <Menu label="Действия с сообщением">
@@ -559,9 +647,12 @@
   .message-actions { flex: none; align-items: center; margin-left: auto; margin-block: calc((var(--target) - var(--fs-sm) * var(--lh-body)) / -2); }
   /* Кнопка «⋯» живёт только в узкой ленте; на широкой оболочка действий остаётся как была.
      Сама кнопка прячется, а не её значок: скрытая цель не попадает в порядок табуляции. */
-  .bubble-more { display: none; min-width: var(--target); min-height: var(--target); align-items: center; justify-content: center; border: var(--s0); border-radius: var(--radius-round); background: var(--raised); color: var(--secondary); padding: var(--s0); flex: none; }
-  .bubble-menu { position: absolute; z-index: 5; right: var(--s0); top: calc(100% + var(--s2)); width: max-content; max-width: calc(100vw - var(--gutter) * 2); }
-  .bubble-menu.above { top: auto; bottom: calc(100% + var(--s2)); }
+  .bubble-more { display: none; min-width: var(--target); min-height: var(--target); align-items: center; justify-content: center; border: var(--s0); border-radius: var(--radius-round); background: var(--transparent); color: var(--secondary); padding: var(--s0); flex: none; }
+  /* Покой прозрачен, как в макете: круг выделяется только нажатием и открытым меню. */
+  .bubble-more:active, .bubble-more[aria-expanded='true'] { background: var(--raised); }
+  /* Меню неподвижно у кнопки в координатах окна и вписано в видимую часть ленты при открытии;
+     прокрутка ленты его закрывает (см. скрипт), поэтому за пузырём оно не следует. */
+  .bubble-menu { position: fixed; z-index: 5; width: max-content; max-width: calc(100vw - var(--gutter) * 2); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
   .bubble[data-state='accepted'] .status time { color: var(--time); }
   /* Узкая лента: у футера две постоянные строки. Статус стоит сразу под текстом, обойма действий —
      своей строкой справа. Ширина пузыря не зависит от подписи: короткое сообщение не меняет размер,
@@ -577,10 +668,12 @@
     .bubble .message-actions { display: none; }
     .bubble-more { display: inline-flex; align-self: flex-end; }
     /* Принятое сообщение без вложений в узкой ленте собирается в одну строку: текст, время
-       и кнопка «⋯» подряд, пузырь обнимает их по содержимому. Длинный текст пузырь не раздвигает
-       шире обычного запрета, а время с кнопкой уходят на строку ниже. Цель кнопки при этом
-       выступает в поле пузыря, а не растит его высоту, как и обойма на широкой ленте. */
-    .bubble[data-compact] { width: fit-content; flex-direction: row; flex-wrap: wrap; align-items: center; gap: var(--s3) var(--s5); padding-block: var(--s6); }
+       и кнопка «⋯» подряд, пузырь обнимает их по содержимому. Вертикальное поле ужато до --s3,
+       поэтому высота строки держится на честной цели кнопки в 44 px без отрицательных полей:
+       цель целиком внутри пузыря и не залезает на предыдущую строку текста. Длинный текст
+       пузырь не раздвигает шире обычного запрета, а время с кнопкой уходят на строку ниже
+       с зазором --s4. */
+    .bubble[data-compact] { width: fit-content; flex-direction: row; flex-wrap: wrap; align-items: center; gap: var(--s4) var(--s5); padding-block: var(--s3); }
     /* Принятое сообщение с вложениями во всю ширину: время и «⋯» делят строку под файлами,
        а не стоят двумя строками, как служебная подпись в колонке узкой ленты. */
     .bubble[data-state='accepted']:not([data-compact]) .status-row { flex-direction: row; flex-wrap: nowrap; align-items: center; }
@@ -588,7 +681,6 @@
     .bubble[data-compact] .text { flex: 0 1 auto; min-width: 0; }
     .bubble[data-compact] .origin, .bubble[data-compact] .preface { flex-basis: 100%; }
     .bubble[data-compact] .status-row { flex-direction: row; flex-wrap: nowrap; align-items: center; flex: 0 1 auto; margin-left: auto; gap: var(--s4); row-gap: var(--s2); }
-    .bubble[data-compact] .bubble-more { margin-block: calc((var(--target) - var(--fs-sm) * var(--lh-body)) / -2); }
     .bubble[data-compact] .edited { flex-basis: 100%; }
   }
   [data-state='rejected'] .status { color: var(--danger); font-weight: var(--weight-medium); }

@@ -180,12 +180,6 @@
     "reason": "Обойма кнопок сообщения владельца: текста в ней нет, высота цели касания не должна растить строку статуса."
   },
   {
-    "path": "lib/timeline/UserBubble.svelte",
-    "rule": "tap_target_is_not_a_negative_margin",
-    "value": ".bubble[data-compact] .bubble-more { margin-block: calc((var(--target) - var(--fs-sm) * var(--lh-body)) / -2) }",
-    "reason": "Кнопка «⋯» принятого сообщения в узкой ленте: текста в ней нет, высота цели касания не должна растить единственную строку пузыря."
-  },
-  {
     "path": "lib/screens/limits/UsageTable.svelte",
     "rule": "tap_target_is_not_a_negative_margin",
     "value": "a { margin-block: calc(-1 * var(--pad)) }",

@@ -254,6 +254,75 @@ describe("timeline/UserBubble optimistic", () => {
     }
   });
 
+  it("a_context_menu_after_movement_does_not_open_the_menu_or_steal_selection", () => {
+    vi.useFakeTimers();
+    try {
+      const target = renderAccepted({ onBranch: vi.fn() });
+      const text = target.querySelector(".text")!;
+      text.dispatchEvent(pointer("pointerdown", 10, 10));
+      text.dispatchEvent(pointer("pointermove", 10, 42));
+      const prevented = !text.dispatchEvent(pointer("contextmenu", 10, 42));
+      vi.advanceTimersByTime(700);
+      flushSync();
+      expect(menuItems(target)).toEqual([]);
+      expect(prevented).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a_long_press_in_a_wide_feed_container_does_not_open_an_invisible_menu", () => {
+    vi.useFakeTimers();
+    try {
+      const wide = document.createElement("div");
+      wide.className = "feed-wrap";
+      document.body.appendChild(wide);
+      Object.defineProperty(wide, "getBoundingClientRect", { value: () => ({ width: 1200, height: 800, x: 0, y: 0 }) });
+      const input = freshInput("k1", "тест подсказок", 0);
+      input.id = INPUT_ID;
+      input.state = "accepted";
+      input.feedSeq = "12";
+      input.placement = "feed";
+      instance = mount(UserBubble, { target: wide, props: { input, chat: { id: "c" } as unknown as ChatStore, onBranch: vi.fn() } });
+      flushSync();
+      wide.querySelector(".text")!.dispatchEvent(pointer("pointerdown", 10, 10));
+      vi.advanceTimersByTime(700);
+      flushSync();
+      expect(menuItems(wide)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a_repeat_tap_on_the_trigger_closes_even_when_focus_leaves_the_menu_to_it_first", async () => {
+    const target = renderAccepted({ onBranch: vi.fn() });
+    const trigger = moreButton(target)!;
+    trigger.click();
+    flushSync();
+    expect(menuItems(target).length).toBeGreaterThan(0);
+    const firstItem = target.querySelector<HTMLElement>('[role="menuitem"]')!;
+    firstItem.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: trigger }));
+    flushSync();
+    trigger.click();
+    flushSync();
+    expect(menuItems(target)).toEqual([]);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("a_pointer_down_on_another_bubbles_trigger_closes_this_menu", () => {
+    const first = renderAccepted({ onBranch: vi.fn() });
+    const firstTrigger = moreButton(first)!;
+    firstTrigger.click();
+    flushSync();
+    expect(menuItems(first).length).toBeGreaterThan(0);
+    const second = renderAccepted({ onBranch: vi.fn() });
+    const secondTrigger = moreButton(second)!;
+    secondTrigger.dispatchEvent(pointer("pointerdown", 5, 5, "mouse"));
+    flushSync();
+    expect(menuItems(first)).toEqual([]);
+    expect(secondTrigger).toBeTruthy();
+  });
+
   it("a_long_press_while_editing_does_not_open_the_menu", () => {
     vi.useFakeTimers();
     try {
