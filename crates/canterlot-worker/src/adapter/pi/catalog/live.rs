@@ -97,6 +97,18 @@ impl CatalogToken {
     }
 }
 
+/// Доказанные факты запуска, к которым привязывается снимок каталога.
+pub struct CatalogStart {
+    pub execution_id: Uuid,
+    pub generation: u64,
+    pub session: String,
+    pub workdir: PathBuf,
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub version: Option<String>,
+    pub primary: bool,
+}
+
 /// Запрос ушёл Pi и ждёт ответ с точным RPC-идентификатором.
 pub struct PendingCatalog {
     rpc_id: String,
@@ -154,24 +166,14 @@ impl LiveCatalog {
     /// только канонизацией рабочего каталога запуска `StartSpec`, а не строкой
     /// из ответа Pi: совпадение пути ответа сверяется с этим доверенным видом
     /// внутри проекции. Версию доказывает `package.json` установленного пакета.
-    pub fn note_started(
-        &mut self,
-        execution_id: Uuid,
-        generation: u64,
-        session: &str,
-        workdir: &Path,
-        pid: u32,
-        start_ticks: u64,
-        version: Option<String>,
-        primary: bool,
-    ) {
-        self.execution = Some((execution_id, generation));
-        self.session = Some(session.to_owned());
-        self.pid = pid;
-        self.start_ticks = start_ticks;
-        self.cwd = canonical_trusted(workdir);
-        self.version = version;
-        self.primary = primary;
+    pub fn note_started(&mut self, start: CatalogStart) {
+        self.execution = Some((start.execution_id, start.generation));
+        self.session = Some(start.session);
+        self.pid = start.pid;
+        self.start_ticks = start.start_ticks;
+        self.cwd = canonical_trusted(&start.workdir);
+        self.version = start.version;
+        self.primary = start.primary;
     }
 
     /// Процесс заменён или умер: прежняя привязка не воскреснет даже при тех же
@@ -634,6 +636,19 @@ mod tests {
         }
     }
 
+    fn started(execution_id: Uuid, workdir: &Path) -> CatalogStart {
+        CatalogStart {
+            execution_id,
+            generation: 1,
+            session: "/synthetic/session.jsonl".into(),
+            workdir: workdir.to_path_buf(),
+            pid: 4242,
+            start_ticks: 99,
+            version: Some(CATALOG_VERSION_LABEL.into()),
+            primary: true,
+        }
+    }
+
     #[test]
     fn response_shape_and_size_bounds_reject_before_projection() {
         let good = json!({"id": "x", "type": "response", "command": "get_commands",
@@ -679,16 +694,10 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut live = LiveCatalog::new();
         let request = request();
-        live.note_started(
+        live.note_started(started(
             Uuid::parse_str(&request.execution_id).unwrap(),
-            1,
-            "/synthetic/session.jsonl",
             cwd.path(),
-            4242,
-            99,
-            Some(CATALOG_VERSION_LABEL.into()),
-            true,
-        );
+        ));
         let token = live.current_token(1, 1).expect("token");
         let (rpc_id, mut handle) = live
             .begin(request, token, Duration::from_secs(5))
@@ -711,16 +720,10 @@ mod tests {
         std::fs::write(skill.join("SKILL.md"), b"synthetic\n").unwrap();
         let mut live = LiveCatalog::new();
         let request = request();
-        live.note_started(
+        live.note_started(started(
             Uuid::parse_str(&request.execution_id).unwrap(),
-            1,
-            "/synthetic/session.jsonl",
             cwd.path(),
-            4242,
-            99,
-            Some(CATALOG_VERSION_LABEL.into()),
-            true,
-        );
+        ));
         let token = live.current_token(1, 1).expect("token");
         let (rpc_id, mut handle) = live
             .begin(request, token.clone(), Duration::from_secs(5))
@@ -756,23 +759,16 @@ mod tests {
     fn second_begin_is_busy_and_wrong_execution_is_unavailable() {
         let mut live = LiveCatalog::new();
         let yours = request();
-        live.note_started(
+        live.note_started(started(
             Uuid::parse_str(&yours.execution_id).unwrap(),
-            1,
-            "/synthetic/session.jsonl",
             Path::new("/srv/synthetic/project"),
-            4242,
-            99,
-            Some(CATALOG_VERSION_LABEL.into()),
-            true,
-        );
+        ));
         // Каталог запуска не существует на диске: доверенного вида нет.
         assert!(live.current_token(1, 1).is_none());
-        assert_eq!(
-            live.begin(yours.clone(), token(), Duration::from_secs(5))
-                .map(|_| ()),
-            Ok(())
-        );
+        // Живая ручка держит место: второй запрос получает занятость.
+        let (_rpc, _first) = live
+            .begin(yours.clone(), token(), Duration::from_secs(5))
+            .expect("first begin");
         assert_eq!(
             live.begin(request(), token(), Duration::from_secs(5))
                 .map(|_| ()),
@@ -780,16 +776,7 @@ mod tests {
         );
         // Чужой идентификатор исполнения — недоступность без ожидания.
         let mut live = LiveCatalog::new();
-        live.note_started(
-            Uuid::now_v7(),
-            1,
-            "/synthetic/session.jsonl",
-            Path::new("/srv/synthetic/project"),
-            4242,
-            99,
-            Some(CATALOG_VERSION_LABEL.into()),
-            true,
-        );
+        live.note_started(started(Uuid::now_v7(), Path::new("/srv/synthetic/project")));
         assert_eq!(
             live.begin(yours, token(), Duration::from_secs(5))
                 .map(|_| ()),
@@ -801,16 +788,10 @@ mod tests {
     fn expired_pending_does_not_block_the_next_begin() {
         let mut live = LiveCatalog::new();
         let yours = request();
-        live.note_started(
+        live.note_started(started(
             Uuid::parse_str(&yours.execution_id).unwrap(),
-            1,
-            "/synthetic/session.jsonl",
             Path::new("/srv/synthetic/project"),
-            4242,
-            99,
-            Some(CATALOG_VERSION_LABEL.into()),
-            true,
-        );
+        ));
         let (_id, mut first) = live
             .begin(yours.clone(), token(), Duration::ZERO)
             .expect("first begin");
@@ -832,16 +813,10 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let mut live = LiveCatalog::new();
         let yours = request();
-        live.note_started(
+        live.note_started(started(
             Uuid::parse_str(&yours.execution_id).unwrap(),
-            1,
-            "/synthetic/session.jsonl",
             cwd.path(),
-            4242,
-            99,
-            Some(CATALOG_VERSION_LABEL.into()),
-            true,
-        );
+        ));
         let token = live.current_token(1, 1).expect("token");
         let (_id, handle) = live
             .begin(yours.clone(), token.clone(), Duration::from_secs(5))

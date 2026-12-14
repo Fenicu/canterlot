@@ -1477,16 +1477,16 @@ impl PiAdapter {
         // пакета, первичный запуск и доверенный рабочий каталог из спеки.
         let catalog_version = (install.version == catalog::live::CATALOG_VERSION_TRIPLE)
             .then(|| catalog::live::CATALOG_VERSION_LABEL.to_owned());
-        self.live_catalog.note_started(
-            spec.execution_id,
-            spec.generation,
-            &session,
-            &layout.workdir,
+        self.live_catalog.note_started(catalog::live::CatalogStart {
+            execution_id: spec.execution_id,
+            generation: spec.generation,
+            session: session.clone(),
+            workdir: layout.workdir.clone(),
             pid,
             start_ticks,
-            catalog_version,
-            spec.fork.is_none() && !isolated,
-        );
+            version: catalog_version,
+            primary: spec.fork.is_none() && !isolated,
+        });
         self.spec = Some(spec.clone());
         Ok(Started {
             native_conversation_id: session,
