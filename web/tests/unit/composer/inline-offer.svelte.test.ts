@@ -371,6 +371,63 @@ describe('composer/inline offer', () => {
     expect(mocks.insert).toHaveBeenCalledOnce();
   });
 
+  it('keeps_typing_when_the_insert_reply_is_lost_and_the_get_returns_the_insert', async () => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    chat.inlineLive = liveOffer();
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+
+    mocks.insert.mockRejectedValue(
+      new ApiError(500, 'internal', 'internal', 'browser', 'never', '00000000-0000-4000-8000-0000000000c2')
+    );
+    mocks.getDraft.mockResolvedValue({
+      data: { text: TEXT, attachment_ids: [], revision: 8, device_id: 'device-1' }
+    });
+    accept(target).click();
+    flushSync();
+    // Владелец печатает, пока исход подстановки ещё не известен.
+    type(target, 'своя правка');
+
+    // GET возвращает вставку: база сдвигается, но набранное не затирается.
+    await vi.waitFor(() => expect(mocks.getDraft).toHaveBeenCalled());
+    await vi.waitFor(() =>
+      expect(mocks.drafts.set).toHaveBeenLastCalledWith(
+        'conv-1',
+        expect.objectContaining({ text: 'своя правка', baseRevision: 8, unsynced: true })
+      )
+    );
+    expect(field(target).value).toBe('своя правка');
+    expect(mocks.insert).toHaveBeenCalledOnce();
+  });
+
+  it('keeps_typing_when_the_get_after_a_lost_reply_returns_a_foreign_edit', async () => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    chat.inlineLive = liveOffer();
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+
+    mocks.insert.mockRejectedValue(
+      new ApiError(500, 'internal', 'internal', 'browser', 'never', '00000000-0000-4000-8000-0000000000c3')
+    );
+    mocks.getDraft.mockResolvedValue({
+      data: { text: 'чужое с другого', attachment_ids: [], revision: 9, device_id: 'device-2' }
+    });
+    accept(target).click();
+    flushSync();
+    type(target, 'своя правка');
+
+    await vi.waitFor(() =>
+      expect(mocks.drafts.set).toHaveBeenLastCalledWith(
+        'conv-1',
+        expect.objectContaining({ text: 'своя правка', baseRevision: 9, unsynced: true })
+      )
+    );
+    expect(field(target).value).toBe('своя правка');
+    expect(mocks.insert).toHaveBeenCalledOnce();
+  });
+
   it('does_not_call_an_equal_text_from_another_device_our_success', async () => {
     const chat = new LiveChat();
     const target = await show(chat);

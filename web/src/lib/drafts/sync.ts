@@ -313,17 +313,45 @@ export class DraftSync {
    * Авторитетное состояние после неопределённого ответа: не выдаёт чужой текст
    * за свой успех и не спорит с более новыми локальными правками. Устройство
    * своего эха здесь намеренно не отбрасывается — это сверка, а не обычное событие.
+   *
+   * Владелец успел набрать своё, пока исход подстановки был неясен: fetched-текст
+   * поверх него не ставится (ни сразу, ни после паузы простоя) — база сдвигается
+   * на fetched-ревизию, а локальная правка перепланируется на новую базу.
+   * `preserveLocal` ставит вызывающий, когда счётчик правок поля вырос после
+   * начала подстановки; своя вставка в fetched при несохранённой локальной
+   * правке защищается и без него.
    */
-  reconcile(record: DraftRecord | null): boolean {
+  reconcile(record: DraftRecord | null, preserveLocal = false): boolean {
     if (!record || this.#stopped || !this.#started) return false;
     if (!Number.isSafeInteger(record.revision) || record.revision < 0) return false;
     if (record.revision <= this.#revision) return false;
+    const ours = Boolean(record.device_id) && record.device_id === this.#options.deviceId;
+    const localText = this.#options.current();
+    const localAttachments = this.#options.currentAttachments();
+    const localDirty =
+      this.#dirty ||
+      localText !== this.#savedText ||
+      !sameIds(localAttachments, this.#savedAttachments);
+    if (localDirty && (ours || preserveLocal)) {
+      // Более новая чужая ревизия уже отложена: fetched поверх неё базу не сдвигает.
+      if (this.#pending && this.#pending.revision > record.revision) return false;
+      this.#pending = null;
+      this.#cancelIdle();
+      this.#revision = record.revision;
+      this.#savedText = record.text;
+      this.#savedAttachments = record.attachment_ids ?? [];
+      this.#dirty =
+        localText !== record.text || !sameIds(localAttachments, this.#savedAttachments);
+      this.#options.local.set(localText, {
+        baseRevision: record.revision,
+        unsynced: this.#dirty,
+      });
+      if (this.#dirty) this.#scheduleSave();
+      return true;
+    }
     this.remote({
       ...record,
-      device_id:
-        record.device_id && record.device_id === this.#options.deviceId
-          ? null
-          : record.device_id,
+      device_id: ours ? null : record.device_id,
     });
     return true;
   }

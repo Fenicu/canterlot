@@ -263,8 +263,8 @@ export class ComposerModel {
   }
 
   /** Авторитетная сверка после неопределённого исхода: только состояние сервера, без вывода об успехе. */
-  reconcileDraft(record: DraftRecord | null): boolean {
-    const applied = this.#draft?.reconcile(record) ?? false;
+  reconcileDraft(record: DraftRecord | null, preserveLocal = false): boolean {
+    const applied = this.#draft?.reconcile(record, preserveLocal) ?? false;
     this.draftEpoch += 1;
     if (applied) this.draftMutation += 1;
     return applied;

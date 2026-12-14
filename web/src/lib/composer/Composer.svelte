@@ -667,16 +667,17 @@
     acceptingOffer = false;
     if (pendingOffer?.key === key) pendingOffer = null;
     // Более новая чужая ревизия не даёт применить старую вставку: сверяемся, не угадываем.
-    if (!adopted) void reconcileAccepted(key);
+    if (!adopted) void reconcileAccepted(key, mutation);
   }
 
   /** Авторитетная сверка после успешного, но устаревшего ответа; новое нажатие её отменяет. */
-  async function reconcileAccepted(key: string): Promise<void> {
+  async function reconcileAccepted(key: string, mutation: number): Promise<void> {
     const mine = acceptGeneration;
     try {
       const fresh = (await getConversationDraft(chat.id)).data;
       if (acceptGeneration !== mine) return;
-      model.reconcileDraft(fresh);
+      // Правки владельца после начала подстановки fetched-текст не затирает.
+      model.reconcileDraft(fresh, model.draftMutation !== mutation);
     } catch {
       // Без связи остаётся уже принятое локальное состояние.
     }
@@ -734,7 +735,8 @@
       const fresh = (await getConversationDraft(chat.id)).data;
       if (acceptGeneration !== generation) return;
       // Никакого вывода «это наш успех» из совпадения текста: только авторитетная сверка.
-      model.reconcileDraft(fresh);
+      // Счётчик правок вырос после начала подстановки — новая локальная правка важнее fetched-текста.
+      model.reconcileDraft(fresh, model.draftMutation !== mutation);
     } catch {
       // Без связи локальный черновик остаётся как есть; повтор запускает только владелец.
     }

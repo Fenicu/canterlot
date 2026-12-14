@@ -486,6 +486,60 @@ describe("drafts/sync", () => {
     expect(h.sync.revision).toBe(9);
   });
 
+  it("reconcile_keeps_newer_local_typing_over_our_own_inserted_revision", async () => {
+    const h = harness({ online: false });
+    await h.sync.start({ text: "", revision: 2 });
+    h.setText("своя правка");
+    h.sync.typed();
+    // Вставка легла на хаб, но ответ и эхо потеряны: GET возвращает нашу же ревизию.
+    expect(
+      h.sync.reconcile({ text: "Продолжить с тестом.", attachment_ids: [], revision: 3, device_id: "device-a" }),
+    ).toBe(true);
+    expect(h.text()).toBe("своя правка");
+    expect(h.sync.revision).toBe(3);
+    expect(h.sync.dirty).toBe(true);
+    // Пауза простоя fetched-текст поверх набранного не ставит; своя правка уходит на новой базе.
+    await h.advance(5_000);
+    expect(h.text()).toBe("своя правка");
+    expect(h.puts).toEqual([]);
+    h.setOnline(true);
+    await h.sync.flush();
+    expect(h.puts).toEqual([{ text: "своя правка", attachments: [], base: 3 }]);
+  });
+
+  it("reconcile_keeps_newer_local_attachments_over_our_own_inserted_revision", async () => {
+    const h = harness({ online: false });
+    await h.sync.start({ text: "", revision: 2 });
+    h.setText("своё");
+    h.setAttachments(["a1"]);
+    h.sync.typed();
+    expect(
+      h.sync.reconcile({ text: "Продолжить с тестом.", attachment_ids: [], revision: 3, device_id: "device-a" }),
+    ).toBe(true);
+    expect(h.text()).toBe("своё");
+    expect(h.attachments()).toEqual(["a1"]);
+    expect(h.sync.dirty).toBe(true);
+    await h.advance(5_000);
+    expect(h.attachments()).toEqual(["a1"]);
+    h.setOnline(true);
+    await h.sync.flush();
+    expect(h.puts).toEqual([{ text: "своё", attachments: ["a1"], base: 3 }]);
+  });
+
+  it("reconcile_still_defers_a_foreign_newer_edit_behind_local_typing", async () => {
+    const h = harness({ online: false });
+    await h.sync.start({ text: "", revision: 2 });
+    h.setText("печатаю");
+    h.sync.typed();
+    expect(
+      h.sync.reconcile({ text: "с другого", attachment_ids: [], revision: 3, device_id: "device-b" }),
+    ).toBe(true);
+    expect(h.text()).toBe("печатаю");
+    await h.advance(2_000);
+    expect(h.text()).toBe("с другого");
+    expect(h.sync.dirty).toBe(false);
+  });
+
   it("reconciles_an_authoritative_same_device_empty_clear_without_inferring_success", async () => {
     const h = harness();
     await h.sync.start({ text: "", revision: 0 });
