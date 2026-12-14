@@ -157,13 +157,17 @@ async fn confirmed_inline_revision(
            join inputs i on i.command_id = delivered.id
            join executions e on e.id = delivered.execution_id
            join lateral (
-               select (start.payload->>'inline_suggestion_revision')::bigint as revision
+               -- Только типизированное число: строка, null или объект в метаданных
+               -- не должны ни сломать разбор, ни выдать себя за ревизию.
+               select start.payload->>'inline_suggestion_revision' as revision
                  from commands start
                 where start.execution_id = e.id
                   and start.machine_id = delivered.machine_id
+                  and start.conversation_id = delivered.conversation_id
                   and start.kind = 'start_execution'
                   and start.execution_generation = e.generation
                   and start.dispatch_attempt > 0
+                  and jsonb_typeof(start.payload->'inline_suggestion_revision') = 'number'
                 order by start.created_at desc
                 limit 1
            ) requested on true
@@ -178,18 +182,14 @@ async fn confirmed_inline_revision(
             and i.conversation_id = $4
             and i.state = 'accepted'
             and i.agent_confirmed_at is not null
-            and i.owner_authored
-            and i.origin is null
-            and not i.service_note
-            and i.idempotency_key not like 'scheduled-input:%'
-            and i.idempotency_key not like 'secret:%'
+            and i.direct_owner_input
             and requested.revision = $5",
     )
     .bind(input)
     .bind(run.machine_id)
     .bind(run.execution_id)
     .bind(run.conversation_id)
-    .bind(claimed)
+    .bind(claimed.to_string())
     .fetch_optional(conn)
     .await
 }

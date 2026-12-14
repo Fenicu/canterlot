@@ -213,9 +213,9 @@ async fn owner_turn(pool: &PgPool, run: &Run) -> Uuid {
     sqlx::query(
         "insert into inputs
              (id, conversation_id, owner_id, input_seq, idempotency_key, content, state,
-              command_id, received_at, owner_authored, agent_confirmed_at)
+              command_id, received_at, owner_authored, direct_owner_input, agent_confirmed_at)
          select $1, $2, $3, coalesce(max(input_seq), 0) + 1, $4, '[]', 'accepted',
-                $5, clock_timestamp(), true, clock_timestamp()
+                $5, clock_timestamp(), true, true, clock_timestamp()
            from inputs where conversation_id = $2",
     )
     .bind(Uuid::now_v7())
@@ -258,14 +258,18 @@ async fn confirmed_inline_revision_is_stored_only_with_all_bindings(pool: PgPool
     let stale = owner_turn(&pool, &run).await;
     // Пересланный ввод остаётся owner_authored, но происхождение уже не прямое.
     let forwarded = owner_turn(&pool, &run).await;
-    sqlx::query("update inputs set origin = '{\"from\":\"other\"}'::jsonb where command_id = $1")
-        .bind(forwarded)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "update inputs set origin = '{\"from\":\"other\"}'::jsonb, direct_owner_input = false
+          where command_id = $1",
+    )
+    .bind(forwarded)
+    .execute(&pool)
+    .await
+    .unwrap();
     let scheduled = owner_turn(&pool, &run).await;
     sqlx::query(
-        "update inputs set owner_authored = false, idempotency_key = 'scheduled-input:test'
+        "update inputs set owner_authored = false, direct_owner_input = false,
+                         idempotency_key = 'scheduled-input:test'
           where command_id = $1",
     )
     .bind(scheduled)
@@ -274,7 +278,8 @@ async fn confirmed_inline_revision_is_stored_only_with_all_bindings(pool: PgPool
     .unwrap();
     let service = owner_turn(&pool, &run).await;
     sqlx::query(
-        "update inputs set owner_authored = false, service_note = true where command_id = $1",
+        "update inputs set owner_authored = false, direct_owner_input = false, service_note = true
+          where command_id = $1",
     )
     .bind(service)
     .execute(&pool)
@@ -282,7 +287,9 @@ async fn confirmed_inline_revision_is_stored_only_with_all_bindings(pool: PgPool
     .unwrap();
     let late = owner_turn(&pool, &run).await;
     sqlx::query(
-        "update inputs set state = 'queued', agent_confirmed_at = null where command_id = $1",
+        "update inputs set state = 'queued', direct_owner_input = false,
+                         agent_confirmed_at = null
+          where command_id = $1",
     )
     .bind(late)
     .execute(&pool)

@@ -26,3 +26,9 @@ alter table suggestion_consent
 alter table blocks
   add column inline_suggestion_revision bigint
     check (inline_suggestion_revision is null or inline_suggestion_revision > 0);
+
+-- Положительный признак прямого обычного ввода владельца: его ставит только интерактивный
+-- путь композера, а не ключ, расписание, отложенная отправка, ветка, агент или служебная
+-- заметка. Старые строки не помечаются задним числом: без признака подсказка не хранится.
+alter table inputs
+  add column direct_owner_input boolean not null default false;

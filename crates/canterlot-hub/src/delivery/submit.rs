@@ -12,7 +12,7 @@ use canterlot_proto::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -475,6 +475,7 @@ pub async fn submit_input(pool: &PgPool, req: SubmitInput) -> Result<SubmittedIn
         false,
         DraftEffect::Keep,
         Author::Other,
+        false,
     )
     .await
     {
@@ -514,6 +515,7 @@ pub async fn submit_input_in_tx(
         false,
         DraftEffect::Keep,
         Author::Other,
+        false,
     )
     .await?
     {
@@ -735,6 +737,12 @@ async fn submit_message_input_scoped_in_tx(
     }
     attachments::check_ids(attachments)?;
     validate_content(req, !attachments.is_empty())?;
+    // Прямой обычный ввод владельца — только интерактивная отправка из композера:
+    // не отложенная, не пересланная из ветки или другой сессии и не служебная.
+    let direct_owner_input = matches!(draft, DraftEffect::Clear(_))
+        && source_conversation_id.is_none()
+        && author == Author::Owner
+        && req.origin.is_none();
     match submit_attempt(
         tx,
         req,
@@ -745,6 +753,7 @@ async fn submit_message_input_scoped_in_tx(
         true,
         draft,
         author,
+        direct_owner_input,
     )
     .await?
     {
@@ -764,6 +773,7 @@ async fn submit_attempt(
     auto_title: bool,
     draft: DraftEffect<'_>,
     author: Author,
+    direct_owner_input: bool,
 ) -> Result<Attempt, SubmitError> {
     match idempotency::lookup(conn, req.owner_id, &req.idempotency_key, OPERATION, hash).await? {
         Begin::Replay(response) => return replay(response).map(Attempt::Submitted),
@@ -867,8 +877,8 @@ async fn submit_attempt(
     let inserted = sqlx::query(
         "insert into inputs (id, conversation_id, owner_id, input_seq, idempotency_key,
                              content, state, command_id, received_at, retry_of,client_idempotency_key,submission_hash,origin,
-                             owner_authored)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $5, $11, $12, $13)
+                             owner_authored, direct_owner_input)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $5, $11, $12, $13, $14)
          on conflict (owner_id,client_idempotency_key) do nothing",
     )
     .bind(submitted.input_id)
@@ -884,6 +894,7 @@ async fn submit_attempt(
     .bind(hash)
     .bind(&req.origin)
     .bind(author == Author::Owner && req.origin.is_none())
+    .bind(direct_owner_input)
     .execute(&mut *conn)
     .await?.rows_affected();
     if inserted == 0 {
@@ -1237,5 +1248,225 @@ impl fmt::Debug for SubmitInput {
             .field("correlation_id", &self.correlation_id)
             .field("from_session", &self.origin.is_some())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod direct_owner_input_tests {
+    use super::*;
+    use crate::testkit::{self, Seed};
+    use canterlot_proto::worker::v1::BlockStarted;
+    use chrono::Utc;
+    use serde_json::{Value, json};
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    async fn prepared(pool: &PgPool) -> (Seed, crate::executions::StartedExecution) {
+        let seed = testkit::seed(pool).await;
+        let started =
+            crate::executions::start(pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
+                .await
+                .unwrap();
+        sqlx::query(
+            "update commands
+                set payload = payload || jsonb_build_object('inline_suggestion_revision', 4::bigint),
+                    dispatch_attempt = 1
+              where execution_id = $1 and kind = 'start_execution'",
+        )
+        .bind(started.execution_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        (seed, started)
+    }
+
+    async fn accepted_input(
+        pool: &PgPool,
+        seed: &Seed,
+        execution: &crate::executions::StartedExecution,
+        submitted: &SubmittedInput,
+    ) {
+        sqlx::query(
+            "update commands set execution_id = $2, execution_generation = $3,
+                    dispatch_attempt = 1
+              where id = $1",
+        )
+        .bind(submitted.command_id)
+        .bind(execution.execution_id)
+        .bind(execution.generation)
+        .execute(pool)
+        .await
+        .unwrap();
+        crate::delivery::receipts::apply_input_receipt(
+            pool,
+            submitted.command_id,
+            1,
+            crate::delivery::receipts::InputReceipt::Accepted,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        let _ = seed;
+    }
+
+    async fn block_revision(
+        pool: &PgPool,
+        seed: &Seed,
+        execution: &crate::executions::StartedExecution,
+        command: Uuid,
+    ) -> Option<i64> {
+        let block = Uuid::now_v7();
+        let run = crate::blocks::ExecutionRef {
+            execution_id: execution.execution_id,
+            conversation_id: seed.conversation_id,
+            machine_id: seed.machine_id,
+        };
+        let fact = BlockStarted {
+            block_id: block.to_string(),
+            rev: 0,
+            kind: "text".into(),
+            input_command_id: command.to_string(),
+            agent: "main".into(),
+            model: "demo".into(),
+            main_assistant_text: true,
+            inline_suggestion_revision: 4,
+            ..Default::default()
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        crate::blocks::start_block(&mut conn, &run, &fact, Uuid::now_v7())
+            .await
+            .unwrap();
+        sqlx::query_scalar("select inline_suggestion_revision from blocks where block_id = $1")
+            .bind(block)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap()
+    }
+
+    fn input_request(seed: &Seed, key: &str) -> SubmitInput {
+        SubmitInput {
+            owner_id: seed.owner_id,
+            conversation_id: seed.conversation_id,
+            idempotency_key: key.to_owned(),
+            content: vec![ContentBlock::Text {
+                text: "hello".into(),
+            }],
+            received_at: Utc::now(),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        }
+    }
+
+    async fn direct_bit(pool: &PgPool, command: Uuid) -> bool {
+        sqlx::query_scalar("select i.direct_owner_input from inputs i where i.command_id = $1")
+            .bind(command)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Положительный путь — настоящий композер; отложенная отправка и первое сообщение
+    /// ветки остаются без признака, даже когда их автор — владелец.
+    #[tokio::test]
+    async fn only_interactive_owner_submission_reaches_block_provenance() {
+        let pool = testkit::db().await;
+        let (seed, execution) = prepared(&pool).await;
+
+        let positive = crate::conversations::submit_message(
+            &pool,
+            crate::conversations::SubmitMessage {
+                owner_id: seed.owner_id,
+                conversation_id: seed.conversation_id,
+                key: Uuid::now_v7().to_string(),
+                content: vec![ContentBlock::Text {
+                    text: "hello".into(),
+                }],
+                attachment_ids: Vec::new(),
+                retry_of: None,
+                received_at: Utc::now(),
+            },
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        assert!(direct_bit(&pool, positive.command_id).await);
+        accepted_input(&pool, &seed, &execution, &positive).await;
+        assert_eq!(
+            block_revision(&pool, &seed, &execution, positive.command_id).await,
+            Some(4)
+        );
+
+        let delayed_req = input_request(&seed, "sched:delayed");
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let delayed =
+            submit_scheduled_message_input_in_tx(&mut tx, &delayed_req, &[], None, Author::Owner)
+                .await
+                .unwrap();
+        tx.commit().await.unwrap();
+        assert!(!direct_bit(&pool, delayed.command_id).await);
+        accepted_input(&pool, &seed, &execution, &delayed).await;
+        assert_eq!(
+            block_revision(&pool, &seed, &execution, delayed.command_id).await,
+            None
+        );
+
+        let source = testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await;
+        let forwarded_req = input_request(&seed, "branch:first");
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let forwarded = submit_owner_forwarded_input_in_tx(&mut tx, &forwarded_req, &[], source)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(!direct_bit(&pool, forwarded.command_id).await);
+        accepted_input(&pool, &seed, &execution, &forwarded).await;
+        assert_eq!(
+            block_revision(&pool, &seed, &execution, forwarded.command_id).await,
+            None
+        );
+
+        // Строка вместо числа в метаданных не должна ломать приём: блок остаётся
+        // без ревизии, а не падает на приведении типа.
+        sqlx::query(
+            "update commands
+                set payload = jsonb_set(payload, '{inline_suggestion_revision}',
+                                        to_jsonb('4'::text))
+              where execution_id = $1 and kind = 'start_execution'",
+        )
+        .bind(execution.execution_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let malformed = crate::conversations::submit_message(
+            &pool,
+            crate::conversations::SubmitMessage {
+                owner_id: seed.owner_id,
+                conversation_id: seed.conversation_id,
+                key: Uuid::now_v7().to_string(),
+                content: vec![ContentBlock::Text {
+                    text: "hello".into(),
+                }],
+                attachment_ids: Vec::new(),
+                retry_of: None,
+                received_at: Utc::now(),
+            },
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        accepted_input(&pool, &seed, &execution, &malformed).await;
+        assert_eq!(
+            block_revision(&pool, &seed, &execution, malformed.command_id).await,
+            None,
+            "a malformed start revision degrades to literal text"
+        );
+
+        let start_payload: Value = sqlx::query_scalar(
+            "select payload from commands where execution_id = $1 and kind = 'start_execution'",
+        )
+        .bind(execution.execution_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(start_payload["inline_suggestion_revision"], "4");
     }
 }
