@@ -132,6 +132,8 @@ pub enum SubmitError {
     CodexSandboxUnavailable,
     /// Служебный разговор облачных карточек не принимает сообщений.
     SystemConversation,
+    /// Разговор — защищённая родная копия: обычный ввод запрещён.
+    GuardedCopy,
     Attachment(AttachmentError),
     Db(sqlx::Error),
 }
@@ -194,6 +196,7 @@ impl fmt::Debug for SubmitError {
                 .finish(),
             Self::ConversationNotFound => f.write_str("ConversationNotFound"),
             Self::ConversationClosed => f.write_str("ConversationClosed"),
+            Self::GuardedCopy => f.write_str("GuardedCopy"),
             Self::CodexSandboxUnavailable => f.write_str("CodexSandboxUnavailable"),
             Self::SystemConversation => f.write_str("SystemConversation"),
             Self::Attachment(error) => f.debug_tuple("Attachment").field(error).finish(),
@@ -224,6 +227,7 @@ impl fmt::Display for SubmitError {
             ),
             Self::ConversationNotFound => f.write_str("conversation not found"),
             Self::ConversationClosed => f.write_str("conversation closed"),
+            Self::GuardedCopy => f.write_str("guarded copy is protected"),
             Self::CodexSandboxUnavailable => f.write_str("codex sandbox unavailable"),
             Self::SystemConversation => f.write_str("system conversation"),
             Self::Attachment(error) => write!(f, "attachment: {error}"),
@@ -256,6 +260,17 @@ impl From<AttachmentError> for SubmitError {
             AttachmentError::Db(error) => Self::Db(error),
             other => Self::Attachment(other),
         }
+    }
+}
+
+/// Защищённая копия под очередью ввода: ни обычный, ни служебный ввод ей не нужен,
+/// а служебная строка не должна стать приставкой родительского материала.
+async fn refuse_guarded(conn: &mut PgConnection, conversation_id: Uuid) -> Result<(), SubmitError> {
+    match crate::guarded_copy::refuse_if_guarded_in_tx(conn, conversation_id).await {
+        Ok(()) => Ok(()),
+        Err(crate::guarded_copy::GuardedCopyError::Protected) => Err(SubmitError::GuardedCopy),
+        Err(crate::guarded_copy::GuardedCopyError::Db(error)) => Err(SubmitError::Db(error)),
+        Err(other) => Err(SubmitError::Db(other.into())),
     }
 }
 
@@ -528,6 +543,7 @@ pub async fn submit_service_note_in_tx(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(SubmitError::ConversationNotFound)?;
+    refuse_guarded(&mut *tx, req.conversation_id).await?;
     let submitted = SubmittedInput {
         input_id: Uuid::now_v7(),
         input_seq,
@@ -778,6 +794,8 @@ async fn submit_attempt(
     if trashed != Some(false) {
         return Err(SubmitError::ConversationNotFound);
     }
+    // Очередь уже взята: регистрация защиты не вклинится между проверкой и вводом.
+    refuse_guarded(&mut *conn, req.conversation_id).await?;
     match idempotency::lookup(conn, req.owner_id, &req.idempotency_key, OPERATION, hash).await? {
         Begin::Replay(response) => return replay(response).map(Attempt::Submitted),
         Begin::Conflict => return Err(SubmitError::IdempotencyConflict),

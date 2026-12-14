@@ -144,9 +144,10 @@ fn control_error(error: control::ControlError) -> ToolError {
     use control::ControlError as E;
     match error {
         E::NotFound => ToolError::new(ToolErrorCode::SessionNotFound),
-        E::IdempotencyConflict | E::InvalidRequest { .. } | E::CodexSandboxUnavailable => {
-            ToolError::new(ToolErrorCode::InvalidArguments)
-        }
+        E::IdempotencyConflict
+        | E::InvalidRequest { .. }
+        | E::CodexSandboxUnavailable
+        | E::GuardedCopy => ToolError::new(ToolErrorCode::InvalidArguments),
         E::Db(error) => error.into(),
     }
 }

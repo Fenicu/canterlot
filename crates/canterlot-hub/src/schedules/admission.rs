@@ -1484,6 +1484,13 @@ async fn start_report_copy(
     .map_err(db)?
     .ok_or_else(|| Skip::new(RunState::Failed, "conversation_not_found"))?;
     use sqlx::Row;
+    // Защищённая копия отчётов не порождает: её история несёт только будущая выдача.
+    if crate::guarded_copy::is_guarded_in_tx(tx, parent_id)
+        .await
+        .map_err(db)?
+    {
+        return Err(Skip::new(RunState::Failed, "guarded_copy"));
+    }
     let machine_id: Uuid = parent.try_get("machine_id").map_err(db)?;
     let capable = scheduler.registry().is_some_and(|r| {
         r.has_capability(machine_id, crate::session::CAPABILITY_SIDE_CHAT_V1)

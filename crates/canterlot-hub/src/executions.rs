@@ -54,6 +54,10 @@ pub enum ExecutionError {
     /// а не повод форкать источник заново.
     #[error("branch delivery is unconfirmed")]
     BranchUnconfirmed,
+    /// Разговор — защищённая родная копия: обычный запуск запрещён независимо от
+    /// источника и возможностей машины, пока не появится отдельная выдача.
+    #[error("guarded copy is protected")]
+    GuardedCopy,
     #[error("invalid execution transition from {from:?} to {to:?}")]
     InvalidTransition {
         from: ExecutionState,
@@ -480,6 +484,18 @@ async fn start_in_tx_with_native_impl(
     .ok_or(ExecutionError::ConversationNotFound)?;
     use sqlx::Row;
     let machine_id: Uuid = row.try_get("machine_id")?;
+    // Защищённая копия под очередью: запуск запрещается до любых изменений разговора,
+    // а очередь держит регистрацию от гонки между проверкой и стартом.
+    match crate::guarded_copy::refuse_if_guarded_in_tx(&mut *conn, conversation_id).await {
+        Ok(()) => {}
+        Err(crate::guarded_copy::GuardedCopyError::Protected) => {
+            return Err(ExecutionError::GuardedCopy);
+        }
+        Err(crate::guarded_copy::GuardedCopyError::Db(error)) => {
+            return Err(ExecutionError::Db(error));
+        }
+        Err(other) => return Err(ExecutionError::Db(other.into())),
+    }
     // Пометка потерянного входа проверяется под очередью: HTTP мог прочитать её до
     // ожидания, а сообщение владельца запускает исполнение вообще без HTTP-проверки.
     // Продолжение после завершённого входа — исключение: право даёт сам вход.

@@ -84,8 +84,25 @@ pub enum ControlError {
     InvalidRequest { reason: &'static str },
     #[error("codex sandbox unavailable")]
     CodexSandboxUnavailable,
+    /// Разговор — защищённая родная копия: работа модели обычным путём запрещена.
+    #[error("guarded copy is protected")]
+    GuardedCopy,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+}
+
+/// Проверка под уже взятой очередью: регистрация защиты берёт ту же очередь,
+/// поэтому отказ не расходится с последующей записью команды.
+async fn refuse_guarded(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<(), ControlError> {
+    match crate::guarded_copy::refuse_if_guarded_in_tx(conn, conversation_id).await {
+        Ok(()) => Ok(()),
+        Err(crate::guarded_copy::GuardedCopyError::Protected) => Err(ControlError::GuardedCopy),
+        Err(crate::guarded_copy::GuardedCopyError::Db(error)) => Err(ControlError::Db(error)),
+        Err(other) => Err(ControlError::Db(other.into())),
+    }
 }
 
 pub async fn cancel_input(
@@ -405,6 +422,7 @@ pub async fn request_compaction(
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             let mut queue = lock_conversation(&mut *conn, owner_id, conversation_id).await?;
+            refuse_guarded(&mut *conn, conversation_id).await?;
             if let Some(outcome) =
                 lookup(&mut *conn, owner_id, &idempotency_key, OPERATION, &hash).await?
             {
@@ -535,6 +553,7 @@ pub async fn request_goal(
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             let _queue = lock_conversation(&mut *conn, owner_id, conversation_id).await?;
+            refuse_guarded(&mut *conn, conversation_id).await?;
             if let Some(outcome) =
                 lookup(&mut *conn, owner_id, &idempotency_key, OPERATION, &hash).await?
             {
@@ -959,6 +978,7 @@ pub async fn continue_queue(
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             let _queue = lock_conversation(&mut *conn, owner_id, conversation_id).await?;
+            refuse_guarded(&mut *conn, conversation_id).await?;
             if let Some(outcome) =
                 lookup(&mut *conn, owner_id, &idempotency_key, OPERATION, &hash).await?
             {
@@ -989,6 +1009,7 @@ pub async fn continue_queue_in_tx(
     correlation_id: Uuid,
 ) -> Result<ContinueOutcome, ControlError> {
     let mut queue = lock_conversation(conn, owner_id, conversation_id).await?;
+    refuse_guarded(conn, conversation_id).await?;
     let owner_lost: bool = sqlx::query_scalar(
         "select exists(select 1 from executions where conversation_id = $1 and state = 'owner_lost')",
     )
@@ -1298,6 +1319,7 @@ pub(crate) async fn request_send_now_in_tx(
         {
             return Ok(outcome);
         }
+        refuse_guarded(&mut *conn, conversation_id).await?;
         if queue.closed {
             return Err(ControlError::InvalidRequest {
                 reason: "conversation_closed",

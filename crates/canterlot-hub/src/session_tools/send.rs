@@ -73,6 +73,7 @@ pub(super) fn submit_error(error: SubmitError) -> ToolError {
         ),
         SubmitError::Attachment(_) => ToolError::new(ToolErrorCode::AttachmentNotAvailable),
         SubmitError::KeyRaceLost => ToolError::new(ToolErrorCode::Internal),
+        SubmitError::GuardedCopy => ToolError::new(ToolErrorCode::InvalidArguments),
     }
 }
 

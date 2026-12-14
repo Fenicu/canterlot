@@ -15,7 +15,7 @@ use canterlot_proto::{
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgListener};
+use sqlx::{PgConnection, PgPool, Row, postgres::PgListener};
 use tokio::{
     sync::{broadcast, mpsc, watch},
     task::JoinSet,
@@ -954,20 +954,204 @@ async fn claim_for_send_inner(
 ) -> Result<Option<Claim>, sqlx::Error> {
     let id = row.id;
     let attempt = row.dispatch_attempt;
-    let conversation_id = row.conversation_id;
-    let kind = row.kind.clone();
-    let execution_id = row.execution_id;
+    let caller_machine = row.machine_id;
     let capabilities = capabilities.map(<[String]>::to_vec);
-    let lock_queue = kind == "deliver_input" || model_work(&kind) || kind == "start_execution";
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
-            if lock_queue && let Some(conversation_id) = conversation_id {
+            // Снимок вызывающего — только подсказка, а не основание решений: строка
+            // могла замениться или поправиться после чтения в обходе выдачи. Сначала
+            // читается текущая команда, под живой очередью перечитывается под замком,
+            // и все решения ниже принимаются по второй, захваченной версии. Изменилась
+            // она между чтениями — захват откладывается до следующего обхода.
+            struct Fresh {
+                kind: String,
+                machine_id: Uuid,
+                conversation_id: Option<Uuid>,
+                execution_id: Option<Uuid>,
+                execution_generation: Option<i64>,
+                payload: Option<Value>,
+                exec_conversation: Option<Uuid>,
+                exec_generation: Option<i64>,
+                exec_machine: Option<Uuid>,
+                guarded_cmd: bool,
+                guarded_exec: bool,
+            }
+            async fn fresh_command(
+                conn: &mut PgConnection,
+                id: Uuid,
+                attempt: i32,
+                lock: bool,
+            ) -> Result<Option<Fresh>, sqlx::Error> {
+                // До замка читаются только идентичности: полная полезная нагрузка
+                // нужна лишь захваченной строке, ради неё второе чтение и делается.
+                // Захваченное чтение одним запросом присоединяет исполнение, его
+                // машину и признаки защиты обоих разговоров: замком держится только
+                // строка команды (`for update of c`), присоединённое лишь сверяется.
+                let row = if lock {
+                    sqlx::query(
+                        "select c.kind,c.machine_id,c.conversation_id,c.execution_id,\
+                         c.execution_generation,c.payload,e.conversation_id exec_conversation,\
+                         e.generation exec_generation,ec.machine_id exec_machine,\
+                         g1.child_conversation_id is not null guarded_cmd,\
+                         g2.child_conversation_id is not null guarded_exec \
+                           from commands c \
+                           left join executions e on e.id=c.execution_id \
+                           left join conversations ec on ec.id=e.conversation_id \
+                           left join guarded_copy_bindings g1 \
+                                  on g1.child_conversation_id=c.conversation_id \
+                           left join guarded_copy_bindings g2 \
+                                  on g2.child_conversation_id=e.conversation_id \
+                          where c.id=$1 and c.dispatch_attempt=$2 \
+                            and c.delivery_state='pending' for update of c",
+                    )
+                    .bind(id)
+                    .bind(attempt)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                } else {
+                    sqlx::query(
+                        "select kind,machine_id,conversation_id,execution_id,execution_generation \
+                           from commands where id=$1 and dispatch_attempt=$2 \
+                           and delivery_state='pending'",
+                    )
+                    .bind(id)
+                    .bind(attempt)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                };
+                match row {
+                    Some(row) => Ok(Some(Fresh {
+                        kind: row.try_get("kind")?,
+                        machine_id: row.try_get("machine_id")?,
+                        conversation_id: row.try_get("conversation_id")?,
+                        execution_id: row.try_get("execution_id")?,
+                        execution_generation: row.try_get("execution_generation")?,
+                        payload: if lock {
+                            Some(row.try_get("payload")?)
+                        } else {
+                            None
+                        },
+                        exec_conversation: if lock {
+                            row.try_get("exec_conversation")?
+                        } else {
+                            None
+                        },
+                        exec_generation: if lock {
+                            row.try_get("exec_generation")?
+                        } else {
+                            None
+                        },
+                        exec_machine: if lock {
+                            row.try_get("exec_machine")?
+                        } else {
+                            None
+                        },
+                        guarded_cmd: lock && row.try_get::<bool, _>("guarded_cmd")?,
+                        guarded_exec: lock && row.try_get::<bool, _>("guarded_exec")?,
+                    })),
+                    None => Ok(None),
+                }
+            }
+            let Some(current) = fresh_command(&mut *conn, id, attempt, false).await? else {
+                return Ok(None);
+            };
+            let lock_queue = current.kind == "deliver_input"
+                || model_work(&current.kind)
+                || current.kind == "start_execution";
+            if lock_queue && let Some(cid) = current.conversation_id {
                 sqlx::query(
                     "select conversation_id from queue_state where conversation_id = $1 for update",
                 )
-                .bind(conversation_id)
+                .bind(cid)
                 .execute(&mut *conn)
                 .await?;
+            }
+            let Some(locked) = fresh_command(&mut *conn, id, attempt, true).await? else {
+                return Ok(None);
+            };
+            // Идентичности двух чтений обязаны совпасть: очередь бралась по первому,
+            // а решения — по захваченному. Сама полезная нагрузка захваченной строки
+            // при этом авторитетна: правка ввода под той же очередью могла вклиниться
+            // между чтениями законно, и захват тогда уносит уже исправленный текст.
+            if locked.kind != current.kind
+                || locked.machine_id != current.machine_id
+                || locked.conversation_id != current.conversation_id
+                || locked.execution_id != current.execution_id
+                || locked.execution_generation != current.execution_generation
+            {
+                return Ok(None);
+            }
+            let kind = locked.kind;
+            let machine_id = locked.machine_id;
+            let conversation_id = locked.conversation_id;
+            let execution_id = locked.execution_id;
+            let execution_generation = locked.execution_generation;
+            let payload = locked.payload;
+            // Защищённая копия: ни одна старая команда не уходит воркеру и не
+            // переписывается в текстовый путь. Проверка стоит раньше перепроверки
+            // старта, которая иначе переписала бы рецепт. Команды остановки, отзыва
+            // и уборки пропускаются: они работу не начинают, а только прекращают её
+            // или убирают файлы при удалении разговора.
+            let protective = matches!(
+                kind.as_str(),
+                "interrupt"
+                    | "stop_execution"
+                    | "withdraw_input"
+                    | "cancel_input"
+                    | "resolve_owner_lost"
+                    | "forget_conversation"
+                    | "remove_worktree"
+            );
+            if !protective {
+                // Разговор в полезной нагрузке обязан совпадать со строкой команды, а
+                // нечитаемый присутствующий разговор — не «отсутствует»: расхождение
+                // и порча означают подменённую строку, а не повод гадать, чья она.
+                let payload_conversation = match payload
+                    .as_ref()
+                    .and_then(|value| value.get("conversation_id"))
+                {
+                    None => None,
+                    Some(value) => match value.as_str().and_then(|text| Uuid::parse_str(text).ok())
+                    {
+                        Some(parsed) => Some(parsed),
+                        None => return Ok(None),
+                    },
+                };
+                if payload_conversation.is_some() && payload_conversation != conversation_id {
+                    return Ok(None);
+                }
+                // Команды с исполнением сверяются ещё и по нему: внешние ключи
+                // разговора и исполнения независимы, и чужой разговор в строке не
+                // должен маскировать исполнение защищённого ребёнка. Машина в строке
+                // обязана быть той, чьё соединение захватывает команду, иначе она
+                // уйдёт не тому воркеру.
+                let execution_targeted =
+                    kind == "start_execution" || kind == "deliver_input" || model_work(&kind);
+                if execution_targeted && machine_id != caller_machine {
+                    return Ok(None);
+                }
+                if execution_targeted && execution_id.is_some() {
+                    // Владелец исполнения обязан быть тем же разговором, что назван
+                    // в строке: внешние ключи независимы, и расхождение двух
+                    // необязательных владельцев адресует работу чужому исполнению —
+                    // недопустимо при любом признаке защиты. Машина и поколение
+                    // сверяются там же, в захваченном чтении.
+                    let Some(exec_conversation) = locked.exec_conversation else {
+                        return Ok(None);
+                    };
+                    if conversation_id.is_some() && conversation_id != Some(exec_conversation) {
+                        return Ok(None);
+                    }
+                    if locked.exec_machine != Some(machine_id)
+                        || (execution_generation.is_some()
+                            && execution_generation != locked.exec_generation)
+                    {
+                        return Ok(None);
+                    }
+                }
+                if locked.guarded_cmd || (execution_targeted && locked.guarded_exec) {
+                    return Ok(None);
+                }
             }
             // Перепроверка старта с рецептом форка. Свежий захват ещё не уходил воркеру:
             // его payload можно поправить на месте. Повторный захват мог уже дойти до

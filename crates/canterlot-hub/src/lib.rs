@@ -38,6 +38,7 @@ pub mod free_tier;
 pub mod goals;
 pub mod groups;
 pub mod grpc;
+pub mod guarded_copy;
 pub mod hibernate;
 pub mod history;
 pub mod http;
