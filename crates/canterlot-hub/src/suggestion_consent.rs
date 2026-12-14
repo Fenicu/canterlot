@@ -973,7 +973,6 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let mut conn = pool.acquire().await.unwrap();
         put(
             &pool,
             seed.owner_id,
@@ -986,6 +985,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
         assert_eq!(
             start_revision(&mut conn, seed.owner_id, "pi", false)
                 .await
