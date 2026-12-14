@@ -11,6 +11,13 @@ vi.mock("#lib/api/client.js", () => ({
   patchConversation: vi.fn(),
   patchSettings: vi.fn(async () => ({ data: {} })),
   setConversationGroups: vi.fn(),
+  deleteConversation: vi.fn(),
+  pinConversationInGroup: vi.fn(),
+  unpinConversationInGroup: vi.fn(),
+  setSnooze: vi.fn(),
+  clearSnooze: vi.fn(),
+  setNotificationsMuted: vi.fn(),
+  stop: vi.fn(),
 }));
 
 const row = {
@@ -24,6 +31,7 @@ const row = {
   effort: "default",
   permission_mode: "owner",
   crunch: { enabled: false },
+  notifications_muted: false,
 } as unknown as ListRow;
 
 const machine = {
@@ -61,7 +69,15 @@ describe("sessions/SessionSheet: длинный каталог моделей", 
     document.body.appendChild(target);
     instance = mount(SessionSheet, { target, props: { item: row, groups: [], machine, touch: false, onclose: () => undefined } });
     flushSync();
-    // Модельный выбор грузится куском вместе с листом сессии: ждём, пока кнопка появится.
+    // В корне списка модель ещё не нужна: грузим её только входом в настройки сессии.
+    expect(target.querySelector('button[aria-label^="Модель"]')).toBeNull();
+    const settings = [...target.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.getAttribute("aria-label") === "Настройки сессии" || button.textContent?.includes("Настройки сессии"),
+    );
+    expect(settings).not.toBeUndefined();
+    settings!.click();
+    flushSync();
+    // Модельный выбор грузится куском вместе с подстраницей настроек: ждём, пока кнопка появится.
     const trigger = await vi.waitFor(() => {
       const found = target.querySelector<HTMLButtonElement>('button[aria-label="Модель: Acme 0"]');
       expect(found).not.toBeNull();
