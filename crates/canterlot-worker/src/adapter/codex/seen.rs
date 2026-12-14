@@ -69,6 +69,15 @@ impl Seen {
     ) -> bool {
         *self == Self::of_guidance(spec, dil_hint, inline_revision)
     }
+
+    /// Совпадают пресет и DIL, без учёта ревизии подсказки. Блок в ходе умеет
+    /// доставить только их: сама подсказка в него не входит и не подтверждается.
+    pub fn matches_preset_and_dil(&self, spec: &InstructionSpec, dil_hint: bool) -> bool {
+        self.mode == spec.mode
+            && self.preset_id == spec.preset_id
+            && self.revision == spec.revision
+            && self.dil_seen == dil_hint
+    }
 }
 
 /// Итог `SeenStore::forget`.
@@ -255,6 +264,27 @@ mod tests {
         );
         assert!(Seen::of_dil(&spec, true).matches_dil(&spec, true));
         assert!(!Seen::of_dil(&spec, true).matches_dil(&spec, false));
+    }
+
+    #[test]
+    fn preset_and_dil_match_ignores_the_inline_revision() {
+        let spec = InstructionSpec {
+            mode: InstructionMode::Preset,
+            text: String::new(),
+            preset_id: None,
+            revision: 3,
+            title: String::new(),
+        };
+        let mut record = Seen::of_guidance(&spec, true, 5);
+        assert!(record.matches_preset_and_dil(&spec, true));
+        assert!(!record.matches_preset_and_dil(&spec, false));
+        record.inline_revision = 6;
+        assert!(
+            record.matches_preset_and_dil(&spec, true),
+            "inline is not part of this check"
+        );
+        assert!(!record.matches_guidance(&spec, true, 5));
+        assert!(record.matches_guidance(&spec, true, 6));
     }
 
     #[test]

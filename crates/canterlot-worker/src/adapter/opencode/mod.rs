@@ -585,6 +585,18 @@ fn validate_start_ids(spec: &StartSpec) -> Result<(), AdapterError> {
     Ok(())
 }
 
+/// Подтверждается только ревизия, которую этот запуск сам установил в новой
+/// сессии. Возобновление и форк наследуют прежнюю системную инструкцию и могут
+/// добавить к ней новую, но убрать старую не умеют; доказать, что модель видит
+/// именно текущую, по ним нельзя. Ноль — обычный ход без подтверждения.
+fn inline_installed_on_launch(fresh_session: bool, revision: u64) -> u64 {
+    if fresh_session && revision > 0 {
+        revision
+    } else {
+        0
+    }
+}
+
 /// `provider/model` каталога в `Model.Ref`; усилие OpenCode называет вариантом.
 fn model_ref(model: &str, effort: &str) -> Option<Value> {
     let (provider, id) = model.split_once('/')?;
@@ -1528,9 +1540,12 @@ impl OpenCodeAdapter {
     }
 
     // Окружение зависит от инструкций: своё у каждого запуска, пароль тоже.
+    // `inject_inline` — этот процесс создаёт новую сессию и вправе впервые
+    // установить подсказку; возобновление и форк её не добавляют.
     async fn launch_env(
         &mut self,
         instructions: &InstructionSpec,
+        inject_inline: bool,
     ) -> Result<(Vec<(OsString, OsString)>, String), AdapterError> {
         let layout = DataLayout::for_execution(&self.cfg, &self.exec_dir);
         let mut env = prepared_env(&self.cfg, &layout, self.exec_dir.join("tmp"))
@@ -1584,7 +1599,8 @@ impl OpenCodeAdapter {
         // Подсказки DIL и следующего сообщения — только обычный разговор владельца;
         // слой конфигурации тот же, что несёт MCP relay, каталоги владельца не подменяются.
         let dil_hint = !self.isolate_mcp && !self.side;
-        let inline_hint = self.inline_revision > 0 && !self.isolate_mcp && !self.side;
+        let inline_hint =
+            inject_inline && self.inline_revision > 0 && !self.isolate_mcp && !self.side;
         if dil_hint {
             crate::adapter::dil_guidance::write_hint_file(&self.exec_dir)
                 .map_err(|_| AdapterError::StartFailed("instructions_failed"))?;
@@ -1693,9 +1709,10 @@ impl OpenCodeAdapter {
             self.sweep_orphans(native).await;
         }
         self.inline_revision = crate::adapter::inline_next_guidance::revision(spec);
-        let (env, password) = self.launch_env(&spec.instructions).await?;
+        let fresh_session = spec.native_conversation_id.is_none() && spec.fork.is_none();
+        let (env, password) = self.launch_env(&spec.instructions, fresh_session).await?;
         let fresh_fork = self.launch(spec, &env, password, group).await?;
-        self.inline_installed = self.inline_revision;
+        self.inline_installed = inline_installed_on_launch(fresh_session, self.inline_revision);
         self.model = spec.model.clone();
         self.effort = spec.effort.clone();
         self.instructions = spec.instructions.clone();
@@ -1768,7 +1785,7 @@ impl OpenCodeAdapter {
         instructions: &InstructionSpec,
         group: &dyn Containment,
     ) -> Result<(), AdapterError> {
-        let (env, password) = self.launch_env(instructions).await?;
+        let (env, password) = self.launch_env(instructions, false).await?;
         self.launch(spec, &env, password, group).await.map(|_| ())
     }
 
@@ -1790,7 +1807,7 @@ impl OpenCodeAdapter {
         }
         // Каталог готовится раньше остановки: отказ здесь не трогает работающий сервер.
         let (env, password) = self
-            .launch_env(next)
+            .launch_env(next, false)
             .await
             .map_err(|_| INSTRUCTIONS_FAILED)?;
         // Сверка старого сервера новому не поможет: у него свой поток и своё чтение на старте.
@@ -3570,6 +3587,67 @@ mod tests {
             .iter()
             .map(|provider| ((*provider).to_owned(), "model".to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn inline_provenance_is_claimed_only_for_a_fresh_session() {
+        assert_eq!(inline_installed_on_launch(true, 7), 7);
+        assert_eq!(inline_installed_on_launch(true, 0), 0);
+        assert_eq!(inline_installed_on_launch(false, 7), 0, "resume or fork");
+        assert_eq!(inline_installed_on_launch(false, 0), 0);
+    }
+
+    fn has_instruction(config: &Value, suffix: &str) -> bool {
+        config["instructions"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.as_str().is_some_and(|path| path.ends_with(suffix)))
+        })
+    }
+
+    #[tokio::test]
+    async fn launch_env_injects_inline_only_when_requested() {
+        let td = tempfile::tempdir().unwrap();
+        let exec = td.path().join("exec");
+        let mut adapter =
+            OpenCodeAdapter::new(OpenCodeConfig::default(), exec, Duration::from_secs(5));
+        adapter.relay_executable = Some(PathBuf::from("/bin/true"));
+        adapter.inline_revision = 9;
+        let spec = InstructionSpec {
+            mode: InstructionMode::Clean,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        };
+        let config = |env: &[(OsString, OsString)]| -> Value {
+            let text = env
+                .iter()
+                .find(|(key, _)| key.to_string_lossy() == "OPENCODE_CONFIG_CONTENT")
+                .map(|(_, value)| value.to_string_lossy().into_owned())
+                .expect("config layer");
+            serde_json::from_str(&text).unwrap()
+        };
+        let (fresh, _) = adapter.launch_env(&spec, true).await.unwrap();
+        let fresh_config = config(&fresh);
+        assert!(
+            has_instruction(&fresh_config, "dil-guidance.md"),
+            "{fresh_config}"
+        );
+        assert!(
+            has_instruction(&fresh_config, "inline-next-guidance.md"),
+            "{fresh_config}"
+        );
+        let (resumed, _) = adapter.launch_env(&spec, false).await.unwrap();
+        let resumed_config = config(&resumed);
+        assert!(
+            has_instruction(&resumed_config, "dil-guidance.md"),
+            "{resumed_config}"
+        );
+        assert!(
+            !has_instruction(&resumed_config, "inline-next-guidance.md"),
+            "{resumed_config}"
+        );
     }
 
     #[test]

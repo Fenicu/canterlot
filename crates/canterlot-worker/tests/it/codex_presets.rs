@@ -711,8 +711,8 @@ async fn developer_instructions_include_the_dil_guidance_once_by_mode() {
     guided(&preset);
 }
 
-/// Синтетический Codex: инструкция с ревизией едет в запуск и в перезапуск смены
-/// инструкций, а подтверждение остаётся ровно той ревизией, которая в них вошла.
+/// Синтетический Codex: инструкция с ревизией едет в запуск, а смена пресета не
+/// кладёт её в пользовательский ввод и не отзывает уже установленную ревизию.
 #[tokio::test]
 async fn inline_guidance_reaches_launch_and_instruction_change() {
     let mut h = PresetHarness::start_with_inline(owner_spec(), 7).await;
@@ -738,13 +738,27 @@ async fn inline_guidance_reaches_launch_and_instruction_change() {
             .last()
             .is_some_and(|params| params["developerInstructions"]
                 .as_str()
-                .is_some_and(|text| text.contains("<<<CANTERLOT-INLINE-NEXT>>>"))),
-        "resume after the change lacks the guidance: {resumes:?}"
+                .is_some_and(|text| !text.contains("<<<CANTERLOT-INLINE-NEXT>>>"))),
+        "resume after the change must not carry the guidance: {resumes:?}"
+    );
+    let turns = h.method_params("turn/start");
+    let turn_carries = turns.iter().any(|params| {
+        params["input"].as_array().is_some_and(|input| {
+            input.iter().any(|item| {
+                item["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("<<<CANTERLOT-INLINE-NEXT>>>"))
+            })
+        })
+    });
+    assert!(
+        !turn_carries,
+        "the owner turn must not carry the guidance: {turns:?}"
     );
     assert_eq!(
         h.adapter.inline_suggestion_revision(),
         7,
-        "the acknowledgement stays the revision actually installed"
+        "the acknowledgement stays the revision installed by the native start"
     );
     h.until_finished().await;
 }

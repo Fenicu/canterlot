@@ -550,20 +550,76 @@ fn session_only() -> Script {
     script
 }
 
-/// Положительный путь OpenCode: ненулевая ревизия пишет отдельный файл инструкции и
-/// подтверждается ровно ею после успешного старта сервера.
+fn last_boot_config(bench: &Bench) -> Value {
+    let boot = bench
+        .fake
+        .entries()
+        .into_iter()
+        .rfind(|entry| entry["boot"] == true)
+        .expect("boot");
+    serde_json::from_str(boot["env"]["OPENCODE_CONFIG_CONTENT"].as_str().unwrap()).unwrap()
+}
+
+fn instruction_paths(config: &Value) -> Vec<String> {
+    config["instructions"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn has_instruction(config: &Value, suffix: &str) -> bool {
+    instruction_paths(config)
+        .iter()
+        .any(|path| path.ends_with(suffix))
+}
+
+/// Положительный путь OpenCode: ненулевая ревизия пишет отдельный файл инструкции,
+/// попадает в фактическую конфигурацию запуска и подтверждается после старта.
 #[tokio::test]
 async fn inline_guidance_revision_is_acked_after_start() {
     let mut bench = Bench::new(session_only());
     bench.spec.inline_suggestion_revision = 9;
     bench.start_ok().await;
     assert_eq!(bench.adapter.inline_suggestion_revision(), 9);
+    let config = last_boot_config(&bench);
+    assert!(has_instruction(&config, "dil-guidance.md"), "{config}");
+    assert!(
+        has_instruction(&config, "inline-next-guidance.md"),
+        "{config}"
+    );
     let guidance = std::fs::read_to_string(bench.exec_dir.join("inline-next-guidance.md"))
         .expect("inline guidance file");
     assert!(
         guidance.contains("<<<CANTERLOT-INLINE-NEXT>>>"),
         "{guidance}"
     );
+    bench.close(CloseMode::Graceful).await;
+}
+
+/// Возобновление не подтверждает подсказку и не подкладывает новую
+/// инструкцию в фактическое окружение запуска; DIL остаётся. Форк идёт тем
+/// же путём `inject_inline = false`, его фактическую конфигурацию проверяет
+/// unit-тест `launch_env_injects_inline_only_when_requested`.
+#[tokio::test]
+async fn resume_does_not_inject_the_inline_guidance() {
+    let (script, session) = resumable(ready());
+    let mut bench = Bench::new(script);
+    bench.spec.native_conversation_id = Some(session);
+    bench.spec.inline_suggestion_revision = 9;
+    bench.start_ok().await;
+    assert_eq!(bench.adapter.inline_suggestion_revision(), 0);
+    let config = last_boot_config(&bench);
+    assert!(has_instruction(&config, "dil-guidance.md"), "{config}");
+    assert!(
+        !has_instruction(&config, "inline-next-guidance.md"),
+        "{config}"
+    );
+    assert!(!bench.exec_dir.join("inline-next-guidance.md").exists());
     bench.close(CloseMode::Graceful).await;
 }
 
