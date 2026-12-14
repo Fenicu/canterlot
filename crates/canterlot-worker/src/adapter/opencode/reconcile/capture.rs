@@ -762,9 +762,9 @@ mod tests {
     }
 
     /// Точный повтор страниц санитизированного снимка 2.4.6 через путь захвата:
-    /// второй ход повторяет текст первого, границу задают команда и точный id якоря.
-    /// Префиксный отпечаток для входа выводится отдельным чтением того же снимка —
-    /// это построение входа, а не сам захват; страницы в захват идут дословно.
+    /// якорь — третий ход, последний пользователь снимка; более ранние ходы —
+    /// префикс. Префиксный отпечаток для входа выводится отдельным чтением того же
+    /// снимка — это построение входа, а не сам захват; страницы в захват идут дословно.
     #[tokio::test]
     async fn real_fixture_pages_replayed_through_capture_path() {
         let raw = include_str!("fixtures/opencode-2.4.6/parent.json");
@@ -792,10 +792,10 @@ mod tests {
         .await
         .unwrap();
         mock.stop();
-        let (digest, count) = (id_bound_digest_of(&snapshot.records()[..3]), 3);
+        let (digest, count) = (id_bound_digest_of(&snapshot.records()[..6]), 6);
 
-        let fixture_cmd = Uuid::parse_str("01900000-2210-7000-8000-000000000002").unwrap();
-        let transmission = tx(fixture_cmd, "msg-SAME");
+        let fixture_cmd = Uuid::parse_str("01900000-2210-7000-8000-000000000003").unwrap();
+        let transmission = tx(fixture_cmd, "msg-THIRD");
         let body = prompt_body(&transmission, false).unwrap();
         let mut scripts = scripts.clone();
         scripts.extend(scripts.clone());
@@ -816,11 +816,13 @@ mod tests {
         req.idle_proof.session_id = fixture_session.clone();
         let evidence = capture_settled_evidence(&req).await.unwrap();
         mock.stop();
-        assert_eq!(evidence.before_count, 3);
+        assert_eq!(evidence.before_count, 6);
+        assert_eq!(evidence.before_digest, digest);
         assert_eq!(evidence.through_count, 9);
+        assert_eq!(evidence.suffix_count, 2);
         assert_eq!(
             evidence.anchor_message_id,
-            "msg_01900000221070008000000000000002"
+            "msg_01900000221070008000000000000003"
         );
     }
 
