@@ -173,6 +173,41 @@ fn session_limit_facts_of_the_supervisor_carry_the_account_of_the_spec() {
 }
 
 #[test]
+fn pi_limit_account_matches_config_for_pi_and_kimi_and_legacy_spec_defaults_to_owner() {
+    let config = load("[pi]\naccount = \"b-pi\"\n").unwrap();
+    assert_eq!(config.account_for_provider("pi"), "b-pi");
+    assert_eq!(config.account_for_provider("kimi"), "b-pi");
+    let timers = config::SupervisorTimers::default();
+    let spec_text = |pi: Option<config::PiConfig>| {
+        supervisor_spec_toml(&SupervisorSpecParams {
+            data_dir: Path::new("/tmp/data"),
+            execution_id: Uuid::nil(),
+            generation: 1,
+            conversation_id: Uuid::nil(),
+            agent_nice: 10,
+            timers: &timers,
+            runtime_dir: None,
+            claude_code: None,
+            codex: None,
+            opencode: None,
+            pi,
+            delegate_mcp_servers: &[],
+        })
+        .unwrap()
+    };
+    let spec: canterlot_worker::supervisor::SupervisorSpec =
+        toml::from_str(&spec_text(config.pi.clone())).unwrap();
+    assert_eq!(spec.limit_account("pi"), "b-pi");
+    assert_eq!(spec.limit_account("kimi"), "b-pi");
+    assert_eq!(spec.limit_account("claude"), "owner");
+    let legacy: canterlot_worker::supervisor::SupervisorSpec =
+        toml::from_str(&spec_text(None)).unwrap();
+    assert_eq!(legacy.limit_account("pi"), "owner");
+    assert_eq!(legacy.limit_account("kimi"), "owner");
+    assert_eq!(legacy.limit_account("codex"), "owner");
+}
+
+#[test]
 fn spec_for_the_supervisor_is_unchanged_for_owner_and_carries_other_accounts() {
     let timers = config::SupervisorTimers::default();
     let spec = |account: &str| {

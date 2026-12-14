@@ -88,6 +88,7 @@ impl SupervisorSpec {
             "claude" => self.claude_code.as_ref().map(|c| c.account.as_str()),
             "codex" => self.codex.as_ref().map(|c| c.account.as_str()),
             "opencode" => self.opencode.as_ref().map(|c| c.account.as_str()),
+            "pi" | "kimi" => self.pi.as_ref().map(|c| c.account.as_str()),
             _ => None,
         };
         account.unwrap_or(canterlot_proto::limits::OWNER_ACCOUNT)
