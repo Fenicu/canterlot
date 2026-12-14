@@ -979,6 +979,9 @@ pub struct OpenCodeAdapter {
     /// События конца хода, удержанные завершающей фазой до разрешения захвата:
     /// `RunFinished` первым, дальше фон, `AwaitingInput` и последующие.
     settled_finish: Option<Vec<AdapterEvent>>,
+    /// Сколько событий в начале очереди старше удержанных: они выходят наружу
+    /// обычным путём во время фазы, удержанные встанут ровно после них.
+    settled_older: usize,
     /// Жёсткий срок завершающей фазы; тест ужимает, продакшн — короткий срок выше.
     settled_finish_wait: Duration,
     /// Только тесты: явный двойник доверенного процесса владельца, когда живого
@@ -1067,6 +1070,7 @@ impl OpenCodeAdapter {
             settled_ready: None,
             settled_ready_bindings: None,
             settled_finish: None,
+            settled_older: 0,
             settled_finish_wait: settled::SETTLED_FINISH_WAIT,
             #[cfg(test)]
             settled_proc_double: None,
@@ -3154,9 +3158,10 @@ impl OpenCodeAdapter {
             }
             return std::future::pending().await;
         };
-        // Пока идёт сверка или удержанная фаза, поток ждёт: конец хода не должен
-        // обогнать потерянное, а новое не должно обогнать удержанное.
-        let reading = self.resync.is_none() && self.settled_finish.is_none();
+        // Пока идёт сверка, поток ждёт: конец хода не должен обогнать потерянное.
+        // Удержанная фаза поток не прячет: входящий прогон или разрыв снимают
+        // доказательство flush-first в своих обработчиках, а не ждут срока.
+        let reading = self.resync.is_none();
         let item = async {
             match stream {
                 Some(stream) if reading => stream.items.recv().await,
@@ -3193,10 +3198,8 @@ impl OpenCodeAdapter {
                 self.on_settled_capture_done(settled)
             }
             item = item => self.on_stream(item),
-            refreshed = mcp_refresh_done(mcp_refresh), if self.settled_finish.is_none() => {
-                self.on_mcp_refreshed(refreshed)
-            }
-            event = broker.next(), if self.settled_finish.is_none() => self.on_broker(event),
+            refreshed = mcp_refresh_done(mcp_refresh) => self.on_mcp_refreshed(refreshed),
+            event = broker.next() => self.on_broker(event),
             found = lookup_done(lookup) => self.on_lookup(found),
             found = steers_done(steer_lookups) => self.on_steer_lookup(found),
             list = shells_done(shells) => self.on_shells(list),
@@ -3498,11 +3501,13 @@ impl Adapter for OpenCodeAdapter {
 
     async fn next_event(&mut self) -> AdapterEvent {
         loop {
-            // Удержанная фаза: очередь не отдаётся наружу, пока её события не
-            // встанут первыми. Новое, уже лежащее в очереди, ждёт ниже них.
-            if self.settled_finish.is_none()
-                && let Some(event) = self.events.pop_front()
-            {
+            // Удержанная фаза: наружу выходят только события старше отметки
+            // конца хода; удержанное и всё новое — после разрешения фазы.
+            let older_open = self.settled_finish.is_none() || self.settled_older > 0;
+            if older_open && let Some(event) = self.events.pop_front() {
+                if self.settled_finish.is_some() {
+                    self.settled_older -= 1;
+                }
                 return event;
             }
             self.pump_once().await;

@@ -328,15 +328,19 @@ impl super::OpenCodeAdapter {
         self.settled_ready_bindings = None;
         self.settled_task = None;
         self.flush_settled_finish();
+        self.settled_older = 0;
     }
 
-    /// Отдать удержанные события конца хода раньше всего, что успело лечь в
-    /// очередь во время фазы: порядок сохранён, новое не обгоняет `RunFinished`.
+    /// Вставить удержанные события ровно на границу «старые — новые»: события
+    /// до отметки конца хода уже могли выйти, оставшиеся стоят первыми, затем
+    /// удержанный конец хода, затем всё новое, что легло во время фазы.
     pub(super) fn flush_settled_finish(&mut self) {
         if let Some(held) = self.settled_finish.take() {
-            let queued: std::collections::VecDeque<_> = std::mem::take(&mut self.events);
+            let older = self.settled_older.min(self.events.len());
+            let mut newer: std::collections::VecDeque<_> = self.events.drain(older..).collect();
+            self.settled_older = 0;
             self.events.extend(held);
-            self.events.extend(queued);
+            self.events.append(&mut newer);
         }
     }
 
@@ -532,6 +536,7 @@ impl super::OpenCodeAdapter {
         };
         self.settled_task = Some(task);
         let held: Vec<_> = self.events.drain(mark.min(self.events.len())..).collect();
+        self.settled_older = self.events.len();
         self.settled_finish = Some(held);
     }
 
@@ -1726,13 +1731,12 @@ mod tests {
     #[tokio::test]
     async fn live_owner_process_must_match_procfs() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = std::env::temp_dir().join(format!("oc259-live-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("fake-server");
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-server");
         std::fs::write(&script, "#!/bin/sh\nexec tail -f /dev/null\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let group = TreeContainment::new().unwrap();
-        let proc = super::super::process::ServerProcess::spawn(&script, &dir, &[], &group)
+        let proc = super::super::process::ServerProcess::spawn(&script, dir.path(), &[], &group)
             .await
             .unwrap();
         let (pid, ticks) = (proc.pid, proc.start_ticks);
@@ -1765,7 +1769,120 @@ mod tests {
         );
         drop(adapter.proc.take());
         let _ = group.terminate(Duration::from_secs(1)).await;
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(dir);
+        mock.stop();
+    }
+
+    /// Порядок через настоящий `next_event`: маркер до отметки конца хода,
+    /// затем единственный `RunFinished` (доказательство берётся в этот момент),
+    /// `AwaitingInput` и маркер, легший в очередь во время фазы.
+    async fn drain_marked(
+        adapter: &mut super::super::OpenCodeAdapter,
+    ) -> (Vec<&'static str>, Option<SettledEvidence>, usize) {
+        let mut labels = Vec::new();
+        let mut taken = None;
+        let mut finishes = 0usize;
+        for _ in 0..16 {
+            let event = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+                .await
+                .expect("marked event");
+            let label = match event {
+                AdapterEvent::Diagnostic { kind, .. } => kind,
+                AdapterEvent::Phase {
+                    phase: crate::adapter::Phase::AwaitingInput,
+                    ..
+                } => "awaiting",
+                AdapterEvent::RunFinished { .. } => {
+                    finishes += 1;
+                    taken = adapter.take_settled_evidence();
+                    "finished"
+                }
+                _ => "other",
+            };
+            labels.push(label);
+            if label == "newer_marker" {
+                break;
+            }
+        }
+        (labels, taken, finishes)
+    }
+
+    fn assert_marked_order(labels: &[&'static str]) {
+        let position = |want: &str| {
+            labels
+                .iter()
+                .position(|label| *label == want)
+                .unwrap_or_else(|| panic!("{want} missing in {labels:?}"))
+        };
+        assert!(
+            position("earlier_marker") < position("finished")
+                && position("finished") < position("awaiting")
+                && position("awaiting") < position("newer_marker"),
+            "order violated: {labels:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn earlier_and_newer_events_keep_order_around_held_finish() {
+        // Успех: доказательство ровно на `RunFinished`, порядок полный.
+        let (mock, mut adapter) = bench(true).await;
+        let command = Uuid::from_u128(0x2590_0000_0000_0000_0000_0000_0000_00b0);
+        assert!(matches!(
+            transmit(&mut adapter, &tx(command, SECRET)).await,
+            TransmitOutcome::Accepted(_)
+        ));
+        adapter.diagnostic("earlier_marker", false);
+        adapter.on_run_ended(RunOutcome::Succeeded);
+        adapter.diagnostic("newer_marker", false);
+        let (labels, taken, finishes) = drain_marked(&mut adapter).await;
+        assert_marked_order(&labels);
+        assert_eq!(finishes, 1);
+        assert!(taken.is_some(), "evidence at RunFinished: {labels:?}");
+        assert!(adapter.take_settled_evidence().is_none(), "one-shot only");
+        mock.stop();
+
+        // Отказ захвата: тот же порядок, доказательства нет.
+        let (mock, mut adapter) = bench(true).await;
+        let command = Uuid::from_u128(0x2590_0000_0000_0000_0000_0000_0000_00b1);
+        assert!(matches!(
+            transmit(&mut adapter, &tx(command, SECRET)).await,
+            TransmitOutcome::Accepted(_)
+        ));
+        adapter.diagnostic("earlier_marker", false);
+        mock.state.lock().unwrap().fail_info = true;
+        adapter.on_run_ended(RunOutcome::Succeeded);
+        adapter.diagnostic("newer_marker", false);
+        let (labels, taken, finishes) = drain_marked(&mut adapter).await;
+        assert_marked_order(&labels);
+        assert_eq!(finishes, 1);
+        assert!(
+            taken.is_none(),
+            "failed capture gives no evidence: {labels:?}"
+        );
+        mock.stop();
+
+        // Отмена фазой прерывания: тот же порядок, доказательства нет.
+        let (mock, mut adapter) = bench(true).await;
+        let command = Uuid::from_u128(0x2590_0000_0000_0000_0000_0000_0000_00b2);
+        assert!(matches!(
+            transmit(&mut adapter, &tx(command, SECRET)).await,
+            TransmitOutcome::Accepted(_)
+        ));
+        adapter.diagnostic("earlier_marker", false);
+        mock.state.lock().unwrap().hang_message = true;
+        adapter.on_run_ended(RunOutcome::Succeeded);
+        adapter.diagnostic("newer_marker", false);
+        assert!(matches!(
+            adapter.interrupt().await,
+            crate::adapter::InterruptOutcome::Acknowledged
+        ));
+        let (labels, taken, finishes) = drain_marked(&mut adapter).await;
+        assert_marked_order(&labels);
+        assert_eq!(finishes, 1);
+        assert!(
+            taken.is_none(),
+            "cancelled capture gives no evidence: {labels:?}"
+        );
         mock.stop();
     }
 }
