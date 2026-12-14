@@ -19,6 +19,7 @@
 	import { setDilSession } from '#lib/timeline/dilContext.js';
 	import { DilSession } from '#lib/timeline/dilSession.svelte.js';
 	import ChatHeader from './ChatHeader.svelte';
+	import { projectSkillsEligible } from './projectSkills.js';
 	import PauseCards from './PauseCards.svelte';
 	import MobileChatDock from './MobileChatDock.svelte';
 	import SpawnQueueStrip from './SpawnQueueStrip.svelte';
@@ -338,15 +339,18 @@
 	);
 	// Пункт навыков — только у основного живого чата Codex или Pi: не боковой, не делегат
 	// (`spawn_depth`/`parent_id`), не только-чтение, исполнение именно работает.
-	// Занятость хода пункт не прячет: занятость покажет уже лист.
+	// Занятость хода пункт не прячет: занятость покажет уже лист. Выпускной
+	// рубильник выключен, поэтому ни телефона, ни компьютера пункт не касается.
 	const skillsEligible = $derived(
-		(sessionHarnessId === 'codex' || sessionHarnessId === 'pi') &&
-			!sideIsParent &&
-			!systemChat &&
-			Number((chat.detail as { spawn_depth?: number } | null)?.spawn_depth ?? 0) === 0 &&
-			!((chat.detail as { parent_id?: string | null } | null)?.parent_id) &&
-			sessionPermissionMode !== 'read_only' &&
-			(chat.execution as { state?: string } | null)?.state === 'running'
+		projectSkillsEligible({
+			harness: sessionHarnessId,
+			sideOf: sideIsParent,
+			systemChat,
+			spawnDepth: Number((chat.detail as { spawn_depth?: number } | null)?.spawn_depth ?? 0),
+			parentId: (chat.detail as { parent_id?: string | null } | null)?.parent_id,
+			permissionMode: sessionPermissionMode,
+			executionState: (chat.execution as { state?: string } | null)?.state
+		})
 	);
 	let showAccept = $state(false);
 	let acceptError = $state<string | null>(null);

@@ -1,5 +1,6 @@
 import { projectSkills } from '#lib/api/client.js';
 import type { components } from '#lib/api/generated/openapi.js';
+import { PROJECT_SKILLS_CATALOG_ENABLED } from '#lib/release.js';
 
 export type ProjectSkillsState =
 	| { kind: 'loading' }
@@ -39,6 +40,37 @@ export interface ProjectSkillsFingerprintSource {
 	runSlot: string;
 	sideOf: string;
 	spawnDepth: string;
+}
+
+export interface ProjectSkillsEligibility {
+	harness: string;
+	sideOf: boolean;
+	systemChat: boolean;
+	spawnDepth: number;
+	parentId: string | null | undefined;
+	permissionMode: string;
+	executionState: string | undefined;
+}
+
+/**
+ * Пункт меню существует только у основного живого чата Codex или Pi и только
+ * когда выпускной рубильник открыт. Второй аргумент — тестовый шов: выпускная
+ * сборка всегда берёт значение рубильника и включить его снаружи нельзя.
+ */
+export function projectSkillsEligible(
+	source: ProjectSkillsEligibility,
+	released = PROJECT_SKILLS_CATALOG_ENABLED
+): boolean {
+	return (
+		released &&
+		(source.harness === 'codex' || source.harness === 'pi') &&
+		!source.sideOf &&
+		!source.systemChat &&
+		source.spawnDepth === 0 &&
+		!source.parentId &&
+		source.permissionMode !== 'read_only' &&
+		source.executionState === 'running'
+	);
 }
 
 const encoder = new TextEncoder();

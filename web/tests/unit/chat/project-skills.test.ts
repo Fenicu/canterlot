@@ -3,8 +3,10 @@ import { flushSync, mount, tick, unmount } from 'svelte';
 import ProjectSkillsSheet from '#lib/screens/chat/ProjectSkillsSheet.svelte';
 import {
 	fetchProjectSkills,
+	projectSkillsEligible,
 	projectSkillsFingerprint,
 	projectSkillsState,
+	type ProjectSkillsEligibility,
 	type ProjectSkillsFingerprintSource
 } from '#lib/screens/chat/projectSkills.js';
 import { reactiveSkillsChat } from './support/reactiveSkillsChat.svelte.js';
@@ -55,6 +57,42 @@ async function settle() {
 afterEach(() => {
 	document.body.textContent = '';
 	vi.clearAllMocks();
+});
+
+describe('projectSkills eligibility', () => {
+	const live: ProjectSkillsEligibility = {
+		harness: 'codex',
+		sideOf: false,
+		systemChat: false,
+		spawnDepth: 0,
+		parentId: null,
+		permissionMode: 'owner',
+		executionState: 'running'
+	};
+
+	it('released build hides the entry even for a live main Codex chat', () => {
+		expect(projectSkillsEligible(live)).toBe(false);
+		expect(projectSkillsEligible({ ...live, harness: 'pi' })).toBe(false);
+	});
+
+	it('only a live main Codex or Pi chat is eligible when the seam opens it', () => {
+		expect(projectSkillsEligible(live, true)).toBe(true);
+		expect(projectSkillsEligible({ ...live, harness: 'pi' }, true)).toBe(true);
+		const hidden: ProjectSkillsEligibility[] = [
+			{ ...live, harness: 'claude' },
+			{ ...live, harness: 'opencode' },
+			{ ...live, sideOf: true },
+			{ ...live, systemChat: true },
+			{ ...live, spawnDepth: 1 },
+			{ ...live, parentId: 'parent' },
+			{ ...live, permissionMode: 'read_only' },
+			{ ...live, executionState: 'stopped' },
+			{ ...live, executionState: undefined }
+		];
+		for (const source of hidden) {
+			expect(projectSkillsEligible(source, true)).toBe(false);
+		}
+	});
 });
 
 describe('projectSkills state mapping', () => {
