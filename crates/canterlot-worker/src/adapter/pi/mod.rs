@@ -170,8 +170,6 @@ struct SettledRuntime {
     socket_dir_owned: bool,
     /// Доверенный корень сессий из данных запуска адаптера, а не из ответа Pi.
     creator_root: PathBuf,
-    /// Ожидаемый исходный файл при продолжении из данных запуска адаптера.
-    expected_file: Option<PathBuf>,
     execution_id: Uuid,
     generation: u64,
     process_epoch: Uuid,
@@ -341,6 +339,10 @@ impl PiAdapter {
     /// Включить частное доказательство устоявшейся границы для следующих
     /// запусков: точная версия 1.10.0, только гейты canterlot, свидетель в
     /// гейте и подтверждение по приватному сокету. Обычный запуск не меняется.
+    /// В обычной сборке этого включения не существует: только тесты и
+    /// синтетический профиль (`synthetic-adapter`), как у прочих отладочных
+    /// включений адаптеров.
+    #[cfg(any(test, feature = "synthetic-adapter"))]
     pub fn with_settled_source(mut self) -> Self {
         self.settled_opt_in = true;
         self
@@ -1183,10 +1185,11 @@ impl PiAdapter {
         self.gate = self.gate.next_process(nonce.clone(), self.mode, generation);
         let root = sessions::session_root(&self.data_root(), &spec.execution_id.to_string());
         fs::create_dir_all(&root).map_err(|_| AdapterError::StartFailed("session_root_failed"))?;
-        // Доверенный корень и ожидаемый файл берутся только из данных запуска
-        // адаптера: путь из ответа Pi селектором не становится. Продолжение
-        // требует канонического родителя ожидаемого файла; свежий запуск и
-        // форк получают корень `--session-dir` этого запуска.
+        // Доверенный корень берётся только из данных запуска адаптера и
+        // только у свежего создания: путь из ответа Pi селектором не
+        // становится, а заголовок произвольного валидного файла корнем
+        // создателя не является. Продолжение и форк доказательство не
+        // получают вовсе (обычный запуск при этом не меняется).
         // В обычном запуске лишних файловых операций нет: всё ниже — только
         // для частного режима свидетеля.
         let root_canonical = if self.settled_opt_in {
@@ -1194,32 +1197,12 @@ impl PiAdapter {
         } else {
             None
         };
-        let (creator_root, expected_file, creator_root_ok) = if !self.settled_opt_in {
-            (PathBuf::new(), None, false)
+        let settled_root = if self.settled_opt_in {
+            settled::settled_creator_root(spec, root_canonical.clone())
         } else {
-            match (&spec.native_conversation_id, &spec.fork) {
-                (Some(native), _) if check_resume(Path::new(native)).is_ok() => {
-                    let native_path = PathBuf::from(native);
-                    match native_path.parent().map(Path::to_path_buf) {
-                        Some(parent) => {
-                            let canonical = fs::canonicalize(&parent).ok();
-                            let ok = canonical.as_deref() == Some(parent.as_path());
-                            (
-                                canonical.unwrap_or_else(|| parent.clone()),
-                                Some(native_path),
-                                ok,
-                            )
-                        }
-                        None => (PathBuf::new(), Some(native_path), false),
-                    }
-                }
-                _ => (
-                    root_canonical.clone().unwrap_or_else(|| root.clone()),
-                    None,
-                    root_canonical.is_some(),
-                ),
-            }
+            None
         };
+        let creator_root = settled_root.clone().unwrap_or_default();
         let assets = self
             .assets
             .clone()
@@ -1350,7 +1333,6 @@ impl PiAdapter {
                 socket_dir: socket_dir.clone(),
                 socket_dir_owned: true,
                 creator_root: creator_root.clone(),
-                expected_file: expected_file.clone(),
                 execution_id: spec.execution_id,
                 generation: spec.generation,
                 process_epoch: Uuid::now_v7(),
@@ -1362,7 +1344,7 @@ impl PiAdapter {
                 start_witness: None,
                 last_seq: 0,
                 confirm_seq: 0,
-                poisoned: settled_cwd.is_none() || !creator_root_ok || start_ticks == 0,
+                poisoned: settled_cwd.is_none() || settled_root.is_none() || start_ticks == 0,
             });
         }
         // Пока ждём ответ RPC, чужой диалог надо погасить: иначе Pi не ответит
@@ -1864,7 +1846,10 @@ impl PiAdapter {
             return None;
         }
         let runtime = self.settled_runtime.as_ref()?;
-        if runtime.poisoned || runtime.version != settled::SETTLED_VERSION || runtime.cwd.is_empty()
+        if runtime.poisoned
+            || !runtime.fresh_spawn
+            || runtime.version != settled::SETTLED_VERSION
+            || runtime.cwd.is_empty()
         {
             return None;
         }
@@ -1894,16 +1879,11 @@ impl PiAdapter {
         let pinned_text = self.translator.as_ref()?.session().to_owned();
         let pinned_path = PathBuf::from(&pinned_text);
         let session_id = session_id_from_path(&pinned_path)?;
-        // Корень доверия — из данных запуска адаптера: ответ Pi обязан лечь
-        // прямым ребёнком именно туда, а при продолжении — дословно в
-        // ожидаемый файл запуска. Иначе кандидат не готовится вовсе.
+        // Корень доверия — из данных запуска адаптера (только свежее создание):
+        // ответ Pi обязан лечь прямым ребёнком именно туда, иначе кандидат
+        // не готовится вовсе.
         let root = runtime.creator_root.clone();
         if pinned_path.parent() != Some(root.as_path()) {
-            return None;
-        }
-        if let Some(expected) = runtime.expected_file.as_ref()
-            && &pinned_path != expected
-        {
             return None;
         }
         // Стартовый свидетель обязан называть тот же процесс, файл, сессию и
@@ -4562,15 +4542,15 @@ mod tests {
         let mut translator = Translator::new(&pinned_text, Uuid::now_v7(), "mock/m");
         translator.begin_run(command);
         adapter.translator = Some(translator);
+        // Фикстура всегда моделирует свежее создание: `fresh` здесь лишь
+        // «файла ещё нет» (первый ход) против «первый ход уже был в этом же
+        // процессе» (второй обычный ввод, файл уже на месте).
+        adapter.settled_inputs_sent = !fresh;
         adapter.spec = Some(StartSpec {
             execution_id: Uuid::parse_str("00000000-0000-0000-0000-0000000000e1").unwrap(),
             generation: 1,
             workdir: project,
-            native_conversation_id: if fresh {
-                None
-            } else {
-                Some(pinned_text.clone())
-            },
+            native_conversation_id: None,
             profile: "pi".into(),
             model: "mock/m".into(),
             effort: "low".into(),
@@ -4587,7 +4567,7 @@ mod tests {
             disable_claude_auto_memory: false,
             fork: None,
         });
-        let start_count = if fresh { 2 } else { 5 };
+        let start_count = 2;
         let start_text = json!({
             "v": 1, "kind": "start", "seq": 1, "nonce": SETTLED_TEST_NONCE, "pid": 4242,
             "sessionId": SETTLED_TEST_SID, "sessionFile": pinned_text, "cwd": cwd,
@@ -4597,7 +4577,6 @@ mod tests {
         })
         .to_string();
         let creator_root = pinned.parent().expect("pinned parent").to_path_buf();
-        let expected_file = if fresh { None } else { Some(pinned.clone()) };
         // Тестовая инъекция идентичности: только в cfg(test), только здесь.
         adapter.settled_synthetic_identity = true;
         adapter.settled_runtime = Some(SettledRuntime {
@@ -4606,7 +4585,6 @@ mod tests {
             socket_dir: dir.path().to_path_buf(),
             socket_dir_owned: false,
             creator_root,
-            expected_file,
             execution_id: Uuid::parse_str("00000000-0000-0000-0000-0000000000e1").unwrap(),
             generation: 1,
             process_epoch: Uuid::parse_str("00000000-0000-0000-0000-0000000000e2").unwrap(),
@@ -4614,7 +4592,7 @@ mod tests {
             start_ticks: 9,
             version: settled::SETTLED_VERSION,
             cwd,
-            fresh_spawn: fresh,
+            fresh_spawn: true,
             start_witness: settled::parse_witness(&start_text),
             last_seq: 1,
             confirm_seq: 0,
@@ -4809,6 +4787,25 @@ mod tests {
                 "evidence is taken exactly once"
             );
         }
+    }
+
+    #[test]
+    fn settled_non_fresh_runtime_never_prepares_a_candidate() {
+        // Решение запуска (`settled::settled_creator_root`) этот случай
+        // отклоняет до рантайма; здесь — вторая линия обороны на случай
+        // собранного вручную состояния.
+        let mut fx = settled_fx(false, true, "beta");
+        fx.adapter
+            .settled_runtime
+            .as_mut()
+            .expect("runtime")
+            .fresh_spawn = false;
+        let input = settled_input(fx.command, "beta");
+        let body = input::prompt_frame(&input, true).unwrap();
+        assert!(
+            fx.adapter.prepare_settled_pending(&input, &body).is_none(),
+            "non-fresh launches are ineligible even with a bound runtime"
+        );
     }
 
     #[test]

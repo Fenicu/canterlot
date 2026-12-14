@@ -13,6 +13,22 @@ use uuid::Uuid;
 
 use super::sessions::capture::SettledFileEvidence;
 use super::sessions::checkpoint::{MAX_CHECKPOINT_BYTES, UserInputFingerprint};
+use crate::adapter::StartSpec;
+
+/// Корень доверия допустим только у свежего создания в корневом каталоге
+/// этого запуска. Продолжение и форк отклоняются без проверки файла:
+/// авторитетного прежнего корня создателя в данных запуска нет, а путь из
+/// ответа Pi или заголовка файла им не является — даже если файл выглядит
+/// полностью валидным. Обычный запуск доказательства не касается.
+pub(crate) fn settled_creator_root(
+    spec: &StartSpec,
+    canonical_root: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if spec.native_conversation_id.is_some() || spec.fork.is_some() {
+        return None;
+    }
+    canonical_root
+}
 
 /// Статус-ключ свидетеля в кадрах `extension_ui_request`.
 pub const SETTLED_STATUS_KEY: &str = "canterlot-settled";
@@ -858,6 +874,98 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    fn spec_with(
+        native: Option<String>,
+        fork: Option<crate::adapter::ForkSpec>,
+    ) -> crate::adapter::StartSpec {
+        crate::adapter::StartSpec {
+            execution_id: Uuid::parse_str("00000000-0000-0000-0000-0000000000e1").unwrap(),
+            generation: 1,
+            workdir: std::path::PathBuf::from("/srv/pi-test/project"),
+            native_conversation_id: native,
+            profile: "pi".into(),
+            model: "mock/m".into(),
+            effort: "low".into(),
+            permission_mode: "owner".into(),
+            instructions: crate::adapter::InstructionSpec {
+                mode: crate::adapter::InstructionMode::Clean,
+                text: String::new(),
+                preset_id: None,
+                revision: 0,
+                title: String::new(),
+            },
+            isolate_mcp: false,
+            prompt_suggestions: false,
+            disable_claude_auto_memory: false,
+            fork,
+        }
+    }
+
+    #[test]
+    fn creator_root_is_fresh_creation_only() {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let creator = root.join("creator");
+        fs::create_dir_all(&creator).unwrap();
+        let canonical_creator = fs::canonicalize(&creator).unwrap();
+        // Валидно выглядящий внешний файл сессии в каноническом каталоге
+        // всё равно не даёт корня создателя: авторитетного прежнего запуска
+        // в данных нет, и решение об этом принимает сама функция выбора.
+        let external = root.join(format!("outside_{SID}.jsonl"));
+        fs::write(
+            &external,
+            format!("{}\n", json!({"type": "session", "version": 3, "id": SID, "timestamp": "2026-12-02T05:47:05.674Z", "cwd": "/srv/pi-test/project"})),
+        )
+        .unwrap();
+        let external_text = external.to_string_lossy().to_string();
+        assert_eq!(
+            settled_creator_root(
+                &spec_with(Some(external_text.clone()), None),
+                Some(canonical_creator.clone()),
+            ),
+            None,
+            "external resumed session is declined even when canonical and valid-looking"
+        );
+        // Запасной форк после неудачного продолжения — тоже не свежее создание.
+        assert_eq!(
+            settled_creator_root(
+                &spec_with(
+                    Some(external_text.clone()),
+                    Some(crate::adapter::ForkSpec {
+                        parent_native_id: external_text,
+                        side_mcp: false,
+                        cut: None,
+                    }),
+                ),
+                Some(canonical_creator.clone()),
+            ),
+            None,
+            "fork fallback after failed resume is declined"
+        );
+        // Чистый форк без продолжения — также отказ.
+        assert_eq!(
+            settled_creator_root(
+                &spec_with(
+                    None,
+                    Some(crate::adapter::ForkSpec {
+                        parent_native_id: "/srv/parent.jsonl".into(),
+                        side_mcp: true,
+                        cut: None,
+                    }),
+                ),
+                Some(canonical_creator.clone()),
+            ),
+            None,
+            "plain fork is declined"
+        );
+        // Свежее создание в каноническом корне запуска — единственный путь.
+        assert_eq!(
+            settled_creator_root(&spec_with(None, None), Some(canonical_creator.clone())),
+            Some(canonical_creator),
+        );
+        assert_eq!(settled_creator_root(&spec_with(None, None), None), None);
     }
 
     #[test]
