@@ -86,7 +86,8 @@ mod tests {
         )
         .await
         .unwrap();
-        (seed, seed.conversation_id)
+        let conversation_id = seed.conversation_id;
+        (seed, conversation_id)
     }
 
     #[tokio::test]

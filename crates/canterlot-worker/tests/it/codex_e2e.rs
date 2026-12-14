@@ -1483,9 +1483,9 @@ async fn codex_multiple_choice_denies_and_never_registers_a_copied_thread() {
         TransmitOutcome::Accepted(_) => {}
         other => panic!("delivery: {other:?}"),
     }
-    let (_events) = fake.finish(id).await;
+    let events = fake.finish(id).await;
     assert!(
-        !_events
+        !events
             .iter()
             .any(|event| matches!(event, AdapterEvent::RequestOpened { .. }))
     );
