@@ -1852,6 +1852,12 @@ impl PiAdapter {
         proc.channel().write_raw(&Value::Object(fields))
     }
 
+    /// Срок конца хода от текущего момента: единственный источник этого
+    /// момента для окна конца хода.
+    fn finishing_deadline(&self) -> Instant {
+        Instant::now() + self.deadline
+    }
+
     /// Начать конец хода: запросить статистику и запомнить, что `RunFinished`
     /// ещё не отдан. Ответ придёт кадром в `next_event`; срок обрывает ожидание.
     fn begin_finishing(
@@ -1878,7 +1884,7 @@ impl PiAdapter {
             end,
             error_category,
             stats_id: stats_id.clone(),
-            deadline: Instant::now() + self.deadline,
+            deadline: self.finishing_deadline(),
             stats_result: None,
             settled,
             settled_closed,
@@ -4332,7 +4338,7 @@ mod tests {
             end: RunEnd::Completed,
             error_category: None,
             stats_id: "canterlot_stats_0".to_owned(),
-            deadline: Instant::now() + Duration::from_secs(5),
+            deadline: fx.adapter.finishing_deadline(),
             stats_result: None,
             settled,
             settled_closed: closed,
