@@ -89,8 +89,10 @@ export class ComposerModel {
   errorMessage = $state<string | null>(null);
   /** Нажатие в работе: повторное во время проверки сети не создаёт второе сообщение. */
   sending = $state(false);
-  /** Номер применённого чужого черновика: по нему экран ставит курсор в конец. */
+  /** Номер изменения применённого чужого черновика: по нему экран ставит курсор в конец. */
   draftApplied = $state(0);
+  /** Номер изменения состояния синхронизации: реактивно будит проверки готовности поля. */
+  draftEpoch = $state(0);
   #draft: DraftSync | null = null;
   #attachmentsInFlight = 0;
   #draftAttachmentIds: string[] = [];
@@ -157,6 +159,7 @@ export class ComposerModel {
   async startDraft(server: DraftRecord | null): Promise<void> {
     if (!this.#draft) return;
     const attachments = await this.#draft.start(server);
+    this.draftEpoch += 1;
     if (attachments.length > 0) {
       this.deps.uploads.restore(this.deps.conversationId, attachments);
       this.deps.drafts.set(this.deps.conversationId, { attachments: [] });
@@ -165,6 +168,7 @@ export class ComposerModel {
 
   typed(): void {
     this.dilGeneration += 1;
+    this.draftEpoch += 1;
     this.#draft?.typed();
   }
 
@@ -205,19 +209,54 @@ export class ComposerModel {
 
   remoteDraft(record: DraftRecord | null): void {
     this.#draft?.remote(record);
+    this.draftEpoch += 1;
   }
 
   /** Снимок: пустой черновик очищает поле, если владелец ничего не набрал после синхронизации. */
   snapshotDraft(record: DraftRecord | null): void {
     this.#draft?.snapshot(record);
+    this.draftEpoch += 1;
   }
 
   flushDraft(): Promise<void> {
-    return this.#draft?.flush() ?? Promise.resolve();
+    const flushing = this.#draft?.flush() ?? Promise.resolve();
+    return flushing.finally(() => {
+      this.draftEpoch += 1;
+    });
+  }
+
+  /** Ревизия общего черновика, на которой стоит поле; `null`, пока гидратация не закончена. */
+  get draftRevision(): number | null {
+    void this.draftEpoch;
+    return this.#draft?.hydrated ? this.#draft.revision : null;
+  }
+
+  /** Поле синхронизировано и не ждёт чужой правки или собственной записи. */
+  get draftIdle(): boolean {
+    void this.draftEpoch;
+    return (
+      !!this.#draft &&
+      this.#draft.hydrated &&
+      !this.#draft.hasPendingRemote &&
+      !this.#draft.saving &&
+      !this.#draft.dirty
+    );
+  }
+
+  /**
+   * Подстановка подсказки вернулась с хаба: обновляет базу черновика и только
+   * при неизменённом поле ставит саму фразу, не затирая новых правок владельца.
+   */
+  adoptInserted(text: string, revision: number, applied: boolean): void {
+    this.#draft?.adoptInserted(text, revision, applied);
+    this.draftEpoch += 1;
   }
 
   leaveDraft(): Promise<void> {
-    return this.#draft?.leave() ?? Promise.resolve();
+    const leaving = this.#draft?.leave() ?? Promise.resolve();
+    return leaving.finally(() => {
+      this.draftEpoch += 1;
+    });
   }
 
   /** Смена лотка: готовые вложения и удаление должны попасть в общий черновик. */

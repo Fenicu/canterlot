@@ -53,6 +53,17 @@ import type { components } from "#lib/api/generated/openapi.js";
 import { RoutineReportsModel, type RoutineReport } from "#lib/routines/reports.js";
 import { turnIsLive } from "#lib/composer/sendRules.js";
 import type { SessionJobs } from "#lib/screens/sessions/sessionJobs.js";
+import {
+  isInlineHarness,
+  safeInlineInsert,
+  sameSource,
+  terminalMarker,
+  validateInlineView,
+  type InlineProjection,
+  type InlineSuggestionInsert,
+  type InlineSuggestionSource,
+  type InlineSuggestionView,
+} from "#lib/composer/inlineSuggestion.js";
 
 export interface HistoryBlock {
   kind: "block";
@@ -238,7 +249,33 @@ export interface ChatApi {
   events(scope: string, after: string, limit: number): Promise<RangeResult>;
   /** Секретные запросы разговора: список всех состояний, новые первыми. */
   secretRequests?(id: string): Promise<SecretRequestView[]>;
+  /** Проверенная терминальная подсказка закрытого ответа и живая привязка к пустому полю. */
+  inlineSuggestion?(
+    id: string,
+    query: { block_id: string; revision: number },
+  ): Promise<InlineSuggestionView>;
   markRead(id: string, seq: string): Promise<void>;
+}
+
+export interface SuggestionConsentChange {
+  harness: string;
+  enabled: boolean;
+  revision: number;
+}
+
+export interface SuggestionConsentBus {
+  current(harness: string): { enabled: boolean; revision: number } | null;
+  onChange(fn: (change: SuggestionConsentChange) => void): () => void;
+}
+
+/** Одна живая привязка подстановки: показывается только у пустого синхронизированного поля. */
+export interface InlineLive {
+  token: number;
+  blockId: string;
+  blockRevision: number;
+  text: string;
+  insert: InlineSuggestionInsert;
+  source: InlineSuggestionSource;
 }
 
 type QueueSnapshot = components["schemas"]["SnapshotQueueView"];
@@ -468,6 +505,12 @@ export class ChatStore {
   draftSerial = $state(0);
   /** Подсказка следующего сообщения Claude Code; в черновик не попадает. */
   promptSuggestion = $state<string | null>(null);
+  /** Проверенные исторические фразы Pi, Codex и OpenCode по блоку: только текст, без исполнения. */
+  readonly inlineProjections = new SvelteMap<string, InlineProjection>();
+  /** Живая привязка к пустому полю для текущего успешного хода; `null` — предложения нет. */
+  inlineLive = $state<InlineLive | null>(null);
+  /** Блок, рядом с которым композер показывает живое предложение: историческая подпись тогда не дублируется. */
+  inlineOfferBlock = $state<string | null>(null);
   /** Текущая цель сессии; приходит живыми событиями области разговора. */
   goal = $state<components["schemas"]["GoalView"] | null>(null);
   /** Разговор откатили, а свежая сессия историю ещё не приняла: она перезапускается. */
@@ -631,6 +674,32 @@ export class ChatStore {
   #compactTimer: (() => void) | null = null;
   /** Курсор ленты в момент запроса: эпизод этого сжатия встанет после него. */
   #compactAfter: string | null = null;
+  /** Запрошенная проекция блока: ревизия и длина текста; повтор того же не шлётся. */
+  readonly #inlineAsked = new SvelteMap<string, string>();
+  /** Номер последнего запроса проекции на блок: поздний ответ не перетирает новый. */
+  #inlineTokens = new SvelteMap<string, number>();
+  /** Согласие по харнессу из области владельца: включённость и ревизия. */
+  #consent = new SvelteMap<string, { enabled: boolean; revision: number }>();
+  /** Поколение согласия: любой его ответ или событие отменяет более ранний ответ GET. */
+  #consentEpoch = new SvelteMap<string, number>();
+  #releaseConsent: (() => void) | null = null;
+  /** Ход, после которого хабу можно спросить живую привязку. */
+  #runFacts: {
+    key: string;
+    executionId: string | null;
+    generation: number | null;
+    inputId: string;
+    commandId: string;
+    committedAt: number;
+  } | null = null;
+  #liveToken = 0;
+  #liveCheckKey: string | null = null;
+  #liveRevoked = false;
+  #armed = false;
+  #inlineVisible = false;
+  /** Время сервера, с которого события считаются свежими: снимок и догон старых не в счёт. */
+  #connectedAt = 0;
+  #insertPending = false;
 
   constructor(
     readonly id: string,
@@ -642,6 +711,8 @@ export class ChatStore {
       blockIO: BlockIO;
       clock: Clock;
       probe: unknown;
+      /** События согласия владельца приходят в область списка, не разговора. */
+      suggestionConsent?: SuggestionConsentBus;
     },
   ) {
     this.#sync = new BlockSync(this.blocks, deps.blockIO, {
@@ -707,6 +778,11 @@ export class ChatStore {
     this.#stopRefused ??= this.deps.ops.onOrphanRefused((op) => {
       this.discardLocal(op.key);
     });
+    if (!this.#releaseConsent && this.deps.suggestionConsent) {
+      this.#releaseConsent = this.deps.suggestionConsent.onChange((change) =>
+        this.noteSuggestionConsent(change),
+      );
+    }
     if (this.#sub) return;
     this.#sub = this.deps.connection.subscribe(scopeOf(this.id), this.applier);
   }
@@ -719,12 +795,18 @@ export class ChatStore {
     this.#readWanted = null;
     for (const cancel of this.#noteTimers.values()) cancel();
     this.#noteTimers.clear();
+    this.dismissInlineLive();
+    this.#armed = false;
+    this.#runFacts = null;
+    this.#liveCheckKey = null;
   }
 
   dispose(): void {
     this.close();
     this.#stopRefused?.();
     this.#stopRefused = null;
+    this.#releaseConsent?.();
+    this.#releaseConsent = null;
     this.#settleCompactRequest();
     this.#sync.stop();
     this.blocks.clear();
@@ -753,11 +835,372 @@ export class ChatStore {
     this.continuation = null;
     this.spawnQueue = [];
     this.promptSuggestion = null;
+    this.inlineProjections.clear();
+    this.inlineLive = null;
+    this.inlineOfferBlock = null;
+    this.#inlineAsked.clear();
+    this.#inlineTokens.clear();
+    this.#consent.clear();
+    this.#consentEpoch.clear();
+    this.#runFacts = null;
+    this.#liveRevoked = false;
+    this.#armed = false;
+    this.#insertPending = false;
     this.settings = { effective: null, pending: null, rev: 0 };
     this.crunch = { enabled: false, resume_pending: false };
   }
 
-  /** Окно обрезало начало: блоки, на которые больше никто не ссылается, освобождаются. */
+  /** Сканирует ленту на закрытые главные ответы с точной меткой; повтор ревизии не запрашивается. */
+  scanInlineProjections(): void {
+    for (const block of this.blocks.values()) this.#projectBlock(block);
+  }
+
+  /**
+   * Согласие владельца на подсказки изменилось в другом месте или на этом
+   * устройстве. Живое предложение снимается сразу, историческая проекция остаётся,
+   * а более ранний ответ GET с прежней ревизией уже не оживит кнопку.
+   */
+  noteSuggestionConsent(change: SuggestionConsentChange): void {
+    if (!isInlineHarness(change.harness)) return;
+    if (
+      typeof change.revision !== "number" ||
+      !Number.isSafeInteger(change.revision) ||
+      change.revision < 0 ||
+      typeof change.enabled !== "boolean"
+    ) {
+      return;
+    }
+    const known = this.#consent.get(change.harness);
+    if (known && known.revision >= change.revision) return;
+    this.#consent.set(change.harness, {
+      enabled: change.enabled,
+      revision: change.revision,
+    });
+    this.#consentEpoch.set(change.harness, (this.#consentEpoch.get(change.harness) ?? 0) + 1);
+    const current = this.#inlineConversation();
+    if (current?.harness === change.harness) this.dismissInlineLive();
+  }
+
+  /** Экран чата виден и смонтирован: только тогда живое предложение имеет смысл. */
+  markInlineVisible(visible: boolean): void {
+    this.#inlineVisible = visible;
+    if (!visible) {
+      this.dismissInlineLive();
+      this.#armed = false;
+    }
+  }
+
+  /** Соединение снова живое: события раньше этого времени — догон, не свежий ход. */
+  markConnected(at = 0): void {
+    this.#connectedAt = Number.isFinite(at) && at > 0 ? at : 0;
+  }
+
+  markDisconnected(): void {
+    this.#connectedAt = Number.POSITIVE_INFINITY;
+    this.#armed = false;
+    this.#runFacts = null;
+    this.#liveCheckKey = null;
+    this.dismissInlineLive();
+  }
+
+  /** POST подстановки начался: эхо своего устройства не должно считаться чужой правкой. */
+  noteInsertStarted(): void {
+    this.#insertPending = true;
+  }
+
+  noteInsertFinished(): void {
+    this.#insertPending = false;
+  }
+
+  /** Убирает живое предложение и запрещает его оживлять в этом ходе. */
+  dismissInlineLive(): void {
+    this.#clearLive();
+    this.#liveRevoked = true;
+  }
+
+  /** Локальные условия живого предложения: те же, что проверяет хаб, без доверия одной метке. */
+  get inlineEligible(): boolean {
+    const detail = this.detail as
+      | (Record<string, unknown> & {
+          harness?: { id?: string };
+          side_of?: string | null;
+          parent_conversation_id?: string | null;
+          spawn_depth?: number;
+          trashed_at?: string | null;
+        })
+      | null;
+    if (!detail || detail.trashed_at) return false;
+    if (detail.side_of || detail.parent_conversation_id != null) return false;
+    if (Number(detail.spawn_depth ?? 0) > 0) return false;
+    if (!isInlineHarness(detail.harness?.id)) return false;
+    if (this.deleted || this.rewinding) return false;
+    if (this.activity?.state !== "idle") return false;
+    if (this.queue.run_slot !== "free" || this.#queuedCount() > 0) return false;
+    if (this.queue.pause_reasons.length > 0 || this.queue.hold_reasons.length > 0) return false;
+    if (this.goal || this.currentGoal) return false;
+    if (this.compacting || this.interrupt || this.continuation) return false;
+    if ([...this.requests.items.values()].some(isDocked)) return false;
+    if (
+      [...this.secretRequests.items.values()].some(
+        (item) => (item as { state?: unknown }).state === "open",
+      )
+    ) {
+      return false;
+    }
+    const execution = this.execution as { state?: string } | null;
+    if (execution?.state !== "running") return false;
+    const pending = this.settings.pending;
+    if (pending && typeof pending === "object" && Object.keys(pending).length > 0) return false;
+    return true;
+  }
+
+  #queuedCount(): number {
+    const value = (this.queue as { queued?: unknown }).queued;
+    return Array.isArray(value) ? value.length : typeof value === "number" ? value : 0;
+  }
+
+  #inlineConversation(): { harness: string } | null {
+    const detail = this.detail as
+      | (Record<string, unknown> & {
+          harness?: { id?: string };
+          side_of?: string | null;
+          parent_conversation_id?: string | null;
+          spawn_depth?: number;
+          trashed_at?: string | null;
+        })
+      | null;
+    if (!detail || detail.trashed_at) return null;
+    if (detail.side_of || detail.parent_conversation_id != null) return null;
+    if (Number(detail.spawn_depth ?? 0) > 0) return null;
+    const harness = detail.harness?.id;
+    return isInlineHarness(harness) ? { harness } : null;
+  }
+
+  /** Блок пригоден для выделения метки: закрытый верхний главный текст без дыр и отката. */
+  #inlineBlock(block: BlockModel): boolean {
+    return (
+      block.kind === "text" &&
+      block.state === "final" &&
+      block.mainAssistantText === true &&
+      block.parentId === null &&
+      block.agent === "main" &&
+      !block.provisional &&
+      !block.truncated &&
+      !block.sawGap &&
+      !block.revisionGap &&
+      block.rewoundBy === null &&
+      Number.isSafeInteger(block.rev) &&
+      block.rev >= 0 &&
+      terminalMarker(block.text) !== null
+    );
+  }
+
+  /** Просит историческую проекцию один раз на ревизию закрытого блока. */
+  #projectBlock(block: BlockModel): void {
+    if (!this.#inlineConversation() || !this.#inlineBlock(block)) return;
+    const api = this.deps.api.inlineSuggestion;
+    if (!api) return;
+    const asked = `${block.rev}:${block.text.length}`;
+    if (this.#inlineAsked.get(block.id) === asked) return;
+    this.#inlineAsked.set(block.id, asked);
+    const token = (this.#inlineTokens.get(block.id) ?? 0) + 1;
+    this.#inlineTokens.set(block.id, token);
+    const id = block.id;
+    const rev = block.rev;
+    void api.call(this.deps.api, this.id, { block_id: id, revision: rev }).then(
+      (view) => this.#takeProjection(id, rev, token, view),
+      () => {
+        // Неудача или сомнительный ответ оставляют буквальный текст; повтора на ту же ревизию нет.
+      },
+    );
+  }
+
+  #takeProjection(blockId: string, rev: number, token: number, view: InlineSuggestionView): void {
+    if (this.#inlineTokens.get(blockId) !== token) return;
+    const block = this.blocks.get(blockId);
+    if (!block || block.rev !== rev) return;
+    const projection = validateInlineView(block, view);
+    if (!projection) {
+      const known = this.inlineProjections.get(blockId);
+      if (known && known.rev === rev) this.inlineProjections.delete(blockId);
+      return;
+    }
+    const known = this.inlineProjections.get(blockId);
+    if (
+      known &&
+      known.rev === projection.rev &&
+      known.text === projection.text &&
+      known.display === projection.display
+    ) {
+      return;
+    }
+    this.inlineProjections.set(blockId, projection);
+  }
+
+  #freshForLive(at: number): boolean {
+    return Number.isFinite(at) && at >= this.#connectedAt;
+  }
+
+  #clearLive(): void {
+    this.#liveToken += 1;
+    this.inlineLive = null;
+    this.inlineOfferBlock = null;
+  }
+
+  #revokeLive(): void {
+    this.#clearLive();
+    this.#liveRevoked = true;
+  }
+
+  #armLive(blockStartedAt: number): void {
+    this.#clearLive();
+    this.#armed = true;
+    // Страница могла ждать блоки: RunFinished этого же хода уже пришёл и его факты нужны.
+    if (!this.#runFacts || blockStartedAt > this.#runFacts.committedAt) this.#runFacts = null;
+    this.#liveCheckKey = null;
+    this.#liveRevoked = false;
+    this.#insertPending = false;
+  }
+
+  #isMainTextStart(event: HubEvent): boolean {
+    if (event.kind !== "block_started") return false;
+    const payload = event.payload;
+    return (
+      payload.kind === "text" &&
+      payload.main_assistant_text === true &&
+      payload.parent_block_id === null &&
+      payload.agent === "main"
+    );
+  }
+
+  /** Последний подходящий закрытый блок именно этого ввода: остальные строки хода не считаются. */
+  #liveCandidate(commandId: string): BlockModel | null {
+    let best: BlockModel | null = null;
+    for (const block of this.blocks.values()) {
+      if (block.inputCommandId !== commandId || !this.#inlineBlock(block)) continue;
+      if (!best || cmpSeq(block.createdSeq, best.createdSeq) > 0) best = block;
+    }
+    return best;
+  }
+
+  /**
+   * Событийная финальная проверка: только после завершённого хода, простоя и
+   * свободной очереди, один раз на ход и блок. Не таймер и не повтор по кругу.
+   */
+  #maybeLiveCheck(): void {
+    if (!this.#inlineVisible || !this.#armed || this.#liveRevoked) return;
+    if (!this.inlineEligible) return;
+    const facts = this.#runFacts;
+    if (!facts || !this.#freshForLive(facts.committedAt)) return;
+    const conversation = this.#inlineConversation();
+    if (!conversation) return;
+    const local = this.#consent.get(conversation.harness) ?? this.deps.suggestionConsent?.current(conversation.harness) ?? null;
+    if (local && !local.enabled) return;
+    const block = this.#liveCandidate(facts.commandId);
+    if (!block) return;
+    const api = this.deps.api.inlineSuggestion;
+    if (!api) return;
+    const key = `${facts.key}:${block.id}:${block.rev}`;
+    if (this.#liveCheckKey === key) return;
+    this.#liveCheckKey = key;
+    const token = ++this.#liveToken;
+    const consentEpoch = this.#consentEpoch.get(conversation.harness) ?? 0;
+    void api.call(this.deps.api, this.id, { block_id: block.id, revision: block.rev }).then(
+      (view) => this.#takeLive(token, block.id, block.rev, facts.key, view, consentEpoch),
+      () => {
+        // Хаб не ответил: историческая проекция и буквальный текст остаются как есть.
+      },
+    );
+  }
+
+  #takeLive(
+    token: number,
+    blockId: string,
+    rev: number,
+    factsKey: string,
+    view: InlineSuggestionView,
+    consentEpoch: number,
+  ): void {
+    if (
+      token !== this.#liveToken ||
+      !this.#inlineVisible ||
+      !this.#armed ||
+      this.#liveRevoked ||
+      this.#runFacts?.key !== factsKey
+    ) {
+      return;
+    }
+    const conversation = this.#inlineConversation();
+    if (!conversation) return;
+    const block = this.blocks.get(blockId);
+    if (!block || block.rev !== rev) return;
+    const projection = validateInlineView(block, view);
+    if (!projection) return;
+    const known = this.inlineProjections.get(blockId);
+    if (!known || known.rev !== projection.rev || known.text !== projection.text) {
+      this.inlineProjections.set(blockId, projection);
+    }
+    const insert = safeInlineInsert(view.insert);
+    if (!insert) return;
+    const facts = this.#runFacts;
+    if (!facts) return;
+    const source = insert.source;
+    if (!sameSource(source, projection.source)) return;
+    if (
+      source.block_id !== blockId ||
+      source.block_revision !== rev ||
+      source.input_command_id !== facts.commandId ||
+      source.input_id !== facts.inputId ||
+      (facts.executionId !== null && source.execution_id !== facts.executionId) ||
+      (facts.generation !== null && source.execution_generation !== facts.generation)
+    ) {
+      return;
+    }
+    if ((this.#consentEpoch.get(conversation.harness) ?? 0) !== consentEpoch) return;
+    const local =
+      this.#consent.get(conversation.harness) ??
+      this.deps.suggestionConsent?.current(conversation.harness) ??
+      null;
+    if (local && (!local.enabled || local.revision !== source.consent_revision)) return;
+    this.inlineLive = {
+      token,
+      blockId,
+      blockRevision: rev,
+      text: projection.text,
+      insert,
+      source,
+    };
+  }
+
+  #noteRunFinished(event: HubEvent): void {
+    if (event.kind !== "run_finished") return;
+    const executionId = typeof event.execution_id === "string" ? event.execution_id : null;
+    const payload = event.payload;
+    const committedAt = Date.parse(event.committed_at);
+    // Факты хода запоминаются даже до block_started: страница могла держать блоки,
+    // а RunFinished приходит раньше их. Живое предложение всё равно ждёт block_started.
+    if (!this.#freshForLive(committedAt)) return;
+    const generation =
+      typeof (this.execution as { generation?: unknown } | null)?.generation === "number"
+        ? ((this.execution as { generation: number }).generation)
+        : null;
+    const facts = {
+      key: `${executionId ?? ""}:${payload.input_command_id}:${event.committed_at}`,
+      executionId,
+      generation,
+      inputId: payload.input_id,
+      commandId: payload.input_command_id,
+      committedAt,
+    };
+    const same = this.#runFacts?.key === facts.key;
+    this.#runFacts = facts;
+    if (!same) {
+      this.#liveCheckKey = null;
+      this.#liveRevoked = false;
+    }
+    this.#maybeLiveCheck();
+  }
+
   #pruneBlocks(): void {
     // Открытая лента субагента держит свои страницы вне окна разговора.
     if (this.#lanes.size > 0) return;
@@ -1290,11 +1733,13 @@ export class ChatStore {
           this.#attachMedia(event.payload);
         return;
       case "run_finished":
-        if (event.kind === "run_finished")
+        if (event.kind === "run_finished") {
           this.execution = {
             ...(this.execution ?? {}),
             last_run: event.payload,
           };
+          this.#noteRunFinished(event);
+        }
         return;
       case "run_cost_updated":
         if (event.kind === "run_cost_updated") {
@@ -1303,7 +1748,21 @@ export class ChatStore {
         }
         return;
       case "phase_changed":
-        if (event.kind === "phase_changed") this.phase = { ...event.payload };
+        if (event.kind === "phase_changed") {
+          this.phase = { ...event.payload };
+          const phase = (event.payload as { phase?: unknown }).phase;
+          if (
+            this.inlineLive &&
+            (phase === "generating" ||
+              phase === "running_tool" ||
+              phase === "context_maintenance" ||
+              phase === "awaiting_permission" ||
+              phase === "awaiting_answer")
+          ) {
+            this.dismissInlineLive();
+          }
+          this.#maybeLiveCheck();
+        }
         return;
       case "context_changed":
         if (event.kind === "context_changed") {
@@ -1341,6 +1800,7 @@ export class ChatStore {
         if (event.kind === "compaction_started") {
           // Дальше идёт сама строка эпизода.
           this.#settleCompactRequest();
+          this.#revokeLive();
           // Исход «Сжать» виден: следующее нажатие — новое намерение, а не повтор с прежним ключом.
           intents.forget(`compact:${this.id}`);
           const id = event.payload.id;
@@ -1364,10 +1824,12 @@ export class ChatStore {
         }
         return;
       case "session_model_changed":
-        if (event.kind === "session_model_changed")
+        if (event.kind === "session_model_changed") {
           this.timeline.upsert(
             modelChangeEntry(event.payload, event.scope_seq, event.committed_at),
           );
+          if (this.inlineLive || this.#runFacts) this.#revokeLive();
+        }
         return;
       case "session_branched":
         if (event.kind === "session_branched") {
@@ -1378,11 +1840,16 @@ export class ChatStore {
         }
         return;
       case "session_rewound":
-        if (event.kind === "session_rewound")
+        if (event.kind === "session_rewound") {
           this.#rewound(event.payload, event.scope_seq, event.committed_at);
+          this.#revokeLive();
+        }
         return;
       case "rewind_updated":
-        if (event.kind === "rewind_updated") this.#rewindUpdated(event.payload);
+        if (event.kind === "rewind_updated") {
+          this.#rewindUpdated(event.payload);
+          this.#revokeLive();
+        }
         return;
       case "queue_state_changed":
         if (event.kind === "queue_state_changed") {
@@ -1390,10 +1857,20 @@ export class ChatStore {
           this.queue.hold_reasons = event.payload.hold_reasons;
           this.queue.run_slot = event.payload.run_slot;
           this.#demoteWaiting();
+          const blocked =
+            event.payload.run_slot !== "free" ||
+            event.payload.pause_reasons.length > 0 ||
+            event.payload.hold_reasons.length > 0;
+          if (blocked) {
+            if (this.inlineLive || this.#runFacts) this.#revokeLive();
+          } else {
+            this.#maybeLiveCheck();
+          }
         }
         return;
       case "queue_paused":
         this.queuePausedCount += 1;
+        if (this.inlineLive || this.#runFacts) this.#revokeLive();
         return;
       case "queue_resumed":
         intents.forget(`continue:${this.id}`);
@@ -1430,6 +1907,11 @@ export class ChatStore {
             // Исход «Стоп» и «Продолжить» виден в потоке: потерянный ответ повторять незачем.
             intents.forget(`stop:${this.id}:`);
             intents.forget(`resume:${this.id}:`);
+            if ((this.execution as { state?: unknown } | null)?.state !== "running") {
+              if (this.inlineLive || this.#runFacts) this.#revokeLive();
+            } else {
+              this.#maybeLiveCheck();
+            }
           }
         }
         return;
@@ -1441,11 +1923,14 @@ export class ChatStore {
             rev: event.payload.rev,
             rejected: event.payload.rejected ?? null,
           };
+          if (this.inlineLive || this.#runFacts) this.#revokeLive();
         }
         return;
       case "conversation_updated":
-        if (event.kind === "conversation_updated")
+        if (event.kind === "conversation_updated") {
           this.detail = { ...(this.detail ?? {}), ...event.payload };
+          if ((event.payload as { trashed_at?: unknown }).trashed_at) this.#revokeLive();
+        }
         return;
       case "crunch_changed":
         if (event.kind === "crunch_changed") {
@@ -1511,15 +1996,23 @@ export class ChatStore {
         if (event.kind === "continuation_changed") {
           const payload = event.payload as ContinuationView;
           this.continuation = payload.state === "idle" ? null : payload;
+          if (this.continuation) this.#revokeLive();
         }
         return;
       case "prompt_suggestion_changed":
         if (event.kind === "prompt_suggestion_changed")
           this.promptSuggestion = event.payload.suggestion?.text ?? null;
         return;
+      case "suggestion_consent_changed":
+        if (event.kind === "suggestion_consent_changed") {
+          this.noteSuggestionConsent(event.payload);
+        }
+        return;
       case "goal_changed":
-        if (event.kind === "goal_changed")
+        if (event.kind === "goal_changed") {
           this.goal = event.payload.goal as components["schemas"]["GoalView"] | null;
+          if (this.goal) this.#revokeLive();
+        }
         return;
       case "draft_changed":
         if (event.kind === "draft_changed") {
@@ -1531,6 +2024,15 @@ export class ChatStore {
             device_id: event.payload.device_id,
           };
           this.draftSerial += 1;
+          // Подстановка сама меняет черновик: её эхо не считается чужой правкой.
+          const live = this.inlineLive;
+          const inserted =
+            !!live &&
+            this.#insertPending &&
+            event.payload.revision > live.insert.empty_revision &&
+            event.payload.text === live.text &&
+            (event.payload.attachment_ids ?? []).length === 0;
+          if (!inserted && live) this.dismissInlineLive();
         }
         return;
       case "scheduled_changed":
@@ -1540,6 +2042,7 @@ export class ChatStore {
           );
           next.push(event.payload as ScheduledMessage);
           this.scheduled = next;
+          if (this.inlineLive || this.#runFacts) this.#revokeLive();
         }
         return;
       case "attachment_state_changed":
@@ -1599,6 +2102,8 @@ export class ChatStore {
               this.detail = { ...this.detail, model_change: change };
             }
           }
+          if (this.inlineLive && this.activity?.state !== "idle") this.dismissInlineLive();
+          this.#maybeLiveCheck();
         }
         return;
       case "interrupt_state_changed":
@@ -1611,11 +2116,13 @@ export class ChatStore {
           const previous = this.interrupt?.command_id;
           if (command !== previous) this.#interruptInput = slotInput(this.queue.run_slot);
           this.interrupt = { ...event.payload };
+          this.#revokeLive();
         }
         return;
       case "request_opened":
         this.requests.applyOpened(event);
         this.#placeRequest(event);
+        this.#revokeLive();
         return;
       case "request_closed":
         this.requests.applyClosed(event);
@@ -1631,6 +2138,7 @@ export class ChatStore {
           const view = event.payload as SecretRequestView;
           if (this.secretRequests.apply(view, event.scope_seq))
             this.#placeSecretRequest(view, event.scope_seq);
+          if ((view as { state?: unknown }).state === "open") this.#revokeLive();
         }
         return;
       case "block_conflicting_final":
@@ -1879,6 +2387,11 @@ export class ChatStore {
   }
 
   #block(event: HubEvent): void {
+    const blockId =
+      "block_id" in event.payload && typeof event.payload.block_id === "string"
+        ? event.payload.block_id
+        : null;
+    const freshBlock = blockId !== null && !this.blocks.has(blockId);
     const effects = applyBlockEvent(this.blocks, event);
     this.#sync.handle(effects);
     for (const effect of effects)
@@ -1905,12 +2418,32 @@ export class ChatStore {
         )
           this.#laneLive.set([...this.#laneLive.get(), entry]);
       }
+      // Свежий ход начался на глазах: только его завершение может дать живое предложение.
+      if (
+        freshBlock &&
+        this.#isMainTextStart(event) &&
+        this.#inlineVisible &&
+        this.#freshForLive(Date.parse(event.committed_at))
+      ) {
+        this.#armLive(Date.parse(event.committed_at));
+      }
+    }
+    if (event.kind === "block_final") {
+      // Тело могло догружаться: смотрим блок после того, как поток собрал финал.
+      void this.#sync.settled.then(() => {
+        this.scanInlineProjections();
+        this.#maybeLiveCheck();
+      });
     }
   }
 
   #queued(event: HubEvent): void {
     if (event.kind !== "input_queued") return;
     const payload = event.payload;
+    this.#revokeLive();
+    this.#armed = false;
+    this.#runFacts = null;
+    this.#liveCheckKey = null;
     const existing =
       this.inputs.get(payload.idempotency_key) ??
       freshInput(payload.idempotency_key, "", this.deps.clock.now());
@@ -1971,7 +2504,10 @@ export class ChatStore {
     const state = asState(payload.state);
     input.state = state;
     input.marks = marksFor(state);
-    if (state === "accepted") this.turnRecorded = true;
+    if (state === "accepted") {
+      this.turnRecorded = true;
+      if (this.inlineLive) this.dismissInlineLive();
+    }
     input.attempt = payload.attempt ?? input.attempt;
     if (payload.retry_of) {
       input.retryOf = payload.retry_of;
@@ -2205,6 +2741,14 @@ export class ChatStore {
     if (data.queue?.queued) this.#adoptQueued(data.queue.queued);
     this.#dropLostsends(items, data.queue?.queued);
     this.#reconcileCompactRequest(items);
+    // Снимок не оживляет живое предложение: даже самый свежий ход в нём — уже история.
+    this.#clearLive();
+    this.#armed = false;
+    this.#runFacts = null;
+    this.#liveCheckKey = null;
+    this.#liveRevoked = false;
+    this.#insertPending = false;
+    this.scanInlineProjections();
     // Записи старше страницы снимка могли откатить или вернуть, пока чат не слушал.
     this.#remarkLoaded();
     // Снимок несёт готовые отметки задач нового хаба; прежнему нужен лишь забор по ревизии.
@@ -2276,6 +2820,7 @@ export class ChatStore {
 
   #ingest(items: HistoryItem[], dir: "older" | "newer" | "tail"): void {
     this.timeline.applyHistoryPage(this.#entriesFrom(items, dir === "tail"), dir);
+    this.scanInlineProjections();
   }
 
   #entriesFrom(items: HistoryItem[], wholesale: boolean): TimelineEntry[] {

@@ -12,26 +12,30 @@
   import type { BlockModel } from '#lib/stores/blocks.js';
 
   let {
-    block
+    block,
+    text
   }: {
     block: Pick<BlockModel, 'id' | 'text' | 'state'> & {
       rev?: number;
       checksum?: string | null;
     };
+    /** Готовый к показу текст без служебной строки подсказки; по умолчанию — весь текст блока. */
+    text?: string;
   } = $props();
   const engine = new StreamingMarkdown(sharedMarkdown);
   const reveal = new TextReveal();
 
+  const shownText = $derived(text ?? block.text);
   const streaming = $derived(block.state === 'streaming' || block.state === 'stale');
   const themeKey = $derived(`${theme.effective}:${theme.palette}`);
   const finalKey = $derived(
     streaming
       ? undefined
-      : `${block.id}:${block.checksum ?? block.rev ?? 0}:${block.text.length}`
+      : `${block.id}:${block.checksum ?? block.rev ?? 0}:${shownText.length}`
   );
   // Блок, открытый посреди потока, показывает уже принятое сразу; дальше идёт проявление.
   const initial = untrack(() => ({
-    text: block.text,
+    text: shownText,
     live: block.state === 'streaming' || block.state === 'stale'
   }));
   reveal.update(initial.text, {
@@ -61,7 +65,7 @@
   let parsedText = '';
   let parsed: ReturnType<StreamingMarkdown['update']> | null = null;
   const rendered = $derived.by(() => {
-    if (shown.settled) return engine.update(block.text, true, finalKey);
+    if (shown.settled) return engine.update(shownText, true, finalKey);
     if (parsed === null || parsedText !== shown.text) {
       parsedText = shown.text;
       parsed = engine.update(shown.text, false, undefined, { prosePlain: true });
@@ -108,7 +112,7 @@
   }
 
   $effect(() => {
-    const text = block.text;
+    const text = shownText;
     const live = block.state === 'streaming' || block.state === 'stale';
     const instant = prefersReducedMotion() || motionScale() === 0;
     animate = !instant;
@@ -180,7 +184,7 @@
 </script>
 
 <div class="text prose" data-block={block.id}
-     use:highlightFinal={streaming ? null : block.text}
+     use:highlightFinal={streaming ? null : shownText}
      use:mermaidWithin={{ streaming, themeKey }} use:edgeFade>
   {#each rendered.chunks as chunk (chunk.id)}
     <Html html={chunk.html} copy source={streaming ? undefined : block.text} final={!streaming} />

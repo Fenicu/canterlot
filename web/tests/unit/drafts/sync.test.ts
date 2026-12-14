@@ -423,4 +423,33 @@ describe("drafts/sync", () => {
     await h.advance(500);
     expect(h.puts).toEqual([{ text: "набрано без сети", attachments: [], base: 3 }]);
   });
+
+  it("adopts_an_inserted_suggestion_into_the_empty_field_and_moves_the_baseline", async () => {
+    const h = harness();
+    await h.sync.start({ text: "", revision: 2 });
+    h.sync.adoptInserted("Продолжить с тестом.", 3, true);
+    expect(h.text()).toBe("Продолжить с тестом.");
+    expect(h.sync.revision).toBe(3);
+    expect(h.sync.dirty).toBe(false);
+    expect(h.local()).toMatchObject({
+      text: "Продолжить с тестом.",
+      baseRevision: 3,
+      unsynced: false,
+    });
+    await h.advance(5_000);
+    expect(h.puts).toEqual([]);
+  });
+
+  it("keeps_typing_that_started_during_the_insert_and_saves_it_on_the_new_baseline", async () => {
+    const h = harness();
+    await h.sync.start({ text: "", revision: 2 });
+    h.setText("своя правка");
+    h.sync.typed();
+    h.sync.adoptInserted("Продолжить с тестом.", 3, false);
+    expect(h.text()).toBe("своя правка");
+    expect(h.sync.revision).toBe(3);
+    expect(h.sync.dirty).toBe(true);
+    await h.advance(500);
+    expect(h.puts).toEqual([{ text: "своя правка", attachments: [], base: 3 }]);
+  });
 });

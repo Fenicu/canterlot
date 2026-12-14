@@ -6,6 +6,7 @@ import {
   conversationLane,
   conversationSnapshot,
   eventsRange,
+  getInlineSuggestion,
   markRead,
 } from "#lib/api/client.js";
 import { browserRuntime, onOwnerCleanup, onRuntimeReady } from "#lib/app/browser.js";
@@ -173,10 +174,18 @@ async function createChatSession(id: string): Promise<ChatStore> {
       async secretRequests(conversationId) {
         return listSecretRequests(conversationId);
       },
+      async inlineSuggestion(conversationId, query) {
+        const response = await getInlineSuggestion(conversationId, query);
+        return response.data;
+      },
     },
     ops: runtime.journal,
     drafts: runtime.drafts,
     connection: runtime.connection,
+    suggestionConsent: {
+      current: (harness) => runtime.list?.suggestionConsent?.[harness] ?? null,
+      onChange: (fn) => runtime.list?.onSuggestionConsent?.(fn) ?? (() => undefined),
+    },
     blockIO: {
       async fetchContent(blockId, offset): Promise<BlockPage> {
         const response = await conversationBlock(id, blockId, { offset });
