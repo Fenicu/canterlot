@@ -70,17 +70,18 @@ describe('projectSkills eligibility', () => {
 		executionState: 'running'
 	};
 
-	it('released build hides the entry even for a live main Codex chat', () => {
+	it('released build hides the entry even for a live main Codex, Pi or OpenCode chat', () => {
 		expect(projectSkillsEligible(live)).toBe(false);
 		expect(projectSkillsEligible({ ...live, harness: 'pi' })).toBe(false);
+		expect(projectSkillsEligible({ ...live, harness: 'opencode' })).toBe(false);
 	});
 
-	it('only a live main Codex or Pi chat is eligible when the seam opens it', () => {
+	it('only a live main Codex, Pi or OpenCode chat is eligible when the seam opens it', () => {
 		expect(projectSkillsEligible(live, true)).toBe(true);
 		expect(projectSkillsEligible({ ...live, harness: 'pi' }, true)).toBe(true);
+		expect(projectSkillsEligible({ ...live, harness: 'opencode' }, true)).toBe(true);
 		const hidden: ProjectSkillsEligibility[] = [
 			{ ...live, harness: 'claude' },
-			{ ...live, harness: 'opencode' },
 			{ ...live, sideOf: true },
 			{ ...live, systemChat: true },
 			{ ...live, spawnDepth: 1 },

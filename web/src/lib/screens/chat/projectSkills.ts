@@ -53,9 +53,9 @@ export interface ProjectSkillsEligibility {
 }
 
 /**
- * Пункт меню существует только у основного живого чата Codex или Pi и только
- * когда выпускной рубильник открыт. Второй аргумент — тестовый шов: выпускная
- * сборка всегда берёт значение рубильника и включить его снаружи нельзя.
+ * Пункт меню существует только у основного живого чата Codex, Pi или OpenCode
+ * и только когда выпускной рубильник открыт. Второй аргумент — тестовый шов:
+ * выпускная сборка всегда берёт значение рубильника и включить его снаружи нельзя.
  */
 export function projectSkillsEligible(
 	source: ProjectSkillsEligibility,
@@ -63,7 +63,7 @@ export function projectSkillsEligible(
 ): boolean {
 	return (
 		released &&
-		(source.harness === 'codex' || source.harness === 'pi') &&
+		(source.harness === 'codex' || source.harness === 'pi' || source.harness === 'opencode') &&
 		!source.sideOf &&
 		!source.systemChat &&
 		source.spawnDepth === 0 &&
