@@ -65,10 +65,7 @@ fn reply(request: RequestSessionCatalog, mode: &Mode) -> Option<SessionCatalogRe
             SessionCatalogStatus::Ready as i32,
             names.iter().map(|name| entry(name)).collect::<Vec<_>>(),
         ),
-        Mode::Malformed => (
-            SessionCatalogStatus::Ready as i32,
-            vec![entry("a/b")],
-        ),
+        Mode::Malformed => (SessionCatalogStatus::Ready as i32, vec![entry("a/b")]),
         Mode::Busy => (SessionCatalogStatus::Busy as i32, Vec::new()),
         Mode::Unavailable => (SessionCatalogStatus::Unavailable as i32, Vec::new()),
         Mode::Silent => return None,
@@ -151,10 +148,8 @@ impl Fixture {
         let (machine, conversation, execution) = seed(&pool, owner, "codex", 0, "owner").await;
         let mode = Arc::new(Mutex::new(Mode::Ready(vec!["Проверка".to_owned()])));
         let requests = Arc::new(Mutex::new(0usize));
-        let mut lease = registry.connect_for_tests(
-            machine,
-            &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()],
-        );
+        let mut lease =
+            registry.connect_for_tests(machine, &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()]);
         let answering_registry = registry.clone();
         let mode_task = mode.clone();
         let requests_task = requests.clone();
@@ -194,12 +189,23 @@ impl Fixture {
     }
 
     fn path(&self) -> String {
-        format!("/api/v1/conversations/{}/session-catalog", self.conversation)
+        format!(
+            "/api/v1/conversations/{}/session-catalog",
+            self.conversation
+        )
     }
 
     async fn get(&self) -> Value {
-        let response = self.client.send(Method::GET, &self.path(), None, None).await;
-        assert_eq!(response.status.as_u16(), 200, "{}", String::from_utf8_lossy(&response.body));
+        let response = self
+            .client
+            .send(Method::GET, &self.path(), None, None)
+            .await;
+        assert_eq!(
+            response.status.as_u16(),
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
         serde_json::from_slice(&response.body).unwrap()
     }
 
@@ -286,10 +292,9 @@ async fn ineligible_conversations_never_reach_the_worker() {
 
     // Не Codex.
     let (machine, conversation, _) = seed(&pool, fx.owner, "claude", 0, "owner").await;
-    let _lease = fx.registry.connect_for_tests(
-        machine,
-        &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()],
-    );
+    let _lease = fx
+        .registry
+        .connect_for_tests(machine, &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()]);
     let response = fx
         .client
         .send(
@@ -311,7 +316,8 @@ async fn ineligible_conversations_never_reach_the_worker() {
         ("read_only", 0, "read_only", false),
         ("side", 0, "owner", true),
     ] {
-        let (machine, conversation, _) = seed(&pool, fx.owner, "codex", spawn_depth, permission_mode).await;
+        let (machine, conversation, _) =
+            seed(&pool, fx.owner, "codex", spawn_depth, permission_mode).await;
         if side {
             // FK сам на себя: для проверки годится любая существующая строка.
             sqlx::query("update conversations set side_of=id where id=$1")
@@ -320,10 +326,9 @@ async fn ineligible_conversations_never_reach_the_worker() {
                 .await
                 .unwrap();
         }
-        let _lease = fx.registry.connect_for_tests(
-            machine,
-            &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()],
-        );
+        let _lease = fx
+            .registry
+            .connect_for_tests(machine, &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()]);
         let response = fx
             .client
             .send(

@@ -75,6 +75,7 @@ pub mod scheduled;
 pub mod schedules;
 pub mod search;
 pub mod secrets;
+pub mod session_catalog;
 pub mod session_tools;
 pub mod signin;
 pub mod signin_passkeys;
@@ -304,6 +305,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(presets::routes())
         .merge(message_snippets::routes())
         .merge(session_tools::routes())
+        .merge(session_catalog::routes())
         .merge(spawn_queue::routes())
         .merge(suggestion_consent::routes())
         .merge(limit_settings::routes())
