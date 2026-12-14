@@ -301,6 +301,15 @@ pub async fn finish_in_tx(
         }
         return Ok(false);
     }
+    // Блок, ещё не закрытый к настоящему концу хода, уже не ответ этого хода: позднее
+    // закрытие живой подсказки не оживляет. Закрытые блоки не трогаем — повторный
+    // финал по ним остаётся прежним, а границу даёт факт конца в этой же транзакции.
+    sqlx::query("update blocks set inline_suggestion_revision=null where conversation_id=$1 and execution_id=$2 and input_command_id=$3 and state<>'final' and inline_suggestion_revision is not null")
+        .bind(run.conversation_id)
+        .bind(run.execution_id)
+        .bind(command)
+        .execute(&mut *conn)
+        .await?;
     store_working(conn, command).await?;
     crate::test_summary::store_in_tx(conn, command).await?;
     for usage in &fact.usage {

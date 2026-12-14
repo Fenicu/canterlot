@@ -16,7 +16,9 @@ use sha2::Digest as _;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::inline::{CompletedTurn, complete_owner_turn};
+use crate::support::inline::{
+    CompletedTurn, complete_owner_turn, complete_owner_turn_final_after_finish,
+};
 
 struct App {
     pool: PgPool,
@@ -79,6 +81,20 @@ impl App {
 
     async fn complete(&self, reply: &str) -> CompletedTurn {
         self.complete_in(self.conversation, reply).await
+    }
+
+    async fn complete_final_after_finish(&self, reply: &str) -> CompletedTurn {
+        complete_owner_turn_final_after_finish(
+            &self.pool,
+            &self.client,
+            self.owner,
+            self.machine,
+            self.conversation,
+            "pi",
+            "Вопрос владельца",
+            reply,
+        )
+        .await
     }
 
     async fn get_in(&self, conversation: Uuid, block: Uuid, revision: i64) -> TestResponse {
@@ -890,4 +906,98 @@ async fn a_marker_inside_a_streaming_block_is_not_a_projection() {
     // Закрытый ответ по-прежнему виден.
     let view: Value = app.get(turn.block_id, revision).await.json();
     assert_eq!(view["suggestion"]["text"], SUGGESTION);
+}
+
+#[tokio::test]
+async fn block_finalized_after_run_finished_is_not_a_suggestion() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+
+    // Блок начался до конца хода, а закрылся после: обычной проверки created_seq мало.
+    let late = app.complete_final_after_finish(REPLY).await;
+    let late_revision = app.block_revision(late.block_id).await;
+    let state: String = sqlx::query_scalar("select state from blocks where block_id=$1")
+        .bind(late.block_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "final");
+    let stored: Option<i64> =
+        sqlx::query_scalar("select inline_suggestion_revision from blocks where block_id=$1")
+            .bind(late.block_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored, None,
+        "конец хода снимает право на подсказку у незакрытого блока"
+    );
+    let none: Value = app.get(late.block_id, late_revision).await.json();
+    assert!(none["suggestion"].is_null());
+    assert!(none["insert"].is_null());
+
+    // Повтор того же финала закрытый блок не меняет и подсказку не воскрешает.
+    ingest(
+        &app,
+        vec![
+            Body::JournalOpened(JournalOpened {
+                execution_id: late.execution_id.to_string(),
+                generation: late.generation as u64,
+                supervisor_protocol_version: 1,
+            }),
+            Body::BlockFinal(BlockFinal {
+                block_id: late.block_id.to_string(),
+                rev: 1,
+                text: REPLY.into(),
+                checksum: canterlot_hub::blocks::checksum(REPLY),
+                text_omitted: false,
+                ..Default::default()
+            }),
+        ],
+    )
+    .await;
+    let stored: Option<i64> =
+        sqlx::query_scalar("select inline_suggestion_revision from blocks where block_id=$1")
+            .bind(late.block_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, None);
+    let none: Value = app.get(late.block_id, late_revision).await.json();
+    assert!(none["suggestion"].is_null());
+
+    // Контроль: закрытый до конца хода блок жив, а повторный конец хода его не трогает.
+    let normal = app.complete(REPLY).await;
+    let normal_revision = app.block_revision(normal.block_id).await;
+    let before: Value = app.get(normal.block_id, normal_revision).await.json();
+    assert_eq!(before["suggestion"]["text"], SUGGESTION);
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    ingest(
+        &app,
+        vec![
+            Body::JournalOpened(JournalOpened {
+                execution_id: normal.execution_id.to_string(),
+                generation: normal.generation as u64,
+                supervisor_protocol_version: 1,
+            }),
+            Body::RunFinished(RunFinished {
+                execution_id: normal.execution_id.to_string(),
+                input_command_id: normal.command_id.to_string(),
+                duration_ms: 1000,
+                machine_time_ms: now_ms,
+                end: RunEnd::Completed as i32,
+                ..Default::default()
+            }),
+        ],
+    )
+    .await;
+    let stored: Option<i64> =
+        sqlx::query_scalar("select inline_suggestion_revision from blocks where block_id=$1")
+            .bind(normal.block_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(normal.consent_revision));
+    let after: Value = app.get(normal.block_id, normal_revision).await.json();
+    assert_eq!(after["suggestion"]["text"], SUGGESTION);
 }

@@ -89,6 +89,58 @@ pub async fn complete_owner_turn(
     prompt: &str,
     reply: &str,
 ) -> CompletedTurn {
+    complete_owner_turn_ordered(
+        pool,
+        client,
+        owner_id,
+        machine_id,
+        conversation_id,
+        harness,
+        prompt,
+        reply,
+        false,
+    )
+    .await
+}
+
+/// Тот же ход, но блок закрывается уже после конца хода: начало до, финал после.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_owner_turn_final_after_finish(
+    pool: &PgPool,
+    client: &TestClient,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    conversation_id: Uuid,
+    harness: &str,
+    prompt: &str,
+    reply: &str,
+) -> CompletedTurn {
+    complete_owner_turn_ordered(
+        pool,
+        client,
+        owner_id,
+        machine_id,
+        conversation_id,
+        harness,
+        prompt,
+        reply,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_owner_turn_ordered(
+    pool: &PgPool,
+    client: &TestClient,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    conversation_id: Uuid,
+    harness: &str,
+    prompt: &str,
+    reply: &str,
+    final_after_finish: bool,
+) -> CompletedTurn {
     sqlx::query(
         "insert into machine_credentials(machine_id, token_sha256) values($1, $2)
          on conflict do nothing",
@@ -213,23 +265,33 @@ pub async fn complete_owner_turn(
         ..Default::default()
     });
     let last_seq = 7;
+    let bodies = if final_after_finish {
+        vec![
+            opened,
+            stored,
+            transmitting,
+            accepted,
+            started_block,
+            finished,
+            final_block,
+        ]
+    } else {
+        vec![
+            opened,
+            stored,
+            transmitting,
+            accepted,
+            started_block,
+            final_block,
+            finished,
+        ]
+    };
     let outcome = Ingest::new(pool.clone())
         .apply_batch(
             machine_id,
             &testkit_digest(machine_id),
             JournalKind::Sj,
-            &batch(
-                journal,
-                vec![
-                    opened,
-                    stored,
-                    transmitting,
-                    accepted,
-                    started_block,
-                    final_block,
-                    finished,
-                ],
-            ),
+            &batch(journal, bodies),
         )
         .await
         .expect("apply journal batch");
