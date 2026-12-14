@@ -135,16 +135,18 @@ pub async fn load_snapshot_in_tx(
         );
     }
 
-    let overrides: Vec<(
-        Uuid,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        i64,
-    )> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct OverrideRow {
+        machine_id: Uuid,
+        harness: String,
+        group_kind: String,
+        provider_group: String,
+        target_kind: String,
+        target_subscription: Option<String>,
+        target_account: Option<String>,
+        revision: i64,
+    }
+    let overrides: Vec<OverrideRow> = sqlx::query_as(
         "select machine_id, harness, group_kind, provider_group,
                 target_kind, target_subscription, target_account, revision
            from quota_binding_overrides where owner_id=$1
@@ -153,23 +155,14 @@ pub async fn load_snapshot_in_tx(
     .bind(owner_id)
     .fetch_all(&mut *conn)
     .await?;
-    for (
-        machine_id,
-        harness,
-        group_kind,
-        provider_group,
-        target_kind,
-        target_subscription,
-        target_account,
-        revision,
-    ) in overrides
-    {
-        let group = ProviderGroup::parse(&group_kind, &provider_group).ok_or_else(invalid)?;
-        let key = BindingKey::new(machine_id, &harness, group).map_err(|_| invalid())?;
-        let target = match target_kind.as_str() {
+    for row in overrides {
+        let group =
+            ProviderGroup::parse(&row.group_kind, &row.provider_group).ok_or_else(invalid)?;
+        let key = BindingKey::new(row.machine_id, &row.harness, group).map_err(|_| invalid())?;
+        let target = match row.target_kind.as_str() {
             "pair" => {
-                let subscription = target_subscription.ok_or_else(invalid)?;
-                let account = target_account.ok_or_else(invalid)?;
+                let subscription = row.target_subscription.ok_or_else(invalid)?;
+                let account = row.target_account.ok_or_else(invalid)?;
                 BindingTarget::Pair(QuotaPair::new(subscription, account).map_err(|_| invalid())?)
             }
             "outside" => BindingTarget::Outside,
@@ -183,7 +176,7 @@ pub async fn load_snapshot_in_tx(
             BindingOverride {
                 key,
                 target,
-                revision,
+                revision: row.revision,
             },
         );
     }

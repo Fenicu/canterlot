@@ -517,7 +517,7 @@ pub fn resolve(snapshot: &QuotaSnapshot, query: &ResolveQuery<'_>) -> QuotaIdent
             evidence,
         };
     }
-    if snapshot.machines.get(&query.machine_id).is_none() {
+    if !snapshot.machines.contains_key(&query.machine_id) {
         return QuotaIdentity::Conflict {
             reason: ConflictReason::UnknownTargetMachine,
             identity: None,

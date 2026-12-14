@@ -504,7 +504,7 @@ pub enum AssignmentRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandAssignment {
-    Unique(DispatchAssignment),
+    Unique(Box<DispatchAssignment>),
     Missing,
     Ambiguous,
 }
@@ -592,12 +592,6 @@ pub async fn record_dispatch_assignment_in_tx(
     {
         return Err(QuotaStoreError::Invalid("invalid dispatch assignment"));
     }
-    let key = BindingKey::new(
-        assignment.machine_id,
-        &assignment.harness,
-        assignment.group.clone(),
-    )
-    .map_err(|_| QuotaStoreError::InvalidBinding(BindingValidationError::InvalidKey))?;
     if assignment.binding.owner_id != assignment.owner_id
         || assignment.binding.machine_id != assignment.machine_id
         || assignment.binding.harness != assignment.harness
@@ -627,7 +621,7 @@ pub async fn record_dispatch_assignment_in_tx(
             return Err(QuotaStoreError::Invalid("invalid assignment episode"));
         }
     }
-    let command: Option<(Uuid, Uuid, Option<Uuid>, Option<i64>, Uuid)> = sqlx::query_as(
+    let command: Option<sqlx::postgres::PgRow> = sqlx::query(
         "select c.conversation_id, c.machine_id, c.execution_id, c.execution_generation,
                 conv.owner_id
            from commands c join conversations conv on conv.id=c.conversation_id
@@ -636,10 +630,14 @@ pub async fn record_dispatch_assignment_in_tx(
     .bind(assignment.command_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((conversation_id, machine_id, execution_id, execution_generation, owner_id)) = command
-    else {
+    let Some(command) = command else {
         return Err(QuotaStoreError::NotFound);
     };
+    let conversation_id: Uuid = command.try_get("conversation_id")?;
+    let machine_id: Uuid = command.try_get("machine_id")?;
+    let execution_id: Option<Uuid> = command.try_get("execution_id")?;
+    let execution_generation: Option<i64> = command.try_get("execution_generation")?;
+    let owner_id: Uuid = command.try_get("owner_id")?;
     if owner_id != assignment.owner_id
         || conversation_id != assignment.conversation_id
         || machine_id != assignment.machine_id
@@ -737,7 +735,9 @@ pub async fn dispatch_assignment_for_command_in_tx(
     .await?;
     match rows.as_slice() {
         [] => Ok(CommandAssignment::Missing),
-        [row] => Ok(CommandAssignment::Unique(assignment_from_row(row)?)),
+        [row] => Ok(CommandAssignment::Unique(Box::new(assignment_from_row(
+            row,
+        )?))),
         _ => Ok(CommandAssignment::Ambiguous),
     }
 }
