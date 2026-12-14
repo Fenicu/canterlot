@@ -532,17 +532,30 @@ impl PiAdapter {
         self.live_catalog.discard_finished();
         let token = self
             .live_catalog
-            .current_token(self.control_generation, self.runtime_seq);
+            .current_token(self.control_generation, self.runtime_seq)
+            .filter(|token| self.catalog_process_alive(token));
         let busy = self.catalog_busy_now();
         self.live_catalog.settle(token.as_ref(), busy);
     }
 
-    /// Активный запрос каталога обесценен событием: ответ больше не доказывает
-    /// свежесть, ручка получает временный отказ.
+    /// Снимок принадлежит тому же прямому процессу и той же родной сессии:
+    /// номер и время старта сверяются с живым процессом, файл сессии — с
+    /// текущим переводчиком. Только такой ответ может назвать имена.
+    fn catalog_process_alive(&self, token: &catalog::live::CatalogToken) -> bool {
+        !self.exited
+            && self.proc.as_ref().is_some_and(|proc| {
+                !proc.finished()
+                    && self.translator.as_ref().is_some_and(|translator| {
+                        token.matches_live_process(proc.pid, proc.start_ticks, translator.session())
+                    })
+            })
+    }
+
+    /// Снимок каталога обесценен событием: ответ больше не доказывает свежесть.
+    /// Стража отзывается всегда, в том числе когда готовый `Ready` уже лежит в
+    /// ручке и ждёт `try_take`: закрытые ожидания не считаются активными.
     fn invalidate_live_catalog(&mut self) {
-        if self.live_catalog.is_active() {
-            self.live_catalog.invalidate(SessionCatalogStatus::Busy);
-        }
+        self.live_catalog.invalidate(SessionCatalogStatus::Busy);
     }
 
     fn diagnostic(&mut self, kind: &'static str, required: bool) {
@@ -1469,6 +1482,8 @@ impl PiAdapter {
             spec.generation,
             &session,
             &layout.workdir,
+            pid,
+            start_ticks,
             catalog_version,
             spec.fork.is_none() && !isolated,
         );
@@ -1663,6 +1678,9 @@ impl PiAdapter {
                 .write_control(parsed)
                 .map_err(|_| "settings_not_applied")?;
             self.control_generation = generation;
+            // Смена политики — новое поколение: прежний снимок каталога её
+            // уже не описывает, даже если готовый ответ ждёт забора.
+            self.invalidate_live_catalog();
             self.mode = parsed;
             self.gate.set_policy(parsed, generation);
             if let Some(translator) = self.translator.as_mut() {
@@ -3695,6 +3713,8 @@ impl Adapter for PiAdapter {
         if self.running || self.compacting {
             return CompactOutcome::NotApplicable;
         }
+        // Сжатие меняет контекст проекта: снимок каталога до него чужой.
+        self.invalidate_live_catalog();
         self.spoil_settled();
         self.compact_pending = true;
         match self.request("compact", json!({})).await {
@@ -3718,7 +3738,9 @@ impl Adapter for PiAdapter {
     /// придёт тем же насосом и только с этим RPC-идентификатором.
     fn request_session_catalog(&mut self, request: RequestSessionCatalog) -> SessionCatalogHandle {
         use SessionCatalogStatus::{Busy, Unavailable};
-        self.live_catalog.discard_finished();
+        // Просроченный или брошенный запрос освобождает место до решения о
+        // занятости; живой снимок не отбирается.
+        self.live_catalog.reap_stale();
         let identity_ok = request.harness == "pi"
             && catalog::live::canonical_uuid(&request.request_id)
             && catalog::live::canonical_uuid(&request.conversation_id)

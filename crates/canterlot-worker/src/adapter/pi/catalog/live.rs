@@ -8,13 +8,14 @@
 //! со случайными ключами снимка. Файловую проекцию делает фоновая задача:
 //! насос событий её не ждёт, а готовность доводит каналом до `next_event`.
 //!
-//! Привязка snapshota — токен живого процесса: счётчик процессов, эпоха
-//! событий, родная сессия, точный физический рабочий каталог, доказанная по
-//! пакету версия 1.10.0, поколение политики и экземпляр рантайма. Любое
-//! расхождение к моменту ответа, ход, прерывание, замена процесса,
-//! переподключение или срок делают ответ чужим: вместо снимка уходит отказ
-//! (`Busy` при временной занятости, иначе `Unavailable`), а стража ручки
-//! отзывается, чтобы уже готовый снимок не пережил обесценивание.
+//! Привязка snapshota — токен живого процесса: номер и время старта,
+//! счётчик процессов, эпоха событий, родная сессия, точный физический
+//! рабочий каталог, доказанная по пакету версия 1.10.0, поколение политики и
+//! экземпляр рантайма. Любое расхождение к моменту ответа, ход, прерывание,
+//! смена политики, сжатие, замена процесса, переподключение или срок делают
+//! ответ чужим: вместо снимка уходит отказ (`Busy` при временной занятости,
+//! иначе `Unavailable`), а стража ручки отзывается, чтобы уже готовый снимок
+//! не пережил обесценивание.
 
 use super::session_commands::{
     SessionCommandKind, SessionCommandsProjection, project_session_commands,
@@ -43,8 +44,8 @@ pub const CATALOG_VERSION_TRIPLE: (u32, u32, u32) = (1, 10, 0);
 pub const CATALOG_VERSION_LABEL: &str = "1.10.0";
 
 /// Верхняя граница принимаемого ответа `get_commands` в байтах JSON. Ответ,
-/// не влезающий сюда, проекции не проходит: его размер считается обходом
-/// уже принятого значения без второй аллокации строки ответа.
+/// не влезающий сюда, проекции не проходит: сериализация обрывается сразу за
+/// границей, поэтому экранирование и огромные значения не обходятся целиком.
 const MAX_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Префикс одноразового RPC-идентификатора запроса каталога.
 const RPC_ID_PREFIX: &str = "canterlot_pi_catalog_";
@@ -61,6 +62,8 @@ pub struct CatalogToken {
     cwd: PathBuf,
     control_generation: u64,
     runtime_seq: u64,
+    pid: u32,
+    start_ticks: u64,
 }
 
 impl std::fmt::Debug for CatalogToken {
@@ -81,6 +84,16 @@ impl CatalogToken {
             "{}:{}:{}:{}",
             self.process_seq, self.epoch, self.control_generation, self.runtime_seq
         )
+    }
+
+    /// Тот же живой процесс и та же родная сессия: номер процесса и время
+    /// старта известны, а файл сессии совпадает с текущим переводчиком.
+    pub fn matches_live_process(&self, pid: u32, start_ticks: u64, session: &str) -> bool {
+        self.pid != 0
+            && self.start_ticks != 0
+            && self.pid == pid
+            && self.start_ticks == start_ticks
+            && self.session == session
     }
 }
 
@@ -119,6 +132,9 @@ pub struct LiveCatalog {
     execution: Option<(Uuid, u64)>,
     /// Родная сессия живого процесса (файл из `Started`): пути наружу нет.
     session: Option<String>,
+    /// Идентичность прямого процесса: номер и время старта.
+    pid: u32,
+    start_ticks: u64,
     /// Канонический доверенный рабочий каталог запуска.
     cwd: Option<PathBuf>,
     /// Доказанная версия пакета ровно 1.10.0; у прочих версий каталога нет.
@@ -144,11 +160,15 @@ impl LiveCatalog {
         generation: u64,
         session: &str,
         workdir: &Path,
+        pid: u32,
+        start_ticks: u64,
         version: Option<String>,
         primary: bool,
     ) {
         self.execution = Some((execution_id, generation));
         self.session = Some(session.to_owned());
+        self.pid = pid;
+        self.start_ticks = start_ticks;
         self.cwd = canonical_trusted(workdir);
         self.version = version;
         self.primary = primary;
@@ -161,6 +181,8 @@ impl LiveCatalog {
         self.epoch = self.epoch.saturating_add(1);
         self.execution = None;
         self.session = None;
+        self.pid = 0;
+        self.start_ticks = 0;
         self.cwd = None;
         self.version = None;
         self.primary = false;
@@ -168,9 +190,14 @@ impl LiveCatalog {
     }
 
     /// Токен живого процесса при текущих политике и экземпляре рантайма.
-    /// Нет точной версии, сессии или доверенного каталога — токена нет.
+    /// Нет точной версии, сессии, идентичности процесса или доверенного
+    /// каталога — токена нет.
     pub fn current_token(&self, control_generation: u64, runtime_seq: u64) -> Option<CatalogToken> {
-        if self.version.as_deref() != Some(CATALOG_VERSION_LABEL) || !self.primary {
+        if self.version.as_deref() != Some(CATALOG_VERSION_LABEL)
+            || !self.primary
+            || self.pid == 0
+            || self.start_ticks == 0
+        {
             return None;
         }
         Some(CatalogToken {
@@ -180,6 +207,8 @@ impl LiveCatalog {
             cwd: self.cwd.clone()?,
             control_generation,
             runtime_seq,
+            pid: self.pid,
+            start_ticks: self.start_ticks,
         })
     }
 
@@ -201,6 +230,39 @@ impl LiveCatalog {
         }
     }
 
+    /// Убрать закрытые и просроченные запросы до решения о занятости:
+    /// брошенная ручка и вышедший срок освобождают место, а живой запрос
+    /// остаётся нетронутым. Вызывается явным открытием и перед `begin`.
+    pub fn reap_stale(&mut self) {
+        use SessionCatalogStatus::Busy;
+        self.discard_finished();
+        let now = Instant::now();
+        let pending_closed = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.sender.is_closed());
+        let pending_expired = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline);
+        if pending_closed {
+            self.clear_snapshot();
+            self.pending = None;
+        } else if pending_expired {
+            self.abort(Busy);
+        }
+        let stale = self.inflight.as_ref().is_some_and(|inflight| {
+            inflight
+                .sender
+                .as_ref()
+                .is_some_and(|sender| sender.is_closed() || now >= inflight.deadline)
+        });
+        if stale {
+            self.abort(Busy);
+            self.discard_finished();
+        }
+    }
+
     /// Принять запрос: синхронно, без ожидания. Возвращает RPC-идентификатор
     /// для записи кадра наружу; вызывающий пишет кадр и при ошибке записи
     /// зовёт [`Self::fail_write`]. Уже идущий запрос второй не вытесняет.
@@ -211,22 +273,7 @@ impl LiveCatalog {
         timeout: std::time::Duration,
     ) -> Result<(String, SessionCatalogHandle), SessionCatalogStatus> {
         use SessionCatalogStatus::{Busy, Unavailable};
-        self.discard_finished();
-        // Просроченное ожидание без единого кадра Pi насос мог так и не
-        // разобрать: срок решает `begin` следующего явного открытия, а не
-        // вечная занятость до первого события процесса.
-        let now = Instant::now();
-        let expired = self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| now >= pending.deadline)
-            || self
-                .inflight
-                .as_ref()
-                .is_some_and(|inflight| now >= inflight.deadline);
-        if expired {
-            self.abort(Busy);
-        }
+        self.reap_stale();
         if self.is_active() {
             return Err(Busy);
         }
@@ -303,7 +350,7 @@ impl LiveCatalog {
         {
             return false;
         }
-        if !response_shape_ok(frame) || value_bytes(frame) > MAX_RPC_RESPONSE_BYTES {
+        if !response_shape_ok(frame) || !frame_within_limit(frame) {
             self.abort(SessionCatalogStatus::Unavailable);
             return true;
         }
@@ -339,13 +386,17 @@ impl LiveCatalog {
             .map(|inflight| inflight.notify.clone())
     }
 
-    /// Завершённая фоновая проекция без живой ручки больше место не держит.
+    /// Ответ уже отдан или отменён, ждать больше некого: место не держится
+    /// даже за задачей, которая ещё завершает свою проекцию.
     pub fn discard_finished(&mut self) {
-        if self.inflight.as_ref().is_some_and(|inflight| {
-            inflight.sender.is_none()
-                && inflight.task.as_ref().is_none_or(|task| task.is_finished())
-        }) {
-            self.inflight = None;
+        if self
+            .inflight
+            .as_ref()
+            .is_some_and(|inflight| inflight.sender.is_none())
+            && let Some(mut inflight) = self.inflight.take()
+            && let Some(task) = inflight.task.take()
+        {
+            task.abort();
         }
     }
 
@@ -521,24 +572,37 @@ fn response_shape_ok(frame: &Value) -> bool {
         && frame.get("data").is_some_and(Value::is_object)
 }
 
-/// Размер JSON-значения обходом без построения второй строки: насыщение на
-/// границе достаточно рано, чтобы глубокий ответ не стоил лишней памяти.
-fn value_bytes(value: &Value) -> usize {
-    fn walk(value: &Value, budget: usize) -> usize {
-        let own = match value {
-            Value::Null | Value::Bool(_) | Value::Number(_) => 16,
-            Value::String(text) => text.len() + 2,
-            Value::Array(items) => items
-                .iter()
-                .fold(2usize, |sum, item| sum.saturating_add(walk(item, budget))),
-            Value::Object(fields) => fields.iter().fold(2usize, |sum, (key, item)| {
-                sum.saturating_add(key.len() + 1)
-                    .saturating_add(walk(item, budget))
-            }),
-        };
-        own.min(budget)
+/// Счётчик записи, который обрывает сериализацию сразу за пределом: цена
+/// проверки ограничена пределом, а не размером чужого значения.
+struct LimitedWriter {
+    written: usize,
+    limit: usize,
+}
+
+impl std::io::Write for LimitedWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buffer.len());
+        if next > self.limit {
+            return Err(std::io::Error::other("session catalog response too large"));
+        }
+        self.written = next;
+        Ok(buffer.len())
     }
-    walk(value, MAX_RPC_RESPONSE_BYTES.saturating_add(1))
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Ответ влезает в предел именно как JSON: экранирование считается той же
+/// записью и обрывает обход на границе, поэтому ни раздутые escape, ни
+/// огромное значение не требуют полного прохода и второй копии.
+fn frame_within_limit(frame: &Value) -> bool {
+    let mut writer = LimitedWriter {
+        written: 0,
+        limit: MAX_RPC_RESPONSE_BYTES,
+    };
+    serde_json::to_writer(&mut writer, frame).is_ok()
 }
 
 #[cfg(test)]
@@ -565,6 +629,8 @@ mod tests {
             cwd: PathBuf::from("/srv/synthetic/project"),
             control_generation: 1,
             runtime_seq: 1,
+            pid: 4242,
+            start_ticks: 99,
         }
     }
 
@@ -573,7 +639,7 @@ mod tests {
         let good = json!({"id": "x", "type": "response", "command": "get_commands",
             "success": true, "data": {"commands": []}});
         assert!(response_shape_ok(&good));
-        assert!(value_bytes(&good) <= MAX_RPC_RESPONSE_BYTES);
+        assert!(frame_within_limit(&good));
         for bad in [
             json!({"type": "response", "command": "get_state", "success": true, "data": {}}),
             json!({"type": "response", "command": "get_commands", "success": false,
@@ -587,7 +653,96 @@ mod tests {
         }
         let huge = json!({"type": "response", "command": "get_commands", "success": true,
             "data": {"commands": [], "pad": "x".repeat(MAX_RPC_RESPONSE_BYTES + 1)}});
-        assert!(value_bytes(&huge) > MAX_RPC_RESPONSE_BYTES);
+        assert!(!frame_within_limit(&huge));
+        // Предел считается по JSON-строке: сырые байты значения меньше
+        // мегабайта, а экранирование управления выводит ответ за границу.
+        let escaped = json!({"type": "response", "command": "get_commands", "success": true,
+            "data": {"commands": [], "pad": "\u{1}".repeat(200_000)}});
+        assert!(!frame_within_limit(&escaped));
+        let fits = json!({"type": "response", "command": "get_commands", "success": true,
+            "data": {"commands": [], "pad": "\u{1}".repeat(100_000)}});
+        assert!(frame_within_limit(&fits));
+    }
+
+    #[test]
+    fn live_identity_needs_both_process_fields_and_the_same_session() {
+        let token = token();
+        assert!(token.matches_live_process(4242, 99, "/synthetic/session.jsonl"));
+        assert!(!token.matches_live_process(4243, 99, "/synthetic/session.jsonl"));
+        assert!(!token.matches_live_process(4242, 100, "/synthetic/session.jsonl"));
+        assert!(!token.matches_live_process(4242, 99, "/synthetic/other.jsonl"));
+        assert!(!token.matches_live_process(0, 99, "/synthetic/session.jsonl"));
+    }
+
+    #[tokio::test]
+    async fn stale_response_id_is_ignored_until_the_matching_one() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut live = LiveCatalog::new();
+        let request = request();
+        live.note_started(
+            Uuid::parse_str(&request.execution_id).unwrap(),
+            1,
+            "/synthetic/session.jsonl",
+            cwd.path(),
+            4242,
+            99,
+            Some(CATALOG_VERSION_LABEL.into()),
+            true,
+        );
+        let token = live.current_token(1, 1).expect("token");
+        let (rpc_id, mut handle) = live
+            .begin(request, token, Duration::from_secs(5))
+            .expect("begin");
+        let stale = json!({"id": "canterlot_pi_catalog_other", "type": "response",
+            "command": "get_commands", "success": true, "data": {"commands": []}});
+        assert!(!live.take_response(&stale));
+        assert!(live.is_active(), "a stale id must not finish the request");
+        let good = json!({"id": rpc_id, "type": "response", "command": "get_commands",
+            "success": true, "data": {"commands": []}});
+        assert!(live.take_response(&good));
+        let _ = handle.try_take();
+    }
+
+    #[tokio::test]
+    async fn ready_reply_is_revoked_between_delivery_and_take() {
+        let cwd = tempfile::tempdir().unwrap();
+        let skill = cwd.path().join(".pi/skills/review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), b"synthetic\n").unwrap();
+        let mut live = LiveCatalog::new();
+        let request = request();
+        live.note_started(
+            Uuid::parse_str(&request.execution_id).unwrap(),
+            1,
+            "/synthetic/session.jsonl",
+            cwd.path(),
+            4242,
+            99,
+            Some(CATALOG_VERSION_LABEL.into()),
+            true,
+        );
+        let token = live.current_token(1, 1).expect("token");
+        let (rpc_id, mut handle) = live
+            .begin(request, token.clone(), Duration::from_secs(5))
+            .expect("begin");
+        let frame = json!({"id": rpc_id, "type": "response", "command": "get_commands",
+        "success": true, "data": {"commands": [
+            {"name": "skill:review", "description": "synthetic skill", "source": "skill",
+             "sourceInfo": {"path": skill.join("SKILL.md"), "source": "auto",
+                "scope": "project", "origin": "top-level",
+                "baseDir": cwd.path().join(".pi")}},
+        ]}});
+        assert!(live.take_response(&frame));
+        let notify = live.projection_notify().expect("projection notify");
+        tokio::time::timeout(Duration::from_secs(5), notify.notified())
+            .await
+            .expect("projection finished");
+        live.settle(Some(&token), false);
+        // Ответ уже лежит в ручке, но снимок обесценен до забора: стража
+        // отзывает его здесь, между доставкой и `try_take`.
+        live.invalidate(SessionCatalogStatus::Busy);
+        let refusal = handle.try_take().expect("revoked reply");
+        assert_eq!(refusal.status, SessionCatalogStatus::Busy as i32);
     }
 
     #[test]
@@ -606,6 +761,8 @@ mod tests {
             1,
             "/synthetic/session.jsonl",
             Path::new("/srv/synthetic/project"),
+            4242,
+            99,
             Some(CATALOG_VERSION_LABEL.into()),
             true,
         );
@@ -628,6 +785,8 @@ mod tests {
             1,
             "/synthetic/session.jsonl",
             Path::new("/srv/synthetic/project"),
+            4242,
+            99,
             Some(CATALOG_VERSION_LABEL.into()),
             true,
         );
@@ -647,6 +806,8 @@ mod tests {
             1,
             "/synthetic/session.jsonl",
             Path::new("/srv/synthetic/project"),
+            4242,
+            99,
             Some(CATALOG_VERSION_LABEL.into()),
             true,
         );
@@ -664,6 +825,47 @@ mod tests {
         assert_eq!(refusal.status, SessionCatalogStatus::Busy as i32);
         assert_eq!(refusal.request.as_ref(), Some(&yours));
         drop(second);
+    }
+
+    #[test]
+    fn dropped_handle_releases_the_slot_and_a_live_one_keeps_it() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut live = LiveCatalog::new();
+        let yours = request();
+        live.note_started(
+            Uuid::parse_str(&yours.execution_id).unwrap(),
+            1,
+            "/synthetic/session.jsonl",
+            cwd.path(),
+            4242,
+            99,
+            Some(CATALOG_VERSION_LABEL.into()),
+            true,
+        );
+        let token = live.current_token(1, 1).expect("token");
+        let (_id, handle) = live
+            .begin(yours.clone(), token.clone(), Duration::from_secs(5))
+            .expect("first begin");
+        // Живая ручка — не мусор: следующий запрос получает занятость.
+        live.reap_stale();
+        assert!(live.is_active());
+        let mut second_request = yours.clone();
+        second_request.request_id = Uuid::now_v7().to_string();
+        assert_eq!(
+            live.begin(second_request, token.clone(), Duration::from_secs(5))
+                .map(|_| ()),
+            Err(SessionCatalogStatus::Busy)
+        );
+        // Брошенная ручка место освобождает.
+        drop(handle);
+        live.reap_stale();
+        assert!(!live.is_active());
+        let mut third_request = yours.clone();
+        third_request.request_id = Uuid::now_v7().to_string();
+        assert!(
+            live.begin(third_request, token, Duration::from_secs(5))
+                .is_ok()
+        );
     }
 
     #[test]
