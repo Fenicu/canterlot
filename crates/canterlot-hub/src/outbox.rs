@@ -954,6 +954,7 @@ async fn claim_for_send_inner(
 ) -> Result<Option<Claim>, sqlx::Error> {
     let id = row.id;
     let attempt = row.dispatch_attempt;
+    let caller_machine = row.machine_id;
     let capabilities = capabilities.map(<[String]>::to_vec);
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
@@ -964,10 +965,11 @@ async fn claim_for_send_inner(
             // она между чтениями — захват откладывается до следующего обхода.
             struct Fresh {
                 kind: String,
+                machine_id: Uuid,
                 conversation_id: Option<Uuid>,
                 execution_id: Option<Uuid>,
                 execution_generation: Option<i64>,
-                payload: Value,
+                payload: Option<Value>,
             }
             async fn fresh_command(
                 conn: &mut PgConnection,
@@ -975,9 +977,21 @@ async fn claim_for_send_inner(
                 attempt: i32,
                 lock: bool,
             ) -> Result<Option<Fresh>, sqlx::Error> {
-                let suffix = if lock { " for update" } else { "" };
+                // До замка читаются только идентичности: полная полезная нагрузка
+                // нужна лишь захваченной строке, ради неё второе чтение и делается.
+                let (columns, suffix) = if lock {
+                    (
+                        "kind,machine_id,conversation_id,execution_id,execution_generation,payload",
+                        " for update",
+                    )
+                } else {
+                    (
+                        "kind,machine_id,conversation_id,execution_id,execution_generation",
+                        "",
+                    )
+                };
                 let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "select kind,conversation_id,execution_id,execution_generation,payload \
+                    "select {columns} \
                        from commands where id=$1 and dispatch_attempt=$2 \
                        and delivery_state='pending'{suffix}"
                 )))
@@ -988,10 +1002,15 @@ async fn claim_for_send_inner(
                 match row {
                     Some(row) => Ok(Some(Fresh {
                         kind: row.try_get("kind")?,
+                        machine_id: row.try_get("machine_id")?,
                         conversation_id: row.try_get("conversation_id")?,
                         execution_id: row.try_get("execution_id")?,
                         execution_generation: row.try_get("execution_generation")?,
-                        payload: row.try_get("payload")?,
+                        payload: if lock {
+                            Some(row.try_get("payload")?)
+                        } else {
+                            None
+                        },
                     })),
                     None => Ok(None),
                 }
@@ -1018,6 +1037,7 @@ async fn claim_for_send_inner(
             // при этом авторитетна: правка ввода под той же очередью могла вклиниться
             // между чтениями законно, и захват тогда уносит уже исправленный текст.
             if locked.kind != current.kind
+                || locked.machine_id != current.machine_id
                 || locked.conversation_id != current.conversation_id
                 || locked.execution_id != current.execution_id
                 || locked.execution_generation != current.execution_generation
@@ -1025,19 +1045,11 @@ async fn claim_for_send_inner(
                 return Ok(None);
             }
             let kind = locked.kind;
+            let machine_id = locked.machine_id;
             let conversation_id = locked.conversation_id;
             let execution_id = locked.execution_id;
-            // Разговор в полезной нагрузке обязан совпадать со строкой команды:
-            // расхождение означает подменённую или повреждённую строку, а не повод
-            // гадать, чья она на самом деле.
-            let payload_conversation = locked
-                .payload
-                .get("conversation_id")
-                .and_then(Value::as_str)
-                .and_then(|text| Uuid::parse_str(text).ok());
-            if payload_conversation.is_some() && payload_conversation != conversation_id {
-                return Ok(None);
-            }
+            let execution_generation = locked.execution_generation;
+            let payload = locked.payload;
             // Защищённая копия: ни одна старая команда не уходит воркеру и не
             // переписывается в текстовый путь. Проверка стоит раньше перепроверки
             // старта, которая иначе переписала бы рецепт. Команды остановки, отзыва
@@ -1054,22 +1066,62 @@ async fn claim_for_send_inner(
                     | "remove_worktree"
             );
             if !protective {
-                let target = match conversation_id {
-                    Some(id) => Some(id),
-                    None => match execution_id {
-                        Some(id) => {
-                            sqlx::query_scalar("select conversation_id from executions where id=$1")
-                                .bind(id)
-                                .fetch_optional(&mut *conn)
-                                .await?
-                        }
-                        None => None,
+                // Разговор в полезной нагрузке обязан совпадать со строкой команды, а
+                // нечитаемый присутствующий разговор — не «отсутствует»: расхождение
+                // и порча означают подменённую строку, а не повод гадать, чья она.
+                let payload_conversation = match payload
+                    .as_ref()
+                    .and_then(|value| value.get("conversation_id"))
+                {
+                    None => None,
+                    Some(value) => match value.as_str().and_then(|text| Uuid::parse_str(text).ok())
+                    {
+                        Some(parsed) => Some(parsed),
+                        None => return Ok(None),
                     },
                 };
-                if let Some(target) = target
-                    && crate::guarded_copy::is_guarded_in_tx(&mut *conn, target).await?
-                {
+                if payload_conversation.is_some() && payload_conversation != conversation_id {
                     return Ok(None);
+                }
+                // Команды с исполнением сверяются ещё и по нему: внешние ключи
+                // разговора и исполнения независимы, и чужой разговор в строке не
+                // должен маскировать исполнение защищённого ребёнка. Машина в строке
+                // обязана быть той, чьё соединение захватывает команду, иначе она
+                // уйдёт не тому воркеру.
+                let execution_targeted =
+                    kind == "start_execution" || kind == "deliver_input" || model_work(&kind);
+                if execution_targeted && machine_id != caller_machine {
+                    return Ok(None);
+                }
+                let mut targets: Vec<Uuid> = Vec::new();
+                if let Some(id) = conversation_id {
+                    targets.push(id);
+                }
+                if execution_targeted && let Some(id) = execution_id {
+                    let exec_target: Option<(Uuid, i64, Uuid)> = sqlx::query_as(
+                        "select e.conversation_id,e.generation,c.machine_id \
+                           from executions e join conversations c on c.id=e.conversation_id \
+                          where e.id=$1",
+                    )
+                    .bind(id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                    let Some((exec_conversation, exec_generation, exec_machine)) = exec_target
+                    else {
+                        return Ok(None);
+                    };
+                    if exec_machine != machine_id
+                        || (execution_generation.is_some()
+                            && execution_generation != Some(exec_generation))
+                    {
+                        return Ok(None);
+                    }
+                    targets.push(exec_conversation);
+                }
+                for target in targets {
+                    if crate::guarded_copy::is_guarded_in_tx(&mut *conn, target).await? {
+                        return Ok(None);
+                    }
                 }
             }
             // Перепроверка старта с рецептом форка. Свежий захват ещё не уходил воркеру:
