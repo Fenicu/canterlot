@@ -221,8 +221,12 @@ pub(super) async fn late_fork_cut(
     .await;
     let manifest = match published {
         Ok(Ok(Ok(manifest))) => manifest,
-        Ok(Err(error)) => {
+        Ok(Ok(Err(error))) => {
             tracing::warn!(kind = "late_fork_cut_publish_failed", error = %error, "checkpoint manifest publication failed");
+            return None;
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(kind = "late_fork_cut_publish_panicked", error = %error, "checkpoint manifest publication task failed");
             return None;
         }
         Err(_) => {
