@@ -952,7 +952,7 @@ mod tests {
     fn install_pending(
         catalog: &mut LiveCatalog,
     ) -> (SessionCatalogHandle, mpsc::Sender<CatalogAttempt>) {
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = crate::adapter::catalog_deadline_after(std::time::Duration::from_secs(5));
         let (handle, sender, guard) = SessionCatalogHandle::pending(deadline);
         let (tx, rx) = mpsc::channel(1);
         let token = catalog.current_token().unwrap();
