@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::Method;
 use canterlot_hub::{
-    executions::{self, ExecutionState},
+    executions,
     http::{self, AppState},
+    model::ExecutionState,
     session::{CAPABILITY_SESSION_CATALOG_CODEX_V1, Registry},
     testkit::{self, TestClient},
 };
