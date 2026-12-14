@@ -10,9 +10,11 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::collections::HashSet;
 use std::fmt;
+use std::fs::File;
 use std::io::Read as _;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use super::checkpoint::{
@@ -109,11 +111,21 @@ type StatIdentity = (u64, u64, u32);
 /// цепочки покоя с полной длиной и SHA-256 байтов и закреплённой
 /// идентичностью; для отсутствующего — явная первая граница, допустимая
 /// только при положительном доказательстве свежего процесса и проверенном
-/// `ENOENT` финальной записи под дескриптором корня. Сам файл покой
-/// живого процесса не доказывает: неподвижность и отсутствие хода до и
-/// после чтения обязан доказать вызывающий.
+/// `ENOENT` финальной записи под дескриптором корня. Дескрипторы корня и
+/// существующего файла удерживаются живыми в курсоре: открытая inode не
+/// может быть переиспользована файловой системой для нового файла, поэтому
+/// сверка свежего открытия с удержанным дескриптором закрывает пересоздание
+/// с тем же номером, которое одни числа идентичности не различают. Исходный
+/// канонический путь корня и файла привязан дословно: переименование корня
+/// со свежим ожиданием по новому пути курсор не удовлетворяет. Сам файл
+/// покой живого процесса не доказывает: неподвижность и отсутствие хода
+/// до и после чтения обязан доказать вызывающий.
 pub struct PreTurnCursor {
     first_input: bool,
+    root_path: PathBuf,
+    pinned_path: PathBuf,
+    root_fd: OwnedFd,
+    file_fd: Option<File>,
     file_name: String,
     session_id: String,
     cwd: String,
@@ -170,8 +182,11 @@ impl fmt::Debug for PreTurnCursor {
 
 /// Проверенное состояние файла после хода: байты снимка, полная статическая
 /// идентичность прочитанного файла, проверенная цепочка и срез префикса до
-/// единственного ожидаемого пользователя после курсора. Непрозрачна для
-/// отладки: пути, текст и идентификаторы записей наружу не выходят.
+/// единственного ожидаемого пользователя после курсора. Дескрипторы корня
+/// и файла удерживаются в самом доказательстве, независимо от времени
+/// жизни курсора перед ходом, а исходные пути привязаны дословно.
+/// Непрозрачна для отладки: пути, текст и идентификаторы записей наружу
+/// не выходят.
 pub struct SettledFileEvidence {
     bytes: Vec<u8>,
     settled: SettledSnapshot,
@@ -179,6 +194,10 @@ pub struct SettledFileEvidence {
     fingerprint: UserInputFingerprint,
     first_input: bool,
     cursor_leaf_id: Option<String>,
+    root_path: PathBuf,
+    pinned_path: PathBuf,
+    root_fd: OwnedFd,
+    file_fd: File,
     file_name: String,
     session_id: String,
     cwd: String,
@@ -583,42 +602,63 @@ fn stat_entry_error(error: rustix::io::Errno) -> CaptureError {
     }
 }
 
+/// Прочитанный файл вместе с дескрипторами, под которыми он читался:
+/// вызывающие фазы удерживают их живыми, чтобы поздняя сверка шла с тем
+/// же открытым объектом, а не только с числами когда-то виденной записи.
 struct PinnedRead {
     bytes: Vec<u8>,
     root_identity: StatIdentity,
     pinned_identity: StatIdentity,
     full_identity: FileIdentity,
+    root_fd: OwnedFd,
+    file_fd: File,
 }
 
 enum PinnedProbe {
     Present(PinnedRead),
-    Absent { root_identity: StatIdentity },
+    Absent {
+        root_identity: StatIdentity,
+        root_fd: OwnedFd,
+    },
 }
 
 fn root_identity_of(stat: &rustix::fs::Stat) -> StatIdentity {
     (stat.st_dev, stat.st_ino, stat.st_uid)
 }
 
+fn root_fd_identity(root_fd: &OwnedFd) -> Result<StatIdentity, CaptureError> {
+    let stat = rustix::fs::fstat(root_fd).map_err(|_| CaptureError::Unreadable)?;
+    Ok(root_identity_of(&stat))
+}
+
+fn file_fd_identity(file: &File) -> Result<StatIdentity, CaptureError> {
+    let meta = file.metadata().map_err(|_| CaptureError::Unreadable)?;
+    Ok((meta.dev(), meta.ino(), meta.uid()))
+}
+
 /// Проверка финальной записи под уже открытым дескриптором корня. Только
 /// повторное `ENOENT` при неизменной идентичности корня даёт отсутствие:
-/// ошибка открытия корня, ссылка или иной путь сюда не доходят.
+/// ошибка открытия корня, ссылка или иной путь сюда не доходят. Дескриптор
+/// возвращается вызывающему, чтобы первая граница удерживала именно тот
+/// каталог, под которым отсутствие было проверено.
 fn probe_absent_entry(
-    root_fd: &std::os::fd::OwnedFd,
+    root_fd: OwnedFd,
+    root_identity: StatIdentity,
     name: &str,
 ) -> Result<PinnedProbe, CaptureError> {
-    let root_identity =
-        root_identity_of(&rustix::fs::fstat(root_fd).map_err(|_| CaptureError::Unreadable)?);
-    match rustix::fs::statat(root_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+    match rustix::fs::statat(&root_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
         Err(rustix::io::Errno::NOENT) => {}
         Ok(_) => return Err(CaptureError::ChangedDuringRead),
         Err(error) => return Err(stat_entry_error(error)),
     }
-    let root_after = rustix::fs::fstat(root_fd).map_err(|_| CaptureError::Unreadable)?;
-    if root_identity_of(&root_after) != root_identity {
+    if root_fd_identity(&root_fd)? != root_identity {
         return Err(CaptureError::ChangedDuringRead);
     }
-    match rustix::fs::statat(root_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-        Err(rustix::io::Errno::NOENT) => Ok(PinnedProbe::Absent { root_identity }),
+    match rustix::fs::statat(&root_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => Ok(PinnedProbe::Absent {
+            root_identity,
+            root_fd,
+        }),
         Ok(_) => Err(CaptureError::ChangedDuringRead),
         Err(error) => Err(stat_entry_error(error)),
     }
@@ -640,7 +680,7 @@ fn probe_pinned_file(root: &Path, name: &str) -> Result<PinnedProbe, CaptureErro
     let pre_entry = match rustix::fs::statat(&root_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
     {
         Ok(entry) => entry,
-        Err(rustix::io::Errno::NOENT) => return probe_absent_entry(&root_fd, name),
+        Err(rustix::io::Errno::NOENT) => return probe_absent_entry(root_fd, root_identity, name),
         Err(error) => return Err(stat_entry_error(error)),
     };
     if !regular_owned(&pre_entry) {
@@ -693,6 +733,8 @@ fn probe_pinned_file(root: &Path, name: &str) -> Result<PinnedProbe, CaptureErro
         root_identity,
         pinned_identity,
         full_identity: pre_identity,
+        root_fd,
+        file_fd: file,
     }))
 }
 
@@ -897,15 +939,21 @@ fn validate_settled_baseline(
 /// и более раннего ввода, связанном с точным нативным id, и повторном
 /// `ENOENT` финальной записи под открытым корнем; отсутствующий корень,
 /// ссылки, ошибки пути и потерянный файл продолжения первым ходом не
-/// становятся. Вызывающий обязан отдельно доказать неподвижность живого
-/// процесса: байты покоя сами по себе не доказывают.
+/// становятся. Дескриптор корня (и файла существующей базы) удерживается
+/// в курсоре вместе с дословным исходным путём: позднее сверка идёт с
+/// этим открытым объектом и путём, а не только с числами идентичности.
+/// Вызывающий обязан отдельно доказать неподвижность живого процесса:
+/// байты покоя сами по себе не доказывают.
 pub fn capture_pre_turn_cursor(
     expectation: &PinnedSessionExpectation<'_>,
     fresh_proof: Option<&FreshProcessProof>,
 ) -> Result<PreTurnCursor, CaptureError> {
     let name = validate_pinned_expectation(expectation)?;
     match probe_pinned_file(expectation.session_root, &name)? {
-        PinnedProbe::Absent { root_identity } => {
+        PinnedProbe::Absent {
+            root_identity,
+            root_fd,
+        } => {
             let proven =
                 fresh_proof.is_some_and(|proof| proof.proves_fresh_for(expectation.session_id));
             if !proven {
@@ -913,6 +961,10 @@ pub fn capture_pre_turn_cursor(
             }
             Ok(PreTurnCursor {
                 first_input: true,
+                root_path: expectation.session_root.to_path_buf(),
+                pinned_path: expectation.pinned_session_path.to_path_buf(),
+                root_fd,
+                file_fd: None,
                 file_name: name,
                 session_id: expectation.session_id.to_owned(),
                 cwd: expectation.cwd.to_owned(),
@@ -928,6 +980,10 @@ pub fn capture_pre_turn_cursor(
                 validate_settled_baseline(&read.bytes, expectation.session_id, expectation.cwd)?;
             Ok(PreTurnCursor {
                 first_input: false,
+                root_path: expectation.session_root.to_path_buf(),
+                pinned_path: expectation.pinned_session_path.to_path_buf(),
+                root_fd: read.root_fd,
+                file_fd: Some(read.file_fd),
                 file_name: name,
                 session_id: expectation.session_id.to_owned(),
                 cwd: expectation.cwd.to_owned(),
@@ -982,12 +1038,22 @@ fn users_after_cursor(
 
 fn expectation_matches(
     expectation: &PinnedSessionExpectation<'_>,
+    root_path: &Path,
+    pinned_path: &Path,
     name: &str,
     session_id: &str,
     cwd: &str,
 ) -> Result<(), CaptureError> {
     let checked_name = validate_pinned_expectation(expectation)?;
-    if checked_name != name || expectation.session_id != session_id || expectation.cwd != cwd {
+    // Исходный канонический путь корня и файла привязан дословно:
+    // переименованный корень по новому пути старое доказательство
+    // не удовлетворяет, даже если его inode тот же самый.
+    if checked_name != name
+        || expectation.session_root != root_path
+        || expectation.pinned_session_path != pinned_path
+        || expectation.session_id != session_id
+        || expectation.cwd != cwd
+    {
         return Err(CaptureError::InvalidInput);
     }
     Ok(())
@@ -999,9 +1065,12 @@ fn expectation_matches(
 /// Для продолжающегося хода идентичность файла (устройство, inode,
 /// владелец) обязана остаться прежней при допустимом обычном росте от
 /// дописывания, а старый префикс — совпасть по длине, границе строки,
-/// длине и SHA-256; для первого хода появление файла — ожидаемый переход
-/// от проверенного отсутствия. Новая цепочка ограничена теми же
-/// 4 МиБ / 4096 записей, проверяется валидатором снимка по точному
+/// длине и SHA-256; свежее открытие сверяется также с дескрипторами,
+/// удержанными курсором, и с его дословным исходным путём. Для первого
+/// хода появление файла — ожидаемый переход от проверенного отсутствия,
+/// а доказательство удерживает собственные дескрипторы этого чтения.
+/// Новая цепочка ограничена теми же 4 МиБ / 4096 записей, проверяется
+/// валидатором снимка по точному
 /// нативному id и фактическому каталогу запуска, и после курсора обязан
 /// быть ровно один пользователь с ожидаемым отпечатком. Файл при этом
 /// покой живого процесса, его лист в памяти и простаивание не доказывает:
@@ -1017,6 +1086,8 @@ pub fn verify_settled_after_turn(
     }
     let name = validate_pinned_expectation(expectation)?;
     if name != cursor.file_name
+        || expectation.session_root != cursor.root_path.as_path()
+        || expectation.pinned_session_path != cursor.pinned_path.as_path()
         || expectation.session_id != cursor.session_id
         || expectation.cwd != cursor.cwd
     {
@@ -1026,8 +1097,22 @@ pub fn verify_settled_after_turn(
         PinnedProbe::Present(read) => read,
         PinnedProbe::Absent { .. } => return Err(CaptureError::MissingFile),
     };
-    if read.root_identity != cursor.root_identity {
+    // Свежее открытие обязано совпасть и с сохранёнными числами, и с
+    // удержанными дескрипторами: пока они открыты, inode исходных объектов
+    // не может достаться пересозданному файлу или другому каталогу.
+    if read.root_identity != cursor.root_identity
+        || root_fd_identity(&cursor.root_fd)? != read.root_identity
+    {
         return Err(CaptureError::FileIdentityChanged);
+    }
+    if !cursor.first_input {
+        let retained_file = cursor
+            .file_fd
+            .as_ref()
+            .ok_or(CaptureError::FileIdentityChanged)?;
+        if file_fd_identity(retained_file)? != read.pinned_identity {
+            return Err(CaptureError::FileIdentityChanged);
+        }
     }
     if let Some(pinned_identity) = cursor.pinned_identity
         && read.pinned_identity != pinned_identity
@@ -1090,6 +1175,10 @@ pub fn verify_settled_after_turn(
         fingerprint: prompt_fingerprint,
         first_input: cursor.first_input,
         cursor_leaf_id: cursor.leaf_id.clone(),
+        root_path: cursor.root_path.clone(),
+        pinned_path: cursor.pinned_path.clone(),
+        root_fd: read.root_fd,
+        file_fd: read.file_fd,
         file_name: name,
         session_id: cursor.session_id.clone(),
         cwd: cursor.cwd.clone(),
@@ -1100,7 +1189,8 @@ pub fn verify_settled_after_turn(
 }
 
 /// Повторно прочитать файл и подтвердить, что он остался тем же самым, что
-/// в доказательстве после хода: корень и файл — по идентичности, байты —
+/// в доказательстве после хода: путь — дословно исходный, корень и файл —
+/// по идентичности и по дескрипторам, удержанным доказательством, байты —
 /// целиком, метаданные — полным статическим совпадением, снимок и срез —
 /// повторной проверкой валидаторов. Замена с тем же содержимым, изменённый
 /// префикс и дописывание между чтениями подтверждение не проходят.
@@ -1110,6 +1200,8 @@ pub fn confirm_settled_file(
 ) -> Result<(), CaptureError> {
     expectation_matches(
         expectation,
+        &evidence.root_path,
+        &evidence.pinned_path,
         &evidence.file_name,
         &evidence.session_id,
         &evidence.cwd,
@@ -1118,8 +1210,12 @@ pub fn confirm_settled_file(
         PinnedProbe::Present(read) => read,
         PinnedProbe::Absent { .. } => return Err(CaptureError::EvidenceMismatch),
     };
+    // Независимо от курсора: свежее чтение сверяется с дескрипторами,
+    // удержанными самим доказательством, и с сохранёнными числами.
     if read.root_identity != evidence.root_identity
+        || root_fd_identity(&evidence.root_fd)? != read.root_identity
         || read.pinned_identity != evidence.pinned_identity
+        || file_fd_identity(&evidence.file_fd)? != read.pinned_identity
     {
         return Err(CaptureError::FileIdentityChanged);
     }
@@ -2460,7 +2556,8 @@ mod tests {
             Err(CaptureError::InvalidInput)
         );
 
-        // Другой корень с дословной копией файла: идентичность корня чужая.
+        // Другой корень с дословной копией файла: путь не исходный, поэтому
+        // ожидание отклоняется до всякого чтения по нему.
         let other_dir = TempDir::new().unwrap();
         let other_root = fs::canonicalize(other_dir.path()).unwrap();
         let other_pinned = other_root.join(NAME);
@@ -2477,11 +2574,11 @@ mod tests {
                 user_input_fingerprint("beta-secret-text"),
             )
             .err(),
-            Some(CaptureError::FileIdentityChanged)
+            Some(CaptureError::InvalidInput)
         );
         assert_eq!(
             confirm_settled_file(&evidence, &other_root_expectation),
-            Err(CaptureError::FileIdentityChanged)
+            Err(CaptureError::InvalidInput)
         );
     }
 
@@ -2553,6 +2650,173 @@ mod tests {
         let error = CaptureError::UnprovenFreshProcess;
         let shown = format!("{error} {error:?}");
         assert!(!shown.contains("canary"), "{shown}");
+    }
+
+    #[test]
+    fn retained_cursor_pin_still_reads_unlinked_original_and_refuses_recreate() {
+        use std::os::unix::fs::FileExt as _;
+
+        let fx = Fixture::new(alpha_beta_lines());
+        let baseline = bytes_of(&fx.lines[..6]);
+        fs::write(&fx.pinned, &baseline).unwrap();
+        let expectation = fx.expectation();
+        let cursor = capture_pre_turn_cursor(&expectation, None).unwrap();
+        assert_eq!(root_fd_identity(&cursor.root_fd), Ok(cursor.root_identity));
+
+        // После отцепления имени удержанный дескриптор всё ещё читает
+        // исходную базу: номер inode при этом никому не переиспользуется.
+        fs::remove_file(&fx.pinned).unwrap();
+        let retained = cursor.file_fd.as_ref().unwrap();
+        let mut prefix = vec![0u8; baseline.len()];
+        retained.read_exact_at(&mut prefix, 0).unwrap();
+        assert_eq!(prefix, baseline);
+
+        // Новый файл по тому же пути с содержимым завершённого хода —
+        // другой открытый объект, а не продолжение закреплённого.
+        fs::write(&fx.pinned, &fx.bytes).unwrap();
+        assert_eq!(
+            verify_settled_after_turn(
+                &cursor,
+                &expectation,
+                user_input_fingerprint("beta-secret-text"),
+            )
+            .err(),
+            Some(CaptureError::FileIdentityChanged)
+        );
+    }
+
+    #[test]
+    fn evidence_retains_its_own_pin_after_cursor_is_dropped() {
+        use std::os::unix::fs::FileExt as _;
+
+        let fx = Fixture::new(alpha_beta_lines());
+        let (cursor, evidence) = fx.beta_evidence();
+        drop(cursor);
+        let expectation = fx.expectation();
+        assert_eq!(confirm_settled_file(&evidence, &expectation), Ok(()));
+
+        // Доказательство удерживает собственный дескриптор файла:
+        // после отцепления имени он всё ещё читает подтверждённые байты.
+        fs::remove_file(&fx.pinned).unwrap();
+        let mut retained = vec![0u8; evidence.bytes().len()];
+        evidence.file_fd.read_exact_at(&mut retained, 0).unwrap();
+        assert_eq!(retained.as_slice(), evidence.bytes());
+
+        // Пересозданный по тому же пути файл с теми же байтами
+        // подтверждению по удержанному дескриптору не удовлетворяет.
+        fs::write(&fx.pinned, &fx.bytes).unwrap();
+        assert_eq!(
+            confirm_settled_file(&evidence, &expectation),
+            Err(CaptureError::FileIdentityChanged)
+        );
+    }
+
+    #[test]
+    fn renamed_root_with_new_expectation_cannot_satisfy_old_cursor_or_evidence() {
+        let fx = Fixture::new(alpha_beta_lines());
+        let subroot = fx.root.join("sessions");
+        fs::create_dir(&subroot).unwrap();
+        let pinned = subroot.join(NAME);
+        fs::write(&pinned, bytes_of(&fx.lines[..6])).unwrap();
+        let expectation = PinnedSessionExpectation {
+            session_root: &subroot,
+            pinned_session_path: &pinned,
+            session_id: SID,
+            cwd: CWD,
+        };
+        let cursor = capture_pre_turn_cursor(&expectation, None).unwrap();
+        fs::write(&pinned, &fx.bytes).unwrap();
+        let evidence = verify_settled_after_turn(
+            &cursor,
+            &expectation,
+            user_input_fingerprint("beta-secret-text"),
+        )
+        .unwrap();
+
+        // Тот же каталог под новым именем: inode прежний, путь — нет.
+        let renamed = fx.root.join("sessions-renamed");
+        let renamed_pinned = renamed.join(NAME);
+        fs::rename(&subroot, &renamed).unwrap();
+        assert_eq!(root_fd_identity(&cursor.root_fd), Ok(cursor.root_identity));
+        let renamed_expectation = PinnedSessionExpectation {
+            session_root: &renamed,
+            pinned_session_path: &renamed_pinned,
+            session_id: SID,
+            cwd: CWD,
+        };
+        assert_eq!(
+            verify_settled_after_turn(
+                &cursor,
+                &renamed_expectation,
+                user_input_fingerprint("beta-secret-text"),
+            )
+            .err(),
+            Some(CaptureError::InvalidInput)
+        );
+        assert_eq!(
+            confirm_settled_file(&evidence, &renamed_expectation),
+            Err(CaptureError::InvalidInput)
+        );
+
+        // Исходный путь восстановлен — то же доказательство снова годно.
+        fs::rename(&renamed, &subroot).unwrap();
+        assert_eq!(confirm_settled_file(&evidence, &expectation), Ok(()));
+    }
+
+    #[test]
+    fn first_input_cursor_retains_root_descriptor_and_exact_root_path() {
+        let fx = Fixture::new(alpha_beta_lines());
+        let subroot = fx.root.join("sessions");
+        fs::create_dir(&subroot).unwrap();
+        let pinned = subroot.join(NAME);
+        let expectation = PinnedSessionExpectation {
+            session_root: &subroot,
+            pinned_session_path: &pinned,
+            session_id: SID,
+            cwd: CWD,
+        };
+        let proof = fx.fresh_proof();
+        let cursor = capture_pre_turn_cursor(&expectation, Some(&proof)).unwrap();
+        assert!(cursor.is_first_input());
+        assert!(cursor.file_fd.is_none());
+        assert_eq!(root_fd_identity(&cursor.root_fd), Ok(cursor.root_identity));
+
+        // Первый ход создаёт файл в удержанном корне; доказательство
+        // появляется уже со своими дескрипторами файла и корня.
+        let first = fx.bytes_of_first();
+        fs::write(&pinned, &first).unwrap();
+        let evidence = verify_settled_after_turn(
+            &cursor,
+            &expectation,
+            user_input_fingerprint("alpha-secret-text"),
+        )
+        .unwrap();
+
+        let renamed = fx.root.join("sessions-renamed");
+        let renamed_pinned = renamed.join(NAME);
+        fs::rename(&subroot, &renamed).unwrap();
+        let renamed_expectation = PinnedSessionExpectation {
+            session_root: &renamed,
+            pinned_session_path: &renamed_pinned,
+            session_id: SID,
+            cwd: CWD,
+        };
+        assert_eq!(
+            verify_settled_after_turn(
+                &cursor,
+                &renamed_expectation,
+                user_input_fingerprint("alpha-secret-text"),
+            )
+            .err(),
+            Some(CaptureError::InvalidInput)
+        );
+        assert_eq!(
+            confirm_settled_file(&evidence, &renamed_expectation),
+            Err(CaptureError::InvalidInput)
+        );
+
+        fs::rename(&renamed, &subroot).unwrap();
+        assert_eq!(confirm_settled_file(&evidence, &expectation), Ok(()));
     }
 
     #[test]
