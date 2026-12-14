@@ -1308,11 +1308,20 @@ fn assert_record_with_hint(
     spec: &InstructionSpec,
     dil_seen: bool,
 ) {
-    let record = read_record(dir, thread).unwrap_or_else(|| panic!("no record for {thread}"));
+    let mut record = read_record(dir, thread).unwrap_or_else(|| panic!("no record for {thread}"));
+    // Запись до появления поля читается как «ревизии подсказки не видел».
+    let inline = record
+        .get("inline_revision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    assert_eq!(inline, 0, "these cases install no inline guidance");
+    if let Some(fields) = record.as_object_mut() {
+        fields.remove("inline_revision");
+    }
     assert_eq!(
         record,
         json!({"mode": spec.mode, "preset_id": spec.preset_id, "revision": spec.revision,
-               "dil_seen": dil_seen, "inline_revision": 0})
+               "dil_seen": dil_seen})
     );
 }
 
