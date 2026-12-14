@@ -127,6 +127,73 @@ pub(crate) fn non_empty(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
 
+/// Подтверждённая ревизия согласия, с которой главный ответ действительно получил
+/// инструкцию подсказки. Проверяются все привязки сразу: положительное поле блока,
+/// принятый обычный ввод владельца, его команда и запуск того же исполнения и поколения
+/// с ровно той же ревизией. Любое расхождение или позднее принятие даёт `None`:
+/// ответ остаётся обычным текстом, а чат не отклоняется.
+async fn confirmed_inline_revision(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+    input: Option<Uuid>,
+    fact: &BlockStarted,
+    main_assistant_text: bool,
+) -> Result<Option<i64>, sqlx::Error> {
+    if !main_assistant_text || fact.inline_suggestion_revision == 0 {
+        return Ok(None);
+    }
+    let Ok(claimed) = i64::try_from(fact.inline_suggestion_revision) else {
+        return Ok(None);
+    };
+    if claimed <= 0 {
+        return Ok(None);
+    }
+    let Some(input) = input else {
+        return Ok(None);
+    };
+    sqlx::query_scalar(
+        "select requested.revision
+           from commands delivered
+           join inputs i on i.command_id = delivered.id
+           join executions e on e.id = delivered.execution_id
+           join lateral (
+               select (start.payload->>'inline_suggestion_revision')::bigint as revision
+                 from commands start
+                where start.execution_id = e.id
+                  and start.machine_id = delivered.machine_id
+                  and start.kind = 'start_execution'
+                  and start.execution_generation = e.generation
+                  and start.dispatch_attempt > 0
+                order by start.created_at desc
+                limit 1
+           ) requested on true
+          where delivered.id = $1
+            and delivered.kind = 'deliver_input'
+            and delivered.machine_id = $2
+            and delivered.execution_id = $3
+            and delivered.conversation_id = $4
+            and delivered.execution_generation = e.generation
+            and delivered.dispatch_attempt > 0
+            and e.conversation_id = $4
+            and i.conversation_id = $4
+            and i.state = 'accepted'
+            and i.agent_confirmed_at is not null
+            and i.owner_authored
+            and i.origin is null
+            and not i.service_note
+            and i.idempotency_key not like 'scheduled-input:%'
+            and i.idempotency_key not like 'secret:%'
+            and requested.revision = $5",
+    )
+    .bind(input)
+    .bind(run.machine_id)
+    .bind(run.execution_id)
+    .bind(run.conversation_id)
+    .bind(claimed)
+    .fetch_optional(conn)
+    .await
+}
+
 pub async fn start_block(
     conn: &mut PgConnection,
     run: &ExecutionRef,
@@ -167,8 +234,12 @@ pub async fn start_block(
         && fact.kind == "text"
         && parent.is_none()
         && crate::agents::is_main_agent(&fact.agent);
-    let inserted = sqlx::query("insert into blocks (block_id, execution_id, conversation_id, kind, state, rev, input_command_id, parent_block_id, agent, model, tool_name, summary, approved_by, main_assistant_text, line_count) select $1, e.id, e.conversation_id, $4, 'streaming', $5, $6, $7, $9, $10, nullif($11,''), nullif($12,''), nullif($13,''), $14, case when $4='tool_result' then 0 end from executions e join conversations c on c.id = e.conversation_id where e.id = $2 and c.id = $3 and c.machine_id = $8 and ($6::uuid is null or exists (select 1 from commands cmd where cmd.id = $6 and cmd.execution_id = e.id and cmd.machine_id = $8 and cmd.kind = 'deliver_input')) and ($7::uuid is null or exists (select 1 from blocks b where b.block_id = $7 and b.conversation_id = e.conversation_id)) on conflict (block_id) do nothing")
-        .bind(block_id).bind(run.execution_id).bind(run.conversation_id).bind(&fact.kind).bind(rev(fact.rev)?).bind(input).bind(parent).bind(run.machine_id).bind(if fact.agent.is_empty(){"main"}else{&fact.agent}).bind(&fact.model).bind(&fact.tool_name).bind(&fact.summary).bind(&fact.approved_by).bind(main_assistant_text).execute(&mut *conn).await?.rows_affected();
+    // Подтверждение установленной инструкции принимается только у достоверного
+    // главного текста: иначе поле блока остаётся пустым, а ответ — обычным.
+    let inline_suggestion_revision =
+        confirmed_inline_revision(conn, run, input, fact, main_assistant_text).await?;
+    let inserted = sqlx::query("insert into blocks (block_id, execution_id, conversation_id, kind, state, rev, input_command_id, parent_block_id, agent, model, tool_name, summary, approved_by, main_assistant_text, inline_suggestion_revision, line_count) select $1, e.id, e.conversation_id, $4, 'streaming', $5, $6, $7, $9, $10, nullif($11,''), nullif($12,''), nullif($13,''), $14, $15, case when $4='tool_result' then 0 end from executions e join conversations c on c.id = e.conversation_id where e.id = $2 and c.id = $3 and c.machine_id = $8 and ($6::uuid is null or exists (select 1 from commands cmd where cmd.id = $6 and cmd.execution_id = e.id and cmd.machine_id = $8 and cmd.kind = 'deliver_input')) and ($7::uuid is null or exists (select 1 from blocks b where b.block_id = $7 and b.conversation_id = e.conversation_id)) on conflict (block_id) do nothing")
+        .bind(block_id).bind(run.execution_id).bind(run.conversation_id).bind(&fact.kind).bind(rev(fact.rev)?).bind(input).bind(parent).bind(run.machine_id).bind(if fact.agent.is_empty(){"main"}else{&fact.agent}).bind(&fact.model).bind(&fact.tool_name).bind(&fact.summary).bind(&fact.approved_by).bind(main_assistant_text).bind(inline_suggestion_revision).execute(&mut *conn).await?.rows_affected();
     if inserted == 0 {
         return Ok(BlockOutcome::Ignored(BlockIgnored::UnknownBlock));
     }

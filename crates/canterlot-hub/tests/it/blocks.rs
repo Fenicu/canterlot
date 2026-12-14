@@ -177,6 +177,178 @@ async fn history_provenance(pool: &PgPool, run: &Run, ids: &[Uuid]) -> Vec<bool>
         .collect()
 }
 
+async fn set_start_revision(pool: &PgPool, run: &Run, revision: i64) {
+    let updated = sqlx::query(
+        "update commands
+            set payload = payload || jsonb_build_object('inline_suggestion_revision', $2::bigint),
+                dispatch_attempt = 1
+          where execution_id = $1 and kind = 'start_execution'",
+    )
+    .bind(run.execution.execution_id)
+    .bind(revision)
+    .execute(pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(updated, 1, "the start command carries the revision");
+}
+
+/// Принятый обычный ввод владельца: команда того же исполнения и подтверждение агента.
+async fn owner_turn(pool: &PgPool, run: &Run) -> Uuid {
+    let command = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands
+             (id, machine_id, conversation_id, execution_id, execution_generation,
+              kind, payload, delivery_state, dispatch_attempt)
+         values ($1, $2, $3, $4, $5, 'deliver_input', '{}', 'completed', 1)",
+    )
+    .bind(command)
+    .bind(run.seed.machine_id)
+    .bind(run.seed.conversation_id)
+    .bind(run.execution.execution_id)
+    .bind(run.execution.generation)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into inputs
+             (id, conversation_id, owner_id, input_seq, idempotency_key, content, state,
+              command_id, received_at, owner_authored, agent_confirmed_at)
+         select $1, $2, $3, coalesce(max(input_seq), 0) + 1, $4, '[]', 'accepted',
+                $5, clock_timestamp(), true, clock_timestamp()
+           from inputs where conversation_id = $2",
+    )
+    .bind(Uuid::now_v7())
+    .bind(run.seed.conversation_id)
+    .bind(run.seed.owner_id)
+    .bind(Uuid::now_v7().to_string())
+    .bind(command)
+    .execute(pool)
+    .await
+    .unwrap();
+    command
+}
+
+fn start_inline_text(id: Uuid, input: Uuid, revision: u64) -> Body {
+    Body::BlockStarted(BlockStarted {
+        block_id: id.to_string(),
+        rev: 0,
+        kind: "text".into(),
+        input_command_id: input.to_string(),
+        agent: "main".into(),
+        model: "demo".into(),
+        main_assistant_text: true,
+        inline_suggestion_revision: revision,
+        ..Default::default()
+    })
+}
+
+async fn stored_inline(pool: &PgPool, id: Uuid) -> Option<i64> {
+    sqlx::query_scalar("select inline_suggestion_revision from blocks where block_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn confirmed_inline_revision_is_stored_only_with_all_bindings(pool: PgPool) -> TestResult {
+    let mut run = Run::new(&pool).await;
+    set_start_revision(&pool, &run, 4).await;
+    let good = owner_turn(&pool, &run).await;
+    let stale = owner_turn(&pool, &run).await;
+    // Пересланный ввод остаётся owner_authored, но происхождение уже не прямое.
+    let forwarded = owner_turn(&pool, &run).await;
+    sqlx::query("update inputs set origin = '{\"from\":\"other\"}'::jsonb where command_id = $1")
+        .bind(forwarded)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let scheduled = owner_turn(&pool, &run).await;
+    sqlx::query(
+        "update inputs set owner_authored = false, idempotency_key = 'scheduled-input:test'
+          where command_id = $1",
+    )
+    .bind(scheduled)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let service = owner_turn(&pool, &run).await;
+    sqlx::query(
+        "update inputs set owner_authored = false, service_note = true where command_id = $1",
+    )
+    .bind(service)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let late = owner_turn(&pool, &run).await;
+    sqlx::query(
+        "update inputs set state = 'queued', agent_confirmed_at = null where command_id = $1",
+    )
+    .bind(late)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ids = [
+        Uuid::now_v7(), // good
+        Uuid::now_v7(), // stale requested revision
+        Uuid::now_v7(), // absent on the block
+        Uuid::now_v7(), // forwarded origin even with owner_authored
+        Uuid::now_v7(), // scheduled input
+        Uuid::now_v7(), // service note
+        Uuid::now_v7(), // acceptance unknown
+        Uuid::now_v7(), // reasoning, not a main text
+    ];
+    run.send(vec![
+        start_inline_text(ids[0], good, 4),
+        start_inline_text(ids[1], stale, 5),
+        Body::BlockStarted(BlockStarted {
+            block_id: ids[2].to_string(),
+            rev: 0,
+            kind: "text".into(),
+            input_command_id: good.to_string(),
+            agent: "main".into(),
+            main_assistant_text: true,
+            ..Default::default()
+        }),
+        start_inline_text(ids[3], forwarded, 4),
+        start_inline_text(ids[4], scheduled, 4),
+        start_inline_text(ids[5], service, 4),
+        start_inline_text(ids[6], late, 4),
+        Body::BlockStarted(BlockStarted {
+            block_id: ids[7].to_string(),
+            rev: 0,
+            kind: "reasoning".into(),
+            input_command_id: good.to_string(),
+            agent: "main".into(),
+            main_assistant_text: true,
+            inline_suggestion_revision: 4,
+            ..Default::default()
+        }),
+    ])
+    .await;
+    assert_eq!(stored_inline(&pool, ids[0]).await, Some(4));
+    for id in &ids[1..] {
+        assert_eq!(
+            stored_inline(&pool, *id).await,
+            None,
+            "no proof may store a revision: {id}"
+        );
+    }
+    // Повтор того же блока без подтверждения доверие не повышает.
+    run.send(vec![Body::BlockStarted(BlockStarted {
+        block_id: ids[0].to_string(),
+        rev: 0,
+        kind: "text".into(),
+        input_command_id: good.to_string(),
+        agent: "main".into(),
+        main_assistant_text: true,
+        ..Default::default()
+    })])
+    .await;
+    assert_eq!(stored_inline(&pool, ids[0]).await, Some(4));
+    Ok(())
+}
+
 async fn block_lifecycle_materializes_text(pool: PgPool) -> TestResult {
     let mut run = Run::new(&pool).await;
     let id = Uuid::now_v7();
@@ -1396,6 +1568,7 @@ async fn block_text_cases() {
         oversized_final_uses_checksum_only_and_hub_verifies,
         nul_in_deltas_and_final_is_replaced_and_keeps_the_checksum_valid,
         confirmed_main_text_is_true_in_event_and_history,
+        confirmed_inline_revision_is_stored_only_with_all_bindings,
         unprovenanced_text_stays_false_and_a_repeat_cannot_raise_it,
         impossible_provenance_combinations_stay_false,
     );
