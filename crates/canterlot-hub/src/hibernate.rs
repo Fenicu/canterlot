@@ -168,73 +168,79 @@ struct Candidate {
 const HISTORIC_UNCERTAINTY_SQL: &str = r#"exists(
              select 1 from commands uc
              join executions old_e on old_e.id = uc.execution_id
-             join executions live_e on live_e.conversation_id = i.conversation_id
+             join executions live_e on live_e.conversation_id = @I@.conversation_id
                and live_e.state in ('created','starting','running','stopping')
                and live_e.generation > old_e.generation
                and live_e.native_conversation_id = old_e.native_conversation_id
-             join inputs later_i on later_i.conversation_id = i.conversation_id
-               and later_i.input_seq > i.input_seq
+             join inputs later_i on later_i.conversation_id = @I@.conversation_id
+               and later_i.input_seq > @I@.input_seq
                and later_i.state = 'accepted'
                and later_i.agent_confirmed_at is not null
                and later_i.agent_confirmed_at > uc.completed_at
              join commands later_c on later_c.id = later_i.command_id
                and later_c.kind = 'deliver_input'
-               and later_c.conversation_id = i.conversation_id
+               and later_c.conversation_id = @I@.conversation_id
                and later_c.delivery_state = 'completed'
                and later_c.last_status = 'accepted'
              join executions later_e on later_e.id = later_c.execution_id
-               and later_e.conversation_id = i.conversation_id
+               and later_e.conversation_id = @I@.conversation_id
                and later_e.generation >= old_e.generation
                and later_c.execution_generation = later_e.generation
                and later_e.native_conversation_id = old_e.native_conversation_id
              join runs r on r.input_command_id = later_c.id
                and r.execution_id = later_c.execution_id
-               and r.conversation_id = i.conversation_id
+               and r.conversation_id = @I@.conversation_id
                and r.finished_at is not null
                and r.outcome = 'completed'
                and not r.forced_close
-             where uc.conversation_id = i.conversation_id
+             where uc.conversation_id = @I@.conversation_id
                and uc.kind in ('deliver_input','steer_input')
                and uc.delivery_state = 'completed'
                and uc.last_status = 'acceptance_undetermined'
                and uc.completed_at is not null
                and uc.execution_id is not null
                and uc.execution_generation = old_e.generation
-               and old_e.conversation_id = i.conversation_id
+               and old_e.conversation_id = @I@.conversation_id
                and old_e.state in ('stopped','failed')
                and old_e.native_conversation_id is not null
-               and case when uc.kind = 'steer_input' then uc.target_command_id else uc.id end = i.command_id
+               and case when uc.kind = 'steer_input' then uc.target_command_id else uc.id end = @I@.command_id
                and (uc.kind <> 'steer_input'
                     or exists(select 1 from commands held_d
-                              where held_d.id = i.command_id
-                                and held_d.conversation_id = i.conversation_id
+                              where held_d.id = @I@.command_id
+                                and held_d.conversation_id = @I@.conversation_id
                                 and held_d.kind = 'deliver_input'
                                 and held_d.delivery_state = 'held'
                                 and held_d.dispatch_attempt = 0
                                 and held_d.execution_id is null
                                 and held_d.dispatch_claimed_at is null))
                and not exists(select 1 from commands infl
-                              where infl.conversation_id = i.conversation_id
+                              where infl.conversation_id = @I@.conversation_id
                                 and infl.delivery_state <> 'completed'
                                 and ((infl.kind = 'steer_input'
-                                      and infl.target_command_id = i.command_id
+                                      and infl.target_command_id = @I@.command_id
                                       and infl.id <> uc.id
                                       and (infl.dispatch_claimed_at is not null
                                            or infl.delivery_state = 'stored_on_machine'
                                            or infl.execution_id = live_e.id))
                                      or (infl.kind = 'deliver_input'
-                                         and infl.id = i.command_id
+                                         and infl.id = @I@.command_id
                                          and infl.id <> uc.id
                                          and (infl.dispatch_attempt > 0
                                               or infl.dispatch_claimed_at is not null
                                               or infl.execution_id is not null))))
                and not exists(select 1 from commands other_uc
                               where other_uc.id <> uc.id
-                                and other_uc.conversation_id = i.conversation_id
+                                and other_uc.conversation_id = @I@.conversation_id
                                 and other_uc.kind in ('deliver_input','steer_input')
                                 and case when other_uc.kind = 'steer_input'
-                                         then other_uc.target_command_id else other_uc.id end = i.command_id
+                                         then other_uc.target_command_id else other_uc.id end = @I@.command_id
                                 and other_uc.last_status = 'acceptance_undetermined'))"#;
+
+/// Тот же предикат для запроса с другим именем входной таблицы: условия одни,
+/// различается только ссылка на сам неподтверждённый ввод.
+pub(crate) fn historic_uncertainty_sql(input_alias: &str) -> String {
+    HISTORIC_UNCERTAINTY_SQL.replace("@I@", input_alias)
+}
 
 /// Все сессии, которые по данным хаба достаточно долго доказательно простаивают.
 /// Простой отсчитывается от последнего признака работы: начала состояния `idle` и конца
@@ -293,7 +299,7 @@ async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Error> {
                                or q.pause_reasons @> '[{{"reason":"session_stuck"}}]'::jsonb
                                or q.pause_reasons @> '[{{"reason":"repeated_failure"}}]'::jsonb
                                or q.pause_reasons @> '[{{"reason":"unconfirmed_delivery"}}]'::jsonb))"#,
-        HISTORIC_UNCERTAINTY_SQL
+        historic_uncertainty_sql("i")
     );
     sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(DEFAULT_IDLE_MINUTES)
@@ -405,7 +411,7 @@ pub async fn hibernate_in_tx(
             and not exists(select 1 from secret_requests sr where sr.conversation_id=d.conversation_id
                            and sr.state in ('open','lost'))
          from conversation_derived d where d.conversation_id=$1",
-        HISTORIC_UNCERTAINTY_SQL
+        historic_uncertainty_sql("i")
     );
     let eligible: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(eligible_sql))
         .bind(conversation_id)

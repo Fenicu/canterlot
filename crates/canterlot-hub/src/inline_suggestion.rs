@@ -248,7 +248,8 @@ struct SourceRow {
     queue_closed: Option<bool>,
     open_requests: bool,
     goal: bool,
-    pending_inputs: bool,
+    pending_live_inputs: bool,
+    pending_unproven_inputs: bool,
     rewound: bool,
     rewind_pending: bool,
     steered: bool,
@@ -256,7 +257,9 @@ struct SourceRow {
 
 fn source_sql() -> String {
     // Метка главного агента одна на весь хаб: свой литерал здесь уже пропускал
-    // настоящие сессии с `orchestrator`.
+    // настоящие сессии с `orchestrator`. Доказанное историческое
+    // неподтверждение той же родной сессии живой ход не держит; пауза доставки
+    // и все живые вводы ветируют отдельно, как прежде.
     format!(
         r#"
 select b.block_id, b.rev as block_revision, b.created_seq, b.content, b.checksum, b.state, b.kind,
@@ -299,7 +302,11 @@ select b.block_id, b.rev as block_revision, b.created_seq, b.content, b.checksum
        exists(select 1 from inputs pending
                where pending.conversation_id = b.conversation_id
                  and pending.state in ('queued', 'dispatched', 'on_machine',
-                                       'transmitting', 'acceptance_unconfirmed')) as pending_inputs,
+                                       'transmitting')) as pending_live_inputs,
+       exists(select 1 from inputs pending
+               where pending.conversation_id = b.conversation_id
+                 and pending.state = 'acceptance_unconfirmed'
+                 and not {historic}) as pending_unproven_inputs,
        canterlot_rewound_block(b.block_id) is not null as rewound,
        exists(select 1 from conversation_rewinds rw
                where rw.conversation_id = b.conversation_id
@@ -321,7 +328,8 @@ select b.block_id, b.rev as block_revision, b.created_seq, b.content, b.checksum
   ) launch on true
  where b.block_id = $1 and b.conversation_id = $2 and c.owner_id = $3
 "#,
-        main_filter = crate::agents::main_agent_filter("b2.agent")
+        main_filter = crate::agents::main_agent_filter("b2.agent"),
+        historic = crate::hibernate::historic_uncertainty_sql("pending")
     )
 }
 
@@ -457,7 +465,8 @@ fn active_turn(source: &SourceRow) -> bool {
         && empty_array(source.hold_reasons.as_ref())
         && !source.open_requests
         && !source.goal
-        && !source.pending_inputs
+        && !source.pending_live_inputs
+        && !source.pending_unproven_inputs
         && start_revision(source) == source.inline_suggestion_revision
         && start_field(source, "model") == Some(source.model.as_str())
         && start_field(source, "effort") == Some(source.effort.as_str())
