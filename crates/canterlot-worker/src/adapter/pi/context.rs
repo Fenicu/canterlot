@@ -748,12 +748,20 @@ mod tests {
         };
 
         let prepared = prepare(&exec, &repo, &home, &owner, true, 0).unwrap();
+        assert!(
+            !prepared.inline_included,
+            "a resumed owner session with inline disabled confirms no revision"
+        );
         let text = fs::read_to_string(prepared.path.expect("hint file")).unwrap();
 
         assert_eq!(
             text.matches("<<<CANTERLOT-DIL-GUIDANCE>>>").count(),
             1,
-            "{text}"
+            "DIL survives an inline disable: {text}"
+        );
+        assert!(
+            !text.contains("<<<CANTERLOT-INLINE-NEXT>>>"),
+            "the disabled inline hint is absent: {text}"
         );
         assert!(
             !text.contains("ROOT_CANARY"),
