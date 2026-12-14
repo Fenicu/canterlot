@@ -91,9 +91,9 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
            accepting_execution_id,accepting_generation,boundary_input_id,boundary_command_id,\
            boundary_dispatch_attempt,boundary_input_seq,boundary_feed_seq,worker_cut_key,\
            visible_prefix_input_count,policy_model,policy_effort,policy_permission_mode,\
-           policy_instruction_profile,workdir_digest,policy_digest,recipe_digest) \
+           policy_instruction_profile,workdir_digest,policy_digest,recipe_digest,policy_settings_rev) \
          values($1,'branch',$2,$3,$4,'pi',$5,1,$5,1,$6,$7,1,1,1,'c2:'||repeat('1',64),1,\
-           'm','e','owner','owner',repeat('0',64),repeat('0',64),repeat('0',64))",
+           'm','e','owner','owner',repeat('0',64),repeat('0',64),repeat('0',64),0)",
         &[
             conversation,
             owner,

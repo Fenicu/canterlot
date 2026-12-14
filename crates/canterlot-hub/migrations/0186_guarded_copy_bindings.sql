@@ -42,6 +42,9 @@ create table guarded_copy_bindings (
   policy_digest text not null check (policy_digest ~ '^[0-9a-f]{64}$'),
   -- Отдельный от ключа воркера отпечаток всего рецепта с ребёнком и политикой.
   recipe_digest text not null check (recipe_digest ~ '^[0-9a-f]{64}$'),
+  -- Настоящая ревизия настроек ребёнка (монотонный счётчик): возврат значений
+  -- политики к прежним при выросшей ревизии рецепт не воскрешает.
+  policy_settings_rev bigint not null,
   created_at timestamptz not null default clock_timestamp(),
   -- Каждая ветка формы названа с явными IS NOT NULL: сравнение с null дало бы UNKNOWN,
   -- и строка с недостающим активным ходом прошла бы проверку молча.

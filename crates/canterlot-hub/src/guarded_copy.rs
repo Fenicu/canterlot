@@ -71,6 +71,9 @@ pub struct GuardedCopyBinding {
     /// каноничность по-прежнему обязана доказать поздняя выдача воркера.
     pub workdir_digest: String,
     pub policy_digest: String,
+    /// Ревизия настроек ребёнка на момент привязки: отдельная величина от
+    /// ревизии пресета, входит в отпечаток политики.
+    pub policy_settings_rev: i64,
     pub recipe_digest: String,
 }
 
@@ -115,6 +118,7 @@ impl std::fmt::Debug for GuardedCopyBinding {
             )
             .field("workdir_digest", &self.workdir_digest)
             .field("policy_digest", &self.policy_digest)
+            .field("policy_settings_rev", &self.policy_settings_rev)
             .field("recipe_digest", &self.recipe_digest)
             .finish_non_exhaustive()
     }
@@ -191,6 +195,7 @@ fn binding_from_row(row: &sqlx::postgres::PgRow) -> Result<GuardedCopyBinding, s
         policy_instruction_revision: row.try_get("policy_instruction_revision")?,
         workdir_digest: row.try_get("workdir_digest")?,
         policy_digest: row.try_get("policy_digest")?,
+        policy_settings_rev: row.try_get("policy_settings_rev")?,
         recipe_digest: row.try_get("recipe_digest")?,
     })
 }
@@ -208,7 +213,7 @@ pub async fn binding_in_tx(
          boundary_feed_seq,worker_cut_key,visible_prefix_input_count,active_input_id,\
          active_command_id,active_dispatch_attempt,active_input_seq,active_feed_seq,policy_model,\
          policy_effort,policy_permission_mode,policy_instruction_profile,\
-         policy_instruction_revision,workdir_digest,policy_digest,recipe_digest \
+         policy_instruction_revision,workdir_digest,policy_digest,recipe_digest,policy_settings_rev \
          from guarded_copy_bindings where child_conversation_id=$1",
     )
     .bind(child_conversation_id)
@@ -270,6 +275,7 @@ fn policy_digest_of(
     instruction_profile: &str,
     instruction_revision: Option<i64>,
     harness: &str,
+    settings_rev: i64,
 ) -> String {
     digest_parts(&[
         ("policy_version", "1".to_owned()),
@@ -282,6 +288,10 @@ fn policy_digest_of(
             "instruction_revision",
             instruction_revision.map_or_else(|| "-".to_owned(), |v| v.to_string()),
         ),
+        // Ревизия настроек — монотонный счётчик применений политики, отдельная
+        // величина от ревизии пресета: с ней откат значений к прежним рецепт
+        // не воскрешает.
+        ("settings_rev", settings_rev.to_string()),
     ])
 }
 
@@ -426,7 +436,7 @@ pub async fn register_in_tx(
         "select c.owner_id,c.machine_id,c.harness,c.side_of,c.side_kind,c.spawn_depth,\
          c.parent_conversation_id,c.trashed_at,c.workdir,c.model,c.effort,c.permission_mode,\
          c.instruction_profile,c.instruction_preset_revision,c.crunch_enabled,\
-         c.pending_settings,m.role
+         c.pending_settings,c.settings_rev,m.role
            from conversations c join machines m on m.id=c.machine_id
           where c.id=$1 for update of c",
     )
@@ -529,6 +539,7 @@ pub async fn register_in_tx(
         policy_instruction_revision: instruction_revision,
         workdir_digest: sha256_hex(&workdir),
         policy_digest: String::new(),
+        policy_settings_rev: child.try_get("settings_rev")?,
         recipe_digest: String::new(),
     };
     binding.policy_digest = policy_digest_of(
@@ -538,6 +549,7 @@ pub async fn register_in_tx(
         &binding.policy_instruction_profile,
         binding.policy_instruction_revision,
         &binding.harness,
+        binding.policy_settings_rev,
     );
     binding.recipe_digest = recipe_digest_of(&binding);
 
@@ -571,8 +583,8 @@ pub async fn register_in_tx(
           boundary_feed_seq,worker_cut_key,visible_prefix_input_count,active_input_id,\
           active_command_id,active_dispatch_attempt,active_input_seq,active_feed_seq,\
           policy_model,policy_effort,policy_permission_mode,policy_instruction_profile,\
-          policy_instruction_revision,workdir_digest,policy_digest,recipe_digest) \
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30) \
+          policy_instruction_revision,workdir_digest,policy_digest,recipe_digest,policy_settings_rev) \
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31) \
          on conflict (child_conversation_id) do nothing",
     )
     .bind(binding.child_conversation_id)
@@ -608,6 +620,7 @@ pub async fn register_in_tx(
     .bind(&binding.workdir_digest)
     .bind(&binding.policy_digest)
     .bind(&binding.recipe_digest)
+    .bind(binding.policy_settings_rev)
     .execute(&mut *conn)
     .await?;
     // Строка перечитывается после вставки: гонка до вставки разрешается тем же
@@ -861,6 +874,33 @@ mod tests {
         // Та же идентичность — тот же результат; другая граница того же ребёнка — отказ.
         let again = register(&pool, child, selection.clone()).await.unwrap();
         assert_eq!(again, binding);
+        // Ревизия настроек выросла (и значения ушли, и вернулись): рецепт прежней
+        // политики не воскресает ни в изменённом, ни в возвращённом виде.
+        sqlx::query(
+            "update conversations set settings_rev=settings_rev+1,model='other-model' where id=$1",
+        )
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            register(&pool, child, selection.clone()).await,
+            Err(GuardedCopyError::IncompatibleBinding)
+        ));
+        sqlx::query("update conversations set model='synthetic-model' where id=$1")
+            .bind(child)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            register(&pool, child, selection.clone()).await,
+            Err(GuardedCopyError::IncompatibleBinding)
+        ));
+        sqlx::query("update conversations set settings_rev=settings_rev-1 where id=$1")
+            .bind(child)
+            .execute(&pool)
+            .await
+            .unwrap();
         let mut forged = selection.clone();
         forged.visible_prefix_input_count += 1;
         assert!(matches!(
@@ -1378,6 +1418,245 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claim_validates_execution_target_machine_and_generation() {
+        let pool = crate::testkit::db().await;
+        let history = seed_history(&pool).await;
+        let selection = branch_selection(&pool, &history).await;
+        let guarded = new_child(&pool, &history, None).await;
+        register(&pool, guarded, selection).await.unwrap();
+        let plain = new_child(&pool, &history, None).await;
+
+        // Исполнения подставляются прямо в базу мимо регистрации: именно такие
+        // строки и должна отсекать сверка, а не только живой путь создания.
+        let guarded_exec = Uuid::now_v7();
+        sqlx::query(
+            "insert into executions(id,conversation_id,generation,state) values($1,$2,5,'created')",
+        )
+        .bind(guarded_exec)
+        .bind(guarded)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let plain_exec = Uuid::now_v7();
+        sqlx::query(
+            "insert into executions(id,conversation_id,generation,state) values($1,$2,3,'created')",
+        )
+        .bind(plain_exec)
+        .bind(plain)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let other_machine = Uuid::now_v7();
+        sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'other')")
+            .bind(other_machine)
+            .bind(history.seed.owner_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        #[allow(clippy::too_many_arguments)]
+        async fn pending(
+            pool: &PgPool,
+            history: &History,
+            conversation: Uuid,
+            machine: Uuid,
+            execution: Option<Uuid>,
+            generation: Option<i64>,
+            kind: &str,
+            payload: serde_json::Value,
+        ) -> Uuid {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,kind,payload,delivery_state,dispatch_attempt) \
+                 values($1,$2,$3,$4,$5,$6,$7,'pending',1)",
+            )
+            .bind(id)
+            .bind(machine)
+            .bind(conversation)
+            .bind(execution)
+            .bind(generation)
+            .bind(kind)
+            .bind(payload)
+            .execute(pool)
+            .await
+            .unwrap();
+            let _ = history;
+            id
+        }
+        fn claim_row(
+            id: Uuid,
+            machine: Uuid,
+            conversation: Uuid,
+            attempt: i32,
+        ) -> crate::outbox::CommandRow {
+            crate::outbox::CommandRow {
+                id,
+                machine_id: machine,
+                conversation_id: Some(conversation),
+                execution_id: None,
+                execution_generation: None,
+                kind: "start_execution".to_owned(),
+                payload: json!({}),
+                dispatch_attempt: attempt,
+            }
+        }
+
+        // Незащищённый разговор в строке не маскирует исполнение защищённого ребёнка.
+        let masked = pending(
+            &pool,
+            &history,
+            plain,
+            history.seed.machine_id,
+            Some(guarded_exec),
+            Some(5),
+            "start_execution",
+            json!({}),
+        )
+        .await;
+        assert!(
+            crate::outbox::claim_for_send(
+                &pool,
+                &claim_row(masked, history.seed.machine_id, plain, 1),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // Контроль: своё исполнение, своя машина, своё поколение — захват проходит.
+        let legit = pending(
+            &pool,
+            &history,
+            plain,
+            history.seed.machine_id,
+            Some(plain_exec),
+            Some(3),
+            "start_execution",
+            json!({}),
+        )
+        .await;
+        assert!(
+            crate::outbox::claim_for_send(
+                &pool,
+                &claim_row(legit, history.seed.machine_id, plain, 1),
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+
+        // Чужая машина в строке: ушла бы не тому воркеру.
+        let wrong_machine = pending(
+            &pool,
+            &history,
+            plain,
+            other_machine,
+            Some(plain_exec),
+            Some(3),
+            "start_execution",
+            json!({}),
+        )
+        .await;
+        assert!(
+            crate::outbox::claim_for_send(
+                &pool,
+                &claim_row(wrong_machine, history.seed.machine_id, plain, 1),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // Поколение в строке не совпало с поколением исполнения.
+        let wrong_gen = pending(
+            &pool,
+            &history,
+            plain,
+            history.seed.machine_id,
+            Some(plain_exec),
+            Some(99),
+            "start_execution",
+            json!({}),
+        )
+        .await;
+        assert!(
+            crate::outbox::claim_for_send(
+                &pool,
+                &claim_row(wrong_gen, history.seed.machine_id, plain, 1),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // Попытка в снимке вызывающего не та: живой строки с ней нет.
+        let attempt_cmd = pending(
+            &pool,
+            &history,
+            plain,
+            history.seed.machine_id,
+            Some(plain_exec),
+            Some(3),
+            "start_execution",
+            json!({}),
+        )
+        .await;
+        assert!(
+            crate::outbox::claim_for_send(
+                &pool,
+                &claim_row(attempt_cmd, history.seed.machine_id, plain, 2),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // Защитная команда по тому же исполнению защищённого ребёнка проходит.
+        let stop = pending(
+            &pool,
+            &history,
+            plain,
+            history.seed.machine_id,
+            Some(guarded_exec),
+            Some(5),
+            "interrupt",
+            json!({}),
+        )
+        .await;
+        assert!(
+            crate::outbox::claim_for_send(
+                &pool,
+                &claim_row(stop, history.seed.machine_id, plain, 1)
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+
+        // Присутствующий, но нечитаемый разговор в полезной нагрузке — не «отсутствует».
+        let malformed = pending(
+            &pool,
+            &history,
+            plain,
+            history.seed.machine_id,
+            None,
+            None,
+            "deliver_input",
+            json!({"conversation_id": 123, "content": []}),
+        )
+        .await;
+        assert!(
+            crate::outbox::claim_for_send(
+                &pool,
+                &claim_row(malformed, history.seed.machine_id, plain, 1),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn migration_checks_reject_bad_binding_shapes() {
         let pool = crate::testkit::db().await;
         let history = seed_history(&pool).await;
@@ -1402,11 +1681,11 @@ mod tests {
                    boundary_dispatch_attempt,boundary_input_seq,boundary_feed_seq,worker_cut_key,\
                    visible_prefix_input_count,active_input_id,active_command_id,active_dispatch_attempt,\
                    active_input_seq,active_feed_seq,policy_model,policy_effort,policy_permission_mode,\
-                   policy_instruction_profile,workdir_digest,policy_digest,recipe_digest) \
+                   policy_instruction_profile,workdir_digest,policy_digest,recipe_digest,policy_settings_rev) \
                  values($1,$2,$3,$4,$5,'pi',$6,1,$6,1,$7,$8,1,$9,10,$10,$11, \
                    case when $16 then $7 else null end, case when $16 then $8 else null end, $12, \
                    case when $16 then 2 else null end, case when $16 then 20 else null end, \
-                   'm','e','owner','owner',$13,$14,$15)",
+                   'm','e','owner','owner',$13,$14,$15,0)",
             )
             .bind(child)
             .bind(purpose)
