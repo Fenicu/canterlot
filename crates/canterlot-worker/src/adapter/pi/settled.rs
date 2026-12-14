@@ -872,7 +872,8 @@ mod tests {
         assert_eq!(late.generation, 3);
         assert!(late.fresh, "Pi evidence exists only for fresh creation");
         // Переданное представление — байты именно обычного текста.
-        assert_eq!(late.transmitted_sha256, Sha256::digest(b"beta").into());
+        let beta_digest: [u8; 32] = Sha256::digest(b"beta").into();
+        assert_eq!(late.transmitted_sha256, beta_digest);
         assert_eq!(late.transmitted_sha256, evidence.fingerprint().0);
         // Границы — префиксы сырого файла, не тело свидетеля без заголовка.
         assert_eq!(late.before_sha256, evidence.before_sha256());

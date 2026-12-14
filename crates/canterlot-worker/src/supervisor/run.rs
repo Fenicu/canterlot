@@ -7934,7 +7934,8 @@ mod tests {
         assert_eq!(binding.command, first.0);
         assert_eq!(binding.dispatch_attempt, u64::from(first.1));
         let TransmittedRepresentation::PlainText { sha256, byte_len } = binding.transmitted;
-        assert_eq!(sha256, Sha256::digest(b"held input").into());
+        let held_digest: [u8; 32] = Sha256::digest(b"held input").into();
+        assert_eq!(sha256, held_digest);
         assert_eq!(byte_len, "held input".len() as u64);
         assert_eq!(
             NativeCheckpointStore::open(&checkpoints, &binding).unwrap(),

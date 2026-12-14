@@ -337,12 +337,11 @@ mod tests {
         assert_eq!(binding.generation, 7);
         assert_eq!(binding.command, id(5));
         assert_eq!(binding.dispatch_attempt, 3);
-        assert_eq!(
-            binding.native_session_sha256,
-            Sha256::digest(b"native-session").into()
-        );
+        let native_digest: [u8; 32] = Sha256::digest(b"native-session").into();
+        assert_eq!(binding.native_session_sha256, native_digest);
         let TransmittedRepresentation::PlainText { sha256, byte_len } = binding.transmitted;
-        assert_eq!(sha256, Sha256::digest(b"hello").into());
+        let hello_digest: [u8; 32] = Sha256::digest(b"hello").into();
+        assert_eq!(sha256, hello_digest);
         assert_eq!(byte_len, 5);
         assert_eq!(binding.prefix_before.count, 2);
         assert_eq!(binding.prefix_through.count, 5);

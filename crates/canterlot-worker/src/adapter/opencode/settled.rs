@@ -1051,10 +1051,8 @@ mod tests {
         assert_eq!(late.pid, 4242);
         assert_eq!(late.start_ticks, 777);
         assert_eq!(late.transmitted_sha256, evidence.user_text_digest);
-        assert_eq!(
-            late.transmitted_sha256,
-            Sha256::digest(SECRET.as_bytes()).into()
-        );
+        let secret_digest: [u8; 32] = Sha256::digest(SECRET.as_bytes()).into();
+        assert_eq!(late.transmitted_sha256, secret_digest);
         assert_ne!(late.transmitted_sha256, evidence.body_digest);
         assert_eq!(late.store_sha256, evidence.store_digest);
         assert_eq!(late.cwd_sha256, evidence.cwd_digest);
