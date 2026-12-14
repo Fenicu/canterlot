@@ -967,9 +967,13 @@ async fn block_finalized_after_run_finished_is_not_a_suggestion() {
     assert!(none["suggestion"].is_null());
 
     // Контроль: закрытый до конца хода блок жив, а повторный конец хода его не трогает.
-    let normal = app.complete(REPLY).await;
+    let normal_conversation = app.new_conversation().await;
+    let normal = app.complete_in(normal_conversation, REPLY).await;
     let normal_revision = app.block_revision(normal.block_id).await;
-    let before: Value = app.get(normal.block_id, normal_revision).await.json();
+    let before: Value = app
+        .get_in(normal_conversation, normal.block_id, normal_revision)
+        .await
+        .json();
     assert_eq!(before["suggestion"]["text"], SUGGESTION);
     let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
     ingest(
@@ -998,6 +1002,9 @@ async fn block_finalized_after_run_finished_is_not_a_suggestion() {
             .await
             .unwrap();
     assert_eq!(stored, Some(normal.consent_revision));
-    let after: Value = app.get(normal.block_id, normal_revision).await.json();
+    let after: Value = app
+        .get_in(normal_conversation, normal.block_id, normal_revision)
+        .await
+        .json();
     assert_eq!(after["suggestion"]["text"], SUGGESTION);
 }
