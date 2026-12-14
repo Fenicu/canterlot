@@ -1058,10 +1058,8 @@ mod tests {
         assert_eq!(late.cwd_sha256, evidence.cwd_digest);
         assert_eq!(late.before_count, 0);
         assert_eq!(late.through_count, 3);
-        assert_eq!(
-            late.anchor_sha256,
-            Sha256::digest(evidence.anchor_message_id.as_bytes()).into()
-        );
+        let anchor_digest: [u8; 32] = Sha256::digest(evidence.anchor_message_id.as_bytes()).into();
+        assert_eq!(late.anchor_sha256, anchor_digest);
         assert!(late.fresh);
         assert!(!format!("{late:?}").contains(SECRET));
         assert!(evidence.fresh_empty);

@@ -882,10 +882,8 @@ mod tests {
         assert_eq!(late.through_count, 7);
         assert_ne!(late.through_sha256, evidence.witness_digest());
         // Якорь, хранилище и каталог представлены только отпечатками.
-        assert_eq!(
-            late.anchor_sha256,
-            Sha256::digest(evidence.anchor_entry_id().as_bytes()).into()
-        );
+        let anchor_digest: [u8; 32] = Sha256::digest(evidence.anchor_entry_id().as_bytes()).into();
+        assert_eq!(late.anchor_sha256, anchor_digest);
         let debug = format!("{late:?}");
         assert!(!debug.contains(SID), "{debug}");
         assert!(!debug.contains(CWD), "{debug}");
