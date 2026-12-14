@@ -176,7 +176,7 @@ pub async fn revision_still_allowed(
            from conversations c where c.id = $1",
     )
     .bind(conversation_id)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some((owner_id, harness, side, delegated, guarded)) = row else {
         return Ok(false);
