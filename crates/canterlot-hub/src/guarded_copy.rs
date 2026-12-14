@@ -16,7 +16,7 @@
 //! и названы отдельно от любых отказов выдачи.
 
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, Row};
+use sqlx::{Connection, PgConnection, Row};
 use thiserror::Error;
 use uuid::Uuid;
 
