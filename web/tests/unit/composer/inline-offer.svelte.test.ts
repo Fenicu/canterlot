@@ -4,6 +4,8 @@ import { ComposerModel } from '#lib/composer/model.svelte.js';
 import { ApiError } from '#lib/api/http.js';
 import type { DraftRecord } from '#lib/drafts/sync.js';
 import type { ChatStore, InlineLive } from '#lib/stores/chat.svelte.js';
+import { setPointerTypeForTest } from '#lib/composer/sendRules.js';
+import { pane } from '#lib/shell/pane.svelte.js';
 
 const mocks = vi.hoisted(() => ({
   insert: vi.fn(),
@@ -71,7 +73,7 @@ class LiveChat {
   detail = { harness: { id: 'pi', title: 'Pi', provider: 'pi' }, machine: { id: 'm1', name: 'workstation' } };
   activity = { state: 'idle', evidence: {} };
   queue = { pause_reasons: [], hold_reasons: [], run_slot: 'free', queued: 0 };
-  promptSuggestion = null;
+  promptSuggestion: string | null = null;
   context = null;
   draft = $state<DraftRecord | null>(null);
   draftSerial = $state(1);
@@ -126,6 +128,9 @@ describe('composer/inline offer', () => {
   let instance: ReturnType<typeof mount> | undefined;
 
   beforeEach(() => {
+    // Сенсорный указатель: кнопка «Подставить» живёт в капсуле, как у Claude.
+    setPointerTypeForTest('touch');
+    pane.mode = 'desktop';
     connection.status = { phase: 'live' };
     mocks.drafts.set.mockClear();
     mocks.insert.mockReset();
@@ -143,6 +148,8 @@ describe('composer/inline offer', () => {
   afterEach(() => {
     if (instance) void unmount(instance);
     instance = undefined;
+    pane.mode = 'desktop';
+    setPointerTypeForTest('unknown');
     document.body.textContent = '';
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -159,7 +166,13 @@ describe('composer/inline offer', () => {
 
   const field = (target: HTMLElement) => target.querySelector<HTMLTextAreaElement>('textarea')!;
   const accept = (target: HTMLElement) =>
-    target.querySelector<HTMLButtonElement>('[data-next-suggestion-accept]')!;
+    target.querySelector<HTMLButtonElement>('[data-suggestion-accept]')!;
+
+  /** Полная фраза для диктора: элемент, на который ссылается aria-describedby поля. */
+  function described(target: HTMLElement): string {
+    const ids = (field(target).getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean);
+    return ids.map((id) => document.getElementById(id)?.textContent ?? '').join(' ');
+  }
 
   function type(target: HTMLElement, text: string): void {
     const node = field(target);
@@ -168,13 +181,19 @@ describe('composer/inline offer', () => {
     flushSync();
   }
 
-  it('shows_the_whole_phrase_and_submits_only_closed_binding_fields', async () => {
+  it('shows_the_phrase_as_placeholder_and_submits_only_closed_binding_fields', async () => {
     const chat = new LiveChat();
     const target = await show(chat);
     chat.inlineLive = liveOffer();
     flushSync();
     await vi.waitFor(() => expect(accept(target)).not.toBeNull());
-    expect(target.querySelector('[data-next-offer-text]')?.textContent).toBe(TEXT);
+    // Отдельной панели нет: фраза — серый placeholder пустого поля, значение поля пустое.
+    expect(target.querySelector('[data-next-offer]')).toBeNull();
+    expect(target.querySelector('[data-next-offer-text]')).toBeNull();
+    expect(field(target).value).toBe('');
+    expect(field(target).placeholder).toBe(TEXT);
+    expect(described(target)).toContain(TEXT);
+    expect(accept(target).textContent).toBe('Подставить');
 
     mocks.insert.mockResolvedValue({
       data: {
@@ -262,6 +281,60 @@ describe('composer/inline offer', () => {
     chat.dismissInlineLive();
     flushSync();
     expect(target.querySelector('[data-next-offer]')).toBeNull();
+    expect(target.querySelector('[data-suggestion-accept]')).toBeNull();
+    expect(field(target).placeholder).toBe('Сообщение агенту…');
+    expect(mocks.insert).not.toHaveBeenCalled();
+  });
+
+  it('hides_on_typing_and_does_not_revive_when_cleared', async () => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    chat.inlineLive = liveOffer();
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+    expect(field(target).placeholder).toBe(TEXT);
+
+    type(target, 'своё');
+    flushSync();
+    expect(target.querySelector('[data-suggestion-accept]')).toBeNull();
+    expect(field(target).placeholder).toBe('Сообщение агенту…');
+    expect(described(target)).not.toContain(TEXT);
+
+    type(target, '');
+    flushSync();
+    expect(target.querySelector('[data-suggestion-accept]')).toBeNull();
+    expect(field(target).placeholder).toBe('Сообщение агенту…');
+    expect(field(target).value).toBe('');
+    expect(mocks.insert).not.toHaveBeenCalled();
+  });
+
+  it('keeps_placeholder_visible_in_phone_layout_without_a_compact_shadow', async () => {
+    pane.mode = 'phone';
+    const chat = new LiveChat();
+    const target = await show(chat);
+    chat.inlineLive = liveOffer();
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+    // Покой отключён живой подсказкой, как у Claude: капсула развёрнута, а не однострочная тень.
+    expect(target.querySelector('[data-composer]')?.hasAttribute('data-compact-phone')).toBe(false);
+    expect(field(target).placeholder).toBe(TEXT);
+    expect(field(target).value).toBe('');
+  });
+
+  it('keeps_claude_suggestion_on_the_same_display_without_the_insert_post', async () => {
+    const chat = new LiveChat();
+    chat.detail = { harness: { id: 'claude_code', title: 'Claude Code', provider: 'claude' }, machine: { id: 'm1', name: 'workstation' } };
+    chat.promptSuggestion = 'Claude фраза.';
+    const target = await show(chat);
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+    expect(field(target).value).toBe('');
+    expect(field(target).placeholder).toBe('Claude фраза.');
+    expect(described(target)).toContain('Claude фраза.');
+
+    accept(target).click();
+    flushSync();
+    await vi.waitFor(() => expect(field(target).value).toBe('Claude фраза.'));
     expect(mocks.insert).not.toHaveBeenCalled();
   });
 

@@ -221,7 +221,6 @@
   const reasonId = $props.id();
   const laterId = `${reasonId}-later`;
   const suggestionId = `${reasonId}-suggestion`;
-  const offerId = `${reasonId}-next-offer`;
   const slashId = `${reasonId}-slash`;
 
   const uploadsPending = $derived.by(() => {
@@ -282,6 +281,12 @@
     if (bound.revision !== model.draftRevision || bound.mutation !== model.draftMutation) return null;
     return live;
   });
+  /**
+   * Общая отображаемая фраза пустого поля: подсказка Claude и живое предложение
+   * Pi/Codex/OpenCode делят placeholder, sr-only описание и сенсорную кнопку,
+   * но приём у них разный и не смешивается.
+   */
+  const displaySuggestion = $derived(suggestion ?? liveOffer?.text ?? null);
   // Ход идёт: отправка ставит сообщение в очередь, а рядом появляется «Влить в ход».
   const turnLive = $derived(turnIsLive(chat.activity, chat.queue.run_slot));
   const harnessId = $derived((chat.detail?.harness as { id?: string } | undefined)?.id ?? '');
@@ -347,14 +352,14 @@
       composing,
       dictating: !!dictationView || !!dictation,
       hasAttachments,
-      suggestion: !!suggestion,
+      suggestion: !!displaySuggestion,
       slashOpen,
       snippetsOpen,
       laterOpen: later,
       editorOpen: !!editorFile,
       receiving,
       sending: model.sending,
-      warning: !!notice || !!dictationNotice,
+      warning: !!notice || !!dictationNotice || !!offerNotice,
       hold: holdExpanded
     })
   );
@@ -372,7 +377,7 @@
   $effect(() => {
     void fieldVersion;
     const el = node;
-    const text = suggestion;
+    const text = displaySuggestion;
     shownSuggestion = text && el ? capToField(el, text) : text;
   });
 
@@ -1092,28 +1097,6 @@
   {:else}
     <p class="sr-only" id={reasonId}>{model.gate.ok ? '' : EMPTY_DRAFT_REASON}</p>
   {/if}
-  {#if liveOffer}
-    <section
-      class="next-offer"
-      id={offerId}
-      data-next-offer
-      role="group"
-      aria-label="Подсказка следующего сообщения"
-      aria-busy={acceptingOffer}
-    >
-      <p class="next-offer-caption">Следующее сообщение</p>
-      <p class="next-offer-text" data-next-offer-text>{liveOffer.text}</p>
-      <button
-        type="button"
-        class="next-offer-accept"
-        data-next-suggestion-accept
-        aria-busy={acceptingOffer}
-        onmousedown={(event) => event.preventDefault()}
-        onclick={() => void acceptLiveOffer()}
-      >{acceptingOffer ? 'Подставляю…' : 'Подставить'}</button>
-    </section>
-  {/if}
-  {#if offerNotice}<p class="next-offer-notice" role="status">{offerNotice}</p>{/if}
   <!-- Капсула не интерактивна: обработчики только не дают ей сложиться под нажатием до клика кнопки. -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
@@ -1146,7 +1129,7 @@
         enterkeyhint="enter"
         placeholder={shownPlaceholder}
         aria-label="Сообщение"
-        aria-describedby={suggestion ? `${reasonId} ${suggestionId}` : liveOffer ? `${reasonId} ${offerId}` : reasonId}
+        aria-describedby={displaySuggestion ? `${reasonId} ${suggestionId}` : reasonId}
         aria-autocomplete={slashOpen ? 'list' : undefined}
         aria-controls={slashOpen ? slashId : undefined}
         aria-activedescendant={slashOpen && slashActive >= 0 ? `${slashId}-${slashActive}` : undefined}
@@ -1160,7 +1143,7 @@
         <span class="mic"><IconButton icon="mic" label="Диктовка" inert={composerBusy} onclick={startDictation} /></span>
       {/if}
       <!-- Подсказка добавляет в нижнюю строку ещё одну кнопку: на телефоне счётчик уступает ей место, пока поле пустое. -->
-      {#if !(touch && suggestion)}
+      {#if !(touch && displaySuggestion)}
         <ContextIndicator {chat} />
       {/if}
       {#if goalSupported}
@@ -1168,13 +1151,20 @@
           aria-label="Отправить как цель" title="Отправить как цель"
           onclick={() => { dismissUserLive(); void model.sendAsGoal(); }}><Icon name="rocket" /></button>
       {/if}
-      {#if suggestion}
-        <p class="sr-only" id={suggestionId}>Подсказка: {suggestion}. {touch ? 'Кнопка «Подставить» вставит её в поле' : 'Tab вставит её в поле'}</p>
+      {#if displaySuggestion}
+        <p class="sr-only" id={suggestionId}>Подсказка: {displaySuggestion}. {touch ? 'Кнопка «Подставить» вставит её в поле' : 'Tab вставит её в поле'}</p>
       {/if}
-      {#if touch && suggestion}
-        <button type="button" class="accept" data-suggestion-accept onmousedown={(event) => event.preventDefault()} onclick={acceptSuggestion}>Подставить</button>
+      {#if touch && displaySuggestion}
+        <button
+          type="button"
+          class="accept"
+          data-suggestion-accept
+          aria-busy={liveOffer && acceptingOffer ? true : undefined}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => (liveOffer ? void acceptLiveOffer() : acceptSuggestion())}
+        >{liveOffer && acceptingOffer ? 'Подставляю…' : 'Подставить'}</button>
       {/if}
-      {#if !(touch && suggestion)}
+      {#if !(touch && displaySuggestion)}
       <span class="tools">
         <IconButton icon="list" label="Заготовки" expanded={snippetsOpen} onclick={() => (snippetsOpen = !snippetsOpen)} />
         {#if !touch}
@@ -1228,7 +1218,8 @@
       {/if}
   </div>
   {#if dictationNotice}<p class="notice" role="status" data-dictation-notice>{dictationNotice}</p>{/if}
-  {#if !touch && !dictationView}<p class="hint">{suggestion || liveOffer ? 'Tab: подставить подсказку · ' : ''}Enter: отправить · Shift+Enter: новая строка · Ctrl+Shift+Enter: отправить позже</p>{/if}
+  {#if offerNotice}<p class="notice" role="status">{offerNotice}</p>{/if}
+  {#if !touch && !dictationView}<p class="hint">{displaySuggestion ? 'Tab: подставить подсказку · ' : ''}Enter: отправить · Shift+Enter: новая строка · Ctrl+Shift+Enter: отправить позже</p>{/if}
   {#if SnippetsSheet}
     <SnippetsSheet
       open={snippetsOpen}
@@ -1355,43 +1346,6 @@
   }
   .steer :global(svg) { width: var(--icon-small); height: var(--icon-small); }
   .accept { grid-area: clock; min-height: var(--target); padding-inline: var(--s5); border: var(--s0); border-radius: var(--radius-round); background: var(--raised); color: var(--text); font-size: var(--fs-meta); }
-  /* Живое предложение: целая фраза обычным текстом, без обрезки и скрытого хвоста. */
-  .next-offer {
-    display: flex;
-    flex-direction: column;
-    gap: var(--s2);
-    padding: var(--s3) var(--s4);
-    border: var(--hairline) solid var(--line);
-    border-radius: var(--radius-card);
-    background: var(--surface);
-    min-width: 0;
-  }
-  .next-offer-caption { margin: 0; color: var(--muted); font-size: var(--fs-sm); }
-  .next-offer-text {
-    margin: 0;
-    max-height: min(24dvh, calc(var(--s15) * 2));
-    overflow-x: hidden;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    color: var(--text);
-    font-size: var(--fs-body);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .next-offer-accept {
-    align-self: flex-start;
-    min-height: var(--target);
-    min-width: var(--target);
-    padding-inline: var(--s6);
-    border: var(--s0);
-    border-radius: var(--radius-round);
-    background: var(--accent);
-    color: var(--accent-ink);
-    font-size: var(--fs-meta);
-  }
-  .next-offer-accept[aria-busy='true'] { background: var(--raised); color: var(--muted); }
-  .next-offer-accept:focus-visible { outline: var(--focus-width) solid var(--accent); outline-offset: var(--s1); }
-  .next-offer-notice { margin: 0; padding-inline: var(--s5); color: var(--muted); font-size: var(--fs-sm); }
   .off { background: var(--raised); color: var(--muted); }
   .reason, .hint, .notice { margin: 0; padding-inline: var(--s5); color: var(--muted); font-size: var(--fs-sm); }
   .reason { color: var(--danger); }
