@@ -1803,9 +1803,9 @@ fn session_catalog_messages_roundtrip_and_hide_names_and_ids() {
             harness: "opencode".into(),
         }),
         status: SessionCatalogStatus::Ready as i32,
-        snapshot_id: Uuid::now_v7().to_string(),
+        snapshot_id: "66666666-6666-4666-8666-666666666666".into(),
         entries: vec![SessionCatalogEntry {
-            selection_id: Uuid::now_v7().to_string(),
+            selection_id: "77777777-7777-4777-8777-777777777777".into(),
             kind: SessionCatalogEntryKind::OpencodeProjectSkill as i32,
             name: "review".into(),
         }],
