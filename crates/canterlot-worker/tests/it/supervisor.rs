@@ -771,6 +771,16 @@ async fn second_input_waits_for_awaiting_input_after_first_turn() {
 /// Супервизор с Pi на двойнике `fake-pi`, проигрывающем запись этапа 0, и
 /// запущенный CLI. Каталог двойника живёт, пока жив возвращённый `TempDir`.
 async fn start_pi(evidence: &str, permission_mode: &str) -> (Harness, TempDir) {
+    start_pi_with_flags(evidence, permission_mode, "").await
+}
+
+/// То же, но двойник получает дополнительные флаги: так тест держит ответ
+/// `prompt` за сроком передачи, не подменяя журнал вручную.
+async fn start_pi_with_flags(
+    evidence: &str,
+    permission_mode: &str,
+    flags: &str,
+) -> (Harness, TempDir) {
     let pi = TempDir::new().unwrap();
     let owner = pi.path().join("owner");
     let package = pi.path().join("pi-package");
@@ -787,7 +797,7 @@ async fn start_pi(evidence: &str, permission_mode: &str) -> (Harness, TempDir) {
     fs::write(
         &node,
         format!(
-            "#!/bin/sh\nexec '{fake}' --script '{}' \"$@\"\n",
+            "#!/bin/sh\nexec '{fake}' --script '{}' {flags} \"$@\"\n",
             script.display()
         ),
     )
@@ -852,6 +862,69 @@ async fn pi_second_input_is_transmitted_after_the_first_turn() {
     assert!(first_done < second_accepted);
     assert!(second_accepted < finished(second).unwrap());
     assert_eq!(transmissions(&bodies, second), 1);
+    harness.shutdown().await;
+}
+
+/// Прямой `prompt` Pi на настоящем супервизоре: ответ за сроком передачи даёт
+/// одно неподтверждение с точной попыткой, а позднее настоящее доказательство
+/// записывает приём ровно один раз. Передача одна, второй ход не открывается.
+#[tokio::test]
+async fn pi_late_prompt_proof_is_recorded_once_by_the_supervisor() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let (mut harness, _pi) =
+        start_pi_with_flags("turn", "owner", &format!("--prompt-gate {gate}")).await;
+    let id = Uuid::now_v7();
+    let command_id = id.to_string();
+    harness.deliver(id, 1, "Say hi").await;
+    let bodies = harness
+        .wait_records("one unconfirmed direct prompt", |b| {
+            b.iter().any(
+                |body| matches!(body, Body::AcceptanceUnconfirmed(fact) if fact.command_id == command_id),
+            )
+        })
+        .await;
+    let unconfirmed: Vec<_> = bodies
+        .iter()
+        .filter_map(|body| match body {
+            Body::AcceptanceUnconfirmed(fact) if fact.command_id == command_id => Some(fact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unconfirmed.len(), 1, "{bodies:?}");
+    assert_eq!(unconfirmed[0].dispatch_attempt, 1);
+    assert_eq!(unconfirmed[0].reason, "undetermined");
+    assert!(
+        bodies.iter().all(
+            |body| !matches!(body, Body::InputAccepted(fact) if fact.command_id == command_id)
+        ),
+        "no acceptance is synthesized before the proof: {bodies:?}"
+    );
+    assert!(
+        hold.path().join("prompt-requested").exists(),
+        "the fake holds the prompt response"
+    );
+    UnixStream::connect(hold.path().join("prompt-release.sock"))
+        .await
+        .expect("prompt gate socket");
+    let bodies = harness
+        .wait_records("late proof and the end of the turn", |b| {
+            run_finished(b, id)
+                && b.iter().any(
+                    |body| matches!(body, Body::InputAccepted(fact) if fact.command_id == command_id),
+                )
+        })
+        .await;
+    let accepted: Vec<_> = bodies
+        .iter()
+        .filter_map(|body| match body {
+            Body::InputAccepted(fact) if fact.command_id == command_id => Some(fact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(accepted.len(), 1, "{bodies:?}");
+    assert_eq!(accepted[0].dispatch_attempt, 1);
+    assert_eq!(transmissions(&bodies, id), 1, "one prompt only");
     harness.shutdown().await;
 }
 
