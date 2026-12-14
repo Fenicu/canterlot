@@ -685,6 +685,7 @@ dependencies = [
  "canterlot-hub",
  "canterlot-journal",
  "canterlot-proto",
+ "canterlot-worker",
  "chrono",
  "clap",
  "flate2",
