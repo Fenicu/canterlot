@@ -624,6 +624,7 @@ async fn resume_and_fork_do_not_inject_the_inline_guidance() {
     let forked = "ses_99990000111122223333444455556666";
     let mut bench = Bench::new(fork_script(parent, forked, None));
     bench.spec.inline_suggestion_revision = 9;
+    bench.spec.permission_mode = "read_only".into();
     bench.spec.fork = Some(ForkSpec {
         parent_native_id: parent.into(),
         side_mcp: false,
