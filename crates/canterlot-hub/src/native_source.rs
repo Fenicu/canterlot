@@ -308,7 +308,8 @@ async fn settled_boundary(
 ) -> Result<BoundaryTurn, NativeSourceError> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "select i.id input_id,i.command_id,i.state,i.origin is not null has_origin,
-                i.service_note,i.owner_authored,i.retry_of is not null has_retry,
+                i.service_note,i.owner_authored,i.direct_owner_input,
+                i.retry_of is not null has_retry,
                 i.input_seq,i.feed_seq,
                 c.kind,c.machine_id,c.conversation_id cmd_conversation,
                 c.execution_id,c.execution_generation,c.dispatch_attempt,
@@ -357,6 +358,7 @@ async fn settled_boundary(
     if row.try_get::<bool, _>("has_origin")?
         || row.try_get::<bool, _>("service_note")?
         || !row.try_get::<bool, _>("owner_authored")?
+        || !row.try_get::<bool, _>("direct_owner_input")?
         || row.try_get::<bool, _>("has_retry")?
     {
         return Err(NativeSourceError::UnsupportedInput);
@@ -465,6 +467,7 @@ async fn prefix_inputs(
                     and i.origin is null
                     and not i.service_note
                     and i.owner_authored
+                    and i.direct_owner_input
                     and i.retry_of is null
                     and i.state='accepted'
                     and c.kind='deliver_input'
@@ -854,7 +857,8 @@ pub async fn select_native_source_in_tx(
             // блокируется, потому что может отсутствовать.
             let active_row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "select i.command_id,i.state,i.origin is not null has_origin,
-                        i.service_note,i.owner_authored,i.retry_of is not null has_retry,
+                        i.service_note,i.owner_authored,i.direct_owner_input,
+                        i.retry_of is not null has_retry,
                         i.owner_id active_owner,i.conversation_id active_conversation,
                         i.input_seq,i.feed_seq,c.kind,c.machine_id,c.conversation_id cmd_conversation,
                         c.execution_id,c.execution_generation,c.dispatch_attempt,
@@ -914,6 +918,7 @@ pub async fn select_native_source_in_tx(
             if active_row.try_get::<bool, _>("has_origin")?
                 || active_row.try_get::<bool, _>("service_note")?
                 || !active_row.try_get::<bool, _>("owner_authored")?
+                || !active_row.try_get::<bool, _>("direct_owner_input")?
                 || active_row.try_get::<bool, _>("has_retry")?
                 || !active_row.try_get::<bool, _>("plain")?
             {
@@ -1074,12 +1079,14 @@ pub(crate) mod test_flow {
         pub execution: crate::executions::StartedExecution,
         pub reference: crate::blocks::ExecutionRef,
         pub native_session_id: String,
+        pub base_time: chrono::DateTime<chrono::Utc>,
     }
 
     pub(crate) struct ActiveTurn {
         pub input_id: Uuid,
         pub command_id: Uuid,
         pub attempt: i32,
+        pub started_at: chrono::DateTime<chrono::Utc>,
     }
 
     fn gate() -> crate::delivery::dispatch::GateInputs {
@@ -1135,12 +1142,56 @@ pub(crate) mod test_flow {
             conversation_id: seed.conversation_id,
             machine_id: seed.machine_id,
         };
+        let base_time: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("select created_at from conversations where id=$1")
+                .bind(seed.conversation_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
         Flow {
             seed,
             execution: started,
             reference,
             native_session_id: native.to_owned(),
+            base_time,
         }
+    }
+
+    async fn submit_with(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+        delayed: bool,
+    ) -> crate::delivery::SubmittedInput {
+        let mut tx = crate::db::begin(pool).await.unwrap();
+        let req = crate::delivery::SubmitInput {
+            owner_id: flow.seed.owner_id,
+            conversation_id: flow.seed.conversation_id,
+            idempotency_key: Uuid::now_v7().to_string(),
+            content: vec![crate::delivery::ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+            received_at: flow.base_time,
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        };
+        let submitted = if delayed {
+            crate::delivery::submit::submit_scheduled_message_input_in_tx(
+                &mut tx,
+                &req,
+                &[],
+                None,
+                crate::delivery::submit::Author::Owner,
+            )
+            .await
+            .unwrap()
+        } else {
+            crate::delivery::submit::submit_message_input_in_tx(&mut tx, &req, &[], None, None)
+                .await
+                .unwrap()
+        };
+        tx.commit().await.unwrap();
+        submitted
     }
 
     pub(crate) async fn submit_input(
@@ -1148,28 +1199,15 @@ pub(crate) mod test_flow {
         flow: &Flow,
         text: &str,
     ) -> crate::delivery::SubmittedInput {
-        let mut tx = crate::db::begin(pool).await.unwrap();
-        let submitted = crate::delivery::submit::submit_message_input_in_tx(
-            &mut tx,
-            &crate::delivery::SubmitInput {
-                owner_id: flow.seed.owner_id,
-                conversation_id: flow.seed.conversation_id,
-                idempotency_key: Uuid::now_v7().to_string(),
-                content: vec![crate::delivery::ContentBlock::Text {
-                    text: text.to_owned(),
-                }],
-                received_at: chrono::Utc::now(),
-                correlation_id: Uuid::now_v7(),
-                origin: None,
-            },
-            &[],
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        tx.commit().await.unwrap();
-        submitted
+        submit_with(pool, flow, text, false).await
+    }
+
+    async fn submit_delayed_input(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+    ) -> crate::delivery::SubmittedInput {
+        submit_with(pool, flow, text, true).await
     }
 
     async fn dispatch(pool: &PgPool, flow: &Flow) -> crate::delivery::dispatch::DispatchOutcome {
@@ -1208,13 +1246,12 @@ pub(crate) mod test_flow {
         }
     }
 
-    pub(crate) async fn settle_completed_turn(
+    async fn settle_submitted_completed(
         pool: &PgPool,
         flow: &Flow,
-        text: &str,
+        submitted: crate::delivery::SubmittedInput,
         cut: &str,
     ) -> ActiveTurn {
-        let submitted = submit_input(pool, flow, text).await;
         let crate::delivery::dispatch::DispatchOutcome::Dispatched {
             input_id,
             command_id,
@@ -1234,7 +1271,7 @@ pub(crate) mod test_flow {
         )
         .await
         .unwrap();
-        let now = chrono::Utc::now();
+        let now = flow.base_time + chrono::Duration::seconds(10 + submitted.input_seq);
         let mut conn = pool.acquire().await.unwrap();
         crate::runs::start_in_tx(&mut conn, command_id, &flow.reference, now, now)
             .await
@@ -1274,16 +1311,36 @@ pub(crate) mod test_flow {
             input_id,
             command_id,
             attempt,
+            started_at: now,
         }
     }
 
-    pub(crate) async fn dispatch_accept_start_active(
+    pub(crate) async fn settle_completed_turn(
         pool: &PgPool,
         flow: &Flow,
         text: &str,
-        defer_once: bool,
+        cut: &str,
     ) -> ActiveTurn {
         let submitted = submit_input(pool, flow, text).await;
+        settle_submitted_completed(pool, flow, submitted, cut).await
+    }
+
+    pub(crate) async fn settle_delayed_turn(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+        cut: &str,
+    ) -> ActiveTurn {
+        let submitted = submit_delayed_input(pool, flow, text).await;
+        settle_submitted_completed(pool, flow, submitted, cut).await
+    }
+
+    async fn dispatch_accept_start_submitted(
+        pool: &PgPool,
+        flow: &Flow,
+        submitted: crate::delivery::SubmittedInput,
+        defer_once: bool,
+    ) -> ActiveTurn {
         let (input_id, command_id, mut attempt) = match dispatch(pool, flow).await {
             crate::delivery::dispatch::DispatchOutcome::Dispatched {
                 input_id,
@@ -1337,7 +1394,7 @@ pub(crate) mod test_flow {
         )
         .await
         .unwrap();
-        let now = chrono::Utc::now();
+        let now = flow.base_time + chrono::Duration::seconds(40 + submitted.input_seq);
         let mut conn = pool.acquire().await.unwrap();
         crate::runs::start_in_tx(&mut conn, command_id, &flow.reference, now, now)
             .await
@@ -1347,7 +1404,28 @@ pub(crate) mod test_flow {
             input_id,
             command_id,
             attempt,
+            started_at: now,
         }
+    }
+
+    pub(crate) async fn dispatch_accept_start_active(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+        defer_once: bool,
+    ) -> ActiveTurn {
+        let submitted = submit_input(pool, flow, text).await;
+        dispatch_accept_start_submitted(pool, flow, submitted, defer_once).await
+    }
+
+    pub(crate) async fn dispatch_accept_start_delayed(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+        defer_once: bool,
+    ) -> ActiveTurn {
+        let submitted = submit_delayed_input(pool, flow, text).await;
+        dispatch_accept_start_submitted(pool, flow, submitted, defer_once).await
     }
 
     pub(crate) async fn finish_active_turn(
@@ -1356,14 +1434,15 @@ pub(crate) mod test_flow {
         active: &ActiveTurn,
         cut: Option<&str>,
     ) {
-        let now = chrono::Utc::now();
+        let at = active.started_at;
+        let now = at + chrono::Duration::seconds(1);
         let fact = run_fact(flow, active.command_id, active.attempt, cut);
         let mut conn = pool.acquire().await.unwrap();
         let finished = crate::runs::finish_in_tx(
             &mut conn,
             &fact,
             &flow.reference,
-            now,
+            at,
             now,
             &crate::pricing::PriceBook::default(),
         )
@@ -1473,8 +1552,8 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at,feed_seq,owner_authored) \
-             values($1,$2,$3,$4,$5,$6,'accepted',$7,now(),$8,true)",
+            "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at,feed_seq,owner_authored,direct_owner_input) \
+             values($1,$2,$3,$4,$5,$6,'accepted',$7,now(),$8,true,true)",
         )
         .bind(input)
         .bind(history.seed.conversation_id)
@@ -2231,6 +2310,83 @@ mod tests {
                 .await;
         tx.rollback().await.unwrap();
         assert!(matches!(busy_branch, Err(NativeSourceError::NotIdle)));
+    }
+
+    #[tokio::test]
+    async fn delayed_owner_inputs_are_not_direct_for_side_boundary_prefix_and_branch() {
+        let pool = crate::testkit::db().await;
+
+        let delayed_b_flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &delayed_b_flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, delayed_b_flow.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_delayed(&pool, &delayed_b_flow, TEXT, false).await;
+        test_flow::refresh_activity(&pool, delayed_b_flow.seed.conversation_id).await;
+        let (origin_null, owner_authored, direct): (bool, bool, bool) = sqlx::query_as(
+            "select origin is null,owner_authored,direct_owner_input from inputs where id=$1",
+        )
+        .bind(b.input_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(origin_null && owner_authored && !direct);
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let delayed_b = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&delayed_b_flow, b.input_id, b.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            delayed_b,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+
+        let delayed_a_flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_delayed_turn(&pool, &delayed_a_flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, delayed_a_flow.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &delayed_a_flow, TEXT, false).await;
+        test_flow::refresh_activity(&pool, delayed_a_flow.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let delayed_boundary = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&delayed_a_flow, b.input_id, b.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            delayed_boundary,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+        test_flow::finish_active_turn(&pool, &delayed_a_flow, &b, Some(CUT2)).await;
+        test_flow::refresh_activity(&pool, delayed_a_flow.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let delayed_prefix = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::branch_request(&delayed_a_flow, b.input_id),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            delayed_prefix,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+
+        let delayed_n_flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &delayed_n_flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, delayed_n_flow.seed.conversation_id).await;
+        let n = test_flow::settle_delayed_turn(&pool, &delayed_n_flow, TEXT, CUT2).await;
+        test_flow::refresh_activity(&pool, delayed_n_flow.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let delayed_branch = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::branch_request(&delayed_n_flow, n.input_id),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            delayed_branch,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
     }
 
     #[tokio::test]

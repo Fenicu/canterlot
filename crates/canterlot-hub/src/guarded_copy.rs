@@ -679,8 +679,8 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at,feed_seq,owner_authored) \
-             values($1,$2,$3,$4,$5,$6,'accepted',$7,now(),$8,true)",
+            "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at,feed_seq,owner_authored,direct_owner_input) \
+             values($1,$2,$3,$4,$5,$6,'accepted',$7,now(),$8,true,true)",
         )
         .bind(input)
         .bind(history.seed.conversation_id)
