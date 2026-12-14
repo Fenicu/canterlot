@@ -79,6 +79,7 @@ pub mod probe;
 pub mod prompt_suggestions;
 pub mod provider_status;
 pub mod quota_identity;
+pub mod quota_snapshot;
 pub mod reminders;
 pub mod rendition;
 pub mod requests;
