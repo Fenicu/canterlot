@@ -18,6 +18,8 @@ opencode-live = ["synthetic-adapter"]
 # `--all-features` их собирает, но check.sh не запускает, см. README.
 pi-live = ["synthetic-adapter"]
 fault-injection = ["canterlot-hub/fault-injection"]
+# Тестовый шов выпускных рубильников. Отложенное не включает сам по себе.
+test-seams = ["canterlot-proto/test-seams"]
 
 [[bin]]
 name = "fake-opencode"
@@ -63,6 +65,7 @@ zbus = { version = "6.3.0", default-features = false, features = ["proxy", "toki
 
 [dev-dependencies]
 canterlot-hub = { path = "../canterlot-hub", features = ["testkit"] }
+canterlot-worker = { path = ".", features = ["test-seams"] }
 sha1_smol = "1.0.1"
 jsonschema = { version = "0.60.2", default-features = false }
 rustix = { version = "1.1.5", features = ["net", "process"] }

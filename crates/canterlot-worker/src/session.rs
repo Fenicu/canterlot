@@ -10,6 +10,7 @@ use std::{
 use canterlot_journal::TruncationDecision;
 use canterlot_proto::{
     limits::{MAX_EVENT_BATCH_BYTES, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, check_record_batch},
+    release::ReleaseGates,
     worker::v1::{
         worker_control_client::WorkerControlClient, worker_data_client::WorkerDataClient, *,
     },
@@ -430,12 +431,28 @@ pub const CAPABILITY_JOURNAL_SEAL_V1: &str = "journal_seal_v1";
 /// игнорируется целиком, поэтому истории его бесед не объявляются. Вход OpenCode — только
 /// на версии CLI, которую проверили T0: на другой API входа не обещан.
 pub fn advertised_capabilities(config: &WorkerConfig, opencode_login: bool) -> Vec<String> {
+    advertised_capabilities_with(config, opencode_login, ReleaseGates::RELEASE)
+}
+
+/// Возможности с явным выпускным набором: выпуск выключает отложенный каталог
+/// навыков и на рукопожатии, и в согласовании запросов.
+fn advertised_capabilities_with(
+    config: &WorkerConfig,
+    opencode_login: bool,
+    release: ReleaseGates,
+) -> Vec<String> {
     OPTIONAL_CAPABILITIES
         .iter()
         .filter(|cap| **cap != "claude_histories_v1" || config.claude_code.is_some())
         .filter(|cap| **cap != CAPABILITY_RUNNERS_V1 || !config.runners.ssh.is_empty())
         .filter(|cap| **cap != CAPABILITY_OPENCODE_LOGIN_V1 || opencode_login)
-        // Каталог навыков Codex существует только при настроенном харнессе.
+        // Каталог навыков Codex/Pi отложен: в выпуске он не объявляется вовсе,
+        // а тестовый набор включает его только при настроенном харнессе.
+        .filter(|cap| {
+            release.project_skills_catalog()
+                || (**cap != CAPABILITY_SESSION_CATALOG_CODEX_V1
+                    && **cap != CAPABILITY_SESSION_CATALOG_PI_V1)
+        })
         .filter(|cap| **cap != CAPABILITY_SESSION_CATALOG_CODEX_V1 || config.codex.is_some())
         .filter(|cap| **cap != CAPABILITY_SESSION_CATALOG_PI_V1 || config.pi.is_some())
         .map(|cap| (*cap).to_owned())
@@ -968,6 +985,8 @@ pub struct Worker {
     probe: crate::fault_injection::SessionProbe,
     #[cfg(test)]
     command_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// Выпускные рубильники: в бою всегда [`ReleaseGates::RELEASE`].
+    release: ReleaseGates,
     config: WorkerConfig,
     store: StoreThread,
     state: watch::Sender<SessionState>,
@@ -1278,6 +1297,7 @@ impl Worker {
             probe: Default::default(),
             #[cfg(test)]
             command_gate: None,
+            release: ReleaseGates::RELEASE,
             config,
             store: StoreThread::new(store),
             state: watch::channel(SessionState::Disconnected).0,
@@ -1304,6 +1324,13 @@ impl Worker {
         source: std::sync::Arc<dyn crate::machine::metrics::MetricsSource>,
     ) -> Self {
         self.metrics = source;
+        self
+    }
+
+    /// Тестовый шов: только тесты, доказывающие положительный путь каталога.
+    #[cfg(feature = "test-seams")]
+    pub fn with_release_gates(mut self, gates: ReleaseGates) -> Self {
+        self.release = gates;
         self
     }
 
@@ -2082,9 +2109,10 @@ impl Worker {
             secrets_epoch: crate::secret::epoch(&self.config.secrets, boot_id),
             stream_kind: StreamKind::Control as i32,
             required_capabilities: vec![],
-            optional_capabilities: advertised_capabilities(
+            optional_capabilities: advertised_capabilities_with(
                 &self.config,
                 self.catalogs.opencode_login_capable(&self.config),
+                self.release,
             ),
             truncated: candidates
                 .iter()
@@ -2449,9 +2477,10 @@ impl Worker {
             .ok(),
             None => None,
         };
-        let mut optional_capabilities = advertised_capabilities(
+        let mut optional_capabilities = advertised_capabilities_with(
             &self.config,
             self.catalogs.opencode_login_capable(&self.config),
+            self.release,
         );
         optional_capabilities.extend(fork_at_capabilities(
             &self.config,
@@ -2706,14 +2735,16 @@ impl Worker {
             .capabilities
             .iter()
             .any(|cap| cap == "resource_lease_v1");
-        // Каталог навыков Codex: хаб согласовал возможность, харнесс настроен,
-        // а живое сопровождение докажет свою возможность IPC отдельно.
-        let session_catalog_enabled = self.config.codex.is_some()
+        // Каталог навыков Codex/Pi: выпускной рубильник, настроенный харнесс и
+        // согласованная возможность; живое сопровождение докажет свою IPC-возможность.
+        let session_catalog_enabled = self.release.project_skills_catalog()
+            && self.config.codex.is_some()
             && accepted
                 .capabilities
                 .iter()
                 .any(|cap| cap == CAPABILITY_SESSION_CATALOG_CODEX_V1);
-        let session_catalog_pi_enabled = self.config.pi.is_some()
+        let session_catalog_pi_enabled = self.release.project_skills_catalog()
+            && self.config.pi.is_some()
             && accepted
                 .capabilities
                 .iter()

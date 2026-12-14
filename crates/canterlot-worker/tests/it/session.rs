@@ -129,7 +129,34 @@ fn start(
     JoinHandle<Result<(), WorkerError>>,
 ) {
     let runtime_dir = config.data_dir.join("runtime");
-    let worker = Worker::new(config, store).with_runtime_dir(runtime_dir);
+    start_worker(Worker::new(config, store), runtime_dir)
+}
+
+/// Тестовый шов: положительный путь каталога навыков на явном рубильнике.
+fn start_with_catalog(
+    config: WorkerConfig,
+    store: WorkerStore,
+) -> (
+    watch::Sender<bool>,
+    watch::Receiver<SessionState>,
+    JoinHandle<Result<(), WorkerError>>,
+) {
+    let runtime_dir = config.data_dir.join("runtime");
+    let worker = Worker::new(config, store).with_release_gates(
+        canterlot_proto::release::ReleaseGates::tests_with_project_skills_catalog(),
+    );
+    start_worker(worker, runtime_dir)
+}
+
+fn start_worker(
+    worker: Worker,
+    runtime_dir: std::path::PathBuf,
+) -> (
+    watch::Sender<bool>,
+    watch::Receiver<SessionState>,
+    JoinHandle<Result<(), WorkerError>>,
+) {
+    let worker = worker.with_runtime_dir(runtime_dir);
     let state = worker.state();
     let (stop, shutdown) = watch::channel(false);
     (stop, state, tokio::spawn(worker.run(shutdown)))
@@ -2615,6 +2642,39 @@ fn remote_spawn_capability_is_advertised() {
     assert!(canterlot_worker::session::OPTIONAL_CAPABILITIES.contains(&"remote_spawn_v1"));
 }
 
+/// Выпуск не объявляет каталог навыков проекта даже с настроенными харнессами.
+/// Возможность остаётся в протоколе и включается только тестовым швом.
+#[test]
+fn released_worker_does_not_advertise_project_skills_catalog() {
+    let config: WorkerConfig = toml::from_str(
+        r#"
+hub_url = "https://localhost:1"
+ca_cert = "/srv/ca.pem"
+token_file = "/srv/token"
+machine_id = "00000000-0000-0000-0000-000000000001"
+installation_id = "00000000-0000-0000-0000-000000000002"
+restore_generation = "00000000-0000-0000-0000-000000000003"
+data_dir = "/srv/store"
+[codex]
+executable = "/opt/codex"
+[pi]
+executable = "/opt/pi"
+"#,
+    )
+    .unwrap();
+    let capabilities = canterlot_worker::session::advertised_capabilities(&config, true);
+    assert!(
+        !capabilities
+            .iter()
+            .any(|cap| cap == "session_catalog_codex_v1")
+    );
+    assert!(
+        !capabilities
+            .iter()
+            .any(|cap| cap == "session_catalog_pi_v1")
+    );
+}
+
 #[tokio::test]
 async fn session_catalog_capability_is_not_advertised_without_codex() {
     use crate::support::Observed;
@@ -2659,7 +2719,7 @@ async fn session_catalog_request_for_a_missing_execution_is_refused_with_the_sam
         home_dir: Some(hub.config.data_dir.join("codex-home")),
         ..Default::default()
     });
-    let (stop, mut state, join) = start(hub.config.clone(), store);
+    let (stop, mut state, join) = start_with_catalog(hub.config.clone(), store);
     wait_state(&mut state, SessionState::Live).await;
     let valid = RequestSessionCatalog {
         request_id: Uuid::now_v7().to_string(),
@@ -2706,7 +2766,13 @@ async fn session_catalog_unsolicited_by_old_hub_stays_silent_and_heartbeats_cont
     use crate::support::Observed;
     use canterlot_proto::worker::v1::{RequestSessionCatalog, control_up};
     use canterlot_worker::config::CodexConfig;
-    let (mut hub, store) = ProtocolHub::start(Behavior::default()).await;
+    // Старый хаб считает возможность согласованной, но выпуск её не объявлял:
+    // явный запрос не доходит ни до менеджера, ни до сопровождения.
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["session_catalog_codex_v1".into()],
+        ..Default::default()
+    })
+    .await;
     hub.config.codex = Some(CodexConfig {
         executable: hub.config.data_dir.join("no-codex"),
         home_dir: Some(hub.config.data_dir.join("codex-home")),

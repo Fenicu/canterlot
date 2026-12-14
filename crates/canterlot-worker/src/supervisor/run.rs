@@ -9,9 +9,11 @@ use std::{
 use canterlot_proto::{
     goals::{GoalAction, GoalState},
     limits::{
-        BLOCK_FINAL_INLINE_MAX_BYTES, IPC_PROTOCOL_VERSION, MAX_SESSION_CATALOG_ENTRIES,
+        BLOCK_FINAL_INLINE_MAX_BYTES, IPC_CAP_SESSION_CATALOG_CODEX_V1,
+        IPC_CAP_SESSION_CATALOG_PI_V1, IPC_PROTOCOL_VERSION, MAX_SESSION_CATALOG_ENTRIES,
         MAX_SESSION_CATALOG_REPLY_BYTES, valid_session_catalog_name,
     },
+    release::ReleaseGates,
     requests::DecisionPayload,
     worker::{
         ipc::{
@@ -360,6 +362,8 @@ struct Supervisor {
     /// у себя: журнал их уже закрыл, но конец хода обязан снять их отказом,
     /// как открытые. Живёт отдельно от SJ и переживает его чистку.
     unconfirmed_cleanups: BTreeSet<String>,
+    /// Выпускные рубильники: в бою всегда [`ReleaseGates::RELEASE`].
+    release: ReleaseGates,
     /// Единственный принятый запрос каталога исполнения, ждущий адаптера.
     pending_catalog: Option<PendingSessionCatalog>,
     /// Срок этого запроса: в бою всегда [`SESSION_CATALOG_TIMEOUT`].
@@ -384,6 +388,20 @@ const STORAGE_RETRY: Duration = Duration::from_secs(2);
 /// Сколько простой после конца хода ждёт доказательства вливания, прежде чем
 /// приём будет назван неподтверждённым: обычно новый ход стартует сразу.
 const STEER_IDLE_GRACE: Duration = Duration::from_secs(30);
+
+/// Возможности IPC в `Attached`: выпуск не объявляет отложенный каталог
+/// навыков, тестовый набор объявляет его вместе с остальными.
+fn attached_ipc_capabilities(release: ReleaseGates) -> Vec<String> {
+    canterlot_proto::limits::IPC_CAPABILITIES
+        .iter()
+        .filter(|capability| {
+            release.project_skills_catalog()
+                || (**capability != IPC_CAP_SESSION_CATALOG_CODEX_V1
+                    && **capability != IPC_CAP_SESSION_CATALOG_PI_V1)
+        })
+        .map(|capability| (*capability).to_owned())
+        .collect()
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -641,6 +659,7 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         share_jobs,
         storage_retry: None,
         unconfirmed_cleanups: BTreeSet::new(),
+        release: ReleaseGates::RELEASE,
         pending_catalog: None,
         session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
         // Продуктивная привязка контекста появится с доверенным launch
@@ -1416,10 +1435,7 @@ impl Supervisor {
                 last_sj_seq: self.sj.last_seq(),
                 acked_sj_seq: self.sj.acked_seq(),
                 received,
-                ipc_capabilities: canterlot_proto::limits::IPC_CAPABILITIES
-                    .iter()
-                    .map(|capability| (*capability).to_owned())
-                    .collect(),
+                ipc_capabilities: attached_ipc_capabilities(self.release),
             }));
             tracing::info!(kind = "attached", "control attached");
             // Новая управляющая служба получает незавершённую загрузку заново.
@@ -1659,6 +1675,17 @@ impl Supervisor {
     /// соединения (`on_control` дальше не пропускает). Синхронно: адаптеру
     /// отдаётся один запрос, ожидание его ответа цикл не блокирует.
     fn on_session_catalog(&mut self, conn_id: u64, request: RequestSessionCatalog) {
+        // Выпуск не читает каталог даже по явному запросу старого воркера:
+        // отказ уходит до адаптера и до разбора очереди, следов в журнале нет.
+        if !self.release.project_skills_catalog() {
+            if self.attached == Some(conn_id)
+                && self.conns.get(&conn_id).is_some_and(|conn| conn.attached)
+                && request.encoded_len() <= MAX_SESSION_CATALOG_REPLY_BYTES
+            {
+                self.refuse_session_catalog(request, SessionCatalogStatus::Unavailable);
+            }
+            return;
+        }
         // Завершённый или просроченный предыдущий запрос сначала уходит
         // своему соединению: второй запрос судит по оставщемуся месту.
         self.drive_session_catalog();
@@ -5784,6 +5811,7 @@ mod tests {
             share_jobs,
             storage_retry: None,
             unconfirmed_cleanups: BTreeSet::new(),
+            release: ReleaseGates::tests_with_project_skills_catalog(),
             pending_catalog: None,
             session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
             late_fork: None,
@@ -5897,6 +5925,42 @@ mod tests {
             .expect("pending catalog sender");
         let _ = sender.send(reply);
         guard
+    }
+
+    #[test]
+    fn released_supervisor_announces_no_project_skills_catalog() {
+        let released = attached_ipc_capabilities(ReleaseGates::RELEASE);
+        assert!(
+            !released
+                .iter()
+                .any(|capability| capability == IPC_CAP_SESSION_CATALOG_CODEX_V1
+                    || capability == IPC_CAP_SESSION_CATALOG_PI_V1)
+        );
+        let tests = attached_ipc_capabilities(ReleaseGates::tests_with_project_skills_catalog());
+        assert!(
+            tests
+                .iter()
+                .any(|capability| capability == IPC_CAP_SESSION_CATALOG_CODEX_V1
+                    || capability == IPC_CAP_SESSION_CATALOG_PI_V1),
+            "the test seam must keep the positive protocol path available"
+        );
+    }
+
+    #[tokio::test]
+    async fn released_supervisor_refuses_catalog_before_the_adapter() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        supervisor.release = ReleaseGates::RELEASE;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+        assert_catalog_refusal(
+            &catalog_reply(&mut rx),
+            &request,
+            SessionCatalogStatus::Unavailable,
+        );
+        assert!(
+            state.lock().unwrap().catalog_calls.is_empty(),
+            "the released supervisor must not call the adapter"
+        );
     }
 
     #[tokio::test]
