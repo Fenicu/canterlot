@@ -1326,6 +1326,73 @@ test("settled_confirm_runs_only_over_the_nonce_bound_socket", async () => {
   }
 });
 
+test("settled_socket_serves_one_request_per_connection_and_caps_concurrency", async () => {
+  writeControl(control());
+  const socketPath = enableSettled("settled-d.sock");
+  try {
+    const last = fakePi();
+    gate(last);
+    const ctx = settledCtx(settledEntries());
+    await startSession(last, ctx);
+    for (const handler of last.handlers.agent_settled ?? []) await handler({}, ctx);
+
+    // One connection, two lines: only the first is answered and witnessed.
+    const single = await new Promise((resolve, reject) => {
+      const socket = createConnection(socketPath);
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk;
+      });
+      socket.on("error", reject);
+      socket.on("close", () => resolve(buffer));
+      socket.on("connect", () => {
+        socket.write(JSON.stringify({ v: 1, op: "confirm", nonce: SETTLED_NONCE, req: "one" }) + "\n");
+        socket.write(JSON.stringify({ v: 1, op: "confirm", nonce: SETTLED_NONCE, req: "two" }) + "\n");
+      });
+    });
+    const replies = single.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].ok, true);
+    const confirms = settledWitnesses(ctx).filter((w) => w.kind === "confirm");
+    assert.deepEqual(confirms.map((w) => w.req), ["one"]);
+
+    // Six simultaneous connections: at most four are served.
+    const sockets = [];
+    await Promise.all(
+      Array.from({ length: 6 }, () =>
+        new Promise((resolve, reject) => {
+          const socket = createConnection(socketPath);
+          socket.on("error", () => resolve(null));
+          socket.on("connect", () => {
+            sockets.push(socket);
+            resolve(socket);
+          });
+        }),
+      ),
+    );
+    for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+    const outcomes = await Promise.all(
+      sockets.map((socket, index) =>
+        new Promise((resolve) => {
+          let buffer = "";
+          socket.on("data", (chunk) => {
+            buffer += chunk;
+          });
+          socket.on("close", () => resolve(buffer ? JSON.parse(buffer.trim().split("\n")[0]) : null));
+          socket.write(
+            JSON.stringify({ v: 1, op: "confirm", nonce: SETTLED_NONCE, req: `cap${index}` }) + "\n",
+          );
+        }),
+      ),
+    );
+    const served = outcomes.filter((outcome) => outcome && outcome.ok === true);
+    assert.equal(served.length, 4);
+    await stopSession(last, ctx);
+  } finally {
+    disableSettled();
+  }
+});
+
 test("settled_witness_refuses_unbounded_shapes_without_invoking_getters", async () => {
   writeControl(control());
   enableSettled("settled-c.sock");

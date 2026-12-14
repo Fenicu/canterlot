@@ -1088,16 +1088,54 @@ export default function gate(pi) {
       }
     };
 
+    // Границы канала подтверждения: одно соединение — один запрос, не более
+    // четырёх одновременно, молчащее соединение гасится по сроку. Всё, что
+    // сверх этого, уничтожается без ответа и без свидетеля.
+    const SETTLED_MAX_SOCKETS = 4;
+    const SETTLED_SOCKET_IDLE_MS = 5_000;
+    let settledSockets = new Set();
+
     const ensureSettledServer = () => {
       if (settledServer) return;
       let server;
       try {
         server = createServer((socket) => {
+          if (settledSockets.size >= SETTLED_MAX_SOCKETS) {
+            try {
+              socket.destroy();
+            } catch {
+              // Соединение уже закрыто.
+            }
+            return;
+          }
+          settledSockets.add(socket);
+          let answered = false;
+          const forget = () => {
+            settledSockets.delete(socket);
+          };
+          socket.setTimeout(SETTLED_SOCKET_IDLE_MS, () => {
+            try {
+              socket.destroy();
+            } catch {
+              // Соединение уже закрыто.
+            }
+          });
+          socket.on("close", forget);
+          socket.on("error", () => {
+            forget();
+            try {
+              socket.destroy();
+            } catch {
+              // Соединение уже закрыто.
+            }
+          });
           const chunks = [];
           let total = 0;
           socket.on("data", (chunk) => {
+            if (answered) return;
             total += chunk.length;
             if (total > SETTLED_REQUEST_LIMIT) {
+              answered = true;
               replySocket(socket, { ok: false });
               return;
             }
@@ -1105,6 +1143,7 @@ export default function gate(pi) {
             const text = Buffer.concat(chunks).toString("utf8");
             const newline = text.indexOf("\n");
             if (newline < 0) return;
+            answered = true;
             let request = null;
             try {
               request = JSON.parse(text.slice(0, newline));
@@ -1126,13 +1165,6 @@ export default function gate(pi) {
             }
             const out = capture(settledCtx, "confirm", request.req);
             replySocket(socket, { ok: true, seq: out.seq });
-          });
-          socket.on("error", () => {
-            try {
-              socket.destroy();
-            } catch {
-              // Соединение уже закрыто.
-            }
           });
         });
       } catch {
@@ -1158,6 +1190,14 @@ export default function gate(pi) {
     const closeSettledServer = () => {
       const server = settledServer;
       settledServer = null;
+      for (const socket of settledSockets) {
+        try {
+          socket.destroy();
+        } catch {
+          // Соединение уже закрыто.
+        }
+      }
+      settledSockets.clear();
       if (!server) return;
       try {
         server.close();
