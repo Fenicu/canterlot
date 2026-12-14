@@ -5,6 +5,9 @@
 //! временном каталоге, провайдер не нужен.
 
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
+use canterlot_proto::worker::v1::{
+    RequestSessionCatalog, SessionCatalogEntryKind, SessionCatalogStatus,
+};
 use canterlot_worker::adapter::canterlot_mcp::relay_hello;
 use canterlot_worker::{
     adapter::{
@@ -4107,6 +4110,139 @@ async fn side_chat_start_is_read_only_isolated_and_no_approve() {
             .contains("mcp__canterlot__"),
         "{}",
         control["free_tools"]
+    );
+    bench.close().await;
+}
+
+/// Один ответ каталога из насоса адаптера: опрос ручки не должен требовать
+/// настоящего события Pi, следующая явная проверка — только после готовности.
+async fn catalog_reply(
+    bench: &mut Bench,
+    handle: &mut canterlot_worker::adapter::SessionCatalogHandle,
+) -> canterlot_proto::worker::v1::SessionCatalogReply {
+    // Граница попыток вместо чтения часов: каждый круг — один насосный заход
+    // адаптера с коротким сроком, ответ ручки обязан прийти задолго до конца.
+    for _ in 0..750 {
+        if let Some(reply) = handle.try_take() {
+            return reply;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(20), bench.adapter.next_event()).await;
+    }
+    panic!("live catalog reply timed out")
+}
+
+fn catalog_request(bench: &Bench) -> RequestSessionCatalog {
+    RequestSessionCatalog {
+        request_id: Uuid::now_v7().to_string(),
+        conversation_id: Uuid::now_v7().to_string(),
+        execution_id: bench.spec.execution_id.to_string(),
+        execution_generation: bench.spec.generation,
+        harness: "pi".into(),
+    }
+}
+
+#[tokio::test]
+async fn live_catalog_lists_project_skills_without_prompting() {
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let skill_dir = work.join(".pi/skills/review");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(skill_dir.join("SKILL.md"), b"synthetic skill body\n").unwrap();
+    let response = json!({
+        "type": "response",
+        "command": "get_commands",
+        "success": true,
+        "data": {"commands": [
+            {"name": "skill:review", "description": "synthetic project skill",
+             "source": "skill",
+             "sourceInfo": {"path": skill_dir.join("SKILL.md"), "source": "auto",
+                 "scope": "project", "origin": "top-level",
+                 "baseDir": work.join(".pi")}},
+            {"name": "skill:personal", "description": "synthetic user skill",
+             "source": "skill",
+             "sourceInfo": {"path": "/synthetic/agent/skills/personal/SKILL.md",
+                 "source": "auto", "scope": "user", "origin": "top-level",
+                 "baseDir": "/synthetic/agent"}},
+        ]},
+    });
+    let script = format!("> {}\n{}\n", json!({"type": "get_commands"}), response);
+    let script_path = root.path().join("script.jsonl");
+    fs::write(&script_path, script).unwrap();
+    let mut bench = Bench::with_root(root, &script_path, &[]);
+    // Каталог доказан только для точной версии пакета живого процесса.
+    fs::write(
+        bench._root.path().join("pi-package/package.json"),
+        json!({"name": "@earendil-works/pi-coding-agent", "version": "1.10.0"}).to_string(),
+    )
+    .unwrap();
+    bench.adapter = PiAdapter::new(
+        bench.cfg.clone(),
+        bench.exec.clone(),
+        Duration::from_secs(10),
+    )
+    .with_ready_wait(WAIT)
+    .with_data_dir(bench.data.clone())
+    .with_env(vec![("HOME".into(), bench.home.clone().into_os_string())])
+    .with_catalog_timeout(Duration::from_secs(5));
+    bench.start_ok().await;
+
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request.clone());
+    // Второй запрос, пока первый в полёте, — занятость, а не второй кадр в Pi.
+    let second = catalog_request(&bench);
+    let mut second_handle = bench.adapter.request_session_catalog(second.clone());
+    let second_reply = second_handle
+        .try_take()
+        .expect("second catalog request answered at once");
+    assert_eq!(second_reply.status, SessionCatalogStatus::Busy as i32);
+    assert_eq!(second_reply.request.as_ref(), Some(&second));
+
+    let reply = catalog_reply(&mut bench, &mut handle).await;
+    assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+    assert_eq!(reply.request.as_ref(), Some(&request));
+    assert_eq!(reply.entries.len(), 1);
+    assert_eq!(reply.entries[0].name, "review");
+    assert_eq!(
+        reply.entries[0].kind,
+        SessionCatalogEntryKind::PiProjectSkill as i32
+    );
+    let log = fs::read_to_string(&bench.log).unwrap_or_default();
+    assert!(
+        log.contains("get_commands"),
+        "one live read goes to pi: {log}"
+    );
+    assert!(
+        !log.contains("\"prompt\""),
+        "catalog read must never prompt: {log}"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn live_catalog_is_unavailable_on_unverified_version() {
+    // Стенд пишет пакет версии 1.7.0: каталог на нём не доказан и кадр в Pi
+    // не уходит вовсе.
+    let script = format!(
+        "> {}\n{}\n",
+        json!({"type": "get_commands"}),
+        json!({
+            "type": "response", "command": "get_commands", "success": true,
+            "data": {"commands": []},
+        })
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    let request = catalog_request(&bench);
+    let mut handle = bench.adapter.request_session_catalog(request.clone());
+    let reply = handle
+        .try_take()
+        .expect("unverified version answered at once");
+    assert_eq!(reply.status, SessionCatalogStatus::Unavailable as i32);
+    assert_eq!(reply.request.as_ref(), Some(&request));
+    let log = fs::read_to_string(&bench.log).unwrap_or_default();
+    assert!(
+        !log.contains("get_commands"),
+        "no catalog frame on an unverified version: {log}"
     );
     bench.close().await;
 }

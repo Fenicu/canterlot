@@ -19,6 +19,7 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout},
 };
 
+pub mod live;
 pub mod session_commands;
 
 use crate::{

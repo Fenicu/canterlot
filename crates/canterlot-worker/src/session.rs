@@ -117,6 +117,11 @@ pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
 /// лишь на живом сопровождении с согласованной возможностью IPC.
 pub const CAPABILITY_SESSION_CATALOG_CODEX_V1: &str = "session_catalog_codex_v1";
 
+/// Воркер передаёт хабу разовый запрос каталога навыков активного исполнения
+/// Pi. Объявляется только при настроенном `[pi]`; само чтение возможно лишь
+/// на живом сопровождении с согласованной возможностью IPC Pi.
+pub const CAPABILITY_SESSION_CATALOG_PI_V1: &str = "session_catalog_pi_v1";
+
 /// Воркер принимает настройку каталога моделей OpenCode из приложения и отвечает, какие
 /// провайдеры ему доступны. Объявляется и без таблицы `[opencode]`: тогда ответ на запрос
 /// честно говорит `not_configured`.
@@ -406,6 +411,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_MCP_SERVERS_V1,
     CAPABILITY_MCP_CONFIG_V1,
     CAPABILITY_SESSION_CATALOG_CODEX_V1,
+    CAPABILITY_SESSION_CATALOG_PI_V1,
     CAPABILITY_OPENCODE_CATALOG_V1,
     CAPABILITY_OPENCODE_LOGIN_V1,
     CAPABILITY_JOBS_INPLACE_V1,
@@ -431,6 +437,7 @@ pub fn advertised_capabilities(config: &WorkerConfig, opencode_login: bool) -> V
         .filter(|cap| **cap != CAPABILITY_OPENCODE_LOGIN_V1 || opencode_login)
         // Каталог навыков Codex существует только при настроенном харнессе.
         .filter(|cap| **cap != CAPABILITY_SESSION_CATALOG_CODEX_V1 || config.codex.is_some())
+        .filter(|cap| **cap != CAPABILITY_SESSION_CATALOG_PI_V1 || config.pi.is_some())
         .map(|cap| (*cap).to_owned())
         .collect()
 }
@@ -2706,6 +2713,11 @@ impl Worker {
                 .capabilities
                 .iter()
                 .any(|cap| cap == CAPABILITY_SESSION_CATALOG_CODEX_V1);
+        let session_catalog_pi_enabled = self.config.pi.is_some()
+            && accepted
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_SESSION_CATALOG_PI_V1);
         // Задачи на месте включены ровно на время этого соединения: охрана выключает их
         // при любом выходе из сеанса, и факты задач больше не пишутся.
         let jobs_enabled = exec_enabled
@@ -3690,7 +3702,12 @@ impl Worker {
                         // после сверки, в точной форме и через актор живого
                         // исполнения. Срок отсчитывается от приёма запроса.
                         Some(control_down::Msg::RequestSessionCatalog(request)) => {
-                            if !session_catalog_enabled || !reconciled {
+                            let catalog_enabled = match request.harness.as_str() {
+                                "codex" => session_catalog_enabled,
+                                "pi" => session_catalog_pi_enabled,
+                                _ => false,
+                            };
+                            if !catalog_enabled || !reconciled {
                                 // Старый хаб или ещё не сверенное соединение:
                                 // возможность не согласована, молча мимо.
                             } else if !valid_session_catalog_request(&request) {

@@ -270,7 +270,8 @@ impl WorkerControl for HubGrpc {
                                 state.registry.finish_precheck(machine_id, connection_id, reply);
                             }
                             Some(control_up::Msg::SessionCatalog(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_SESSION_CATALOG_CODEX_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                let harness = reply.request.as_ref().map(|request| request.harness.as_str()).unwrap_or("");
+                                if !state.registry.has_session_catalog_capability(machine_id, harness){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_session_catalog(machine_id, connection_id, reply);
                             }
                             Some(control_up::Msg::OwnerOverview(reply)) => {

@@ -10,6 +10,9 @@
 //! ```
 
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
+use canterlot_proto::worker::v1::{
+    RequestSessionCatalog, SessionCatalogEntryKind, SessionCatalogStatus,
+};
 use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, CloseMode, CompactOutcome,
@@ -2774,4 +2777,95 @@ async fn kimi_usage_probe_reads_two_windows_from_the_real_pi() {
 
     assert_eq!(reply.status, "ok");
     assert_eq!(reply.windows.len(), 2);
+}
+
+/// L2: настоящий Pi 1.10.0 в действующем процессе адаптера отвечает на один
+/// `get_commands` проектной проекцией: только проектные имена из
+/// `<cwd>/.pi/skills`, без пользовательского навыка и без единого запроса
+/// к модели. На другой версии пакета каталог не обещан — тест тогда пустой.
+#[tokio::test]
+#[ignore = "real pi L2: catalog read through the live adapter"]
+async fn live_project_skill_catalog_lists_names_without_a_turn() {
+    let lab = Lab::start(Vec::new()).await;
+    if lab.install.version != (1, 10, 0) {
+        return;
+    }
+    let work = lab.root.path().to_path_buf();
+    let skill_dir = work.join(".pi/skills/triage");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: triage\ndescription: synthetic project skill\n---\nbody\n",
+    )
+    .unwrap();
+    let personal_dir = lab.agent.join("skills/personal");
+    fs::create_dir_all(&personal_dir).unwrap();
+    fs::write(
+        personal_dir.join("SKILL.md"),
+        "---\nname: personal\ndescription: synthetic user skill\n---\nbody\n",
+    )
+    .unwrap();
+
+    // Проектным ресурсам Pi нужно сохранённое доверие лаборатории: без него
+    // живой процесс встал бы на вопрос доверия, а не на каталог.
+    let trusted_work = fs::canonicalize(&work).unwrap();
+    fs::write(
+        lab.agent.join("trust.json"),
+        format!("{{\"{}\":true}}", trusted_work.display()),
+    )
+    .unwrap();
+
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    // Проектным ресурсам Pi нужен доверенный запуск владельца.
+    bench.spec.instructions = InstructionSpec {
+        mode: InstructionMode::Owner,
+        text: String::new(),
+        preset_id: None,
+        revision: 0,
+        title: String::new(),
+    };
+    bench.start().await;
+
+    let request = RequestSessionCatalog {
+        request_id: Uuid::now_v7().to_string(),
+        conversation_id: Uuid::now_v7().to_string(),
+        execution_id: bench.spec.execution_id.to_string(),
+        execution_generation: bench.spec.generation,
+        harness: "pi".into(),
+    };
+    let mut handle = bench.adapter.request_session_catalog(request.clone());
+    // Граница попыток вместо чтения часов: ответ живого Pi приходит за
+    // первые же насосные заходы, 2000 кругов — с запасом на медленную машину.
+    let mut reply = None;
+    for _ in 0..2000 {
+        if let Some(answer) = handle.try_take() {
+            reply = Some(answer);
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(25), bench.adapter.next_event()).await;
+    }
+    let reply = reply.expect("live pi catalog reply timed out");
+    assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+    assert_eq!(reply.request.as_ref(), Some(&request));
+    let names: Vec<&str> = reply
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["triage"]);
+    assert!(
+        reply
+            .entries
+            .iter()
+            .all(|entry| entry.kind == SessionCatalogEntryKind::PiProjectSkill as i32)
+    );
+    assert!(
+        bench.lab.stub.requests().is_empty(),
+        "catalog read must not call the model"
+    );
+    bench
+        .adapter
+        .close(CloseMode::Graceful, &bench.group)
+        .await
+        .expect("close");
 }

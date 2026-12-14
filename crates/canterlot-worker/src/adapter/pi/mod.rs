@@ -48,12 +48,13 @@ use crate::adapter::canterlot_mcp::{Broker, BrokerEvent, ToolSet};
 use crate::adapter::{
     Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, Capabilities, CloseMode,
     CompactOutcome, DecisionOutcome, DecisionProof, InterruptOutcome, ModelUsage, Phase, Proof,
-    RunEnd, SettingsChange, StartSpec, Started, SteerOutcome, Support, Transmission,
-    TransmitOutcome,
+    RunEnd, SessionCatalogHandle, SettingsChange, StartSpec, Started, SteerOutcome, Support,
+    Transmission, TransmitOutcome,
 };
 use crate::config::PiConfig;
 use crate::containment::Containment;
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
+use canterlot_proto::worker::v1::{RequestSessionCatalog, SessionCatalogStatus};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -276,6 +277,11 @@ pub struct PiAdapter {
     /// живого (в продукции поля нет, и проверка всегда идёт по живому процессу).
     #[cfg(test)]
     settled_synthetic_identity: bool,
+    /// Живой каталог проекта: один запрос `get_commands` в действующем
+    /// процессе, только просмотр. Состояние — только в памяти адаптера.
+    live_catalog: catalog::live::LiveCatalog,
+    /// Срок одного запроса каталога; в тестах короче боевого.
+    catalog_timeout: Duration,
 }
 
 impl PiAdapter {
@@ -333,7 +339,15 @@ impl PiAdapter {
             settled_inputs_sent: false,
             #[cfg(test)]
             settled_synthetic_identity: false,
+            live_catalog: catalog::live::LiveCatalog::new(),
+            catalog_timeout: Duration::from_secs(10),
         }
+    }
+
+    /// Срок запроса живого каталога для тестов.
+    pub fn with_catalog_timeout(mut self, timeout: Duration) -> Self {
+        self.catalog_timeout = timeout;
+        self
     }
 
     /// Включить частное доказательство устоявшейся границы для следующих
@@ -497,6 +511,37 @@ impl PiAdapter {
         self.late_prompt = None;
         if let Some(proc) = self.proc.as_mut() {
             proc.channel().clear_late_prompt();
+        }
+    }
+
+    /// Занятость для живого каталога: ход, сжатие, окно конца хода, открытое
+    /// разрешение или вопрос, удержание позднего `prompt`, прерывание.
+    fn catalog_busy_now(&self) -> bool {
+        self.running
+            || self.compacting
+            || self.compact_pending
+            || self.finishing.is_some()
+            || self.gate.has_open()
+            || self.late_prompt.is_some()
+            || self.aborting.load(Ordering::Relaxed)
+    }
+
+    /// Опрос сроков и готовой проекции каталога с заново сверенными токеном
+    /// и занятостью: насос событий не ждёт ни CLI, ни файловую проверку.
+    fn settle_live_catalog(&mut self) {
+        self.live_catalog.discard_finished();
+        let token = self
+            .live_catalog
+            .current_token(self.control_generation, self.runtime_seq);
+        let busy = self.catalog_busy_now();
+        self.live_catalog.settle(token.as_ref(), busy);
+    }
+
+    /// Активный запрос каталога обесценен событием: ответ больше не доказывает
+    /// свежесть, ручка получает временный отказ.
+    fn invalidate_live_catalog(&mut self) {
+        if self.live_catalog.is_active() {
+            self.live_catalog.invalidate(SessionCatalogStatus::Busy);
         }
     }
 
@@ -805,6 +850,9 @@ impl PiAdapter {
                 runtime_state.poisoned = true;
             }
             self.clear_settled_candidate();
+            // Живой каталог привязан к прежнему экземпляру: новый ответ
+            // свежесть старого не доказывает.
+            self.invalidate_live_catalog();
         }
         self.runtime_seq = seq;
         if self
@@ -1034,6 +1082,7 @@ impl PiAdapter {
         // Новый процесс: удержание прошлого канала уже не доказательство.
         self.clear_late_prompt();
         self.clear_settled_runtime();
+        self.live_catalog.reset_process();
         let started_at = Instant::now();
         let home = self
             .env("HOME")
@@ -1411,6 +1460,18 @@ impl PiAdapter {
         let mut translator = Translator::new(&session, Uuid::now_v7(), &self.model);
         translator.set_mode(self.mode);
         self.translator = Some(translator);
+        // Живой каталог доказывается только этим процессом: точная версия
+        // пакета, первичный запуск и доверенный рабочий каталог из спеки.
+        let catalog_version = (install.version == catalog::live::CATALOG_VERSION_TRIPLE)
+            .then(|| catalog::live::CATALOG_VERSION_LABEL.to_owned());
+        self.live_catalog.note_started(
+            spec.execution_id,
+            spec.generation,
+            &session,
+            &layout.workdir,
+            catalog_version,
+            spec.fork.is_none() && !isolated,
+        );
         self.spec = Some(spec.clone());
         Ok(Started {
             native_conversation_id: session,
@@ -1425,6 +1486,7 @@ impl PiAdapter {
     async fn stop_for_restart(&mut self) {
         self.clear_late_prompt();
         self.clear_settled_runtime();
+        self.live_catalog.reset_process();
         self.running = false;
         if let Some(proc) = self.proc.take() {
             let _ = proc.close(CloseMode::Graceful, self.stop_grace).await;
@@ -2557,6 +2619,14 @@ impl PiAdapter {
             return;
         }
         self.observe_settled_run_frame(&frame);
+        // Начало хода или сжатия делает снимок каталога чужим раньше любого
+        // ответа сервера: ожидание получает временный отказ сразу.
+        if matches!(
+            frame.get("type").and_then(Value::as_str),
+            Some("agent_start" | "message_start" | "compaction_start" | "auto_retry_start")
+        ) {
+            self.invalidate_live_catalog();
+        }
         let kind = frame.get("type").and_then(Value::as_str);
         if kind == Some("response") {
             self.on_response(frame);
@@ -2827,6 +2897,11 @@ impl PiAdapter {
     /// Ответ на запрос, пришедший без ожидающего `request`: так приходит
     /// статистика конца хода. Остальные ответы (просроченные) отбрасываются.
     fn on_response(&mut self, frame: Value) {
+        // Ответ живого каталога со своим RPC-идентификатором разбирает его
+        // модуль: ни статистику, ни удержание позднего `prompt` он не трогает.
+        if self.live_catalog.take_response(&frame) {
+            return;
+        }
         if self.try_late_prompt(&frame) {
             return;
         }
@@ -3416,6 +3491,8 @@ impl Adapter for PiAdapter {
         if self.proc.is_none() || self.exited {
             return TransmitOutcome::Undetermined;
         }
+        // Начало хода делает снимок каталога чужим ещё до первого кадра Pi.
+        self.invalidate_live_catalog();
         self.transmit_inner(input, group).await
     }
 
@@ -3480,6 +3557,9 @@ impl Adapter for PiAdapter {
     }
 
     async fn interrupt(&mut self) -> InterruptOutcome {
+        // Прерывание отзывает снимок каталога и на простое: ожидание при
+        // этом не должно пережить смену владельца хода.
+        self.invalidate_live_catalog();
         if self.is_idle() || self.proc.is_none() || self.exited {
             return InterruptOutcome::NotApplicable;
         }
@@ -3535,6 +3615,8 @@ impl Adapter for PiAdapter {
         if self.proc.is_none() || self.exited {
             return SteerOutcome::Undetermined;
         }
+        // Вливание в ход несовместимо со снимком каталога по построению.
+        self.invalidate_live_catalog();
         if self.is_idle() {
             return SteerOutcome::NotApplicable("no_turn".into());
         }
@@ -3630,6 +3712,91 @@ impl Adapter for PiAdapter {
         true
     }
 
+    /// Запрос живого каталога Pi: ровно один `get_commands` в действующем
+    /// процессе на простое, без `prompt` и без второго процесса. Кадр только
+    /// буферизуется каналом; отправит его ближайший `next_event`, ответ
+    /// придёт тем же насосом и только с этим RPC-идентификатором.
+    fn request_session_catalog(&mut self, request: RequestSessionCatalog) -> SessionCatalogHandle {
+        use SessionCatalogStatus::{Busy, Unavailable};
+        self.live_catalog.discard_finished();
+        let identity_ok = request.harness == "pi"
+            && catalog::live::canonical_uuid(&request.request_id)
+            && catalog::live::canonical_uuid(&request.conversation_id)
+            && catalog::live::canonical_uuid(&request.execution_id)
+            && self
+                .live_catalog
+                .execution()
+                .is_some_and(|(execution, generation)| {
+                    request.execution_id == execution.to_string()
+                        && request.execution_generation == generation
+                        && generation != 0
+                });
+        if !identity_ok {
+            // Неизвестный запрос снимок живого уточнения не снимает.
+            if !self.live_catalog.is_active() {
+                self.live_catalog.clear_snapshot();
+            }
+            return SessionCatalogHandle::ready(crate::adapter::session_catalog_refusal(
+                request,
+                Unavailable,
+            ));
+        }
+        if self.live_catalog.is_active() {
+            return SessionCatalogHandle::ready(crate::adapter::session_catalog_refusal(
+                request, Busy,
+            ));
+        }
+        // Новый запрос и любой отказ после него снимают прежний снимок.
+        self.live_catalog.clear_snapshot();
+        if self.catalog_busy_now() {
+            return SessionCatalogHandle::ready(crate::adapter::session_catalog_refusal(
+                request, Busy,
+            ));
+        }
+        let alive = self.proc.is_some()
+            && !self.exited
+            && self.translator.is_some()
+            && self.live_catalog.execution().is_some();
+        let Some(token) = self
+            .live_catalog
+            .current_token(self.control_generation, self.runtime_seq)
+        else {
+            return SessionCatalogHandle::ready(crate::adapter::session_catalog_refusal(
+                request,
+                Unavailable,
+            ));
+        };
+        if !alive {
+            return SessionCatalogHandle::ready(crate::adapter::session_catalog_refusal(
+                request,
+                Unavailable,
+            ));
+        }
+        let request_clone = request.clone();
+        match self
+            .live_catalog
+            .begin(request, token, self.catalog_timeout)
+        {
+            Ok((rpc_id, handle)) => {
+                let frame = json!({"id": rpc_id, "type": "get_commands"});
+                let written = self
+                    .proc
+                    .as_mut()
+                    .is_some_and(|proc| proc.channel().write_raw(&frame).is_ok());
+                if !written {
+                    // Ручка закрывается без ответа: сопровождение такой итог
+                    // наружу не публикует, снимка здесь не было и не будет.
+                    self.live_catalog.fail_write();
+                }
+                handle
+            }
+            Err(status) => SessionCatalogHandle::ready(crate::adapter::session_catalog_refusal(
+                request_clone,
+                status,
+            )),
+        }
+    }
+
     async fn next_event(&mut self) -> AdapterEvent {
         loop {
             // Ответ на диалог и запрос лежит в буфере канала: сбрасываем его
@@ -3637,6 +3804,10 @@ impl Adapter for PiAdapter {
             if let Some(proc) = self.proc.as_mut() {
                 let _ = proc.channel().flush().await;
             }
+            // Сроки каталога и готовая фоновая проекция разбираются здесь же:
+            // ожидание насоса это не блокирует, а готовность приносит ветка
+            // выбора ниже.
+            self.settle_live_catalog();
             if let Some(event) = self.events.pop_front() {
                 if matches!(event, AdapterEvent::RunFinished { .. }) {
                     self.running = false;
@@ -3676,6 +3847,7 @@ impl Adapter for PiAdapter {
                 SettledVerify(Box<Option<SettledSourceEvidence>>),
                 SettledFailed,
                 SettledGone,
+                Catalog,
             }
             // Каналы свидетеля клонируются дугами до ожидания: их всего два,
             // и только в окне конца хода при включённом opt-in.
@@ -3694,6 +3866,9 @@ impl Adapter for PiAdapter {
             } else {
                 None
             };
+            // Готовность фоновой проекции каталога будит насос без кадра Pi:
+            // уведомление ничего не забирает, итог читает `settle` в начале цикла.
+            let catalog_notify = self.live_catalog.projection_notify();
             let wake = {
                 let broker_event = async {
                     match self.broker.as_mut() {
@@ -3718,6 +3893,15 @@ impl Adapter for PiAdapter {
                     }
                     std::future::pending().await
                 };
+                let catalog_wake = async {
+                    match &catalog_notify {
+                        Some(notify) => {
+                            notify.notified().await;
+                            Wake::Catalog
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
                 let next_frame = async {
                     match (self.proc.as_mut(), remaining) {
                         (Some(proc), Some(remaining)) => {
@@ -3738,9 +3922,14 @@ impl Adapter for PiAdapter {
                     },
                     wake = next_frame => wake,
                     wake = settled_wake => wake,
+                    wake = catalog_wake => wake,
                 }
             };
             let frame = match wake {
+                Wake::Catalog => {
+                    // Итог проекции уже в канале: его заберёт `settle` в начале цикла.
+                    continue;
+                }
                 Wake::SettledVerify(outcome) => {
                     self.on_settled_verify_outcome(*outcome);
                     continue;
@@ -3786,6 +3975,7 @@ impl Adapter for PiAdapter {
                 if !self.exited {
                     self.clear_late_prompt();
                     self.clear_settled_runtime();
+                    self.live_catalog.reset_process();
                     self.exited = true;
                     let stderr = self
                         .proc
@@ -3865,6 +4055,7 @@ impl Adapter for PiAdapter {
     ) -> Result<(), AdapterError> {
         self.clear_late_prompt();
         self.clear_settled_runtime();
+        self.live_catalog.reset_process();
         let Some(proc) = self.proc.take() else {
             return Ok(());
         };

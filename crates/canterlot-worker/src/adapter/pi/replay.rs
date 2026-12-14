@@ -577,6 +577,14 @@ impl Fake {
                 )
                 .await;
             }
+            "get_commands" => {
+                if let Some(step) = self.scenario.take("get_commands") {
+                    self.emit_step(step, &id).await;
+                } else {
+                    self.respond(&id, "get_commands", json!({"commands": []}))
+                        .await;
+                }
+            }
             _ => {
                 self.respond(&id, &kind, Value::Null).await;
             }

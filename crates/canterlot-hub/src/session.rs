@@ -83,6 +83,18 @@ pub const CAPABILITY_SCHEDULE_PRECHECK_V1: &str = "schedule_precheck_v1";
 /// Возможность пока нигде не объявляется и не согласовывается: канал строится
 /// и проверяется здесь, активация — отдельная задача.
 pub const CAPABILITY_SESSION_CATALOG_CODEX_V1: &str = "session_catalog_codex_v1";
+/// Воркер отвечает на `RequestSessionCatalog` каталогом активного исполнения Pi,
+/// согласованным отдельно от Codex на том же соединении.
+pub const CAPABILITY_SESSION_CATALOG_PI_V1: &str = "session_catalog_pi_v1";
+
+/// Возможность каталога сессии ровно для этого харнесса; прочие не поддержаны.
+pub fn session_catalog_capability(harness: &str) -> Option<&'static str> {
+    match harness {
+        "codex" => Some(CAPABILITY_SESSION_CATALOG_CODEX_V1),
+        "pi" => Some(CAPABILITY_SESSION_CATALOG_PI_V1),
+        _ => None,
+    }
+}
 /// Воркер умеет быть несущей раннеров: получает `RunnersAssigned`, просит токены раннеров и
 /// шлёт наблюдения. Хаб принимает эти сообщения только на соединении с этой возможностью и
 /// только от машины `worker` с флагом `is_carrier`.
@@ -222,13 +234,24 @@ fn valid_session_catalog_reply(reply: &SessionCatalogReply) -> bool {
             {
                 return false;
             }
+            let expected_kind = match reply
+                .request
+                .as_ref()
+                .map(|request| request.harness.as_str())
+            {
+                Some("codex") => {
+                    canterlot_proto::worker::v1::SessionCatalogEntryKind::CodexProjectSkill as i32
+                }
+                Some("pi") => {
+                    canterlot_proto::worker::v1::SessionCatalogEntryKind::PiProjectSkill as i32
+                }
+                _ => return false,
+            };
             let mut selections = std::collections::HashSet::new();
             let mut names = std::collections::HashSet::new();
             reply.entries.iter().all(|entry| {
                 canonical_uuid(&entry.selection_id).is_some()
-                    && entry.kind
-                        == canterlot_proto::worker::v1::SessionCatalogEntryKind::CodexProjectSkill
-                            as i32
+                    && entry.kind == expected_kind
                     && valid_session_catalog_name(&entry.name)
                     && selections.insert(entry.selection_id.clone())
                     && names.insert(entry.name.to_lowercase())
@@ -705,6 +728,7 @@ impl Registry {
     fn session_catalog_channel(
         &self,
         machine_id: Uuid,
+        capability: &str,
     ) -> Option<(
         mpsc::Sender<ControlDown>,
         Uuid,
@@ -720,7 +744,7 @@ impl Registry {
         let has_capability = entry
             .capabilities
             .iter()
-            .any(|capability| capability == CAPABILITY_SESSION_CATALOG_CODEX_V1);
+            .any(|candidate| candidate == capability);
         Some((
             entry.commands.clone(),
             entry.info.connection_id,
@@ -735,7 +759,12 @@ impl Registry {
     /// согласована, а свежесть пульса ещё не вышла за срок недоступности.
     /// Отдельные снимки здесь недопустимы: замена между ними пропустила бы
     /// уже доставленный, но устаревший ответ.
-    fn session_catalog_live(&self, machine_id: Uuid, connection_id: Uuid) -> bool {
+    fn session_catalog_live(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        capability: &str,
+    ) -> bool {
         let mut entries = self.entries.lock().expect("session registry lock");
         let Some(entry) = entries.get_mut(&machine_id) else {
             return false;
@@ -746,8 +775,14 @@ impl Registry {
             && entry
                 .capabilities
                 .iter()
-                .any(|capability| capability == CAPABILITY_SESSION_CATALOG_CODEX_V1)
+                .any(|candidate| candidate == capability)
             && self.refresh(entry) != Availability::Unavailable
+    }
+
+    /// Соединение согласовало каталог сессии именно для этого харнесса.
+    pub fn has_session_catalog_capability(&self, machine_id: Uuid, harness: &str) -> bool {
+        session_catalog_capability(harness)
+            .is_some_and(|capability| self.has_capability(machine_id, capability))
     }
 
     /// Подсказка рабочей папки от живого воркера. Нет сеанса с возможностью, занято или
@@ -1121,8 +1156,9 @@ impl Registry {
     /// Запрос каталога активного исполнения у живого воркера. Идентификатор
     /// запроса чеканит хаб; привязка (разговор, исполнение, поколение, харнесс)
     /// приходит от будущего вызывающего с хаба и сверяется с ответом целиком.
-    /// Путь и имя навыка с клиента не принимаются никогда. Пока поддержан
-    /// только Codex; прочие харнессы — `Unsupported` без запроса воркеру.
+    /// Путь и имя навыка с клиента не принимаются никогда. Поддержаны Codex
+    /// и Pi, каждый со своей согласованной возможностью; прочие харнессы —
+    /// `Unsupported` без запроса воркеру.
     pub async fn request_session_catalog(
         &self,
         machine_id: Uuid,
@@ -1142,11 +1178,11 @@ impl Registry {
         {
             return Err(SessionCatalogFailure::Invalid);
         }
-        if harness != "codex" {
+        let Some(capability) = session_catalog_capability(harness) else {
             return Err(SessionCatalogFailure::Unsupported);
-        }
+        };
         let Some((sender, connection_id, has_capability, reconciled, lease)) =
-            self.session_catalog_channel(machine_id)
+            self.session_catalog_channel(machine_id, capability)
         else {
             return Err(SessionCatalogFailure::NoSession);
         };
@@ -1215,7 +1251,9 @@ impl Registry {
             biased;
             reply = tokio::time::timeout(wait.min(MAX_SESSION_CATALOG_WAIT), answered) => {
                 let reply = reply.ok().and_then(Result::ok).ok_or(SessionCatalogFailure::NoAnswer)?;
-                if lease.is_cancelled() || !self.session_catalog_live(machine_id, connection_id) {
+                if lease.is_cancelled()
+                    || !self.session_catalog_live(machine_id, connection_id, capability)
+                {
                     return Err(SessionCatalogFailure::NoAnswer);
                 }
                 Ok(reply)
@@ -1243,7 +1281,10 @@ impl Registry {
         if !valid_session_catalog_reply(&reply) {
             return;
         }
-        if !self.session_catalog_live(machine_id, connection_id) {
+        let Some(capability) = session_catalog_capability(&request.harness) else {
+            return;
+        };
+        if !self.session_catalog_live(machine_id, connection_id, capability) {
             return;
         }
         let waiter = {
@@ -2841,7 +2882,7 @@ mod tests {
                 .await,
             Err(SessionCatalogFailure::Invalid)
         );
-        for harness in ["claude_code", "opencode", "pi"] {
+        for harness in ["claude_code", "opencode"] {
             assert_eq!(
                 registry
                     .request_session_catalog(machine, conversation, execution, 1, harness, wait)
@@ -2919,6 +2960,81 @@ mod tests {
                 .expect("task runs")
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn session_catalog_pi_needs_its_own_capability_and_kind() {
+        // Соединение только с возможностью Codex: запрос Pi не уходит.
+        let (registry, machine, connection, _lease, mut commands) = catalog_registry();
+        let conversation = Uuid::now_v7();
+        let execution = Uuid::now_v7();
+        assert_eq!(
+            registry
+                .request_session_catalog(
+                    machine,
+                    conversation,
+                    execution,
+                    1,
+                    "pi",
+                    std::time::Duration::from_secs(1)
+                )
+                .await,
+            Err(SessionCatalogFailure::CapabilityMissing)
+        );
+        assert!(commands.try_recv().is_err());
+
+        // С возможностью Pi запрос уходит, строка вида Codex ожидание не
+        // освобождает, а строка вида Pi принимается.
+        registry.mark_accepted(
+            machine,
+            connection,
+            &[
+                CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned(),
+                CAPABILITY_SESSION_CATALOG_PI_V1.to_owned(),
+            ],
+        );
+        let waiting = spawn_catalog(
+            &registry,
+            machine,
+            conversation,
+            execution,
+            1,
+            "pi",
+            std::time::Duration::from_secs(5),
+        );
+        let request = recv_catalog_request(&mut commands).await;
+        assert_eq!(request.harness, "pi");
+        registry.finish_session_catalog(
+            machine,
+            connection,
+            ready_reply(request.clone(), &["review"]),
+        );
+        let pi_ready = catalog_reply(
+            request.clone(),
+            SessionCatalogStatus::Ready as i32,
+            &Uuid::now_v7().to_string(),
+            vec![SessionCatalogEntry {
+                selection_id: Uuid::now_v7().to_string(),
+                kind: SessionCatalogEntryKind::PiProjectSkill as i32,
+                name: "triage".to_owned(),
+            }],
+        );
+        registry.finish_session_catalog(machine, connection, pi_ready);
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("pi answer arrives")
+            .expect("pi catalog task runs")
+            .expect("pi ready reply accepted");
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.entries.len(), 1);
+        assert_eq!(reply.entries[0].name, "triage");
+        assert_eq!(
+            reply.entries[0].kind,
+            SessionCatalogEntryKind::PiProjectSkill as i32
+        );
+        assert!(registry.has_session_catalog_capability(machine, "pi"));
+        assert!(registry.has_session_catalog_capability(machine, "codex"));
+        assert!(!registry.has_session_catalog_capability(machine, "opencode"));
     }
 
     #[tokio::test]
