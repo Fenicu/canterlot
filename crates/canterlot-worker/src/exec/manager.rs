@@ -2848,9 +2848,15 @@ impl Actor {
                         info.outcome = outcome;
                     });
                 }
-                Body::JournalClosed(_) => {
+                Body::JournalClosed(fact) => {
                     self.closed_seq = Some(record.seq);
-                    self.journal_closed = true;
+                    // Доказательство отсутствия передачи — закрытие только своего
+                    // исполнения и поколения, не любая запись журнала.
+                    if fact.execution_id == self.id.to_string()
+                        && fact.generation == self.generation
+                    {
+                        self.journal_closed = true;
+                    }
                 }
                 // Причина отказа запуска приходит из журнала сопровождения с коротким кодом.
                 Body::AdapterDiagnostic(fact) if fact.kind == "start_failed" => {
@@ -4748,6 +4754,243 @@ mod tests {
         drop(supervisor_end);
         manager.shutdown().await;
         thread.close().await.unwrap();
+    }
+
+    struct ReattachRig {
+        _root: tempfile::TempDir,
+        manager: ExecutionManager,
+        thread: StoreThread,
+        task: tokio::task::JoinHandle<()>,
+        tx: mpsc::UnboundedSender<Msg>,
+        end: tokio::net::UnixStream,
+        relay_rx: mpsc::Receiver<SjRelay>,
+        journal: Uuid,
+    }
+
+    async fn reattach_rig(command: Command, execution: Uuid) -> ReattachRig {
+        use canterlot_proto::worker::ipc::Attached;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut store = WorkerStore::open(&root.path().join("store")).unwrap();
+        store.accept_command(&command).unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, relay_rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let actor = Actor::new(manager.shared.clone(), execution, 1, rx);
+        let journal = Uuid::now_v7();
+        let (actor_end, end) = tokio::net::UnixStream::pair().unwrap();
+        let (read, write) = actor_end.into_split();
+        let linked = spawn::Linked {
+            read,
+            write,
+            attached: Attached {
+                pid: 0,
+                start_ticks: 0,
+                sj_journal_id: journal.to_string(),
+                last_sj_seq: 0,
+                acked_sj_seq: 0,
+                received: vec![],
+                ipc_capabilities: vec![],
+                ..Default::default()
+            },
+        };
+        let exec_dir = root.path().join("exec");
+        let record = Ownership {
+            execution_id: execution.to_string(),
+            exec_dir: exec_dir.to_string_lossy().into_owned(),
+            ipc_socket: exec_dir.join("ipc.sock").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let task = tokio::spawn(actor.run(Start::Reattach(Box::new((linked, record)))));
+        ReattachRig {
+            _root: root,
+            manager,
+            thread,
+            task,
+            tx,
+            end,
+            relay_rx,
+            journal,
+        }
+    }
+
+    /// Реальная выдача актора в IPC: читаем сообщение из сокета, ответа не шлём.
+    /// После этого ввод только в `handed` актора: waiting/pending/rx пусты,
+    /// в `Attached.received` его не было.
+    async fn deliver_and_read(
+        end: &mut tokio::net::UnixStream,
+        tx: &mpsc::UnboundedSender<Msg>,
+        command: Command,
+    ) {
+        use tokio::time::timeout;
+
+        tx.send(Msg::Command(command.clone())).unwrap();
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let message = read_message::<ControlToSupervisor, _>(&mut *end)
+                    .await
+                    .expect("deliver read");
+                if let Some(down::Msg::Deliver(delivered)) = message.msg
+                    && delivered
+                        .command
+                        .as_ref()
+                        .is_some_and(|c| c.command_id == command.command_id)
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("actor handed the input over IPC");
+    }
+
+    async fn write_batch(end: &mut tokio::net::UnixStream, journal: Uuid, bodies: Vec<Body>) {
+        let records = bodies
+            .into_iter()
+            .enumerate()
+            .map(|(index, body)| JournalRecord {
+                seq: index as u64 + 1,
+                body: Some(RecordBody { body: Some(body) }),
+            })
+            .collect();
+        write_message(
+            &mut *end,
+            &SupervisorToControl {
+                msg: Some(up::Msg::SjBatch(SjBatch {
+                    journal_id: journal.to_string(),
+                    records,
+                })),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn write_exited(end: &mut tokio::net::UnixStream) {
+        use canterlot_proto::worker::ipc::Exited;
+
+        write_message(
+            &mut *end,
+            &SupervisorToControl {
+                msg: Some(up::Msg::Exited(Exited {
+                    reason: "user_stop".into(),
+                })),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn deferred_count(thread: &StoreThread, cid: Uuid) -> usize {
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                Ok(store
+                    .cj_records_from(1, usize::MAX)?
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.body.as_ref().and_then(|b| b.body.as_ref()),
+                            Some(Body::DispatchDeferred(f)) if f.command_id == cid.to_string() && f.dispatch_attempt == 1
+                        )
+                    })
+                    .count())
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Положительный случай именно застрявшего ввода: только `handed`, без дублей
+    /// в очередях актора и без восстановления из `Attached`. Подтверждение SJ
+    /// шлётся лишь после того, как актор реально переслал пачку (сигнал relay).
+    #[tokio::test]
+    async fn handed_only_input_is_deferred_after_real_journal_close() {
+        use canterlot_proto::worker::v1::JournalClosed;
+
+        let execution = Uuid::now_v7();
+        let cid = Uuid::now_v7();
+        let command = Command {
+            command_id: cid.to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution.to_string(),
+            execution_generation: 1,
+            kind: Some(Kind::DeliverInput(DeliverInput::default())),
+        };
+        let mut rig = reattach_rig(command.clone(), execution).await;
+        deliver_and_read(&mut rig.end, &rig.tx, command).await;
+        write_batch(
+            &mut rig.end,
+            rig.journal,
+            vec![Body::JournalClosed(JournalClosed {
+                execution_id: execution.to_string(),
+                generation: 1,
+                reason: "user_stop".into(),
+            })],
+        )
+        .await;
+        rig.relay_rx.recv().await.expect("batch relayed");
+        rig.tx.send(Msg::SjAck(1)).unwrap();
+        write_exited(&mut rig.end).await;
+        rig.task.await.unwrap();
+        assert_eq!(deferred_count(&rig.thread, cid).await, 1);
+        rig.manager.shutdown().await;
+        rig.thread.close().await.unwrap();
+    }
+
+    /// Без настоящего закрытия своего журнала (нет `JournalClosed` или закрытие
+    /// чужого исполнения/поколения) тот же вручённый ввод не возвращается:
+    /// запасной `closed_seq` из `Exited` доказательством отсутствия передачи не служит.
+    #[tokio::test]
+    async fn handed_only_input_without_bound_journal_close_is_not_deferred() {
+        use canterlot_proto::worker::v1::{ExecutionState, JournalClosed};
+
+        for wrong_binding in [false, true] {
+            let execution = Uuid::now_v7();
+            let cid = Uuid::now_v7();
+            let command = Command {
+                command_id: cid.to_string(),
+                dispatch_attempt: 1,
+                execution_id: execution.to_string(),
+                execution_generation: 1,
+                kind: Some(Kind::DeliverInput(DeliverInput::default())),
+            };
+            let mut rig = reattach_rig(command.clone(), execution).await;
+            deliver_and_read(&mut rig.end, &rig.tx, command).await;
+            let body = if wrong_binding {
+                Body::JournalClosed(JournalClosed {
+                    execution_id: Uuid::now_v7().to_string(),
+                    generation: 1,
+                    reason: "user_stop".into(),
+                })
+            } else {
+                Body::ExecutionState(ExecutionState {
+                    execution_id: execution.to_string(),
+                    generation: 1,
+                    state: "stopped".into(),
+                    outcome: "user_stop".into(),
+                    ..Default::default()
+                })
+            };
+            write_batch(&mut rig.end, rig.journal, vec![body]).await;
+            rig.relay_rx.recv().await.expect("batch relayed");
+            rig.tx.send(Msg::SjAck(1)).unwrap();
+            write_exited(&mut rig.end).await;
+            rig.task.await.unwrap();
+            assert_eq!(
+                deferred_count(&rig.thread, cid).await,
+                0,
+                "wrong_binding={wrong_binding}"
+            );
+            rig.manager.shutdown().await;
+            rig.thread.close().await.unwrap();
+        }
     }
 
     #[tokio::test]
