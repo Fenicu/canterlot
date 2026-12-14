@@ -6330,6 +6330,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_catalog_prefetched_ready_after_adapter_exit_is_unavailable() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        state.lock().unwrap().catalog_pending = true;
+        let request = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        complete_pending_catalog(&state, catalog_ready_reply(&request, &["review"]));
+        // Ответ уже лёг в ручку до выхода: наружу он всё равно не уходит.
+        supervisor.adapter_exited = true;
+        supervisor.drive_session_catalog();
+
+        let reply = catalog_reply(&mut rx);
+        assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Unavailable);
+        assert!(supervisor.pending_catalog.is_none());
+    }
+
+    #[tokio::test]
     async fn session_catalog_closed_handle_publishes_nothing_and_connection_survives() {
         let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
         state.lock().unwrap().catalog_pending = true;
