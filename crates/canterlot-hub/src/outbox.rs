@@ -962,7 +962,6 @@ async fn claim_for_send_inner(
             // читается текущая команда, под живой очередью перечитывается под замком,
             // и все решения ниже принимаются по второй, захваченной версии. Изменилась
             // она между чтениями — захват откладывается до следующего обхода.
-            #[derive(PartialEq)]
             struct Fresh {
                 kind: String,
                 conversation_id: Option<Uuid>,
@@ -1014,7 +1013,15 @@ async fn claim_for_send_inner(
             let Some(locked) = fresh_command(&mut *conn, id, attempt, true).await? else {
                 return Ok(None);
             };
-            if locked != current {
+            // Идентичности двух чтений обязаны совпасть: очередь бралась по первому,
+            // а решения — по захваченному. Сама полезная нагрузка захваченной строки
+            // при этом авторитетна: правка ввода под той же очередью могла вклиниться
+            // между чтениями законно, и захват тогда уносит уже исправленный текст.
+            if locked.kind != current.kind
+                || locked.conversation_id != current.conversation_id
+                || locked.execution_id != current.execution_id
+                || locked.execution_generation != current.execution_generation
+            {
                 return Ok(None);
             }
             let kind = locked.kind;

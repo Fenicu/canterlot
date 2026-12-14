@@ -1439,7 +1439,7 @@ mod tests {
         .unwrap();
         let upper_key = format!("c2:{}", "A".repeat(64));
         let zero_key = format!("c2:{}", "0".repeat(64));
-        let cases: Vec<(&str, Option<i32>, &str, &str, &str, i64, i64)> = vec![
+        let cases = vec![
             // purpose, active_attempt, key, policy, workdir, boundary_seq, visible
             ("side", None, &good_key, &hex64, &hex64, 1, 1),
             ("branch", None, &upper_key, &hex64, &hex64, 1, 1),
