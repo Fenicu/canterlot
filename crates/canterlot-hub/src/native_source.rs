@@ -2465,6 +2465,30 @@ mod tests {
         )
         .await;
         tx.rollback().await.unwrap();
+        assert!(matches!(steered_b, Err(NativeSourceError::LaterTurnExists)));
+
+        let steer_target = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &steer_target, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, steer_target.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &steer_target, TEXT, false).await;
+        test_flow::refresh_activity(&pool, steer_target.seed.conversation_id).await;
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,target_command_id) values($1,$2,$3,'steer_input','{}','pending',$4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(steer_target.seed.machine_id)
+        .bind(steer_target.seed.conversation_id)
+        .bind(b.command_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let steered_b = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&steer_target, b.input_id, b.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
         assert!(matches!(steered_b, Err(NativeSourceError::AmbiguousTurn)));
 
         let competing = test_flow::start_opencode_execution(&pool, NATIVE).await;
