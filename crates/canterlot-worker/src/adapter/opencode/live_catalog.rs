@@ -628,7 +628,7 @@ fn project_catalog_response(cwd: &Path, reply: &Value) -> Result<ParsedCatalog, 
             return Err(());
         }
         let dir = parts[0];
-        if !valid_session_catalog_name(dir) {
+        if !valid_session_catalog_name(dir) || !valid_session_catalog_name(&row.name) {
             return Err(());
         }
         if name_counts
@@ -690,8 +690,12 @@ fn parse_row(value: &Value) -> Result<Row, ()> {
     let id = required_str(fields, "id")?;
     let name = required_str(fields, "name")?;
     let path = required_str(fields, "path")?;
-    if !valid_session_catalog_name(id)
-        || !valid_session_catalog_name(name)
+    if id.is_empty()
+        || name.is_empty()
+        || id.len() > MAX_PATH_BYTES
+        || name.len() > MAX_PATH_BYTES
+        || id.chars().any(char::is_control)
+        || name.chars().any(char::is_control)
         || path.len() > MAX_PATH_BYTES
         || path.is_empty()
         || path.chars().any(char::is_control)
