@@ -17,7 +17,13 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-testkit = ["dep:rcgen", "dep:tower", "hyper-util/client-legacy", "dep:tokio-tungstenite"]
+testkit = [
+    "dep:rcgen",
+    "dep:tower",
+    "hyper-util/client-legacy",
+    "dep:tokio-tungstenite",
+    "canterlot-proto/test-seams",
+]
 fault-injection = []
 
 [dev-dependencies]

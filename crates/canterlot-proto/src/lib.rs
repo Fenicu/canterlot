@@ -48,6 +48,7 @@ pub fn retry_category(raw: &str) -> &'static str {
 pub mod goals;
 pub mod harness;
 pub mod limits;
+pub mod release;
 pub mod requests;
 
 mod redacted_debug;

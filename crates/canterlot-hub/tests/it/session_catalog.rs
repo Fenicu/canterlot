@@ -155,11 +155,31 @@ impl Fixture {
     }
 
     async fn new_named(pool: PgPool, harness: &str, capabilities: &[String]) -> Self {
+        Self::build(pool, harness, capabilities, true).await
+    }
+
+    /// Выпускная сборка без тестового рубильника: каталог снаружи недоступен.
+    async fn new_released(pool: PgPool) -> Self {
+        Self::build(
+            pool,
+            "codex",
+            &[CAPABILITY_SESSION_CATALOG_CODEX_V1.to_owned()],
+            false,
+        )
+        .await
+    }
+
+    async fn build(pool: PgPool, harness: &str, capabilities: &[String], test_seam: bool) -> Self {
         let (deps, dir) =
             testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
         let registry = deps.registry.clone();
         let owner = deps.installation.owner_id;
         let state = AppState::new(deps);
+        let state = if test_seam {
+            state.with_project_skills_catalog_for_tests()
+        } else {
+            state
+        };
         let router = http::router(state);
         let client = TestClient::in_process(router.clone()).as_owner();
         let anonymous = TestClient::in_process(router);
@@ -257,6 +277,41 @@ async fn ready_names_empty_busy_and_unavailable_are_distinct() {
     let unavailable = fx.get().await;
     assert_eq!(unavailable["status"], "unavailable");
     assert_eq!(unavailable["skills"], json!([]));
+}
+
+/// Выпускной рубильник закрывает маршрут до воркера: ответ — та же форма
+/// `unavailable`, без имён и ручек, с `no-store`. Существующий разговор при
+/// этом по-прежнему не 404, а отсутствующий остаётся 404.
+#[tokio::test]
+async fn released_build_refuses_before_worker_and_keeps_the_contract_shape() {
+    let pool = testkit::db().await;
+    let fx = Fixture::new_released(pool.clone()).await;
+
+    let response = fx.client.send(Method::GET, &fx.path(), None, None).await;
+    assert_eq!(response.status.as_u16(), 200);
+    assert_eq!(
+        response
+            .headers
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body, json!({"status": "unavailable", "skills": []}));
+    assert_eq!(body.as_object().unwrap().len(), 2);
+    assert_eq!(fx.request_count(), 0);
+
+    let missing = fx
+        .client
+        .send(
+            Method::GET,
+            &format!("/api/v1/conversations/{}/session-catalog", Uuid::now_v7()),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(missing.status.as_u16(), 404);
+    assert_eq!(fx.request_count(), 0);
 }
 
 #[tokio::test]

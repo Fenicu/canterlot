@@ -305,6 +305,14 @@ async fn get(
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<SessionCatalogView>, ApiError> {
     let before = snapshot(&s.pool, o.owner_id, id).await?;
+    // Выпускной рубильник: снимок сохраняет 404 для чужого и отсутствующего
+    // разговора, дальше наружу не уходят ни запрос, ни имена, ни ручки.
+    if !s.release.project_skills_catalog() {
+        return match before {
+            Snapshot::NotFound => Err(ApiError::new(ErrorCode::NotFound)),
+            _ => Ok(Json(SessionCatalogView::unavailable())),
+        };
+    }
     let (
         machine,
         harness,

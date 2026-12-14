@@ -9,6 +9,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Тестовый шов выпускных рубильников. Не включает отложенное сам по себе:
+# значение по-прежнему берётся из `ReleaseGates::RELEASE`.
+test-seams = []
+
 [dependencies]
 prost = "0.14.4"
 serde = { version = "1.0.229", features = ["derive"] }

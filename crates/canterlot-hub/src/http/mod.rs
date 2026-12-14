@@ -11,6 +11,7 @@ use axum::{
     http::HeaderName,
     middleware::{from_fn, from_fn_with_state},
 };
+use canterlot_proto::release::ReleaseGates;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use utoipa_axum::router::OpenApiRouter;
@@ -171,6 +172,8 @@ pub struct AppState {
     pub cloud: Option<std::sync::Arc<crate::cloud::service::CloudService>>,
     pub http: Arc<HttpConfig>,
     pub proxy_secret: Option<Arc<Vec<u8>>>,
+    /// Выпускные рубильники: только чтение кода, настройки их не меняют.
+    pub release: ReleaseGates,
     pub limits: Arc<LimitsConfig>,
     pub activity: Arc<ActivityConfig>,
     pub nudge_enabled: bool,
@@ -227,6 +230,7 @@ impl AppState {
             cloud: deps.cloud,
             http: Arc::new(deps.http),
             proxy_secret: deps.proxy_secret.map(Arc::new),
+            release: ReleaseGates::RELEASE,
             limits: Arc::new(deps.limits),
             activity: Arc::new(deps.activity),
             nudge_enabled: deps.nudge_enabled,
@@ -265,6 +269,13 @@ impl AppState {
             auth_faults: Default::default(),
             shutdown: deps.shutdown,
         }
+    }
+
+    /// Тестовый шов: только тесты, доказывающие положительный путь каталога.
+    #[cfg(feature = "testkit")]
+    pub fn with_project_skills_catalog_for_tests(mut self) -> Self {
+        self.release = ReleaseGates::tests_with_project_skills_catalog();
+        self
     }
 }
 
