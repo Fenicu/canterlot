@@ -124,7 +124,8 @@ function historyBlock(blockId: string, text: string, command: string, seq = '1')
     created_at: AT,
     rev: 1,
     state: 'final',
-    agent: 'main',
+    // Главный поток Pi помечается `orchestrator`, как и в настоящем журнале.
+    agent: 'orchestrator',
     model: 'mock/m',
     tool_name: null,
     summary: null,
@@ -196,6 +197,74 @@ function liveEvents(
     input_id: input,
     consent_revision: 5,
   }, boot.api.emptyFence(boot.id)));
+  // Порядок настоящего хода Pi: ввод принят, очередь занята, работа и рассуждение,
+  // затем текст; очередь освобождается до конца хода, последним приходит простой.
+  const reasoningId = boot.api.id();
+  boot.api.hub.append(scope, {
+    kind: 'queue_state_changed',
+    conversation_id: boot.id,
+    payload: { pause_reasons: [], hold_reasons: [], run_slot: { running: { input_id: input } } },
+  });
+  boot.api.hub.append(scope, {
+    kind: 'input_queued',
+    conversation_id: boot.id,
+    payload: {
+      input_id: input,
+      input_seq: '1',
+      idempotency_key: `live-${input}`,
+      state: 'queued',
+      content: [{ type: 'text', text: 'Вопрос' }],
+    },
+  });
+  boot.api.hub.append(scope, {
+    kind: 'input_state_changed',
+    conversation_id: boot.id,
+    payload: { input_id: input, state: 'accepted' },
+  });
+  boot.api.hub.append(scope, {
+    kind: 'derived_changed',
+    conversation_id: boot.id,
+    payload: {
+      conversation_id: boot.id,
+      activity: { state: 'working', evidence: { phase: 'generating' }, since: AT },
+      unread_count: 0,
+      queue: { queued: 0, pause_reasons: [], hold_reasons: [], run_slot: { running: { input_id: input } } },
+      last_activity_at: AT,
+      settings: { model: 'mock/m', effort: 'medium', permission_mode: 'owner' },
+      crunch: { enabled: false },
+      working_ms: 0,
+    },
+  });
+  boot.api.hub.append(scope, {
+    kind: 'phase_changed',
+    conversation_id: boot.id,
+    execution_id: execution,
+    payload: { phase: 'generating' },
+  });
+  boot.api.hub.append(scope, {
+    kind: 'block_started',
+    conversation_id: boot.id,
+    execution_id: execution,
+    payload: {
+      block_id: reasoningId,
+      rev: 0,
+      kind: 'reasoning',
+      input_command_id: command,
+      parent_block_id: null,
+      agent: 'orchestrator',
+      model: 'mock/m',
+      tool_name: null,
+      summary: null,
+      approved_by: null,
+      main_assistant_text: false,
+    },
+  });
+  boot.api.hub.append(scope, {
+    kind: 'block_final',
+    conversation_id: boot.id,
+    execution_id: execution,
+    payload: { block_id: reasoningId, rev: 1, text: 'Рассуждение.', checksum: 'r', text_omitted: false, summary: null },
+  });
   boot.api.hub.append(scope, {
     kind: 'block_started',
     conversation_id: boot.id,
@@ -206,7 +275,7 @@ function liveEvents(
       kind: 'text',
       input_command_id: command,
       parent_block_id: null,
-      agent: 'main',
+      agent: 'orchestrator',
       model: 'mock/m',
       tool_name: null,
       summary: null,
@@ -221,6 +290,17 @@ function liveEvents(
     payload: { block_id: blockId, rev: 1, text, checksum: 'c', text_omitted: false, summary: null },
   });
   boot.api.hub.append(scope, {
+    kind: 'queue_state_changed',
+    conversation_id: boot.id,
+    payload: { pause_reasons: [], hold_reasons: [], run_slot: 'free' },
+  });
+  boot.api.hub.append(scope, {
+    kind: 'phase_changed',
+    conversation_id: boot.id,
+    execution_id: execution,
+    payload: { phase: 'awaiting_input' },
+  });
+  boot.api.hub.append(scope, {
     kind: 'run_finished',
     conversation_id: boot.id,
     execution_id: execution,
@@ -233,7 +313,7 @@ function liveEvents(
       conversation_id: boot.id,
       activity: { state: 'idle', evidence: {}, since: AT },
       unread_count: 0,
-      queue: { queued: 0, pause_reasons: [], hold_reasons: [] },
+      queue: { queued: 0, pause_reasons: [], hold_reasons: [], run_slot: 'free' },
       last_activity_at: AT,
       settings: { model: 'mock/m', effort: 'medium', permission_mode: 'owner' },
       crunch: { enabled: false },

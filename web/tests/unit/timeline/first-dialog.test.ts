@@ -138,6 +138,7 @@ describe("first dialog: names", () => {
     expect(agentTitle("orchestrator", claude)).toBe("Claude");
     expect(agentTitle("orchestrator", { title: "Codex", provider: "codex" })).toBe("Codex");
     expect(agentTitle("orchestrator", { title: "OpenCode", provider: "opencode" })).toBe("OpenCode");
+    expect(agentTitle("orchestrator", { title: "Pi", provider: "pi" })).toBe("Pi");
     expect(agentTitle("orchestrator", null)).toBe("Агент");
     expect(agentTitle("reviewer", claude)).toBe("Reviewer");
   });

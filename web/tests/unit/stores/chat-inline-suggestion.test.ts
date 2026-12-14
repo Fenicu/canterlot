@@ -129,7 +129,7 @@ function startBlock(seq = '2'): HubEvent {
       kind: 'text',
       input_command_id: CMD,
       parent_block_id: null,
-      agent: 'main',
+      agent: 'orchestrator',
       model: 'm1',
       tool_name: null,
       summary: null,
@@ -178,7 +178,7 @@ function historyBlock(text: string): HistoryItem {
     created_at: AT,
     rev: 1,
     state: 'final',
-    agent: 'main',
+    agent: 'orchestrator',
     model: 'm1',
     tool_name: null,
     summary: null,
@@ -211,6 +211,25 @@ describe('подсказка в основном ответе', () => {
     expect(chat.inlineLive?.text).toBe('Проверить 日本語 и 🚀.');
     expect(chat.inlineProjections.get(BLOCK)?.display).toBe('Ответ.');
     expect(chat.inlineLive?.insert.source.input_command_id).toBe(CMD);
+  });
+
+  it('блок субагента с чужой меткой не вооружает живую подсказку', async () => {
+    const inlineSuggestion = vi.fn(async () => view(insert()));
+    const chat = chatOf({ inlineSuggestion });
+    chat.markInlineVisible(true);
+    snapshot(chat, { detail: detail('idle'), queue: snapshotQueue });
+    const child = ev(
+      'block_started',
+      { block_id: BLOCK, rev: 0, kind: 'text', input_command_id: CMD, parent_block_id: null, agent: 'general', model: 'm1', tool_name: null, summary: null, approved_by: null, main_assistant_text: true },
+      '2',
+      EXEC,
+    );
+    apply(chat, child, finalBlock(), runFinished(), idle());
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(inlineSuggestion).not.toHaveBeenCalled();
+    expect(chat.inlineLive).toBeNull();
+    expect(chat.inlineProjections.get(BLOCK)).toBeUndefined();
   });
 
   it('поздний исторический ответ без предложения не стирает живую проекцию', async () => {
@@ -329,7 +348,7 @@ describe('подсказка в основном ответе', () => {
       chat,
       ev('input_queued', { input_id: INPUT2, input_seq: '20', idempotency_key: 'k-second', state: 'queued', content: [{ type: 'text', text: 'Ещё вопрос' }] }, '20'),
       ev('input_state_changed', { input_id: INPUT2, state: 'accepted' }, '21'),
-      ev('block_started', { block_id: BLOCK2, rev: 0, kind: 'text', input_command_id: CMD2, parent_block_id: null, agent: 'main', model: 'm1', tool_name: null, summary: null, approved_by: null, main_assistant_text: true }, '22', EXEC),
+      ev('block_started', { block_id: BLOCK2, rev: 0, kind: 'text', input_command_id: CMD2, parent_block_id: null, agent: 'orchestrator', model: 'm1', tool_name: null, summary: null, approved_by: null, main_assistant_text: true }, '22', EXEC),
       ev('block_final', { block_id: BLOCK2, rev: 1, text: TEXT2, checksum: 'y' }, '23', EXEC),
       ev('run_finished', { input_id: INPUT2, input_command_id: CMD2 }, '24', EXEC),
       idle('25'),

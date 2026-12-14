@@ -117,6 +117,14 @@ describe('validateInlineView', () => {
     expect(projection?.start).toBe(terminalMarker(BLOCK.text)!.start);
   });
 
+  it('accepts the orchestrator main label of Pi and OpenCode, rejects children', () => {
+    expect(validateInlineView({ ...BLOCK, agent: 'orchestrator' }, view())?.text).toBe('Проверить 日本語 и 🚀.');
+    expect(validateInlineView({ ...BLOCK, agent: '' }, view())?.text).toBe('Проверить 日本語 и 🚀.');
+    for (const agent of ['general', 'explore', 'subagent', 'helper', 'Explore', 'Orchestrator']) {
+      expect(validateInlineView({ ...BLOCK, agent }, view()), agent).toBeNull();
+    }
+  });
+
   it('rejects a foreign block, stale revision or a different phrase', () => {
     expect(validateInlineView(BLOCK, view({ block_id: '00000000-0000-4000-8000-000000000999' }))).toBeNull();
     expect(validateInlineView(BLOCK, view({ revision: BLOCK.rev - 1 }))).toBeNull();

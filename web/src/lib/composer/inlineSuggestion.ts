@@ -8,6 +8,7 @@
 
 import type { components } from "#lib/api/generated/openapi.js";
 import { standaloneTopLevelParagraph } from "#lib/render/dil/document.js";
+import { isMainAgent } from "#lib/timeline/present.js";
 
 export type InlineSuggestionView = components["schemas"]["InlineSuggestionView"];
 export type InlineSuggestionText = components["schemas"]["InlineSuggestionText"];
@@ -197,7 +198,7 @@ function eligibleBlock(block: InlineSuggestionBlock): boolean {
     block.kind === "text" &&
     block.mainAssistantText === true &&
     block.parentId === null &&
-    block.agent === "main" &&
+    isMainAgent(block.agent) &&
     !block.truncated &&
     !block.sawGap &&
     !block.revisionGap &&

@@ -64,6 +64,7 @@ import {
   type InlineSuggestionSource,
   type InlineSuggestionView,
 } from "#lib/composer/inlineSuggestion.js";
+import { isMainAgent } from "#lib/timeline/present.js";
 
 export interface HistoryBlock {
   kind: "block";
@@ -996,7 +997,7 @@ export class ChatStore {
       block.state === "final" &&
       block.mainAssistantText === true &&
       block.parentId === null &&
-      block.agent === "main" &&
+      isMainAgent(block.agent) &&
       !block.provisional &&
       !block.truncated &&
       !block.sawGap &&
@@ -1082,7 +1083,7 @@ export class ChatStore {
       payload.kind === "text" &&
       payload.main_assistant_text === true &&
       payload.parent_block_id === null &&
-      payload.agent === "main"
+      isMainAgent(payload.agent)
     );
   }
 
