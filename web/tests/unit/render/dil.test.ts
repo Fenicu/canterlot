@@ -376,6 +376,63 @@ describe('DIL tree validation', () => {
     ]);
   });
 
+  test('accepts_the_medium_weight_in_a_stored_card_and_keeps_adjacent_markdown', () => {
+    const source = [
+      '<box border padding={3} gap={2}>',
+      '  <row justify="between">',
+      '    <title>Итог недели</title>',
+      '    <badge color="success">готово</badge>',
+      '  </row>',
+      '  <divider/>',
+      '  <text weight="medium">Сводка</text>',
+      '  <text>- первый пункт</text>',
+      '  <text>- второй пункт</text>',
+      '  <caption>Черновик</caption>',
+      '</box>',
+      '',
+      'Обычный **Markdown** после карточки.'
+    ].join('\n');
+    const doc = parseDilDocument(source, true);
+
+    expectContiguous(doc, source);
+    const card = onlyCard(doc);
+    expect(nodeText(childTag(card.root, 'text'))).toBe('Сводка');
+    expect(childTag(card.root, 'text').attrs).toEqual([
+      { name: 'weight', value: { kind: 'string', value: 'medium' } }
+    ]);
+    const markdown = doc.parts.find(
+      (part): part is DilMarkdownPart => part.kind === 'markdown'
+    );
+    expect(markdown?.html).toContain('<strong>Markdown</strong>');
+    expect(markdown?.html).not.toContain('weight');
+  });
+
+  test('keeps_the_existing_weight_values_and_rejects_anything_else', () => {
+    for (const weight of ['normal', 'semibold', 'bold', 'medium']) {
+      const card = onlyCard(
+        parseDilDocument(`<box><text weight="${weight}">x</text></box>`, true)
+      );
+      expect(childTag(card.root, 'text').attrs).toEqual([
+        { name: 'weight', value: { kind: 'string', value: weight } }
+      ]);
+    }
+
+    const negative = [
+      '<box><text weight="black">x</text></box>',
+      '<box><text weight="600">x</text></box>',
+      '<box><text weight="medium; background:url(https://example.com/x)">x</text></box>',
+      '<box><text weight={medium}>x</text></box>'
+    ];
+    for (const source of negative) {
+      const doc = parseDilDocument(source, true);
+      expect(cardParts(doc), source).toHaveLength(0);
+      const literal = doc.parts[0] as DilLiteralPart;
+      expect(literal.kind, source).toBe('literal');
+      expect(literal.reason, source).toBe('invalid-attribute');
+      expect(literal.html, source).not.toContain('<text');
+    }
+  });
+
   test('unknown_tags_attributes_enums_and_raw_html_reject_the_card', () => {
     const cases: Array<[string, string]> = [
       ['<box><script>alert(1)</script></box>', 'unknown-tag'],

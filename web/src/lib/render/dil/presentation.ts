@@ -14,7 +14,7 @@ export const FORM_PREVIEW_NOTE = 'Предпросмотр формы: без о
 const ALIGNS = new Set(['start', 'center', 'end']);
 const JUSTIFIES = new Set(['start', 'center', 'end', 'between', 'around']);
 const SIZES = new Set(['xs', 'sm', 'md', 'lg', 'xl']);
-const WEIGHTS = new Set(['normal', 'semibold', 'bold']);
+const WEIGHTS = new Set(['normal', 'medium', 'semibold', 'bold']);
 const COLORS = new Set([
   'default',
   'muted',

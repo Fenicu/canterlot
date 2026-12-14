@@ -543,6 +543,7 @@
   .size-lg { font-size: var(--fs-title); }
   .size-xl { font-size: var(--fs-symbol); }
   .weight-normal { font-weight: var(--weight-normal); }
+  .weight-medium { font-weight: var(--weight-medium); }
   .weight-semibold { font-weight: var(--weight-semibold); }
   .weight-bold { font-weight: var(--weight-bold); }
   .align-start { text-align: left; }

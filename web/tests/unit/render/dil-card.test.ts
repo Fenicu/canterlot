@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import DilCardView from '#lib/render/dil/DilCardView.svelte';
-import { parseDilDocument, type DilCard, type DilCardPart, type DilElement, type DilNode, type DilTag } from '../../../src/lib/render/dil';
-import { backgroundClass, iconByName, padding, radiusClass } from '../../../src/lib/render/dil/presentation';
+import { parseDilDocument, type DilCard, type DilCardPart, type DilElement, type DilMarkdownPart, type DilNode, type DilTag } from '../../../src/lib/render/dil';
+import { backgroundClass, iconByName, padding, radiusClass, weightClass } from '../../../src/lib/render/dil/presentation';
 
 type Mounted = ReturnType<typeof mount>;
 
@@ -274,6 +274,45 @@ describe('DIL card presentation', () => {
       expect(fallback.getAttribute('role')).toBe('img');
       expect(fallback.getAttribute('aria-label')).toBe('Значок недоступен');
     }
+  });
+
+  test('renders_a_medium_weight_heading_from_a_stored_card_with_its_neighbours', () => {
+    const source = [
+      '<box border padding={3} gap={2}>',
+      '  <row justify="between">',
+      '    <title>Итог недели</title>',
+      '    <badge color="success">готово</badge>',
+      '  </row>',
+      '  <divider/>',
+      '  <text weight="medium">Сводка</text>',
+      '  <text>- первый пункт</text>',
+      '  <text>- второй пункт</text>',
+      '  <caption>Черновик</caption>',
+      '</box>',
+      '',
+      'Обычный **Markdown** после карточки.'
+    ].join('\n');
+    const parsed = parseDilDocument(source, true);
+    const part = parsed.parts.find((entry): entry is DilCardPart => entry.kind === 'card');
+    expect(part).toBeDefined();
+    const container = show(part!.card);
+    const texts = [...container.querySelectorAll<HTMLElement>('[data-dil="text"]')];
+    const heading = texts.find((text) => text.textContent?.trim() === 'Сводка');
+
+    expect(heading?.classList.contains('weight-medium')).toBe(true);
+    expect(texts.filter((text) => text.textContent?.includes('пункт'))).toHaveLength(2);
+    expect(container.querySelector('[data-dil="caption"]')?.textContent).toContain('Черновик');
+    expect(container.textContent).not.toContain('<box');
+
+    const markdown = parsed.parts.find(
+      (entry): entry is DilMarkdownPart => entry.kind === 'markdown'
+    );
+    expect(markdown?.html).toContain('<strong>Markdown</strong>');
+
+    for (const weight of ['normal', 'semibold', 'bold', 'medium'] as const) {
+      expect(weightClass(weight)).toBe(`weight-${weight}`);
+    }
+    expect(weightClass('black')).toBe('');
   });
 
   test('gives_every_allowed_ast_element_a_presentation', () => {
