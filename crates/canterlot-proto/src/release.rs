@@ -41,11 +41,10 @@ impl Default for ReleaseGates {
 
 #[cfg(test)]
 mod tests {
-    use super::{PROJECT_SKILLS_CATALOG_RELEASED, ReleaseGates};
+    use super::ReleaseGates;
 
     #[test]
     fn release_defaults_leave_project_skills_catalog_off() {
-        assert!(!PROJECT_SKILLS_CATALOG_RELEASED);
         assert!(!ReleaseGates::RELEASE.project_skills_catalog());
         assert!(!ReleaseGates::default().project_skills_catalog());
     }
