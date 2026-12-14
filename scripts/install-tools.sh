@@ -34,20 +34,37 @@ install_hadolint() {
     [[ "$(uname -sm)" == "Linux x86_64" ]] || { echo "Нет закреплённого hadolint для $(uname -sm)" >&2; exit 1; }
     dir=${CANTERLOT_TOOLS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/canterlot-tools}/hadolint-$hadolint_version
     bin=$dir/hadolint
-    if [[ ! -x "$bin" ]]; then
-        mkdir -p "$dir"
-        tmp=$(mktemp "$dir/.download.XXXXXX")
-        curl -fsSL -o "$tmp" \
-            "https://github.com/hadolint/hadolint/releases/download/v$hadolint_version/hadolint-linux-x86_64" \
-            || { rm -f -- "$tmp"; echo "hadolint: загрузка не удалась" >&2; exit 1; }
-        if ! echo "$hadolint_sha256  $tmp" | sha256sum -c --quiet - >&2; then
-            rm -f -- "$tmp"
-            echo "hadolint: сумма не сходится" >&2
+    # Уже лежащий в кэше бинарник переиспользуется только после сверки с
+    # закреплённой суммой: плохой записи нельзя дать ни выполниться, ни
+    # молча замениться загрузкой — проверка обязана упасть с причиной.
+    if [[ -L "$bin" ]]; then
+        echo "hadolint: кэшированный файл является ссылкой: $bin" >&2
+        exit 1
+    fi
+    if [[ -e "$bin" ]]; then
+        if [[ ! -f "$bin" || ! -x "$bin" ]]; then
+            echo "hadolint: кэшированный файл не является обычным исполняемым файлом: $bin" >&2
             exit 1
         fi
-        chmod 0755 "$tmp"
-        mv "$tmp" "$bin"
+        if ! echo "$hadolint_sha256  $bin" | sha256sum -c --quiet - >&2; then
+            echo "hadolint: сумма кэшированного файла не сходится: $bin" >&2
+            exit 1
+        fi
+        printf '%s\n' "$bin"
+        return 0
     fi
+    mkdir -p "$dir"
+    tmp=$(mktemp "$dir/.download.XXXXXX")
+    curl -fsSL -o "$tmp" \
+        "https://github.com/hadolint/hadolint/releases/download/v$hadolint_version/hadolint-linux-x86_64" \
+        || { rm -f -- "$tmp"; echo "hadolint: загрузка не удалась" >&2; exit 1; }
+    if ! echo "$hadolint_sha256  $tmp" | sha256sum -c --quiet - >&2; then
+        rm -f -- "$tmp"
+        echo "hadolint: сумма не сходится" >&2
+        exit 1
+    fi
+    chmod 0755 "$tmp"
+    mv "$tmp" "$bin"
     printf '%s\n' "$bin"
 }
 

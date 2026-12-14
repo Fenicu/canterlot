@@ -16,7 +16,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 # выбор каталога в памяти, который проверяет отдельный случай ниже. Метки и
 # значения ставит только явное окружение конкретного случая ниже.
 unset CANTERLOT_GATE_CONTAINER CANTERLOT_FAST_CONTAINER CANTERLOT_NO_LEASE \
-    CANTERLOT_LEASE_HELD CANTERLOT_LEASE_BUDGET CANTERLOT_GATE_TMPDIR
+    CANTERLOT_LEASE_HELD CANTERLOT_LEASE_BUDGET CANTERLOT_GATE_TMPDIR CANTERLOT_TOOLS_CACHE
 
 gate=scripts/gate-remote.sh
 # Литеральный путь: тест удаляет только свой каталог и только с меткой.
@@ -129,6 +129,180 @@ exit 0
 else
     printf 'пропуск: unshare -rm недоступен, /tmp проверен только по тексту\n'
 fi
+
+# --- кэш инструментов гейта: смонтированный CARGO_HOME и hadolint из кэша ---
+# HOME контейнера гейта эфемерен, а готовый hadolint лежит в смонтированном
+# кэше раннера (оба прогона — runner-gate.sh и runner-fast.sh — монтируют его
+# в /cache/cargo и ставят CARGO_HOME=/cache/cargo; это проверяется ниже по
+# журналу fake docker). in-container.sh при таком CARGO_HOME обязан экспортировать
+# CANTERLOT_TOOLS_CACHE=/cache/cargo/canterlot-tools, чтобы scripts/check.sh нашёл
+# бинарник в кэше, а не качал заново; явное значение не перезаписывается, а
+# произвольный CARGO_HOME не превращается в /cache/cargo.
+# Сама логика выбора каталога вынесена в export_gate_tools_cache в
+# scripts/gate/in-container.sh: тест вырезает её оттуда и гоняет синтетические
+# случаи в своём каталоге сьюты, без namespace и общих каталогов хоста.
+tools_fx="$tmp/tools-cache-fixture"
+mkdir -p "$tools_fx"
+real_bash=$(command -v bash)
+tools_logic="$tools_fx/env-logic.sh"
+sed -n '/^export_gate_tools_cache() {/,/^}/p' scripts/gate/in-container.sh >"$tools_logic"
+[[ -s "$tools_logic" ]] || fail 'не нашлась export_gate_tools_cache в in-container.sh'
+# shellcheck disable=SC2016 # раскрывается во внутреннем bash -c
+tools_inner='source "$1"; export_gate_tools_cache; printf "%s\n" "${CANTERLOT_TOOLS_CACHE:-__unset__}"'
+tools_env_case() {
+    local desc=$1 cargo_home=$2 tools_cache=$3 want=$4 got
+    if [[ "$tools_cache" == __unset__ ]]; then
+        got=$(env -u CANTERLOT_TOOLS_CACHE CARGO_HOME="$cargo_home" "$real_bash" -c \
+            "$tools_inner" _ "$tools_logic")
+    else
+        got=$(CANTERLOT_TOOLS_CACHE="$tools_cache" CARGO_HOME="$cargo_home" "$real_bash" -c \
+            "$tools_inner" _ "$tools_logic")
+    fi
+    [[ "$got" == "$want" ]] || fail "$desc: CANTERLOT_TOOLS_CACHE=$got, ожидался $want"
+}
+tools_env_case mounted /cache/cargo __unset__ /cache/cargo/canterlot-tools
+tools_env_case explicit /cache/cargo /explicit/tools /explicit/tools
+tools_env_case empty-explicit /cache/cargo "" /cache/cargo/canterlot-tools
+tools_env_case arbitrary /arbitrary/cargo __unset__ __unset__
+
+# scripts/install-tools.sh hadolint: готовый кэшированный бинарник повторно
+# используется без сети, но только после сверки с закреплённой суммой;
+# плохой, ссылочный, каталог и неисполняемый записи останавливают проверку
+# и не перезаписываются, а холодный кэш качает и сверяет как раньше.
+# Сеть офлайн недоступна, поэтому curl подменён в приватной фикстуре и пишет
+# маркерный контент; сумма настоящая: фикстура — копия install-tools.sh с
+# закреплённой суммой этого маркерного файла, sha256sum в PATH фикстуры
+# настоящий. PATH фикстуры без системного hadolint, чтобы ранний путь по
+# PATH не обошёл кэш.
+toolbin="$tools_fx/bin"
+mkdir -p "$toolbin" "$tools_fx/home"
+for cmd in bash chmod mkdir mktemp mv rm sha256sum; do
+    ln -s "$(command -v "$cmd")" "$toolbin/$cmd"
+done
+cat >"$toolbin/uname" <<'EOS'
+#!/usr/bin/env bash
+printf 'Linux x86_64\n'
+EOS
+cat >"$toolbin/curl" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${FAKE_CURL_LOG:?}"
+out="" prev=""
+for arg in "$@"; do
+    [[ "$prev" == -o ]] && out=$arg
+    prev=$arg
+done
+[[ -n "$out" ]] || exit 9
+if [[ "${FAKE_CURL_CONTENT:-good}" == good ]]; then
+    printf 'good-fake-hadolint\n' >"$out"
+else
+    printf 'bad-fake-hadolint\n' >"$out"
+fi
+EOS
+chmod +x "$toolbin/uname" "$toolbin/curl"
+tools_ver=$(sed -n 's/^hadolint_version=//p' scripts/install-tools.sh)
+[[ -n "$tools_ver" ]] || fail 'не нашлась версия hadolint в install-tools.sh'
+# Изолированная копия скрипта с закреплённой суммой маркерного «хорошего»
+# файла: sha256sum в фикстуре настоящий, поэтому сверка идёт по-настоящему,
+# а сеть не нужна.
+printf 'good-fake-hadolint\n' >"$tools_fx/good-content"
+good_sha=$(sha256sum "$tools_fx/good-content" | cut -d' ' -f1)
+tools_script="$tools_fx/install-tools.sh"
+cp scripts/install-tools.sh "$tools_script"
+sed -i "s/^hadolint_sha256=.*/hadolint_sha256=$good_sha/" "$tools_script"
+grep -qx "hadolint_sha256=$good_sha" "$tools_script" \
+    || fail 'не удалось поставить фикстуре известную сумму hadolint'
+curl_log="$tools_fx/curl.log"
+run_hadolint() {
+    local want=$1 cache=$2 content=${3:-good}
+    run "$want" env -u XDG_CACHE_HOME PATH="$toolbin" HOME="$tools_fx/home" \
+        FAKE_CURL_LOG="$curl_log" FAKE_CURL_CONTENT="$content" \
+        CANTERLOT_TOOLS_CACHE="$cache" "$real_bash" "$tools_script" hadolint
+}
+tools_bin() { printf '%s/hadolint-%s/hadolint' "$1" "$tools_ver"; }
+
+# Готовый хороший бинарник в кэше: путь без загрузки.
+cache_good="$tools_fx/cache-good"
+mkdir -p "$(dirname "$(tools_bin "$cache_good")")"
+printf 'good-fake-hadolint\n' >"$(tools_bin "$cache_good")"
+chmod 0755 "$(tools_bin "$cache_good")"
+: >"$curl_log"
+run_hadolint 0 "$cache_good"
+[[ $(cat "$out") == "$(tools_bin "$cache_good")" ]] \
+    || { cat "$out" >&2; fail 'готовый hadolint из кэша не возвращён по пути из кэша'; }
+[[ ! -s "$curl_log" ]] || fail 'curl вызван при готовом hadolint в кэше'
+
+# Несходящаяся сумма: отказ до возврата пути, без выполнения, удаления и перезаписи.
+cache_bad="$tools_fx/cache-bad"
+mkdir -p "$(dirname "$(tools_bin "$cache_bad")")"
+cat >"$(tools_bin "$cache_bad")" <<EOF
+#!/bin/sh
+printf 'executed\n' >"$tools_fx/executed-bad"
+EOF
+chmod 0755 "$(tools_bin "$cache_bad")"
+cp "$(tools_bin "$cache_bad")" "$tools_fx/bad.before"
+: >"$curl_log"
+run_hadolint 1 "$cache_bad"
+grep -q 'сумма кэшированного' "$out" || { cat "$out" >&2; fail 'нет отказа по сумме кэшированного hadolint'; }
+cmp "$(tools_bin "$cache_bad")" "$tools_fx/bad.before" \
+    || fail 'плохая кэшированная запись перезаписана или удалена'
+[[ ! -s "$curl_log" ]] || fail 'curl вызван при плохой кэшированной записи'
+[[ ! -e "$tools_fx/executed-bad" ]] || fail 'плохой кэшированный бинарник выполнен'
+
+# Ссылка вместо обычного файла: отказ, ссылка не заменяется.
+cache_link="$tools_fx/cache-link"
+mkdir -p "$(dirname "$(tools_bin "$cache_link")")"
+cat >"$tools_fx/link-target" <<EOF
+#!/bin/sh
+# good-fake-hadolint
+printf 'executed\n' >"$tools_fx/executed-link"
+EOF
+chmod 0755 "$tools_fx/link-target"
+ln -s "$tools_fx/link-target" "$(tools_bin "$cache_link")"
+: >"$curl_log"
+run_hadolint 1 "$cache_link"
+grep -q 'ссылк' "$out" || { cat "$out" >&2; fail 'нет отказа для ссылки вместо hadolint в кэше'; }
+[[ -L "$(tools_bin "$cache_link")" ]] || fail 'ссылка в кэше заменена обычным файлом'
+[[ ! -s "$curl_log" ]] || fail 'curl вызван при ссылке в кэше'
+[[ ! -e "$tools_fx/executed-link" ]] || fail 'бинарник по ссылке из кэша выполнен'
+
+# Каталог и неисполняемый обычный файл — тоже отказ без загрузки.
+cache_dir="$tools_fx/cache-dir"
+mkdir -p "$(tools_bin "$cache_dir")"
+: >"$curl_log"
+run_hadolint 1 "$cache_dir"
+grep -q 'обычным исполняемым' "$out" || { cat "$out" >&2; fail 'нет отказа для каталога вместо hadolint в кэше'; }
+[[ -d "$(tools_bin "$cache_dir")" ]] || fail 'каталог в кэше перезаписан'
+[[ ! -s "$curl_log" ]] || fail 'curl вызван при каталоге в кэше'
+cache_noexec="$tools_fx/cache-noexec"
+mkdir -p "$(dirname "$(tools_bin "$cache_noexec")")"
+printf 'good-fake-hadolint\n' >"$(tools_bin "$cache_noexec")"
+chmod 0644 "$(tools_bin "$cache_noexec")"
+: >"$curl_log"
+run_hadolint 1 "$cache_noexec"
+grep -q 'обычным исполняемым' "$out" || { cat "$out" >&2; fail 'нет отказа для неисполняемого hadolint в кэше'; }
+[[ ! -s "$curl_log" ]] || fail 'curl вызван при неисполняемом hadolint в кэше'
+
+# Холодный кэш: скачивание, сверка суммы перед установкой и повторное
+# использование уже скачанного без второй загрузки.
+cache_cold="$tools_fx/cache-cold"
+: >"$curl_log"
+run_hadolint 0 "$cache_cold" good
+[[ $(cat "$out") == "$(tools_bin "$cache_cold")" ]] \
+    || { cat "$out" >&2; fail 'холодный кэш не дал путь к скачанному hadolint'; }
+[[ -x "$(tools_bin "$cache_cold")" ]] || fail 'скачанный hadolint не исполняемый'
+grep -q 'good-fake-hadolint' "$(tools_bin "$cache_cold")" || fail 'скачанный hadolint не тот файл'
+[[ -s "$curl_log" ]] || fail 'холодный кэш не вызвал загрузку'
+: >"$curl_log"
+run_hadolint 0 "$cache_cold" good
+[[ ! -s "$curl_log" ]] || fail 'скачанный hadolint при повторном запуске снова качался'
+
+# Холодный кэш с плохой загрузкой: сумма не сходится, файл не устанавливается.
+cache_coldbad="$tools_fx/cache-cold-bad"
+: >"$curl_log"
+run_hadolint 1 "$cache_coldbad" bad
+grep -q 'сумма не сходится' "$out" || { cat "$out" >&2; fail 'холодный кэш принял плохую загрузку'; }
+[[ ! -e "$(tools_bin "$cache_coldbad")" ]] || fail 'плохая загрузка установлена в кэш'
+[[ -s "$curl_log" ]] || fail 'холодный кэш не вызвал загрузку при плохой сумме'
 
 # --- scripts/gate.sh: отказы и аренда без прогона проверок ---
 # Гейт проверяет чистоту копии до аренды, а аренду — до npm ci: это проверяется
@@ -1315,6 +1489,7 @@ grep -qF -- "-v $rwt/scripts/gate/in-container.sh:/build/in-container.sh:ro" <<<
 grep -qE -- "canterlot-gate:[0-9a-f]{12} bash /build/in-container.sh --src /src --out /out --sha ${rsha:0:12}" <<<"$run_line" \
     || fail "runner-gate: не та команда в контейнере: $run_line"
 grep -qF -- ' -e CANTERLOT_GATE_CONTAINER=1 ' <<<"$run_line" || fail "runner-gate: контейнер не получил метку CANTERLOT_GATE_CONTAINER: $run_line"
+grep -qF -- ' -e CARGO_HOME=/cache/cargo ' <<<"$run_line" || fail "runner-gate: контейнер не получил CARGO_HOME=/cache/cargo (кэш инструментов гейта): $run_line"
 # /tmp контейнера — свой tmpfs с exec и явным размером, а не каталог хоста.
 grep -qE '^tmpfs /tmp:exec,size=[0-9]+[kmg]$' "$FAKE_DOCKER_CALLS" \
     || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-gate: /tmp не tmpfs с exec и размером'; }
@@ -1690,6 +1865,7 @@ grep -qF -- "-v $fwt/.fast-out:/out" <<<"$run_line" || fail 'runner-fast: рез
 grep -qF -- "-v $fwt/scripts/gate/in-container.sh:/build/in-container.sh:ro" <<<"$run_line" \
     || fail 'runner-fast: in-container.sh не из этой рабочей копии'
 grep -qF -- ' -e CANTERLOT_FAST_CONTAINER=1 ' <<<"$run_line" || fail 'runner-fast: нет метки CANTERLOT_FAST_CONTAINER'
+grep -qF -- ' -e CARGO_HOME=/cache/cargo ' <<<"$run_line" || fail 'runner-fast: нет CARGO_HOME=/cache/cargo (кэш инструментов гейта)'
 if grep -q -- '--network host' <<<"$run_line"; then fail 'runner-fast: контейнер получил сеть хоста'; fi
 if grep -qE -- '(^| )-e [A-Za-z_]*PROXY=' <<<"$run_line"; then fail 'runner-fast: контейнер получил переменные прокси'; fi
 grep -qE -- "bash /build/in-container.sh --src /src --out /out --sha ${fhead_sha:0:12} --fast --base $fbase_sha --head $fhead_sha" <<<"$run_line" \

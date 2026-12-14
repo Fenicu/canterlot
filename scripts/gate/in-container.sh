@@ -233,6 +233,18 @@ fi
 port=${CANTERLOT_TEST_PG_PORT:-55441}
 export CANTERLOT_TEST_PG_PORT="$port"
 export CARGO_HOME=${CARGO_HOME:-/usr/local/cargo}
+# Кэш инструментов проверок — версионированный каталог внутри CARGO_HOME:
+# HOME контейнера эфемерен, и бинарник из него терялся на каждом прогоне,
+# а загрузка hadolint могла оборваться посередине. При смонтированном
+# /cache/cargo (runner-gate.sh и runner-fast.sh) каталог лежит на нём и
+# переживает прогоны; явное CANTERLOT_TOOLS_CACHE не трогаем, а при
+# произвольном CARGO_HOME поведение остаётся прежним.
+export_gate_tools_cache() {
+    if [[ -z "${CANTERLOT_TOOLS_CACHE:-}" && "${CARGO_HOME:-}" == /cache/cargo ]]; then
+        export CANTERLOT_TOOLS_CACHE=/cache/cargo/canterlot-tools
+    fi
+}
+export_gate_tools_cache
 export npm_config_cache=${npm_config_cache:-$HOME/.npm}
 
 # Короткий TMPDIR: путь сокета исполнения — <runtime>/canterlot/<uuid>.sock, а
