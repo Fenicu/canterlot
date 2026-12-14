@@ -5470,7 +5470,10 @@ mod tests {
             let request = request.clone();
             async move {
                 manager
-                    .request_session_catalog(request, Instant::now() + Duration::from_secs(5))
+                    .request_session_catalog(
+                        request,
+                        crate::exec::session_catalog_deadline(Duration::from_secs(5)),
+                    )
                     .await
             }
         });
@@ -5523,7 +5526,10 @@ mod tests {
             let request = request.clone();
             async move {
                 manager
-                    .request_session_catalog(request, Instant::now() + Duration::from_secs(5))
+                    .request_session_catalog(
+                        request,
+                        crate::exec::session_catalog_deadline(Duration::from_secs(5)),
+                    )
                     .await
             }
         });
@@ -5568,7 +5574,10 @@ mod tests {
         let (mut peer, actor) = spawn_catalog_actor(manager.shared.clone(), id, generation, false);
         let request = catalog_request(id, conversation, generation);
         let reply = manager
-            .request_session_catalog(request, Instant::now() + Duration::from_secs(1))
+            .request_session_catalog(
+                request,
+                crate::exec::session_catalog_deadline(Duration::from_secs(1)),
+            )
             .await;
         assert_eq!(
             reply.status,
@@ -5606,7 +5615,10 @@ mod tests {
         let unknown = catalog_request(Uuid::now_v7(), conversation, generation);
         for request in [harness, generation_mismatch, conversation_mismatch, unknown] {
             let reply = manager
-                .request_session_catalog(request, Instant::now() + Duration::from_secs(1))
+                .request_session_catalog(
+                    request,
+                    crate::exec::session_catalog_deadline(Duration::from_secs(1)),
+                )
                 .await;
             assert_eq!(
                 reply.status,
@@ -5665,7 +5677,7 @@ mod tests {
         let reply = manager
             .request_session_catalog(
                 catalog_request(extra, conversation, 1),
-                Instant::now() + Duration::from_secs(1),
+                crate::exec::session_catalog_deadline(Duration::from_secs(1)),
             )
             .await;
         assert_eq!(
@@ -5684,7 +5696,7 @@ mod tests {
         let reply = manager
             .request_session_catalog(
                 catalog_request(duplicate, conversation, 1),
-                Instant::now() + Duration::from_secs(1),
+                crate::exec::session_catalog_deadline(Duration::from_secs(1)),
             )
             .await;
         assert_eq!(
@@ -5709,7 +5721,10 @@ mod tests {
             let request = request.clone();
             async move {
                 manager
-                    .request_session_catalog(request, Instant::now() + Duration::from_secs(5))
+                    .request_session_catalog(
+                        request,
+                        crate::exec::session_catalog_deadline(Duration::from_secs(5)),
+                    )
                     .await
             }
         });
@@ -5750,7 +5765,10 @@ mod tests {
         let (mut peer, actor) = spawn_catalog_actor(shared.clone(), id, generation, true);
         let first = catalog_request(id, conversation, generation);
         let reply = manager
-            .request_session_catalog(first.clone(), Instant::now() + Duration::from_millis(50))
+            .request_session_catalog(
+                first.clone(),
+                crate::exec::session_catalog_deadline(Duration::from_millis(50)),
+            )
             .await;
         assert_eq!(
             reply.status,
@@ -5773,7 +5791,10 @@ mod tests {
             let request = second.clone();
             async move {
                 manager
-                    .request_session_catalog(request, Instant::now() + Duration::from_secs(5))
+                    .request_session_catalog(
+                        request,
+                        crate::exec::session_catalog_deadline(Duration::from_secs(5)),
+                    )
                     .await
             }
         });
@@ -5835,7 +5856,10 @@ mod tests {
         let mut request = catalog_request(second, conversation, 1);
         request.request_id = request_id.clone();
         let reply = manager
-            .request_session_catalog(request, Instant::now() + Duration::from_secs(1))
+            .request_session_catalog(
+                request,
+                crate::exec::session_catalog_deadline(Duration::from_secs(1)),
+            )
             .await;
         assert_eq!(
             reply.status,
@@ -5870,7 +5894,10 @@ mod tests {
             let request = request.clone();
             async move {
                 manager
-                    .request_session_catalog(request, Instant::now() + Duration::from_secs(5))
+                    .request_session_catalog(
+                        request,
+                        crate::exec::session_catalog_deadline(Duration::from_secs(5)),
+                    )
                     .await
             }
         });
@@ -5920,7 +5947,7 @@ mod tests {
             .lock()
             .expect("actors lock")
             .insert(id, sender);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::exec::session_catalog_deadline(Duration::from_secs(10));
         let call = manager.request_session_catalog(catalog_request(id, conversation, 1), deadline);
         tokio::time::advance(Duration::from_secs(11)).await;
         let reply = call.await;
@@ -5957,7 +5984,7 @@ mod tests {
             .lock()
             .expect("actors lock")
             .insert(id, sender);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = crate::exec::session_catalog_deadline(Duration::from_secs(10));
         let call = tokio::spawn({
             let request = catalog_request(id, conversation, 1);
             async move { manager.request_session_catalog(request, deadline).await }

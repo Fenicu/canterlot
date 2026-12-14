@@ -265,7 +265,7 @@ mod session_catalog_queue_tests {
     #[test]
     fn expired_catalog_replies_are_not_sent() {
         let mut outbound = VecDeque::new();
-        let deadline = Instant::now();
+        let deadline = crate::exec::session_catalog_deadline(Duration::ZERO);
         push_catalog_outbound(&mut outbound, deadline, reply());
         assert!(!catalog_outbound_live(&outbound));
         assert!(pop_catalog_outbound(&mut outbound).is_none());
@@ -277,7 +277,7 @@ mod session_catalog_queue_tests {
         let mut outbound = VecDeque::new();
         push_catalog_outbound(
             &mut outbound,
-            Instant::now() + Duration::from_secs(1),
+            crate::exec::session_catalog_deadline(Duration::from_secs(1)),
             reply(),
         );
         assert!(catalog_outbound_live(&outbound));
@@ -3619,7 +3619,7 @@ impl Worker {
                                     "malformed session catalog request dropped"
                                 );
                             } else {
-                                let deadline = Instant::now() + SESSION_CATALOG_WAIT;
+                                let deadline = crate::exec::session_catalog_deadline(SESSION_CATALOG_WAIT);
                                 let future = {
                                     let request = request.clone();
                                     async move {

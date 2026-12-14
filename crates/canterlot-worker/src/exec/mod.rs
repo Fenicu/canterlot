@@ -54,6 +54,11 @@ pub const MAX_SESSION_CATALOGS_PER_MACHINE: usize = 4;
 /// Абсолютный срок запроса каталога от управляющего канала до ответа.
 pub const SESSION_CATALOG_WAIT: Duration = Duration::from_secs(10);
 
+/// Единственная точка, где бюджет каталога превращается в абсолютный срок.
+pub(crate) fn session_catalog_deadline(after: Duration) -> Instant {
+    Instant::now() + after
+}
+
 /// Ожидание каталога в реестре исполнений. Ключ — `request_id`, который
 /// чеканит хаб; `execution_id` нужен для предела «одно ожидание на исполнение».
 pub(crate) struct PendingSessionCatalog {
