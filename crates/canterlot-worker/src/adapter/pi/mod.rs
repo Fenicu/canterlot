@@ -3378,6 +3378,18 @@ impl Adapter for PiAdapter {
         true
     }
 
+    fn take_late_settled_evidence(
+        &mut self,
+        command_id: Uuid,
+        attempt: u32,
+    ) -> Option<crate::adapter::LateSettledEvidence> {
+        // Одноразовый забор по команде: запись удаляется в любом случае, а
+        // отдаётся только при точной попытке — чужое доказательство не живёт
+        // до следующего хода.
+        let evidence = self.take_settled_source_evidence(command_id)?;
+        (evidence.attempt() == attempt).then(|| settled::late_evidence_of(&evidence))
+    }
+
     fn validate_transmission(&self, input: &Transmission) -> Result<(), &'static str> {
         input::prompt_frame(input, self.attach_images()).map(|_| ())
     }

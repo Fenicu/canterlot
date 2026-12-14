@@ -3235,6 +3235,20 @@ impl Adapter for OpenCodeAdapter {
         true
     }
 
+    fn take_late_settled_evidence(
+        &mut self,
+        command_id: Uuid,
+        attempt: u32,
+    ) -> Option<crate::adapter::LateSettledEvidence> {
+        // Слот один и одноразовый: чужое доказательство сбрасывается забором,
+        // а не ждёт следующего хода. Привязки слота к живому адаптеру заново
+        // сверяет сам `take_settled_evidence`.
+        let evidence = self.take_settled_evidence()?;
+        (evidence.command_id == command_id && evidence.attempt == attempt)
+            .then(|| settled::late_evidence_of(&evidence))
+            .flatten()
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             streaming: Support::Supported,

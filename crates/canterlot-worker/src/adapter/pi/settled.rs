@@ -527,6 +527,12 @@ impl SettledSourceEvidence {
     pub fn snapshot(&self) -> &SettledFileEvidence {
         &self.snapshot
     }
+
+    /// Канонический корень хранилища свежего создания из привязки запуска:
+    /// только для отпечатка хранилища в публикации, путь наружу не уходит.
+    pub fn session_root(&self) -> &std::path::Path {
+        &self.binding.session_root
+    }
 }
 
 impl fmt::Debug for SettledSourceEvidence {
@@ -537,6 +543,40 @@ impl fmt::Debug for SettledSourceEvidence {
             .field("entry_count", &self.through_entry_count())
             .field("byte_len", &self.through_byte_len())
             .finish_non_exhaustive()
+    }
+}
+
+/// Единое разовое доказательство для публикации поздней точки разреза.
+/// Единицы здесь не взаимозаменяемы: переданный отпечаток — SHA-256 байтов
+/// именно текста (`UserInputFingerprint` у Pi и есть он), граница «сквозь»/
+/// «до» — дайджесты префиксов сырого файла снимка, а не дайджест канонического
+/// тела свидетеля без заголовка; хранилище и каталог — отпечатки путей
+/// привязки запуска, а не строк из кадра. Свежесть истинна по построению:
+/// доказательство собирается только для свежего создания.
+pub(crate) fn late_evidence_of(
+    evidence: &SettledSourceEvidence,
+) -> crate::adapter::LateSettledEvidence {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path_digest =
+        |path: &std::path::Path| -> [u8; 32] { Sha256::digest(path.as_os_str().as_bytes()).into() };
+    crate::adapter::LateSettledEvidence {
+        harness: crate::native_checkpoint::NativeCheckpointHarness::Pi,
+        execution_id: evidence.execution_id(),
+        generation: evidence.generation(),
+        command_id: evidence.command_id(),
+        attempt: evidence.attempt(),
+        native_session_id: evidence.session_id().to_owned(),
+        pid: evidence.pid(),
+        start_ticks: evidence.start_ticks(),
+        store_sha256: path_digest(evidence.session_root()),
+        cwd_sha256: Sha256::digest(evidence.cwd().as_bytes()).into(),
+        transmitted_sha256: evidence.fingerprint().0,
+        anchor_sha256: Sha256::digest(evidence.anchor_entry_id().as_bytes()).into(),
+        before_sha256: evidence.before_sha256(),
+        before_count: evidence.before_entry_count() as u64,
+        through_sha256: evidence.through_sha256(),
+        through_count: evidence.through_entry_count() as u64,
+        fresh: true,
     }
 }
 
@@ -809,6 +849,46 @@ mod tests {
         assert!(!debug.contains(CWD), "{debug}");
         assert!(!debug.contains("beta"), "{debug}");
         assert!(!debug.contains("answer"), "{debug}");
+    }
+
+    #[test]
+    fn late_evidence_uses_text_and_file_prefix_units_not_witness_body() {
+        let (fx, settled, confirm, file) = witnessed("beta");
+        let command = Uuid::parse_str("00000000-0000-0000-0000-0000000000aa").unwrap();
+        let evidence = complete(
+            binding_for(&fx),
+            command,
+            2,
+            user_input_fingerprint("beta"),
+            &settled,
+            &confirm,
+            file,
+        )
+        .expect("matching witnesses and file complete the evidence");
+        let late = late_evidence_of(&evidence);
+        assert_eq!(late.harness.code(), "pi");
+        assert_eq!(late.command_id, command);
+        assert_eq!(late.attempt, 2);
+        assert_eq!(late.generation, 3);
+        assert!(late.fresh, "Pi evidence exists only for fresh creation");
+        // Переданное представление — байты именно обычного текста.
+        assert_eq!(late.transmitted_sha256, Sha256::digest(b"beta").into());
+        assert_eq!(late.transmitted_sha256, evidence.fingerprint().0);
+        // Границы — префиксы сырого файла, не тело свидетеля без заголовка.
+        assert_eq!(late.before_sha256, evidence.before_sha256());
+        assert_eq!(late.before_count, 5);
+        assert_eq!(late.through_sha256, evidence.through_sha256());
+        assert_eq!(late.through_count, 7);
+        assert_ne!(late.through_sha256, evidence.witness_digest());
+        // Якорь, хранилище и каталог представлены только отпечатками.
+        assert_eq!(
+            late.anchor_sha256,
+            Sha256::digest(evidence.anchor_entry_id().as_bytes()).into()
+        );
+        let debug = format!("{late:?}");
+        assert!(!debug.contains(SID), "{debug}");
+        assert!(!debug.contains(CWD), "{debug}");
+        assert!(!debug.contains("beta"), "{debug}");
     }
 
     #[test]

@@ -317,6 +317,41 @@ async fn run_capture(
     Some(evidence)
 }
 
+/// Единое разовое доказательство для публикации поздней точки разреза.
+/// Единицы жёсткие: переданное представление — `user_text_digest`, SHA-256
+/// байтов именно обычного текста; `body_digest` (сериализованное тело запроса)
+/// в манифест не попадает. Границы — связанные с идентификаторами источника
+/// дайджесты префиксов и их счётчики нативных записей.
+pub(super) fn late_evidence_of(
+    evidence: &SettledEvidence,
+) -> Option<crate::adapter::LateSettledEvidence> {
+    if evidence.version != CAPTURE_VERSION
+        || evidence.server_pid == 0
+        || evidence.server_start_ticks == 0
+    {
+        return None;
+    }
+    Some(crate::adapter::LateSettledEvidence {
+        harness: crate::native_checkpoint::NativeCheckpointHarness::OpenCode,
+        execution_id: evidence.execution_id,
+        generation: evidence.generation,
+        command_id: evidence.command_id,
+        attempt: evidence.attempt,
+        native_session_id: evidence.session_id.clone(),
+        pid: evidence.server_pid,
+        start_ticks: evidence.server_start_ticks,
+        store_sha256: evidence.store_digest,
+        cwd_sha256: evidence.cwd_digest,
+        transmitted_sha256: evidence.user_text_digest,
+        anchor_sha256: Sha256::digest(evidence.anchor_message_id.as_bytes()).into(),
+        before_sha256: evidence.before_digest,
+        before_count: evidence.before_count as u64,
+        through_sha256: evidence.through_digest,
+        through_count: evidence.through_count as u64,
+        fresh: evidence.fresh_empty,
+    })
+}
+
 impl super::OpenCodeAdapter {
     /// Снять всё состояние захвата: ожидающий ход, готовое доказательство и
     /// фоновую задачу. Уход задачи по `Drop` снимает само задание. Удержанные
@@ -1007,6 +1042,30 @@ mod tests {
         assert_eq!(evidence.cwd_digest, path_digest(Path::new(WORKDIR)));
         let layout = DataLayout::for_execution(&OpenCodeConfig::default(), &adapter.exec_dir);
         assert_eq!(evidence.store_digest, path_digest(layout.root()));
+        // Единое доказательство: переданное — дайджест текста, не тела запроса.
+        let late = late_evidence_of(&evidence).expect("version and process are bound");
+        assert_eq!(late.harness.code(), "opencode");
+        assert_eq!(late.command_id, cmd1);
+        assert_eq!(late.attempt, 1);
+        assert_eq!(late.native_session_id, SESSION);
+        assert_eq!(late.pid, 4242);
+        assert_eq!(late.start_ticks, 777);
+        assert_eq!(late.transmitted_sha256, evidence.user_text_digest);
+        assert_eq!(
+            late.transmitted_sha256,
+            Sha256::digest(SECRET.as_bytes()).into()
+        );
+        assert_ne!(late.transmitted_sha256, evidence.body_digest);
+        assert_eq!(late.store_sha256, evidence.store_digest);
+        assert_eq!(late.cwd_sha256, evidence.cwd_digest);
+        assert_eq!(late.before_count, 0);
+        assert_eq!(late.through_count, 3);
+        assert_eq!(
+            late.anchor_sha256,
+            Sha256::digest(evidence.anchor_message_id.as_bytes()).into()
+        );
+        assert!(late.fresh);
+        assert!(!format!("{late:?}").contains(SECRET));
         assert!(evidence.fresh_empty);
         assert_eq!(evidence.before_count, 0);
         assert_eq!(evidence.through_count, 3);

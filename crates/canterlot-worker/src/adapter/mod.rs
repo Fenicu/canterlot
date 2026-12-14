@@ -111,6 +111,58 @@ pub struct Proof {
     pub command_id: Uuid,
     pub kind: &'static str,
 }
+
+/// Одноразовое типизированное доказательство устоявшегося хода для поздней
+/// точки разреза (`RunFinished.resolved_fork_cut`, #107). Адаптеры Pi и
+/// OpenCode собирают его из своих захватов (#258/#259); сопровождение
+/// потребляет ровно один раз на завершение хода и публикует манифест #250.
+/// Единицы полей жёсткие: `transmitted_sha256` — SHA-256 байтов именно
+/// обычного переданного текста (не сериализованного тела запроса и не
+/// типизированного отпечатка записи), `before`/`through` — дайджесты и
+/// счётчики нативных записей префикса харнесса (не счётчики вводов хаба).
+/// Сырой текст, тела снимков и пути сюда не попадают: пути и родной
+/// идентификатор представлены только своими SHA-256, а родной идентификатор
+/// сессии отдельно нужен точке разреза хаба как есть.
+pub struct LateSettledEvidence {
+    pub harness: crate::native_checkpoint::NativeCheckpointHarness,
+    pub execution_id: Uuid,
+    pub generation: u64,
+    pub command_id: Uuid,
+    pub attempt: u32,
+    /// Родная сессия хода как строка: она же уйдёт в `ForkCut`, а в манифест —
+    /// только её отпечаток.
+    pub native_session_id: String,
+    /// Процесс, отдавший ход: номер и тики старта из собственного запуска
+    /// адаптера, а не из кадра CLI.
+    pub pid: u32,
+    pub start_ticks: u64,
+    /// SHA-256 канонического нативного хранилища и рабочего каталога.
+    pub store_sha256: [u8; 32],
+    pub cwd_sha256: [u8; 32],
+    /// SHA-256 байтов обычного текста именно переданного ввода.
+    pub transmitted_sha256: [u8; 32],
+    /// SHA-256 родного якоря пользовательского сообщения.
+    pub anchor_sha256: [u8; 32],
+    pub before_sha256: [u8; 32],
+    pub before_count: u64,
+    pub through_sha256: [u8; 32],
+    pub through_count: u64,
+    /// Сессия создана этим запуском (Pi: обязательно; OpenCode: свежая пустая
+    /// либо доказанно устоявшийся префикс до передачи).
+    pub fresh: bool,
+}
+
+impl fmt::Debug for LateSettledEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LateSettledEvidence")
+            .field("harness", &self.harness.code())
+            .field("attempt", &self.attempt)
+            .field("generation", &self.generation)
+            .field("before_count", &self.before_count)
+            .field("through_count", &self.through_count)
+            .finish_non_exhaustive()
+    }
+}
 #[derive(Debug)]
 pub enum TransmitOutcome {
     Accepted(Proof),
@@ -1375,6 +1427,19 @@ pub trait Adapter: Send {
     /// `turnId` у Codex. `None` у харнесса без нативного форка, у влитого ввода и
     /// когда ввод не открыл свой ход.
     fn fork_cut(&self, _command_id: Uuid) -> Option<String> {
+        None
+    }
+    /// Забрать одноразовое доказательство устоявшегося хода Pi/OpenCode для
+    /// поздней точки разреза: ровно один раз на команду и попытку, только
+    /// совпадающие с ожидаемыми; чужое доказательство сбрасывается, а не
+    /// выдаётся. Умолчание инертно (`None`): харнессы без захвата и выключенный
+    /// режим доказательства не меняют обычный ход. Вызывающий обязан сверить
+    /// остальную привязку сам; метод только отдаёт собранное адаптером.
+    fn take_late_settled_evidence(
+        &mut self,
+        _command_id: Uuid,
+        _attempt: u32,
+    ) -> Option<LateSettledEvidence> {
         None
     }
     /// Согласованный хабом нативный форк ветки. Без бита адаптер не ищет точку
