@@ -622,7 +622,19 @@ async fn resume_and_fork_do_not_inject_the_inline_guidance() {
 
     let parent = "ses_11112222333344445555666677778888";
     let forked = "ses_99990000111122223333444455556666";
-    let mut bench = Bench::new(fork_script(parent, forked, None));
+    let mut script = fork_script(parent, forked, None);
+    script.set_route(
+        "GET",
+        &format!("/api/session/{forked}"),
+        vec![Reply {
+            body: Some(json!({"data": {
+                "id": forked,
+                "permissions": PermissionMode::ReadOnly.session_rules(),
+            }})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = Bench::new(script);
     bench.spec.inline_suggestion_revision = 9;
     bench.spec.permission_mode = "read_only".into();
     bench.spec.fork = Some(ForkSpec {
