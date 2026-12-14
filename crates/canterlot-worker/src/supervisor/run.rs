@@ -5399,6 +5399,8 @@ mod tests {
         steer_accept: bool,
         steer_transmitting: bool,
         steer_undetermined: bool,
+        /// Прямой ввод вернётся адаптером как `Undetermined`: доказательство придёт позже событием.
+        transmit_undetermined: bool,
         /// Адаптер держит переданный ввод за ходом CLI: доказательство придёт позже.
         transmit_queued: bool,
         decision_undetermined: bool,
@@ -5516,6 +5518,9 @@ mod tests {
             drop(state);
             if self.state.lock().unwrap().transmit_queued {
                 return TransmitOutcome::Transmitting;
+            }
+            if self.state.lock().unwrap().transmit_undetermined {
+                return TransmitOutcome::Undetermined;
             }
             if let Some(reason) = self.state.lock().unwrap().reject_reason.clone() {
                 return TransmitOutcome::Rejected(reason);
@@ -6836,6 +6841,108 @@ mod tests {
             body,
             Body::InputAccepted(accepted) if accepted.command_id == key.0.to_string()
         )));
+    }
+
+    /// Прямой ввод (не вливание) с `Undetermined`: хаб получает неподтверждение с точной
+    /// попыткой, позднее событие адаптера записывает приём ровно один раз с той же
+    /// попыткой; чужое доказательство и повторы журнал не плодят, передача одна.
+    #[tokio::test]
+    async fn direct_prompt_undetermined_resolves_by_late_proof_once() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().transmit_undetermined = true;
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(
+            state.lock().unwrap().transmit_calls,
+            vec![first.0],
+            "one prompt only"
+        );
+        assert!(matches!(
+            supervisor.inputs[&first].state,
+            InputState::Transmitting
+        ));
+        assert!(!supervisor.inputs[&first].accepted);
+        let bodies = shipped_bodies(&mut supervisor);
+        let unconfirmed: Vec<_> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::AcceptanceUnconfirmed(fact) if fact.command_id == first.0.to_string() => {
+                    Some(fact)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(unconfirmed.len(), 1, "{bodies:?}");
+        assert_eq!(unconfirmed[0].dispatch_attempt, 1);
+        assert_eq!(unconfirmed[0].reason, "undetermined");
+        assert!(
+            bodies
+                .iter()
+                .all(|body| !matches!(body, Body::InputAccepted(_))),
+            "{bodies:?}"
+        );
+
+        // Чужое доказательство приём не доказывает.
+        supervisor
+            .on_adapter_event(AdapterEvent::InputAccepted {
+                command_id: Uuid::now_v7(),
+            })
+            .await
+            .unwrap();
+        assert!(!supervisor.inputs[&first].accepted);
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            bodies
+                .iter()
+                .all(|body| !matches!(body, Body::InputAccepted(_))),
+            "{bodies:?}"
+        );
+
+        // Позднее настоящее доказательство: ровно один факт с точной командой и попыткой.
+        supervisor
+            .on_adapter_event(AdapterEvent::InputAccepted {
+                command_id: first.0,
+            })
+            .await
+            .unwrap();
+        assert!(supervisor.inputs[&first].accepted);
+        let bodies = shipped_bodies(&mut supervisor);
+        let accepted: Vec<_> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::InputAccepted(fact) => Some(fact),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(accepted.len(), 1, "{bodies:?}");
+        assert_eq!(accepted[0].command_id, first.0.to_string());
+        assert_eq!(accepted[0].dispatch_attempt, 1);
+
+        // Повтор того же события и конец хода приём заново не записывают.
+        supervisor
+            .on_adapter_event(AdapterEvent::InputAccepted {
+                command_id: first.0,
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(run_finished(first.0, crate::adapter::RunEnd::Completed))
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::InputAccepted {
+                command_id: first.0,
+            })
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            bodies
+                .iter()
+                .all(|body| !matches!(body, Body::InputAccepted(_))),
+            "replay must not record again: {bodies:?}"
+        );
+        assert_eq!(state.lock().unwrap().transmit_calls, vec![first.0]);
     }
 
     #[tokio::test]
