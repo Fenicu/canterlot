@@ -15,7 +15,7 @@ use canterlot_proto::{
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgListener};
+use sqlx::{PgConnection, PgPool, Row, postgres::PgListener};
 use tokio::{
     sync::{broadcast, mpsc, watch},
     task::JoinSet,
@@ -954,20 +954,82 @@ async fn claim_for_send_inner(
 ) -> Result<Option<Claim>, sqlx::Error> {
     let id = row.id;
     let attempt = row.dispatch_attempt;
-    let conversation_id = row.conversation_id;
-    let kind = row.kind.clone();
-    let execution_id = row.execution_id;
     let capabilities = capabilities.map(<[String]>::to_vec);
-    let lock_queue = kind == "deliver_input" || model_work(&kind) || kind == "start_execution";
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
-            if lock_queue && let Some(conversation_id) = conversation_id {
+            // Снимок вызывающего — только подсказка, а не основание решений: строка
+            // могла замениться или поправиться после чтения в обходе выдачи. Сначала
+            // читается текущая команда, под живой очередью перечитывается под замком,
+            // и все решения ниже принимаются по второй, захваченной версии. Изменилась
+            // она между чтениями — захват откладывается до следующего обхода.
+            #[derive(PartialEq)]
+            struct Fresh {
+                kind: String,
+                conversation_id: Option<Uuid>,
+                execution_id: Option<Uuid>,
+                execution_generation: Option<i64>,
+                payload: Value,
+            }
+            async fn fresh_command(
+                conn: &mut PgConnection,
+                id: Uuid,
+                attempt: i32,
+                lock: bool,
+            ) -> Result<Option<Fresh>, sqlx::Error> {
+                let suffix = if lock { " for update" } else { "" };
+                let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "select kind,conversation_id,execution_id,execution_generation,payload \
+                       from commands where id=$1 and dispatch_attempt=$2 \
+                       and delivery_state='pending'{suffix}"
+                )))
+                .bind(id)
+                .bind(attempt)
+                .fetch_optional(&mut *conn)
+                .await?;
+                match row {
+                    Some(row) => Ok(Some(Fresh {
+                        kind: row.try_get("kind")?,
+                        conversation_id: row.try_get("conversation_id")?,
+                        execution_id: row.try_get("execution_id")?,
+                        execution_generation: row.try_get("execution_generation")?,
+                        payload: row.try_get("payload")?,
+                    })),
+                    None => Ok(None),
+                }
+            }
+            let Some(current) = fresh_command(&mut *conn, id, attempt, false).await? else {
+                return Ok(None);
+            };
+            let lock_queue = current.kind == "deliver_input"
+                || model_work(&current.kind)
+                || current.kind == "start_execution";
+            if lock_queue && let Some(cid) = current.conversation_id {
                 sqlx::query(
                     "select conversation_id from queue_state where conversation_id = $1 for update",
                 )
-                .bind(conversation_id)
+                .bind(cid)
                 .execute(&mut *conn)
                 .await?;
+            }
+            let Some(locked) = fresh_command(&mut *conn, id, attempt, true).await? else {
+                return Ok(None);
+            };
+            if locked != current {
+                return Ok(None);
+            }
+            let kind = locked.kind;
+            let conversation_id = locked.conversation_id;
+            let execution_id = locked.execution_id;
+            // Разговор в полезной нагрузке обязан совпадать со строкой команды:
+            // расхождение означает подменённую или повреждённую строку, а не повод
+            // гадать, чья она на самом деле.
+            let payload_conversation = locked
+                .payload
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .and_then(|text| Uuid::parse_str(text).ok());
+            if payload_conversation.is_some() && payload_conversation != conversation_id {
+                return Ok(None);
             }
             // Защищённая копия: ни одна старая команда не уходит воркеру и не
             // переписывается в текстовый путь. Проверка стоит раньше перепроверки
