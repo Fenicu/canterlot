@@ -345,6 +345,7 @@ fn to_proto_with_capability(
             crate::session::CAPABILITY_SESSION_TOOLS_V1,
             crate::session::CAPABILITY_SEND_NOW_V1,
             crate::session::CAPABILITY_PROMPT_SUGGESTIONS_V1,
+            crate::session::CAPABILITY_INLINE_NEXT_V1,
         ]
         .into_iter()
         .filter(|capability| has(capability))
@@ -352,6 +353,15 @@ fn to_proto_with_capability(
         .collect();
         // Старый воркер не знает записи PromptSuggested: флаг уходит только вместе с возможностью.
         start.prompt_suggestions &= has(crate::session::CAPABILITY_PROMPT_SUGGESTIONS_V1);
+        // Ревизия подсказки в основном ответе — только на соединении, которое её понимает.
+        start.inline_suggestion_revision = if has(crate::session::CAPABILITY_INLINE_NEXT_V1) {
+            row.payload
+                .get("inline_suggestion_revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         // Старый воркер поле не знает и пропустил бы его: флаг уходит только вместе с возможностью.
         start.disable_claude_auto_memory &= has(crate::memory::CAPABILITY_MEMORY_SCOPE_V1);
         // Точки разреза и исход `fork_failed` — только на соединении, объявившем
@@ -542,9 +552,10 @@ pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxErro
                     native_session_id: recipe.native_session_id,
                     cut: recipe.cut,
                 }),
-            // Флаг ставит только сборка команды для соединения: здесь способности нет,
-            // поэтому поле выключено и не попадает в байты.
+            // Флаги ставит только сборка команды для соединения: здесь способности нет,
+            // поэтому поля выключены и не попадают в байты.
             fork_at: false,
+            inline_suggestion_revision: 0,
         }),
         "cancel_input" => {
             let (target_command_id, target_dispatch_attempt) = target(&row.payload)?;
@@ -1151,6 +1162,42 @@ async fn claim_for_send_inner(
                 }
                 if locked.guarded_cmd || (execution_targeted && locked.guarded_exec) {
                     return Ok(None);
+                }
+            }
+            // Согласие на подсказку перечитывается перед самой отправкой: пока запуск ждал,
+            // владелец мог выключить его и включить снова. Новая ревизия старую не оживляет,
+            // а снятое разрешение не отменяет обычный запуск — из команды уходит только поле.
+            if kind == "start_execution"
+                && let (Some(conversation_id), Some(payload)) = (conversation_id, payload.as_ref())
+                && payload.get("inline_suggestion_revision").is_some()
+            {
+                let requested = payload
+                    .get("inline_suggestion_revision")
+                    .and_then(Value::as_i64);
+                let allowed = match requested {
+                    Some(revision) => {
+                        crate::suggestion_consent::revision_still_allowed(
+                            &mut *conn,
+                            conversation_id,
+                            revision,
+                        )
+                        .await?
+                    }
+                    None => false,
+                };
+                if !allowed {
+                    sqlx::query(
+                        "update commands set payload = payload - 'inline_suggestion_revision'
+                          where id = $1",
+                    )
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
+                    tracing::info!(
+                        kind = "inline_suggestion_withheld",
+                        command_id = %id,
+                        "consent changed before the pending start was sent"
+                    );
                 }
             }
             // Перепроверка старта с рецептом форка. Свежий захват ещё не уходил воркеру:
@@ -1887,6 +1934,29 @@ mod fork_at_tests {
             Some(command::Kind::StartExecution(start)) => start.fork_at,
             _ => panic!("not a start"),
         }
+    }
+
+    fn inline_revision(command: &Command) -> u64 {
+        match command.kind.as_ref() {
+            Some(command::Kind::StartExecution(start)) => start.inline_suggestion_revision,
+            _ => panic!("not a start"),
+        }
+    }
+
+    /// Ревизия уходит только вместе с возможностью; старый воркер не получает поле.
+    #[test]
+    fn the_inline_suggestion_revision_needs_the_negotiated_capability() {
+        let mut row = start_row("pi");
+        row.payload["inline_suggestion_revision"] = json!(7);
+        let inline = [crate::session::CAPABILITY_INLINE_NEXT_V1.to_owned()];
+        assert_eq!(
+            inline_revision(&to_proto_with_capability(&row, &inline).unwrap()),
+            7
+        );
+        assert_eq!(
+            inline_revision(&to_proto_with_capability(&row, &[]).unwrap()),
+            0
+        );
     }
 
     /// Флаг приходит из согласованной возможности именно этого харнесса.

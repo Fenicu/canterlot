@@ -45,6 +45,9 @@ pub const CAPABILITY_SEND_NOW_V1: &str = "send_now_v1";
 pub const CAPABILITY_GUARDED_INTERRUPT_V1: &str = "guarded_interrupt_v1";
 pub const CAPABILITY_OWNER_EXIT_V1: &str = "owner_exit_v1";
 pub const CAPABILITY_PROMPT_SUGGESTIONS_V1: &str = "prompt_suggestions_v1";
+/// Воркер устанавливает статическую инструкцию подсказки в основном ответе Pi, Codex
+/// и OpenCode и подтверждает фактически установленную ревизию согласия в блоке.
+pub const CAPABILITY_INLINE_NEXT_V1: &str = "inline_next_v1";
 pub const CAPABILITY_SIDE_CHAT_V1: &str = "side_chat_v1";
 /// Воркер присылает конец хода в `RunFinished`; без неё отчёт рутины собрать нельзя.
 pub const CAPABILITY_RUN_OUTCOME_V1: &str = "run_outcome_v1";

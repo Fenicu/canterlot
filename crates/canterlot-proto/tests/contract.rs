@@ -56,6 +56,10 @@ fn old_block_started_without_provenance_decodes_as_unconfirmed() {
         !decoded.main_assistant_text,
         "an old message without the field must stay unconfirmed"
     );
+    assert_eq!(
+        decoded.inline_suggestion_revision, 0,
+        "an old message carries no installed consent revision"
+    );
     // Поле уходит на провод только у подтверждённого текста.
     let confirmed = BlockStarted {
         block_id: "b".into(),
@@ -71,6 +75,31 @@ fn old_block_started_without_provenance_decodes_as_unconfirmed() {
             .unwrap()
             .main_assistant_text
     );
+}
+
+#[test]
+fn inline_suggestion_revision_roundtrips_in_both_directions() {
+    let started = StartExecution {
+        harness: "pi".into(),
+        workdir: "/srv/work".into(),
+        inline_suggestion_revision: 4,
+        ..Default::default()
+    };
+    let decoded = StartExecution::decode(started.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.inline_suggestion_revision, 4);
+    assert_eq!(StartExecution::default().inline_suggestion_revision, 0);
+
+    let block = BlockStarted {
+        block_id: "b".into(),
+        rev: 3,
+        kind: "text".into(),
+        main_assistant_text: true,
+        inline_suggestion_revision: 4,
+        ..Default::default()
+    };
+    let decoded = BlockStarted::decode(block.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.inline_suggestion_revision, 4);
+    assert!(decoded.main_assistant_text);
 }
 
 #[test]
@@ -1281,6 +1310,7 @@ fn n_minus_one_decoders_skip_new_fields() {
         summary: "Проверка".into(),
         approved_by: String::new(),
         main_assistant_text: false,
+        inline_suggestion_revision: 0,
     };
     assert_eq!(
         OldBlockStarted::decode(new.encode_to_vec().as_slice()).unwrap(),
@@ -1317,6 +1347,7 @@ fn n_minus_one_decoders_skip_new_fields() {
             cut: "cut".into(),
         }),
         fork_at: true,
+        inline_suggestion_revision: 0,
     };
     assert_eq!(
         OldStartExecution::decode(new.encode_to_vec().as_slice()).unwrap(),
@@ -1598,6 +1629,7 @@ fn start_execution_capabilities_machine_report_os_and_limits_snapshot_roundtrip(
             cut: "cut".into(),
         }),
         fork_at_v1: true,
+        inline_suggestion_revision: 7,
     });
     assert_roundtrip(ipc::CompactRequest {
         command_id: "command".into(),

@@ -10,6 +10,7 @@ use canterlot_hub::{
     executions,
     machines::{self, NewMachine},
     model::ExecutionState,
+    outbox,
     session::Availability,
     testkit::{self, TestHub, spawn_test_hub},
 };
@@ -2356,6 +2357,109 @@ async fn start_notifies_outbox_after_commit() -> Result<(), Box<dyn std::error::
         timeout(Duration::from_millis(100), listener.recv())
             .await
             .is_err()
+    );
+    Ok(())
+}
+
+/// Ожидающий запуск несёт ревизию согласия, но перед отправкой хаб перечитывает его:
+/// выключение и повторное включение дают новую ревизию, а прежняя из команды снимается.
+#[tokio::test]
+async fn a_pending_inline_revision_is_rechecked_before_send()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    sqlx::query("update conversations set harness='pi' where id=$1")
+        .bind(seed.conversation_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "insert into suggestion_consent(owner_id,harness,enabled,revision,notice_version)
+         values($1,'pi',true,1,2)",
+    )
+    .bind(seed.owner_id)
+    .execute(&pool)
+    .await?;
+    let machine_id = seed.machine_id;
+    let conversation_id = seed.conversation_id;
+    let insert = |revision: i64| {
+        let pool = pool.clone();
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state)
+                 values($1,$2,$3,'start_execution',$4,'pending')",
+            )
+            .bind(id)
+            .bind(machine_id)
+            .bind(conversation_id)
+            .bind(json!({
+                "conversation_id": conversation_id.to_string(),
+                "harness": "pi",
+                "workdir": "/tmp/w",
+                "inline_suggestion_revision": revision,
+            }))
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let stale = insert(1).await;
+    let current = insert(3).await;
+    // A→B→A: старую ревизию не оживляет повторное включение.
+    sqlx::query(
+        "update suggestion_consent set enabled=false, revision=2
+          where owner_id=$1 and harness='pi'",
+    )
+    .bind(seed.owner_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "update suggestion_consent set enabled=true, revision=3
+          where owner_id=$1 and harness='pi'",
+    )
+    .bind(seed.owner_id)
+    .execute(&pool)
+    .await?;
+    let row = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, outbox::CommandRow>(
+                "select id,machine_id,conversation_id,execution_id,execution_generation,
+                        kind,payload,dispatch_attempt
+                   from commands where id=$1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let claimed = outbox::claim_for_send(&pool, &row(stale).await)
+        .await?
+        .expect("stale start claimed");
+    assert!(
+        claimed
+            .row
+            .payload
+            .get("inline_suggestion_revision")
+            .is_none(),
+        "the old revision must be stripped from the command"
+    );
+    let sent = outbox::to_proto(&claimed.row)?;
+    match sent.kind {
+        Some(command::Kind::StartExecution(start)) => {
+            assert_eq!(start.inline_suggestion_revision, 0);
+        }
+        _ => panic!("not a start"),
+    }
+
+    let claimed = outbox::claim_for_send(&pool, &row(current).await)
+        .await?
+        .expect("current start claimed");
+    assert_eq!(
+        claimed.row.payload["inline_suggestion_revision"], 3,
+        "a current revision stays"
     );
     Ok(())
 }

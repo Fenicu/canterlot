@@ -897,3 +897,92 @@ async fn first_start_pins_the_preset_revision_current_at_launch() -> TestResult 
     assert_eq!(payload["instructions"]["text"], "текст B");
     Ok(())
 }
+
+/// Ревизия согласия попадает в запуск только действующей и не переживает выключение:
+/// включение после него даёт новую ревизию, а старую хаб в новый запуск не ставит.
+#[tokio::test]
+async fn inline_suggestion_revision_follows_current_consent() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    sqlx::query("update conversations set harness='pi' where id=$1")
+        .bind(seed.conversation_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "insert into provider_limits(provider,account) values('pi',$1) on conflict do nothing",
+    )
+    .bind(canterlot_hub::model::owner_account())
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "insert into suggestion_consent(owner_id,harness,enabled,revision,notice_version)
+         values($1,'pi',true,3,2)",
+    )
+    .bind(seed.owner_id)
+    .execute(&pool)
+    .await?;
+
+    let payload = |command_id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Value>("select payload from commands where id=$1")
+                .bind(command_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let stop = |execution_id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            executions::set_state(
+                &pool,
+                execution_id,
+                ExecutionState::Stopped,
+                Some("start_cancelled"),
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+        }
+    };
+
+    let first =
+        executions::start(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7()).await?;
+    assert_eq!(
+        payload(first.command_id).await["inline_suggestion_revision"],
+        3
+    );
+    stop(first.execution_id).await;
+
+    sqlx::query(
+        "update suggestion_consent set enabled=false, revision=4 where owner_id=$1 and harness='pi'",
+    )
+    .bind(seed.owner_id)
+    .execute(&pool)
+    .await?;
+    let second =
+        executions::start(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7()).await?;
+    assert!(
+        payload(second.command_id)
+            .await
+            .get("inline_suggestion_revision")
+            .is_none(),
+        "a disabled consent must not ride a new start"
+    );
+    stop(second.execution_id).await;
+
+    sqlx::query(
+        "update suggestion_consent set enabled=true, revision=5 where owner_id=$1 and harness='pi'",
+    )
+    .bind(seed.owner_id)
+    .execute(&pool)
+    .await?;
+    let third =
+        executions::start(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7()).await?;
+    assert_eq!(
+        payload(third.command_id).await["inline_suggestion_revision"],
+        5
+    );
+    Ok(())
+}

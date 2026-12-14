@@ -6,9 +6,9 @@
 //!
 //! Чтение и изменение идут на соединении вызывающего: изменение — короткая CAS-транзакция по
 //! ожидаемой ревизии. Выключение строку не удаляет и ревизию не сбрасывает, поэтому пара
-//! «включено + ревизия» однозначна и после выкл → вкл. Разрешений на запрос к модели здесь нет:
-//! будущий код выдачи обязан взять ту же строку под блокировку в своей транзакции и заново
-//! сверить ревизию перед расходом.
+//! «включено + ревизия» однозначна и после выкл → вкл. Отдельного запроса к модели согласие
+//! не разрешает: сборка запуска читает ревизию, а выдача ещё раз сверяет её перед отправкой;
+//! подтверждает установку только воркер, отдельным полем блока.
 
 use std::str::FromStr;
 
@@ -132,6 +132,65 @@ pub async fn read(
             }
         }),
     )
+}
+
+/// Ревизия согласия для нового запуска обычной сессии владельца: `None` у делегата,
+/// чужого харнесса, выключенного согласия и принятой не той версии предупреждения.
+///
+/// Согласие действует со следующего исполнения, поэтому ревизия читается при сборке
+/// запуска и ещё раз перед отправкой; сама по себе она не доказывает установку.
+pub async fn start_revision(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    harness: &str,
+    delegated: bool,
+) -> Result<Option<i64>, sqlx::Error> {
+    if delegated {
+        return Ok(None);
+    }
+    let Ok(harness) = harness.parse::<Harness>() else {
+        return Ok(None);
+    };
+    let consent = read(conn, owner_id, harness).await?;
+    Ok((consent.enabled
+        && consent.revision > 0
+        && consent.notice_version == Some(SUPPORTED_NOTICE_VERSION))
+    .then_some(consent.revision))
+}
+
+/// Действует ли ещё ровно это разрешение для ожидающего запуска разговора.
+///
+/// Проверяются и вид разговора, и текущая строка согласия: согласие, выключенное и снова
+/// включённое, получает новую ревизию и старую не оживляет. Защищённая копия, боковой
+/// чат, делегат и осиротевший потомок разрешения не получают.
+pub async fn revision_still_allowed(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    revision: i64,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(Uuid, String, bool, bool, bool)> = sqlx::query_as(
+        "select c.owner_id, c.harness, c.side_of is not null,
+                c.parent_conversation_id is not null or c.spawn_depth > 0,
+                exists(select 1 from guarded_copy_bindings g
+                        where g.child_conversation_id = c.id)
+           from conversations c where c.id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(conn)
+    .await?;
+    let Some((owner_id, harness, side, delegated, guarded)) = row else {
+        return Ok(false);
+    };
+    if side || delegated || guarded || revision <= 0 {
+        return Ok(false);
+    }
+    let Ok(harness) = harness.parse::<Harness>() else {
+        return Ok(false);
+    };
+    let consent = read(conn, owner_id, harness).await?;
+    Ok(consent.enabled
+        && consent.revision == revision
+        && consent.notice_version == Some(SUPPORTED_NOTICE_VERSION))
 }
 
 /// Изменение согласия под ожидаемой ревизией в транзакции вызывающего.
@@ -902,6 +961,100 @@ mod tests {
                 revision: 4,
                 notice_version: Some(SUPPORTED_NOTICE_VERSION),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_start_needs_the_exactly_current_consent_and_an_ordinary_room() {
+        let pool = crate::testkit::db().await;
+        let seed = crate::testkit::seed(&pool).await;
+        sqlx::query("update conversations set harness='pi' where id=$1")
+            .bind(seed.conversation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        put(
+            &pool,
+            seed.owner_id,
+            Harness::Pi,
+            PutConsent {
+                enabled: true,
+                expected_revision: 0,
+                notice_version: Some(SUPPORTED_NOTICE_VERSION),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            start_revision(&mut conn, seed.owner_id, "pi", false)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        // Чужой харнесс и делегат разрешения не получают даже при включённой строке.
+        assert_eq!(
+            start_revision(&mut conn, seed.owner_id, "claude_code", false)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            start_revision(&mut conn, seed.owner_id, "pi", true)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            revision_still_allowed(&mut conn, seed.conversation_id, 1)
+                .await
+                .unwrap()
+        );
+        drop(conn);
+
+        // Выключение и повторное включение: старая ревизия не оживает.
+        put(
+            &pool,
+            seed.owner_id,
+            Harness::Pi,
+            PutConsent {
+                enabled: false,
+                expected_revision: 1,
+                notice_version: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(
+            !revision_still_allowed(&mut conn, seed.conversation_id, 1)
+                .await
+                .unwrap()
+        );
+        drop(conn);
+        put(
+            &pool,
+            seed.owner_id,
+            Harness::Pi,
+            PutConsent {
+                enabled: true,
+                expected_revision: 2,
+                notice_version: Some(SUPPORTED_NOTICE_VERSION),
+            },
+        )
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(
+            !revision_still_allowed(&mut conn, seed.conversation_id, 1)
+                .await
+                .unwrap(),
+            "an old revision stays stale after re-enable"
+        );
+        assert!(
+            revision_still_allowed(&mut conn, seed.conversation_id, 3)
+                .await
+                .unwrap()
         );
     }
 

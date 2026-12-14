@@ -710,6 +710,20 @@ async fn start_in_tx_with_native_impl(
             payload["remote"] = json!(true);
         }
     }
+    // Согласие на подсказку в основном ответе действует со следующего исполнения.
+    // Боковой чат и делегат его не получают; защищённая копия и системный разговор
+    // отказываются выше. Перед отправкой хаб сверит ревизию ещё раз.
+    if fork.is_none()
+        && let Some(revision) = crate::suggestion_consent::start_revision(
+            conn,
+            owner_id,
+            &row.try_get::<String, _>("harness")?,
+            delegated,
+        )
+        .await?
+    {
+        payload["inline_suggestion_revision"] = json!(revision);
+    }
     if crate::prompt_suggestions::enabled_for_start(
         conn,
         owner_id,
