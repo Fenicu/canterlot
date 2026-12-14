@@ -104,7 +104,9 @@ impl fmt::Debug for PreTurnPrefix {
 }
 
 /// Вход захвата: точное тело, ушедшее на сервер, доверенная сессия и привязки
-/// принимающего исполнения. Ничего из этого не читается из истории задним числом.
+/// принимающего исполнения. Ничего из этого не читается из истории задним числом:
+/// исполнение, каталог и хранилище называет запускающая сторона, а процесс —
+/// живой сервер-владелец; история их подтвердить не может.
 pub struct SettledCaptureRequest<'a> {
     pub http: &'a Http,
     pub session_id: &'a str,
@@ -114,6 +116,15 @@ pub struct SettledCaptureRequest<'a> {
     pub outcome: TransmissionOutcome,
     /// Поколение принимающего исполнения.
     pub generation: u64,
+    /// Исполнение, чей ход завершается: снимок запуска, а не вывод из истории.
+    pub execution_id: Uuid,
+    /// Отпечаток рабочего каталога запуска и корня хранилища данных: пути
+    /// доказательству не нужны, замена каталога или базы обязана не сойтись.
+    pub cwd_digest: [u8; 32],
+    pub store_digest: [u8; 32],
+    /// Живой процесс сервера-владельца: PID и тики старта из `ServerProcess`.
+    pub server_pid: u32,
+    pub server_start_ticks: u64,
     pub at_transmit: LiveServer,
     pub now: LiveServer,
     pub idle_proof: OwnerIdleProof,
@@ -131,10 +142,17 @@ pub struct SettledCaptureRequest<'a> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct SettledEvidence {
     pub session_id: String,
+    pub execution_id: Uuid,
     pub command_id: Uuid,
     pub attempt: u32,
     pub generation: u64,
     pub version: Triple,
+    /// Процесс сервера-владельца, отдавший ход: статическая эпоха из захвата
+    /// будущий запуск не доказывает, поэтому PID и тики идут рядом с отпечатком.
+    pub server_pid: u32,
+    pub server_start_ticks: u64,
+    pub cwd_digest: [u8; 32],
+    pub store_digest: [u8; 32],
     pub server_epoch_digest: [u8; 32],
     pub anchor_message_id: String,
     pub user_text_digest: [u8; 32],
@@ -295,6 +313,11 @@ pub async fn capture_settled_evidence(
     // ниль-команда, попытка вне i32 и поколение вне i64 границу не образуют.
     let transmission = request.transmission;
     if transmission.command_id.is_nil()
+        || request.execution_id.is_nil()
+        || request.server_pid == 0
+        || request.server_start_ticks == 0
+        || request.cwd_digest == [0; 32]
+        || request.store_digest == [0; 32]
         || transmission.attempt == 0
         || transmission.attempt > i32::MAX as u32
         || !(1..=i64::MAX as u64).contains(&request.generation)
@@ -409,10 +432,15 @@ pub async fn capture_settled_evidence(
     let body_bytes = serde_json::to_vec(&expected).map_err(|_| CaptureError::BodyBuildFailed)?;
     let evidence = SettledEvidence {
         session_id: request.session_id.to_owned(),
+        execution_id: request.execution_id,
         command_id: transmission.command_id,
         attempt: transmission.attempt,
         generation: request.generation,
         version: CAPTURE_VERSION,
+        server_pid: request.server_pid,
+        server_start_ticks: request.server_start_ticks,
+        cwd_digest: request.cwd_digest,
+        store_digest: request.store_digest,
         server_epoch_digest: Sha256::digest(request.now.server_epoch.as_bytes()).into(),
         anchor_message_id: anchor_id,
         user_text_digest: trusted.user_text_digest,
@@ -661,6 +689,11 @@ mod tests {
             body,
             outcome: TransmissionOutcome::Accepted,
             generation: 7,
+            execution_id: Uuid::from_u128(0x5eed_0000_0000_0000_0000_0000_0000_0001),
+            cwd_digest: [7; 32],
+            store_digest: [9; 32],
+            server_pid: 4242,
+            server_start_ticks: 12345,
             at_transmit: live("epoch-1", 7),
             now: live("epoch-1", 7),
             idle_proof: idle_proof("epoch-1", 7),
@@ -714,10 +747,18 @@ mod tests {
         mock.stop();
         assert_eq!(requests.len(), 8);
         assert_eq!(evidence.session_id, SESSION);
+        assert_eq!(
+            evidence.execution_id,
+            Uuid::from_u128(0x5eed_0000_0000_0000_0000_0000_0000_0001)
+        );
         assert_eq!(evidence.command_id, anchor_cmd);
         assert_eq!(evidence.attempt, 1);
         assert_eq!(evidence.generation, 7);
         assert_eq!(evidence.version, (2, 4, 6));
+        assert_eq!(evidence.server_pid, 4242);
+        assert_eq!(evidence.server_start_ticks, 12345);
+        assert_eq!(evidence.cwd_digest, [7; 32]);
+        assert_eq!(evidence.store_digest, [9; 32]);
         assert_eq!(evidence.anchor_message_id, message_id(anchor_cmd));
         assert_eq!(evidence.before_count, 3);
         assert_eq!(evidence.before_digest, digest);
@@ -1050,6 +1091,27 @@ mod tests {
             capture_settled_evidence(&req).await.unwrap_err().code(),
             "deadline_exceeded"
         );
+        // Привязки запуска обязаны быть положительными все: ниль-исполнение,
+        // нулевой процесс и пустой отпечаток границу не образуют.
+        for spoil in [
+            |req: &mut SettledCaptureRequest<'_>| req.execution_id = Uuid::nil(),
+            |req: &mut SettledCaptureRequest<'_>| req.server_pid = 0,
+            |req: &mut SettledCaptureRequest<'_>| req.server_start_ticks = 0,
+            |req: &mut SettledCaptureRequest<'_>| req.cwd_digest = [0; 32],
+            |req: &mut SettledCaptureRequest<'_>| req.store_digest = [0; 32],
+        ] {
+            let mut req = request(
+                &http,
+                &transmission,
+                &body,
+                PreTurnPrefix::Settled { digest, count },
+            );
+            spoil(&mut req);
+            assert_eq!(
+                capture_settled_evidence(&req).await.unwrap_err().code(),
+                "invalid_identity"
+            );
+        }
 
         assert!(mock.requests().is_empty());
         mock.stop();

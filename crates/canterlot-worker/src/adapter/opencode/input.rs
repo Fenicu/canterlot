@@ -105,6 +105,20 @@ pub async fn post_with_lock_retry(
     limit: Duration,
     delays: &[Duration],
 ) -> Result<Value, HttpError> {
+    post_with_lock_retry_counted(http, path, body, limit, delays)
+        .await
+        .map(|(reply, _)| reply)
+}
+
+/// То же, но с числом фактически сделанных повторов: вызывающий, считающий составной
+/// исход недостоверным, обязан узнать о повторе, не меняя семантику отправки.
+pub async fn post_with_lock_retry_counted(
+    http: &Http,
+    path: &str,
+    body: &Value,
+    limit: Duration,
+    delays: &[Duration],
+) -> Result<(Value, usize), HttpError> {
     let mut attempt = 0;
     loop {
         match http.post(path, body, limit).await {
@@ -112,7 +126,8 @@ pub async fn post_with_lock_retry(
                 tokio::time::sleep(delays[attempt]).await;
                 attempt += 1;
             }
-            other => return other,
+            Ok(reply) => return Ok((reply, attempt)),
+            Err(error) => return Err(error),
         }
     }
 }
