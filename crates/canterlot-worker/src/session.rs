@@ -124,6 +124,10 @@ pub const CAPABILITY_SESSION_CATALOG_CODEX_V1: &str = "session_catalog_codex_v1"
 /// Pi. Объявляется только при настроенном `[pi]`; само чтение возможно лишь
 /// на живом сопровождении с согласованной возможностью IPC Pi.
 pub const CAPABILITY_SESSION_CATALOG_PI_V1: &str = "session_catalog_pi_v1";
+/// Воркер передаёт хабу разовый запрос каталога проектных навыков активного
+/// исполнения OpenCode 2.4.6. Объявляется только при настроенном `[opencode]`
+/// и согласованной возможности IPC живого сопровождения.
+pub const CAPABILITY_SESSION_CATALOG_OPENCODE_V1: &str = "session_catalog_opencode_v1";
 
 /// Воркер принимает настройку каталога моделей OpenCode из приложения и отвечает, какие
 /// провайдеры ему доступны. Объявляется и без таблицы `[opencode]`: тогда ответ на запрос
@@ -455,6 +459,9 @@ fn advertised_capabilities_with(
     }
     if release.project_skills_catalog() && config.pi.is_some() {
         capabilities.push(CAPABILITY_SESSION_CATALOG_PI_V1.to_owned());
+    }
+    if release.project_skills_catalog() && config.opencode.is_some() {
+        capabilities.push(CAPABILITY_SESSION_CATALOG_OPENCODE_V1.to_owned());
     }
     capabilities
 }
@@ -2735,8 +2742,9 @@ impl Worker {
             .capabilities
             .iter()
             .any(|cap| cap == "resource_lease_v1");
-        // Каталог навыков Codex/Pi: выпускной рубильник, настроенный харнесс и
-        // согласованная возможность; живое сопровождение докажет свою IPC-возможность.
+        // Каталог навыков Codex/Pi/OpenCode: выпускной рубильник, настроенный
+        // харнесс и согласованная возможность; живое сопровождение докажет
+        // свою IPC-возможность.
         let session_catalog_enabled = self.release.project_skills_catalog()
             && self.config.codex.is_some()
             && accepted
@@ -2749,6 +2757,12 @@ impl Worker {
                 .capabilities
                 .iter()
                 .any(|cap| cap == CAPABILITY_SESSION_CATALOG_PI_V1);
+        let session_catalog_opencode_enabled = self.release.project_skills_catalog()
+            && self.config.opencode.is_some()
+            && accepted
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_SESSION_CATALOG_OPENCODE_V1);
         // Задачи на месте включены ровно на время этого соединения: охрана выключает их
         // при любом выходе из сеанса, и факты задач больше не пишутся.
         let jobs_enabled = exec_enabled
@@ -3736,6 +3750,7 @@ impl Worker {
                             let catalog_enabled = match request.harness.as_str() {
                                 "codex" => session_catalog_enabled,
                                 "pi" => session_catalog_pi_enabled,
+                                "opencode" => session_catalog_opencode_enabled,
                                 _ => false,
                             };
                             if !catalog_enabled || !reconciled {

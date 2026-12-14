@@ -9,8 +9,9 @@ use std::{
 use canterlot_proto::{
     limits::{
         IPC_CAP_COMPACT, IPC_CAP_GOALS, IPC_CAP_GUARDED_INTERRUPT,
-        IPC_CAP_SESSION_CATALOG_CODEX_V1, IPC_CAP_SESSION_CATALOG_PI_V1, IPC_CAP_SHUTDOWN_STOP,
-        IPC_CAP_STEER, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION,
+        IPC_CAP_SESSION_CATALOG_CODEX_V1, IPC_CAP_SESSION_CATALOG_OPENCODE_V1,
+        IPC_CAP_SESSION_CATALOG_PI_V1, IPC_CAP_SHUTDOWN_STOP, IPC_CAP_STEER, IPC_MAX_MESSAGE_BYTES,
+        IPC_PROTOCOL_VERSION,
     },
     worker::{
         ipc::{
@@ -1893,6 +1894,7 @@ impl Actor {
             // только явный список `Attached` живого сопровождения.
             caps.remove(IPC_CAP_SESSION_CATALOG_CODEX_V1);
             caps.remove(IPC_CAP_SESSION_CATALOG_PI_V1);
+            caps.remove(IPC_CAP_SESSION_CATALOG_OPENCODE_V1);
             tracing::info!(
                 execution_id = %self.id,
                 kind = "supervisor_ipc_legacy",
@@ -2637,6 +2639,7 @@ impl Actor {
                 let catalog_cap = match request.harness.as_str() {
                     "codex" => Some(IPC_CAP_SESSION_CATALOG_CODEX_V1),
                     "pi" => Some(IPC_CAP_SESSION_CATALOG_PI_V1),
+                    "opencode" => Some(IPC_CAP_SESSION_CATALOG_OPENCODE_V1),
                     _ => None,
                 };
                 let live = self.link.is_some()
@@ -6302,6 +6305,113 @@ mod tests {
         assert_eq!(reply.entries[0].name, "triage");
         actor.abort();
         drop(peer);
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_catalog_opencode_capability_forwards_but_codex_kind_is_refused() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let id = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        let generation = 4;
+        catalog_execution(&manager.shared, id, conversation, generation);
+        let (mut peer, actor) = spawn_catalog_actor_caps(
+            manager.shared.clone(),
+            id,
+            generation,
+            &[IPC_CAP_SESSION_CATALOG_OPENCODE_V1],
+        );
+        let mut request = catalog_request(id, conversation, generation);
+        request.harness = "opencode".into();
+        let binding = catalog_binding(&manager, &request);
+        let call = tokio::spawn({
+            let request = request.clone();
+            async move {
+                manager
+                    .request_session_catalog(
+                        request,
+                        binding,
+                        crate::exec::session_catalog_deadline(Duration::from_secs(5)),
+                    )
+                    .await
+            }
+        });
+        let down::Msg::RequestSessionCatalog(sent) = read_catalog_down(&mut peer).await else {
+            panic!("opencode catalog request is not forwarded");
+        };
+        assert_eq!(sent, request);
+        write_catalog_up(
+            &mut peer,
+            up::Msg::SessionCatalog(catalog_reply(&request, vec![catalog_entry("review")])),
+        )
+        .await;
+        let opencode_entry = canterlot_proto::worker::v1::SessionCatalogEntry {
+            selection_id: Uuid::now_v7().to_string(),
+            kind: canterlot_proto::worker::v1::SessionCatalogEntryKind::OpenCodeProjectSkill as i32,
+            name: "deploy".into(),
+        };
+        write_catalog_up(
+            &mut peer,
+            up::Msg::SessionCatalog(catalog_reply(&request, vec![opencode_entry])),
+        )
+        .await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("session catalog reply deadline")
+            .expect("session catalog task");
+        assert_eq!(
+            reply.status,
+            canterlot_proto::worker::v1::SessionCatalogStatus::Ready as i32
+        );
+        assert_eq!(reply.entries.len(), 1);
+        assert_eq!(reply.entries[0].name, "deploy");
+        actor.abort();
+        drop(peer);
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_catalog_opencode_never_reaches_non_opencode_supervisor() {
+        let (_root, thread, manager, _relay) = catalog_environment().await;
+        let id = Uuid::now_v7();
+        let conversation = Uuid::now_v7();
+        let generation = 3;
+        catalog_execution(&manager.shared, id, conversation, generation);
+        let (mut peer, actor) = spawn_catalog_actor_caps(
+            manager.shared.clone(),
+            id,
+            generation,
+            &[
+                IPC_CAP_SESSION_CATALOG_CODEX_V1,
+                IPC_CAP_SESSION_CATALOG_PI_V1,
+            ],
+        );
+        let mut request = catalog_request(id, conversation, generation);
+        request.harness = "opencode".into();
+        let binding = catalog_binding(&manager, &request);
+        let reply = manager
+            .request_session_catalog(
+                request,
+                binding,
+                crate::exec::session_catalog_deadline(Duration::from_secs(1)),
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            canterlot_proto::worker::v1::SessionCatalogStatus::Unavailable as i32
+        );
+        let silence = tokio::time::timeout(
+            Duration::from_millis(50),
+            read_message::<ControlToSupervisor, _>(&mut peer),
+        )
+        .await;
+        assert!(
+            silence.is_err(),
+            "opencode frame must not reach old supervisor"
+        );
+        actor.abort();
+        drop(peer);
+        manager.shutdown().await;
         thread.close().await.unwrap();
     }
 

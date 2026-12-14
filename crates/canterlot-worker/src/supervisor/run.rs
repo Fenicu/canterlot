@@ -10,8 +10,8 @@ use canterlot_proto::{
     goals::{GoalAction, GoalState},
     limits::{
         BLOCK_FINAL_INLINE_MAX_BYTES, IPC_CAP_SESSION_CATALOG_CODEX_V1,
-        IPC_CAP_SESSION_CATALOG_PI_V1, IPC_PROTOCOL_VERSION, MAX_SESSION_CATALOG_ENTRIES,
-        MAX_SESSION_CATALOG_REPLY_BYTES, valid_session_catalog_name,
+        IPC_CAP_SESSION_CATALOG_OPENCODE_V1, IPC_CAP_SESSION_CATALOG_PI_V1, IPC_PROTOCOL_VERSION,
+        MAX_SESSION_CATALOG_ENTRIES, MAX_SESSION_CATALOG_REPLY_BYTES, valid_session_catalog_name,
     },
     release::ReleaseGates,
     requests::DecisionPayload,
@@ -399,7 +399,8 @@ fn attached_ipc_capabilities(release: ReleaseGates) -> Vec<String> {
         .filter(|capability| {
             release.project_skills_catalog()
                 || (**capability != IPC_CAP_SESSION_CATALOG_CODEX_V1
-                    && **capability != IPC_CAP_SESSION_CATALOG_PI_V1)
+                    && **capability != IPC_CAP_SESSION_CATALOG_PI_V1
+                    && **capability != IPC_CAP_SESSION_CATALOG_OPENCODE_V1)
         })
         .map(|capability| (*capability).to_owned())
         .collect()
@@ -442,6 +443,7 @@ fn valid_session_catalog_reply(reply: &SessionCatalogReply, harness: &str) -> bo
     let expected_kind = match harness {
         "codex" => SessionCatalogEntryKind::CodexProjectSkill as i32,
         "pi" => SessionCatalogEntryKind::PiProjectSkill as i32,
+        "opencode" => SessionCatalogEntryKind::OpenCodeProjectSkill as i32,
         _ => return false,
     };
     if reply.status == SessionCatalogStatus::Ready as i32 {
@@ -1576,11 +1578,11 @@ impl Supervisor {
 
     /// Привязка запроса к доверенной спеке: канонические непустые UUID,
     /// живой разговор, исполнение, поколение и харнесс этого сопровождения
-    /// (Codex или Pi — чужой харнесс не принимается). Всё остальное
+    /// (Codex, Pi или OpenCode — чужой харнесс не принимается). Всё остальное
     /// негодно уже формой: у допустимого запроса все поля фиксированного вида.
     fn session_catalog_binding_ok(&self, request: &RequestSessionCatalog) -> bool {
         use crate::adapter::codex::catalog::canonical_uuid;
-        (request.harness == "codex" || request.harness == "pi")
+        matches!(request.harness.as_str(), "codex" | "pi" | "opencode")
             && request.harness == self.harness
             && canonical_uuid(&request.request_id)
             && canonical_uuid(&request.conversation_id)
@@ -1601,7 +1603,7 @@ impl Supervisor {
     /// а здесь доказывается только своё исполнение и живой процесс.
     fn session_catalog_gate(&self) -> Result<(), SessionCatalogStatus> {
         use SessionCatalogStatus::{Busy, Unavailable};
-        if !matches!(self.harness.as_str(), "codex" | "pi")
+        if !matches!(self.harness.as_str(), "codex" | "pi" | "opencode")
             || self.started.is_none()
             || self.adapter.is_none()
             || self.adapter_exited
@@ -5995,14 +5997,16 @@ mod tests {
             !released
                 .iter()
                 .any(|capability| capability == IPC_CAP_SESSION_CATALOG_CODEX_V1
-                    || capability == IPC_CAP_SESSION_CATALOG_PI_V1)
+                    || capability == IPC_CAP_SESSION_CATALOG_PI_V1
+                    || capability == IPC_CAP_SESSION_CATALOG_OPENCODE_V1)
         );
         let tests = attached_ipc_capabilities(ReleaseGates::tests_with_project_skills_catalog());
         assert!(
             tests
                 .iter()
                 .any(|capability| capability == IPC_CAP_SESSION_CATALOG_CODEX_V1
-                    || capability == IPC_CAP_SESSION_CATALOG_PI_V1),
+                    || capability == IPC_CAP_SESSION_CATALOG_PI_V1
+                    || capability == IPC_CAP_SESSION_CATALOG_OPENCODE_V1),
             "the test seam must keep the positive protocol path available"
         );
     }
@@ -6096,6 +6100,81 @@ mod tests {
                 .iter()
                 .all(|entry| entry.kind == SessionCatalogEntryKind::PiProjectSkill as i32)
         );
+        assert_eq!(state.lock().unwrap().catalog_calls, vec![request]);
+    }
+
+    fn catalog_ready_reply_opencode(
+        request: &RequestSessionCatalog,
+        names: &[&str],
+    ) -> SessionCatalogReply {
+        let mut reply = catalog_ready_reply(request, names);
+        for entry in &mut reply.entries {
+            entry.kind = SessionCatalogEntryKind::OpenCodeProjectSkill as i32;
+        }
+        reply
+    }
+
+    #[test]
+    fn released_supervisor_also_hides_the_opencode_catalog_capability() {
+        let released = attached_ipc_capabilities(ReleaseGates::RELEASE);
+        assert!(
+            !released
+                .iter()
+                .any(|capability| capability == IPC_CAP_SESSION_CATALOG_OPENCODE_V1)
+        );
+        let tests = attached_ipc_capabilities(ReleaseGates::tests_with_project_skills_catalog());
+        assert!(
+            tests
+                .iter()
+                .any(|capability| capability == IPC_CAP_SESSION_CATALOG_OPENCODE_V1)
+        );
+    }
+
+    #[tokio::test]
+    async fn session_catalog_opencode_ready_reply_passes_with_opencode_kind() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        supervisor.harness = "opencode".into();
+        let mut request = catalog_request(&supervisor);
+        request.harness = "opencode".into();
+        state
+            .lock()
+            .unwrap()
+            .catalog_ready
+            .push_back(catalog_ready_reply_opencode(&request, &["review"]));
+
+        send_catalog(&mut supervisor, request.clone()).await;
+
+        let reply = catalog_reply(&mut rx);
+        assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
+        assert_eq!(reply.request.as_ref(), Some(&request));
+        assert_eq!(reply.entries.len(), 1);
+        assert_eq!(
+            reply.entries[0].kind,
+            SessionCatalogEntryKind::OpenCodeProjectSkill as i32
+        );
+        assert_eq!(state.lock().unwrap().catalog_calls, vec![request]);
+    }
+
+    #[tokio::test]
+    async fn session_catalog_opencode_harness_rejects_other_kind_and_foreign_harness() {
+        let (_dir, mut supervisor, state, mut rx) = catalog_supervisor();
+        supervisor.harness = "opencode".into();
+        let foreign = catalog_request(&supervisor);
+        send_catalog(&mut supervisor, foreign.clone()).await;
+        let reply = catalog_reply(&mut rx);
+        assert_catalog_refusal(&reply, &foreign, SessionCatalogStatus::Unavailable);
+        assert!(state.lock().unwrap().catalog_calls.is_empty());
+
+        let mut request = catalog_request(&supervisor);
+        request.harness = "opencode".into();
+        state
+            .lock()
+            .unwrap()
+            .catalog_ready
+            .push_back(catalog_ready_reply(&request, &["review"]));
+        send_catalog(&mut supervisor, request.clone()).await;
+        let reply = catalog_reply(&mut rx);
+        assert_catalog_refusal(&reply, &request, SessionCatalogStatus::Unavailable);
         assert_eq!(state.lock().unwrap().catalog_calls, vec![request]);
     }
 

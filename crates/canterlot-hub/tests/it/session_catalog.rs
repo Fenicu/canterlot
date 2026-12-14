@@ -10,7 +10,10 @@ use canterlot_hub::{
     executions,
     http::{self, AppState},
     model::ExecutionState,
-    session::{CAPABILITY_SESSION_CATALOG_CODEX_V1, CAPABILITY_SESSION_CATALOG_PI_V1, Registry},
+    session::{
+        CAPABILITY_SESSION_CATALOG_CODEX_V1, CAPABILITY_SESSION_CATALOG_OPENCODE_V1,
+        CAPABILITY_SESSION_CATALOG_PI_V1, Registry,
+    },
     testkit::{self, TestClient},
 };
 use canterlot_proto::worker::v1::{
@@ -35,6 +38,8 @@ enum Mode {
     Gated(Arc<Notify>, Vec<String>),
     /// Отвечает готовностью с битым именем: хаб ответ не пропускает.
     Malformed,
+    /// Отвечает строкой чужого вида: хаб ответ не пропускает.
+    WrongKind,
 }
 
 struct Fixture {
@@ -55,6 +60,7 @@ fn entry(name: &str, harness: &str) -> SessionCatalogEntry {
         selection_id: Uuid::now_v7().to_string(),
         kind: match harness {
             "pi" => SessionCatalogEntryKind::PiProjectSkill as i32,
+            "opencode" => SessionCatalogEntryKind::OpenCodeProjectSkill as i32,
             _ => SessionCatalogEntryKind::CodexProjectSkill as i32,
         },
         name: name.to_owned(),
@@ -74,6 +80,14 @@ fn reply(request: RequestSessionCatalog, mode: &Mode) -> Option<SessionCatalogRe
         Mode::Malformed => (
             SessionCatalogStatus::Ready as i32,
             vec![entry("a/b", &harness)],
+        ),
+        Mode::WrongKind => (
+            SessionCatalogStatus::Ready as i32,
+            vec![SessionCatalogEntry {
+                selection_id: Uuid::now_v7().to_string(),
+                kind: SessionCatalogEntryKind::CodexProjectSkill as i32,
+                name: "review".to_owned(),
+            }],
         ),
         Mode::Busy => (SessionCatalogStatus::Busy as i32, Vec::new()),
         Mode::Unavailable => (SessionCatalogStatus::Unavailable as i32, Vec::new()),
@@ -714,5 +728,100 @@ async fn pi_ready_names_need_the_pi_capability() {
     let denied = fx.get().await;
     assert_eq!(denied["status"], "unavailable");
     assert_eq!(denied["skills"], json!([]));
+    assert_eq!(fx.request_count(), 0);
+}
+
+#[tokio::test]
+async fn opencode_ready_names_need_the_opencode_capability_and_release_seam() {
+    let pool = testkit::db().await;
+    let fx = Fixture::new_named(
+        pool.clone(),
+        "opencode",
+        &[CAPABILITY_SESSION_CATALOG_OPENCODE_V1.to_owned()],
+    )
+    .await;
+    let ready = fx.get().await;
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["skills"], json!([{"name": "Проверка"}]));
+    assert_eq!(fx.request_count(), 1);
+
+    let fx = Fixture::new_named(
+        pool.clone(),
+        "opencode",
+        &[CAPABILITY_SESSION_CATALOG_PI_V1.to_owned()],
+    )
+    .await;
+    let denied = fx.get().await;
+    assert_eq!(denied["status"], "unavailable");
+    assert_eq!(denied["skills"], json!([]));
+    assert_eq!(fx.request_count(), 0);
+
+    let fx = Fixture::new_named(
+        pool.clone(),
+        "opencode",
+        &[CAPABILITY_SESSION_CATALOG_OPENCODE_V1.to_owned()],
+    )
+    .await;
+    fx.set_mode(Mode::WrongKind);
+    let wrong_kind = fx.get().await;
+    assert_eq!(wrong_kind["status"], "unavailable");
+    assert_eq!(wrong_kind["skills"], json!([]));
+
+    let fx = Fixture::build(
+        pool.clone(),
+        "opencode",
+        &[CAPABILITY_SESSION_CATALOG_OPENCODE_V1.to_owned()],
+        false,
+    )
+    .await;
+    let released = fx.get().await;
+    assert_eq!(released["status"], "unavailable");
+    assert_eq!(released["skills"], json!([]));
+    assert_eq!(fx.request_count(), 0);
+}
+
+#[tokio::test]
+async fn opencode_ineligible_chats_never_reach_the_worker() {
+    let pool = testkit::db().await;
+    let fx = Fixture::new_named(
+        pool.clone(),
+        "opencode",
+        &[CAPABILITY_SESSION_CATALOG_OPENCODE_V1.to_owned()],
+    )
+    .await;
+    for (label, spawn_depth, permission_mode, side) in [
+        ("spawn_depth", 1, "owner", false),
+        ("read_only", 0, "read_only", false),
+        ("side", 0, "owner", true),
+    ] {
+        let (machine, conversation, _) =
+            seed(&pool, fx.owner, "opencode", spawn_depth, permission_mode).await;
+        if side {
+            sqlx::query("update conversations set side_of=id where id=$1")
+                .bind(conversation)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let _lease = fx.registry.connect_for_tests(
+            machine,
+            &[CAPABILITY_SESSION_CATALOG_OPENCODE_V1.to_owned()],
+        );
+        let response = fx
+            .client
+            .send(
+                Method::GET,
+                &format!("/api/v1/conversations/{conversation}/session-catalog"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(response.status.as_u16(), 200, "{label}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.body).unwrap()["status"],
+            "unavailable",
+            "{label}"
+        );
+    }
     assert_eq!(fx.request_count(), 0);
 }
