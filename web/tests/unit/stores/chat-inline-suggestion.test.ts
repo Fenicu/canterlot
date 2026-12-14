@@ -246,6 +246,67 @@ describe('подсказка в основном ответе', () => {
     expect(inlineSuggestion).toHaveBeenCalled();
   });
 
+  it('не теряет завершение хода, задержанное страницей истории, и даёт ход следующему', async () => {
+    const BLOCK2 = '00000000-0000-4000-8000-000000000102';
+    const INPUT2 = '00000000-0000-4000-8000-000000000402';
+    const CMD2 = '00000000-0000-4000-8000-000000000302';
+    const TEXT2 = 'Второй ответ.\n\n⟦next: Вторая фраза.⟧';
+    const SOURCE2 = { ...SOURCE, block_id: BLOCK2, input_id: INPUT2, input_command_id: CMD2 };
+    let releaseHistory: (value: { items: never[] }) => void = () => undefined;
+    const history = vi.fn(
+      () =>
+        new Promise<{ items: never[] }>((resolve) => {
+          releaseHistory = resolve;
+        }),
+    );
+    const view2 = (insert2: InlineSuggestionView['insert']): InlineSuggestionView => {
+      const marker = terminalMarker(TEXT2)!;
+      return {
+        block_id: BLOCK2,
+        revision: 1,
+        suggestion: { text: marker.text, start: marker.start, end: marker.end, source: { ...SOURCE2 } },
+        insert: insert2,
+      };
+    };
+    const inlineSuggestion = vi.fn(async (_conv: string, query: { block_id: string }) =>
+      query.block_id === BLOCK2
+        ? view2({ binding: 'b'.repeat(64), empty_revision: 0, source: { ...SOURCE2 } })
+        : view(insert()),
+    );
+    const chat = chatOf({ inlineSuggestion, history });
+    chat.markInlineVisible(true);
+    snapshot(chat, { detail: detail('idle'), queue: snapshotQueue });
+
+    // Пока страница истории в пути, события ленты ждут её, а run_finished раньше применялся сразу.
+    const loading = chat.reloadTail();
+    apply(
+      chat,
+      ev('input_queued', { input_id: INPUT, input_seq: '10', idempotency_key: 'k-held', state: 'queued', content: [{ type: 'text', text: 'Вопрос' }] }, '10'),
+      ev('input_state_changed', { input_id: INPUT, state: 'accepted' }, '11'),
+      startBlock('12'),
+      finalBlock(TEXT, '13'),
+      runFinished('14'),
+      idle('15'),
+    );
+    releaseHistory({ items: [] });
+    await loading;
+    await vi.waitFor(() => expect(chat.inlineLive).not.toBeNull());
+    expect(chat.inlineLive?.text).toBe('Проверить 日本語 и 🚀.');
+
+    // Следующий ход: очередь снимает первое предложение, его завершение не воскресает.
+    apply(
+      chat,
+      ev('input_queued', { input_id: INPUT2, input_seq: '20', idempotency_key: 'k-second', state: 'queued', content: [{ type: 'text', text: 'Ещё вопрос' }] }, '20'),
+      ev('input_state_changed', { input_id: INPUT2, state: 'accepted' }, '21'),
+      ev('block_started', { block_id: BLOCK2, rev: 0, kind: 'text', input_command_id: CMD2, parent_block_id: null, agent: 'main', model: 'm1', tool_name: null, summary: null, approved_by: null, main_assistant_text: true }, '22', EXEC),
+      ev('block_final', { block_id: BLOCK2, rev: 1, text: TEXT2, checksum: 'y' }, '23', EXEC),
+      ev('run_finished', { input_id: INPUT2, input_command_id: CMD2 }, '24', EXEC),
+      idle('25'),
+    );
+    await vi.waitFor(() => expect(chat.inlineLive?.blockId).toBe(BLOCK2));
+    expect(chat.inlineLive?.text).toBe('Вторая фраза.');
+  });
+
   it('не кеширует пустой ответ, пока фаза ещё генерирует, и спрашивает на готовности', async () => {
     let calls = 0;
     const inlineSuggestion = vi.fn(async () => {

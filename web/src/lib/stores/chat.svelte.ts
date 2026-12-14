@@ -413,6 +413,7 @@ const SHAPING: ReadonlySet<string> = new Set([
   "block_media_attached",
   "compaction_started",
   "compaction_finished",
+  "run_finished",
   "session_model_changed",
   "session_branched",
   "session_rewound",
@@ -2456,8 +2457,12 @@ export class ChatStore {
     const payload = event.payload;
     this.#revokeLive();
     this.#armed = false;
-    this.#runFacts = null;
-    this.#liveCheckKey = null;
+    // Задержанный input_queued идёт раньше своего же RunFinished в порядке scope_seq:
+    // факты уже записанного конца этого ввода не стираются, чужого хода — стираются.
+    if (this.#runFacts?.inputId !== payload.input_id) {
+      this.#runFacts = null;
+      this.#liveCheckKey = null;
+    }
     const existing =
       this.inputs.get(payload.idempotency_key) ??
       freshInput(payload.idempotency_key, "", this.deps.clock.now());
