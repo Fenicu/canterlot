@@ -130,8 +130,10 @@ pub(crate) fn non_empty(value: &str) -> Option<&str> {
 /// Подтверждённая ревизия согласия, с которой главный ответ действительно получил
 /// инструкцию подсказки. Проверяются все привязки сразу: положительное поле блока,
 /// принятый обычный ввод владельца, его команда и запуск того же исполнения и поколения
-/// с ровно той же ревизией. Любое расхождение или позднее принятие даёт `None`:
-/// ответ остаётся обычным текстом, а чат не отклоняется.
+/// с ровно той же ревизией. Попытка запуска доказательством не служит: настоящий
+/// `start_execution` хаб ставит с нулём и выдача его не увеличивает, в отличие от
+/// `deliver_input`, чья положительная попытка обязательна. Любое расхождение или
+/// позднее принятие даёт `None`: ответ остаётся обычным текстом, а чат не отклоняется.
 async fn confirmed_inline_revision(
     conn: &mut PgConnection,
     run: &ExecutionRef,
@@ -166,7 +168,6 @@ async fn confirmed_inline_revision(
                   and start.conversation_id = delivered.conversation_id
                   and start.kind = 'start_execution'
                   and start.execution_generation = e.generation
-                  and start.dispatch_attempt > 0
                   and jsonb_typeof(start.payload->'inline_suggestion_revision') = 'number'
                 order by start.created_at desc
                 limit 1

@@ -254,7 +254,11 @@ struct SourceRow {
     steered: bool,
 }
 
-const SOURCE_SQL: &str = r#"
+fn source_sql() -> String {
+    // Метка главного агента одна на весь хаб: свой литерал здесь уже пропускал
+    // настоящие сессии с `orchestrator`.
+    format!(
+        r#"
 select b.block_id, b.rev as block_revision, b.created_seq, b.content, b.checksum, b.state, b.kind,
        b.revision_gap, b.main_assistant_text, b.parent_block_id, b.agent,
        b.inline_suggestion_revision, b.input_command_id, b.execution_id,
@@ -284,7 +288,7 @@ select b.block_id, b.rev as block_revision, b.created_seq, b.content, b.checksum
            and b2.input_command_id = b.input_command_id
            and b2.kind = 'text' and b2.state = 'final'
            and b2.parent_block_id is null
-           and b2.main_assistant_text and b2.agent = 'main'
+           and b2.main_assistant_text and {main_filter}
          order by b2.created_seq desc, b2.block_id desc limit 1) as last_eligible_block,
        q.run_slot, q.pause_reasons, q.hold_reasons, q.closed as queue_closed,
        exists(select 1 from requests rq
@@ -316,7 +320,10 @@ select b.block_id, b.rev as block_revision, b.created_seq, b.content, b.checksum
      order by cmd.created_at desc limit 1
   ) launch on true
  where b.block_id = $1 and b.conversation_id = $2 and c.owner_id = $3
-"#;
+"#,
+        main_filter = crate::agents::main_agent_filter("b2.agent")
+    )
+}
 
 async fn load_source(
     conn: &mut PgConnection,
@@ -324,7 +331,7 @@ async fn load_source(
     conversation_id: Uuid,
     block_id: Uuid,
 ) -> Result<Option<SourceRow>, sqlx::Error> {
-    sqlx::query_as(SOURCE_SQL)
+    sqlx::query_as(&source_sql())
         .bind(block_id)
         .bind(conversation_id)
         .bind(owner_id)
@@ -372,7 +379,7 @@ fn historical_marker(source: &SourceRow) -> Option<Marker> {
         || source.state != "final"
         || !source.main_assistant_text
         || source.parent_block_id.is_some()
-        || source.agent != "main"
+        || !crate::agents::is_main_agent(&source.agent)
         || source.revision_gap
         || source.retired_reason.is_some()
         || source.rewound

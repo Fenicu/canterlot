@@ -178,10 +178,10 @@ async fn history_provenance(pool: &PgPool, run: &Run, ids: &[Uuid]) -> Vec<bool>
 }
 
 async fn set_start_revision(pool: &PgPool, run: &Run, revision: i64) {
+    // Попытку старта не трогаем: настоящий запуск остаётся с нулём до выдачи и после.
     let updated = sqlx::query(
         "update commands
-            set payload = payload || jsonb_build_object('inline_suggestion_revision', $2::bigint),
-                dispatch_attempt = 1
+            set payload = payload || jsonb_build_object('inline_suggestion_revision', $2::bigint)
           where execution_id = $1 and kind = 'start_execution'",
     )
     .bind(run.execution.execution_id)
@@ -304,6 +304,8 @@ async fn confirmed_inline_revision_is_stored_only_with_all_bindings(pool: PgPool
         Uuid::now_v7(), // service note
         Uuid::now_v7(), // acceptance unknown
         Uuid::now_v7(), // reasoning, not a main text
+        Uuid::now_v7(), // good with the orchestrator label of Pi/OpenCode
+        Uuid::now_v7(), // child agent, never main
     ];
     run.send(vec![
         start_inline_text(ids[0], good, 4),
@@ -331,10 +333,36 @@ async fn confirmed_inline_revision_is_stored_only_with_all_bindings(pool: PgPool
             inline_suggestion_revision: 4,
             ..Default::default()
         }),
+        Body::BlockStarted(BlockStarted {
+            block_id: ids[8].to_string(),
+            rev: 0,
+            kind: "text".into(),
+            input_command_id: good.to_string(),
+            agent: "orchestrator".into(),
+            model: "demo".into(),
+            main_assistant_text: true,
+            inline_suggestion_revision: 4,
+            ..Default::default()
+        }),
+        Body::BlockStarted(BlockStarted {
+            block_id: ids[9].to_string(),
+            rev: 0,
+            kind: "text".into(),
+            input_command_id: good.to_string(),
+            agent: "general".into(),
+            model: "demo".into(),
+            main_assistant_text: true,
+            inline_suggestion_revision: 4,
+            ..Default::default()
+        }),
     ])
     .await;
     assert_eq!(stored_inline(&pool, ids[0]).await, Some(4));
-    for id in &ids[1..] {
+    assert_eq!(stored_inline(&pool, ids[8]).await, Some(4));
+    for (index, id) in ids.iter().enumerate().skip(1) {
+        if index == 8 {
+            continue;
+        }
         assert_eq!(
             stored_inline(&pool, *id).await,
             None,

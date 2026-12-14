@@ -160,14 +160,7 @@ async fn complete_owner_turn_ordered(
     let started = executions::start(pool, owner_id, conversation_id, Uuid::now_v7())
         .await
         .expect("start execution");
-    sqlx::query(
-        "update commands set dispatch_attempt=1
-          where execution_id=$1 and kind='start_execution'",
-    )
-    .bind(started.execution_id)
-    .execute(pool)
-    .await
-    .expect("mark start command dispatched");
+    // Настоящий старт остаётся с попыткой 0: выдача его не увеличивает, в отличие от deliver_input.
     for state in [ExecutionState::Starting, ExecutionState::Running] {
         executions::set_state(pool, started.execution_id, state, None, Uuid::now_v7())
             .await
@@ -242,7 +235,8 @@ async fn complete_owner_turn_ordered(
         rev: 0,
         kind: "text".into(),
         input_command_id: command_id.to_string(),
-        agent: "main".into(),
+        // Главный поток Pi, OpenCode и Codex помечается `orchestrator`.
+        agent: "orchestrator".into(),
         model: "demo".into(),
         main_assistant_text: true,
         inline_suggestion_revision: consent_revision as u64,

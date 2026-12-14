@@ -1267,10 +1267,10 @@ mod direct_owner_input_tests {
             crate::executions::start(pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
                 .await
                 .unwrap();
+        // Попытку настоящего старта не повышаем: она остаётся нулём и после выдачи.
         sqlx::query(
             "update commands
-                set payload = payload || jsonb_build_object('inline_suggestion_revision', 4::bigint),
-                    dispatch_attempt = 1
+                set payload = payload || jsonb_build_object('inline_suggestion_revision', 4::bigint)
               where execution_id = $1 and kind = 'start_execution'",
         )
         .bind(started.execution_id)
