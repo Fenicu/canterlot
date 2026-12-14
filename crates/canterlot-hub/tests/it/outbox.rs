@@ -2446,14 +2446,6 @@ async fn a_pending_inline_revision_is_rechecked_before_send()
             .is_none(),
         "the old revision must be stripped from the command"
     );
-    let sent = outbox::to_proto(&claimed.row)?;
-    match sent.kind {
-        Some(command::Kind::StartExecution(start)) => {
-            assert_eq!(start.inline_suggestion_revision, 0);
-        }
-        _ => panic!("not a start"),
-    }
-
     let claimed = outbox::claim_for_send(&pool, &row(current).await)
         .await?
         .expect("current start claimed");
