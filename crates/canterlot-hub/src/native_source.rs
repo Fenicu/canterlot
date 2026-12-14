@@ -21,6 +21,8 @@ use serde_json::Value;
 use sqlx::{PgConnection, Row, types::Json};
 use uuid::Uuid;
 
+use crate::model::RunSlot;
+
 /// Доказательства, которых у базы нет и которые обязана предъявить поздняя выдача.
 /// Выбор источника их не заменяет и не имитирует.
 pub const GRANT_EVIDENCE_REQUIRED: &[&str] = &[
@@ -244,25 +246,39 @@ pub enum NativeSourceError {
 
 /// Обычный ход без преобразований: ровно один непустой текстовый блок, а переданное в
 /// команде содержание совпадает с хранимым вводом и не несёт вложений, настроек, отката,
-/// заметок префикса или чужих указаний. Выражение — только по алиасам `i` и `c`.
-const PLAIN_TURN: &str = "jsonb_typeof(i.content)='array' and jsonb_array_length(i.content)=1 \
-    and coalesce(i.content->0->>'type','')='text' \
-    and btrim(coalesce(i.content->0->>'text',''))<>'' \
-    and coalesce(c.payload->'content','null'::jsonb)=i.content \
+/// заметок префикса или чужих указаний. Выражение — только по алиасам `i` и `c`;
+/// `coalesce` с `false` не даёт SQL UNKNOWN от пропущенного ключа стать «не плохим».
+const PLAIN_TURN: &str = "coalesce(( \
+    coalesce(jsonb_typeof(c.payload),'')='object' \
+    and jsonb_typeof(i.content)='array' \
+    and (case when jsonb_typeof(i.content)='array' \
+              then jsonb_array_length(i.content) else -1 end)=1 \
+    and jsonb_typeof(i.content->0)='object' \
+    and jsonb_typeof(i.content->0->'type')='string' \
+    and i.content->0->>'type'='text' \
+    and jsonb_typeof(i.content->0->'text')='string' \
+    and btrim(i.content->0->>'text')<>'' \
+    and jsonb_typeof(c.payload->'content')='array' \
+    and c.payload->'content'=i.content \
+    and jsonb_typeof(c.payload->'input_id')='string' \
     and c.payload->>'input_id'=i.id::text \
+    and jsonb_typeof(c.payload->'conversation_id')='string' \
     and c.payload->>'conversation_id'=i.conversation_id::text \
-    and (case when jsonb_typeof(coalesce(c.payload->'attachment_ids','[]'::jsonb))='array' \
-              then jsonb_array_length(coalesce(c.payload->'attachment_ids','[]'::jsonb)) \
-              else 1 end)=0 \
-    and (case when jsonb_typeof(coalesce(c.payload->'merge_branches','[]'::jsonb))='array' \
-              then jsonb_array_length(coalesce(c.payload->'merge_branches','[]'::jsonb)) \
-              else 1 end)=0 \
-    and (c.payload->'settings' is null or c.payload->'settings'='{}'::jsonb) \
+    and (case when not (c.payload ? 'attachment_ids') then true \
+              when jsonb_typeof(c.payload->'attachment_ids')='array' \
+              then jsonb_array_length(c.payload->'attachment_ids')=0 \
+              else false end) \
+    and (case when not (c.payload ? 'merge_branches') then true \
+              when jsonb_typeof(c.payload->'merge_branches')='array' \
+              then jsonb_array_length(c.payload->'merge_branches')=0 \
+              else false end) \
+    and (not (c.payload ? 'settings') or c.payload->'settings'='{}'::jsonb) \
     and not (c.payload ? 'rewind_id') and not (c.payload ? 'rewind_preface') \
     and not (c.payload ? 'rewind_excerpt') and not (c.payload ? 'side_preface') \
     and not (c.payload ? 'fork_recipe') \
     and not (c.payload ? 'expected_running_command_id') \
-    and not (c.payload ? 'expected_turn_id')";
+    and not (c.payload ? 'expected_turn_id') \
+), false)";
 
 const VISIBLE_INPUT: &str = "i.conversation_id=$1 and i.feed_seq is not null \
     and i.state not in ('cancelled','rejected') \
@@ -292,7 +308,8 @@ async fn settled_boundary(
 ) -> Result<BoundaryTurn, NativeSourceError> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "select i.id input_id,i.command_id,i.state,i.origin is not null has_origin,
-                i.service_note,i.owner_authored,i.retry_of is not null has_retry,
+                i.service_note,i.owner_authored,i.direct_owner_input,
+                i.retry_of is not null has_retry,
                 i.input_seq,i.feed_seq,
                 c.kind,c.machine_id,c.conversation_id cmd_conversation,
                 c.execution_id,c.execution_generation,c.dispatch_attempt,
@@ -341,6 +358,7 @@ async fn settled_boundary(
     if row.try_get::<bool, _>("has_origin")?
         || row.try_get::<bool, _>("service_note")?
         || !row.try_get::<bool, _>("owner_authored")?
+        || !row.try_get::<bool, _>("direct_owner_input")?
         || row.try_get::<bool, _>("has_retry")?
     {
         return Err(NativeSourceError::UnsupportedInput);
@@ -427,25 +445,72 @@ async fn settled_boundary(
 }
 
 /// Все видимые вводы из диапазона префикса обязаны быть завершёнными обычными ходами
-/// владельца без преобразований: влитый, служебный, вложенный или неоднозначный ввод
-/// делает префикс недоказанным целиком — заменять его нельзя.
+/// владельца без преобразований, с одной принятой командой, одним успешным ходом и
+/// сохранённой точкой той же родной сессии: влитый, служебный, вложенный, неоднозначный
+/// или недоказанный ввод делает префикс недоказанным целиком — заменять его нельзя.
+/// Левые соединения не дают пропущенной строке исчезнуть из счёта; это проверка
+/// пригодности записей хаба, а не доказательство непрерывности нативного дерева.
 async fn prefix_inputs(
     conn: &mut PgConnection,
     request: &NativeSourceRequest,
     machine_id: Uuid,
+    harness: &str,
+    native_session_id: &str,
     before_feed_seq: Option<i64>,
     through_feed_seq: Option<i64>,
 ) -> Result<i64, NativeSourceError> {
     let sql = format!(
         "select count(*)::bigint total,
-                count(*) filter(where i.state<>'accepted' or i.origin is not null
-                    or i.service_note or not i.owner_authored or i.retry_of is not null
-                    or c.kind<>'deliver_input' or c.machine_id<>$2
-                    or c.conversation_id is distinct from $1
-                    or not ({PLAIN_TURN})
-                    or exists(select 1 from commands s where s.kind='steer_input'
-                               and s.target_command_id=c.id))::bigint bad
-           from inputs i join commands c on c.id=i.command_id
+                count(*) filter(where not coalesce((
+                    c.id is not null
+                    and i.owner_id=$5
+                    and i.origin is null
+                    and not i.service_note
+                    and i.owner_authored
+                    and i.direct_owner_input
+                    and i.retry_of is null
+                    and i.state='accepted'
+                    and c.kind='deliver_input'
+                    and c.machine_id=$2
+                    and c.conversation_id is not null and c.conversation_id=$1
+                    and c.execution_id is not null
+                    and c.execution_generation is not null
+                    and c.dispatch_attempt>0
+                    and c.delivery_state='completed'
+                    and c.last_status='accepted'
+                    and coalesce(c.result->>'superseded','')=''
+                    and exists(select 1 from executions e where e.id=c.execution_id
+                               and e.conversation_id=$1 and e.generation=c.execution_generation
+                               and e.retired_reason is null)
+                    and not exists(select 1 from commands s where s.kind='steer_input'
+                               and s.target_command_id=c.id)
+                    and ({PLAIN_TURN})
+                ), false))::bigint bad_shape,
+                count(*) filter(where not coalesce((
+                    r.input_command_id is not null
+                    and r.finished_at is not null
+                    and r.outcome='completed'
+                    and not r.forced_close
+                ), false))::bigint bad_run_settle,
+                count(*) filter(where c.id is not null and r.input_command_id is not null and (
+                    r.execution_id is distinct from c.execution_id
+                    or r.conversation_id is distinct from c.conversation_id
+                ))::bigint bad_run_match,
+                count(*) filter(where f.input_id is null)::bigint missing_cut,
+                count(*) filter(where f.input_id is not null and f.conflicted)::bigint bad_cut_conflict,
+                count(*) filter(where f.input_id is not null and not f.conflicted and not coalesce((
+                    c.id is not null
+                    and f.command_id=c.id
+                    and f.execution_id=c.execution_id
+                    and f.harness=$6
+                    and f.native_session_id=$7
+                    and f.cut ~ '^c2:[0-9a-f]{{64}}$'
+                    and f.cut <> ('c2:' || repeat('0',64))
+                ), false))::bigint bad_cut_mismatch
+           from inputs i
+           left join commands c on c.id=i.command_id
+           left join runs r on r.input_command_id=c.id
+           left join input_fork_cuts f on f.input_id=i.id
           where {VISIBLE_INPUT}
             and ($3::bigint is null or i.feed_seq<$3)
             and ($4::bigint is null or i.feed_seq<=$4)"
@@ -455,10 +520,28 @@ async fn prefix_inputs(
         .bind(machine_id)
         .bind(before_feed_seq)
         .bind(through_feed_seq)
+        .bind(request.owner_id)
+        .bind(harness)
+        .bind(native_session_id)
         .fetch_one(&mut *conn)
         .await?;
-    if row.try_get::<i64, _>("bad")? > 0 {
+    if row.try_get::<i64, _>("bad_shape")? > 0 {
         return Err(NativeSourceError::UnsupportedInput);
+    }
+    if row.try_get::<i64, _>("bad_run_settle")? > 0 {
+        return Err(NativeSourceError::TurnNotSettled);
+    }
+    if row.try_get::<i64, _>("bad_run_match")? > 0 {
+        return Err(NativeSourceError::AmbiguousTurn);
+    }
+    if row.try_get::<i64, _>("missing_cut")? > 0 {
+        return Err(NativeSourceError::MissingCut);
+    }
+    if row.try_get::<i64, _>("bad_cut_conflict")? > 0 {
+        return Err(NativeSourceError::ConflictedCut);
+    }
+    if row.try_get::<i64, _>("bad_cut_mismatch")? > 0 {
+        return Err(NativeSourceError::CutMismatch);
     }
     Ok(row.try_get("total")?)
 }
@@ -670,7 +753,8 @@ pub async fn select_native_source_in_tx(
 
     match request.purpose.kind {
         NativeSourcePurposeKind::Branch => {
-            if activity_state != "idle" || run_slot != "free" || run_slot_input_id.is_some() {
+            let slot = RunSlot::from_columns(&run_slot, run_slot_input_id, run_slot_attempt);
+            if activity_state != "idle" || !matches!(slot, Ok(RunSlot::Free)) {
                 return Err(NativeSourceError::NotIdle);
             }
             if matches!(expected_state.as_str(), "starting" | "stopping") {
@@ -708,8 +792,16 @@ pub async fn select_native_source_in_tx(
                     return Err(NativeSourceError::CutMismatch);
                 }
             }
-            let prefix =
-                prefix_inputs(conn, request, machine_id, Some(boundary.feed_seq), None).await?;
+            let prefix = prefix_inputs(
+                conn,
+                request,
+                machine_id,
+                &harness,
+                &boundary.native_session_id,
+                Some(boundary.feed_seq),
+                None,
+            )
+            .await?;
             if prefix == 0 {
                 return Err(NativeSourceError::EmptyBoundary);
             }
@@ -736,7 +828,12 @@ pub async fn select_native_source_in_tx(
             })
         }
         NativeSourcePurposeKind::Side => {
-            if activity_state != "working" || expected_state != "running" || run_slot != "running" {
+            let slot = RunSlot::from_columns(&run_slot, run_slot_input_id, run_slot_attempt)
+                .map_err(|_| NativeSourceError::ActiveTurnMismatch)?;
+            if activity_state != "working"
+                || expected_state != "running"
+                || !matches!(&slot, RunSlot::Running { .. })
+            {
                 return Err(NativeSourceError::SideNotActive);
             }
             if queue_bad {
@@ -744,16 +841,25 @@ pub async fn select_native_source_in_tx(
             }
             let active_input_id = request.purpose.input_id;
             let active_attempt = request.purpose.active_dispatch_attempt;
-            if run_slot_input_id != Some(active_input_id)
-                || run_slot_attempt != Some(active_attempt)
-            {
+            let RunSlot::Running {
+                input_id: slotted_input_id,
+            } = slot
+            else {
+                return Err(NativeSourceError::SideNotActive);
+            };
+            if slotted_input_id != active_input_id {
                 return Err(NativeSourceError::ActiveTurnMismatch);
             }
             // Активный `B`: принятый обычным путём именно ожидаемым исполнением и
             // попыткой, без точки (её у активного хода ещё нет) и без влитого соседа.
+            // Замок на самом вводе и его принятой команде удерживает попытку и
+            // идентичность до конца транзакции; строка хода присоединена слева и не
+            // блокируется, потому что может отсутствовать.
             let active_row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "select i.command_id,i.state,i.origin is not null has_origin,
-                        i.service_note,i.owner_authored,i.retry_of is not null has_retry,
+                        i.service_note,i.owner_authored,i.direct_owner_input,
+                        i.retry_of is not null has_retry,
+                        i.owner_id active_owner,i.conversation_id active_conversation,
                         i.input_seq,i.feed_seq,c.kind,c.machine_id,c.conversation_id cmd_conversation,
                         c.execution_id,c.execution_generation,c.dispatch_attempt,
                         c.delivery_state,c.last_status,coalesce(c.result->>'superseded','') superseded,
@@ -761,12 +867,15 @@ pub async fn select_native_source_in_tx(
                         ({PLAIN_TURN}) plain,
                         exists(select 1 from commands s where s.kind='steer_input' \
                                 and s.target_command_id=c.id) steered,
-                        r.finished_at is not null run_finished,
+                        r.input_command_id is not null has_run,
+                        r.finished_at is not null run_finished,r.outcome run_outcome,
+                        coalesce(r.forced_close,false) run_forced,
                         r.execution_id run_execution,r.conversation_id run_conversation
                    from inputs i
                    join commands c on c.id=i.command_id
                    left join runs r on r.input_command_id=c.id
-                  where i.id=$1 and i.conversation_id=$2 and i.owner_id=$3"
+                  where i.id=$1 and i.conversation_id=$2 and i.owner_id=$3
+                  for share of i, c"
             )))
             .bind(active_input_id)
             .bind(request.source_conversation_id)
@@ -785,7 +894,13 @@ pub async fn select_native_source_in_tx(
             };
             let active_command_id: Uuid = active_row.try_get("command_id")?;
             let active_input_seq: i64 = active_row.try_get("input_seq")?;
-            if active_row.try_get::<String, _>("state")? != "accepted"
+            let recorded_attempt: i32 = active_row.try_get("dispatch_attempt")?;
+            if recorded_attempt <= 0
+                || recorded_attempt != active_attempt
+                || active_row.try_get::<Uuid, _>("active_owner")? != request.owner_id
+                || active_row.try_get::<Uuid, _>("active_conversation")?
+                    != request.source_conversation_id
+                || active_row.try_get::<String, _>("state")? != "accepted"
                 || active_row.try_get::<String, _>("kind")? != "deliver_input"
                 || active_row.try_get::<Uuid, _>("machine_id")? != machine_id
                 || active_row.try_get::<Option<Uuid>, _>("cmd_conversation")?
@@ -793,7 +908,6 @@ pub async fn select_native_source_in_tx(
                 || active_row.try_get::<Uuid, _>("execution_id")? != request.expected_execution_id
                 || active_row.try_get::<Option<i64>, _>("execution_generation")?
                     != Some(request.expected_generation)
-                || active_row.try_get::<i32, _>("dispatch_attempt")? != active_attempt
                 || active_row.try_get::<String, _>("delivery_state")? != "completed"
                 || active_row.try_get::<Option<String>, _>("last_status")?
                     != Some("accepted".to_owned())
@@ -804,6 +918,7 @@ pub async fn select_native_source_in_tx(
             if active_row.try_get::<bool, _>("has_origin")?
                 || active_row.try_get::<bool, _>("service_note")?
                 || !active_row.try_get::<bool, _>("owner_authored")?
+                || !active_row.try_get::<bool, _>("direct_owner_input")?
                 || active_row.try_get::<bool, _>("has_retry")?
                 || !active_row.try_get::<bool, _>("plain")?
             {
@@ -812,7 +927,12 @@ pub async fn select_native_source_in_tx(
             if active_row.try_get::<bool, _>("steered")? {
                 return Err(NativeSourceError::AmbiguousTurn);
             }
-            if active_row.try_get::<bool, _>("run_finished")?
+            if !active_row.try_get::<bool, _>("has_run")?
+                || active_row.try_get::<bool, _>("run_finished")?
+                || active_row
+                    .try_get::<Option<String>, _>("run_outcome")?
+                    .is_some()
+                || active_row.try_get::<bool, _>("run_forced")?
                 || active_row.try_get::<Option<Uuid>, _>("run_execution")?
                     != Some(request.expected_execution_id)
                 || active_row.try_get::<Option<Uuid>, _>("run_conversation")?
@@ -906,12 +1026,20 @@ pub async fn select_native_source_in_tx(
             if gap_after {
                 return Err(NativeSourceError::GapBetweenTurns);
             }
-            let prefix =
-                prefix_inputs(conn, request, machine_id, None, Some(boundary.feed_seq)).await?;
+            let prefix = prefix_inputs(
+                conn,
+                request,
+                machine_id,
+                &harness,
+                &boundary.native_session_id,
+                None,
+                Some(boundary.feed_seq),
+            )
+            .await?;
             let active = NativeSourceActiveTurn {
                 input_id: active_input_id,
                 command_id: active_command_id,
-                dispatch_attempt: active_attempt,
+                dispatch_attempt: recorded_attempt,
                 input_seq: active_input_seq,
                 feed_seq: active_feed_seq,
             };
@@ -937,6 +1065,445 @@ pub async fn select_native_source_in_tx(
                 grant_evidence_required: GRANT_EVIDENCE_REQUIRED,
             })
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_flow {
+    use super::*;
+    use canterlot_proto::worker::v1::{ForkCut, ResolvedForkCut, RunEnd, RunFinished};
+    use sqlx::PgPool;
+
+    pub(crate) struct Flow {
+        pub seed: crate::testkit::Seed,
+        pub execution: crate::executions::StartedExecution,
+        pub reference: crate::blocks::ExecutionRef,
+        pub native_session_id: String,
+        pub base_time: chrono::DateTime<chrono::Utc>,
+    }
+
+    pub(crate) struct ActiveTurn {
+        pub input_id: Uuid,
+        pub command_id: Uuid,
+        pub attempt: i32,
+        pub started_at: chrono::DateTime<chrono::Utc>,
+    }
+
+    fn gate() -> crate::delivery::dispatch::GateInputs {
+        crate::delivery::dispatch::GateInputs {
+            machine_available: true,
+            machine_reconciled: true,
+            session_capabilities: vec!["pilot_v1".to_owned()],
+        }
+    }
+
+    pub(crate) async fn refresh_activity(pool: &PgPool, conversation_id: Uuid) {
+        let thresholds =
+            crate::activity::Thresholds::from(&crate::config::ActivityConfig::default());
+        crate::activity::refresh_live(
+            pool,
+            conversation_id,
+            &thresholds,
+            std::time::Duration::from_secs(60),
+            false,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    }
+
+    pub(crate) async fn start_opencode_execution(pool: &PgPool, native: &str) -> Flow {
+        let seed = crate::testkit::seed(pool).await;
+        sqlx::query("update conversations set harness='opencode' where id=$1")
+            .bind(seed.conversation_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let started =
+            crate::executions::start(pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
+                .await
+                .unwrap();
+        for state in [
+            crate::model::ExecutionState::Starting,
+            crate::model::ExecutionState::Running,
+        ] {
+            crate::executions::set_state(pool, started.execution_id, state, None, Uuid::now_v7())
+                .await
+                .unwrap();
+        }
+        sqlx::query("update executions set native_conversation_id=$2 where id=$1")
+            .bind(started.execution_id)
+            .bind(native)
+            .execute(pool)
+            .await
+            .unwrap();
+        let reference = crate::blocks::ExecutionRef {
+            execution_id: started.execution_id,
+            conversation_id: seed.conversation_id,
+            machine_id: seed.machine_id,
+        };
+        let base_time: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("select created_at from conversations where id=$1")
+                .bind(seed.conversation_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        Flow {
+            seed,
+            execution: started,
+            reference,
+            native_session_id: native.to_owned(),
+            base_time,
+        }
+    }
+
+    async fn submit_with(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+        delayed: bool,
+    ) -> crate::delivery::SubmittedInput {
+        let mut tx = crate::db::begin(pool).await.unwrap();
+        let req = crate::delivery::SubmitInput {
+            owner_id: flow.seed.owner_id,
+            conversation_id: flow.seed.conversation_id,
+            idempotency_key: Uuid::now_v7().to_string(),
+            content: vec![crate::delivery::ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+            received_at: flow.base_time,
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        };
+        let submitted = if delayed {
+            crate::delivery::submit::submit_scheduled_message_input_in_tx(
+                &mut tx,
+                &req,
+                &[],
+                None,
+                crate::delivery::submit::Author::Owner,
+            )
+            .await
+            .unwrap()
+        } else {
+            crate::delivery::submit::submit_message_input_in_tx(&mut tx, &req, &[], None, None)
+                .await
+                .unwrap()
+        };
+        tx.commit().await.unwrap();
+        submitted
+    }
+
+    pub(crate) async fn submit_input(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+    ) -> crate::delivery::SubmittedInput {
+        submit_with(pool, flow, text, false).await
+    }
+
+    async fn submit_delayed_input(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+    ) -> crate::delivery::SubmittedInput {
+        submit_with(pool, flow, text, true).await
+    }
+
+    async fn dispatch(pool: &PgPool, flow: &Flow) -> crate::delivery::dispatch::DispatchOutcome {
+        crate::delivery::dispatch::dispatch_next(
+            pool,
+            flow.seed.conversation_id,
+            gate(),
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn run_fact(flow: &Flow, command_id: Uuid, attempt: i32, cut: Option<&str>) -> RunFinished {
+        RunFinished {
+            adopted: false,
+            execution_id: flow.execution.execution_id.to_string(),
+            input_command_id: command_id.to_string(),
+            duration_ms: 1000,
+            machine_time_ms: 0,
+            context_tokens: 0,
+            context_window_tokens: 0,
+            usage: Vec::new(),
+            git: None,
+            end: RunEnd::Completed as i32,
+            error_category: String::new(),
+            resolved_fork_cut: cut.map(|cut| ResolvedForkCut {
+                cut: Some(ForkCut {
+                    harness: "opencode".to_owned(),
+                    execution_id: flow.execution.execution_id.to_string(),
+                    native_session_id: flow.native_session_id.clone(),
+                    cut: cut.to_owned(),
+                }),
+                dispatch_attempt: attempt as u32,
+            }),
+        }
+    }
+
+    async fn settle_submitted_completed(
+        pool: &PgPool,
+        flow: &Flow,
+        submitted: crate::delivery::SubmittedInput,
+        cut: &str,
+    ) -> ActiveTurn {
+        let crate::delivery::dispatch::DispatchOutcome::Dispatched {
+            input_id,
+            command_id,
+            attempt,
+            ..
+        } = dispatch(pool, flow).await
+        else {
+            panic!("input was not dispatched");
+        };
+        assert_eq!(input_id, submitted.input_id);
+        crate::delivery::receipts::apply_input_receipt(
+            pool,
+            command_id,
+            attempt,
+            crate::delivery::receipts::InputReceipt::Accepted,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        let now = flow.base_time + chrono::Duration::seconds(10 + submitted.input_seq);
+        let mut conn = pool.acquire().await.unwrap();
+        crate::runs::start_in_tx(&mut conn, command_id, &flow.reference, now, now)
+            .await
+            .unwrap();
+        let fact = run_fact(flow, command_id, attempt, Some(cut));
+        let finished = crate::runs::finish_in_tx(
+            &mut conn,
+            &fact,
+            &flow.reference,
+            now,
+            now,
+            &crate::pricing::PriceBook::default(),
+        )
+        .await
+        .unwrap();
+        assert!(finished);
+        crate::ingest::record_late_fork_cut_in_tx(
+            &mut conn,
+            flow.seed.machine_id,
+            Some(flow.execution.execution_id),
+            &flow.reference,
+            &fact,
+            true,
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        crate::delivery::receipts::apply_run_finished(
+            pool,
+            flow.execution.execution_id,
+            command_id,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        ActiveTurn {
+            input_id,
+            command_id,
+            attempt,
+            started_at: now,
+        }
+    }
+
+    pub(crate) async fn settle_completed_turn(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+        cut: &str,
+    ) -> ActiveTurn {
+        let submitted = submit_input(pool, flow, text).await;
+        settle_submitted_completed(pool, flow, submitted, cut).await
+    }
+
+    pub(crate) async fn settle_delayed_turn(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+        cut: &str,
+    ) -> ActiveTurn {
+        let submitted = submit_delayed_input(pool, flow, text).await;
+        settle_submitted_completed(pool, flow, submitted, cut).await
+    }
+
+    async fn dispatch_accept_start_submitted(
+        pool: &PgPool,
+        flow: &Flow,
+        submitted: crate::delivery::SubmittedInput,
+        defer_once: bool,
+    ) -> ActiveTurn {
+        let (input_id, command_id, mut attempt) = match dispatch(pool, flow).await {
+            crate::delivery::dispatch::DispatchOutcome::Dispatched {
+                input_id,
+                command_id,
+                attempt,
+                ..
+            } => (input_id, command_id, attempt),
+            other => panic!("input was not dispatched: {other:?}"),
+        };
+        assert_eq!(input_id, submitted.input_id);
+        if defer_once {
+            assert_eq!(attempt, 1);
+            let outcome = crate::delivery::receipts::apply_input_receipt(
+                pool,
+                command_id,
+                attempt,
+                crate::delivery::receipts::InputReceipt::DispatchDeferred {
+                    reason: "capability_missing".to_owned(),
+                },
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                outcome,
+                crate::delivery::receipts::ApplyOutcome::Applied {
+                    input_state: crate::model::InputState::Queued,
+                }
+            );
+            attempt = match dispatch(pool, flow).await {
+                crate::delivery::dispatch::DispatchOutcome::Dispatched {
+                    input_id: again,
+                    command_id: command_again,
+                    attempt,
+                    ..
+                } => {
+                    assert_eq!(again, input_id);
+                    assert_eq!(command_again, command_id);
+                    attempt
+                }
+                other => panic!("deferred input was not dispatched again: {other:?}"),
+            };
+            assert!(attempt > 1);
+        }
+        crate::delivery::receipts::apply_input_receipt(
+            pool,
+            command_id,
+            attempt,
+            crate::delivery::receipts::InputReceipt::Accepted,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        let now = flow.base_time + chrono::Duration::seconds(40 + submitted.input_seq);
+        let mut conn = pool.acquire().await.unwrap();
+        crate::runs::start_in_tx(&mut conn, command_id, &flow.reference, now, now)
+            .await
+            .unwrap();
+        drop(conn);
+        ActiveTurn {
+            input_id,
+            command_id,
+            attempt,
+            started_at: now,
+        }
+    }
+
+    pub(crate) async fn dispatch_accept_start_active(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+        defer_once: bool,
+    ) -> ActiveTurn {
+        let submitted = submit_input(pool, flow, text).await;
+        dispatch_accept_start_submitted(pool, flow, submitted, defer_once).await
+    }
+
+    pub(crate) async fn dispatch_accept_start_delayed(
+        pool: &PgPool,
+        flow: &Flow,
+        text: &str,
+        defer_once: bool,
+    ) -> ActiveTurn {
+        let submitted = submit_delayed_input(pool, flow, text).await;
+        dispatch_accept_start_submitted(pool, flow, submitted, defer_once).await
+    }
+
+    pub(crate) async fn finish_active_turn(
+        pool: &PgPool,
+        flow: &Flow,
+        active: &ActiveTurn,
+        cut: Option<&str>,
+    ) {
+        let at = active.started_at;
+        let now = at + chrono::Duration::seconds(1);
+        let fact = run_fact(flow, active.command_id, active.attempt, cut);
+        let mut conn = pool.acquire().await.unwrap();
+        let finished = crate::runs::finish_in_tx(
+            &mut conn,
+            &fact,
+            &flow.reference,
+            at,
+            now,
+            &crate::pricing::PriceBook::default(),
+        )
+        .await
+        .unwrap();
+        assert!(finished);
+        if cut.is_some() {
+            crate::ingest::record_late_fork_cut_in_tx(
+                &mut conn,
+                flow.seed.machine_id,
+                Some(flow.execution.execution_id),
+                &flow.reference,
+                &fact,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        drop(conn);
+        crate::delivery::receipts::apply_run_finished(
+            pool,
+            flow.execution.execution_id,
+            active.command_id,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    }
+
+    pub(crate) fn side_request(flow: &Flow, input_id: Uuid, attempt: i32) -> NativeSourceRequest {
+        NativeSourceRequest::side(
+            flow.seed.owner_id,
+            flow.seed.conversation_id,
+            flow.execution.execution_id,
+            flow.execution.generation,
+            input_id,
+            attempt,
+        )
+    }
+
+    pub(crate) fn branch_request(flow: &Flow, input_id: Uuid) -> NativeSourceRequest {
+        NativeSourceRequest::branch(
+            flow.seed.owner_id,
+            flow.seed.conversation_id,
+            flow.execution.execution_id,
+            flow.execution.generation,
+            input_id,
+        )
+    }
+
+    pub(crate) async fn slot_columns(
+        pool: &PgPool,
+        conversation_id: Uuid,
+    ) -> (String, Option<Uuid>, Option<i32>) {
+        sqlx::query_as(
+            "select run_slot,run_slot_input_id,run_slot_attempt from queue_state where conversation_id=$1",
+        )
+        .bind(conversation_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
     }
 }
 
@@ -985,8 +1552,8 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at,feed_seq,owner_authored) \
-             values($1,$2,$3,$4,$5,$6,'accepted',$7,now(),$8,true)",
+            "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at,feed_seq,owner_authored,direct_owner_input) \
+             values($1,$2,$3,$4,$5,$6,'accepted',$7,now(),$8,true,true)",
         )
         .bind(input)
         .bind(history.seed.conversation_id)
@@ -1102,7 +1669,7 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=1,hold_reasons='[{\"reason\":\"run_in_progress\"}]' where conversation_id=$1",
+            "update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=null,hold_reasons='[{\"reason\":\"run_in_progress\"}]' where conversation_id=$1",
         )
         .bind(history.seed.conversation_id)
         .bind(input)
@@ -1676,5 +2243,679 @@ mod tests {
         assert_eq!(selected.visible_prefix_input_count, 1);
         assert_eq!(selected.token, CUT2);
         assert!(!format!("{selected:?}").contains(CUT2));
+    }
+
+    #[tokio::test]
+    async fn real_opencode_side_selection_uses_running_slot_without_attempt_column() {
+        let pool = crate::testkit::db().await;
+        let flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let a = test_flow::settle_completed_turn(&pool, &flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &flow, TEXT, false).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+
+        let (slot, slot_input, slot_attempt) =
+            test_flow::slot_columns(&pool, flow.seed.conversation_id).await;
+        assert_eq!(slot, "running");
+        assert_eq!(slot_input, Some(b.input_id));
+        assert_eq!(slot_attempt, None);
+        let (activity, evidence): (String, sqlx::types::Json<serde_json::Value>) = sqlx::query_as(
+            "select activity_state,activity_evidence from conversation_derived where conversation_id=$1",
+        )
+        .bind(flow.seed.conversation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(activity, "working");
+        assert_eq!(evidence.0["kind"], "working");
+        let b_finished: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("select finished_at from runs where input_command_id=$1")
+                .bind(b.command_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(b_finished, None);
+        let a_cut: String = sqlx::query_scalar("select cut from input_fork_cuts where input_id=$1")
+            .bind(a.input_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(a_cut, CUT1);
+
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let selected = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&flow, b.input_id, b.attempt),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(selected.purpose, NativeSourcePurposeKind::Side);
+        assert_eq!(selected.harness, "opencode");
+        assert_eq!(selected.boundary_input_id, a.input_id);
+        assert_eq!(selected.boundary_command_id, a.command_id);
+        assert_eq!(selected.boundary_dispatch_attempt, a.attempt);
+        assert_eq!(selected.visible_prefix_input_count, 1);
+        assert_eq!(selected.token, CUT1);
+        let active = selected.active.unwrap();
+        assert_eq!(active.input_id, b.input_id);
+        assert_eq!(active.command_id, b.command_id);
+        assert_eq!(active.dispatch_attempt, b.attempt);
+        assert_token(&selected.token);
+        assert!(!format!("{selected:?}").contains(CUT1));
+
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let busy_branch =
+            select_native_source_in_tx(&mut tx, &test_flow::branch_request(&flow, b.input_id))
+                .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(busy_branch, Err(NativeSourceError::NotIdle)));
+    }
+
+    #[tokio::test]
+    async fn delayed_owner_inputs_are_not_direct_for_side_boundary_prefix_and_branch() {
+        let pool = crate::testkit::db().await;
+
+        let delayed_b_flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &delayed_b_flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, delayed_b_flow.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_delayed(&pool, &delayed_b_flow, TEXT, false).await;
+        test_flow::refresh_activity(&pool, delayed_b_flow.seed.conversation_id).await;
+        let (origin_null, owner_authored, direct): (bool, bool, bool) = sqlx::query_as(
+            "select origin is null,owner_authored,direct_owner_input from inputs where id=$1",
+        )
+        .bind(b.input_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(origin_null && owner_authored && !direct);
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let delayed_b = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&delayed_b_flow, b.input_id, b.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            delayed_b,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+
+        let delayed_a_flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_delayed_turn(&pool, &delayed_a_flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, delayed_a_flow.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &delayed_a_flow, TEXT, false).await;
+        test_flow::refresh_activity(&pool, delayed_a_flow.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let delayed_boundary = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&delayed_a_flow, b.input_id, b.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            delayed_boundary,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+        test_flow::finish_active_turn(&pool, &delayed_a_flow, &b, Some(CUT2)).await;
+        test_flow::refresh_activity(&pool, delayed_a_flow.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let delayed_prefix = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::branch_request(&delayed_a_flow, b.input_id),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            delayed_prefix,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+
+        let delayed_n_flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &delayed_n_flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, delayed_n_flow.seed.conversation_id).await;
+        let n = test_flow::settle_delayed_turn(&pool, &delayed_n_flow, TEXT, CUT2).await;
+        test_flow::refresh_activity(&pool, delayed_n_flow.seed.conversation_id).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let delayed_branch = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::branch_request(&delayed_n_flow, n.input_id),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            delayed_branch,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+    }
+
+    #[tokio::test]
+    async fn side_selection_requires_attempt_from_locked_accepted_deliver_input() {
+        let pool = crate::testkit::db().await;
+        let flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &flow, TEXT, true).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        assert!(b.attempt > 1);
+        assert_eq!(b.attempt, 2);
+        let (slot, slot_input, slot_attempt) =
+            test_flow::slot_columns(&pool, flow.seed.conversation_id).await;
+        assert_eq!(slot, "running");
+        assert_eq!(slot_input, Some(b.input_id));
+        assert_eq!(slot_attempt, None);
+        let stored_attempt: i32 =
+            sqlx::query_scalar("select dispatch_attempt from commands where id=$1")
+                .bind(b.command_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_attempt, 2);
+
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let selected = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&flow, b.input_id, b.attempt),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(selected.active.unwrap().dispatch_attempt, 2);
+
+        for stale in [1, 3] {
+            let mut tx = crate::db::begin(&pool).await.unwrap();
+            let rejected = select_native_source_in_tx(
+                &mut tx,
+                &test_flow::side_request(&flow, b.input_id, stale),
+            )
+            .await;
+            tx.rollback().await.unwrap();
+            assert!(
+                matches!(rejected, Err(NativeSourceError::ActiveTurnMismatch)),
+                "attempt {stale}: {rejected:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn side_and_branch_reject_invalid_slot_shapes_wrong_b_and_bad_active_run() {
+        let pool = crate::testkit::db().await;
+        let flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let a = test_flow::settle_completed_turn(&pool, &flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        // Свободный слот с ненулевой попыткой — невозможная форма, а не простой.
+        sqlx::query(
+            "update queue_state set run_slot='free',run_slot_input_id=null,run_slot_attempt=1 where conversation_id=$1",
+        )
+        .bind(flow.seed.conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let invalid_idle =
+            select_native_source_in_tx(&mut tx, &test_flow::branch_request(&flow, a.input_id))
+                .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(invalid_idle, Err(NativeSourceError::NotIdle)));
+        sqlx::query("update queue_state set run_slot_attempt=null where conversation_id=$1")
+            .bind(flow.seed.conversation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let b = test_flow::dispatch_accept_start_active(&pool, &flow, TEXT, false).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        // Чужой активный ввод вместо B.
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let wrong_b = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&flow, a.input_id, a.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            wrong_b,
+            Err(NativeSourceError::ActiveTurnMismatch)
+        ));
+
+        for sql in [
+            "update runs set outcome='failed' where input_command_id=$1",
+            "update runs set forced_close=true where input_command_id=$1",
+            "update runs set finished_at=now(),outcome='completed' where input_command_id=$1",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+                .bind(b.command_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut tx = crate::db::begin(&pool).await.unwrap();
+            let rejected = select_native_source_in_tx(
+                &mut tx,
+                &test_flow::side_request(&flow, b.input_id, b.attempt),
+            )
+            .await;
+            tx.rollback().await.unwrap();
+            assert!(
+                matches!(rejected, Err(NativeSourceError::ActiveTurnMismatch)),
+                "{sql}: {rejected:?}"
+            );
+        }
+        sqlx::query(
+            "update runs set outcome=null,forced_close=false,finished_at=null where input_command_id=$1",
+        )
+        .bind(b.command_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let other =
+            crate::testkit::seed_conversation(&pool, flow.seed.owner_id, flow.seed.machine_id)
+                .await;
+        sqlx::query("update runs set conversation_id=$2 where input_command_id=$1")
+            .bind(b.command_id)
+            .bind(other)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let mismatched_run = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&flow, b.input_id, b.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(
+            mismatched_run,
+            Err(NativeSourceError::ActiveTurnMismatch)
+        ));
+        sqlx::query("update runs set conversation_id=$2 where input_command_id=$1")
+            .bind(b.command_id)
+            .bind(flow.seed.conversation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Ненулевая попытка у running и dispatching без попытки — испорченные формы.
+        for (slot, attempt) in [("running", Some(1)), ("dispatching", None)] {
+            sqlx::query(
+                "update queue_state set run_slot=$2,run_slot_input_id=$3,run_slot_attempt=$4 where conversation_id=$1",
+            )
+            .bind(flow.seed.conversation_id)
+            .bind(slot)
+            .bind(b.input_id)
+            .bind(attempt)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let mut tx = crate::db::begin(&pool).await.unwrap();
+            let rejected = select_native_source_in_tx(
+                &mut tx,
+                &test_flow::side_request(&flow, b.input_id, b.attempt),
+            )
+            .await;
+            tx.rollback().await.unwrap();
+            assert!(
+                matches!(rejected, Err(NativeSourceError::ActiveTurnMismatch)),
+                "{slot}/{attempt:?}: {rejected:?}"
+            );
+        }
+        sqlx::query(
+            "update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=null where conversation_id=$1",
+        )
+        .bind(flow.seed.conversation_id)
+        .bind(b.input_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        assert!(
+            select_native_source_in_tx(
+                &mut tx,
+                &test_flow::side_request(&flow, b.input_id, b.attempt)
+            )
+            .await
+            .is_ok()
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn side_selection_rejects_terminal_b_steer_competing_work_and_pause() {
+        let pool = crate::testkit::db().await;
+
+        let terminal = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &terminal, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, terminal.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &terminal, TEXT, false).await;
+        test_flow::refresh_activity(&pool, terminal.seed.conversation_id).await;
+        test_flow::finish_active_turn(&pool, &terminal, &b, None).await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let finished_b = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&terminal, b.input_id, b.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(finished_b, Err(NativeSourceError::SideNotActive)));
+
+        let steered = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &steered, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, steered.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &steered, TEXT, false).await;
+        test_flow::refresh_activity(&pool, steered.seed.conversation_id).await;
+        let queued = test_flow::submit_input(&pool, &steered, "steer me").await;
+        crate::delivery::control::request_send_now(
+            &pool,
+            steered.seed.owner_id,
+            steered.seed.conversation_id,
+            queued.input_id,
+            &Uuid::now_v7().to_string(),
+            Uuid::now_v7(),
+            &[crate::session::CAPABILITY_SEND_NOW_V1.to_owned()],
+        )
+        .await
+        .unwrap();
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let steered_b = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&steered, b.input_id, b.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(steered_b, Err(NativeSourceError::LaterTurnExists)));
+
+        let steer_target = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &steer_target, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, steer_target.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &steer_target, TEXT, false).await;
+        test_flow::refresh_activity(&pool, steer_target.seed.conversation_id).await;
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,target_command_id) values($1,$2,$3,'steer_input','{}','pending',$4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(steer_target.seed.machine_id)
+        .bind(steer_target.seed.conversation_id)
+        .bind(b.command_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let steered_b = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&steer_target, b.input_id, b.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(steered_b, Err(NativeSourceError::AmbiguousTurn)));
+
+        let competing = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &competing, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, competing.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &competing, TEXT, false).await;
+        test_flow::refresh_activity(&pool, competing.seed.conversation_id).await;
+        let _queued = test_flow::submit_input(&pool, &competing, "waiting behind B").await;
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let later = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&competing, b.input_id, b.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(later, Err(NativeSourceError::LaterTurnExists)));
+
+        let paused = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &paused, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, paused.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &paused, TEXT, false).await;
+        test_flow::refresh_activity(&pool, paused.seed.conversation_id).await;
+        let run = crate::blocks::ExecutionRef {
+            execution_id: paused.execution.execution_id,
+            conversation_id: paused.seed.conversation_id,
+            machine_id: paused.seed.machine_id,
+        };
+        crate::db::in_tx(&pool, move |conn| {
+            Box::pin(async move {
+                crate::delivery::control::on_session_stuck_in_tx(&mut *conn, &run, Uuid::now_v7())
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let paused_b = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&paused, b.input_id, b.attempt),
+        )
+        .await;
+        tx.rollback().await.unwrap();
+        assert!(matches!(paused_b, Err(NativeSourceError::PausedOrHeldWork)));
+    }
+
+    #[tokio::test]
+    async fn side_selection_locks_active_rows_and_works_with_nullable_run_join() {
+        let pool = crate::testkit::db().await;
+        let flow = test_flow::start_opencode_execution(&pool, NATIVE).await;
+        let _a = test_flow::settle_completed_turn(&pool, &flow, TEXT, CUT1).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+        let b = test_flow::dispatch_accept_start_active(&pool, &flow, TEXT, false).await;
+        test_flow::refresh_activity(&pool, flow.seed.conversation_id).await;
+
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let selected = select_native_source_in_tx(
+            &mut tx,
+            &test_flow::side_request(&flow, b.input_id, b.attempt),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.active.unwrap().input_id, b.input_id);
+        let mut other = pool.acquire().await.unwrap();
+        for (sql, id) in [
+            (
+                "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+                flow.seed.conversation_id,
+            ),
+            (
+                "select id from inputs where id=$1 for update nowait",
+                b.input_id,
+            ),
+            (
+                "select id from commands where id=$1 for update nowait",
+                b.command_id,
+            ),
+        ] {
+            let error = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+                .bind(id)
+                .execute(&mut *other)
+                .await
+                .expect_err(sql);
+            assert!(
+                matches!(error, sqlx::Error::Database(ref db) if db.code().as_deref() == Some("55P03")),
+                "{sql}: {error:?}"
+            );
+        }
+        tx.rollback().await.unwrap();
+        for (sql, id) in [
+            (
+                "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+                flow.seed.conversation_id,
+            ),
+            (
+                "select id from inputs where id=$1 for update nowait",
+                b.input_id,
+            ),
+            (
+                "select id from commands where id=$1 for update nowait",
+                b.command_id,
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+                .bind(id)
+                .execute(&mut *other)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn prefix_rejects_unsupported_missing_mistyped_and_unsettled_inherited_turns() {
+        let pool = crate::testkit::db().await;
+
+        async fn command_of(pool: &PgPool, input: Uuid) -> Uuid {
+            sqlx::query_scalar("select command_id from inputs where id=$1")
+                .bind(input)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        }
+
+        let history = seed_history(&pool).await;
+        let command = command_of(&pool, history.m1).await;
+        sqlx::query("update commands set payload=payload-'input_id' where id=$1")
+            .bind(command)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+
+        let history = seed_history(&pool).await;
+        let command = command_of(&pool, history.m1).await;
+        sqlx::query("update commands set payload=payload-'conversation_id' where id=$1")
+            .bind(command)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+
+        let history = seed_history(&pool).await;
+        let command = command_of(&pool, history.m1).await;
+        let numeric = json!([{"type":"text","text":123}]);
+        sqlx::query("update inputs set content=$2 where id=$1")
+            .bind(history.m1)
+            .bind(&numeric)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update commands set payload=jsonb_set(payload,'{content}',$2::jsonb) where id=$1",
+        )
+        .bind(command)
+        .bind(&numeric)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+
+        let history = seed_history(&pool).await;
+        let other_owner = Uuid::now_v7();
+        sqlx::query("insert into owners(id) values($1)")
+            .bind(other_owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("update inputs set owner_id=$2 where id=$1")
+            .bind(history.m1)
+            .bind(other_owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+
+        let history = seed_history(&pool).await;
+        let command = command_of(&pool, history.m1).await;
+        sqlx::query("update commands set execution_generation=2 where id=$1")
+            .bind(command)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::UnsupportedInput)
+        ));
+
+        let history = seed_history(&pool).await;
+        sqlx::query("delete from input_fork_cuts where input_id=$1")
+            .bind(history.m1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::MissingCut)
+        ));
+
+        let history = seed_history(&pool).await;
+        sqlx::query("update input_fork_cuts set conflicted=true where input_id=$1")
+            .bind(history.m1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::ConflictedCut)
+        ));
+
+        let history = seed_history(&pool).await;
+        sqlx::query(
+            "update input_fork_cuts set native_session_id='other-native' where input_id=$1",
+        )
+        .bind(history.m1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::CutMismatch)
+        ));
+
+        for sql in [
+            "update runs set outcome='failed' where input_command_id=$1",
+            "update runs set forced_close=true where input_command_id=$1",
+            "delete from runs where input_command_id=$1",
+        ] {
+            let history = seed_history(&pool).await;
+            let command = command_of(&pool, history.m1).await;
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+                .bind(command)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    branch(&pool, &history, history.m2).await,
+                    Err(NativeSourceError::TurnNotSettled)
+                ),
+                "{sql}"
+            );
+        }
+
+        let history = seed_history(&pool).await;
+        let command = command_of(&pool, history.m1).await;
+        let other_conversation = crate::testkit::seed_conversation(
+            &pool,
+            history.seed.owner_id,
+            history.seed.machine_id,
+        )
+        .await;
+        sqlx::query("update runs set conversation_id=$2 where input_command_id=$1")
+            .bind(command)
+            .bind(other_conversation)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            branch(&pool, &history, history.m2).await,
+            Err(NativeSourceError::AmbiguousTurn)
+        ));
     }
 }
