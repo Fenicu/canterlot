@@ -1037,7 +1037,7 @@ mod tests {
             .unwrap();
         sqlx::query(
             "insert into conversation_derived(conversation_id,activity_state,activity_evidence) \
-             values($1,'idle','{\"background_work\":0}')",
+             values($1,'idle','{\"kind\":\"idle\",\"background_work\":0,\"last_turn_at\":null}')",
         )
         .bind(seed.conversation_id)
         .execute(pool)
