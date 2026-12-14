@@ -4,7 +4,14 @@
 
 use axum::http::Method;
 use canterlot_hub::{
+    delivery::{
+        control::continue_queue,
+        dispatch::{DispatchOutcome, GateInputs, dispatch_next},
+        receipts::{InputReceipt, apply_input_receipt},
+    },
+    executions,
     http::{self, AppState},
+    model::ExecutionState,
     testkit::{self, TestClient, TestResponse},
 };
 use canterlot_proto::worker::v1::{
@@ -201,11 +208,15 @@ impl App {
     }
 
     async fn send_input(&self, text: &str) {
+        self.send_input_in(self.conversation, text).await;
+    }
+
+    async fn send_input_in(&self, conversation: Uuid, text: &str) {
         let response = self
             .client
             .send(
                 Method::POST,
-                &format!("/api/v1/conversations/{}/inputs", self.conversation),
+                &format!("/api/v1/conversations/{conversation}/inputs"),
                 Some(&Uuid::now_v7().to_string()),
                 Some(json!({"content":[{"type":"text","text":text}]})),
             )
@@ -1007,4 +1018,293 @@ async fn block_finalized_after_run_finished_is_not_a_suggestion() {
         .await
         .json();
     assert_eq!(after["suggestion"]["text"], SUGGESTION);
+}
+
+/// Прямая выдача с неподтверждённым приёмом: настоящая отправка, выдача и
+/// квитанции, затем явное продолжение владельцем снимает только паузу.
+async fn make_direct_uncertain(app: &App, conversation: Uuid) -> (Uuid, Uuid) {
+    app.send_input_in(conversation, "неподтверждённый").await;
+    let (input_id, command_id, attempt) = match dispatch_next(
+        &app.pool,
+        conversation,
+        GateInputs {
+            machine_available: true,
+            machine_reconciled: true,
+            session_capabilities: vec!["pilot_v1".into()],
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap()
+    {
+        DispatchOutcome::Dispatched {
+            input_id,
+            command_id,
+            attempt,
+            ..
+        } => (input_id, command_id, attempt),
+        other => panic!("uncertain input must be dispatched: {other:?}"),
+    };
+    for receipt in [
+        InputReceipt::Stored,
+        InputReceipt::TransmissionStarted,
+        InputReceipt::AcceptanceUndetermined,
+    ] {
+        apply_input_receipt(&app.pool, command_id, attempt, receipt, Uuid::now_v7())
+            .await
+            .unwrap();
+    }
+    let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(input_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "acceptance_unconfirmed");
+    continue_queue(
+        &app.pool,
+        app.owner,
+        conversation,
+        &format!("resume-{}", Uuid::now_v7()),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "update commands set completed_at=clock_timestamp()-interval '3 hours' where id=$1",
+    )
+    .bind(command_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    (input_id, command_id)
+}
+
+/// Форма с доказанной историей: обычный ход, неподтверждение прямой выдачи на
+/// том же старом поколении, его остановка, затем обычный принятый и завершённый
+/// ход на новом живом поколении с той же родной сессией.
+async fn qualified_historic_shape(app: &App) -> (Uuid, CompletedTurn, Uuid, Uuid) {
+    let conversation = app.new_conversation().await;
+    let first = app.complete_in(conversation, "Первый ответ.").await;
+    let native = format!("native-{}", first.execution_id);
+    sqlx::query("update executions set native_conversation_id=$2 where id=$1")
+        .bind(first.execution_id)
+        .bind(&native)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let (uncertain_input, uncertain_command) = make_direct_uncertain(app, conversation).await;
+    for (state, outcome) in [
+        (ExecutionState::Stopping, None),
+        (ExecutionState::Stopped, Some("user_stop")),
+    ] {
+        executions::set_state(
+            &app.pool,
+            first.execution_id,
+            state,
+            outcome,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    }
+    let later = app.complete_in(conversation, REPLY).await;
+    sqlx::query("update executions set native_conversation_id=$2 where id=$1")
+        .bind(later.execution_id)
+        .bind(&native)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let pauses: Value =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(pauses, json!([]), "no active delivery pause remains");
+    (conversation, later, uncertain_input, uncertain_command)
+}
+
+async fn uncertain_facts(
+    app: &App,
+    input: Uuid,
+    command: Uuid,
+) -> (String, String, Option<String>, i32, i64) {
+    let row: (String, String, Option<String>, i32) = sqlx::query_as(
+        "select i.state, c.delivery_state, c.last_status, c.dispatch_attempt
+           from inputs i join commands c on c.id=$2 where i.id=$1",
+    )
+    .bind(input)
+    .bind(command)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    // completed_at входит в снимок: он не должен сдвигаться подстановкой.
+    let completed_at: i64 = sqlx::query_scalar(
+        "select extract(epoch from completed_at)::bigint from commands where id=$1",
+    )
+    .bind(command)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    (row.0, row.1, row.2, row.3, completed_at)
+}
+
+#[tokio::test]
+async fn qualified_historic_uncertainty_keeps_the_live_binding() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+    let (conversation, later, uncertain_input, uncertain_command) =
+        qualified_historic_shape(&app).await;
+    let revision = app.block_revision(later.block_id).await;
+    let before = uncertain_facts(&app, uncertain_input, uncertain_command).await;
+    assert_eq!(
+        (
+            before.0.as_str(),
+            before.1.as_str(),
+            before.2.as_deref(),
+            before.3
+        ),
+        (
+            "acceptance_unconfirmed",
+            "completed",
+            Some("acceptance_undetermined"),
+            1
+        )
+    );
+    let commands_before: i64 =
+        sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+
+    let response = app.get_in(conversation, later.block_id, revision).await;
+    assert_eq!(response.status.as_u16(), 200);
+    let view: Value = response.json();
+    assert_eq!(view["suggestion"]["text"], SUGGESTION);
+    let body = insert_body(&later, &view);
+    let inserted = app
+        .insert_in(conversation, &app.client, "insert-historic", body)
+        .await;
+    assert_eq!(
+        inserted.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&inserted.body)
+    );
+    assert_eq!(
+        app.draft_in(conversation).await.as_deref(),
+        Some(SUGGESTION)
+    );
+    assert_eq!(
+        uncertain_facts(&app, uncertain_input, uncertain_command).await,
+        before,
+        "the historic uncertain input and its receipt stay untouched"
+    );
+    let commands_after: i64 =
+        sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        commands_after, commands_before,
+        "no delivery or retry was issued"
+    );
+}
+
+#[tokio::test]
+async fn unqualified_uncertainty_and_active_pause_block_the_live_binding() {
+    let pool = canterlot_hub::testkit::db().await;
+    let app = App::new(pool).await;
+
+    // Та же живая форма, но чужая нативная сессия: доказательства истории нет.
+    let (other_native_conv, other_native, _, _) = qualified_historic_shape(&app).await;
+    sqlx::query("update executions set native_conversation_id='native-other' where id=$1")
+        .bind(other_native.execution_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let other_revision = app.block_revision(other_native.block_id).await;
+    let view: Value = app
+        .get_in(other_native_conv, other_native.block_id, other_revision)
+        .await
+        .json();
+    assert_eq!(view["suggestion"]["text"], SUGGESTION);
+    assert!(view["insert"].is_null(), "other native session: {view}");
+    assert!(app.draft_in(other_native_conv).await.is_none());
+
+    // Неподтверждение на нынешнем поколении: позже принятого хода ещё нет.
+    let current_conv = app.new_conversation().await;
+    let current = app.complete_in(current_conv, REPLY).await;
+    sqlx::query("update executions set native_conversation_id=$2 where id=$1")
+        .bind(current.execution_id)
+        .bind(format!("native-{}", current.execution_id))
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    make_direct_uncertain(&app, current_conv).await;
+    let current_revision = app.block_revision(current.block_id).await;
+    let view: Value = app
+        .get_in(current_conv, current.block_id, current_revision)
+        .await
+        .json();
+    assert_eq!(view["suggestion"]["text"], SUGGESTION);
+    assert!(
+        view["insert"].is_null(),
+        "same generation uncertainty: {view}"
+    );
+    assert!(app.draft_in(current_conv).await.is_none());
+
+    // Доказанная история, но снова активная пауза неподтверждённой доставки.
+    let (paused_conv, paused, uncertain_input, _) = qualified_historic_shape(&app).await;
+    let paused_revision = app.block_revision(paused.block_id).await;
+    let view: Value = app
+        .get_in(paused_conv, paused.block_id, paused_revision)
+        .await
+        .json();
+    let body = insert_body(&paused, &view);
+    sqlx::query(
+        "update queue_state set pause_reasons = pause_reasons ||
+           jsonb_build_array(jsonb_build_object('reason','unconfirmed_delivery','input_id',$2::text))
+         where conversation_id=$1",
+    )
+    .bind(paused_conv)
+    .bind(uncertain_input.to_string())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let after: Value = app
+        .get_in(paused_conv, paused.block_id, paused_revision)
+        .await
+        .json();
+    assert_eq!(after["suggestion"]["text"], SUGGESTION);
+    assert!(after["insert"].is_null(), "active pause: {after}");
+    let refused = app
+        .insert_in(paused_conv, &app.client, "insert-paused-historic", body)
+        .await;
+    assert_eq!(refused.status.as_u16(), 409);
+    assert_eq!(error_code(&refused), "invalid_state");
+    assert!(app.draft_in(paused_conv).await.is_none());
+
+    // Привязка, выданная при доказанной истории, устаревает, как только
+    // доказательство исчезает: POST перепроверяет под замком очереди.
+    let (stale_conv, stale, _, _) = qualified_historic_shape(&app).await;
+    let stale_revision = app.block_revision(stale.block_id).await;
+    let view: Value = app
+        .get_in(stale_conv, stale.block_id, stale_revision)
+        .await
+        .json();
+    let stale_body = insert_body(&stale, &view);
+    sqlx::query("update executions set native_conversation_id='native-other' where id=$1")
+        .bind(stale.execution_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let refused = app
+        .insert_in(stale_conv, &app.client, "insert-stale-historic", stale_body)
+        .await;
+    assert_eq!(refused.status.as_u16(), 409);
+    assert_eq!(error_code(&refused), "invalid_state");
+    assert!(app.draft_in(stale_conv).await.is_none());
 }
