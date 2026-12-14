@@ -1277,7 +1277,7 @@ async fn defer_unhanded(shared: &Shared, command: &Command) -> Result<(), ExecEr
                 return Ok(());
             }
             store.append_cj_fact(fact)?;
-            store.mark_terminal(&command_id, attempt)
+            Ok(store.mark_terminal(&command_id, attempt)?)
         })
         .await?;
     Ok(())
@@ -2443,6 +2443,7 @@ impl Actor {
             let mut handed: Vec<(Uuid, u32)> = self.handed.iter().copied().collect();
             handed.sort_unstable();
             for (command_id, attempt) in handed {
+                let execution = execution.clone();
                 let command = self
                     .shared
                     .store
