@@ -15,6 +15,7 @@
     resetAt = null,
     now = Date.now(),
     inline = false,
+    panel = false,
     ondone,
     onerror
   }: {
@@ -26,6 +27,8 @@
     now?: number;
     /** Компактный вид для строки листа: пункт меню занимал бы лишнюю высоту. */
     inline?: boolean;
+    /** Содержимое подстраницы: выбор сроков сразу, без кнопки-переключателя. */
+    panel?: boolean;
     ondone?: () => void;
     onerror?: (error: unknown) => void;
   } = $props();
@@ -33,6 +36,7 @@
   let open = $state(false);
   let choosing = $state(false);
   let busy = $state(false);
+  const inert = $derived(busy ? { 'aria-disabled': true } : {});
 
   /** Значение `datetime-local` в местном времени без секунд. */
   function localValue(at: Date): string {
@@ -94,6 +98,7 @@
         type="button"
         role="menuitem"
         class="choice"
+        {...inert}
         onclick={() => pick(choice)}
       >
         {choiceLabel(choice)}
@@ -108,14 +113,23 @@
           bind:value={custom}
           min={localValue(new Date(now))}
           max={localValue(new Date(now + 30 * 24 * 60 * 60_000))}
+          disabled={busy}
         />
-        <button type="button" class="confirm" onclick={applyCustom}>Отложить</button>
+        <button type="button" class="confirm" {...inert} onclick={applyCustom}>Отложить</button>
       </div>
     {/if}
   </div>
 {/snippet}
 
-{#if inline}
+{#if panel}
+  <div class="panel-wrap">
+    {#if snoozed}
+      <button type="button" class="choice" {...inert} onclick={() => void returnNow()}>Вернуть</button>
+    {:else}
+      {@render list()}
+    {/if}
+  </div>
+{:else if inline}
   <div class="inline-wrap">
     {#if snoozed}
       <button type="button" class="inline" onclick={() => void returnNow()}>Вернуть</button>
@@ -147,6 +161,7 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--s3);
+    width: 100%;
     min-height: var(--target);
     padding: var(--s2) var(--s4);
     border: var(--s0);
@@ -156,9 +171,10 @@
     font-size: var(--fs-body);
     text-align: left;
   }
+  .choice[aria-disabled='true'], .confirm[aria-disabled='true'] { opacity: var(--opacity-dim); cursor: default; }
   .choice :global(svg) { width: var(--icon-small); height: var(--icon-small); color: var(--muted); }
   @media (hover: hover) and (pointer: fine) {
-    .choice:hover, .confirm:hover { background: var(--popover-hover); }
+    .choice:hover:not([aria-disabled='true']), .confirm:hover:not([aria-disabled='true']) { background: var(--popover-hover); }
   }
   .custom {
     display: flex;
@@ -169,6 +185,7 @@
   }
   input {
     flex: 1 1 var(--gauge-width);
+    min-width: 0;
     min-height: var(--target);
     padding: var(--s2) var(--s3);
     border: var(--s1) solid var(--line);
@@ -197,4 +214,7 @@
   }
   .inline-wrap .choices { padding: var(--s1) 0 0; }
   .inline-wrap .choice { padding-inline: var(--s3); }
+  .panel-wrap { display: flex; flex-direction: column; min-width: 0; }
+  .panel-wrap .choices { padding: 0; }
+  .panel-wrap .choice { padding-inline: var(--s4); }
 </style>

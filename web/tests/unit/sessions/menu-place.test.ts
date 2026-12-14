@@ -17,4 +17,12 @@ describe("session menu placement", () => {
   it("starts_at_the_top_when_it_is_taller_than_the_list", () => {
     expect(menuTop({ full: 900, height: 600, rowTop: 200, rowBottom: 280 })).toBe(0);
   });
+
+  it("stays_at_the_top_when_the_row_scrolled_above_the_list", () => {
+    expect(menuTop({ full: 300, height: 600, rowTop: -200, rowBottom: -130 })).toBe(0);
+  });
+
+  it("stays_at_the_bottom_edge_when_the_row_scrolled_below_the_list", () => {
+    expect(menuTop({ full: 300, height: 600, rowTop: 900, rowBottom: 970 })).toBe(300);
+  });
 });

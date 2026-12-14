@@ -3,18 +3,16 @@
   import { deleteConversation, getConversation, patchConversation, pinConversationInGroup, setConversationGroups, patchSettings, setCrunch, unpinConversationInGroup } from '#lib/api/client.js';
   import { errorText } from '#lib/api/errors.js';
   import { intents } from '#lib/ops/intent.js';
-  import { stopSession } from '#lib/screens/chat/controls.js';
+  import { clearSnooze, setNotificationsMuted, stopSession } from '#lib/screens/chat/controls.js';
   import { isTouchPrimary } from '#lib/composer/sendRules.js';
   import { PERMISSION_MODES, effortLabel, permissionLabel, permissionPickerHint, permissionValue } from '#lib/format/labels.js';
   import { catalogModelLabel } from '#lib/format/modelResolution.js';
   import ModelResolutionNote from './ModelResolutionNote.svelte';
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import Button from '#lib/ui/Button.svelte';
   import ChipToggle from '#lib/ui/ChipToggle.svelte';
   import ColorSwatches from '#lib/ui/ColorSwatches.svelte';
   import ConfirmDialog from '#lib/ui/ConfirmDialog.svelte';
-  import Disclosure from '#lib/ui/Disclosure.svelte';
-  import Field from '#lib/ui/Field.svelte';
   import Icon from '#lib/ui/Icon.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
   import { loadLazy } from '#lib/pwa/lazy.js';
@@ -28,10 +26,10 @@
   import type { ModelOption } from '#lib/models/picker.js';
   import type { Component } from 'svelte';
   import { turnRunning, turnText, type Activity } from './activityText';
-  import { COLOR_KEYS, COLOR_NAMES } from './colors';
+  import { COLOR_KEYS, COLOR_NAMES, colorVar } from './colors';
   import { groupPinAt } from './grouping';
   import SnoozeMenu from './SnoozeMenu.svelte';
-  import MuteMenu from './MuteMenu.svelte';
+  import SheetSwitch from './SheetSwitch.svelte';
   import { isSnoozed, limitResetAt } from './snooze';
   import { menuTop } from './menuPlace';
 
@@ -43,6 +41,8 @@
     touch = isTouchPrimary(),
     anchor = 0,
     anchorTop = 0,
+    anchorNode = null,
+    opener: givenOpener = null,
     ongroups,
     onclose,
     ontrashed
@@ -55,21 +55,41 @@
     touch?: boolean;
     anchor?: number;
     anchorTop?: number;
+    /** Строка, по которой открыто окно: копия в «Ждут вас» или обычная строка. */
+    anchorNode?: HTMLElement | null;
+    /** Кнопка строки, открывшая окно: фокус возвращается именно к ней. */
+    opener?: HTMLElement | null;
     ongroups?: () => void;
     onclose: () => void;
     ontrashed?: (id: string) => void;
   } = $props();
+
+  type DetailView = 'snooze' | 'groups' | 'color' | 'settings';
+  type View = 'root' | DetailView;
+  const DETAIL_TITLES: Record<DetailView, string> = {
+    snooze: 'Отложить',
+    groups: 'Группы',
+    color: 'Цвет',
+    settings: 'Настройки сессии'
+  };
 
   const STOP_POLLS = 60;
   const STOP_POLL_MS = 500;
   const seed = untrack(() => item);
   // Окно живёт до смены строки или вкладки: группа закрепления не меняется на лету.
   const pinGroup = untrack(() => group);
+  let view = $state<View>('root');
   let title = $state(seed.title);
+  let editing = $state(false);
   let pinned = $state(seed.pinned);
   let groupPinned = $state(!!pinGroup && groupPinAt(seed, pinGroup.id) !== null);
-  let chosen = $state(seed.color ?? 'neutral');
+  let color = $state<string | null>(seed.color ?? null);
   let members = $state(seed.groups.slice());
+  let notificationsEnabled = $state(!seed.notifications_muted);
+  let notificationsBusy = $state(false);
+  let liveMuted = untrack(() => Boolean(item.notifications_muted));
+  let snoozeBusy = $state(false);
+  const snoozeInert = $derived(snoozeBusy ? { 'aria-disabled': true } : {});
   let model = $state(seed.model ?? 'opus');
   type ModelPickerProps = {
     id?: string;
@@ -80,10 +100,10 @@
     disabled?: boolean;
     onchange?: (value: string) => void;
   };
-  // Список моделей нужен только после раскрытия настроек: он грузится куском, а не вместе со списком сессий.
+  // Список моделей нужен только после входа в настройки: он грузится куском, а не вместе со списком сессий.
   let ModelPicker = $state<Component<ModelPickerProps> | null>(null);
   $effect(() => {
-    if (!ModelPicker) void loadLazy(() => import('#lib/models/ModelPicker.svelte'), (value) => { ModelPicker = value; });
+    if (view === 'settings' && !ModelPicker) void loadLazy(() => import('#lib/models/ModelPicker.svelte'), (value) => { ModelPicker = value; });
   });
   let effort = $state(seed.effort ?? 'medium');
   let permission = $state(permissionValue(seed.permission_mode));
@@ -160,6 +180,14 @@
       crunch = !value;
     });
   });
+  // Живое событие строки обновляет переключатель, если владелец не ждёт ответа своего нажатия.
+  $effect(() => {
+    const value = Boolean(item.notifications_muted);
+    if (value === liveMuted) return;
+    liveMuted = value;
+    if (!notificationsBusy) notificationsEnabled = !value;
+  });
+
   const harness = $derived(machine?.harnesses.find((entry) => entry.id === item.harness.id));
   const known = (values: string[], current: string) => (values.includes(current) ? values : [current, ...values]);
   const modelOptions = $derived(known(harness?.models.map((entry) => entry.id) ?? [], model).map((value) => { const entry = harness?.models.find((candidate) => candidate.id === value); return { value, label: entry ? catalogModelLabel(entry) : value, free: entry?.free, benchmarks: entry?.benchmarks, missing: !entry }; }));
@@ -169,12 +197,28 @@
     permission
   ).map((value) => ({ value, label: permissionLabel(value) })));
   const swatches = COLOR_KEYS.map((key) => ({ key, name: COLOR_NAMES[key] }));
+  const memberNames = $derived(groups.filter((entry) => members.includes(entry.id)).map((entry) => entry.name));
+  const groupsSummary = $derived(groups.length === 0 ? 'Нет групп' : memberNames.length > 0 ? memberNames.join(', ') : 'Не выбраны');
+  const groupsSummaryTitle = $derived(memberNames.join(', '));
 
   let panel = $state<HTMLElement | null>(null);
   let content = $state<HTMLElement | null>(null);
+  let rootHeading = $state<HTMLElement | null>(null);
+  let titleInput = $state<HTMLInputElement | null>(null);
+  let detailBack = $state<HTMLButtonElement | null>(null);
   let top = $state(untrack(() => anchor));
   let room = $state<number | null>(null);
-  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const openingRow = untrack(() => anchorNode);
+  const openingAnchor = { top: untrack(() => anchorTop), bottom: untrack(() => anchor) };
+  const active = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+  const rowTrigger = untrack(() => openingRow?.querySelector<HTMLElement>('button[aria-label^="Действия"]') ?? null);
+  const activeInRow = active && openingRow?.contains(active) ? active : null;
+  const opener = untrack(() => givenOpener ?? activeInRow ?? rowTrigger ?? active);
+
+  function focusOpener() {
+    const target = opener?.isConnected ? opener : rowTrigger?.isConnected ? rowTrigger : null;
+    target?.focus({ preventScroll: true });
+  }
 
   function place() {
     const parent = panel?.offsetParent;
@@ -182,33 +226,97 @@
     const height = parent.clientHeight;
     const style = getComputedStyle(panel);
     const full = content.offsetHeight + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-    top = menuTop({ full, height, rowTop: anchorTop, rowBottom: anchor });
-    room = height - top;
+    // Строка могла сдвинуться прокруткой, размером окна или исчезнуть: берём только свой якорь, иначе исходную рамку.
+    let rowTop = openingAnchor.top;
+    let rowBottom = openingAnchor.bottom;
+    if (openingRow?.isConnected && parent.contains(openingRow)) {
+      const box = openingRow.getBoundingClientRect();
+      const origin = parent.getBoundingClientRect().top;
+      rowTop = box.top - origin;
+      rowBottom = box.bottom - origin;
+    }
+    top = menuTop({ full, height, rowTop, rowBottom });
+    room = Math.max(0, height - top);
+  }
+
+  function onWindowKeydown(event: KeyboardEvent) {
+    if (event.key !== 'Escape' || event.defaultPrevented || view === 'root') return;
+    // Открытый поверх выбор модели закрывает свой лист, а не возвращает меню сессии назад.
+    const topDialog = [...document.querySelectorAll('dialog[open]')].at(-1);
+    if (topDialog && content && !topDialog.contains(content)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    void goRoot(view);
   }
 
   onMount(() => {
     place();
-    if (!panel || !content || typeof ResizeObserver === 'undefined') return;
-    // Предупреждение архива и настройки меняют высоту: окно целиком остаётся на экране.
-    const observer = new ResizeObserver(() => place());
-    observer.observe(content);
-    return () => observer.disconnect();
+    if (!touch) rootHeading?.focus({ preventScroll: true });
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== 'undefined') {
+      // Предупреждение архива и подстраницы меняют высоту: окно целиком остаётся на экране.
+      observer = new ResizeObserver(() => place());
+      if (content) observer.observe(content);
+      if (panel?.offsetParent instanceof HTMLElement) observer.observe(panel.offsetParent);
+    }
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    window.addEventListener('keydown', onWindowKeydown, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+      window.removeEventListener('keydown', onWindowKeydown, true);
+    };
   });
 
+  function resetScroll() {
+    if (panel) panel.scrollTop = 0;
+    const body = content?.closest<HTMLElement>('.body');
+    if (body) body.scrollTop = 0;
+  }
+
+  async function showDetail(next: DetailView) {
+    if (view === next) return;
+    if (editing) void finishEdit();
+    saveError = '';
+    view = next;
+    await tick();
+    resetScroll();
+    place();
+    detailBack?.focus({ preventScroll: true });
+  }
+
+  async function goRoot(from: DetailView) {
+    saveError = '';
+    view = 'root';
+    await tick();
+    resetScroll();
+    place();
+    const trigger = content?.querySelector<HTMLElement>(`[data-root-action="${from}"]`);
+    trigger?.focus({ preventScroll: true });
+  }
+
   function dismiss() {
-    void saveTitle();
+    if (editing) void finishEdit();
     onclose();
-    opener?.focus();
+    focusOpener();
   }
 
   function dismissBy(reason: DismissReason) {
     if (reason === 'escape') return dismiss();
     // Нажатие снаружи уже забрало фокус себе, и поле может исчезнуть раньше своего blur.
-    void saveTitle();
+    if (editing) void finishEdit();
     onclose();
   }
 
-  const ownToggle = (target: Element) => target.closest(`[data-session="${CSS.escape(item.id)}"] button`) !== null;
+  function closeFromSheet() {
+    if (editing) void finishEdit();
+    onclose();
+    focusOpener();
+  }
+
+  const ownToggle = (target: Element) => Boolean(openingRow?.isConnected && openingRow.contains(target) && target.closest('button'));
 
   const reasonText: Record<string, string> = {
     crunch: 'кранч',
@@ -220,28 +328,95 @@
     return list.map((reason) => (reason === 'live_execution' ? turn || 'идёт ход агента' : (reasonText[reason] ?? 'активная работа')));
   }
 
-  async function patch(body: { title?: string; color?: string; pinned?: boolean; archived?: boolean; force?: boolean }) {
+  async function patch(body: { title?: string; color?: string | null; pinned?: boolean; archived?: boolean; force?: boolean }) {
     const id = item.id;
     await intents.run(`conversation:${id}:${JSON.stringify(body)}`, (key) => patchConversation(id, body, key));
   }
 
   async function saveTitle() {
     const next = title.trim();
-    if (next === item.title || next === sentTitle) return;
+    if (!next) {
+      title = sentTitle;
+      return;
+    }
+    if (next === item.title || next === sentTitle) {
+      title = next;
+      return;
+    }
     const before = sentTitle;
     sentTitle = next;
-    await attempt('Не удалось переименовать', () => patch({ title: next }), () => {
+    const ok = await attempt('Не удалось переименовать', () => patch({ title: next }), () => {
       sentTitle = before;
       title = before;
     });
+    if (ok) title = next;
   }
 
-  async function saveColor(value: string) {
-    const before = chosen;
-    chosen = value;
+  async function startEdit() {
+    editing = true;
+    await tick();
+    titleInput?.focus();
+    titleInput?.select();
+  }
+
+  async function finishEdit() {
+    if (!editing) return;
+    editing = false;
+    const next = title.trim();
+    if (!next) {
+      title = sentTitle;
+      return;
+    }
+    title = next;
+    await saveTitle();
+  }
+
+  async function cancelEdit() {
+    if (!editing) return;
+    editing = false;
+    title = sentTitle;
+    await tick();
+    const pencil = content?.querySelector<HTMLElement>('button[aria-label="Переименовать"]');
+    (pencil ?? rootHeading)?.focus({ preventScroll: true });
+  }
+
+  async function saveColor(value: string | null) {
+    if (value === color) return;
+    const before = color;
+    color = value;
     await attempt('Не удалось сменить цвет', () => patch({ color: value }), () => {
-      chosen = before;
+      color = before;
     });
+  }
+
+  async function toggleNotifications(enabled: boolean) {
+    if (notificationsBusy) return;
+    saveError = '';
+    const before = notificationsEnabled;
+    notificationsEnabled = enabled;
+    notificationsBusy = true;
+    try {
+      await setNotificationsMuted(item.id, !enabled);
+    } catch (err) {
+      notificationsEnabled = before;
+      saveError = errorText(err, 'Не удалось изменить уведомления');
+    } finally {
+      notificationsBusy = false;
+    }
+  }
+
+  async function returnSnoozed() {
+    if (snoozeBusy) return;
+    saveError = '';
+    snoozeBusy = true;
+    try {
+      await clearSnooze(item.id);
+      onclose();
+    } catch (err) {
+      saveError = errorText(err, 'Не удалось отложить сессию');
+    } finally {
+      snoozeBusy = false;
+    }
   }
 
   async function saveSetting(body: { model?: string; effort?: string; permission_mode?: string }, revert: () => void) {
@@ -396,53 +571,141 @@
 </script>
 
 {#snippet closeButton()}
-  <div class="close"><IconButton icon="close" label="Закрыть" onclick={dismiss} /></div>
+  <IconButton icon="close" label="Закрыть" onclick={dismiss} />
 {/snippet}
 
-{#snippet fields(close = false)}
-  <div class="fields" bind:this={content}>
-    <Field label={touch ? 'Переименовать' : 'Название · Enter сохраняет'} trailing={close ? closeButton : undefined}>
-      {#snippet children({ id })}
-        <input {id} bind:value={title} aria-label="Название" onkeydown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void saveTitle(); } }} onblur={() => void saveTitle()} />
-      {/snippet}
-    </Field>
-    <div class="line">
-      <span class="caption">Цвет</span>
-      <ColorSwatches label="Цвет" options={swatches} value={chosen} onchange={(key) => void saveColor(key)} />
-    </div>
-    <div class="rows">
-      {#if pinGroup}
-        <Toggle
-          block
-          icon="pin"
-          label={groupPinned ? `Открепить в группе «${pinGroup.name}»` : `Закрепить в группе «${pinGroup.name}»`}
-          bind:checked={groupPinned}
+{#snippet head()}
+  {#if view === 'root'}
+    <div class="head">
+      <span class="color-dot" data-color-dot data-color={color ?? 'none'} style:background={`var(${colorVar(color)})`} aria-hidden="true"></span>
+      {#if editing}
+        <input
+          class="title-input"
+          bind:this={titleInput}
+          bind:value={title}
+          aria-label="Название"
+          onkeydown={(event) => {
+            if (event.key === 'Enter') { event.preventDefault(); void finishEdit(); }
+            else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); void cancelEdit(); }
+          }}
+          onblur={() => void finishEdit()}
         />
       {:else}
-        <Toggle block icon="pin" label="Закрепить" bind:checked={pinned} />
+        <h3 class="sheet-title" tabindex="-1" bind:this={rootHeading} title={title}>{title}</h3>
       {/if}
-      <div class="groups">
-        <div class="line">
-          <span class="caption">Группы</span>
-          <span class="line-actions">
-            {#if ongroups}<button type="button" class="link" onclick={ongroups}>Изменить список</button>{/if}
-            <SnoozeMenu
-              inline
-              conversationId={item.id}
-              snoozed={isSnoozed(item)}
-              resetAt={limitResetAt(item.queue)}
-              ondone={onclose}
-              onerror={(err) => (saveError = errorText(err, 'Не удалось отложить сессию'))}
+      <div class="head-actions">
+        {#if !editing}
+          <IconButton icon="edit" label="Переименовать" onclick={() => void startEdit()} />
+        {/if}
+        {#if !touch}{@render closeButton()}{/if}
+      </div>
+    </div>
+  {:else}
+    <div class="head">
+      <button type="button" class="back" aria-label="Назад" bind:this={detailBack} onclick={() => { if (view !== 'root') void goRoot(view); }}>
+        <Icon name="back" /><span>Назад</span>
+      </button>
+      <h3 class="detail-title">{DETAIL_TITLES[view]}</h3>
+      {#if !touch}{@render closeButton()}{/if}
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet fields()}
+  <div class="sheet-view" bind:this={content}>
+    {@render head()}
+    {#if view === 'root'}
+      <div class="actions" role="group" aria-label="Действия с сессией">
+        <div class="action-row" data-row="pin">
+          {#if pinGroup}
+            <SheetSwitch
+              icon="pin"
+              label={groupPinned ? `Открепить в группе «${pinGroup.name}»` : `Закрепить в группе «${pinGroup.name}»`}
+              checked={groupPinned}
+              onchange={(next) => { groupPinned = next; }}
             />
-            <MuteMenu
-              inline
-              conversationId={item.id}
-              muted={Boolean(item.notifications_muted)}
-              ondone={onclose}
-              onerror={(err) => (saveError = errorText(err, 'Не удалось изменить уведомления'))}
-            />
-          </span>
+          {:else}
+            <SheetSwitch icon="pin" label="Закрепить" checked={pinned} onchange={(next) => { pinned = next; }} />
+          {/if}
         </div>
+        <button
+          type="button"
+          class="action-row action-button"
+          data-row="snooze"
+          data-root-action="snooze"
+          {...snoozeInert}
+          onclick={() => (isSnoozed(item) ? void returnSnoozed() : void showDetail('snooze'))}
+        >
+          <span class="row-icon"><Icon name="clock" /></span>
+          <span class="row-label">{isSnoozed(item) ? 'Вернуть' : 'Отложить'}</span>
+          {#if !isSnoozed(item)}<span class="chevron"><Icon name="chevron" /></span>{/if}
+        </button>
+        <div class="action-row" data-row="notifications">
+          <SheetSwitch
+            icon={notificationsEnabled ? 'bell' : 'bellOff'}
+            label="Уведомления"
+            checked={notificationsEnabled}
+            disabled={notificationsBusy}
+            onchange={(next) => void toggleNotifications(next)}
+          />
+        </div>
+        <button type="button" class="action-row action-button" data-row="groups" data-root-action="groups" onclick={() => void showDetail('groups')}>
+          <span class="row-icon"><Icon name="folder" /></span>
+          <span class="row-label">Группы</span>
+          <span class="summary" title={groupsSummaryTitle}>{groupsSummary}</span>
+          <span class="chevron"><Icon name="chevron" /></span>
+        </button>
+        <button type="button" class="action-row action-button" data-row="color" data-root-action="color" onclick={() => void showDetail('color')}>
+          <span class="row-icon"><span class="swatch" data-color-swatch data-color={color ?? 'none'} style:background={`var(${colorVar(color)})`} aria-hidden="true"></span></span>
+          <span class="row-label">Цвет</span>
+          <span class="trail-dot" data-color={color ?? 'none'} style:background={`var(${colorVar(color)})`} aria-hidden="true"></span>
+          <span class="chevron"><Icon name="chevron" /></span>
+        </button>
+        <button type="button" class="action-row action-button" data-row="settings" data-root-action="settings" onclick={() => void showDetail('settings')}>
+          <span class="row-icon"><Icon name="sliders" /></span>
+          <span class="row-label">Настройки сессии</span>
+          <span class="chevron"><Icon name="chevron" /></span>
+        </button>
+      </div>
+      <div class="lower">
+        {#if item.archived}
+          <button type="button" class="action-row action-button" onclick={() => void unarchive()}>
+            <span class="row-icon"><Icon name="archive" /></span>
+            <span class="row-label">Вернуть из архива</span>
+          </button>
+        {:else}
+          <button type="button" class="action-row action-button" onclick={() => void archive(false)}>
+            <span class="row-icon"><Icon name="archive" /></span>
+            <span class="row-label">В архив</span>
+          </button>
+          {#if reasons.length > 0}
+            <p class="note">Сначала подтвердите: {reasons.join(', ')}</p>
+            <div class="force"><Button onclick={() => void archive(true)}>Всё равно архивировать</Button></div>
+          {/if}
+        {/if}
+        <button type="button" class="action-row action-button remove" onclick={() => void askDelete()}>
+          <span class="row-icon"><Icon name="trash" /></span>
+          <span class="row-label">Переместить в корзину</span>
+        </button>
+      </div>
+    {:else if view === 'snooze'}
+      <div class="detail-body">
+        <SnoozeMenu
+          panel
+          conversationId={item.id}
+          snoozed={isSnoozed(item)}
+          resetAt={limitResetAt(item.queue)}
+          ondone={onclose}
+          onerror={(err) => (saveError = errorText(err, 'Не удалось отложить сессию'))}
+        />
+      </div>
+    {:else if view === 'groups'}
+      <div class="detail-body">
+        {#if ongroups}
+          <div class="detail-top">
+            <button type="button" class="link" onclick={ongroups}>Изменить список</button>
+          </div>
+        {/if}
         {#if groups.length > 0}
           <div class="chips">
             {#each groups as group (group.id)}
@@ -453,37 +716,28 @@
           <p class="note">Групп пока нет</p>
         {/if}
       </div>
-      <Disclosure flat icon="sliders" title="Настройки сессии">
-        <div class="fields">
-          <div class="pair">
-            {#if ModelPicker}<ModelPicker id="sheet-model" label="Модель" harness={item.harness.id} options={modelOptions} bind:value={model} onchange={(next) => void saveModel(next)} />{/if}
-            <Select id="sheet-effort" label="Усилие" options={effortOptions} bind:value={effort} onchange={() => void saveEffort(effort)} />
-          </div>
-          <ModelResolutionNote entry={harness?.models.find((entry) => entry.id === model)} />
-          <Select id="sheet-permission" label="Режим разрешений" hint={permissionPickerHint(permission, harness?.provider ?? item.harness?.provider, harness?.sandbox_unavailable)} options={permissionOptions} bind:value={permission} onchange={() => void savePermission(permission)} />
-          <Toggle block label="Автопродолжение после лимитов" bind:checked={crunch} />
-          {#if crunch}
-            <Textarea id="sheet-resume" label="Текст продолжения" rows={2} bind:value={resumeText} onblur={() => void saveCrunch()} />
-          {/if}
-        </div>
-      </Disclosure>
-    </div>
-    {#if item.archived}
-      <button type="button" class="archive" onclick={() => void unarchive()}>
-        <Icon name="archive" /><span>Вернуть из архива</span><small>Сессия вернётся в список</small>
-      </button>
+    {:else if view === 'color'}
+      <div class="detail-body">
+        <ColorSwatches label="Цвет" options={swatches} value={color ?? ''} onchange={(key) => void saveColor(key)} />
+        <button type="button" class="clear-color" aria-pressed={color === null} onclick={() => void saveColor(null)}>
+          <span class="clear-dot" aria-hidden="true"></span>
+          <span>Без цвета</span>
+        </button>
+      </div>
     {:else}
-      <button type="button" class="archive" onclick={() => void archive(false)}>
-        <Icon name="archive" /><span>В архив</span><small>История сохранится</small>
-      </button>
-      {#if reasons.length > 0}
-        <p class="note">Сначала подтвердите: {reasons.join(', ')}</p>
-        <Button onclick={() => void archive(true)}>Всё равно архивировать</Button>
-      {/if}
+      <div class="detail-body fields">
+        <div class="pair">
+          {#if ModelPicker}<ModelPicker id="sheet-model" label="Модель" harness={item.harness.id} options={modelOptions} bind:value={model} onchange={(next) => void saveModel(next)} />{/if}
+          <Select id="sheet-effort" label="Усилие" options={effortOptions} bind:value={effort} onchange={() => void saveEffort(effort)} />
+        </div>
+        <ModelResolutionNote entry={harness?.models.find((entry) => entry.id === model)} />
+        <Select id="sheet-permission" label="Режим разрешений" hint={permissionPickerHint(permission, harness?.provider ?? item.harness?.provider, harness?.sandbox_unavailable)} options={permissionOptions} bind:value={permission} onchange={() => void savePermission(permission)} />
+        <Toggle block label="Автопродолжение после лимитов" bind:checked={crunch} />
+        {#if crunch}
+          <Textarea id="sheet-resume" label="Текст продолжения" rows={2} bind:value={resumeText} onblur={() => void saveCrunch()} />
+        {/if}
+      </div>
     {/if}
-    <button type="button" class="archive remove" onclick={() => void askDelete()}>
-      <Icon name="trash" /><span>Переместить в корзину</span><small>Можно вернуть в течение 24 часов</small>
-    </button>
     {#if saveError}<p class="error" role="alert">{saveError}</p>{/if}
     {#if stopping}<p class="note" role="status">Останавливаю процесс</p>{/if}
     {#if deleteError}<p class="error" role="alert">{deleteError}</p>{/if}
@@ -502,10 +756,10 @@
 {/if}
 
 {#if touch}
-  <Sheet open title="Меню сессии" onclose={() => { void saveTitle(); onclose(); }}>{@render fields()}</Sheet>
+  <Sheet open title="Меню сессии" onclose={() => closeFromSheet()}>{@render fields()}</Sheet>
 {:else}
   <div class="popover" role="dialog" aria-label="Сессия" bind:this={panel} use:dismissable={{ onclose: dismissBy, keep: ownToggle }} style:top={`${top}px`} style:max-height={room === null ? undefined : `${room}px`}>
-    {@render fields(true)}
+    {@render fields()}
   </div>
 {/if}
 
@@ -524,22 +778,67 @@
     animation: popover-enter var(--duration-fast) var(--ease);
   }
   @keyframes popover-enter { from { opacity: 0; transform: translateY(var(--shift-label)); } to { opacity: 1; transform: none; } }
-  .close { display: inline-flex; flex: none; }
-  .fields { display: flex; flex-direction: column; gap: var(--s6); }
+  .sheet-view { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
+  .head { display: flex; align-items: center; gap: var(--s4); min-width: 0; }
+  .color-dot { flex: none; width: var(--s6); height: var(--s6); border-radius: var(--radius-round); background: var(--muted); }
+  .sheet-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-title); font-weight: var(--weight-semibold); line-height: var(--lh-tight); }
+  .sheet-title:focus, .detail-title:focus { outline: none; }
+  .title-input { flex: 1; min-width: 0; min-height: var(--target); padding: var(--s4) var(--s6); border: var(--s0); border-radius: var(--radius-sm); background: var(--raised); font-size: var(--fs-input); }
+  .head-actions { flex: none; display: flex; align-items: center; gap: var(--s1); }
+  .back { flex: none; display: inline-flex; align-items: center; gap: var(--s2); min-height: var(--target); min-width: var(--target); padding: var(--s2) var(--s4) var(--s2) var(--s2); border: var(--s0); border-radius: var(--radius-sm); background: var(--transparent); color: var(--accent-link); font-size: var(--fs-meta); }
+  .back :global(svg) { width: var(--icon); height: var(--icon); }
+  .detail-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-title); }
+  .actions { display: flex; flex-direction: column; min-width: 0; }
+  .action-row { position: relative; display: flex; align-items: center; min-width: 0; }
+  .actions > .action-row + .action-row::before, .lower > .action-row + .action-row::before {
+    content: '';
+    position: absolute;
+    top: var(--s0);
+    left: var(--s0);
+    right: var(--s0);
+    height: var(--hairline);
+    background: var(--line);
+    pointer-events: none;
+  }
+  .action-button {
+    gap: var(--s5);
+    width: 100%;
+    min-height: var(--target);
+    padding: var(--s2) var(--s4);
+    border: var(--s0);
+    border-radius: var(--radius-sm);
+    background: var(--transparent);
+    color: var(--text);
+    font-size: var(--fs-body);
+    text-align: left;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .action-button:hover:not([aria-disabled='true']) { background: var(--popover-hover); }
+  }
+  .action-button[aria-disabled='true'] { opacity: var(--opacity-dim); cursor: default; }
+  .row-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--secondary); }
+  .row-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .summary { flex: 0 1 auto; min-width: 0; max-width: 50%; overflow: hidden; color: var(--secondary); font-size: var(--fs-meta); text-overflow: ellipsis; white-space: nowrap; }
+  .chevron { flex: none; display: inline-flex; color: var(--muted); }
+  .chevron :global(svg) { width: var(--icon-small); height: var(--icon-small); }
+  .swatch { display: block; width: var(--icon); height: var(--icon); border-radius: var(--radius-round); }
+  .trail-dot { flex: none; width: var(--mark-large); height: var(--mark-large); border-radius: var(--radius-round); }
+  .lower { display: flex; flex-direction: column; padding-top: var(--s4); border-top: var(--hairline) solid var(--line); min-width: 0; }
+  .lower .remove { color: var(--danger); }
+  .lower .remove .row-icon { color: var(--danger); }
+  @media (hover: hover) and (pointer: fine) {
+    .lower .remove:hover { background: var(--danger-soft); }
+  }
+  .detail-body { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
+  .fields { gap: var(--s6); }
   .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--gauge-width)), 1fr)); gap: var(--s4); }
-  .line { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); flex-wrap: wrap; }
-  .caption { color: var(--secondary); font-size: var(--fs-meta); }
-  .rows { display: flex; flex-direction: column; gap: var(--s2); padding: var(--s2) var(--s6); border-radius: var(--radius-card); background: var(--raised); }
-  .groups { display: flex; flex-direction: column; gap: var(--s2); padding-block: var(--s2); }
   .chips { display: flex; flex-wrap: wrap; gap: var(--s3); }
-  .line-actions { display: flex; align-items: center; gap: var(--s3); min-width: 0; flex-wrap: wrap; }
-  .link { min-height: var(--target); padding-inline: var(--s2); border-radius: var(--radius-sm); background: var(--transparent); color: var(--accent-link); font-size: var(--fs-meta); }
-  .note { margin: 0; color: var(--muted); font-size: var(--fs-sm); }
-  /* Подпись и подсказка стоят друг под другом: строка не ломает название и обе строки листа одной высоты. */
-  .archive { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: var(--s6); row-gap: var(--s1); align-items: center; width: 100%; min-height: var(--target); padding: var(--s2) var(--s6); border-radius: var(--radius-card); background: var(--raised); color: var(--text); text-align: left; }
-  .archive > :global(svg) { grid-row: 1 / span 2; align-self: center; }
-  .archive span { grid-column: 2; min-width: 0; }
-  .archive small { grid-column: 2; min-width: 0; }
-  .remove { background: var(--danger-soft); color: var(--danger); }
-  .error { margin: 0; color: var(--danger); font-size: var(--fs-sm); }
+  .detail-top { display: flex; justify-content: flex-end; }
+  .link { min-height: var(--target); padding-inline: var(--s4); border-radius: var(--radius-sm); background: var(--transparent); color: var(--accent-link); font-size: var(--fs-meta); }
+  .clear-color { display: flex; align-items: center; gap: var(--s4); width: 100%; min-height: var(--target); padding: var(--s2) var(--s4); border: var(--s0); border-radius: var(--radius-sm); background: var(--transparent); color: var(--text); text-align: left; }
+  .clear-color[aria-pressed='true'] { background: var(--selected); }
+  .clear-dot { flex: none; width: var(--icon); height: var(--icon); border-radius: var(--radius-round); border: var(--focus-width) solid var(--control-line); }
+  .note { margin: var(--s2) var(--s4); color: var(--secondary); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .force { display: flex; padding: var(--s2) var(--s4); }
+  .error { margin: 0; color: var(--danger); font-size: var(--fs-sm); overflow-wrap: anywhere; }
 </style>

@@ -13,6 +13,13 @@ vi.mock("#lib/api/client.js", () => ({
   patchConversation: vi.fn(),
   patchSettings: vi.fn(),
   setConversationGroups: vi.fn(),
+  deleteConversation: vi.fn(),
+  pinConversationInGroup: vi.fn(),
+  unpinConversationInGroup: vi.fn(),
+  setSnooze: vi.fn(),
+  clearSnooze: vi.fn(),
+  setNotificationsMuted: vi.fn(),
+  stop: vi.fn(),
 }));
 
 const row = {
@@ -25,6 +32,7 @@ const row = {
   effort: "medium",
   permission_mode: "default",
   crunch: { enabled: false },
+  notifications_muted: false,
 } as unknown as ListRow;
 
 describe("sessions/SessionSheet", () => {
@@ -45,9 +53,17 @@ describe("sessions/SessionSheet", () => {
       props: { item: row, groups: [], touch: false, onclose: () => undefined },
     });
     flushSync();
-    const crunch = [
-      ...target.querySelectorAll<HTMLInputElement>('input[role="switch"]'),
-    ].at(-1)!;
+    const settings = [...target.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.getAttribute("aria-label") === "Настройки сессии" || button.textContent?.includes("Настройки сессии"),
+    );
+    expect(settings).not.toBeUndefined();
+    settings!.click();
+    flushSync();
+    const crunch = await vi.waitFor(() => {
+      const found = [...target.querySelectorAll<HTMLInputElement>('input[role="switch"]')].at(-1);
+      expect(found).not.toBeUndefined();
+      return found!;
+    });
 
     crunch.click();
     flushSync();

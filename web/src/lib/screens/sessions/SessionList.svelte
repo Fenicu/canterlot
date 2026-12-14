@@ -84,6 +84,9 @@
   let searchError = $state('');
   let sheetId = $state('');
   let sheetRow = $state({ top: 0, bottom: 0 });
+  let sheetOrigin = $state.raw<HTMLElement | null>(null);
+  let sheetOpener = $state.raw<HTMLElement | null>(null);
+  let sheetSeq = $state(0);
   // Карточка сессии нужна только после касания строки: список грузит её отдельным куском.
   type SessionSheetComponent = Component<ComponentProps<typeof SessionSheet>>;
   let Sheet = $state<SessionSheetComponent | null>(null);
@@ -275,11 +278,11 @@
     void query;
     void path;
     untrack(() => {
-      sheetId = '';
+      closeSheet();
     });
   });
   $effect(() => {
-    if (sheetId && !sheetItem) sheetId = '';
+    if (sheetId && !sheetItem) closeSheet();
   });
 
   $effect(() => {
@@ -335,14 +338,31 @@
     writeKidsChoice({ collapsed: kidsCollapsed, expanded: kidsExpanded });
   }
 
+  function closeSheet() {
+    sheetId = '';
+    sheetOrigin = null;
+    sheetOpener = null;
+  }
+
   function openSheet(id: string, node: HTMLElement | null = null) {
     const row = node ?? listNode?.querySelector(`[data-session="${CSS.escape(id)}"]`);
-    if (row && listNode) {
+    if (!row) return;
+    // То же нажатие по той же строке закрывает окно, а не закрывает его снаружи и открывает заново.
+    if (sheetId === id && sheetOrigin === row) {
+      closeSheet();
+      return;
+    }
+    if (listNode) {
       const box = row.getBoundingClientRect();
       const origin = listNode.getBoundingClientRect().top;
       sheetRow = { top: box.top - origin, bottom: box.bottom - origin };
     }
-    sheetId = sheetId === id ? '' : id;
+    const active = document.activeElement instanceof HTMLElement && row.contains(document.activeElement) ? document.activeElement : null;
+    // Меню действий открывает кнопка своей строки: при правом клике фокус мог уехать на ссылку строки.
+    sheetOrigin = row;
+    sheetOpener = row.querySelector<HTMLElement>('button[aria-label^="Действия"]') ?? active;
+    sheetSeq += 1;
+    sheetId = id;
   }
 
   function resetSearch() {
@@ -383,7 +403,7 @@
   });
 
   function ontrashed(id: string) {
-    sheetId = '';
+    closeSheet();
     trashToast = { id, key: crypto.randomUUID() };
     trashError = '';
     if (page.params.id === id) void goto(resolve('sessions'));
@@ -564,15 +584,17 @@
   </div>
   </div>
   {#if sheetItem && Sheet}
-    {#key sheetItem.id}<Sheet
+    {#key sheetSeq}<Sheet
       item={sheetItem}
       groups={groups}
       group={sheetGroup}
       machine={runtime?.machines.items.get(sheetItem.machine.id) ?? null}
       anchor={sheetRow.bottom}
       anchorTop={sheetRow.top}
-      ongroups={() => { sheetId = ''; groupsOpen = true; }}
-      onclose={() => sheetId = ''}
+      anchorNode={sheetOrigin}
+      opener={sheetOpener}
+      ongroups={() => { closeSheet(); groupsOpen = true; }}
+      onclose={() => closeSheet()}
       ontrashed={ontrashed}
     />{/key}
   {/if}
