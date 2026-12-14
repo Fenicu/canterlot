@@ -1257,7 +1257,7 @@ mod direct_owner_input_tests {
     use crate::testkit::{self, Seed};
     use canterlot_proto::worker::v1::BlockStarted;
     use chrono::Utc;
-    use serde_json::{Value, json};
+    use serde_json::Value;
     use sqlx::PgPool;
     use uuid::Uuid;
 
@@ -1295,6 +1295,22 @@ mod direct_owner_input_tests {
         .bind(execution.execution_id)
         .bind(execution.generation)
         .execute(pool)
+        .await
+        .unwrap();
+        // Выдача переводит ввод в `dispatched` до первого кадра машины.
+        sqlx::query("update inputs set state = 'dispatched' where command_id = $1")
+            .bind(submitted.command_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        // Как на машине: сначала начало передачи, затем приём.
+        crate::delivery::receipts::apply_input_receipt(
+            pool,
+            submitted.command_id,
+            1,
+            crate::delivery::receipts::InputReceipt::TransmissionStarted,
+            Uuid::now_v7(),
+        )
         .await
         .unwrap();
         crate::delivery::receipts::apply_input_receipt(
