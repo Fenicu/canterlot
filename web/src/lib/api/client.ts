@@ -152,6 +152,41 @@ export function putConversationDraft(
   );
 }
 
+export function getInlineSuggestion(
+  conversationId: string,
+  query: { block_id: string; revision: number },
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<Ok<operations["get__api_v1_conversations__id__inline_suggestion"]>>
+> {
+  return http(
+    "GET",
+    withQuery(
+      `/api/v1/conversations/${id(conversationId)}/inline-suggestion`,
+      query,
+    ),
+    undefined,
+    opts,
+  );
+}
+
+// Явная подстановка проверенной подсказки: тело несёт только идентификаторы и привязку.
+export function insertInlineSuggestion(
+  conversationId: string,
+  body: Body<operations["post__api_v1_conversations__id__inline_suggestion"]>,
+  key: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<Ok<operations["post__api_v1_conversations__id__inline_suggestion"]>>
+> {
+  return http(
+    "POST",
+    `/api/v1/conversations/${id(conversationId)}/inline-suggestion`,
+    body,
+    keyed(key, opts),
+  );
+}
+
 export function listConversations(
   query?: Query,
   opts?: RequestOptions,

@@ -1039,6 +1039,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/conversations/{id}/inline-suggestion": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_conversations__id__inline_suggestion"];
+        put?: never;
+        post: operations["post__api_v1_conversations__id__inline_suggestion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/conversations/{id}/inputs": {
         parameters: {
             query?: never;
@@ -4721,6 +4737,72 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
+        /** @description Живая привязка к пустому полю ввода: только на текущий успешный ход. */
+        InlineSuggestionInsert: {
+            /** @description Непрозрачный отпечаток происхождения, контрольной суммы, пустого поля и настроек. */
+            binding: string;
+            /**
+             * Format: int64
+             * @description Ревизия пустого поля из забора №270.
+             */
+            empty_revision: number;
+            source: components["schemas"]["InlineSuggestionSource"];
+        };
+        /** @description Успех подстановки — обычная ревизия черновика и та же привязка, без текста. */
+        InlineSuggestionInserted: {
+            binding: string;
+            /** Format: int64 */
+            draft_revision: number;
+            draft_updated_at?: string | null;
+            source: components["schemas"]["InlineSuggestionSource"];
+        };
+        /** @description Происхождение проверенного предложения: только идентификаторы и ревизии, без текста. */
+        InlineSuggestionSource: {
+            /** Format: uuid */
+            block_id: string;
+            /** Format: int64 */
+            block_revision: number;
+            /**
+             * Format: int64
+             * @description Подтверждённая воркером ревизия согласия, с которой ответ получил инструкцию.
+             */
+            consent_revision: number;
+            /** Format: int64 */
+            execution_generation: number;
+            /** Format: uuid */
+            execution_id: string;
+            /** Format: uuid */
+            input_command_id: string;
+            /** Format: uuid */
+            input_id: string;
+        };
+        /** @description Проверенная терминальная фраза и её байтовые границы в тексте блока. */
+        InlineSuggestionText: {
+            /**
+             * Format: int64
+             * @description Смещение конца фразы (не включая закрывающую скобку), в байтах UTF-8.
+             */
+            end: number;
+            source: components["schemas"]["InlineSuggestionSource"];
+            /**
+             * Format: int64
+             * @description Смещение начала фразы в тексте блока, в байтах UTF-8.
+             */
+            start: number;
+            text: string;
+        };
+        /**
+         * @description Ответ проекции: `suggestion` есть и у выключенного согласия (история), `insert` — только
+         *     для текущего хода, когда поле пусто и все привязки совпали.
+         */
+        InlineSuggestionView: {
+            /** Format: uuid */
+            block_id: string;
+            insert?: components["schemas"]["InlineSuggestionInsert"] | null;
+            /** Format: int64 */
+            revision: number;
+            suggestion?: components["schemas"]["InlineSuggestionText"] | null;
+        };
         InputContentBlock: {
             text: string;
             /** @enum {string} */
@@ -4771,6 +4853,27 @@ export interface components {
              */
             rewound_by?: string | null;
             state: string;
+        };
+        /** @description Закрытая форма подстановки: ни текста, ни модели, ни пути, ни команды. */
+        InsertSuggestion: {
+            binding: string;
+            /** Format: uuid */
+            block_id: string;
+            /** Format: int64 */
+            block_revision: number;
+            /** Format: int64 */
+            consent_revision: number;
+            device_id?: string | null;
+            /** Format: int64 */
+            empty_revision: number;
+            /** Format: int64 */
+            execution_generation: number;
+            /** Format: uuid */
+            execution_id: string;
+            /** Format: uuid */
+            input_command_id: string;
+            /** Format: uuid */
+            input_id: string;
         };
         /** @description Задача и последний хвост её вывода. */
         JobDetail: {
@@ -11473,6 +11576,130 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ImagesPage"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_conversations__id__inline_suggestion: {
+        parameters: {
+            query: {
+                block_id: string;
+                /** @description Ревизия блока, которую видел клиент; устаревшая даёт пустую проекцию. */
+                revision: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Проверенная терминальная подсказка закрытого ответа и, только для текущего хода, живая привязка к пустому полю */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InlineSuggestionView"];
+                };
+            };
+            /** @description Разговор или блок не найден */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_conversations__id__inline_suggestion: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InsertSuggestion"];
+            };
+        };
+        responses: {
+            /** @description Подсказка стала обычным черновиком: ревизия и та же привязка, текста в ответе нет */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InlineSuggestionInserted"];
+                };
+            };
+            /** @description Негодная форма или привязка */
+            400: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Разговор или блок не найден */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Предложение устарело, поле занято или согласие изменилось */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */

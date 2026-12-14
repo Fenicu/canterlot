@@ -41,6 +41,7 @@ export type ServerOp =
         | ScheduledChanged
         | DraftChanged
         | PromptSuggestionChanged
+        | SuggestionConsentChanged
         | AlarmChanged
         | RoutineReportChanged
         | RoutineReportDismissed
@@ -1139,6 +1140,27 @@ export interface PromptSuggestionChanged {
       execution_id: Uuid;
       created_at: Time;
     } | null;
+  };
+}
+export interface SuggestionConsentChanged {
+  v: 1;
+  id: Uuid;
+  scope: Scope;
+  scope_seq: Seq;
+  scope_seq_from: Seq;
+  committed_at: Time;
+  committed_at_from: Time;
+  conversation_id: Uuid | null;
+  execution_id: Uuid | null;
+  correlation_id: Uuid;
+  kind: "suggestion_consent_changed";
+  /**
+   * Согласие на подсказку в основном ответе для Pi, Codex или OpenCode изменилось: харнесс, признак и ревизия без текста. Другие устройства сразу убирают активное предложение.
+   */
+  payload: {
+    harness: "pi" | "codex" | "opencode";
+    enabled: boolean;
+    revision: number;
   };
 }
 export interface AlarmChanged {
