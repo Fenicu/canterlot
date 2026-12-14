@@ -6263,6 +6263,235 @@
         }
       }
     },
+    "/api/v1/conversations/{id}/inline-suggestion": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "get__api_v1_conversations__id__inline_suggestion",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "block_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "description": "Ревизия блока, которую видел клиент; устаревшая даёт пустую проекцию.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Проверенная терминальная подсказка закрытого ответа и, только для текущего хода, живая привязка к пустому полю",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InlineSuggestionView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Разговор или блок не найден",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "post__api_v1_conversations__id__inline_suggestion",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InsertSuggestion"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Подсказка стала обычным черновиком: ревизия и та же привязка, текста в ответе нет",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InlineSuggestionInserted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Негодная форма или привязка",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Разговор или блок не найден",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Предложение устарело, поле занято или согласие изменилось",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/conversations/{id}/inputs": {
       "get": {
         "tags": [
@@ -24569,6 +24798,166 @@
           }
         }
       },
+      "InlineSuggestionInsert": {
+        "type": "object",
+        "description": "Живая привязка к пустому полю ввода: только на текущий успешный ход.",
+        "required": [
+          "binding",
+          "empty_revision",
+          "source"
+        ],
+        "properties": {
+          "binding": {
+            "type": "string",
+            "description": "Непрозрачный отпечаток происхождения, контрольной суммы, пустого поля и настроек."
+          },
+          "empty_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Ревизия пустого поля из забора №270."
+          },
+          "source": {
+            "$ref": "#/components/schemas/InlineSuggestionSource"
+          }
+        }
+      },
+      "InlineSuggestionInserted": {
+        "type": "object",
+        "description": "Успех подстановки — обычная ревизия черновика и та же привязка, без текста.",
+        "required": [
+          "draft_revision",
+          "binding",
+          "source"
+        ],
+        "properties": {
+          "binding": {
+            "type": "string"
+          },
+          "draft_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "draft_updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/InlineSuggestionSource"
+          }
+        }
+      },
+      "InlineSuggestionSource": {
+        "type": "object",
+        "description": "Происхождение проверенного предложения: только идентификаторы и ревизии, без текста.",
+        "required": [
+          "block_id",
+          "block_revision",
+          "execution_id",
+          "execution_generation",
+          "input_command_id",
+          "input_id",
+          "consent_revision"
+        ],
+        "properties": {
+          "block_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "block_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "consent_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Подтверждённая воркером ревизия согласия, с которой ответ получил инструкцию."
+          },
+          "execution_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "execution_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "input_command_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "input_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "InlineSuggestionText": {
+        "type": "object",
+        "description": "Проверенная терминальная фраза и её байтовые границы в тексте блока.",
+        "required": [
+          "text",
+          "start",
+          "end",
+          "source"
+        ],
+        "properties": {
+          "end": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Смещение конца фразы (не включая закрывающую скобку), в байтах UTF-8."
+          },
+          "source": {
+            "$ref": "#/components/schemas/InlineSuggestionSource"
+          },
+          "start": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Смещение начала фразы в тексте блока, в байтах UTF-8."
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "InlineSuggestionView": {
+        "type": "object",
+        "description": "Ответ проекции: `suggestion` есть и у выключенного согласия (история), `insert` — только\nдля текущего хода, когда поле пусто и все привязки совпали.",
+        "required": [
+          "block_id",
+          "revision"
+        ],
+        "properties": {
+          "block_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "insert": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InlineSuggestionInsert"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "suggestion": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InlineSuggestionText"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "InputContentBlock": {
         "oneOf": [
           {
@@ -24769,6 +25158,65 @@
             "type": "string"
           }
         }
+      },
+      "InsertSuggestion": {
+        "type": "object",
+        "description": "Закрытая форма подстановки: ни текста, ни модели, ни пути, ни команды.",
+        "required": [
+          "block_id",
+          "block_revision",
+          "execution_id",
+          "execution_generation",
+          "input_command_id",
+          "input_id",
+          "consent_revision",
+          "empty_revision",
+          "binding"
+        ],
+        "properties": {
+          "binding": {
+            "type": "string"
+          },
+          "block_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "block_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "consent_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "empty_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "execution_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "execution_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "input_command_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "input_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false
       },
       "JobDetail": {
         "type": "object",
