@@ -2779,6 +2779,29 @@ async fn kimi_usage_probe_reads_two_windows_from_the_real_pi() {
     assert_eq!(reply.windows.len(), 2);
 }
 
+/// Ответ каталога на настоящем Pi: насос событий и ручка идут одновременно
+/// под общим сроком, без кругов со сном и без чтения часов.
+async fn live_catalog_reply(
+    bench: &mut Bench,
+    handle: &mut canterlot_worker::adapter::SessionCatalogHandle,
+) -> canterlot_proto::worker::v1::SessionCatalogReply {
+    use std::future::poll_fn;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            tokio::select! {
+                _ = poll_fn(|cx| handle.poll_ready(cx)) => {
+                    if let Some(reply) = handle.try_take() {
+                        return reply;
+                    }
+                }
+                _ = bench.adapter.next_event() => {}
+            }
+        }
+    })
+    .await
+    .expect("live pi catalog reply timed out")
+}
+
 /// L2: настоящий Pi 1.10.0 в действующем процессе адаптера отвечает на один
 /// `get_commands` проектной проекцией: только проектные имена из
 /// `<cwd>/.pi/skills`, без пользовательского навыка и без единого запроса
@@ -2834,17 +2857,7 @@ async fn live_project_skill_catalog_lists_names_without_a_turn() {
         harness: "pi".into(),
     };
     let mut handle = bench.adapter.request_session_catalog(request.clone());
-    // Граница попыток вместо чтения часов: ответ живого Pi приходит за
-    // первые же насосные заходы, 2000 кругов — с запасом на медленную машину.
-    let mut reply = None;
-    for _ in 0..2000 {
-        if let Some(answer) = handle.try_take() {
-            reply = Some(answer);
-            break;
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(25), bench.adapter.next_event()).await;
-    }
-    let reply = reply.expect("live pi catalog reply timed out");
+    let reply = live_catalog_reply(&mut bench, &mut handle).await;
     assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
     assert_eq!(reply.request.as_ref(), Some(&request));
     let names: Vec<&str> = reply

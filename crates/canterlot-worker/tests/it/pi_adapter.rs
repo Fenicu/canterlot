@@ -4114,21 +4114,27 @@ async fn side_chat_start_is_read_only_isolated_and_no_approve() {
     bench.close().await;
 }
 
-/// Один ответ каталога из насоса адаптера: опрос ручки не должен требовать
-/// настоящего события Pi, следующая явная проверка — только после готовности.
+/// Один ответ каталога из насоса адаптера: насос и ручка продвигаются
+/// одновременно под общим сроком, без кругов со сном и без чтения часов.
 async fn catalog_reply(
     bench: &mut Bench,
     handle: &mut canterlot_worker::adapter::SessionCatalogHandle,
 ) -> canterlot_proto::worker::v1::SessionCatalogReply {
-    // Граница попыток вместо чтения часов: каждый круг — один насосный заход
-    // адаптера с коротким сроком, ответ ручки обязан прийти задолго до конца.
-    for _ in 0..750 {
-        if let Some(reply) = handle.try_take() {
-            return reply;
+    use std::future::poll_fn;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            tokio::select! {
+                _ = poll_fn(|cx| handle.poll_ready(cx)) => {
+                    if let Some(reply) = handle.try_take() {
+                        return reply;
+                    }
+                }
+                _ = bench.adapter.next_event() => {}
+            }
         }
-        let _ = tokio::time::timeout(Duration::from_millis(20), bench.adapter.next_event()).await;
-    }
-    panic!("live catalog reply timed out")
+    })
+    .await
+    .expect("live catalog reply timed out")
 }
 
 fn catalog_request(bench: &Bench) -> RequestSessionCatalog {
@@ -4215,6 +4221,53 @@ async fn live_catalog_lists_project_skills_without_prompting() {
         !log.contains("\"prompt\""),
         "catalog read must never prompt: {log}"
     );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn live_catalog_expired_request_releases_the_slot_for_the_next() {
+    let root = TempDir::new().unwrap();
+    let script = format!(
+        "> {}\n{}\n",
+        json!({"type": "get_commands"}),
+        json!({
+            "type": "response", "command": "get_commands", "success": true,
+            "data": {"commands": []},
+        })
+    );
+    let script_path = root.path().join("script.jsonl");
+    fs::write(&script_path, script).unwrap();
+    let mut bench = Bench::with_root(root, &script_path, &[]);
+    fs::write(
+        bench._root.path().join("pi-package/package.json"),
+        json!({"name": "@earendil-works/pi-coding-agent", "version": "1.10.0"}).to_string(),
+    )
+    .unwrap();
+    bench.adapter = PiAdapter::new(
+        bench.cfg.clone(),
+        bench.exec.clone(),
+        Duration::from_secs(10),
+    )
+    .with_ready_wait(WAIT)
+    .with_data_dir(bench.data.clone())
+    .with_env(vec![("HOME".into(), bench.home.clone().into_os_string())])
+    .with_catalog_timeout(Duration::ZERO);
+    bench.start_ok().await;
+
+    let first = catalog_request(&bench);
+    let mut first_handle = bench.adapter.request_session_catalog(first.clone());
+    // Срок первого запроса уже вышел к следующему явному открытию: место
+    // занимает второй, а не вечная занятость до кадра Pi.
+    let second = catalog_request(&bench);
+    let mut second_handle = bench.adapter.request_session_catalog(second.clone());
+    let refusal = first_handle.try_take().expect("expired request answered");
+    assert_eq!(refusal.status, SessionCatalogStatus::Busy as i32);
+    assert_eq!(refusal.request.as_ref(), Some(&first));
+    assert!(
+        second_handle.try_take().is_none(),
+        "a still valid slot belongs to the new request"
+    );
+    drop(second_handle);
     bench.close().await;
 }
 
