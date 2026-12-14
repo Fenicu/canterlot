@@ -774,17 +774,14 @@ impl HistoryAccumulator {
             };
         }
         let settled = state == TurnState::Boundary;
-        let mut hasher = Sha256::new();
-        for parsed in &self.wire {
-            push_field(&mut hasher, parsed.record.id.as_bytes());
-            hasher.update([kind_tag(parsed.record.kind)]);
-            push_field(&mut hasher, &parsed.record.content_digest);
-        }
+        let records: Vec<HistoryRecord> =
+            self.wire.into_iter().map(|parsed| parsed.record).collect();
+        let digest = id_bound_digest_of(&records);
         Ok(FullHistory {
-            digest: hasher.finalize().into(),
+            digest,
             session_id: self.session_id,
             settled,
-            records: self.wire.into_iter().map(|parsed| parsed.record).collect(),
+            records,
         })
     }
 }
@@ -832,9 +829,23 @@ fn resolve_index(history: &FullHistory, trusted: &TrustedCut) -> Result<usize, P
     Ok(index)
 }
 
-fn prefix_digest_of(records: &[HistoryRecord]) -> [u8; 32] {
+/// Отпечаток среза истории без идентификаторов: им связаны префикс до хода и ход сквозь.
+pub fn prefix_digest_of(records: &[HistoryRecord]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     for record in records {
+        hasher.update([kind_tag(record.kind)]);
+        push_field(&mut hasher, &record.content_digest);
+    }
+    hasher.finalize().into()
+}
+
+/// Тот же расчёт, что у `FullHistory::digest`, но для произвольного среза: порядок,
+/// идентификаторы, виды и содержимое каждой записи источника связаны целиком.
+/// Ребёнок с переименованными записями этим отпечатком не сверяется.
+pub fn id_bound_digest_of(records: &[HistoryRecord]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for record in records {
+        push_field(&mut hasher, record.id.as_bytes());
         hasher.update([kind_tag(record.kind)]);
         push_field(&mut hasher, &record.content_digest);
     }
