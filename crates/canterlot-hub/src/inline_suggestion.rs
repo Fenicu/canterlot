@@ -568,8 +568,8 @@ pub async fn project(
         if consent_allows(&source, consent) {
             match drafts::empty_state_in_tx(conn, owner_id, conversation_id).await {
                 Ok(Some(empty)) => Some(InlineSuggestionInsert {
-                    binding: binding(&source, empty.revision),
-                    empty_revision: empty.revision,
+                    binding: binding(&source, empty.revision()),
+                    empty_revision: empty.revision(),
                     source: source_ref(&source).ok_or(InlineSuggestionError::Unavailable)?,
                 }),
                 Ok(None) => None,
@@ -706,7 +706,8 @@ pub async fn insert_in_tx(
     else {
         return Err(InlineSuggestionError::Unavailable);
     };
-    if empty.revision != body.empty_revision || binding(&source, empty.revision) != body.binding {
+    if empty.revision() != body.empty_revision || binding(&source, empty.revision()) != body.binding
+    {
         return Err(InlineSuggestionError::Unavailable);
     }
     let source_ref = source_ref(&source).ok_or(InlineSuggestionError::Unavailable)?;

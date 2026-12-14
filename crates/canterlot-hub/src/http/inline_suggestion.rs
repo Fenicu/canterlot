@@ -74,6 +74,7 @@ async fn insert(
     ApiJson(body): ApiJson<InsertSuggestion>,
 ) -> Result<Json<InlineSuggestionInserted>, ApiError> {
     let owner = o.owner_id;
+    let insert = body.clone();
     let outcome = idempotency::run_in_tx(
         &s.pool,
         owner,
@@ -83,7 +84,7 @@ async fn insert(
         Some(id),
         move |conn| {
             Box::pin(async move {
-                inline_suggestion::insert_in_tx(conn, owner, id, body, correlation)
+                inline_suggestion::insert_in_tx(conn, owner, id, insert, correlation)
                     .await
                     .map_err(map)
             })

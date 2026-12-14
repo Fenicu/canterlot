@@ -121,6 +121,13 @@ pub struct EmptyDraftState {
     revision: i64,
 }
 
+impl EmptyDraftState {
+    /// Номер забора пустого поля: сравнение для явной подстановки, без права записи.
+    pub fn revision(&self) -> i64 {
+        self.revision
+    }
+}
+
 impl std::fmt::Debug for EmptyDraftState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EmptyDraftState")
