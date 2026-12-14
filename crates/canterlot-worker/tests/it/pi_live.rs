@@ -2834,17 +2834,17 @@ async fn live_project_skill_catalog_lists_names_without_a_turn() {
         harness: "pi".into(),
     };
     let mut handle = bench.adapter.request_session_catalog(request.clone());
-    let deadline = tokio::time::Instant::now() + WAIT;
-    let reply = loop {
-        if let Some(reply) = handle.try_take() {
-            break reply;
+    // Граница попыток вместо чтения часов: ответ живого Pi приходит за
+    // первые же насосные заходы, 2000 кругов — с запасом на медленную машину.
+    let mut reply = None;
+    for _ in 0..2000 {
+        if let Some(answer) = handle.try_take() {
+            reply = Some(answer);
+            break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "live pi catalog reply timed out"
-        );
-        let _ = tokio::time::timeout(Duration::from_millis(20), bench.adapter.next_event()).await;
-    };
+        let _ = tokio::time::timeout(Duration::from_millis(25), bench.adapter.next_event()).await;
+    }
+    let reply = reply.expect("live pi catalog reply timed out");
     assert_eq!(reply.status, SessionCatalogStatus::Ready as i32);
     assert_eq!(reply.request.as_ref(), Some(&request));
     let names: Vec<&str> = reply

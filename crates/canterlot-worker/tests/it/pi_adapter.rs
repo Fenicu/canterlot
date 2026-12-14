@@ -4120,17 +4120,15 @@ async fn catalog_reply(
     bench: &mut Bench,
     handle: &mut canterlot_worker::adapter::SessionCatalogHandle,
 ) -> canterlot_proto::worker::v1::SessionCatalogReply {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
+    // Граница попыток вместо чтения часов: каждый круг — один насосный заход
+    // адаптера с коротким сроком, ответ ручки обязан прийти задолго до конца.
+    for _ in 0..750 {
         if let Some(reply) = handle.try_take() {
             return reply;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "live catalog reply timed out"
-        );
         let _ = tokio::time::timeout(Duration::from_millis(20), bench.adapter.next_event()).await;
     }
+    panic!("live catalog reply timed out")
 }
 
 fn catalog_request(bench: &Bench) -> RequestSessionCatalog {
