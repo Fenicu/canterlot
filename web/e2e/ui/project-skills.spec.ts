@@ -74,12 +74,18 @@ test('выпуск не показывает пункт навыков прое�
 		]) {
 			await page.setViewportSize(viewport);
 			await page.locator('.chat-header').getByRole('button', { name: 'Меню сессии' }).click();
+			// Меню действительно открылось: иначе отсутствие пункта было бы ничего не доказывающим.
+			await expect(
+				page.getByRole('menuitem', { name: 'Настройки сессии' }),
+				`${chat.title} ${viewport.width}`
+			).toBeVisible();
 			await expect(
 				page.getByRole('menuitem', { name: 'Навыки проекта' }),
 				`${chat.title} ${viewport.width}`
 			).toHaveCount(0);
 			await expect(page.getByRole('dialog', { name: 'Навыки проекта' })).toHaveCount(0);
 			await page.keyboard.press('Escape');
+			await expect(page.getByRole('menuitem', { name: 'Настройки сессии' })).toBeHidden();
 		}
 	}
 
