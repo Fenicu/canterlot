@@ -974,6 +974,15 @@ pub struct OpenCodeAdapter {
     settled_task: Option<settled::SettledCaptureTask>,
     /// Готовое доказательство последнего завершённого хода: один `take`.
     settled_ready: Option<reconcile::capture::SettledEvidence>,
+    /// События конца хода, удержанные завершающей фазой до разрешения захвата:
+    /// `RunFinished` первым, дальше фон, `AwaitingInput` и последующие.
+    settled_finish: Option<Vec<AdapterEvent>>,
+    /// Жёсткий срок завершающей фазы; тест ужимает, продакшн — короткий срок выше.
+    settled_finish_wait: Duration,
+    /// Только тесты: явный двойник доверенного процесса владельца, когда живого
+    /// `ServerProcess` у стенда нет. В продакшне поля нет.
+    #[cfg(test)]
+    settled_proc_double: Option<(u32, u64)>,
 }
 
 impl OpenCodeAdapter {
@@ -1054,6 +1063,10 @@ impl OpenCodeAdapter {
             settled_pending: None,
             settled_task: None,
             settled_ready: None,
+            settled_finish: None,
+            settled_finish_wait: settled::SETTLED_FINISH_WAIT,
+            #[cfg(test)]
+            settled_proc_double: None,
         }
     }
 
@@ -2089,14 +2102,14 @@ impl OpenCodeAdapter {
             None => (None, Vec::new()),
         };
         // Захват стартует только от настоящего успешного `RunFinished` этого
-        // хода: не от приёма ввода и не от чужого конца периода.
-        let settled_succeeded = matches!(outcome, RunOutcome::Succeeded) && finished.is_some();
+        // хода: не от приёма ввода и не от чужого конца периода. Отметка начала
+        // очереди конца хода: события от неё завершающая фаза удержит до захвата.
+        let settled_mark = (matches!(outcome, RunOutcome::Succeeded) && finished.is_some())
+            .then_some(self.events.len());
         if let Some(finished) = finished {
             self.events.push_back(finished);
         }
-        if settled_succeeded {
-            self.start_settled_capture(command);
-        } else {
+        if settled_mark.is_none() {
             self.clear_settled();
         }
         // Потомки могли работать весь ход: фон начинается сразу за итогом.
@@ -2107,6 +2120,9 @@ impl OpenCodeAdapter {
         self.events.extend(follow);
         if interrupted {
             self.list_shells(command);
+        }
+        if let Some(mark) = settled_mark {
+            self.begin_settled_finish(command, mark);
         }
     }
 
@@ -2925,16 +2941,22 @@ impl OpenCodeAdapter {
             self.on_translated(item);
         }
         let path = format!("/api/session/{}/prompt", self.session);
-        // Захваченный ход уходит одним запросом: повтор на замке базы сделал бы
-        // исход составным, а доказательство требует одного принятого хода.
-        let posted = if self.settled_pending.is_some() {
-            http.post(&path, &body, self.deadline).await
-        } else {
-            input::post_with_lock_retry(&http, &path, &body, self.deadline, &self.db_lock_delays)
-                .await
-        };
+        // Семантика транспорта обычная всегда: повтор только на замке базы, с тем
+        // же телом. Число повторов возвращается именно захвату — фактический
+        // повтор делает исход составным, и доказательство на такой ход не собирается.
+        let posted = input::post_with_lock_retry_counted(
+            &http,
+            &path,
+            &body,
+            self.deadline,
+            &self.db_lock_delays,
+        )
+        .await;
         match posted {
-            Ok(reply) if input::accepted_id(&reply) == Some(id.as_str()) => {
+            Ok((reply, retries)) if input::accepted_id(&reply) == Some(id.as_str()) => {
+                if retries > 0 {
+                    self.settled_pending = None;
+                }
                 self.exit_note = false;
                 self.delivery.last = Some(command);
                 TransmitOutcome::Accepted(Proof {
@@ -3072,6 +3094,18 @@ impl OpenCodeAdapter {
         if self.exited {
             return std::future::pending().await;
         }
+        // Срок завершающей фазы истёк: задача снята, удержанный конец хода
+        // выходит обычным путём. Проверка на входе в каждый круг: потоковый
+        // трафик срок не продлевает и не откладывает бесконечно.
+        if self
+            .settled_task
+            .as_ref()
+            .is_some_and(|task| Instant::now() >= task.deadline)
+        {
+            self.settled_task = None;
+            self.flush_settled_finish();
+            return;
+        }
         if let Some((status, until)) = self.exit {
             let stream = self.stream.as_mut();
             let item = async {
@@ -3093,11 +3127,21 @@ impl OpenCodeAdapter {
         self.start_mcp_refresh();
         let stream = self.stream.as_mut();
         let (Some(proc), Some(broker)) = (self.proc.as_mut(), self.broker.as_mut()) else {
-            // Без процесса захват всё равно дожимается: иначе готовое доказательство
-            // висело бы за ранним ожиданием, а не в своём слоте.
+            // Без процесса захват всё равно дожимается в пределах того же срока:
+            // иначе готовое доказательство висело бы за ранним ожиданием.
             if self.settled_task.is_some() {
-                let done = settled::settled_done(&mut self.settled_task).await;
-                self.on_settled_capture_done(done);
+                let wait = self.settled_task.as_ref().map_or(Duration::ZERO, |task| {
+                    task.deadline.saturating_duration_since(Instant::now())
+                });
+                match tokio::time::timeout(wait, settled::settled_done(&mut self.settled_task))
+                    .await
+                {
+                    Ok(done) => self.on_settled_capture_done(done),
+                    Err(_) => {
+                        self.settled_task = None;
+                        self.flush_settled_finish();
+                    }
+                }
                 return;
             }
             return std::future::pending().await;
@@ -3133,6 +3177,9 @@ impl OpenCodeAdapter {
         };
         tokio::select! {
             biased;
+            // Завершённая фаза захвата выходит раньше потока: доказательство обязано
+            // стоять в слоте до возврата удержанного `RunFinished` из `next_event`.
+            settled = settled::settled_done(settled_task) => self.on_settled_capture_done(settled),
             item = item => self.on_stream(item),
             refreshed = mcp_refresh_done(mcp_refresh) => self.on_mcp_refreshed(refreshed),
             event = broker.next() => self.on_broker(event),
@@ -3141,7 +3188,6 @@ impl OpenCodeAdapter {
             list = shells_done(shells) => self.on_shells(list),
             done = resync_done(resync) => self.on_resynced(done),
             reply = retry_done(db_retry) => self.on_db_retry(reply),
-            settled = settled::settled_done(settled_task) => self.on_settled_capture_done(settled),
             needs = auth_check, if self.needs_auth_check => {
                 self.needs_auth_check = false;
                 if needs {
