@@ -28,9 +28,10 @@ use canterlot_proto::{
             InputAccepted, InputCancelLost, InputCancelWon, InputDispatchDeferred, InputRejected,
             InputTransmissionStarted, InputWithdrawn, InterruptState, InterruptStatus,
             JournalClosed, JournalOpened, PhaseChanged, PromptSuggested, RequestClosed,
-            RequestOpened, RequestSessionCatalog, RunFinished, SessionCatalogEntryKind,
-            SessionCatalogReply, SessionCatalogStatus, SessionStuck, TodoItem as ProtoTodoItem,
-            TodoStatus as ProtoTodoStatus, TodoUpdated, content_block, record_body::Body,
+            RequestOpened, RequestSessionCatalog, ResolvedForkCut, RunFinished,
+            SessionCatalogEntryKind, SessionCatalogReply, SessionCatalogStatus, SessionStuck,
+            TodoItem as ProtoTodoItem, TodoStatus as ProtoTodoStatus, TodoUpdated, content_block,
+            record_body::Body,
         },
     },
 };
@@ -363,6 +364,14 @@ struct Supervisor {
     pending_catalog: Option<PendingSessionCatalog>,
     /// Срок этого запроса: в бою всегда [`SESSION_CATALOG_TIMEOUT`].
     session_catalog_timeout: Duration,
+    /// Доверенный контекст публикации поздней точки разреза (#264): в бою его
+    /// пока некому передать, поэтому всегда `None` и путь инертен. Включается
+    /// только явным тестовым контекстом запуска, никогда — конфигом или env.
+    late_fork: Option<super::evidence::LateForkContext>,
+    /// Снимки переданных представлений по `(команда, попытка)`: снимаются в
+    /// момент передачи, когда текст ещё целый; без них обычность ввода к
+    /// концу хода уже не доказать.
+    late_transmitted: HashMap<(Uuid, u32), super::evidence::TransmittedFacts>,
 }
 
 /// Как часто повторяется запись журнала, пока хранилище отказывает.
@@ -625,6 +634,10 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         unconfirmed_cleanups: BTreeSet::new(),
         pending_catalog: None,
         session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
+        // Продуктивная привязка контекста появится с доверенным launch
+        // context от слоя exec; до неё публикация поздней точки выключена.
+        late_fork: None,
+        late_transmitted: HashMap::new(),
     };
     if !recovered {
         supervisor.record(Body::JournalOpened(JournalOpened {
@@ -847,6 +860,78 @@ impl Supervisor {
             machine_time_ms: now_ms(),
             fork_cut: cut,
         }
+    }
+
+    /// Поздняя точка разреза завершающегося хода: одноразовое доказательство
+    /// адаптера потребляется здесь ровно один раз, до записи финала. Без
+    /// контекста или без адаптера доказательство не трогается вовсе; с
+    /// контекстом любой промах означает отсутствие точки, а не сочинение её
+    /// заново. Снимки передачи этого ввода после попытки удаляются: второй
+    /// `RunFinished` той же команды доказательства уже не получит.
+    async fn late_fork_cut(
+        &mut self,
+        command_id: Uuid,
+        completed: bool,
+        adopted: bool,
+    ) -> Option<ResolvedForkCut> {
+        let ctx = self.late_fork.clone()?;
+        let mut snapshots: Vec<((Uuid, u32), super::evidence::TransmittedFacts)> = self
+            .late_transmitted
+            .iter()
+            .filter(|((command, _), _)| *command == command_id)
+            .map(|(key, facts)| (*key, *facts))
+            .collect();
+        snapshots.sort_by_key(|(key, _)| key.1);
+        let (attempt, transmitted) = match snapshots.as_slice() {
+            [(key, facts)] => (Some(key.1), Some(*facts)),
+            _ => (None, None),
+        };
+        let accepted = attempt.is_some_and(|n| {
+            self.inputs
+                .get(&(command_id, n))
+                .is_some_and(|input| input.accepted)
+        });
+        let steered_pending = self
+            .pending_steers
+            .keys()
+            .any(|(command, _)| *command == command_id);
+        let unconfirmed = self
+            .reported
+            .iter()
+            .any(|(command, _, kind)| *command == command_id && *kind == "unconfirmed");
+        let facts = super::evidence::LateFinishFacts {
+            harness: self.harness.clone(),
+            execution_id: self.spec.execution_id,
+            generation: self.spec.generation,
+            conversation_id: self.spec.conversation_id,
+            command_id,
+            attempt,
+            transmitted,
+            completed,
+            adopted,
+            interrupted: self.aborting_turn || !self.pending_interrupts.is_empty(),
+            accepted,
+            steered_pending,
+            unconfirmed,
+            native_session_id: self
+                .started
+                .as_ref()
+                .map(|started| started.native_conversation_id.clone())
+                .unwrap_or_default(),
+            pid: self.started.as_ref().map_or(0, |started| started.pid),
+            start_ticks: self
+                .started
+                .as_ref()
+                .map_or(0, |started| started.start_ticks),
+        };
+        let evidence = self.adapter.as_mut().and_then(|adapter| {
+            adapter.take_late_settled_evidence(command_id, attempt.unwrap_or(0))
+        });
+        for (key, _) in snapshots {
+            self.late_transmitted.remove(&key);
+        }
+        let evidence = evidence?;
+        super::evidence::late_fork_cut(&ctx, &facts, evidence).await
     }
 
     /// Отказ запуска до адаптера: строка журнала процесса и диагностика хабу, чтобы
@@ -2880,6 +2965,18 @@ impl Supervisor {
             settings: self.inputs.get_mut(&key).unwrap().settings.take(),
         };
         self.inputs.get_mut(&key).unwrap().state = InputState::Transmitting;
+        // Влитый ввод снимок получает с пометкой: доказательство устоявшегося
+        // хода ему не принадлежит по построению.
+        if self.late_fork.is_some() {
+            let facts = super::evidence::TransmittedFacts::capture(
+                &transmission.text,
+                !transmission.files.is_empty(),
+                transmission.settings.is_some(),
+                false,
+                true,
+            );
+            self.late_transmitted.insert(key, facts);
+        }
         let outcome = adapter.steer(&transmission).await;
         match outcome {
             SteerOutcome::Accepted(_) => {
@@ -3121,9 +3218,11 @@ impl Supervisor {
                 continue;
             }
             let mut text = std::mem::take(&mut input.text);
+            let mut transformed = false;
             // Ветка работает в новой рабочей копии, а унаследованная история называет
             // пути источника: первую доставку начинаем с настоящего каталога.
             if self.fork_workdir_note {
+                transformed = true;
                 self.fork_workdir_note = false;
                 let workdir = self
                     .workdir
@@ -3141,6 +3240,19 @@ impl Supervisor {
                 files: std::mem::take(&mut input.files),
                 settings: input.settings.take(),
             };
+            // Снимок именно переданного представления: после передачи текст и
+            // настройки из Input уже вынуты, и обычность хода к его концу
+            // доказывать будет нечем. Без контекста публикации снимок не нужен.
+            if self.late_fork.is_some() {
+                let facts = super::evidence::TransmittedFacts::capture(
+                    &transmission.text,
+                    !transmission.files.is_empty(),
+                    transmission.settings.is_some(),
+                    transformed,
+                    false,
+                );
+                self.late_transmitted.insert(key, facts);
+            }
             let merge_branches = std::mem::take(&mut input.merge_branches);
             if let Some(adapter) = self.adapter.as_ref()
                 && let Err(reason) = adapter.validate_transmission(&transmission)
@@ -3451,6 +3563,15 @@ impl Supervisor {
                 let duration_ms = started.map_or(0, |at| {
                     u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
                 });
+                // Манифест обязан быть долговечен до того, как точка станет
+                // видна в журнале: публикация — до записи финала, а не после.
+                let resolved_fork_cut = self
+                    .late_fork_cut(
+                        input_command_id,
+                        matches!(end, crate::adapter::RunEnd::Completed),
+                        adopted,
+                    )
+                    .await;
                 self.record(Body::RunFinished(RunFinished {
                     adopted,
                     execution_id: self.spec.execution_id.to_string(),
@@ -3493,7 +3614,7 @@ impl Supervisor {
                         }
                     } as i32,
                     error_category: error_category.unwrap_or_default().to_owned(),
-                    resolved_fork_cut: None,
+                    resolved_fork_cut,
                 }))?;
                 if ours {
                     self.active_turn = None;
@@ -5269,6 +5390,8 @@ mod tests {
         goal_outcome: Option<crate::adapter::GoalCommandOutcome>,
         /// Точка разреза, которую адаптер назовёт для принятого ввода.
         fork_cut: Option<String>,
+        /// Одноразовые доказательства устоявшегося хода по очереди забора.
+        late_evidence: VecDeque<crate::adapter::LateSettledEvidence>,
         /// Тексты, ушедшие в адаптер.
         transmit_texts: Vec<String>,
         /// Текст отказа, который адаптер вернёт вместо приёма ввода.
@@ -5313,6 +5436,17 @@ mod tests {
 
         fn fork_cut(&self, _command_id: Uuid) -> Option<String> {
             self.state.lock().unwrap().fork_cut.clone()
+        }
+
+        fn take_late_settled_evidence(
+            &mut self,
+            command_id: Uuid,
+            attempt: u32,
+        ) -> Option<crate::adapter::LateSettledEvidence> {
+            // Как настоящий адаптер: забор всегда удаляет голову очереди,
+            // отдаётся она только при точной паре команда/попытка.
+            let evidence = self.state.lock().unwrap().late_evidence.pop_front()?;
+            (evidence.command_id == command_id && evidence.attempt == attempt).then_some(evidence)
         }
 
         fn retire_fork_recipe(&mut self) {
@@ -5610,6 +5744,8 @@ mod tests {
             unconfirmed_cleanups: BTreeSet::new(),
             pending_catalog: None,
             session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
+            late_fork: None,
+            late_transmitted: HashMap::new(),
         };
         (dir, supervisor, state)
     }
@@ -7653,6 +7789,415 @@ mod tests {
             }
             other => panic!("expected ShareCancel, got {other:?}"),
         }
+    }
+
+    // --- поздняя точка разреза через манифест (#264) -------------------------
+
+    fn late_checkpoints(supervisor: &Supervisor, mode: u32) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let dir = supervisor.exec_dir.join("checkpoints");
+        std::fs::DirBuilder::new().mode(mode).create(&dir).unwrap();
+        dir
+    }
+
+    fn late_setup(
+        supervisor: &mut Supervisor,
+        harness: &str,
+        checkpoints: PathBuf,
+    ) -> (Uuid, Uuid) {
+        let machine = Uuid::from_u128(0x2640_0000_0000_0000_0000_0000_0000_00a1);
+        let creator = if harness == "pi" {
+            supervisor.spec.execution_id
+        } else {
+            Uuid::from_u128(0x2640_0000_0000_0000_0000_0000_0000_00a2)
+        };
+        supervisor.harness = harness.into();
+        supervisor.started = Some(CliStarted {
+            pid: 4242,
+            start_ticks: 777,
+            native_conversation_id: "native-session".into(),
+        });
+        supervisor.late_fork = Some(super::super::evidence::LateForkContext {
+            machine_id: machine,
+            creator_execution_id: creator,
+            checkpoint_dir: checkpoints,
+            publish_timeout: Duration::from_secs(5),
+        });
+        (machine, creator)
+    }
+
+    fn late_evidence_for(
+        supervisor: &Supervisor,
+        command: Uuid,
+        attempt: u32,
+        harness: crate::native_checkpoint::NativeCheckpointHarness,
+        fresh: bool,
+    ) -> crate::adapter::LateSettledEvidence {
+        crate::adapter::LateSettledEvidence {
+            harness,
+            execution_id: supervisor.spec.execution_id,
+            generation: supervisor.spec.generation,
+            command_id: command,
+            attempt,
+            native_session_id: "native-session".into(),
+            pid: 4242,
+            start_ticks: 777,
+            store_sha256: [1; 32],
+            cwd_sha256: [2; 32],
+            transmitted_sha256: Sha256::digest(b"held input").into(),
+            anchor_sha256: [5; 32],
+            before_sha256: [6; 32],
+            before_count: 2,
+            through_sha256: [7; 32],
+            through_count: 5,
+            fresh,
+        }
+    }
+
+    async fn finish_late_turn(
+        supervisor: &mut Supervisor,
+        command: Uuid,
+        end: crate::adapter::RunEnd,
+    ) -> RunFinished {
+        supervisor
+            .on_adapter_event(AdapterEvent::RunFinished {
+                input_command_id: command,
+                usage: vec![crate::adapter::ModelUsage {
+                    model: "mock/model".into(),
+                    agent: "main".into(),
+                    input_tokens: 11,
+                    output_tokens: 7,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    cost_micro_usd: None,
+                    cost_partial: false,
+                }],
+                context_tokens: 18,
+                context_window_tokens: 200_000,
+                end,
+                error_category: None,
+            })
+            .await
+            .unwrap();
+        shipped_bodies(supervisor)
+            .into_iter()
+            .find_map(|body| match body {
+                Body::RunFinished(fact) if fact.input_command_id == command.to_string() => {
+                    Some(fact)
+                }
+                _ => None,
+            })
+            .expect("finish recorded in SJ")
+    }
+
+    #[tokio::test]
+    async fn pi_late_cut_publishes_durable_manifest_before_the_finish_record() {
+        use crate::native_checkpoint::{
+            CheckpointToken, NativeCheckpointHarness, NativeCheckpointStore,
+            TransmittedRepresentation,
+        };
+        let (_dir, mut supervisor, state) = test_supervisor();
+        let checkpoints = late_checkpoints(&supervisor, 0o700);
+        let (machine, creator) = late_setup(&mut supervisor, "pi", checkpoints.clone());
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        state
+            .lock()
+            .unwrap()
+            .late_evidence
+            .push_back(late_evidence_for(
+                &supervisor,
+                first.0,
+                first.1,
+                NativeCheckpointHarness::Pi,
+                true,
+            ));
+        let fact =
+            finish_late_turn(&mut supervisor, first.0, crate::adapter::RunEnd::Completed).await;
+        // Обычный финал и его статистика не потеряны ради точки.
+        assert_eq!(fact.usage.len(), 1);
+        assert_eq!(fact.usage[0].input_tokens, 11);
+        let resolved = fact.resolved_fork_cut.expect("late cut published");
+        assert_eq!(resolved.dispatch_attempt, first.1);
+        let cut = resolved.cut.expect("cut present");
+        assert_eq!(cut.harness, "pi");
+        assert_eq!(cut.execution_id, supervisor.spec.execution_id.to_string());
+        assert_eq!(cut.native_session_id, "native-session");
+        let token = CheckpointToken::parse(&cut.cut).expect("c2 token");
+        // Манифест уже durable и переоткрывается по той же привязке.
+        let manifest = NativeCheckpointStore::read(&checkpoints, &token).unwrap();
+        let binding = manifest.binding().clone();
+        assert_eq!(binding.machine, machine);
+        assert_eq!(binding.conversation, supervisor.spec.conversation_id);
+        assert_eq!(binding.creator_execution, creator);
+        assert_eq!(binding.accepting_execution, supervisor.spec.execution_id);
+        assert_eq!(binding.command, first.0);
+        assert_eq!(binding.dispatch_attempt, u64::from(first.1));
+        let TransmittedRepresentation::PlainText { sha256, byte_len } = binding.transmitted;
+        assert_eq!(sha256, Sha256::digest(b"held input").into());
+        assert_eq!(byte_len, "held input".len() as u64);
+        assert_eq!(
+            NativeCheckpointStore::open(&checkpoints, &binding).unwrap(),
+            manifest
+        );
+        // Доказательство потреблено ровно один раз: очередь пуста и повторный
+        // финал той же команды точки не рождает.
+        assert!(state.lock().unwrap().late_evidence.is_empty());
+        let again =
+            finish_late_turn(&mut supervisor, first.0, crate::adapter::RunEnd::Completed).await;
+        assert!(again.resolved_fork_cut.is_none());
+        assert_eq!(std::fs::read_dir(&checkpoints).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn opencode_late_cut_binds_a_resumed_session_to_its_creator() {
+        use crate::native_checkpoint::{NativeCheckpointHarness, NativeCheckpointStore};
+        let (_dir, mut supervisor, state) = test_supervisor();
+        let checkpoints = late_checkpoints(&supervisor, 0o700);
+        let (_machine, creator) = late_setup(&mut supervisor, "opencode", checkpoints.clone());
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        state
+            .lock()
+            .unwrap()
+            .late_evidence
+            .push_back(late_evidence_for(
+                &supervisor,
+                first.0,
+                first.1,
+                NativeCheckpointHarness::OpenCode,
+                false,
+            ));
+        let fact =
+            finish_late_turn(&mut supervisor, first.0, crate::adapter::RunEnd::Completed).await;
+        let cut = fact
+            .resolved_fork_cut
+            .expect("late cut published")
+            .cut
+            .expect("cut present");
+        assert_eq!(cut.harness, "opencode");
+        let token = crate::native_checkpoint::CheckpointToken::parse(&cut.cut).expect("c2 token");
+        let manifest = NativeCheckpointStore::read(&checkpoints, &token).unwrap();
+        assert_eq!(manifest.binding().creator_execution, creator);
+        assert_eq!(
+            manifest.binding().harness,
+            NativeCheckpointHarness::OpenCode
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_identical_prompts_publish_distinct_manifests() {
+        use crate::native_checkpoint::NativeCheckpointStore;
+        let (_dir, mut supervisor, state) = test_supervisor();
+        let checkpoints = late_checkpoints(&supervisor, 0o700);
+        late_setup(&mut supervisor, "pi", checkpoints.clone());
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            let queued = queue_owner(&mut supervisor);
+            supervisor.try_transmit().await.unwrap();
+            state
+                .lock()
+                .unwrap()
+                .late_evidence
+                .push_back(late_evidence_for(
+                    &supervisor,
+                    queued.0,
+                    queued.1,
+                    crate::native_checkpoint::NativeCheckpointHarness::Pi,
+                    true,
+                ));
+            let fact =
+                finish_late_turn(&mut supervisor, queued.0, crate::adapter::RunEnd::Completed)
+                    .await;
+            tokens.push(
+                fact.resolved_fork_cut
+                    .expect("cut per turn")
+                    .cut
+                    .expect("cut present")
+                    .cut,
+            );
+            supervisor
+                .on_adapter_event(AdapterEvent::Phase {
+                    phase: crate::adapter::Phase::AwaitingInput,
+                    tool_name: None,
+                    summary: None,
+                })
+                .await
+                .unwrap();
+        }
+        assert_ne!(tokens[0], tokens[1], "different commands, different tokens");
+        assert_eq!(std::fs::read_dir(&checkpoints).unwrap().count(), 2);
+        for text in tokens {
+            let token = crate::native_checkpoint::CheckpointToken::parse(&text).unwrap();
+            assert!(NativeCheckpointStore::read(&checkpoints, &token).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_context_never_consumes_evidence_and_keeps_legacy_finish() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        state
+            .lock()
+            .unwrap()
+            .late_evidence
+            .push_back(late_evidence_for(
+                &supervisor,
+                first.0,
+                first.1,
+                crate::native_checkpoint::NativeCheckpointHarness::Pi,
+                true,
+            ));
+        let fact =
+            finish_late_turn(&mut supervisor, first.0, crate::adapter::RunEnd::Completed).await;
+        assert!(fact.resolved_fork_cut.is_none());
+        assert_eq!(
+            state.lock().unwrap().late_evidence.len(),
+            1,
+            "no context: adapter evidence untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_native_identity_and_late_attempt_consume_without_a_cut() {
+        use crate::native_checkpoint::NativeCheckpointHarness;
+        for variant in ["native", "attempt"] {
+            let (_dir, mut supervisor, state) = test_supervisor();
+            let checkpoints = late_checkpoints(&supervisor, 0o700);
+            late_setup(&mut supervisor, "pi", checkpoints.clone());
+            let first = queue_owner(&mut supervisor);
+            supervisor.try_transmit().await.unwrap();
+            let mut evidence = late_evidence_for(
+                &supervisor,
+                first.0,
+                first.1,
+                NativeCheckpointHarness::Pi,
+                true,
+            );
+            if variant == "native" {
+                evidence.native_session_id = "other-session".into();
+            } else {
+                evidence.attempt = first.1 + 1;
+            }
+            state.lock().unwrap().late_evidence.push_back(evidence);
+            let fact =
+                finish_late_turn(&mut supervisor, first.0, crate::adapter::RunEnd::Completed).await;
+            assert!(fact.resolved_fork_cut.is_none(), "{variant} must not cut");
+            assert_eq!(fact.usage.len(), 1, "{variant} keeps the ordinary finish");
+            assert!(
+                state.lock().unwrap().late_evidence.is_empty(),
+                "{variant} evidence consumed exactly once"
+            );
+            assert_eq!(
+                std::fs::read_dir(&checkpoints).unwrap().count(),
+                0,
+                "{variant} publishes no manifest"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_publication_failure_keeps_the_finish_without_a_cut() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        // Каталог манифестов с открытым режимом: хранилище отказывает.
+        let checkpoints = late_checkpoints(&supervisor, 0o755);
+        late_setup(&mut supervisor, "pi", checkpoints.clone());
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        state
+            .lock()
+            .unwrap()
+            .late_evidence
+            .push_back(late_evidence_for(
+                &supervisor,
+                first.0,
+                first.1,
+                crate::native_checkpoint::NativeCheckpointHarness::Pi,
+                true,
+            ));
+        let fact =
+            finish_late_turn(&mut supervisor, first.0, crate::adapter::RunEnd::Completed).await;
+        assert!(fact.resolved_fork_cut.is_none());
+        assert_eq!(fact.usage.len(), 1);
+        assert_eq!(std::fs::read_dir(&checkpoints).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn attachments_settings_and_interrupted_turns_never_cut() {
+        use crate::native_checkpoint::NativeCheckpointHarness;
+        // Вложения в передаче: снимок помечает ход непригодным.
+        let (_dir, mut supervisor, state) = test_supervisor();
+        let checkpoints = late_checkpoints(&supervisor, 0o700);
+        late_setup(&mut supervisor, "opencode", checkpoints.clone());
+        let id = Uuid::now_v7();
+        supervisor.inputs.insert(
+            (id, 1),
+            Input {
+                state: InputState::Queued,
+                text: "held input".into(),
+                accepted: false,
+                files: vec![LocalFile {
+                    path: PathBuf::from("/srv/attachment.bin"),
+                    name: "attachment.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    size: 3,
+                    image: false,
+                }],
+                settings: None,
+                merge_branches: Vec::new(),
+            },
+        );
+        supervisor.queue.push_back((id, 1));
+        supervisor.try_transmit().await.unwrap();
+        state
+            .lock()
+            .unwrap()
+            .late_evidence
+            .push_back(late_evidence_for(
+                &supervisor,
+                id,
+                1,
+                NativeCheckpointHarness::OpenCode,
+                true,
+            ));
+        let fact = finish_late_turn(&mut supervisor, id, crate::adapter::RunEnd::Completed).await;
+        assert!(fact.resolved_fork_cut.is_none(), "attachments deny the cut");
+        assert_eq!(std::fs::read_dir(&checkpoints).unwrap().count(), 0);
+
+        // Прерванный ход: доказательство потреблено и отброшено.
+        let (_dir, mut supervisor, state) = test_supervisor();
+        let checkpoints = late_checkpoints(&supervisor, 0o700);
+        late_setup(&mut supervisor, "pi", checkpoints.clone());
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .late_transmitted
+            .get_mut(&first)
+            .unwrap()
+            .has_settings = true;
+        state
+            .lock()
+            .unwrap()
+            .late_evidence
+            .push_back(late_evidence_for(
+                &supervisor,
+                first.0,
+                first.1,
+                NativeCheckpointHarness::Pi,
+                true,
+            ));
+        let fact = finish_late_turn(
+            &mut supervisor,
+            first.0,
+            crate::adapter::RunEnd::Interrupted,
+        )
+        .await;
+        assert!(
+            fact.resolved_fork_cut.is_none(),
+            "interrupted/settings deny"
+        );
+        assert_eq!(std::fs::read_dir(&checkpoints).unwrap().count(), 0);
     }
 
     #[tokio::test]

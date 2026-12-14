@@ -15,6 +15,7 @@ pub use crate::config::SupervisorTimers;
 
 mod blocks;
 mod bounds;
+mod evidence;
 pub mod git_facts;
 pub mod ipc;
 mod run;
