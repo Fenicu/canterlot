@@ -336,11 +336,11 @@
 		(chat.settings.effective as { permission_mode?: string } | null | undefined)?.permission_mode ??
 			((chat.detail?.permission_mode as string | undefined) ?? '')
 	);
-	// Пункт навыков — только у основного живого чата Codex: не боковой, не делегат
+	// Пункт навыков — только у основного живого чата Codex или Pi: не боковой, не делегат
 	// (`spawn_depth`/`parent_id`), не только-чтение, исполнение именно работает.
 	// Занятость хода пункт не прячет: занятость покажет уже лист.
 	const skillsEligible = $derived(
-		sessionHarnessId === 'codex' &&
+		(sessionHarnessId === 'codex' || sessionHarnessId === 'pi') &&
 			!sideIsParent &&
 			!systemChat &&
 			Number((chat.detail as { spawn_depth?: number } | null)?.spawn_depth ?? 0) === 0 &&

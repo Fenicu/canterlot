@@ -3,7 +3,7 @@ import { installChatRoutes } from '../../testing/fake-hub/http-playwright';
 import { seedConversation } from '../../testing/fake-hub/seed';
 import { expect, test } from './fixtures';
 
-// Навыки проекта живого чата Codex: только просмотр по явному открытию.
+// Навыки проекта живого чата Codex и Pi: только просмотр по явному открытию.
 // Никакого фонового запроса, вставки в черновик или запуска: лист показывает
 // имена текстом, а черновик после него прежний.
 test.use({ reducedMotion: 'reduce' });
@@ -186,7 +186,7 @@ test('обрыв связи в открытом листе отзывает им
 	await expect(sheet.getByText('Проверка', { exact: true })).toHaveCount(0);
 });
 
-test('пункт меню только у живого основного чата Codex', async ({ page }) => {
+test('пункт меню скрыт у непригодных чатов Codex', async ({ page }) => {
 	const hub = new FakeHub();
 	const api = new FakeHubApi(hub);
 	await installChatRoutes(page, hub, api, OWNER);
@@ -221,4 +221,67 @@ test('у Claude пункта меню нет', async ({ page }) => {
 	await page.locator('.chat-header').getByRole('button', { name: 'Меню сессии' }).click();
 	await expect(page.getByRole('menuitem', { name: 'Навыки проекта' })).toHaveCount(0);
 	expect(api.sessionCatalogCalls).toEqual([]);
+});
+
+test('у живого чата Pi пункт меню есть, лист тот же только для просмотра', async ({ page }) => {
+	const hub = new FakeHub();
+	const api = new FakeHubApi(hub);
+	const id = seedConversation(api, {
+		title: 'Сессия Pi',
+		harness: { id: 'pi', title: 'Pi', provider: 'pi' },
+		model: 'mock/m',
+		permission_mode: 'owner',
+		spawn_depth: 0,
+		parent_id: null
+	});
+	api.details.set(id, {
+		...api.details.get(id),
+		execution: {
+			execution_id: api.id(),
+			generation: 1,
+			state: 'running',
+			native_conversation_id: 'session-pi-1',
+			created_at: '2026-10-28T12:00:00.000Z'
+		},
+		settings: {
+			effective: { model: 'mock/m', effort: 'low', permission_mode: 'owner' },
+			pending: null,
+			rev: 1
+		}
+	});
+	api.sessionCatalogView = {
+		status: 'ready',
+		skills: [{ name: 'triage' }, { name: 'review-notes' }]
+	};
+	await installChatRoutes(page, hub, api, OWNER);
+
+	await page.goto(`/c/${id}`);
+	await expect(page.locator('.chat-header')).toContainText('Сессия Pi');
+	expect(api.sessionCatalogCalls).toEqual([]);
+
+	const field = page.getByRole('textbox', { name: 'Сообщение' });
+	await field.click();
+	await field.pressSequentially('черновик Pi');
+	await page.locator('.chat-header').getByRole('button', { name: 'Меню сессии' }).click();
+	await page.getByRole('menuitem', { name: 'Навыки проекта' }).click();
+
+	const sheet = page.getByRole('dialog', { name: 'Навыки проекта' });
+	await expect(sheet).toBeVisible();
+	await expect(sheet).toContainText('Только просмотр. Навыки не запускаются');
+	await expect(sheet.getByText('triage', { exact: true })).toBeVisible();
+	await expect(sheet.getByText('review-notes', { exact: true })).toBeVisible();
+	await expect(sheet.getByRole('button', { name: /triage|review-notes/ })).toHaveCount(0);
+	await expect(api.sessionCatalogCalls).toEqual([id]);
+
+	if (process.env.PW_PI_SHOTS === '1') {
+		await page.setViewportSize({ width: 360, height: 740 });
+		await page.screenshot({ path: '../.superpowers/screenshots/task266/phone-360-pi-ready.png' });
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await page.screenshot({ path: '../.superpowers/screenshots/task266/desktop-pi-ready.png' });
+	}
+
+	await sheet.getByRole('button', { name: 'Закрыть' }).click();
+	await expect(sheet).toBeHidden();
+	await expect(field).toHaveValue('черновик Pi');
+	expect(api.sessionCatalogCalls).toEqual([id]);
 });
