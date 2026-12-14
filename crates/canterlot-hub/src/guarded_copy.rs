@@ -1,0 +1,1133 @@
+//! Долговечная защита родной копии: неизменяемая привязка ребёнка к точному выбору
+//! источника и запрет любого обычного пути для отмеченного ребёнка.
+//!
+//! Регистрация — только внутренняя запись для будущей выдачи: она не создаёт
+//! исполнений и команд, не разрешает копирование и не заменяет доказательства
+//! `GRANT_EVIDENCE_REQUIRED`. Успешная регистрация означает лишь, что в одной
+//! транзакции выбор источника перепроверен заново, ребёнок пуст (ни исполнений,
+//! ни вводов, ни незавершённых команд) и привязка записана неизменяемо. Дальше
+//! обычный путь для этого ребёнка закрыт полностью: старт, возобновление,
+//! пробуждение, ввод, вливание, автоматическая работа, выдача, захват команды
+//! на отправку и откат в текстовую ветку. Запрет не зависит от того, жив ли ещё
+//! источник, удалён ли он и потеряна ли способность машины: строки достаточно.
+//!
+//! Отсутствие привязки — «нет защиты», а не «нет разрешения»: поздняя выдача
+//! обязана отдельно получить доказательства воркера. Ошибки `Protected` потому
+//! и названы отдельно от любых отказов выдачи.
+
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, Row};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::native_source::{
+    NativeSourceError, NativeSourcePurposeKind, NativeSourceRequest, NativeSourceSelection,
+    select_native_source_in_tx,
+};
+
+/// Версия канонического рецепта: домен отпечатка и строки полей фиксированы кодом.
+const RECIPE_DOMAIN: &str = "guarded-copy-recipe-v1";
+
+/// Запрос регистрации: доверенный вызывающий передаёт выбор и ребёнка, но выбор
+/// ниже не принимается на веру — он пересчитывается внутри транзакции регистрации.
+#[derive(Debug, Clone)]
+pub struct RegisterGuardedCopy {
+    pub child_conversation_id: Uuid,
+    pub selection: NativeSourceSelection,
+}
+
+/// Неизменяемая привязка. Ключ воркера не попадает в `Debug`: он нужен только
+/// поздней выдаче в исходном виде.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GuardedCopyBinding {
+    pub child_conversation_id: Uuid,
+    pub purpose: NativeSourcePurposeKind,
+    pub owner_id: Uuid,
+    pub machine_id: Uuid,
+    pub source_conversation_id: Uuid,
+    pub harness: String,
+    pub expected_execution_id: Uuid,
+    pub expected_generation: i64,
+    pub accepting_execution_id: Uuid,
+    pub accepting_generation: i64,
+    pub boundary_input_id: Uuid,
+    pub boundary_command_id: Uuid,
+    pub boundary_dispatch_attempt: i32,
+    pub boundary_input_seq: i64,
+    pub boundary_feed_seq: i64,
+    pub worker_cut_key: String,
+    pub visible_prefix_input_count: i64,
+    pub active_input_id: Option<Uuid>,
+    pub active_command_id: Option<Uuid>,
+    pub active_dispatch_attempt: Option<i32>,
+    pub active_input_seq: Option<i64>,
+    pub active_feed_seq: Option<i64>,
+    pub policy_model: String,
+    pub policy_effort: String,
+    pub policy_permission_mode: String,
+    pub policy_instruction_profile: String,
+    pub policy_instruction_revision: Option<i64>,
+    pub policy_digest: String,
+    pub recipe_digest: String,
+}
+
+impl std::fmt::Debug for GuardedCopyBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardedCopyBinding")
+            .field("child_conversation_id", &self.child_conversation_id)
+            .field("purpose", &self.purpose)
+            .field("owner_id", &self.owner_id)
+            .field("machine_id", &self.machine_id)
+            .field("source_conversation_id", &self.source_conversation_id)
+            .field("harness", &self.harness)
+            .field("expected_execution_id", &self.expected_execution_id)
+            .field("expected_generation", &self.expected_generation)
+            .field("accepting_execution_id", &self.accepting_execution_id)
+            .field("accepting_generation", &self.accepting_generation)
+            .field("boundary_input_id", &self.boundary_input_id)
+            .field("boundary_command_id", &self.boundary_command_id)
+            .field("boundary_dispatch_attempt", &self.boundary_dispatch_attempt)
+            .field("boundary_input_seq", &self.boundary_input_seq)
+            .field("boundary_feed_seq", &self.boundary_feed_seq)
+            .field("worker_cut_key", &"<redacted>")
+            .field(
+                "visible_prefix_input_count",
+                &self.visible_prefix_input_count,
+            )
+            .field("active_input_id", &self.active_input_id)
+            .field("active_command_id", &self.active_command_id)
+            .field("active_dispatch_attempt", &self.active_dispatch_attempt)
+            .field("active_input_seq", &self.active_input_seq)
+            .field("active_feed_seq", &self.active_feed_seq)
+            .field("policy_model", &self.policy_model)
+            .field("policy_effort", &self.policy_effort)
+            .field("policy_permission_mode", &self.policy_permission_mode)
+            .field(
+                "policy_instruction_profile",
+                &self.policy_instruction_profile,
+            )
+            .field(
+                "policy_instruction_revision",
+                &self.policy_instruction_revision,
+            )
+            .field("policy_digest", &self.policy_digest)
+            .field("recipe_digest", &self.recipe_digest)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum GuardedCopyError {
+    #[error("invalid guarded copy registration request")]
+    InvalidRequest,
+    #[error("selection does not match the reselected source")]
+    SelectionMismatch,
+    #[error("child conversation is not found for this owner")]
+    ChildNotFound,
+    #[error("child conversation does not match the selected source")]
+    ChildMismatch,
+    /// У ребёнка уже есть материал обычного пути: регистрация не отбирает его задним числом.
+    #[error("child already has claimable legacy material")]
+    ClaimableLegacy,
+    /// Ребёнок уже привязан иначе: существующая привязка не переписывается.
+    #[error("child is already bound incompatibly")]
+    IncompatibleBinding,
+    /// Ребёнок защищён: обычный путь запрещён независимо от источника и способностей.
+    #[error("conversation is a protected guarded copy")]
+    Protected,
+    #[error(transparent)]
+    Source(#[from] NativeSourceError),
+    #[error("database error")]
+    Db(#[from] sqlx::Error),
+}
+
+impl From<GuardedCopyError> for sqlx::Error {
+    fn from(error: GuardedCopyError) -> Self {
+        match error {
+            GuardedCopyError::Db(error) => error,
+            GuardedCopyError::Protected => {
+                sqlx::Error::Protocol("guarded copy is protected".into())
+            }
+            other => sqlx::Error::Protocol(other.to_string().into()),
+        }
+    }
+}
+
+const BINDING_COLUMNS: &str = "child_conversation_id,purpose,owner_id,machine_id,\
+    source_conversation_id,harness,expected_execution_id,expected_generation,\
+    accepting_execution_id,accepting_generation,boundary_input_id,boundary_command_id,\
+    boundary_dispatch_attempt,boundary_input_seq,boundary_feed_seq,worker_cut_key,\
+    visible_prefix_input_count,active_input_id,active_command_id,active_dispatch_attempt,\
+    active_input_seq,active_feed_seq,policy_model,policy_effort,policy_permission_mode,\
+    policy_instruction_profile,policy_instruction_revision,policy_digest,recipe_digest";
+
+fn binding_from_row(row: &sqlx::postgres::PgRow) -> Result<GuardedCopyBinding, sqlx::Error> {
+    Ok(GuardedCopyBinding {
+        child_conversation_id: row.try_get("child_conversation_id")?,
+        purpose: match row.try_get::<String, _>("purpose")?.as_str() {
+            "side" => NativeSourcePurposeKind::Side,
+            _ => NativeSourcePurposeKind::Branch,
+        },
+        owner_id: row.try_get("owner_id")?,
+        machine_id: row.try_get("machine_id")?,
+        source_conversation_id: row.try_get("source_conversation_id")?,
+        harness: row.try_get("harness")?,
+        expected_execution_id: row.try_get("expected_execution_id")?,
+        expected_generation: row.try_get("expected_generation")?,
+        accepting_execution_id: row.try_get("accepting_execution_id")?,
+        accepting_generation: row.try_get("accepting_generation")?,
+        boundary_input_id: row.try_get("boundary_input_id")?,
+        boundary_command_id: row.try_get("boundary_command_id")?,
+        boundary_dispatch_attempt: row.try_get("boundary_dispatch_attempt")?,
+        boundary_input_seq: row.try_get("boundary_input_seq")?,
+        boundary_feed_seq: row.try_get("boundary_feed_seq")?,
+        worker_cut_key: row.try_get("worker_cut_key")?,
+        visible_prefix_input_count: row.try_get("visible_prefix_input_count")?,
+        active_input_id: row.try_get("active_input_id")?,
+        active_command_id: row.try_get("active_command_id")?,
+        active_dispatch_attempt: row.try_get("active_dispatch_attempt")?,
+        active_input_seq: row.try_get("active_input_seq")?,
+        active_feed_seq: row.try_get("active_feed_seq")?,
+        policy_model: row.try_get("policy_model")?,
+        policy_effort: row.try_get("policy_effort")?,
+        policy_permission_mode: row.try_get("policy_permission_mode")?,
+        policy_instruction_profile: row.try_get("policy_instruction_profile")?,
+        policy_instruction_revision: row.try_get("policy_instruction_revision")?,
+        policy_digest: row.try_get("policy_digest")?,
+        recipe_digest: row.try_get("recipe_digest")?,
+    })
+}
+
+/// Привязка ребёнка, если есть. Чтение без замков: вызывающие, которым нужна
+/// гонкоустойчивость, держат очередь ребёнка (её берёт и регистрация).
+pub async fn binding_in_tx(
+    conn: &mut PgConnection,
+    child_conversation_id: Uuid,
+) -> Result<Option<GuardedCopyBinding>, sqlx::Error> {
+    let row = sqlx::query(&format!(
+        "select {BINDING_COLUMNS} from guarded_copy_bindings where child_conversation_id=$1"
+    ))
+    .bind(child_conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.as_ref().map(binding_from_row).transpose()
+}
+
+/// Есть ли защита у ребёнка. Дешёвая проверка для путей, которым строка привязки не нужна.
+pub async fn is_guarded_in_tx(
+    conn: &mut PgConnection,
+    child_conversation_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(select 1 from guarded_copy_bindings where child_conversation_id=$1)",
+    )
+    .bind(child_conversation_id)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// Отказ обычному пути для защищённого ребёнка. Вызывающий обязан держать очередь
+/// ребёнка: тогда регистрация не может вклиниться между проверкой и дальнейшими
+/// записями, а проверка не видит полузаписанной чужой транзакции.
+pub async fn refuse_if_guarded_in_tx(
+    conn: &mut PgConnection,
+    child_conversation_id: Uuid,
+) -> Result<(), GuardedCopyError> {
+    if is_guarded_in_tx(conn, child_conversation_id).await? {
+        return Err(GuardedCopyError::Protected);
+    }
+    Ok(())
+}
+
+/// Канонический отпечаток по фиксированным строкам `ключ=значение`: порядок и домен
+/// задаёт код, а не сериализация карты. Значения — только идентификаторы, счётчики,
+/// короткие режимные строки политики и ключ воркера; содержимого вводов здесь нет.
+fn digest_parts(parts: &[(&str, String)]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(RECIPE_DOMAIN.as_bytes());
+    hasher.update(b"\n");
+    for (key, value) in parts {
+        hasher.update(key.as_bytes());
+        hasher.update(b"=");
+        hasher.update(value.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn policy_digest_of(
+    model: &str,
+    effort: &str,
+    permission_mode: &str,
+    instruction_profile: &str,
+    instruction_revision: Option<i64>,
+    harness: &str,
+) -> String {
+    digest_parts(&[
+        ("policy_version", "1".to_owned()),
+        ("harness", harness.to_owned()),
+        ("model", model.to_owned()),
+        ("effort", effort.to_owned()),
+        ("permission_mode", permission_mode.to_owned()),
+        ("instruction_profile", instruction_profile.to_owned()),
+        (
+            "instruction_revision",
+            instruction_revision.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+        ),
+    ])
+}
+
+fn recipe_digest_of(binding: &GuardedCopyBinding) -> String {
+    let active = |value: Option<Uuid>| value.map_or_else(|| "-".to_owned(), |v| v.to_string());
+    let active_num = |value: Option<i64>| value.map_or_else(|| "-".to_owned(), |v| v.to_string());
+    digest_parts(&[
+        ("purpose", format!("{:?}", binding.purpose)),
+        ("owner_id", binding.owner_id.to_string()),
+        ("machine_id", binding.machine_id.to_string()),
+        (
+            "source_conversation_id",
+            binding.source_conversation_id.to_string(),
+        ),
+        ("harness", binding.harness.clone()),
+        (
+            "expected_execution_id",
+            binding.expected_execution_id.to_string(),
+        ),
+        (
+            "expected_generation",
+            binding.expected_generation.to_string(),
+        ),
+        (
+            "accepting_execution_id",
+            binding.accepting_execution_id.to_string(),
+        ),
+        (
+            "accepting_generation",
+            binding.accepting_generation.to_string(),
+        ),
+        ("boundary_input_id", binding.boundary_input_id.to_string()),
+        (
+            "boundary_command_id",
+            binding.boundary_command_id.to_string(),
+        ),
+        (
+            "boundary_dispatch_attempt",
+            binding.boundary_dispatch_attempt.to_string(),
+        ),
+        ("boundary_input_seq", binding.boundary_input_seq.to_string()),
+        ("boundary_feed_seq", binding.boundary_feed_seq.to_string()),
+        ("worker_cut_key", binding.worker_cut_key.clone()),
+        (
+            "visible_prefix_input_count",
+            binding.visible_prefix_input_count.to_string(),
+        ),
+        ("active_input_id", active(binding.active_input_id)),
+        ("active_command_id", active(binding.active_command_id)),
+        (
+            "active_dispatch_attempt",
+            binding
+                .active_dispatch_attempt
+                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+        ),
+        ("active_input_seq", active_num(binding.active_input_seq)),
+        ("active_feed_seq", active_num(binding.active_feed_seq)),
+        (
+            "child_conversation_id",
+            binding.child_conversation_id.to_string(),
+        ),
+        ("policy_digest", binding.policy_digest.clone()),
+    ])
+}
+
+fn request_from_selection(
+    selection: &NativeSourceSelection,
+) -> Result<NativeSourceRequest, GuardedCopyError> {
+    Ok(match selection.purpose {
+        NativeSourcePurposeKind::Branch => NativeSourceRequest::branch(
+            selection.owner_id,
+            selection.source_conversation_id,
+            selection.expected_execution_id,
+            selection.expected_generation,
+            selection.boundary_input_id,
+        ),
+        NativeSourcePurposeKind::Side => {
+            let active = selection.active.ok_or(GuardedCopyError::InvalidRequest)?;
+            NativeSourceRequest::side(
+                selection.owner_id,
+                selection.source_conversation_id,
+                selection.expected_execution_id,
+                selection.expected_generation,
+                active.input_id,
+                active.dispatch_attempt,
+            )
+        }
+    })
+}
+
+/// Регистрация внутри транзакции вызывающего.
+///
+/// Порядок замков повторяет общий порядок хаба: владелец, затем очередь ребёнка.
+/// Очередь ребёнка держится до конца транзакции вызывающего, поэтому обычный старт,
+/// ввод или выдача ребёнка не могут разойтись с регистрацией; выбор источника при
+/// этом берёт свои замки внутри селектора. Дедлок на встречном порядке откатывает
+/// транзакцию вызывающего целиком — это отказ, а не частичная привязка.
+pub async fn register_in_tx(
+    conn: &mut PgConnection,
+    request: &RegisterGuardedCopy,
+) -> Result<GuardedCopyBinding, GuardedCopyError> {
+    let selection = &request.selection;
+    let child_id = request.child_conversation_id;
+    if child_id == Uuid::nil()
+        || selection.owner_id == Uuid::nil()
+        || child_id == selection.source_conversation_id
+    {
+        return Err(GuardedCopyError::InvalidRequest);
+    }
+    // Пересчёт запроса до замков лишь строит форму; сам выбор делается ниже под замками.
+    let source_request = request_from_selection(selection)?;
+    crate::conversations::lock_owner(conn, selection.owner_id).await?;
+    let queued = sqlx::query_scalar::<_, Uuid>(
+        "select conversation_id from queue_state where conversation_id=$1 for update",
+    )
+    .bind(child_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .is_some();
+    if !queued {
+        return Err(GuardedCopyError::ChildNotFound);
+    }
+    // Выбор не принимается от вызывающего: те же идентификаторы заново проверяются
+    // селектором под его замками в этой же транзакции.
+    let fresh = select_native_source_in_tx(conn, &source_request).await?;
+    if fresh != *selection {
+        return Err(GuardedCopyError::SelectionMismatch);
+    }
+    let child = sqlx::query(
+        "select c.owner_id,c.machine_id,c.harness,c.side_of,c.trashed_at,m.role
+           from conversations c join machines m on m.id=c.machine_id
+          where c.id=$1",
+    )
+    .bind(child_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(GuardedCopyError::ChildNotFound)?;
+    let side_of: Option<Uuid> = child.try_get("side_of")?;
+    let purpose_ok = match selection.purpose {
+        NativeSourcePurposeKind::Branch => side_of.is_none(),
+        NativeSourcePurposeKind::Side => side_of == Some(selection.source_conversation_id),
+    };
+    if child.try_get::<Uuid, _>("owner_id")? != selection.owner_id
+        || child.try_get::<Uuid, _>("machine_id")? != selection.machine_id
+        || child.try_get::<String, _>("harness")? != selection.harness
+        || child
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("trashed_at")?
+            .is_some()
+        || child.try_get::<String, _>("role")? == crate::machines::ROLE_RUNNER
+        || !purpose_ok
+    {
+        return Err(GuardedCopyError::ChildMismatch);
+    }
+    let policy: (String, String, String, String, Option<i64>) = sqlx::query_as(
+        "select model,effort,permission_mode,instruction_profile,instruction_preset_revision \
+           from conversations where id=$1",
+    )
+    .bind(child_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let (active_input, active_command, active_attempt, active_seq, active_feed) =
+        match &selection.active {
+            Some(active) => (
+                Some(active.input_id),
+                Some(active.command_id),
+                Some(active.dispatch_attempt),
+                Some(active.input_seq),
+                Some(active.feed_seq),
+            ),
+            None => (None, None, None, None, None),
+        };
+    let mut binding = GuardedCopyBinding {
+        child_conversation_id: child_id,
+        purpose: selection.purpose,
+        owner_id: selection.owner_id,
+        machine_id: selection.machine_id,
+        source_conversation_id: selection.source_conversation_id,
+        harness: selection.harness.clone(),
+        expected_execution_id: selection.expected_execution_id,
+        expected_generation: selection.expected_generation,
+        accepting_execution_id: selection.accepting_execution_id,
+        accepting_generation: selection.accepting_generation,
+        boundary_input_id: selection.boundary_input_id,
+        boundary_command_id: selection.boundary_command_id,
+        boundary_dispatch_attempt: selection.boundary_dispatch_attempt,
+        boundary_input_seq: selection.boundary_input_seq,
+        boundary_feed_seq: selection.boundary_feed_seq,
+        worker_cut_key: selection.token.clone(),
+        visible_prefix_input_count: selection.visible_prefix_input_count,
+        active_input_id: active_input,
+        active_command_id: active_command,
+        active_dispatch_attempt: active_attempt,
+        active_input_seq: active_seq,
+        active_feed_seq: active_feed,
+        policy_model: policy.0,
+        policy_effort: policy.1,
+        policy_permission_mode: policy.2,
+        policy_instruction_profile: policy.3,
+        policy_instruction_revision: policy.4,
+        policy_digest: String::new(),
+        recipe_digest: String::new(),
+    };
+    binding.policy_digest = policy_digest_of(
+        &binding.policy_model,
+        &binding.policy_effort,
+        &binding.policy_permission_mode,
+        &binding.policy_instruction_profile,
+        binding.policy_instruction_revision,
+        &binding.harness,
+    );
+    binding.recipe_digest = recipe_digest_of(&binding);
+
+    // Повтор той же идентичности идемпотентен; иная привязка того же ребёнка не правится.
+    if let Some(existing) = binding_in_tx(conn, child_id).await? {
+        if existing == binding {
+            return Ok(existing);
+        }
+        return Err(GuardedCopyError::IncompatibleBinding);
+    }
+    // Ребёнок обязан быть пуст для обычного пути: ни исполнения, ни живого ввода,
+    // ни незавершённой команды. Уже захваченная команда задним числом не отбирается.
+    let legacy: bool = sqlx::query_scalar(
+        "select exists(select 1 from executions where conversation_id=$1)
+          or exists(select 1 from inputs where conversation_id=$1
+                     and state not in ('cancelled','rejected'))
+          or exists(select 1 from commands where conversation_id=$1
+                     and delivery_state<>'completed')",
+    )
+    .bind(child_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if legacy {
+        return Err(GuardedCopyError::ClaimableLegacy);
+    }
+    sqlx::query(
+        "insert into guarded_copy_bindings \
+         (child_conversation_id,purpose,owner_id,machine_id,source_conversation_id,harness,\
+          expected_execution_id,expected_generation,accepting_execution_id,accepting_generation,\
+          boundary_input_id,boundary_command_id,boundary_dispatch_attempt,boundary_input_seq,\
+          boundary_feed_seq,worker_cut_key,visible_prefix_input_count,active_input_id,\
+          active_command_id,active_dispatch_attempt,active_input_seq,active_feed_seq,\
+          policy_model,policy_effort,policy_permission_mode,policy_instruction_profile,\
+          policy_instruction_revision,policy_digest,recipe_digest) \
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29) \
+         on conflict (child_conversation_id) do nothing",
+    )
+    .bind(binding.child_conversation_id)
+    .bind(match binding.purpose {
+        NativeSourcePurposeKind::Branch => "branch",
+        NativeSourcePurposeKind::Side => "side",
+    })
+    .bind(binding.owner_id)
+    .bind(binding.machine_id)
+    .bind(binding.source_conversation_id)
+    .bind(&binding.harness)
+    .bind(binding.expected_execution_id)
+    .bind(binding.expected_generation)
+    .bind(binding.accepting_execution_id)
+    .bind(binding.accepting_generation)
+    .bind(binding.boundary_input_id)
+    .bind(binding.boundary_command_id)
+    .bind(binding.boundary_dispatch_attempt)
+    .bind(binding.boundary_input_seq)
+    .bind(binding.boundary_feed_seq)
+    .bind(&binding.worker_cut_key)
+    .bind(binding.visible_prefix_input_count)
+    .bind(binding.active_input_id)
+    .bind(binding.active_command_id)
+    .bind(binding.active_dispatch_attempt)
+    .bind(binding.active_input_seq)
+    .bind(binding.active_feed_seq)
+    .bind(&binding.policy_model)
+    .bind(&binding.policy_effort)
+    .bind(&binding.policy_permission_mode)
+    .bind(&binding.policy_instruction_profile)
+    .bind(binding.policy_instruction_revision)
+    .bind(&binding.policy_digest)
+    .bind(&binding.recipe_digest)
+    .execute(&mut *conn)
+    .await?;
+    // Строка перечитывается после вставки: гонка до вставки разрешается тем же
+    // сравнением, а не молчаливой заменой.
+    let stored = binding_in_tx(conn, child_id)
+        .await?
+        .ok_or(GuardedCopyError::Db(sqlx::Error::RowNotFound))?;
+    if stored != binding {
+        return Err(GuardedCopyError::IncompatibleBinding);
+    }
+    Ok(stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_source::{NativeSourceRequest, select_native_source_in_tx};
+    use serde_json::json;
+    use sqlx::PgPool;
+
+    const NATIVE: &str = "native-session-synthetic";
+    const TEXT: &str = "identical synthetic text";
+    const CUT1: &str = "c2:1111111111111111111111111111111111111111111111111111111111111111";
+    const CUT2: &str = "c2:2222222222222222222222222222222222222222222222222222222222222222";
+
+    struct History {
+        seed: crate::testkit::Seed,
+        execution: Uuid,
+        m1: Uuid,
+        m2: Uuid,
+    }
+
+    async fn insert_turn(
+        pool: &PgPool,
+        history: &History,
+        seq: i64,
+        feed: i64,
+        attempt: i32,
+        settled: bool,
+        cut: Option<&str>,
+    ) -> (Uuid, Uuid) {
+        let command = Uuid::now_v7();
+        let input = Uuid::now_v7();
+        let content = json!([{"type":"text","text":TEXT}]);
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,kind,payload,delivery_state,dispatch_attempt,last_status) \
+             values($1,$2,$3,$4,1,'deliver_input',$5,'completed',$6,'accepted')",
+        )
+        .bind(command)
+        .bind(history.seed.machine_id)
+        .bind(history.seed.conversation_id)
+        .bind(history.execution)
+        .bind(json!({"input_id":input,"conversation_id":history.seed.conversation_id,"content":content,"attachment_ids":[]}))
+        .bind(attempt)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at,feed_seq,owner_authored) \
+             values($1,$2,$3,$4,$5,$6,'accepted',$7,now(),$8,true)",
+        )
+        .bind(input)
+        .bind(history.seed.conversation_id)
+        .bind(history.seed.owner_id)
+        .bind(seq)
+        .bind(Uuid::now_v7().to_string())
+        .bind(&content)
+        .bind(command)
+        .bind(feed)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into runs(input_command_id,execution_id,conversation_id,started_at,finished_at,outcome,forced_close) \
+             values($1,$2,$3,now(),$4,$5,false)",
+        )
+        .bind(command)
+        .bind(history.execution)
+        .bind(history.seed.conversation_id)
+        .bind(if settled { Some(chrono::Utc::now()) } else { None })
+        .bind(if settled { Some("completed") } else { None::<&str> })
+        .execute(pool)
+        .await
+        .unwrap();
+        if let Some(cut) = cut {
+            sqlx::query(
+                "insert into input_fork_cuts(input_id,command_id,execution_id,harness,native_session_id,cut) \
+                 values($1,$2,$3,'pi',$4,$5)",
+            )
+            .bind(input)
+            .bind(command)
+            .bind(history.execution)
+            .bind(NATIVE)
+            .bind(cut)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        (input, command)
+    }
+
+    async fn seed_history(pool: &PgPool) -> History {
+        let seed = crate::testkit::seed(pool).await;
+        sqlx::query("update conversations set harness='pi' where id=$1")
+            .bind(seed.conversation_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into conversation_derived(conversation_id,activity_state,activity_evidence) \
+             values($1,'idle','{\"kind\":\"idle\",\"background_work\":0,\"last_turn_at\":null}')",
+        )
+        .bind(seed.conversation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("update queue_state set hold_reasons='[]',pause_reasons='[]',run_slot='free',run_slot_input_id=null,run_slot_attempt=null where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let execution = Uuid::now_v7();
+        sqlx::query(
+            "insert into executions(id,conversation_id,generation,state,native_conversation_id) values($1,$2,1,'running',$3)",
+        )
+        .bind(execution)
+        .bind(seed.conversation_id)
+        .bind(NATIVE)
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut history = History {
+            seed,
+            execution,
+            m1: Uuid::nil(),
+            m2: Uuid::nil(),
+        };
+        history.m1 = insert_turn(pool, &history, 1, 10, 1, true, Some(CUT1))
+            .await
+            .0;
+        history.m2 = insert_turn(pool, &history, 2, 20, 1, true, Some(CUT2))
+            .await
+            .0;
+        history
+    }
+
+    async fn new_child(pool: &PgPool, history: &History, side_of: Option<Uuid>) -> Uuid {
+        let child =
+            crate::testkit::seed_conversation(pool, history.seed.owner_id, history.seed.machine_id)
+                .await;
+        sqlx::query(
+            "update conversations set harness='pi',model='synthetic-model',side_of=$2 where id=$1",
+        )
+        .bind(child)
+        .bind(side_of)
+        .execute(pool)
+        .await
+        .unwrap();
+        child
+    }
+
+    async fn branch_selection(pool: &PgPool, history: &History) -> NativeSourceSelection {
+        let mut conn = pool.acquire().await.unwrap();
+        select_native_source_in_tx(
+            &mut conn,
+            &NativeSourceRequest::branch(
+                history.seed.owner_id,
+                history.seed.conversation_id,
+                history.execution,
+                1,
+                history.m2,
+            ),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn register(
+        pool: &PgPool,
+        child: Uuid,
+        selection: NativeSourceSelection,
+    ) -> Result<GuardedCopyBinding, GuardedCopyError> {
+        crate::db::in_tx(pool, move |conn| {
+            Box::pin(async move {
+                register_in_tx(
+                    &mut *conn,
+                    &RegisterGuardedCopy {
+                        child_conversation_id: child,
+                        selection,
+                    },
+                )
+                .await
+            })
+        })
+        .await
+    }
+
+    fn submit_request(owner: Uuid, child: Uuid, key: &str) -> crate::delivery::SubmitInput {
+        crate::delivery::SubmitInput {
+            owner_id: owner,
+            conversation_id: child,
+            idempotency_key: key.to_owned(),
+            content: vec![crate::delivery::ContentBlock::Text {
+                text: "synthetic guarded text".to_owned(),
+            }],
+            received_at: chrono::Utc::now(),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_binding_is_immutable_idempotent_and_blocks_ordinary_paths() {
+        let pool = crate::testkit::db().await;
+        let history = seed_history(&pool).await;
+        let selection = branch_selection(&pool, &history).await;
+        let child = new_child(&pool, &history, None).await;
+
+        let binding = register(&pool, child, selection.clone()).await.unwrap();
+        assert_eq!(binding.child_conversation_id, child);
+        assert_eq!(binding.source_conversation_id, history.seed.conversation_id);
+        assert_eq!(binding.boundary_input_id, history.m2);
+        assert_eq!(binding.worker_cut_key, CUT2);
+        assert_eq!(binding.policy_model, "synthetic-model");
+        assert_eq!(binding.policy_digest.len(), 64);
+        assert_eq!(binding.recipe_digest.len(), 64);
+        assert_ne!(binding.recipe_digest, CUT2[3..]);
+        assert!(!format!("{binding:?}").contains(CUT2));
+        let stored_key: String = sqlx::query_scalar(
+            "select worker_cut_key from guarded_copy_bindings where child_conversation_id=$1",
+        )
+        .bind(child)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored_key, CUT2);
+
+        // Та же идентичность — тот же результат; другая граница того же ребёнка — отказ.
+        let again = register(&pool, child, selection.clone()).await.unwrap();
+        assert_eq!(again, binding);
+        let mut forged = selection.clone();
+        forged.boundary_input_id = history.m1;
+        assert!(matches!(
+            register(&pool, child, forged).await,
+            Err(GuardedCopyError::SelectionMismatch)
+        ));
+        // Строку нельзя переписать на месте.
+        assert!(
+            sqlx::query(
+                "update guarded_copy_bindings set purpose='side' where child_conversation_id=$1"
+            )
+            .bind(child)
+            .execute(&pool)
+            .await
+            .is_err()
+        );
+
+        // Обычный старт запрещён и не создаёт ни исполнения, ни команды.
+        let started =
+            crate::executions::start(&pool, history.seed.owner_id, child, Uuid::now_v7()).await;
+        assert!(matches!(
+            started,
+            Err(crate::executions::ExecutionError::GuardedCopy)
+        ));
+        // Обычный ввод запрещён; сосед без защиты принимает ввод как раньше.
+        let refused = crate::delivery::submit_input(
+            &pool,
+            submit_request(history.seed.owner_id, child, "guarded-input-1"),
+        )
+        .await;
+        assert!(matches!(
+            refused,
+            Err(crate::delivery::SubmitError::GuardedCopy)
+        ));
+        let plain = new_child(&pool, &history, None).await;
+        let accepted = crate::delivery::submit_input(
+            &pool,
+            submit_request(history.seed.owner_id, plain, "plain-input-1"),
+        )
+        .await;
+        assert!(accepted.is_ok(), "{accepted:?}");
+
+        // Выдача запрещена до всей остальной логики очереди.
+        let dispatched = crate::delivery::dispatch::dispatch_next(
+            &pool,
+            child,
+            crate::delivery::dispatch::GateInputs {
+                machine_available: true,
+                machine_reconciled: true,
+                session_capabilities: vec!["pilot_v1".to_owned()],
+            },
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dispatched,
+            crate::delivery::dispatch::DispatchOutcome::Blocked(vec![
+                crate::delivery::dispatch::BlockReason::GuardedCopy
+            ])
+        );
+
+        // Устаревшая команда после регистрации (прямая вставка в обход создания)
+        // не захватывается и не переписывается в текстовый путь.
+        let stale = Uuid::now_v7();
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,dispatch_attempt) \
+             values($1,$2,$3,'start_execution',$4,'pending',1)",
+        )
+        .bind(stale)
+        .bind(history.seed.machine_id)
+        .bind(child)
+        .bind(json!({"harness":"pi","fork_recipe":{"harness":"pi","native_session_id":NATIVE,"cut":CUT2}}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let row = crate::outbox::CommandRow {
+            id: stale,
+            machine_id: history.seed.machine_id,
+            conversation_id: Some(child),
+            execution_id: None,
+            execution_generation: None,
+            kind: "start_execution".to_owned(),
+            payload: json!({}),
+            dispatch_attempt: 1,
+        };
+        let claimed = crate::outbox::claim_for_send(&pool, &row).await.unwrap();
+        assert!(claimed.is_none());
+        let (payload, claimed_at): (serde_json::Value, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as("select payload,dispatch_claimed_at from commands where id=$1")
+                .bind(stale)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(payload.get("fork_recipe").is_some());
+        assert!(claimed_at.is_none());
+
+        // Откат в текстовую ветку для защищённого ребёнка не происходит.
+        sqlx::query(
+            "insert into conversation_branches(conversation_id,id,source_conversation_id,source_input_id,source_title,input_id,base_source,excerpt,created_seq,created_at,start_path,fork_harness,fork_native_session_id,fork_cut) \
+             values($1,$2,$3,$4,'synthetic',$4,'message','synthetic',1,now(),'native','pi',$5,$6)",
+        )
+        .bind(child)
+        .bind(Uuid::now_v7())
+        .bind(history.seed.conversation_id)
+        .bind(history.m2)
+        .bind(NATIVE)
+        .bind(CUT2)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let flipped =
+            crate::branches::fallback_to_text_in_tx(&mut conn, child, Uuid::now_v7()).await;
+        assert_eq!(flipped, Ok(false));
+        let path: String = sqlx::query_scalar(
+            "select start_path from conversation_branches where conversation_id=$1",
+        )
+        .bind(child)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(path, "native");
+    }
+
+    #[tokio::test]
+    async fn side_binding_rejects_wrong_attempt_cross_owner_and_claimable_child() {
+        let pool = crate::testkit::db().await;
+        let history = seed_history(&pool).await;
+        let (b_input, _b_command) = insert_turn(&pool, &history, 3, 30, 1, false, None).await;
+        sqlx::query(
+            "update conversation_derived set activity_state='working',activity_evidence='{\"kind\":\"working\",\"phase\":\"generating\"}' where conversation_id=$1",
+        )
+        .bind(history.seed.conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "update queue_state set run_slot='running',run_slot_input_id=$2,run_slot_attempt=1,hold_reasons='[{\"reason\":\"run_in_progress\"}]' where conversation_id=$1",
+        )
+        .bind(history.seed.conversation_id)
+        .bind(b_input)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let selection = select_native_source_in_tx(
+            &mut conn,
+            &NativeSourceRequest::side(
+                history.seed.owner_id,
+                history.seed.conversation_id,
+                history.execution,
+                1,
+                b_input,
+                1,
+            ),
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        let child = new_child(&pool, &history, Some(history.seed.conversation_id)).await;
+
+        // Неверная попытка активного хода: пересчёт не сходится с заявленным.
+        let mut wrong = selection.clone();
+        wrong.active.as_mut().unwrap().dispatch_attempt = 2;
+        assert!(matches!(
+            register(&pool, child, wrong).await,
+            Err(GuardedCopyError::Source(
+                NativeSourceError::ActiveTurnMismatch
+            ))
+        ));
+        // Чужой ребёнок: владелец не совпадает с владельцем выбора.
+        let foreign_owner = Uuid::now_v7();
+        sqlx::query("insert into owners(id) values($1)")
+            .bind(foreign_owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let foreign_machine = Uuid::now_v7();
+        sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'foreign')")
+            .bind(foreign_machine)
+            .bind(foreign_owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let foreign_child =
+            crate::testkit::seed_conversation(&pool, foreign_owner, foreign_machine).await;
+        sqlx::query("update conversations set harness='pi' where id=$1")
+            .bind(foreign_child)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            register(&pool, foreign_child, selection.clone()).await,
+            Err(GuardedCopyError::ChildMismatch)
+        ));
+        // Ребёнок с уже захваченной командой не становится защищённым задним числом.
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,dispatch_attempt) \
+             values($1,$2,$3,'deliver_input','{}','pending',1)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(history.seed.machine_id)
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            register(&pool, child, selection.clone()).await,
+            Err(GuardedCopyError::ClaimableLegacy)
+        ));
+        let mut probe = pool.acquire().await.unwrap();
+        assert!(binding_in_tx(&mut probe, child).await.unwrap().is_none());
+
+        // Чистый боковой ребёнок регистрируется, активный B сохраняется отдельно от ключа.
+        let clean = new_child(&pool, &history, Some(history.seed.conversation_id)).await;
+        let binding = register(&pool, clean, selection).await.unwrap();
+        assert_eq!(binding.purpose, NativeSourcePurposeKind::Side);
+        assert_eq!(binding.active_input_id, Some(b_input));
+        assert_eq!(binding.active_dispatch_attempt, Some(1));
+        assert_eq!(binding.worker_cut_key, CUT2);
+        assert_eq!(binding.boundary_input_id, history.m2);
+    }
+
+    #[tokio::test]
+    async fn rollback_and_concurrent_registration_stay_atomic() {
+        let pool = crate::testkit::db().await;
+        let history = seed_history(&pool).await;
+        let selection = branch_selection(&pool, &history).await;
+        let child = new_child(&pool, &history, None).await;
+
+        // Откат транзакции вызывающего не оставляет привязки.
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        let _ = register_in_tx(
+            &mut *tx,
+            &RegisterGuardedCopy {
+                child_conversation_id: child,
+                selection: selection.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        let mut probe = pool.acquire().await.unwrap();
+        assert!(binding_in_tx(&mut probe, child).await.unwrap().is_none());
+        drop(probe);
+
+        // Вторая регистрация ждёт очередь первой и получает ту же привязку.
+        let mut first = crate::db::begin(&pool).await.unwrap();
+        let first_binding = register_in_tx(
+            &mut *first,
+            &RegisterGuardedCopy {
+                child_conversation_id: child,
+                selection: selection.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let pool2 = pool.clone();
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let started2 = started.clone();
+        let child2 = child;
+        let handle = tokio::spawn(async move {
+            started2.notify_one();
+            let mut tx = crate::db::begin(&pool2).await.unwrap();
+            let result = register_in_tx(
+                &mut *tx,
+                &RegisterGuardedCopy {
+                    child_conversation_id: child2,
+                    selection,
+                },
+            )
+            .await;
+            match result {
+                Ok(binding) => {
+                    tx.commit().await.unwrap();
+                    Ok(binding)
+                }
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    Err(error)
+                }
+            }
+        });
+        started.notified().await;
+        first.commit().await.unwrap();
+        let second = handle.await.unwrap().unwrap();
+        assert_eq!(second, first_binding);
+    }
+
+    #[tokio::test]
+    async fn lost_source_does_not_remove_protection_and_child_purges() {
+        let pool = crate::testkit::db().await;
+        let history = seed_history(&pool).await;
+        let selection = branch_selection(&pool, &history).await;
+        let child = new_child(&pool, &history, None).await;
+        register(&pool, child, selection).await.unwrap();
+
+        // Источник потерян и выбор больше не собирается, защита ребёнка остаётся:
+        // строка привязки не зависит от источника.
+        sqlx::query("update executions set state='owner_lost' where id=$1")
+            .bind(history.execution)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("update conversations set trashed_at=now() where id=$1")
+            .bind(history.seed.conversation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let started =
+            crate::executions::start(&pool, history.seed.owner_id, child, Uuid::now_v7()).await;
+        assert!(matches!(
+            started,
+            Err(crate::executions::ExecutionError::GuardedCopy)
+        ));
+
+        // Очистка ребёнка удаляет привязку своим же порядком строк и не встаёт на ней.
+        sqlx::query("delete from guarded_copy_bindings where child_conversation_id=$1")
+            .bind(child)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("delete from queue_state where conversation_id=$1")
+            .bind(child)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("delete from conversations where id=$1")
+            .bind(child)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}

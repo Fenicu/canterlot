@@ -822,6 +822,10 @@ async fn purge_rows(
         "delete from machine_event_marks where conversation_id=$1",
         "delete from conversation_branches where conversation_id=$1",
         "delete from conversation_rewinds where conversation_id=$1",
+        // Привязка защищённой копии принадлежит ребёнку: уходит вместе с ним и
+        // не держит очистку внешним ключом. Привязка чужого ребёнка от источника
+        // не зависит и при очистке источника остаётся.
+        "delete from guarded_copy_bindings where child_conversation_id=$1",
     ];
     for statement in BY_CONVERSATION.iter().copied() {
         sqlx::query(statement).bind(id).execute(&mut *conn).await?;
