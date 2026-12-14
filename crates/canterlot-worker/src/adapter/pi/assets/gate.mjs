@@ -7,7 +7,9 @@
 // ссылку и снимок: расширение не может показать владельцу один вход, а исполнить
 // другой. В `owner`/`bypass` оба гейта молчат.
 
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
@@ -61,6 +63,130 @@ const PATH_TOOLS = new Set(["read", "ls", "grep", "find"]);
 const RECURSIVE_TOOLS = new Set(["grep", "find"]);
 /// Пробелы, которые Pi приводит к обычному перед разбором пути.
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+/// Свидетель устоявшейся границы: включается только полным окружением адаптера
+/// (nonce процесса и путь приватного сокета). Без него гейт не регистрирует ни
+/// одного обработчика и не создаёт сокета — лишних операций в обычном запуске нет.
+const SETTLED_STATUS = "canterlot-settled";
+const SETTLED_CAP_BYTES = 4 * 1024 * 1024;
+const SETTLED_HARD6 = 24 * 1024 * 1024;
+const SETTLED_CAP_ENTRIES = 4096;
+const SETTLED_MAX_DEPTH = 64;
+const SETTLED_MAX_NODES = 262144;
+const SETTLED_REQUEST_LIMIT = 1024;
+
+function settledConfig() {
+  const nonce = process.env.CANTERLOT_PI_SETTLED_NONCE;
+  const socket = process.env.CANTERLOT_PI_SETTLED_SOCKET;
+  if (typeof nonce !== "string" || !/^[0-9a-f]{32}$/.test(nonce)) return null;
+  if (typeof socket !== "string" || socket.length === 0 || socket.length > 500 || socket.includes("\0")) {
+    return null;
+  }
+  return { nonce, socket };
+}
+
+function settledRefuse(reason, state) {
+  const error = new Error(reason);
+  error.reason = reason;
+  error.state = state;
+  return error;
+}
+
+/// Оценка строки в два яруса: сначала только длина (умножить на шесть —
+/// худшее экранирование), сканирование содержимого только ниже потолка.
+function settledStringEstimate(text, state) {
+  state.est6 += 6 * text.length + 2;
+  if (state.est6 > SETTLED_HARD6) throw settledRefuse("size", state);
+  let exact = 2;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 0x22 || code === 0x5c || code < 0x20) {
+      exact += code === 8 || code === 9 || code === 10 || code === 12 || code === 13 ? 2 : 6;
+    } else if (code < 0x80) exact += 1;
+    else if (code < 0x800) exact += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        exact += 4;
+        index += 1;
+      } else exact += 6;
+    } else if (code >= 0xdc00 && code <= 0xdfff) exact += 6;
+    else exact += 3;
+    if (state.est + exact > SETTLED_CAP_BYTES) {
+      state.est += exact;
+      throw settledRefuse("size", state);
+    }
+  }
+  state.est += exact;
+  return exact;
+}
+
+/// Проверка формы без запуска получателей, `toJSON` и сериализации: свойства
+/// читаются только описаниями, поэтому accessor отклоняется, не вызываясь.
+function settledValidateEntry(root, state) {
+  const path = new Set();
+  const stack = [{ value: root, depth: 0, exit: false }];
+  while (stack.length > 0) {
+    const { value, depth, exit } = stack.pop();
+    if (exit) {
+      path.delete(value);
+      continue;
+    }
+    state.nodes += 1;
+    if (state.nodes > SETTLED_MAX_NODES) throw settledRefuse("nodes", state);
+    if (depth > SETTLED_MAX_DEPTH) throw settledRefuse("depth", state);
+    if (value === null) {
+      state.est += 4;
+      continue;
+    }
+    const kind = typeof value;
+    if (kind === "boolean") {
+      state.est += 5;
+      continue;
+    }
+    if (kind === "number") {
+      if (!Number.isFinite(value)) throw settledRefuse("number", state);
+      state.est += 24;
+      continue;
+    }
+    if (kind === "string") {
+      settledStringEstimate(value, state);
+      continue;
+    }
+    if (kind === "undefined") continue;
+    if (kind !== "object") throw settledRefuse("type", state);
+    if (path.has(value)) throw settledRefuse("cycle", state);
+    path.add(value);
+    stack.push({ value, depth, exit: true });
+    if (Array.isArray(value)) {
+      if (value.length > SETTLED_MAX_NODES) throw settledRefuse("array-size", state);
+      if (Object.getOwnPropertySymbols(value).length > 0) throw settledRefuse("symbol-key", state);
+      for (const key of Reflect.ownKeys(value)) {
+        if (key !== "length" && !(typeof key === "string" && /^(0|[1-9]\d*)$/.test(key) && Number(key) < value.length)) {
+          throw settledRefuse("array-extra-key", state);
+        }
+      }
+      state.est += 2 + value.length;
+      for (let index = value.length - 1; index >= 0; index -= 1) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+        stack.push({ value: descriptor && "value" in descriptor ? descriptor.value : null, depth: depth + 1 });
+      }
+      continue;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) throw settledRefuse("proto", state);
+    if (Object.getOwnPropertySymbols(value).length > 0) throw settledRefuse("symbol-key", state);
+    const keys = Object.keys(value);
+    if (keys.length > SETTLED_MAX_NODES) throw settledRefuse("keys", state);
+    state.est += 2;
+    for (const key of keys) {
+      settledStringEstimate(key, state);
+      state.est += 2;
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !("value" in descriptor)) throw settledRefuse("accessor", state);
+      stack.push({ value: descriptor.value, depth: depth + 1 });
+    }
+  }
+}
 
 /// Схема `ask_user`: те же пределы, что проверяет воркер (`valid_decision`) и
 /// карточка PWA — от одного до четырёх вопросов, у каждого не больше пятидесяти
@@ -865,6 +991,203 @@ export default function gate(pi) {
       inputs?.delete(event.toolCallId);
     }
   });
+
+  // Свидетель покоя: обработчики и сокет появляются только при полном
+  // окружении адаптера. Кадр статуса несёт лишь итоги (nonce, pid, сессию,
+  // лист, счёт, дайджест канонических байтов без заголовка): содержимое
+  // записей в кадр не попадает. Подтверждение приходит не промптом (он мог
+  // бы стать входом модели), а приватным запросом по локальному сокету.
+  const settled = settledConfig();
+  if (settled) {
+    let settledSeq = 0;
+    let settledBound = null;
+    let settledCtx = null;
+    let settledServer = null;
+
+    const capture = (ctx, kind, req) => {
+      settledSeq += 1;
+      const started = performance.now();
+      const manager = ctx.sessionManager;
+      const out = {
+        v: 1,
+        kind,
+        seq: settledSeq,
+        nonce: settled.nonce,
+        pid: process.pid,
+        sessionId: manager.getSessionId(),
+        sessionFile: manager.getSessionFile() ?? null,
+        cwd: manager.getCwd(),
+        leaf: manager.getLeafId(),
+        idle: ctx.isIdle(),
+        pending: ctx.hasPendingMessages(),
+      };
+      if (req !== undefined) out.req = req;
+      if (
+        settledBound
+        && (settledBound.sessionId !== out.sessionId || settledBound.sessionFile !== out.sessionFile)
+      ) {
+        out.boundMismatch = true;
+      }
+      // Runtime API 1.10.0: `getEntryCount` есть у рантайма, но отсутствует в
+      // `ReadonlySessionManager`. Без него список клонировать нельзя: сначала
+      // отказ по потолку числа, и лишь потом `getEntries`.
+      const hasCountApi = typeof manager.getEntryCount === "function";
+      out.hasCountApi = hasCountApi;
+      try {
+        if (stale()) throw settledRefuse("stale", null);
+        if (!hasCountApi) throw settledRefuse("nocountapi", null);
+        out.countApi = manager.getEntryCount();
+        if (!Number.isInteger(out.countApi) || out.countApi < 0) throw settledRefuse("countapi", null);
+        if (out.countApi > SETTLED_CAP_ENTRIES) throw settledRefuse("count-cap", null);
+        if (typeof out.sessionFile !== "string" || out.sessionFile.length === 0) {
+          throw settledRefuse("nopersist", null);
+        }
+        const entries = manager.getEntries();
+        out.count = entries.length;
+        if (entries.length !== out.countApi) throw settledRefuse("count-mismatch", null);
+        if (entries.length > SETTLED_CAP_ENTRIES) throw settledRefuse("count-cap", null);
+        const state = { nodes: 0, est: 0, est6: 0 };
+        for (const entry of entries) {
+          state.est += 1; // завершающий перевод строки
+          settledValidateEntry(entry, state);
+        }
+        if (state.est > SETTLED_CAP_BYTES) throw settledRefuse("size", state);
+        const hash = createHash("sha256");
+        let bytes = 0;
+        for (const entry of entries) {
+          const line = JSON.stringify(entry) + "\n";
+          bytes += Buffer.byteLength(line);
+          if (bytes > SETTLED_CAP_BYTES) throw settledRefuse("size-post", state);
+          hash.update(line);
+        }
+        out.digest = hash.digest("hex");
+        out.canonicalBytes = bytes;
+        out.nodes = state.nodes;
+      } catch (error) {
+        out.refused = (error && error.reason) || "throw";
+        if (error && error.state) out.nodes = error.state.nodes;
+      }
+      out.ms = Math.round((performance.now() - started) * 10) / 10;
+      try {
+        ctx.ui.setStatus(SETTLED_STATUS, JSON.stringify(out));
+      } catch {
+        // Кадр не ушёл: адаптер просто не получит свидетеля и закроет ход без него.
+      }
+      return out;
+    };
+
+    const replySocket = (socket, payload) => {
+      try {
+        socket.end(JSON.stringify(payload) + "\n");
+      } catch {
+        try {
+          socket.destroy();
+        } catch {
+          // Соединение уже закрыто.
+        }
+      }
+    };
+
+    const ensureSettledServer = () => {
+      if (settledServer) return;
+      let server;
+      try {
+        server = createServer((socket) => {
+          const chunks = [];
+          let total = 0;
+          socket.on("data", (chunk) => {
+            total += chunk.length;
+            if (total > SETTLED_REQUEST_LIMIT) {
+              replySocket(socket, { ok: false });
+              return;
+            }
+            chunks.push(chunk);
+            const text = Buffer.concat(chunks).toString("utf8");
+            const newline = text.indexOf("\n");
+            if (newline < 0) return;
+            let request = null;
+            try {
+              request = JSON.parse(text.slice(0, newline));
+            } catch {
+              request = null;
+            }
+            if (
+              !request
+              || request.v !== 1
+              || request.op !== "confirm"
+              || request.nonce !== settled.nonce
+              || typeof request.req !== "string"
+              || !/^[A-Za-z0-9_-]{1,64}$/.test(request.req)
+              || !settledCtx
+              || stale()
+            ) {
+              replySocket(socket, { ok: false });
+              return;
+            }
+            const out = capture(settledCtx, "confirm", request.req);
+            replySocket(socket, { ok: true, seq: out.seq });
+          });
+          socket.on("error", () => {
+            try {
+              socket.destroy();
+            } catch {
+              // Соединение уже закрыто.
+            }
+          });
+        });
+      } catch {
+        return;
+      }
+      settledServer = server;
+      server.on("error", () => {
+        if (settledServer === server) settledServer = null;
+      });
+      try {
+        server.listen(settled.socket, () => {
+          try {
+            chmodSync(settled.socket, 0o600);
+          } catch {
+            // Права сокета не меняем молча: адаптер сверяет только nonce.
+          }
+        });
+      } catch {
+        settledServer = null;
+      }
+    };
+
+    const closeSettledServer = () => {
+      const server = settledServer;
+      settledServer = null;
+      if (!server) return;
+      try {
+        server.close();
+      } catch {
+        // Сервер уже закрыт.
+      }
+    };
+
+    pi.on("session_start", async (_event, ctx) => {
+      settledCtx = ctx;
+      const manager = ctx.sessionManager;
+      settledBound = {
+        sessionId: manager.getSessionId(),
+        sessionFile: manager.getSessionFile() ?? null,
+      };
+      ensureSettledServer();
+      capture(ctx, "start");
+    });
+
+    pi.on("session_shutdown", async () => {
+      settledCtx = null;
+      settledBound = null;
+      closeSettledServer();
+    });
+
+    pi.on("agent_settled", async (_event, ctx) => {
+      settledCtx = ctx;
+      capture(ctx, "settled");
+    });
+  }
 }
 
 function ack(control, event, ctx, runtime, dialogId, allowed) {
