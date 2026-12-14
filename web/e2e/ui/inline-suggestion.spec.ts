@@ -10,13 +10,30 @@ test.use({ reducedMotion: 'reduce' });
 const SHOTS = process.env.PW_216_SHOTS === '1';
 const SHOT_DIR = resolve(import.meta.dirname, '../../../.superpowers/screenshots/task278-inline-placeholder');
 
-/** Живая фраза — placeholder пустого поля, а не отдельная панель над ним. */
+/**
+ * Живая фраза — placeholder пустого поля, а не отдельная панель над ним.
+ * Доказательство — placeholder при пустом настоящем значении; отсутствие
+ * старой панели проверяется лишь попутно и само по себе ничего не доказывает.
+ */
 async function expectLivePlaceholder(page: Page, prefix: RegExp) {
   const field = page.getByRole('textbox', { name: 'Сообщение' });
   await expect(field, 'живое предложение в placeholder пустого поля').toHaveAttribute('placeholder', prefix, { timeout: 15_000 });
   await expect(field).toHaveValue('');
   await expect(page.locator('[data-next-offer]')).toHaveCount(0);
   return field;
+}
+
+/**
+ * Живые события шлём только после настоящей подписки клиента на область разговора:
+ * раньше подписки журнал дочитается реплеем, и ход честно не считается свежим.
+ */
+async function waitSubscribed(boot: Boot): Promise<void> {
+  await expect
+    .poll(() => boot.hub.subscribed(`conversation:${boot.id}`), {
+      timeout: 15_000,
+      message: 'клиент подписан на область разговора',
+    })
+    .toBe(true);
 }
 
 /** Полная фраза для диктора: текст элементов, на которые ссылается aria-describedby поля. */
@@ -231,28 +248,29 @@ function liveEvents(
 const PHRASE = 'Проверить CRLF, эмодзи 🚀 и очень длинную фразу, чтобы хвост не прятался за краем панели поля ввода, а полный текст оставался доступным для чтения и прокрутки на узком телефоне без потери смысла и без скрытых знаков';
 const LIVE_TEXT = `Готово.\n\n⟦next: ${PHRASE}⟧`;
 
-test('телефон: фраза в placeholder пустого поля и подставляется одним настоящим касанием на 360/384/412', async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== 'phone', 'касание проверяется на телефоне');
-  const boot = await bootChat(page, { history: 'Исторический ответ.\n\n⟦next: Старая фраза.⟧' });
-  await page.goto(`/c/${boot.id}`);
-  await expect(page.locator('[data-next-suggestion]')).toContainText('Старая фраза.', { timeout: 15_000 });
-  // Историческая фраза не даёт живой подсказки и не показывает служебную строку.
-  await expect(page.locator('[data-next-offer]')).toHaveCount(0);
-  await expect(page.locator('.feed')).not.toContainText('⟦next:');
+// Каждая ширина — отдельный свежий старт: одно настоящее касание на 360, 384 и 412.
+for (const width of [360, 384, 412]) {
+  test(`телефон ${width}: фраза в placeholder пустого поля и подставляется одним касанием`, async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== 'phone', 'касание проверяется на телефоне');
+    const boot = await bootChat(page, { history: 'Исторический ответ.\n\n⟦next: Старая фраза.⟧' });
+    await page.goto(`/c/${boot.id}`);
+    await expect(page.locator('[data-next-suggestion]')).toContainText('Старая фраза.', { timeout: 15_000 });
+    // Историческая фраза не даёт живой подсказки и не показывает служебную строку.
+    await expect(page.locator('.feed')).not.toContainText('⟦next:');
+    await waitSubscribed(boot);
 
-  liveEvents(boot, LIVE_TEXT, boot.api.id());
-  const field = await expectLivePlaceholder(page, /^Проверить CRLF/);
-  // Полная фраза — в описании поля для диктора, в самом поле остаётся только обрезанный placeholder.
-  expect(await describedText(page)).toContain(PHRASE);
-  // Забор пустого поля — номер очистки, а не ревизия обычного GET.
-  expect(boot.emptyFence).toBeGreaterThan(0);
-  expect(boot.draftRevision).toBe(0);
-  // Как у Claude: живая подсказка разворачивает капсулу, а не прячется в однострочный покой.
-  await expect(page.locator('.composer[data-compact-phone]')).toHaveCount(0);
-  // Историческая подпись того же экрана не дублирует живую фразу.
-  await expect(page.locator('[data-next-suggestion]')).toHaveCount(1);
+    liveEvents(boot, LIVE_TEXT, boot.api.id());
+    const field = await expectLivePlaceholder(page, /^Проверить CRLF/);
+    // Полная фраза — в описании поля для диктора, в самом поле остаётся только обрезанный placeholder.
+    expect(await describedText(page)).toContain(PHRASE);
+    // Забор пустого поля — номер очистки, а не ревизия обычного GET.
+    expect(boot.emptyFence).toBeGreaterThan(0);
+    expect(boot.draftRevision).toBe(0);
+    // Как у Claude: живая подсказка разворачивает капсулу, а не прячется в однострочный покой.
+    await expect(page.locator('.composer[data-compact-phone]')).toHaveCount(0);
+    // Историческая подпись того же экрана не дублирует живую фразу.
+    await expect(page.locator('[data-next-suggestion]')).toHaveCount(1);
 
-  for (const width of [360, 384, 412]) {
     await resizeViewport(page, { width, height: 820 });
     const accept = page.locator('[data-suggestion-accept]');
     await expect(accept).toBeVisible();
@@ -264,19 +282,18 @@ test('телефон: фраза в placeholder пустого поля и по�
       return placeholder === PHRASE || (placeholder.endsWith('…') && PHRASE.startsWith(placeholder.slice(0, -1)));
     }, { message: `placeholder ограничен полем при ${width}` }).toBe(true);
     await shot(page, `phone-${width}-offer.png`);
-  }
 
-  // Одно касание без предварительного фокуса: обрезанный placeholder в черновик не копируется.
-  await page.locator('[data-suggestion-accept]').tap();
-  await expect(page.getByRole('textbox', { name: 'Сообщение' })).toHaveValue(PHRASE);
-  await expect(page.locator('[data-next-offer]')).toHaveCount(0);
-  expect(boot.api.inlineInsertCalls).toHaveLength(1);
-  const call = boot.api.inlineInsertCalls[0]!;
-  expect(call.body).not.toHaveProperty('text');
-  expect(call.body.empty_revision).toBe(boot.emptyFence);
-  expect(JSON.stringify(call.body)).not.toContain(PHRASE);
-  expect(call.key).not.toBe('');
-});
+    // Одно касание без предварительного фокуса: обрезанный placeholder в черновик не копируется.
+    await accept.tap();
+    await expect(page.getByRole('textbox', { name: 'Сообщение' })).toHaveValue(PHRASE);
+    expect(boot.api.inlineInsertCalls).toHaveLength(1);
+    const call = boot.api.inlineInsertCalls[0]!;
+    expect(call.body).not.toHaveProperty('text');
+    expect(call.body.empty_revision).toBe(boot.emptyFence);
+    expect(JSON.stringify(call.body)).not.toContain(PHRASE);
+    expect(call.key).not.toBe('');
+  });
+}
 
 test('реальная отправка очищает поле с забором ≠ GET, следующий ход снова даёт подсказку', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'phone', 'сценарий с отправкой проверяется на телефоне');
@@ -295,6 +312,7 @@ test('реальная отправка очищает поле с заборо�
   await expect.poll(() => boot.api.emptyFence(boot.id)).toBeGreaterThan(boot.emptyFence);
   expect(boot.api.draft(boot.id).revision).toBe(0);
 
+  await waitSubscribed(boot);
   liveEvents(boot, LIVE_TEXT, boot.api.id(), { seq: '2' });
   await expectLivePlaceholder(page, /^Проверить CRLF/);
   await page.locator('[data-suggestion-accept]').click();
@@ -307,6 +325,7 @@ test('реальная отправка очищает поле с заборо�
   await expect.poll(() => boot.api.emptyFence(boot.id)).toBeGreaterThan(afterFirst);
 
   const second = 'Второй ответ.\n\n⟦next: Вторая фраза после отправки.⟧';
+  await waitSubscribed(boot);
   liveEvents(boot, second, boot.api.id(), {
     execution: boot.api.id(),
     input: boot.api.id(),
@@ -328,6 +347,7 @@ test('Firefox: Tab подставляет, уход и возврат не во�
   const boot = await bootChat(page, { history: 'Ответ.\n\n⟦next: Из истории.⟧' });
   await page.goto(`/c/${boot.id}`);
   await expect(page.locator('[data-next-suggestion]')).toContainText('Из истории.');
+  await waitSubscribed(boot);
   liveEvents(boot, LIVE_TEXT, boot.api.id());
   const field = await expectLivePlaceholder(page, /^Проверить CRLF/);
   expect(await describedText(page)).toContain(PHRASE);
@@ -349,8 +369,11 @@ test('Firefox: Tab подставляет, уход и возврат не во�
 
 test('набор сразу убирает живую подсказку, а очистка поля её не воскрешает', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop', 'набор проверяется на столе');
-  const boot = await bootChat(page);
+  const boot = await bootChat(page, { history: 'Ответ.\n\n⟦next: Из истории.⟧' });
   await page.goto(`/c/${boot.id}`);
+  // Та же готовность, что у Tab-доверия: история видна, подписка живая — события не реплей.
+  await expect(page.locator('[data-next-suggestion]')).toContainText('Из истории.');
+  await waitSubscribed(boot);
   liveEvents(boot, LIVE_TEXT, boot.api.id());
   const field = await expectLivePlaceholder(page, /^Проверить CRLF/);
 
@@ -372,6 +395,7 @@ test('два клиента: правка второго устройства у
   const boot = await bootChat(page, { history: 'Ответ.\n\n⟦next: Из истории.⟧' });
   await page.goto(`/c/${boot.id}`);
   await expect(page.locator('[data-next-suggestion]')).toContainText('Из истории.');
+  await waitSubscribed(boot);
   liveEvents(boot, LIVE_TEXT, boot.api.id());
   await expectLivePlaceholder(page, /^Проверить CRLF/);
 
