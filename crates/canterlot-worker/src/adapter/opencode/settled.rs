@@ -100,7 +100,6 @@ pub(super) async fn settled_done(task: &mut Option<SettledCaptureTask>) -> Settl
 /// Снимок сервера-владельца: процесс, версия и простаивание по его же виду.
 struct OwnerSnapshot {
     server_pid: u32,
-    ticks: u64,
     epoch: String,
     idle: bool,
 }
@@ -144,7 +143,6 @@ async fn owner_snapshot(
     let data = active.get("data")?.as_object()?;
     Some(OwnerSnapshot {
         server_pid,
-        ticks,
         epoch: format!("{server_pid}:{ticks}"),
         idle: !data.contains_key(session),
     })
@@ -270,6 +268,8 @@ impl super::OpenCodeAdapter {
 
     /// Одно доказательство ровно на одно завершение: второй вызов без нового
     /// хода даёт `None`, а не повтор того же снимка.
+    // Потребитель — будущий вызов сопровождения; до его подключения метод держат тесты.
+    #[allow(dead_code)]
     pub(crate) fn take_settled_evidence(&mut self) -> Option<SettledEvidence> {
         self.settled_ready.take()
     }
@@ -403,7 +403,12 @@ impl super::OpenCodeAdapter {
         let Some(evidence) = done.evidence else {
             return;
         };
-        if evidence.command_id == done.command && self.settled_ready.is_none() {
+        // Эпоха задачи обязана быть той самой, чей отпечаток несёт доказательство.
+        let epoch_digest: [u8; 32] = Sha256::digest(done.epoch.as_bytes()).into();
+        if evidence.command_id == done.command
+            && epoch_digest == evidence.server_epoch_digest
+            && self.settled_ready.is_none()
+        {
             self.settled_ready = Some(evidence);
         }
     }
@@ -415,7 +420,8 @@ mod tests {
     use crate::adapter::opencode::events::{RunFailure, RunOutcome, Translator};
     use crate::adapter::opencode::input::{READ_ONLY_EXIT_NOTE, message_id};
     use crate::adapter::{
-        AdapterEvent, LocalFile, RunEnd, SettingsChange, StartSpec, SteerOutcome, TransmitOutcome,
+        Adapter, AdapterEvent, LocalFile, RunEnd, SettingsChange, StartSpec, SteerOutcome,
+        TransmitOutcome,
     };
     use crate::config::OpenCodeConfig;
     use crate::containment::TreeContainment;
