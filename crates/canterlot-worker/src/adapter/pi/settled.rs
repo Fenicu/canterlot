@@ -533,6 +533,13 @@ impl SettledSourceEvidence {
     pub fn session_root(&self) -> &std::path::Path {
         &self.binding.session_root
     }
+
+    /// Закреплённый файл сессии из привязки запуска: именно его строка —
+    /// нативная идентичность провода у Pi (`Started.native_conversation_id`
+    /// и сверка хаба), а не UUID заголовка JSONL.
+    pub fn pinned_session_path(&self) -> &std::path::Path {
+        &self.binding.pinned_path
+    }
 }
 
 impl fmt::Debug for SettledSourceEvidence {
@@ -551,8 +558,12 @@ impl fmt::Debug for SettledSourceEvidence {
 /// именно текста (`UserInputFingerprint` у Pi и есть он), граница «сквозь»/
 /// «до» — дайджесты префиксов сырого файла снимка, а не дайджест канонического
 /// тела свидетеля без заголовка; хранилище и каталог — отпечатки путей
-/// привязки запуска, а не строк из кадра. Свежесть истинна по построению:
-/// доказательство собирается только для свежего создания.
+/// привязки запуска, а не строк из кадра. Нативная идентичность провода у Pi
+/// — строка закреплённого файла из привязки запуска (та же, что адаптер сам
+/// назвал в `Started` и хаб сверяет побайтно), а UUID заголовка сессии —
+/// только внутренняя валидация корня и файла здесь, в провод и манифест он
+/// не входит. Свежесть истинна по построению: доказательство собирается
+/// только для свежего создания.
 pub(crate) fn late_evidence_of(
     evidence: &SettledSourceEvidence,
 ) -> crate::adapter::LateSettledEvidence {
@@ -565,7 +576,10 @@ pub(crate) fn late_evidence_of(
         generation: evidence.generation(),
         command_id: evidence.command_id(),
         attempt: evidence.attempt(),
-        native_session_id: evidence.session_id().to_owned(),
+        native_session_id: evidence
+            .pinned_session_path()
+            .to_string_lossy()
+            .into_owned(),
         pid: evidence.pid(),
         start_ticks: evidence.start_ticks(),
         store_sha256: path_digest(evidence.session_root()),
@@ -866,6 +880,10 @@ mod tests {
         )
         .expect("matching witnesses and file complete the evidence");
         let late = late_evidence_of(&evidence);
+        // Идентичность провода Pi — закреплённый файл из привязки запуска,
+        // тот самый, что адаптер назвал в `Started`; UUID заголовка — нет.
+        assert_eq!(late.native_session_id, fx.pinned.to_string_lossy());
+        assert_ne!(late.native_session_id, SID);
         assert_eq!(late.harness.code(), "pi");
         assert_eq!(late.command_id, command);
         assert_eq!(late.attempt, 2);

@@ -4801,6 +4801,38 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn late_evidence_identity_is_the_pinned_file_not_the_header_id() {
+        let mut fx = settled_ready(false, "beta");
+        settled_open_finishing(&mut fx);
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 3, Some("s1")));
+        fx.adapter
+            .handle_frame(settled_witness_frame(&fx, "confirm", 4, Some("s2")));
+        let outcome = settled_outcome(&fx.adapter).await;
+        fx.adapter.on_settled_verify_outcome(outcome);
+        fx.adapter.handle_frame(settled_stats_frame());
+        let events = drain(&mut fx.adapter);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::RunFinished { .. })),
+            "stats-driven finish publishes the held evidence: {events:?}"
+        );
+        // Трейт-забор: родная идентичность — закреплённый файл запуска (как в
+        // `Started`), попытка точная, повторный забор пуст.
+        let late =
+            Adapter::take_late_settled_evidence(&mut fx.adapter, fx.command, 1).expect("late");
+        assert_eq!(late.native_session_id, fx.pinned.to_string_lossy());
+        assert_eq!(late.command_id, fx.command);
+        assert_eq!(late.attempt, 1);
+        assert!(late.fresh);
+        assert!(
+            Adapter::take_late_settled_evidence(&mut fx.adapter, fx.command, 1).is_none(),
+            "one take only"
+        );
+    }
+
     #[test]
     fn settled_non_fresh_runtime_never_prepares_a_candidate() {
         // Решение запуска (`settled::settled_creator_root`) этот случай
