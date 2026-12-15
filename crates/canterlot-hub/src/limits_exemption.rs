@@ -342,10 +342,12 @@ pub fn exempt(harness: &str, model: &str, listed: bool) -> bool {
     matches!(resolved, QuotaIdentity::Outside { .. })
 }
 
+type ConversationRow = (Uuid, Uuid, Uuid, String, String, Option<Value>);
+
 async fn conversation_rows(
     conn: &mut PgConnection,
     conversation_ids: &[Uuid],
-) -> Result<Vec<(Uuid, Uuid, Uuid, String, String, Option<Value>)>, sqlx::Error> {
+) -> Result<Vec<ConversationRow>, sqlx::Error> {
     if conversation_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -366,7 +368,7 @@ pub async fn resolve_next_for_snapshot_in_tx(
     conversation_id: Uuid,
 ) -> Result<Option<ResolvedDelivery>, sqlx::Error> {
     let id = conversation_id;
-    let row: Option<(Uuid, Uuid, Uuid, String, String, Option<Value>)> = sqlx::query_as(
+    let row: Option<ConversationRow> = sqlx::query_as(
         "select c.id, c.owner_id, c.machine_id, c.harness, c.model, c.pending_settings
            from conversations c where c.id = $1",
     )
@@ -553,8 +555,7 @@ async fn resolve_delivery_for_ids(
         return Ok(HashMap::new());
     }
     let rows = conversation_rows(&mut *conn, conversation_ids).await?;
-    let mut by_owner: BTreeMap<Uuid, Vec<(Uuid, Uuid, Uuid, String, String, Option<Value>)>> =
-        BTreeMap::new();
+    let mut by_owner: BTreeMap<Uuid, Vec<ConversationRow>> = BTreeMap::new();
     for (id, owner, machine_id, harness, current, pending) in rows {
         by_owner
             .entry(owner)

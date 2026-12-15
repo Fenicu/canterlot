@@ -1389,11 +1389,15 @@ async fn claim_for_send_inner(
                 let Some(queue) = admission_queue.as_ref() else {
                     return Ok(None);
                 };
-                let (Some(execution_id), Some(execution_generation)) =
-                    (execution_id, execution_generation)
-                else {
+                let requires_assignment = matches!(
+                    &delivery.identity,
+                    crate::quota_identity::QuotaIdentity::Subscription { .. }
+                        | crate::quota_identity::QuotaIdentity::Outside { .. }
+                );
+                if requires_assignment && (execution_id.is_none() || execution_generation.is_none())
+                {
                     return Ok(None);
-                };
+                }
                 let now: chrono::DateTime<chrono::Utc> =
                     sqlx::query_scalar("select clock_timestamp()")
                         .fetch_one(&mut *conn)
@@ -1404,8 +1408,8 @@ async fn claim_for_send_inner(
                     command_id: id,
                     dispatch_attempt: attempt,
                     machine_id,
-                    execution_id,
-                    execution_generation,
+                    execution_id: execution_id.unwrap_or_default(),
+                    execution_generation: execution_generation.unwrap_or_default(),
                     harness: &harness,
                     sent_model: &sent_model,
                     pending,
@@ -1418,7 +1422,7 @@ async fn claim_for_send_inner(
                         assignment: Some(assignment),
                     } => match crate::quota_store::record_dispatch_assignment_in_tx(
                         &mut *conn,
-                        &assignment,
+                        assignment.as_ref(),
                     )
                     .await
                     {

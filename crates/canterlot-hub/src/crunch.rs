@@ -350,7 +350,7 @@ pub(crate) struct ClaimQuotaContext<'a> {
 
 pub(crate) enum ClaimQuotaDecision {
     Allow {
-        assignment: Option<DispatchAssignment>,
+        assignment: Option<Box<DispatchAssignment>>,
     },
     Blocked {
         reason: &'static str,
@@ -401,7 +401,7 @@ pub(crate) async fn decide_claim_in_tx(
                 });
             };
             Ok(ClaimQuotaDecision::Allow {
-                assignment: Some(DispatchAssignment {
+                assignment: Some(Box::new(DispatchAssignment {
                     owner_id: context.owner_id,
                     command_id: context.command_id,
                     dispatch_attempt: context.dispatch_attempt,
@@ -418,7 +418,7 @@ pub(crate) async fn decide_claim_in_tx(
                     binding,
                     config_generation: context.snapshot.config_generation,
                     episode_id: None,
-                }),
+                })),
             })
         }
         QuotaIdentity::Subscription { pair, .. } => {
@@ -478,7 +478,7 @@ pub(crate) async fn decide_claim_in_tx(
                 }
             }
             Ok(ClaimQuotaDecision::Allow {
-                assignment: Some(DispatchAssignment {
+                assignment: Some(Box::new(DispatchAssignment {
                     owner_id: context.owner_id,
                     command_id: context.command_id,
                     dispatch_attempt: context.dispatch_attempt,
@@ -495,7 +495,7 @@ pub(crate) async fn decide_claim_in_tx(
                     binding,
                     config_generation: context.snapshot.config_generation,
                     episode_id: None,
-                }),
+                })),
             })
         }
         QuotaIdentity::LegacyUnknown { .. } => {
