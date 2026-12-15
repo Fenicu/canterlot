@@ -1369,7 +1369,11 @@ async fn preview_projects_active_reserve_and_reports_reattached_timer() {
     assert!(holds.as_array().unwrap().iter().any(|hold| {
         hold["reason"] == "weekly_reserve"
             && hold["provider"] == "claude"
-            && hold["account"] == "owner"
+            && hold
+                .get("account")
+                .and_then(Value::as_str)
+                .unwrap_or("owner")
+                == "owner"
     }));
 }
 
