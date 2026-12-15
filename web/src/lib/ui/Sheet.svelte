@@ -7,7 +7,7 @@
   import { dropLayer, isTopLayer, pushLayer } from './layers';
   // `marker` — приглушённая пометка в строке заголовка: заголовок тогда держится одной строкой и режется многоточием.
   // `feed` — лист с лентой чата: фон ленты, тело без своей прокрутки и отступов, прокручивает сама лента.
-  let { open, title, subtitle, marker, feed = false, routeKey, onclose, onrevive, actions, children }: { open: boolean; title: string; subtitle?: string; marker?: string; feed?: boolean; routeKey?: string; onclose: (released: Promise<void>) => void; onrevive?: () => void; actions?: Snippet; children: Snippet } = $props();
+  let { open, title, subtitle, marker, feed = false, routeKey, onclose, onrevive, actions, footer, children }: { open: boolean; title: string; subtitle?: string; marker?: string; feed?: boolean; routeKey?: string; onclose: (released: Promise<void>) => void; onrevive?: () => void; actions?: Snippet; footer?: Snippet; children: Snippet } = $props();
   const id = $props.id();
   let dialog: HTMLDialogElement;
   let heading: HTMLHeadingElement | undefined;
@@ -132,6 +132,7 @@
   <div class="handle" aria-hidden="true"></div>
   <header><div class="titles"><h2 id={id} bind:this={heading} tabindex="-1" class:line={marker}>{#if marker}<span class="name">{title}</span> <span class="marker">· {marker}</span>{:else}{title}{/if}</h2>{#if subtitle}<p>{subtitle}</p>{/if}</div><div class="sheet-actions">{#if actions}{@render actions()}{/if}<IconButton icon="close" label="Закрыть" onclick={close} /></div></header>
   <div class="body">{@render children()}</div>
+  {#if footer}<footer class="sheet-footer">{@render footer()}</footer>{/if}
 </dialog>
 <style>
   dialog { position: fixed; inset: auto 0 0; width: min(100%, var(--reading-max)); max-width: 100%; max-height: var(--sheet-max); margin: auto auto 0; padding: var(--s4) var(--s8) var(--s0); border: 0; border-radius: var(--radius-sheet) var(--radius-sheet) 0 0; background: var(--surface); color: var(--text); overflow: hidden; }
@@ -156,6 +157,9 @@
   :global([data-layout='desktop']) dialog { inset: 0; height: fit-content; margin: auto; padding: var(--s6) var(--s10) var(--s0); border-radius: var(--radius-sheet); }
   :global([data-layout='desktop']) .handle { display: none; }
   .body:has(> :global([data-sheet-flush])) { padding-bottom: var(--s0); }
+  /* Нижние действия листа остаются на виду, пока подробности прокручиваются выше. */
+  .sheet-footer { flex: none; display: flex; flex-direction: column; gap: var(--s4); padding-block: var(--s6) calc(var(--s6) + env(safe-area-inset-bottom)); border-top: var(--hairline) solid var(--line); background: var(--surface); }
+  .sheet-footer :global(.reason) { margin-block: var(--s0); }
   :global([data-layout='desktop']) .body { padding-bottom: var(--s10); }
   :global([data-layout='desktop']) dialog[open] { animation-name: sheet-rise; }
   h2.line { display: flex; align-items: baseline; gap: var(--s1); min-width: 0; white-space: nowrap; }

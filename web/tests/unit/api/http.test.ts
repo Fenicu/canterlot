@@ -397,10 +397,14 @@ describe("api/http", () => {
     );
     await http("POST", "/api/v1/conversations/c-1/read?seq=10", { seq: "10" });
     await http("POST", "/api/v1/limits/refresh");
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await http("POST", "/api/v1/limit-sources/preview", { revision: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
     await expect(http("POST", "/api/v1/limits/refresh-all")).rejects.toThrow(
       /idempotencyKey/,
     );
+    await expect(
+      http("POST", "/api/v1/limit-sources/preview-other", { revision: 0 }),
+    ).rejects.toThrow(/idempotencyKey/);
   });
 
   it("malformed_error_envelope_is_an_unknown_outcome", async () => {

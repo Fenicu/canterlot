@@ -77,6 +77,11 @@ describe("run detail and times", () => {
     });
     expect(runDetails(null)).toEqual({ code: null, tail: "", window: "", missedBefore: 0, runAnyway: false, reason: "", reportText: "" });
     expect(runDetails({ exit_code: 0, missed_before: -2, reason: "не готово" }).reason).toBe("не готово");
+    expect(runDetails({ reason: "quota_binding_changed" }).reason).toContain("Привязка источников лимитов изменилась");
+    expect(runDetails({
+      reason: "quota_conflict",
+      detail: "quota binding conflict for pi/openai-codex/gpt-6.1-sol: manual target codex@old is unavailable; fix the binding"
+    }).reason).toContain("manual target codex@old is unavailable");
   });
 
   it("renders fire times in the requested zone and survives a bad name", () => {

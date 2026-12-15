@@ -281,7 +281,7 @@ describe("chat/pauseCards", () => {
           resets_at: RESET_AT_ISO,
           window: "5h",
         },
-        expectedTitle: `Остановлена: достигнут лимит Claude, сброс через 21\u00a0ч (${RESET_AT_FMT}); без «кранча» продолжение не отправляется`,
+        expectedTitle: `Остановлена: достигнут лимит Claude (окно 5 часов), сброс через 21\u00a0ч (${RESET_AT_FMT}); без «кранча» продолжение не отправляется`,
         expectedTone: "warning",
         expectedActionIds: ["run", "auto_resume"],
       },
@@ -432,7 +432,10 @@ describe("chat/pauseCards", () => {
         expectedTitle: `Пауза до ${WAKE_AT_FMT}, затем продолжу автоматически`,
         expectedTone: "warning",
         expectedActionIds: ["cancel_resume"],
-        expectedBody: ["Вкладку можно закрыть: продолжение отправит хаб."],
+        expectedBody: [
+          "Лимит: Claude (окно 5 часов).",
+          "Вкладку можно закрыть: продолжение отправит хаб.",
+        ],
       },
       {
         hold: {
@@ -440,7 +443,8 @@ describe("chat/pauseCards", () => {
           provider: "claude",
           resets_at: RESET_AT_ISO,
         },
-        expectedTitle: "Пауза: недельный лимит Claude 95% · резерв владельца",
+        expectedTitle:
+          "Пауза: недельный резерв Claude — порог расхода 95% · резерв владельца",
         expectedTone: "warning",
         expectedActionIds: ["spend_reserve", "edit_resume_text"],
       },
@@ -520,7 +524,7 @@ describe("chat/pauseCards", () => {
     });
     expect(cards.length).toBe(1);
     expect(cards[0]!.title).toBe(
-      "Пауза: недельный лимит Claude 95% · резерв владельца",
+      "Пауза: недельный резерв Claude — порог расхода 95% · резерв владельца",
     );
     expect(cards[0]!.body.some((b) => b.includes(RESET_AT_FMT))).toBe(true);
     expect(cards[0]!.actions.some((a) => a.id === "spend_reserve")).toBe(true);
@@ -559,7 +563,9 @@ describe("chat/pauseCards", () => {
       reserveRemainingPct: 10,
       now: NOW,
     });
-    expect(ten!.title).toBe("Пауза: недельный лимит Claude 90% · резерв владельца");
+    expect(ten!.title).toBe(
+      "Пауза: недельный резерв Claude — порог расхода 90% · резерв владельца",
+    );
     const [unknown] = pauseHoldCards(q, {
       provider: "claude",
       crunch: false,
@@ -567,7 +573,45 @@ describe("chat/pauseCards", () => {
       liveExecution: false,
       now: NOW,
     });
-    expect(unknown!.title).toBe("Пауза: недельный лимит Claude · резерв владельца");
+    expect(unknown!.title).toBe("Пауза: недельный резерв Claude · резерв владельца");
+  });
+
+  it("quota_cards_name_the_account_and_threshold_not_the_remaining_usage", () => {
+    const q: QueueView = {
+      pause_reasons: [
+        { reason: "limit_reached", provider: "claude", account: "work", window: "weekly" },
+      ],
+      hold_reasons: [
+        { reason: "weekly_reserve", provider: "claude", account: "work", resets_at: RESET_AT_ISO },
+        {
+          reason: "quota_exhausted",
+          provider: "claude",
+          account: "work",
+          window: "weekly",
+          wake_at: WAKE_AT_ISO,
+        },
+      ],
+      queued: 1,
+    };
+    const cards = pauseHoldCards(q, {
+      provider: "claude",
+      crunch: false,
+      resumeText: null,
+      liveExecution: false,
+      reserveRemainingPct: 7,
+      now: NOW,
+    });
+    const limit = cards.find((card) => card.key === "pause:limit_reached")!;
+    expect(limit.title).toContain("Claude · work");
+    expect(limit.title).toContain("неделя");
+    const reserve = cards.find((card) => card.key === "hold:weekly_reserve")!;
+    expect(reserve.title).toBe(
+      "Пауза: недельный резерв Claude · work — порог расхода 93% · резерв владельца",
+    );
+    expect(reserve.title).not.toContain("3,5");
+    expect(reserve.title).not.toContain("95%");
+    const exhausted = cards.find((card) => card.key === "hold:quota_exhausted")!;
+    expect(exhausted.body[0]).toBe("Лимит: Claude · work (неделя).");
   });
 
   it("reserve_confirmation_shows_server_account_model_remainder_reset_and_threshold", () => {
@@ -590,7 +634,7 @@ describe("chat/pauseCards", () => {
     expect(info.remaining).toBe("Остаток недели: 4,5%");
     expect(info.reset).toContain(RESET_AT_FMT);
     expect(info.reset).toContain("через");
-    expect(info.threshold).toBe("Резерв владельца: 10% (порог расхода 90%)");
+    expect(info.threshold).toBe("Порог резерва: расход 90%, оставить 10% недели");
     expect(info.note).toContain("не меняет оплату");
     const empty = reserveConfirmation(
       {
@@ -729,7 +773,7 @@ describe("chat/pauseCards", () => {
     });
     expect(cards.length).toBe(1);
     expect(cards[0]!.title).toBe(
-      `Остановлена: достигнут лимит Claude, сброс через 21\u00a0ч (${RESET_AT_FMT}); без «кранча» продолжение не отправляется`,
+      `Остановлена: достигнут лимит Claude (окно 5 часов), сброс через 21\u00a0ч (${RESET_AT_FMT}); без «кранча» продолжение не отправляется`,
     );
     expect(
       cards[0]!.body.some((b) => b.includes("Автоматическое продолжение")),

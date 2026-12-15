@@ -48,6 +48,24 @@ describe('reason translation', () => {
     expect(reasonText('permission mode plan not available for opencode')).toBe('режим разрешений plan недоступен для opencode');
   });
 
+  test('binding conflicts and legacy uncertainty are explained in Russian', () => {
+    expect(
+      reasonText('quota binding conflict for pi/openai-codex/gpt-6.1-sol: manual target opencode@old is unavailable; fix the binding')
+    ).toBe('Конфликт привязки Pi · openai-codex/gpt-6.1-sol: выбранная вручную пара opencode@old больше не предлагается; исправьте привязку');
+    expect(
+      reasonText('quota binding conflict for pi/openai-codex/gpt-6.1-sol: target account work differs from local source owner; choose a binding')
+    ).toContain('автоматическая метка work расходится с локальным источником owner');
+    expect(
+      reasonText('quota binding conflict for codex/gpt-6.1-sol: native source cannot be redirected to claude@owner')
+    ).toContain('нативный источник нельзя перенаправить на claude@owner');
+    expect(
+      reasonText('quota binding conflict for pi/kimi-coding/k3: multiple local accounts work,owner on the target machine; choose a binding')
+    ).toContain('несколько локальных меток');
+    expect(reasonText('quota binding conflict for pi/openai-codex/gpt-6.1-sol: stored binding rule is invalid')).toContain('сбросьте его');
+    expect(reasonText('model id lacks a non-empty provider prefix')).toContain('префикса провайдера');
+    expect(verdictLabel('quota_conflict')).toBe('конфликт привязки');
+  });
+
   test('unknown reasons stay as they are', () => {
     expect(reasonText('something brand new happened')).toBe('something brand new happened');
     expect(reasonText('')).toBe('');

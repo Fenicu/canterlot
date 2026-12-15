@@ -18,6 +18,11 @@ import type { BlobRequest } from './range';
 import type { components } from '../../src/lib/api/generated/openapi.js';
 import { sessionJobs } from './jobs';
 import { parseCron } from '../../src/lib/screens/settings/schedules.js';
+import {
+	FakeLimitSources,
+	limitSourceKeyId,
+	type FakeLimitSourceWait
+} from './limit-sources';
 
 type PresetSummary = components['schemas']['PresetSummary'];
 type MessageSnippet = components['schemas']['MessageSnippet'];
@@ -454,6 +459,13 @@ export class FakeHubApi {
 	reserveDropSpendResponseOnce = false;
 	/** Сколько раз действие резерва реально применилось: повтор ключа не увеличивает счётчик. */
 	reserveSpendApplied = 0;
+	/** Источники лимитов: типизированный снимок, предпросмотр, сохранение и ожидающие ходы. */
+	readonly limitSources: FakeLimitSources;
+	readonly limitSourceWaits = new Map<string, FakeLimitSourceWait>();
+	readonly limitSourcesGates: Record<'get' | 'preview' | 'put', Promise<void>[]> = { get: [], preview: [], put: [] };
+	limitSourcesSaveApplied = 0;
+	/** Первый ответ на сохранение привязки теряется после применения: повтор тем же ключом возвращает сохранённый вид. */
+	limitSourcesDropPutResponseOnce = false;
 	/** Запросы выключателя удалённой работы: машина, значение и ключ идемпотентности. */
 	readonly remoteWorkCalls: { machine: string; accepts: boolean; key: string }[] = [];
 	/** Код отказа выключателя; `null` — запрос проходит. */
@@ -490,8 +502,83 @@ export class FakeHubApi {
 	#seq = 0;
 
 	constructor(readonly hub: FakeHub) {
+		this.limitSources = new FakeLimitSources({
+			waitsFor: (id) => [...this.limitSourceWaits.values()].filter((wait) => wait.keyId === id),
+			onApplied: (id) => this.applyLimitSourceWait(id)
+		});
 		this.hub.setSnapshot('conversations', () => this.listData());
 		this.hub.setSnapshot('machines', () => ({ items: [...this.machines.values()] }));
+	}
+
+	/** Ожидающий ход для предпросмотра и сохранения привязки; после сохранения удержание снимается. */
+	bindLimitSourceWait(key: components['schemas']['LimitSourceKeyView'], conversationId: string, opts: {
+		title: string;
+		model: string;
+		queuedInputs?: number;
+		wakesCancelled?: number;
+		waitingLine?: string;
+		reserve?: boolean;
+		waiting?: boolean;
+	}): void {
+		this.limitSourceWaits.set(conversationId, {
+			keyId: limitSourceKeyId(key),
+			conversationId,
+			title: opts.title,
+			model: opts.model,
+			queuedInputs: opts.queuedInputs ?? 0,
+			wakesCancelled: opts.wakesCancelled ?? 0,
+			waitingLine: opts.waitingLine ?? '',
+			waiting: opts.waiting ?? true,
+			reserve: opts.reserve ?? false
+		});
+	}
+
+	private applyLimitSourceWait(keyId: string): void {
+		for (const wait of this.limitSourceWaits.values()) {
+			if (wait.keyId !== keyId || !wait.waiting) continue;
+			wait.waiting = false;
+			wait.waitingLine = '';
+			wait.wakesCancelled = 0;
+			wait.reserve = false;
+			const detail = this.details.get(wait.conversationId) as
+				| (Record<string, unknown> & { queue?: { hold_reasons?: unknown[] } })
+				| undefined;
+			const row = this.list.get(wait.conversationId);
+			const filter = (holds: unknown[] | undefined) =>
+				(holds ?? []).filter((item) => (item as { reason?: string })?.reason !== 'weekly_reserve');
+			if (detail?.queue) detail.queue.hold_reasons = filter(detail.queue.hold_reasons);
+			if (row?.queue) row.queue.hold_reasons = filter((row.queue.hold_reasons ?? []) as unknown[]);
+			this.emitReserveQueueChange(wait.conversationId);
+		}
+	}
+
+	limitSourcesView(record = true): components['schemas']['LimitSourcesView'] {
+		if (record) this.limitSources.calls.push({ kind: 'get' });
+		return this.limitSources.view();
+	}
+
+	previewLimitSource(body: Parameters<FakeLimitSources['preview']>[0]): components['schemas']['LimitSourcesPreviewView'] {
+		this.limitSources.calls.push({ kind: 'preview', body: structuredClone(body) });
+		return this.limitSources.preview(body);
+	}
+
+	putLimitSource(
+		body: Parameters<FakeLimitSources['put']>[0],
+		key: string
+	): components['schemas']['LimitSourcesView'] {
+		this.limitSources.calls.push({ kind: 'put', key, body: structuredClone(body) });
+		const result = this.limitSources.put(body, key);
+		if (result.applied) this.limitSourcesSaveApplied += 1;
+		return result.view;
+	}
+
+	bumpLimitSourcesRevision(): void {
+		this.limitSources.revision += 1;
+	}
+
+	async takeLimitSourceGate(kind: 'get' | 'preview' | 'put'): Promise<void> {
+		const gate = this.limitSourcesGates[kind].shift();
+		if (gate) await gate;
 	}
 
 	listMessageSnippets(scope: string, projectKey: string): MessageSnippet[] {

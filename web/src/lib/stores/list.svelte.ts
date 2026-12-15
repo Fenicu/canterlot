@@ -172,6 +172,7 @@ export class ListStore {
   #onBookmark: ((change: BookmarkChange) => void)[] = [];
   #onSnippet: ((payload: { snippet: unknown; deleted: boolean }) => void)[] = [];
   #onSuggestionConsent: ((change: { harness: string; enabled: boolean; revision: number }) => void)[] = [];
+  #onLimitsProviders: (() => void)[] = [];
 
   constructor(
     private deps: {
@@ -236,6 +237,14 @@ export class ListStore {
     this.#onSuggestionConsent.push(fn);
     return () => {
       this.#onSuggestionConsent = this.#onSuggestionConsent.filter((item) => item !== fn);
+    };
+  }
+
+  /** Каталог предложенных подписок изменился: экран источников лимитов перечитывает снимок. */
+  onLimitsProvidersChanged(fn: () => void): () => void {
+    this.#onLimitsProviders.push(fn);
+    return () => {
+      this.#onLimitsProviders = this.#onLimitsProviders.filter((item) => item !== fn);
     };
   }
 
@@ -459,6 +468,7 @@ export class ListStore {
       this.limits = this.limits.filter((item) =>
         offered ? offered.has(limitKey(item.provider, item.account)) : providers.includes(item.provider),
       );
+      for (const listener of this.#onLimitsProviders) listener();
       return;
     }
     if (kind === "routing_policy_changed" && event.kind === "routing_policy_changed") {

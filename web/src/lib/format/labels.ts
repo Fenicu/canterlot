@@ -445,6 +445,26 @@ export function harnessLabel(harness: { title?: string; provider?: string } | nu
   return lookup(PROVIDERS, harness?.provider?.toLowerCase()) ?? harness?.title ?? "Агент";
 }
 
+const HARNESS_TITLES: Record<string, string> = {
+  claude_code: "Claude Code",
+  claude: "Claude Code",
+  codex: "Codex",
+  opencode: "OpenCode",
+  pi: "Pi",
+  "synthetic-codex": "Codex",
+  "synthetic-opencode": "OpenCode",
+  "synthetic-pi": "Pi",
+};
+
+/** Подпись харнесса по его идентификатору из каталога и привязок. */
+export function harnessTitle(value: Value): string {
+  const id = value?.toLowerCase();
+  return (id ? lookup(HARNESS_TITLES, id) : undefined)
+    ?? lookup(PROVIDERS, id)
+    ?? value
+    ?? "Агент";
+}
+
 /**
  * Человеческое имя модели: `claude-fable-5-2` — «Fable 5.2», `opus[1m]` — «Opus 1M»,
  * `gpt-6.1-sol` — «GPT-6.1 Sol». У `провайдер/модель` остаётся модель как есть.

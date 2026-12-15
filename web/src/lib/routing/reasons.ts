@@ -1,7 +1,7 @@
 // Причины маршрута и очереди приходят от хаба одной английской строкой: строки
 // известного вида переводятся здесь, незнакомые показываются как есть.
 import { fmt } from '#lib/format/ru.js';
-import { modelLabel, providerLabel } from '#lib/format/labels.js';
+import { harnessTitle, modelLabel, providerLabel } from '#lib/format/labels.js';
 
 const NBSP = ' ';
 
@@ -117,8 +117,30 @@ const RULES: Rule[] = [
   [/^the previous child started less than \d+s ago$/, () => 'пауза между запусками'],
   [/^the machine is not connected$/, () => 'машина не подключена'],
   [/^machine metrics stale$/, () => 'метрики машины устарели'],
-  [/^nearest limit reset at (\d{1,2}:\d{2}) UTC$/, (m, now) => `ближайший сброс лимита в ${utcClock(m[1]!, now)}`]
+  [/^nearest limit reset at (\d{1,2}:\d{2}) UTC$/, (m, now) => `ближайший сброс лимита в ${utcClock(m[1]!, now)}`],
+  [/^quota limits are unavailable$/, () => 'лимиты сейчас недоступны'],
+  [/^binding_conflict$/, () => 'конфликт привязки источников лимитов; исправьте настройку источников'],
+  [/^quota_binding_changed$/, () => 'привязка источников лимитов изменилась; проверьте настройку заново'],
+  [/^delivery_changed$/, () => 'условия следующей доставки изменились; сообщение перепроверяется'],
+  [/^model_unlisted$/, () => 'ожидающая модель не подтверждена каталогом машины'],
+  [/^quota_conflict$/, () => 'конфликт привязки источников лимитов'],
+  [/^quota_hold$/, () => 'удержание лимита или резерва подписки'],
+  [/^model id lacks a non-empty provider prefix$/, () => 'у модели нет непустого префикса провайдера; подписка не определена'],
+  [/^pending model is not in the catalog$/, () => 'ожидающая модель не подтверждена каталогом машины'],
+  [/^missing model$/, () => 'модель не выбрана'],
+  [/^unknown harness$/, () => 'харнесс неизвестен'],
+  [/^quota binding conflict for ([^/]+)\/(.+): foreign owner$/, (m) => bindingConflict(m[1]!, m[2]!, 'владелец снимка не совпадает')],
+  [/^quota binding conflict for ([^/]+)\/(.+): target machine is missing$/, (m) => bindingConflict(m[1]!, m[2]!, 'машина из привязки не найдена у владельца')],
+  [/^quota binding conflict for ([^/]+)\/(.+): multiple local accounts (.+) on the target machine; choose a binding$/, (m) => bindingConflict(m[1]!, m[2]!, `на машине несколько локальных меток одной подписки (${m[3]!}); выберите явную привязку`)],
+  [/^quota binding conflict for ([^/]+)\/(.+): target account (.+) differs from local source (.+); choose a binding$/, (m) => bindingConflict(m[1]!, m[2]!, `автоматическая метка ${m[3]!} расходится с локальным источником ${m[4]!}; нужна явная привязка`)],
+  [/^quota binding conflict for ([^/]+)\/(.+): manual target ([^ ]+) is unavailable; fix the binding$/, (m) => bindingConflict(m[1]!, m[2]!, `выбранная вручную пара ${m[3]!} больше не предлагается; исправьте привязку`)],
+  [/^quota binding conflict for ([^/]+)\/(.+): native source cannot be redirected to (.+)$/, (m) => bindingConflict(m[1]!, m[2]!, `нативный источник нельзя перенаправить на ${m[3]!}`)],
+  [/^quota binding conflict for ([^/]+)\/(.+): stored binding rule is invalid$/, (m) => bindingConflict(m[1]!, m[2]!, 'сохранённое правило привязки недопустимо; сбросьте его')]
 ];
+
+function bindingConflict(harness: string, model: string, why: string): string {
+  return `Конфликт привязки ${harnessTitle(harness)} · ${model}: ${why}`;
+}
 
 /** Одна причина: известный вид по-русски, иначе исходный текст. */
 export function reasonText(raw: string | null | undefined, now: number = Date.now()): string {
@@ -218,6 +240,8 @@ const VERDICTS: Record<string, string> = {
   projected_over_threshold: 'превысит порог',
   limits_unknown: 'лимиты неизвестны',
   quota_paused: 'квота на паузе',
+  quota_conflict: 'конфликт привязки',
+  binding_conflict: 'конфликт привязки',
   parallel_busy: 'занят',
   excluded_workdir: 'исключён для каталога'
 };

@@ -2,6 +2,7 @@
   import { resolve } from '$app/paths';
   import { deleteSchedule, pauseSchedule, resumeSchedule, runSchedule, scheduleRuns } from '#lib/api/client.js';
   import { fmt } from '#lib/format/ru.js';
+  import { reasonText } from '#lib/routing/reasons.js';
   import type { SchedulesStore } from '#lib/stores/schedules.svelte.js';
   import TextBlock from '#lib/timeline/TextBlock.svelte';
   import Button from '#lib/ui/Button.svelte';
@@ -132,7 +133,7 @@
           {#if detail.tail}<span class="tail">{detail.tail.slice(-512)}</span>{/if}
           {#if detail.window}<span>Окно лимита: {detail.window}</span>{/if}
           {#if detail.missedBefore > 0}<span>Пропущено до этого: {detail.missedBefore}</span>{/if}
-          {#if detail.reason}<span>{detail.reason}</span>{/if}
+          {#if detail.reason}<span>{reasonText(detail.reason)}</span>{/if}
           {#if run.session_id}
             <a href={resolve('/c/[id]', { id: run.session_id })}>Открыть сессию</a>
           {/if}

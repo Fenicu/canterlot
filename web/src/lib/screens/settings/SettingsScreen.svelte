@@ -27,6 +27,7 @@
   import PalettePicker from './PalettePicker.svelte';
   import SpawnWhitelist from './SpawnWhitelist.svelte';
   import LimitSettings from './LimitSettings.svelte';
+  import LimitSourcesSettings from './LimitSourcesSettings.svelte';
   import CloudSettings from './CloudSettings.svelte';
   import PromptSuggestionSetting from './PromptSuggestionSetting.svelte';
   import SuggestionConsentSetting from './SuggestionConsentSetting.svelte';
@@ -274,6 +275,7 @@
           </div>
         {:else if category === 'limits'}
           <LimitSettings />
+          <LimitSourcesSettings />
           <div class="setting embedded"><HibernateSetting /></div>
           <ProviderBillingSetting />
           <a class="link-row" href={resolve('/limits')}><span>История лимитов</span><Icon name="chevron" /></a>

@@ -104,11 +104,24 @@ export function reserveConfirmation(
       reset = `Сброс недели: ${fmt.resetAt(at, now)}${until ? ` (${until})` : ""}`;
     }
   }
-  const threshold = `Резерв владельца: ${details.reserve_remaining_pct}% (порог расхода ${details.reserve_used_pct}%)`;
+  const threshold = `Порог резерва: расход ${details.reserve_used_pct}%, оставить ${details.reserve_remaining_pct}% недели`;
   const note =
     "Подтверждение относится к показанному удержанию этой сессии и не меняет оплату, вход, модель или доступ к модели.";
   return { subscription, model, remaining, reset, threshold, note };
 }
+
+function quotaName(provider: string | null | undefined, account: string | null | undefined, fallback: string): string {
+  const name = providerLabel(provider ?? fallback);
+  return account ? `${name} · ${account}` : name;
+}
+
+const QUOTA_WINDOWS: Record<string, string> = {
+  "5h": "окно 5 часов",
+  five_hour: "окно 5 часов",
+  weekly: "неделя",
+  monthly: "месяц",
+  weekly_fable: "неделя Fable"
+};
 
 const ACTION_LABELS: Record<
   Exclude<CardAction["id"], "run"> | "resume_to_compact",
@@ -246,15 +259,16 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
         break;
       }
       case "limit_reached": {
-        const name = providerLabel(p.provider ?? ctx.provider ?? "claude");
+        const name = quotaName(p.provider, p.account, ctx.provider ?? "claude");
         const resetTime = p.resets_at
           ? fmt.resetAt(Date.parse(p.resets_at), ctx.now)
           : "";
         const until = p.resets_at ? untilText(Date.parse(p.resets_at) - ctx.now) : "";
         const reset = resetTime ? `, сброс ${until ? `${until} (${resetTime})` : resetTime}` : "";
+        const window = p.window && !p.model ? ` (${QUOTA_WINDOWS[p.window] ?? p.window})` : "";
         const title = p.model
           ? `Остановлена: ${freeLimitText(p.model, resetTime).replace(/^Б/, "б")}; без «кранча» продолжение не отправляется`
-          : `Остановлена: достигнут лимит ${name}${reset}; без «кранча» продолжение не отправляется`;
+          : `Остановлена: достигнут лимит ${name}${window}${reset}; без «кранча» продолжение не отправляется`;
         cards.push({
           key: "pause:limit_reached",
           tone: "warning",
@@ -555,11 +569,13 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
 
       case "quota_exhausted": {
         const time = fmt.whenTime(Date.parse(h.wake_at), ctx.now);
+        const who = quotaName(h.provider, h.account, ctx.provider ?? "claude");
+        const window = h.window ? ` (${QUOTA_WINDOWS[h.window] ?? h.window})` : "";
         cards.push({
           key: "hold:quota_exhausted",
           tone: "warning",
           title: `Пауза до ${time}, затем продолжу автоматически`,
-          body: ["Вкладку можно закрыть: продолжение отправит хаб."],
+          body: [`Лимит: ${who}${window}.`, "Вкладку можно закрыть: продолжение отправит хаб."],
           // У «кранча» продолжение — настройка сессии; отменить здесь можно только
           // одноразовое «Продолжить при сбросе».
           actions: ctx.crunch
@@ -570,7 +586,7 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
       }
 
       case "weekly_reserve": {
-        const name = providerLabel(h.provider ?? ctx.provider ?? "claude");
+        const name = quotaName(h.provider, h.account, ctx.provider ?? "claude");
         const body: string[] = [];
         if (ctx.crunch && ctx.resumePending) {
           const resetStr = h.resets_at
@@ -582,14 +598,14 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
           body.push("Пауза снимется после сброса недельного лимита.");
         }
         body.push("Оставшийся резерв сохранён для ваших задач.");
-        const percent =
+        const threshold =
           ctx.reserveRemainingPct != null
-            ? ` ${100 - ctx.reserveRemainingPct}%`
+            ? ` — порог расхода ${100 - ctx.reserveRemainingPct}%`
             : "";
         cards.push({
           key: "hold:weekly_reserve",
           tone: "warning",
-          title: `Пауза: недельный лимит ${name}${percent} · резерв владельца`,
+          title: `Пауза: недельный резерв ${name}${threshold} · резерв владельца`,
           body,
           actions: [
             { id: "spend_reserve", label: ACTION_LABELS.spend_reserve },

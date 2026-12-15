@@ -89,6 +89,8 @@ export class MachinesStore {
 	unknownKinds = $state(0);
 	/** Живые записи ленты обновлений приходят в области машин, без опроса ленты. */
 	onUpdate: ((item: UpdateItem) => void) | null = null;
+	/** Отчёт машины изменил каталог или вход: экраны источников лимитов перечитывают снимок. */
+	onReportUpdated: (() => void) | null = null;
 	#sub: { release(): void; resync(quiet?: boolean): void; readonly status: ScopeStatus } | null = null;
 
 	constructor(
@@ -183,6 +185,7 @@ export class MachinesStore {
 			return;
 		}
 		if (kind === 'machine_report_updated' && event.kind === 'machine_report_updated') {
+			this.onReportUpdated?.();
 			const machine = this.items.get(event.payload.machine_id);
 			if (!machine) {
 				// Отчёт новой машины: её ещё нет в окне, полный снимок покажет каталог и сессии.

@@ -1,6 +1,7 @@
 import type { Page, Route } from '@playwright/test';
 import type { FakeHub } from './hub';
 import { FakeDraftConflict, FakeInlineSuggestionError, FakeLimitDisplayError, FakeMemoryError, FakeReserveError, NUDGE_BUILTIN_TEXT, type FakeHubApi } from './api';
+import { FakeLimitSourceError } from './limit-sources';
 import { APP_VERSION } from '../version';
 import { answerRange } from './range';
 import { installAuthRoutes } from './auth';
@@ -1997,6 +1998,108 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     } catch (error) {
       if (!(error instanceof FakeLimitDisplayError)) throw error;
       await route.fulfill({ status: error.status, headers: headers(), json: errorBody(error.code, error.message, error.details) });
+    }
+  });
+
+  const limitSourceKey = (value: unknown): boolean => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+    const key = value as Record<string, unknown>;
+    if (Object.keys(key).length !== 3 || typeof key.machine_id !== 'string' || typeof key.harness !== 'string') return false;
+    const group = key.group;
+    if (typeof group !== 'object' || group === null || Array.isArray(group)) return false;
+    const kind = (group as { kind?: unknown }).kind;
+    if (kind === 'native') return Object.keys(group).length === 1;
+    if (kind === 'prefix') {
+      const prefix = (group as { prefix?: unknown }).prefix;
+      return Object.keys(group).length === 2 && typeof prefix === 'string' && prefix.length > 0;
+    }
+    return false;
+  };
+  const limitSourceAction = (value: unknown): boolean => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+    const action = value as Record<string, unknown>;
+    if (action.kind === 'auto' || action.kind === 'outside') return Object.keys(action).length === 1;
+    return action.kind === 'pair' && Object.keys(action).length === 3 && typeof action.subscription === 'string' && typeof action.account === 'string';
+  };
+  const limitSourcePreviewBody = (value: unknown): boolean => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+    const body = value as Record<string, unknown>;
+    return Object.keys(body).length === 3 && Number.isInteger(body.revision) && limitSourceKey(body.key) && limitSourceAction(body.action);
+  };
+  const limitSourcePutBody = (value: unknown): boolean => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+    const body = value as Record<string, unknown>;
+    return Object.keys(body).length === 4 && Number.isInteger(body.revision) && typeof body.preview_id === 'string'
+      && limitSourceKey(body.key) && limitSourceAction(body.action);
+  };
+  const limitSourceFailure = async (route: Route, error: unknown) => {
+    if (!(error instanceof FakeLimitSourceError)) throw error;
+    await route.fulfill({ status: error.status, headers: headers(), json: errorBody(error.code, error.message, error.details) });
+  };
+
+  await page.route('**/api/v1/limit-sources/preview', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    let body: unknown;
+    try {
+      body = route.request().postDataJSON();
+    } catch {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Некорректный запрос') });
+      return;
+    }
+    if (!limitSourcePreviewBody(body)) {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Некорректный запрос') });
+      return;
+    }
+    api.limitSources.calls.push({ kind: 'preview', body: structuredClone(body) });
+    await api.takeLimitSourceGate('preview');
+    try {
+      await route.fulfill({
+        headers: headers(),
+        json: api.limitSources.preview(body as Parameters<typeof api.limitSources.preview>[0])
+      });
+    } catch (error) {
+      await limitSourceFailure(route, error);
+    }
+  });
+
+  await page.route('**/api/v1/limit-sources', async (route) => {
+    const method = route.request().method();
+    if (method === 'GET') {
+      api.limitSources.calls.push({ kind: 'get' });
+      await api.takeLimitSourceGate('get');
+      await route.fulfill({ headers: headers(), json: api.limitSources.view() });
+      return;
+    }
+    if (method !== 'PUT') return route.fallback();
+    const key = route.request().headers()['idempotency-key'];
+    if (!key) {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Нужен Idempotency-Key') });
+      return;
+    }
+    let body: unknown;
+    try {
+      body = route.request().postDataJSON();
+    } catch {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Некорректный запрос') });
+      return;
+    }
+    if (!limitSourcePutBody(body)) {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Некорректный запрос') });
+      return;
+    }
+    api.limitSources.calls.push({ kind: 'put', key, body: structuredClone(body) });
+    await api.takeLimitSourceGate('put');
+    try {
+      const result = api.limitSources.put(body as Parameters<typeof api.limitSources.put>[0], key);
+      if (result.applied) api.limitSourcesSaveApplied += 1;
+      if (result.applied && api.limitSourcesDropPutResponseOnce) {
+        api.limitSourcesDropPutResponseOnce = false;
+        await route.abort('failed');
+        return;
+      }
+      await route.fulfill({ headers: headers(), json: result.view });
+    } catch (error) {
+      await limitSourceFailure(route, error);
     }
   });
 

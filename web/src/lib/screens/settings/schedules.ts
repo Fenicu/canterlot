@@ -199,6 +199,22 @@ function text(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+const RUN_REASON_CODES: Record<string, string> = {
+  quota_binding_changed: "Привязка источников лимитов изменилась во время запуска; проверьте настройку заново",
+  quota_conflict: "Конфликт привязки источников лимитов; исправьте настройку источников",
+  binding_conflict: "Конфликт привязки источников лимитов; исправьте настройку источников",
+  quota_hold: "Запуск удержан лимитом или резервом подписки"
+};
+
+function runReason(value: Record<string, unknown>): string {
+  const code = text(value.reason ?? value.error ?? value.failure_reason);
+  const detail = text(value.detail);
+  if (code === "quota_conflict" && detail) return detail;
+  const known = RUN_REASON_CODES[code];
+  if (known) return known;
+  return code || detail;
+}
+
 /** `detail` от хаба — свободный объект: читаем известные ключи, не падая на неизвестных. */
 export function runDetails(raw: unknown): RunDetails {
   const value = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
@@ -211,7 +227,7 @@ export function runDetails(raw: unknown): RunDetails {
     window: text(value.limits_window ?? value.window),
     missedBefore: typeof missed === "number" && Number.isInteger(missed) && missed > 0 ? missed : 0,
     runAnyway: value.run_anyway === true,
-    reason: text(value.reason ?? value.error ?? value.detail ?? value.failure_reason),
+    reason: runReason(value),
     reportText: text(report.text)
   };
 }
