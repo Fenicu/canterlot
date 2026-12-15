@@ -368,29 +368,34 @@ pub async fn apply_report_with_capabilities(
             .unwrap_or_default()
     };
     let extant_keys = extant_binding_keys_in_tx(&mut *conn, owner_id, machine_id).await?;
+    let listed_keys_for =
+        |harness: &str, models: &[String]| -> std::collections::BTreeSet<crate::quota_identity::BindingKey> {
+            let mut groups = std::collections::BTreeSet::new();
+            if crate::quota_identity::is_multi_provider_harness(harness) {
+                for model in models {
+                    if let Some((prefix, _)) = crate::quota_identity::split_model_prefix(model)
+                        && let Ok(key) = crate::quota_identity::BindingKey::new(
+                            machine_id,
+                            harness,
+                            crate::quota_identity::ProviderGroup::Prefix(prefix.to_owned()),
+                        )
+                    {
+                        groups.insert(key);
+                    }
+                }
+            } else if let Ok(key) = crate::quota_identity::BindingKey::new(
+                machine_id,
+                harness,
+                crate::quota_identity::ProviderGroup::Native,
+            ) {
+                groups.insert(key);
+            }
+            groups
+        };
     let keys_for = |harness: &str, models: &[String]| -> Vec<crate::quota_identity::BindingKey> {
-        let mut groups = std::collections::BTreeSet::new();
+        let mut groups = listed_keys_for(harness, models);
         if let Some(extant) = extant_keys.get(harness) {
             groups.extend(extant.iter().cloned());
-        }
-        if crate::quota_identity::is_multi_provider_harness(harness) {
-            for model in models {
-                if let Some((prefix, _)) = crate::quota_identity::split_model_prefix(model)
-                    && let Ok(key) = crate::quota_identity::BindingKey::new(
-                        machine_id,
-                        harness,
-                        crate::quota_identity::ProviderGroup::Prefix(prefix.to_owned()),
-                    )
-                {
-                    groups.insert(key);
-                }
-            }
-        } else if let Ok(key) = crate::quota_identity::BindingKey::new(
-            machine_id,
-            harness,
-            crate::quota_identity::ProviderGroup::Native,
-        ) {
-            groups.insert(key);
         }
         groups.into_iter().collect()
     };
@@ -560,9 +565,15 @@ pub async fn apply_report_with_capabilities(
                 );
             }
             (None, Some((new_provider, new_account, new_models))) => {
+                let listed = listed_keys_for(&harness, new_models);
                 scope_keys.extend(keys_for(&harness, new_models));
                 if let Some(extant) = extant_keys.get(&harness) {
-                    bump_keys.extend(extant.iter().cloned());
+                    bump_keys.extend(
+                        extant
+                            .iter()
+                            .filter(|key| !listed.contains(*key))
+                            .cloned(),
+                    );
                 }
                 add_pairs(
                     &harness,

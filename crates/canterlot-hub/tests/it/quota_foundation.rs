@@ -130,7 +130,7 @@ async fn binding_generation(
     owner: Uuid,
     key: &BindingKey,
 ) -> Result<i64, sqlx::Error> {
-    Ok(sqlx::query_scalar(
+    sqlx::query_scalar(
         "select coalesce((select generation from quota_binding_generations
           where owner_id=$1 and machine_id=$2 and harness=$3
             and group_kind=$4 and provider_group=$5), 0)",
@@ -141,7 +141,7 @@ async fn binding_generation(
     .bind(key.group.kind())
     .bind(key.group.value())
     .fetch_one(pool)
-    .await?)
+    .await
 }
 
 fn gate() -> GateInputs {
