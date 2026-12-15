@@ -1524,7 +1524,7 @@ fn dynamic_reservation_survives_terminal_and_stray_resolved_until_new_process() 
     assert!(requests.retire_dynamic(&request_id));
     // Чужой resolved не снимает надгробие уже завершённого динамического id.
     assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
-    let params = dynamic_call_params("call-1", &["alpha", "beta"]);
+    let params = dynamic_call_params("call-1", &["alpha", "beta", "gamma"]);
     // Точный поздний повтор того же кадра не получает второго ответа.
     assert!(matches!(
         requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &params),
