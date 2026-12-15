@@ -7,7 +7,7 @@
 
 use std::{
     fmt, io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -386,17 +386,29 @@ fn parse_uuid(text: &str, field: &str) -> Result<Uuid, CtlError> {
         .map_err(|_| CtlError::BadOutput(format!("join response {field}")))
 }
 
-/// Шаги 1–3: проверки, код, обмен. Ни одна ошибка не несёт кода или токена.
-async fn exchange(
+struct PreparedHub {
+    ca_der: Vec<u8>,
+    verified: Verified,
+}
+
+/// Шаги 1–2 без кода: сверка УЦ с --pin и отдельное проверенное соединение.
+async fn prepare_hub(args: &JoinArgs, addr: &HubAddr) -> Result<PreparedHub, CtlError> {
+    let ca_der = fetch_pinned_ca(addr, &args.pin).await?;
+    let verified = verified_channel(addr, &ca_der).await?;
+    Ok(PreparedHub { ca_der, verified })
+}
+
+/// Шаг 3: код читается и отправляется только после подготовки выпуска и проверки
+/// совместимости хранилища. Ошибки не несут код или токен.
+async fn redeem_code(
     args: &JoinArgs,
     addr: &HubAddr,
     host: &WorkerHost,
     version: &Version,
+    prepared: PreparedHub,
 ) -> Result<Joined, CtlError> {
-    let ca_der = fetch_pinned_ca(addr, &args.pin).await?;
-    let verified = verified_channel(addr, &ca_der).await?;
     let code = read_code(args, host)?;
-    let reply = WorkerEnrollClient::new(verified.channel.clone())
+    let reply = WorkerEnrollClient::new(prepared.verified.channel.clone())
         .join(JoinRequest {
             code,
             hostname: host.hostname.clone(),
@@ -405,7 +417,7 @@ async fn exchange(
         .await
         .map_err(|status| CtlError::JoinRefused(status.message().to_owned()))?
         .into_inner();
-    if reply.ca_der != ca_der {
+    if reply.ca_der != prepared.ca_der {
         return Err(CtlError::JoinRefused(
             "ca_changed: the hub answered with a different CA than the pinned one".into(),
         ));
@@ -424,22 +436,22 @@ async fn exchange(
     let mut hub = addr.clone();
     if !reply.grpc_endpoint.is_empty()
         && let Ok(advertised) = HubAddr::parse(&reply.grpc_endpoint)
-        && advertised != *addr
+        && advertised != hub
     {
-        if chain_names(&verified, &advertised) {
+        if chain_names(&prepared.verified, &advertised) {
             hub = advertised;
         } else {
             notes.push(format!(
                 "the hub advertises {}, which its certificate does not name; this worker uses {}",
                 advertised.authority(),
-                addr.authority()
+                hub.authority()
             ));
         }
     }
     Ok(Joined {
         ids,
         token: reply.token,
-        ca_pem: pem::encode(&pem::Pem::new("CERTIFICATE", ca_der)),
+        ca_pem: pem::encode(&pem::Pem::new("CERTIFICATE", prepared.ca_der)),
         hub,
         notes,
     })
@@ -506,40 +518,31 @@ async fn enable_linger(runner: &dyn Runner, host: &WorkerHost, notes: &mut Vec<S
     }
 }
 
-pub async fn join(
-    args: &JoinArgs,
-    layout: &Layout,
-    runner: &dyn Runner,
-    src: &ReleaseSource,
-    host: &WorkerHost,
-) -> Result<JoinReport, CtlError> {
-    let addr = HubAddr::parse(&args.hub)?;
-    let ops_dir = layout.worker_ops_dir();
-    let _lock = ops::lock(&ops_dir)?;
-    // Прерванное обновление не переквалифицируется join в отказ до изменений:
-    // его свидетельство и возможное намерение остаются для разбора вперёд.
-    if let Some(stale) = ops::unfinished(&ops_dir)? {
-        if stale.kind == OpKind::Update {
-            if worker_files_installed(layout) && !args.replace {
-                return Err(CtlError::AlreadyJoined);
-            }
-            return Err(CtlError::Unfinished(stale));
-        }
-        let mut stale = stale;
-        ops::finish(
-            &ops_dir,
-            &mut stale,
-            OpResult::FailedBeforeChange {
-                reason: "interrupted; superseded by a new join".into(),
-            },
-        )?;
-    }
-    let class = state::classify_worker(layout)?;
-    if class == WorkerClass::Installed && !args.replace {
-        return Err(CtlError::AlreadyJoined);
-    }
-    // `--from-dir` задаёт версию каталогом; `--version` с ним несовместим в CLI.
-    let version = match &args.from_dir {
+fn active_marker_path(ops_dir: &Path, id: &ops::OpId) -> PathBuf {
+    ops_dir.join(format!(".active-{}.pid", id.0))
+}
+
+fn mark_join_active(ops_dir: &Path, id: &ops::OpId) -> Result<(), CtlError> {
+    let pid = std::process::id().to_string();
+    crate::fsx::write_atomic_mode(&active_marker_path(ops_dir, id), pid.as_bytes(), 0o600)
+}
+
+fn active_join_is_alive(ops_dir: &Path, id: &ops::OpId) -> bool {
+    let Ok(text) = std::fs::read_to_string(active_marker_path(ops_dir, id)) else {
+        return false;
+    };
+    let Ok(pid) = text.trim().parse::<u32>() else {
+        return false;
+    };
+    Path::new("/proc").join(pid.to_string()).exists()
+}
+
+fn clear_active_marker(ops_dir: &Path, id: &ops::OpId) {
+    let _ = std::fs::remove_file(active_marker_path(ops_dir, id));
+}
+
+fn resolve_join_version(args: &JoinArgs) -> Result<Version, CtlError> {
+    match &args.from_dir {
         Some(dir) => {
             let found = release::dir_version(dir)?;
             if let Some(want) = &args.version
@@ -550,43 +553,105 @@ pub async fn join(
                     dir.display()
                 )));
             }
-            found
+            Ok(found)
         }
         None => match &args.version {
-            Some(v) => v.clone(),
-            None => Version::parse(env!("CARGO_PKG_VERSION"))?,
+            Some(v) => Ok(v.clone()),
+            None => Version::parse(env!("CARGO_PKG_VERSION")),
         },
+    }
+}
+
+pub async fn join(
+    args: &JoinArgs,
+    layout: &Layout,
+    runner: &dyn Runner,
+    src: &ReleaseSource,
+    host: &WorkerHost,
+) -> Result<JoinReport, CtlError> {
+    let addr = HubAddr::parse(&args.hub)?;
+    let ops_dir = layout.worker_ops_dir();
+    let (version, class, mut rec) = {
+        let _lock = ops::lock(&ops_dir)?;
+        // Прерванное обновление не переквалифицируется join в отказ до изменений:
+        // его свидетельство и возможное намерение остаются для разбора вперёд.
+        if let Some(stale) = ops::unfinished(&ops_dir)? {
+            if stale.kind == OpKind::Update {
+                if worker_files_installed(layout) && !args.replace {
+                    return Err(CtlError::AlreadyJoined);
+                }
+                return Err(CtlError::Unfinished(stale));
+            }
+            if active_join_is_alive(&ops_dir, &stale.id) {
+                return Err(CtlError::Unfinished(stale));
+            }
+            let id = stale.id.clone();
+            let mut stale = stale;
+            ops::finish(
+                &ops_dir,
+                &mut stale,
+                OpResult::FailedBeforeChange {
+                    reason: "interrupted; superseded by a new join".into(),
+                },
+            )?;
+            clear_active_marker(&ops_dir, &id);
+        }
+        let class = state::classify_worker(layout)?;
+        if class == WorkerClass::Installed && !args.replace {
+            return Err(CtlError::AlreadyJoined);
+        }
+        let version = resolve_join_version(args)?;
+        let mut rec = ops::begin(
+            &ops_dir,
+            OpRecord::new(OpKind::Install, Some(version.clone())),
+        )?;
+        if let Err(error) = mark_join_active(&ops_dir, &rec.id) {
+            let _ = ops::finish(
+                &ops_dir,
+                &mut rec,
+                OpResult::FailedBeforeChange {
+                    reason: error.to_string(),
+                },
+            );
+            clear_active_marker(&ops_dir, &rec.id);
+            return Err(error);
+        }
+        (version, class, rec)
     };
-    let mut rec = ops::begin(
-        &ops_dir,
-        OpRecord::new(OpKind::Install, Some(version.clone())),
-    )?;
-    match run(
+    // Замок каталога операций отпущен на время сети: активная запись с pid не даёт
+    // другому join принять её за упавшую, а update/install видят незавершённую запись.
+    let outcome = run(
         args, &addr, layout, runner, src, host, &version, class, &ops_dir, &mut rec,
     )
-    .await
+    .await;
     {
-        Ok(report) => {
-            ops::finish(&ops_dir, &mut rec, OpResult::Done)?;
-            Ok(report)
-        }
-        Err(err) => {
-            let switched = rec.history.iter().any(|(_, phase)| phase == "switch");
-            let marker_cleanup = err.to_string().contains("join_marker_cleanup_failed");
-            let result = if switched || marker_cleanup {
-                OpResult::NeedsOwner {
-                    steps: vec![
-                        err.to_string(),
-                        "join changed the worker link or marker state before failing; inspect the current link, unit, running process, and rollback marker, then recover forward instead of deleting evidence".into(),
-                    ],
-                }
-            } else {
-                OpResult::FailedBeforeChange {
-                    reason: err.to_string(),
-                }
-            };
-            let _ = ops::finish(&ops_dir, &mut rec, result);
-            Err(err)
+        let _lock = ops::lock(&ops_dir)?;
+        match outcome {
+            Ok(report) => {
+                let finish = ops::finish(&ops_dir, &mut rec, OpResult::Done);
+                clear_active_marker(&ops_dir, &rec.id);
+                finish.map(|()| report)
+            }
+            Err(err) => {
+                let switched = rec.history.iter().any(|(_, phase)| phase == "switch");
+                let marker_cleanup = err.to_string().contains("join_marker_cleanup_failed")
+                    || err.to_string().contains("join_marker_unresolved");
+                let result = if switched || marker_cleanup {
+                    OpResult::NeedsOwner {
+                        steps: vec![
+                            err.to_string(),
+                            "join changed the worker link or marker state before failing; inspect the current link, unit, running process, and rollback marker, then recover forward instead of deleting evidence".into(),
+                        ],
+                    }
+                } else {
+                    OpResult::FailedBeforeChange {
+                        reason: err.to_string(),
+                    }
+                };
+                let _ = ops::finish(&ops_dir, &mut rec, result);
+                clear_active_marker(&ops_dir, &rec.id);
+                Err(err)
+            }
         }
     }
 }
@@ -650,6 +715,23 @@ fn cleanup_owned_join_gates(gates: &[PreFloorSwitch], operation: &str) -> Result
 }
 
 #[allow(clippy::too_many_arguments)]
+fn fail_prechange(gates: &[PreFloorSwitch], operation: &str, error: CtlError) -> CtlError {
+    match cleanup_owned_join_gates(gates, operation) {
+        Ok(()) => error,
+        Err(detail) => CtlError::Other(format!("{error}; {detail}")),
+    }
+}
+
+fn settle_join_marker_after_success(layout: &Layout) -> Result<(), String> {
+    let data_dir = worker_floor::configured_data_dir(layout)
+        .map_err(|detail| format!("worker data_dir is unavailable after join: {detail}"))?;
+    let Some(_lock) = worker_floor::lock_existing_private_data_dir(&data_dir)? else {
+        return Ok(());
+    };
+    worker_floor::settle_marker_under_lock(&data_dir, &layout.worker_ops_dir(), None)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run(
     args: &JoinArgs,
     addr: &HubAddr,
@@ -666,52 +748,71 @@ async fn run(
     // Тождество без юнита — прошлый join упал после обмена: код второй раз не нужен.
     let resume = class != WorkerClass::Installed && identity_present(layout);
     let mut notes = Vec::new();
-    let joined = if resume {
+    let prepared_hub = if resume {
         None
     } else {
-        ops::advance(ops_dir, rec, "exchange")?;
-        let joined = exchange(args, addr, host, version).await?;
-        notes.extend(joined.notes.iter().cloned());
-        Some(joined)
+        Some(prepare_hub(args, addr).await?)
     };
-    let (machine_id, hub_url) = match &joined {
-        Some(joined) => (
-            joined.ids.machine_id,
-            format!("https://{}", joined.hub.authority()),
-        ),
-        None => (read_machine_id(layout)?, read_hub_url(layout)?),
+    let resumed = if resume {
+        Some((read_machine_id(layout)?, read_hub_url(layout)?))
+    } else {
+        None
     };
 
     ops::advance(ops_dir, rec, "release")?;
+    let gates = open_join_floor_gates(layout, version, resume, &rec.id.0)?;
+
     let assets = release::asset_names(version);
     let names = [assets.worker.as_str(), "SHA256SUMS"];
-    let (staged, fetched) = match &args.from_dir {
-        Some(dir) => (release::from_dir(dir, &names)?, false),
+    let staged_result = match &args.from_dir {
+        Some(dir) => release::from_dir(dir, &names),
         None => {
             let staging = layout.worker_staging();
-            crate::fsx::ensure_dir(home, &staging, 0o700)?;
-            (release::fetch(src, version, &names, &staging).await?, true)
+            match crate::fsx::ensure_dir(home, &staging, 0o700) {
+                Ok(_) => release::fetch(src, version, &names, &staging).await,
+                Err(err) => Err(err),
+            }
         }
     };
+    let (staged, fetched) = match staged_result {
+        Ok(staged) => (staged, args.from_dir.is_none()),
+        Err(error) => return Err(fail_prechange(&gates, &rec.id.0, error)),
+    };
     if staged.version != *version {
-        return Err(CtlError::Other(format!(
+        let error = CtlError::Other(format!(
             "version_mismatch: {} holds {}, the operation targets {version}",
             staged.dir.display(),
             staged.version
-        )));
+        ));
+        if fetched {
+            let _ = std::fs::remove_dir_all(&staged.dir);
+        }
+        return Err(fail_prechange(&gates, &rec.id.0, error));
     }
-    let archive = staged
-        .files
-        .get(&assets.worker)
-        .ok_or_else(|| CtlError::AssetMissing(assets.worker.clone()))?;
+    let Some(archive) = staged.files.get(&assets.worker) else {
+        let error = CtlError::AssetMissing(assets.worker.clone());
+        if fetched {
+            let _ = std::fs::remove_dir_all(&staged.dir);
+        }
+        return Err(fail_prechange(&gates, &rec.id.0, error));
+    };
     let installed = worker::install_release(layout, archive, version);
     if fetched {
         let _ = std::fs::remove_dir_all(&staged.dir);
     }
-    installed?;
+    if let Err(error) = installed {
+        return Err(fail_prechange(&gates, &rec.id.0, error));
+    }
 
-    let gates = open_join_floor_gates(layout, version, resume, &rec.id.0)?;
-    if let Some(joined) = &joined {
+    let (machine_id, hub_url) = if let Some(prepared) = prepared_hub {
+        if let Err(error) = ops::advance(ops_dir, rec, "exchange") {
+            return Err(fail_prechange(&gates, &rec.id.0, error));
+        }
+        let joined = match redeem_code(args, addr, host, version, prepared).await {
+            Ok(joined) => joined,
+            Err(error) => return Err(fail_prechange(&gates, &rec.id.0, error)),
+        };
+        let hub_url = format!("https://{}", joined.hub.authority());
         let agents = worker::detect_agents(runner, None).await;
         if let Err(error) = worker::write_identity(
             layout,
@@ -721,13 +822,22 @@ async fn run(
             &hub_url,
             &agents,
         ) {
-            let _ = cleanup_owned_join_gates(&gates, &rec.id.0);
-            return Err(error);
+            return Err(fail_prechange(&gates, &rec.id.0, error));
+        }
+        notes.extend(joined.notes);
+        (joined.ids.machine_id, hub_url)
+    } else {
+        resumed.expect("resume identity is read before gates")
+    };
+
+    if let Some(exe) = &host.self_exe {
+        let own = Version::parse(env!("CARGO_PKG_VERSION"))?;
+        if let Err(error) = worker::install_ctl(layout, exe, &own) {
+            return Err(fail_prechange(&gates, &rec.id.0, error));
         }
     }
     if let Err(error) = ops::advance(ops_dir, rec, "switch") {
-        let _ = cleanup_owned_join_gates(&gates, &rec.id.0);
-        return Err(error);
+        return Err(fail_prechange(&gates, &rec.id.0, error));
     }
     match crate::fsx::replace_symlink_synced(
         &Path::new("releases").join(version.as_str()),
@@ -735,8 +845,7 @@ async fn run(
     ) {
         Ok(()) => {}
         Err(crate::fsx::LinkSwitchError::BeforeRename(error)) => {
-            let _ = cleanup_owned_join_gates(&gates, &rec.id.0);
-            return Err(error);
+            return Err(fail_prechange(&gates, &rec.id.0, error));
         }
         Err(crate::fsx::LinkSwitchError::AfterRenameSync(error)) => {
             let mut message = format!(
@@ -750,9 +859,6 @@ async fn run(
             );
             return Err(CtlError::Other(message));
         }
-    }
-    if let Some(exe) = &host.self_exe {
-        worker::install_ctl(layout, exe, version)?;
     }
 
     ops::advance(ops_dir, rec, "unit")?;
@@ -802,6 +908,11 @@ async fn run(
     if let Err(detail) = cleanup_owned_join_gates(&gates, &rec.id.0) {
         return Err(CtlError::Other(format!(
             "{detail}; the worker {machine_id} connected but the first-use API may stay blocked until the marker is resolved"
+        )));
+    }
+    if let Err(detail) = settle_join_marker_after_success(layout) {
+        return Err(CtlError::Other(format!(
+            "join_marker_unresolved: {detail}; the worker {machine_id} connected but a rollback marker remains unresolved"
         )));
     }
     Ok(JoinReport {

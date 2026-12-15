@@ -25,7 +25,7 @@ pub(crate) enum ReaderFloorState {
     Ambiguous(String),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RollbackIntent {
     Absent,
     Known { operation: Option<String> },
@@ -359,14 +359,114 @@ pub(crate) fn remove_owned_intent(data_dir: &Path, operation: &str) -> Result<()
     }
 }
 
-pub(crate) fn remove_known_intent(data_dir: &Path) -> Result<(), String> {
-    match inspect_rollback_intent(data_dir) {
-        RollbackIntent::Absent => Ok(()),
-        RollbackIntent::Known { .. } => remove_intent_file(data_dir),
-        RollbackIntent::Foreign(detail) => {
-            Err(format!("unrecognized rollback marker was kept: {detail}"))
-        }
+fn settled_operation_exists(worker_ops_dir: &Path, operation: &str) -> Result<(), String> {
+    let records = crate::ops::all(worker_ops_dir)
+        .map_err(|_| "worker operation records cannot be read".to_owned())?;
+    let Some(rec) = records
+        .into_iter()
+        .find(|rec| rec.id.0.as_str() == operation)
+    else {
+        return Err(format!(
+            "rollback marker operation {operation} has no local operation record; marker preserved"
+        ));
+    };
+    if !matches!(
+        rec.kind,
+        crate::ops::OpKind::Update | crate::ops::OpKind::Install
+    ) {
+        return Err(format!(
+            "rollback marker operation {operation} is not a worker switch operation; marker preserved"
+        ));
     }
+    if rec.result.is_none() {
+        return Err(format!(
+            "rollback marker operation {operation} is not settled; marker preserved"
+        ));
+    }
+    Ok(())
+}
+
+/// Снимает маркер только под уже взятым замком каталога данных и только когда
+/// операция маркера подтверждена завершённой записью в каталоге операций воркера.
+pub(crate) fn settle_marker_under_lock(
+    data_dir: &Path,
+    worker_ops_dir: &Path,
+    expected: Option<&RollbackIntent>,
+) -> Result<(), String> {
+    let current = inspect_rollback_intent(data_dir);
+    if let Some(expected) = expected
+        && &current != expected
+    {
+        return Err(format!(
+            "rollback marker changed during verification and was preserved: {current:?}"
+        ));
+    }
+    match current {
+        RollbackIntent::Absent => Ok(()),
+        RollbackIntent::Known {
+            operation: Some(operation),
+        } => {
+            settled_operation_exists(worker_ops_dir, &operation)?;
+            remove_owned_intent(data_dir, &operation)
+        }
+        RollbackIntent::Known { operation: None } => {
+            Err("ownerless rollback marker was preserved".to_owned())
+        }
+        RollbackIntent::Foreign(detail) => Err(format!(
+            "unrecognized rollback marker was preserved: {detail}"
+        )),
+    }
+}
+
+pub(crate) fn lock_existing_private_data_dir(
+    data_dir: &Path,
+) -> Result<Option<DataDirLock>, String> {
+    match fs::symlink_metadata(data_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err("worker data directory is a symbolic link".to_owned())
+        }
+        Ok(meta) if meta.is_dir() => {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err("worker data directory is not private".to_owned());
+            }
+            lock_dir_now(data_dir).map(Some)
+        }
+        Ok(_) => Err("worker data directory is not a directory".to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("worker data directory cannot be inspected".to_owned()),
+    }
+}
+
+pub(crate) fn lock_root_existing_private_data_dir(
+    home: &Path,
+    data_dir: &Path,
+) -> Result<Option<DataDirLock>, String> {
+    let rel = data_dir
+        .strip_prefix(home)
+        .map_err(|_| "worker data_dir is outside the worker home".to_owned())?;
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err("worker data_dir has unsafe path components under the worker home".to_owned());
+    }
+    lock_existing_private_data_dir(data_dir)
+}
+
+pub(crate) fn data_dir_under_home_is_safe(home: &Path, data_dir: &Path) -> Result<(), String> {
+    let rel = data_dir
+        .strip_prefix(home)
+        .map_err(|_| "worker data_dir is outside the worker home".to_owned())?;
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err("worker data_dir has unsafe path components under the worker home".to_owned());
+    }
+    Ok(())
 }
 
 /// Свежая проверка состояния под замком без записи намерения: используется до

@@ -32,6 +32,22 @@ const FLOOR_WITNESS: &str = ".bound-reader-floor.toml";
 const FLOOR_ROLLBACK: &str = ".bound-reader-rollback.toml";
 const FLOOR_GENERATION: &str = "00000000-0000-7000-8000-000000000003";
 
+fn release_distinct_from_build(candidates: &[&'static str]) -> &'static str {
+    candidates
+        .iter()
+        .copied()
+        .find(|candidate| *candidate != env!("CARGO_PKG_VERSION"))
+        .expect("at least one distinct fixture release")
+}
+
+fn external_release() -> &'static str {
+    release_distinct_from_build(&["1.99.0", "1.99.1", "1.99.2"])
+}
+
+fn pre_floor_release() -> &'static str {
+    release_distinct_from_build(&["1.75.0", "1.75.2", "1.75.3"])
+}
+
 struct Machine {
     _dir: tempfile::TempDir,
     layout: Layout,
@@ -109,6 +125,18 @@ fn write_versioned_floor(data_dir: &Path) {
 
 fn custom_data_dir(m: &Machine, name: &str) -> PathBuf {
     m.home.join("custom").join(name)
+}
+
+fn marker_bytes(operation: &str) -> Vec<u8> {
+    format!("version = 1\noperation = \"{operation}\"\n").into_bytes()
+}
+
+fn add_settled_operation(layout: &Layout, kind: OpKind, result: OpResult) -> String {
+    let mut rec = OpRecord::new(kind, Some(Version::parse(FLOOR_RELEASE).unwrap()));
+    let id = rec.id.0.clone();
+    ops::begin(&layout.worker_ops_dir(), rec.clone()).unwrap();
+    ops::finish(&layout.worker_ops_dir(), &mut rec, result).unwrap();
+    id
 }
 
 fn is_status(cmd: &Cmd) -> bool {
@@ -291,7 +319,8 @@ async fn worker_update_refuses_missing_supervisor_binary() {
 #[tokio::test]
 async fn worker_update_runs_inside_transient_unit() {
     let m = machine(&[OLD]);
-    let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |_| true, None);
+    let target = external_release();
+    let (runner, restarts) = fake_worker(&m.layout, target, |_| true, None);
     let ops_dir = m.layout.worker_ops_dir();
     // Юнит — это та же утилита: здесь он только записывает итог, как сделал бы внутренний запуск.
     runner.respond(move |cmd| {
@@ -302,10 +331,10 @@ async fn worker_update_runs_inside_transient_unit() {
         ops::finish(&ops_dir, &mut rec, OpResult::Done).unwrap();
         Some(Output::ok(""))
     });
-    let src = release_server(&[FLOOR_RELEASE]).await;
+    let src = release_server(&[target]).await;
     let mut outside = host();
     outside.in_unit = false;
-    let mut args = update_to(FLOOR_RELEASE);
+    let mut args = update_to(target);
     args.hub_chain = true;
     let result = update_worker(&args, &m.layout, &runner, &src, &outside)
         .await
@@ -316,10 +345,10 @@ async fn worker_update_runs_inside_transient_unit() {
         0,
         "restart outside the unit"
     );
-    let ctl = m.layout.worker_ctl(&Version::parse(FLOOR_RELEASE).unwrap());
+    let ctl = m.layout.worker_ctl(&Version::parse(target).unwrap());
     assert_eq!(
         std::fs::read_to_string(&ctl).unwrap(),
-        format!("ctl {FLOOR_RELEASE}")
+        format!("ctl {target}")
     );
     assert_eq!(std::fs::read_link(m.layout.worker_ctl_link()).unwrap(), ctl);
     let call = runner
@@ -336,7 +365,7 @@ async fn worker_update_runs_inside_transient_unit() {
     assert!(args.contains("--setenv=CANTERLOT_CTL_IN_UNIT=1"), "{args}");
     assert!(
         args.ends_with(&format!(
-            "{} update --version {FLOOR_RELEASE} --hub-chain",
+            "{} update --version {target} --hub-chain",
             ctl.display()
         )),
         "{args}"
@@ -344,8 +373,55 @@ async fn worker_update_runs_inside_transient_unit() {
 }
 
 #[tokio::test]
+async fn same_version_controller_uses_exact_self_bytes() {
+    let own = env!("CARGO_PKG_VERSION");
+    let m = machine(&[OLD]);
+    let exe = m.home.join("same-version-ctl");
+    std::fs::write(&exe, b"same-version-controller-exact-bytes").unwrap();
+    let (runner, restarts) = fake_worker(&m.layout, own, |_| true, None);
+    let ops_dir = m.layout.worker_ops_dir();
+    runner.respond(move |cmd| {
+        if cmd.program != "systemd-run" {
+            return None;
+        }
+        let mut rec = ops::begin(&ops_dir, OpRecord::new(OpKind::Update, None)).unwrap();
+        ops::finish(&ops_dir, &mut rec, OpResult::Done).unwrap();
+        Some(Output::ok(""))
+    });
+    let offline = ReleaseSource {
+        api_base: "http://127.0.0.1:9/".parse().unwrap(),
+        download_base: "http://127.0.0.1:9/".parse().unwrap(),
+        repo: "Fenicu/canterlot".into(),
+    };
+    let mut outside = host();
+    outside.in_unit = false;
+    outside.self_exe = Some(exe);
+    let result = update_worker(&update_to(own), &m.layout, &runner, &offline, &outside)
+        .await
+        .unwrap();
+    assert_eq!(result, OpResult::Done);
+    assert_eq!(restarts.load(Ordering::SeqCst), 0);
+    let ctl = m.layout.worker_ctl(&Version::parse(own).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&ctl).unwrap(),
+        "same-version-controller-exact-bytes"
+    );
+    assert_eq!(std::fs::read_link(m.layout.worker_ctl_link()).unwrap(), ctl);
+    let call = runner
+        .calls()
+        .into_iter()
+        .find(|c| c.program == "systemd-run")
+        .expect("systemd-run");
+    assert!(
+        call.args
+            .join(" ")
+            .contains(&format!("{} update --version {own}", ctl.display()))
+    );
+}
+
+#[tokio::test]
 async fn pre_floor_target_keeps_aware_controller_only() {
-    let target = "1.75.0";
+    let target = pre_floor_release();
     let unknown_current = "0123abcd";
     let m = machine_current(&[unknown_current], unknown_current);
     let aware_exe = m.home.join("aware-canterlot");
@@ -404,6 +480,118 @@ async fn pre_floor_target_keeps_aware_controller_only() {
         )),
         "{text}"
     );
+}
+
+struct InUnitDispatchRunner {
+    inner: FakeRunner,
+    layout: Layout,
+    args: UpdateArgs,
+    src: ReleaseSource,
+    inner_host: canterlot_ctl::worker::WorkerHost,
+    seen_ctl: Arc<std::sync::Mutex<Option<String>>>,
+    reached: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Runner for InUnitDispatchRunner {
+    async fn run(&self, cmd: Cmd) -> Result<Output, CtlError> {
+        if cmd.program == "systemd-run" {
+            self.reached.fetch_add(1, Ordering::SeqCst);
+            let ctl = cmd
+                .args
+                .iter()
+                .position(|arg| arg == "--")
+                .and_then(|index| cmd.args.get(index + 1))
+                .cloned();
+            *self.seen_ctl.lock().unwrap() = ctl;
+            let inner = update_worker(
+                &self.args,
+                &self.layout,
+                &self.inner,
+                &self.src,
+                &self.inner_host,
+            )
+            .await;
+            return match inner {
+                Ok(result) => Ok(Output::failed(
+                    1,
+                    format!("unexpected inner result {result:?}"),
+                )),
+                Err(error) => Ok(Output::failed(1, format!("error: {error}\n"))),
+            };
+        }
+        self.inner.run(cmd).await
+    }
+}
+
+#[tokio::test]
+async fn outer_aware_controller_simulates_real_in_unit_refusal_on_marked_data() {
+    let target = pre_floor_release();
+    let unknown_current = "0123abcd";
+    let m = machine_current(&[unknown_current], unknown_current);
+    let data_dir = custom_data_dir(&m, "outer-marked");
+    write_versioned_floor(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let hub_before = std::fs::read(data_dir.join("hub.toml")).unwrap();
+    let witness_before = std::fs::read(data_dir.join(FLOOR_WITNESS)).unwrap();
+    let aware_exe = m.home.join("aware-canterlot");
+    std::fs::write(&aware_exe, b"aware-controller-bytes").unwrap();
+    let (inner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |_| true, None);
+    let offline = ReleaseSource {
+        api_base: "http://127.0.0.1:9/".parse().unwrap(),
+        download_base: "http://127.0.0.1:9/".parse().unwrap(),
+        repo: "Fenicu/canterlot".into(),
+    };
+    let seen_ctl = Arc::new(std::sync::Mutex::new(None));
+    let reached = Arc::new(AtomicUsize::new(0));
+    let args = update_to(target);
+    let dispatch = InUnitDispatchRunner {
+        inner,
+        layout: m.layout.clone(),
+        args: args.clone(),
+        src: offline.clone(),
+        inner_host: host(),
+        seen_ctl: seen_ctl.clone(),
+        reached: reached.clone(),
+    };
+    let mut outside = host();
+    outside.in_unit = false;
+    outside.self_exe = Some(aware_exe);
+    let result = update_worker(&args, &m.layout, &dispatch, &offline, &outside)
+        .await
+        .unwrap();
+    let OpResult::FailedBeforeChange { reason } = &result else {
+        panic!("expected in-unit refusal, got {result:?}");
+    };
+    assert!(
+        reason.contains("worker_reader_floor_requires_floor_aware_target"),
+        "{reason}"
+    );
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    let own = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let aware_ctl = m.layout.worker_ctl(&own);
+    let seen = seen_ctl.lock().unwrap().clone();
+    let expected_ctl = aware_ctl.to_string_lossy().into_owned();
+    assert_eq!(seen.as_deref(), Some(expected_ctl.as_str()));
+    assert_eq!(restarts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(unknown_current)
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join("hub.toml")).unwrap(),
+        hub_before
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_WITNESS)).unwrap(),
+        witness_before
+    );
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+    let rec = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
+    assert!(matches!(
+        rec.result,
+        Some(OpResult::FailedBeforeChange { .. })
+    ));
 }
 
 #[tokio::test]
@@ -1016,13 +1204,21 @@ async fn cancelled_update_after_link_switch_keeps_rollback_intent() {
     )
     .await
     .unwrap();
-    assert_eq!(recovered, OpResult::Done);
+    assert!(
+        matches!(recovered, OpResult::NeedsOwner { .. }),
+        "{recovered:?}"
+    );
     assert_eq!(
         std::fs::read_link(m.layout.worker_current()).unwrap(),
         Path::new("releases").join(FLOOR_RELEASE)
     );
-    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        format!("version = 1\noperation = \"{}\"\n", rec.id)
+    );
     assert!(!data_dir.join(FLOOR_WITNESS).exists());
+    let latest = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(latest.result, Some(recovered));
 }
 
 fn status_json_with_hub(version: &str, hub: &str, connected: bool, attached: bool) -> String {
@@ -1384,12 +1580,20 @@ async fn worker_update_compatible_rollback_writes_no_intent_before_first_poll() 
 }
 
 #[tokio::test]
-async fn worker_update_forward_clears_known_stale_intent_but_not_foreign() {
+async fn worker_update_forward_clears_only_settled_stale_intent_but_not_unresolved() {
+    // Truly stale marker: matching operation record is settled in the worker ops log.
     let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
     let data_dir = custom_data_dir(&m, "forward-intent");
     write_plain_hub(&data_dir);
-    let stale = b"version = 1\noperation = \"00000000-0000-7000-8000-000000000042\"\n";
-    write_private(&data_dir.join(FLOOR_ROLLBACK), stale);
+    let stale_id = add_settled_operation(
+        &m.layout,
+        OpKind::Update,
+        OpResult::FailedBeforeChange {
+            reason: "prior attempt left a marker".into(),
+        },
+    );
+    let stale = marker_bytes(&stale_id);
+    write_private(&data_dir.join(FLOOR_ROLLBACK), &stale);
     write_worker_config(&m.layout, &data_dir);
     let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |_| true, None);
     let src = release_server(&[FLOOR_RELEASE]).await;
@@ -1404,11 +1608,12 @@ async fn worker_update_forward_clears_known_stale_intent_but_not_foreign() {
         Path::new("releases").join(FLOOR_RELEASE)
     );
 
+    // Recognized UUID without settled operation evidence is preserved and not reported Done.
     let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
-    let data_dir = custom_data_dir(&m, "forward-foreign-intent");
+    let data_dir = custom_data_dir(&m, "forward-related-uuid");
     write_plain_hub(&data_dir);
-    let foreign = b"version = 1\nforeign = true\n";
-    write_private(&data_dir.join(FLOOR_ROLLBACK), foreign);
+    let unrelated = marker_bytes("00000000-0000-7000-8000-000000000044");
+    write_private(&data_dir.join(FLOOR_ROLLBACK), &unrelated);
     write_worker_config(&m.layout, &data_dir);
     let (runner, _) = fake_worker(&m.layout, FLOOR_RELEASE, |_| true, None);
     let src = release_server(&[FLOOR_RELEASE]).await;
@@ -1422,10 +1627,55 @@ async fn worker_update_forward_clears_known_stale_intent_but_not_foreign() {
     );
     assert_eq!(
         std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
-        foreign
+        unrelated
     );
     let rec = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
     assert_eq!(rec.result, Some(result));
+
+    // Foreign marker shape is preserved too.
+    let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
+    let data_dir = custom_data_dir(&m, "forward-foreign-intent");
+    write_plain_hub(&data_dir);
+    let foreign = b"version = 1\nforeign = true\n";
+    write_private(&data_dir.join(FLOOR_ROLLBACK), foreign);
+    write_worker_config(&m.layout, &data_dir);
+    let (runner, _) = fake_worker(&m.layout, FLOOR_RELEASE, |_| true, None);
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    let result = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host())
+        .await
+        .unwrap();
+    assert!(matches!(result, OpResult::NeedsOwner { .. }), "{result:?}");
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        foreign
+    );
+
+    // In-flight valid UUID: unfinished operation record blocks and marker is preserved.
+    let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
+    let data_dir = custom_data_dir(&m, "forward-inflight-uuid");
+    write_plain_hub(&data_dir);
+    let inflight = OpRecord::new(OpKind::Update, Some(Version::parse(FLOOR_RELEASE).unwrap()));
+    let inflight_id = inflight.id.0.clone();
+    ops::begin(&m.layout.worker_ops_dir(), inflight).unwrap();
+    let inflight_marker = marker_bytes(&inflight_id);
+    write_private(&data_dir.join(FLOOR_ROLLBACK), &inflight_marker);
+    write_worker_config(&m.layout, &data_dir);
+    let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |_| true, None);
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    let blocked = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host()).await;
+    assert!(
+        matches!(blocked, Err(CtlError::Unfinished(_))),
+        "{blocked:?}"
+    );
+    assert_eq!(restarts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(PRE_FLOOR)
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        inflight_marker
+    );
 }
 
 #[tokio::test]
@@ -1454,8 +1704,15 @@ async fn worker_update_same_version_retry_needs_healthy_worker_and_clears_known_
     let second_rec = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
     assert_eq!(second_rec.result, Some(second));
 
-    let stale = b"version = 1\noperation = \"00000000-0000-7000-8000-000000000043\"\n";
-    write_private(&data_dir.join(FLOOR_ROLLBACK), stale);
+    let stale_id = add_settled_operation(
+        &m.layout,
+        OpKind::Update,
+        OpResult::RolledBack {
+            reason: "prior compatible return".into(),
+        },
+    );
+    let stale = marker_bytes(&stale_id);
+    write_private(&data_dir.join(FLOOR_ROLLBACK), &stale);
     let (healthy, healthy_restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |_| true, None);
     let third = update_worker(
         &update_to(FLOOR_RELEASE),
@@ -1485,6 +1742,108 @@ async fn worker_update_same_version_retry_needs_healthy_worker_and_clears_known_
     assert_eq!(
         std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
         foreign
+    );
+}
+
+#[tokio::test]
+async fn worker_update_same_version_requires_durable_link_before_clearing_settled_marker() {
+    let m = machine_current(&[FLOOR_RELEASE], FLOOR_RELEASE);
+    let data_dir = custom_data_dir(&m, "same-version-sync");
+    write_versioned_floor(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let stale_id = add_settled_operation(
+        &m.layout,
+        OpKind::Update,
+        OpResult::FailedBeforeChange {
+            reason: "old settled update".into(),
+        },
+    );
+    let marker = marker_bytes(&stale_id);
+    write_private(&data_dir.join(FLOOR_ROLLBACK), &marker);
+    let (healthy, _) = fake_worker(&m.layout, FLOOR_RELEASE, |_| true, None);
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    canterlot_ctl::fsx::fail_next_symlink_parent_sync();
+    let first = update_worker(
+        &update_to(FLOOR_RELEASE),
+        &m.layout,
+        &healthy,
+        &src,
+        &host(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(first, OpResult::NeedsOwner { .. }), "{first:?}");
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker
+    );
+    let second = update_worker(
+        &update_to(FLOOR_RELEASE),
+        &m.layout,
+        &healthy,
+        &src,
+        &host(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second, OpResult::Done);
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+}
+
+#[tokio::test]
+async fn worker_update_same_version_preserves_changed_or_unproven_marker() {
+    // Marker changes to another valid UUID while same-version recovery awaits status.
+    let m = machine_current(&[FLOOR_RELEASE], FLOOR_RELEASE);
+    let data_dir = custom_data_dir(&m, "same-version-changed");
+    write_versioned_floor(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let marker_a = marker_bytes("00000000-0000-7000-8000-000000000045");
+    let marker_b = marker_bytes("00000000-0000-7000-8000-000000000046");
+    write_private(&data_dir.join(FLOOR_ROLLBACK), &marker_a);
+    let runner = FakeRunner::new();
+    let marker_path = data_dir.join(FLOOR_ROLLBACK);
+    let replacement = marker_b.clone();
+    runner.respond(move |cmd| {
+        if !is_status(cmd) {
+            return None;
+        }
+        std::fs::write(&marker_path, &replacement).unwrap();
+        Some(Output::ok(status_json(FLOOR_RELEASE, true, true)))
+    });
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    let result = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host())
+        .await
+        .unwrap();
+    assert!(matches!(result, OpResult::NeedsOwner { .. }), "{result:?}");
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker_b
+    );
+    let rec = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.result, Some(result));
+
+    // A recognized UUID without settled operation record is preserved too.
+    let m = machine_current(&[FLOOR_RELEASE], FLOOR_RELEASE);
+    let data_dir = custom_data_dir(&m, "same-version-unproven");
+    write_versioned_floor(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let unproven = marker_bytes("00000000-0000-7000-8000-000000000047");
+    write_private(&data_dir.join(FLOOR_ROLLBACK), &unproven);
+    let (healthy, _) = fake_worker(&m.layout, FLOOR_RELEASE, |_| true, None);
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    let result = update_worker(
+        &update_to(FLOOR_RELEASE),
+        &m.layout,
+        &healthy,
+        &src,
+        &host(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, OpResult::NeedsOwner { .. }), "{result:?}");
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        unproven
     );
 }
 

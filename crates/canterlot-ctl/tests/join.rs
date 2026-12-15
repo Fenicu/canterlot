@@ -393,6 +393,12 @@ async fn join_from_dir_with_bad_checksum_is_refused() {
         other => panic!("expected checksum_mismatch, got {other:?}"),
     }
     assert!(!layout.worker_current().exists());
+    assert!(
+        !stub.joined(),
+        "the one-time code was redeemed before bundle validation"
+    );
+    assert!(!layout.worker_config_dir().join("token").exists());
+    assert!(!layout.worker_data_dir().join(FLOOR_ROLLBACK).exists());
 }
 
 #[tokio::test]
@@ -643,4 +649,231 @@ async fn join_parent_sync_failure_keeps_marker_and_does_not_enable_unit() {
         format!("version = 1\noperation = \"{}\"\n", rec.id)
     );
     dir.close().unwrap();
+}
+
+fn marker_bytes(operation: &str) -> Vec<u8> {
+    format!("version = 1\noperation = \"{operation}\"\n").into_bytes()
+}
+
+fn connected_version_runner(version: &'static str) -> FakeRunner {
+    let runner = FakeRunner::new();
+    runner.respond(move |cmd| {
+        (cmd.args.first().map(String::as_str) == Some("status")).then(|| {
+            Output::ok(format!(
+                r#"{{"version":"{version}","connected":true,"hub_version":"{version}","executions":[]}}"#
+            ))
+        })
+    });
+    runner
+}
+
+#[tokio::test]
+async fn join_replace_checks_compatibility_before_redeeming_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let data_dir = layout.worker_data_dir();
+    private_data_dir(&data_dir);
+    write_private(
+        &data_dir.join("hub.toml"),
+        format!("restore_generation = {{ version = 2, uuid = \"{FLOOR_GEN}\" }}\n").as_bytes(),
+    );
+    write_private(&data_dir.join(FLOOR_WITNESS), b"version = 2\n");
+    retained_worker(&layout, &data_dir);
+    std::fs::create_dir_all(layout.worker_unit().parent().unwrap()).unwrap();
+    std::fs::write(layout.worker_unit(), "existing-unit").unwrap();
+    let config_before =
+        std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).unwrap();
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let runner = connected_runner();
+    let src = release_server(&[VERSION]).await;
+    let mut replace = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    replace.replace = true;
+    let err = join(&replace, &layout, &runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("worker_reader_floor_requires_floor_aware_target"),
+        "{err}"
+    );
+    assert!(
+        !stub.joined(),
+        "replace consumed the fresh code before floor check"
+    );
+    assert_eq!(
+        std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).unwrap(),
+        config_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(layout.worker_unit()).unwrap(),
+        "existing-unit"
+    );
+    assert!(!layout.worker_current().exists());
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+}
+
+#[tokio::test]
+async fn join_transient_failure_retry_needs_no_second_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home.clone()));
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let src = release_server(&[VERSION]).await;
+    let mut first_host = host();
+    first_host.self_exe = Some(home.join("missing-self-exe"));
+    let err = join(
+        &args(stub.addr.to_string(), pin_of(&ca.cert_der)),
+        &layout,
+        &connected_runner(),
+        &src,
+        &first_host,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CtlError::Io(_)), "{err}");
+    assert!(stub.joined());
+    assert!(layout.worker_config_dir().join("token").is_file());
+    assert!(!layout.worker_current().exists());
+    assert!(!layout.worker_unit().exists());
+    assert!(!layout.worker_data_dir().join(FLOOR_ROLLBACK).exists());
+
+    stub.join_called.store(false, Ordering::SeqCst);
+    let report = join(
+        &args(stub.addr.to_string(), pin_of(&ca.cert_der)),
+        &layout,
+        &connected_runner(),
+        &src,
+        &host(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.version.as_str(), VERSION);
+    assert!(!stub.joined(), "resume exchanged the code a second time");
+    assert_eq!(
+        std::fs::read_link(layout.worker_current()).unwrap(),
+        std::path::Path::new("releases").join(VERSION)
+    );
+    assert!(layout.worker_unit().is_file());
+    assert!(!layout.worker_data_dir().join(FLOOR_ROLLBACK).exists());
+}
+
+#[tokio::test]
+async fn join_installs_ctl_under_its_own_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home.clone()));
+    let exe = home.join("join-ctl-exe");
+    std::fs::write(&exe, b"join-ctl-exact-bytes").unwrap();
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let src = release_server(&[VERSION]).await;
+    let mut with_exe = host();
+    with_exe.self_exe = Some(exe);
+    join(
+        &args(stub.addr.to_string(), pin_of(&ca.cert_der)),
+        &layout,
+        &connected_runner(),
+        &src,
+        &with_exe,
+    )
+    .await
+    .unwrap();
+    let own = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let ctl = layout.worker_ctl(&own);
+    assert_eq!(
+        std::fs::read_to_string(&ctl).unwrap(),
+        "join-ctl-exact-bytes"
+    );
+    assert_eq!(std::fs::read_link(layout.worker_ctl_link()).unwrap(), ctl);
+    if own.as_str() != VERSION {
+        assert!(
+            !layout
+                .worker_ctl(&Version::parse(VERSION).unwrap())
+                .exists()
+        );
+    }
+}
+
+#[tokio::test]
+async fn join_floor_aware_forward_preserves_unproven_marker_but_clears_settled_one() {
+    let floor = "1.76.0";
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let data_dir = layout.worker_data_dir();
+    private_data_dir(&data_dir);
+    let marker = marker_bytes("00000000-0000-7000-8000-000000000099");
+    write_private(&data_dir.join(FLOOR_ROLLBACK), &marker);
+    retained_worker(&layout, &data_dir);
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), floor);
+    let mut join_args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    join_args.version = None;
+    join_args.from_dir = Some(release.path().to_path_buf());
+    let err = join(
+        &join_args,
+        &layout,
+        &connected_version_runner(floor),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("join_marker_unresolved"), "{err}");
+    assert!(!stub.joined());
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker
+    );
+    let rec = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+    assert!(matches!(
+        rec.result,
+        Some(canterlot_ctl::ops::OpResult::NeedsOwner { .. })
+    ));
+
+    // A marker whose operation record is settled in worker ops can be cleared after
+    // the live worker is verified connected.
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let data_dir = layout.worker_data_dir();
+    private_data_dir(&data_dir);
+    let mut stale = OpRecord::new(OpKind::Update, Some(Version::parse(floor).unwrap()));
+    let stale_id = stale.id.0.clone();
+    ops::begin(&layout.worker_ops_dir(), stale.clone()).unwrap();
+    ops::finish(
+        &layout.worker_ops_dir(),
+        &mut stale,
+        canterlot_ctl::ops::OpResult::FailedBeforeChange {
+            reason: "old settled update".into(),
+        },
+    )
+    .unwrap();
+    let stale_marker = marker_bytes(&stale_id);
+    write_private(&data_dir.join(FLOOR_ROLLBACK), &stale_marker);
+    retained_worker(&layout, &data_dir);
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), floor);
+    let mut join_args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    join_args.version = None;
+    join_args.from_dir = Some(release.path().to_path_buf());
+    let report = join(
+        &join_args,
+        &layout,
+        &connected_version_runner(floor),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.version.as_str(), floor);
+    assert!(!stub.joined());
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
 }

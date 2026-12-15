@@ -1266,3 +1266,82 @@ async fn install_refuses_retained_data_dir_outside_worker_home_as_root() {
     );
     server.abort();
 }
+
+fn install_marker_bytes(operation: &str) -> Vec<u8> {
+    format!("version = 1\noperation = \"{operation}\"\n").into_bytes()
+}
+
+#[tokio::test]
+async fn install_floor_aware_forward_preserves_unproven_marker_and_refuses_success() {
+    let floor = "1.76.0";
+    let fx = fixture_at(floor);
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    let marker = install_marker_bytes("00000000-0000-7000-8000-000000000098");
+    write_private_file(&data_dir.join(INSTALL_ROLLBACK), &marker);
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), floor);
+    let mut args = args();
+    args.from_dir = Some(release.path().to_path_buf());
+    let err = install(args, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("install_marker_unresolved"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(INSTALL_ROLLBACK)).unwrap(),
+        marker
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap(),
+        "kept-token"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(floor)
+    );
+    let unfinished = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(unfinished.result, None);
+}
+
+#[tokio::test]
+async fn install_floor_aware_forward_clears_settled_stale_marker() {
+    let floor = "1.76.0";
+    let fx = fixture_at(floor);
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    let wl = Layout::new(fx.layout.root.clone(), Some(fx.home.clone()));
+    let mut stale = OpRecord::new(OpKind::Update, Some(Version::parse(floor).unwrap()));
+    let stale_id = stale.id.0.clone();
+    ops::begin(&wl.worker_ops_dir(), stale.clone()).unwrap();
+    ops::finish(
+        &wl.worker_ops_dir(),
+        &mut stale,
+        OpResult::FailedBeforeChange {
+            reason: "old settled update".into(),
+        },
+    )
+    .unwrap();
+    write_private_file(
+        &data_dir.join(INSTALL_ROLLBACK),
+        &install_marker_bytes(&stale_id),
+    );
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), floor);
+    let mut args = args();
+    args.from_dir = Some(release.path().to_path_buf());
+    install(args, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap();
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(floor)
+    );
+    let done = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(done.result, Some(OpResult::Done));
+}

@@ -96,7 +96,12 @@ async fn launch_in_unit(
 ) -> Result<OpResult, CtlError> {
     let own = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let target_pre_floor = !worker_floor::floor_aware(target.as_str());
-    let ctl = if target_pre_floor {
+    let ctl = if *target == own {
+        match &host.self_exe {
+            Some(exe) => worker::install_ctl(layout, exe, target)?,
+            None => layout.worker_ctl(target),
+        }
+    } else if target_pre_floor {
         // Решение о до-барьерном релизе остаётся у этой осведомлённой утилиты под её
         // собственным номером: старый ctl целевого выпуска не умеет проверять барьер.
         match &host.self_exe {
@@ -112,11 +117,6 @@ async fn launch_in_unit(
                     )));
                 }
             }
-        }
-    } else if *target == own {
-        match &host.self_exe {
-            Some(exe) => worker::install_ctl(layout, exe, target)?,
-            None => layout.worker_ctl(target),
         }
     } else {
         let assets = release::asset_names(target);
@@ -832,33 +832,22 @@ fn finish_success_marker(
             });
         }
     };
-    match worker_floor::inspect_rollback_intent(&data_dir) {
-        RollbackIntent::Absent => {}
-        RollbackIntent::Known { .. } => {
-            if let Err(detail) = worker_floor::remove_known_intent(&data_dir) {
-                return Some(OpResult::NeedsOwner {
-                    steps: vec![
-                        format!(
-                            "updated to {target} and verified the worker, but the stale rollback marker could not be removed: {detail}"
-                        ),
-                        format!(
-                            "{}; do not report success while the first-use API may be blocked",
-                            link_observation(layout)
-                        ),
-                    ],
-                });
-            }
-        }
-        RollbackIntent::Foreign(detail) => {
-            return Some(OpResult::NeedsOwner {
-                steps: vec![
-                    format!("updated to {target} and verified the worker, but an unrecognized rollback marker remains: {detail}"),
-                    format!("{}; the worker's first-use API may stay blocked until the marker is inspected and safely resolved", link_observation(layout)),
-                    "do not delete an unknown marker blindly; confirm it belongs to this canterlot protocol, then recover forward with a compatible floor-aware release"
-                        .into(),
-                ],
-            });
-        }
+    if let Err(detail) =
+        worker_floor::settle_marker_under_lock(&data_dir, &layout.worker_ops_dir(), None)
+    {
+        return Some(OpResult::NeedsOwner {
+            steps: vec![
+                format!(
+                    "updated to {target} and verified the worker, but an unresolved or unrecognized rollback marker remains: {detail}"
+                ),
+                format!(
+                    "{}; do not report success while the first-use API may be blocked",
+                    link_observation(layout)
+                ),
+                "inspect the marker and the operation record; clear only a marker whose operation is proven settled, or recover forward with a compatible floor-aware release"
+                    .into(),
+            ],
+        });
     }
     drop(lock);
     None
@@ -924,13 +913,27 @@ async fn recover_same_version(
         ReaderFloorState::Present | ReaderFloorState::Absent => {}
     }
     let intent = worker_floor::inspect_rollback_intent(&data_dir);
-    if let RollbackIntent::Foreign(detail) = &intent {
-        return Ok(OpResult::NeedsOwner {
-            steps: vec![
-                format!("current already points to {target}, but an unrecognized rollback marker remains: {detail}"),
-                "inspect the marker; it was not cleared blindly and new first-use operations may stay blocked".into(),
-            ],
-        });
+    match &intent {
+        RollbackIntent::Foreign(detail) => {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!("current already points to {target}, but an unrecognized rollback marker remains: {detail}"),
+                    "inspect the marker; it was not cleared blindly and new first-use operations may stay blocked".into(),
+                ],
+            });
+        }
+        RollbackIntent::Known { operation: None } => {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "current already points to {target}, but an ownerless rollback marker remains"
+                    ),
+                    "inspect the marker; it was not cleared without settled operation evidence"
+                        .into(),
+                ],
+            });
+        }
+        RollbackIntent::Absent | RollbackIntent::Known { .. } => {}
     }
     drop(lock);
     if let Err(reason) = wait_same_version_healthy(runner, layout, host, target).await {
@@ -942,16 +945,38 @@ async fn recover_same_version(
             ],
         });
     }
-    if matches!(&intent, RollbackIntent::Known { .. })
-        && let Err(detail) = worker_floor::remove_known_intent(&data_dir)
-    {
+    if let Err(error) = fsx::sync_link_parent(&layout.worker_current()) {
         return Ok(OpResult::NeedsOwner {
             steps: vec![
-                format!("the worker on {target} is verified, but the stale rollback marker could not be removed: {detail}"),
-                "the first-use API remains blocked until the marker is safely removed; recover forward after inspecting it".into(),
+                format!("the worker on {target} is verified, but the durability of the current link could not be confirmed: {error}"),
+                format!("{}; any rollback marker was preserved", link_observation(layout)),
+                "fix filesystem durability, then retry the same compatible version or recover forward; do not clear the marker after an unconfirmed link sync".into(),
             ],
         });
     }
+    let lock = match worker_floor::lock_data_dir(&data_dir) {
+        Ok(lock) => lock,
+        Err(detail) => {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!("the worker on {target} is verified, but the marker cannot be rechecked under the data directory lock: {detail}"),
+                    "any rollback marker was preserved; recover forward after locking the worker data directory".into(),
+                ],
+            });
+        }
+    };
+    if let Err(detail) =
+        worker_floor::settle_marker_under_lock(&data_dir, &layout.worker_ops_dir(), Some(&intent))
+    {
+        return Ok(OpResult::NeedsOwner {
+            steps: vec![
+                format!("the worker on {target} is verified, but the rollback marker state changed or is unproven: {detail}"),
+                format!("{}; the marker was preserved", link_observation(layout)),
+                "inspect the marker and the matching operation record; recover forward and do not delete an unrelated or in-flight marker".into(),
+            ],
+        });
+    }
+    drop(lock);
     Ok(OpResult::Done)
 }
 

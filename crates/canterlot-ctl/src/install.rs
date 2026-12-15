@@ -952,16 +952,26 @@ async fn install_worker(
         Some(id) if machine_active(runner, layout, id).await? => Some(id),
         _ => None,
     };
+    let existing_data_dir = if wl.worker_config_dir().join("worker.toml").is_file() {
+        let existing = worker_floor::configured_data_dir(&wl).map_err(|detail| {
+            CtlError::Other(format!(
+                "worker_reader_floor_data_dir: {detail}; refusing host worker switch with unsafe retained worker configuration"
+            ))
+        })?;
+        worker_floor::data_dir_under_home_is_safe(home, &existing).map_err(|detail| {
+            CtlError::Other(format!(
+                "worker_reader_floor_data_dir: {detail}; refusing host worker switch with unsafe retained worker data_dir"
+            ))
+        })?;
+        Some(existing)
+    } else {
+        None
+    };
     let mut floor_gates: Vec<PreFloorSwitch> = Vec::new();
     if !worker_floor::floor_aware(version.as_str()) {
         let mut data_dirs = Vec::new();
-        if wl.worker_config_dir().join("worker.toml").is_file() {
-            let existing = worker_floor::configured_data_dir(&wl).map_err(|detail| {
-                CtlError::Other(format!(
-                    "worker_reader_floor_data_dir: {detail}; refusing pre-floor host install with unsafe retained worker configuration"
-                ))
-            })?;
-            data_dirs.push(existing);
+        if let Some(existing) = &existing_data_dir {
+            data_dirs.push(existing.clone());
         }
         if kept_active.is_none() {
             let effective = wl.worker_data_dir();
@@ -1100,6 +1110,32 @@ async fn install_worker(
         return Err(CtlError::Other(format!(
             "{detail}; worker machine {machine_id} is available but the first-use API may stay blocked until the marker is resolved"
         )));
+    }
+    let marker_data_dir = if kept_active.is_some() {
+        existing_data_dir.clone().ok_or_else(|| {
+            CtlError::Other(
+                "install_marker_unresolved: kept identity has no configured data_dir".into(),
+            )
+        })?
+    } else {
+        wl.worker_data_dir()
+    };
+    match worker_floor::lock_root_existing_private_data_dir(home, &marker_data_dir) {
+        Ok(Some(_lock)) => {
+            if let Err(detail) =
+                worker_floor::settle_marker_under_lock(&marker_data_dir, &wl.worker_ops_dir(), None)
+            {
+                return Err(CtlError::Other(format!(
+                    "install_marker_unresolved: {detail}; worker machine {machine_id} is available but a rollback marker remains unresolved"
+                )));
+            }
+        }
+        Ok(None) => {}
+        Err(detail) => {
+            return Err(CtlError::Other(format!(
+                "install_marker_unresolved: {detail}; worker machine {machine_id} is available but the worker data marker state cannot be verified safely"
+            )));
+        }
     }
     Ok(WorkerPart { machine_id })
 }

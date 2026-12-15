@@ -197,6 +197,24 @@ fn take_fail_link_sync() -> bool {
     false
 }
 
+fn sync_dir_after_link(parent: &Path) -> Result<(), CtlError> {
+    if take_fail_link_sync() {
+        return Err(CtlError::Other(
+            "injected symlink parent sync failure".into(),
+        ));
+    }
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(CtlError::from)
+}
+
+/// Синхронизирует родительский каталог ссылки без её изменения: нужно, чтобы
+/// подтвердить долговечность уже выбранной ссылки перед снятием намерения.
+pub fn sync_link_parent(link: &Path) -> Result<(), CtlError> {
+    let parent = link.parent().unwrap_or_else(|| Path::new("."));
+    sync_dir_after_link(parent)
+}
+
 /// Атомарная замена ссылки с синхронизацией родительского каталога до возврата:
 /// без неё после сбоя питания старая ссылка может пережить новые данные. Ошибка
 /// различает отказ до переименования и отказ синхронизации уже подменённой ссылки.
@@ -209,14 +227,10 @@ pub fn replace_symlink_synced(target: &Path, link: &Path) -> Result<(), LinkSwit
         let _ = fs::remove_file(&tmp);
         return Err(LinkSwitchError::BeforeRename(CtlError::from(err)));
     }
-    if take_fail_link_sync() {
-        return Err(LinkSwitchError::AfterRenameSync(CtlError::Other(
-            "injected symlink parent sync failure".into(),
-        )));
+    if let Err(err) = sync_dir_after_link(parent) {
+        return Err(LinkSwitchError::AfterRenameSync(err));
     }
-    fs::File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|err| LinkSwitchError::AfterRenameSync(CtlError::from(err)))
+    Ok(())
 }
 
 #[cfg(test)]
