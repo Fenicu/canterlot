@@ -375,12 +375,14 @@ async fn preclaimed_unstamped_attempt_is_not_stamped(pool: PgPool) -> TestResult
 async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> TestResult {
     let seed = testkit::seed(&pool).await;
     let go = "opencode-go/deepseek-v4.1-flash";
+    let codex_model = "openai-codex/gpt-6.1-sol";
     report(
         &pool,
         seed.owner_id,
         seed.machine_id,
         vec![
             harness("synthetic", "claude", "owner", &["synthetic-small"]),
+            harness("pi", "pi", "owner", &[codex_model]),
             harness("opencode", "opencode", "owner", &[go]),
             harness("codex", "codex", "owner", &["gpt-6.1"]),
         ],
@@ -388,11 +390,11 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     .await;
     sqlx::query(
         "update conversations
-            set harness='opencode', model=$2, effort='low', crunch_enabled=true
+            set harness='pi', model=$2, effort='low', crunch_enabled=true
           where id=$1",
     )
     .bind(seed.conversation_id)
-    .bind(go)
+    .bind(codex_model)
     .execute(&pool)
     .await?;
     let execution =
@@ -410,7 +412,7 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('opencode','owner',960,$1,$2,true,$1,clock_timestamp())
+         values('codex','owner',960,$1,$2,true,$1,clock_timestamp())
          on conflict(provider,account) do update set
            weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
            weekly_reserve_active=true,weekly_reserve_resets_at=$1,
@@ -424,7 +426,7 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     crunch::apply_weekly_rule_in_tx(
         &mut tx,
         seed.owner_id,
-        "opencode",
+        "codex",
         "owner",
         &LimitsConfig::default(),
         now,
@@ -434,7 +436,7 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     tx.commit().await?;
     assert!(has_weekly(
         &queue_holds(&pool, seed.conversation_id).await,
-        "opencode",
+        "codex",
         "owner"
     ));
     let (pair, episode_id): (String, Uuid) = sqlx::query_as(
@@ -445,7 +447,7 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     .bind(seed.owner_id)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(pair, "opencode");
+    assert_eq!(pair, "codex");
 
     let mut tx = pool.begin().await?;
     let outcome = crunch::spend_reserve_for_episode_in_tx(
@@ -461,7 +463,7 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     tx.commit().await?;
     assert!(!has_weekly(
         &queue_holds(&pool, seed.conversation_id).await,
-        "opencode",
+        "codex",
         "owner"
     ));
     let override_until: Option<DateTime<Utc>> =
@@ -470,7 +472,7 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
             .fetch_one(&pool)
             .await?;
     assert!(override_until.is_some());
-    let opencode_pair = QuotaPair::new("opencode", "owner")?;
+    let opencode_pair = QuotaPair::new("codex", "owner")?;
     let mut conn = pool.acquire().await?;
     let delivery =
         canterlot_hub::limits_exemption::next_resolved_in_tx(&mut conn, seed.conversation_id)
@@ -519,15 +521,15 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     .bind(command)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(target, "opencode");
+    assert_eq!(target, "codex");
 
     // Ручная привязка A→B→A: старый grant/эпизод не переживают смену.
     let key = BindingKey::new(
         seed.machine_id,
-        "opencode",
-        ProviderGroup::Prefix("opencode-go".into()),
+        "pi",
+        ProviderGroup::Prefix("openai-codex".into()),
     )?;
-    let target_b = BindingTarget::Pair(QuotaPair::new("codex", "owner")?);
+    let target_b = BindingTarget::Pair(QuotaPair::new("opencode", "owner")?);
     let mut tx = pool.begin().await?;
     set_override_in_tx(&mut tx, seed.owner_id, &key, &target_b, 0).await?;
     let changed = crunch::reconcile_binding_change_in_tx(
@@ -574,7 +576,7 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     tx.commit().await?;
     assert!(has_weekly(
         &queue_holds(&pool, seed.conversation_id).await,
-        "opencode",
+        "codex",
         "owner"
     ));
 
@@ -604,7 +606,7 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
         .await?;
     let outcome = dispatch_next(&pool, seed.conversation_id, gate(), Uuid::now_v7()).await?;
     assert!(
-        matches!(outcome, DispatchOutcome::Blocked(ref reasons) if reasons.iter().any(|reason| matches!(reason, BlockReason::Held(holds) if has_weekly(holds, "opencode", "owner")))),
+        matches!(outcome, DispatchOutcome::Blocked(ref reasons) if reasons.iter().any(|reason| matches!(reason, BlockReason::Held(holds) if has_weekly(holds, "codex", "owner")))),
         "bare legacy timestamp must not authorize a post-switch grant: {outcome:?}"
     );
     Ok(())
