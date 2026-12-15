@@ -6,8 +6,13 @@ import {
 	contextDetails,
 	contextPercent,
 	contextRemaining,
-	contextTone
+	contextTone,
+	formatCompactionDuration,
+	liveCompactionDuration,
+	terminalCompactionDuration
 } from '#lib/timeline/compaction.js';
+
+const START = Date.parse('2026-12-14T10:00:00.000Z');
 
 describe('compaction line', () => {
 	it('names the trigger and the reported size', () => {
@@ -31,6 +36,59 @@ describe('compaction line', () => {
 	});
 	it('running line is a service phrase', () => {
 		expect(compactionRunningLine()).toBe('Сжимает контекст');
+	});
+	it('appends the elapsed time to the quiet line', () => {
+		expect(compactionRunningLine(223_000)).toBe('Сжимает контекст · 03:43');
+		expect(compactionLine({ trigger: 'manual', ok: true, pre_tokens: 980_000, elapsedMs: 223_000 })).toBe(
+			'Контекст сжат вручную, было 980 тыс. токенов · 03:43'
+		);
+		expect(compactionLine({ trigger: 'auto', ok: true, pre_tokens: null, elapsedMs: 223_000 })).toBe(
+			'Контекст сжат автоматически · 03:43'
+		);
+		expect(compactionLine({ trigger: 'auto', ok: false, elapsedMs: 223_000 })).toBe(
+			'Сжатие контекста не удалось · 03:43'
+		);
+		expect(compactionLine({ trigger: 'auto', ok: true, elapsedMs: null })).toBe(
+			'Контекст сжат автоматически'
+		);
+	});
+});
+
+describe('compaction timer', () => {
+	it('formats seconds, minutes and hours with stable two-digit fields', () => {
+		expect(formatCompactionDuration(0)).toBe('00:00');
+		expect(formatCompactionDuration(999)).toBe('00:00');
+		expect(formatCompactionDuration(1_000)).toBe('00:01');
+		expect(formatCompactionDuration(223_999)).toBe('03:43');
+		expect(formatCompactionDuration(3_723_000)).toBe('1:02:03');
+		expect(formatCompactionDuration(36_000_000)).toBe('10:00:00');
+	});
+	it('rejects nonfinite, negative and implausibly huge durations', () => {
+		expect(formatCompactionDuration(Number.NaN)).toBeNull();
+		expect(formatCompactionDuration(Infinity)).toBeNull();
+		expect(formatCompactionDuration(-1)).toBeNull();
+		expect(formatCompactionDuration(8 * 24 * 3_600_000)).toBeNull();
+	});
+	it('computes live elapsed from absolute timestamps and guards clock skew', () => {
+		expect(liveCompactionDuration(START, START + 223_000)).toBe(223_000);
+		expect(liveCompactionDuration(1_000, 224_000)).toBe(223_000);
+		expect(liveCompactionDuration(START, START - 5_000)).toBe(0);
+		expect(liveCompactionDuration(START, START - 10 * 60_000)).toBeNull();
+		expect(liveCompactionDuration(Number.NaN, START)).toBeNull();
+		expect(liveCompactionDuration(0, START)).toBeNull();
+		expect(liveCompactionDuration(START, Number.NaN)).toBeNull();
+		expect(liveCompactionDuration(START, START + 8 * 24 * 3_600_000)).toBeNull();
+	});
+	it('keeps terminal duration only for a credible non-zero interval', () => {
+		expect(terminalCompactionDuration(START, START + 223_000)).toBe(223_000);
+		expect(terminalCompactionDuration(1_000, 224_000)).toBe(223_000);
+		expect(terminalCompactionDuration(START, START)).toBeNull();
+		expect(terminalCompactionDuration(START, START - 1)).toBeNull();
+		expect(terminalCompactionDuration(START, null)).toBeNull();
+		expect(terminalCompactionDuration(Number.NaN, START)).toBeNull();
+		expect(terminalCompactionDuration(START, Infinity)).toBeNull();
+		expect(terminalCompactionDuration(0, START)).toBeNull();
+		expect(terminalCompactionDuration(START, START + 8 * 24 * 3_600_000)).toBeNull();
 	});
 });
 

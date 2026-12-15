@@ -1,9 +1,23 @@
 <script lang="ts">
 	import type { CompactionModel } from '#lib/stores/timeline.js';
-	import { compactionLine, compactionRunningLine } from '#lib/timeline/compaction.js';
+	import {
+		compactionLine,
+		compactionRunningLine,
+		formatCompactionDuration,
+		liveCompactionDuration,
+		terminalCompactionDuration
+	} from '#lib/timeline/compaction.js';
 
-	let { compaction }: { compaction: CompactionModel } = $props();
+	// Время приходит общим маятником приложения; отдельного таймера у строки нет.
+	let { compaction, now = Date.now() }: { compaction: CompactionModel; now?: number } = $props();
 	const running = $derived(compaction.ok === null);
+	const elapsedMs = $derived(
+		running
+			? liveCompactionDuration(compaction.createdAt, now)
+			: terminalCompactionDuration(compaction.createdAt, compaction.finishedAt)
+	);
+	const duration = $derived(elapsedMs === null ? null : formatCompactionDuration(elapsedMs));
+	const timerSeparator = ' · ';
 	const text = $derived(
 		running
 			? compactionRunningLine()
@@ -41,7 +55,7 @@
 			}}
 		><i></i><i></i><i></i></span>
 	{/if}
-	<span class="text">{text}</span>
+	<span class="text">{text}{#if duration}<span class="timer">{timerSeparator}{duration}</span>{/if}</span>
 </p>
 
 <style>
@@ -60,6 +74,12 @@
 	}
 	.text {
 		min-width: 0;
+		font-variant-numeric: tabular-nums;
+		overflow-wrap: break-word;
+	}
+	.timer {
+		white-space: nowrap;
+		font-variant-numeric: tabular-nums;
 	}
 
 	/* Три строки текста: длины разные, как у абзаца, правый край рваный. */

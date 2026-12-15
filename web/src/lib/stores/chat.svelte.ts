@@ -36,7 +36,14 @@ import {
   type InputUiState,
   type InputView,
 } from "./inputs";
-import { LOCAL_SEQ, TimelineModel, cmpSeq, type TimelineEntry } from "./timeline";
+import {
+  LOCAL_SEQ,
+  TimelineModel,
+  cmpSeq,
+  mergeCompactionModel,
+  type CompactionModel,
+  type TimelineEntry,
+} from "./timeline";
 import { rawCell } from "./cell.svelte.js";
 import { RequestsModel, isDocked } from "./requests.svelte";
 import { RewindsModel, type RewindFacts } from "./rewinds.svelte";
@@ -543,15 +550,20 @@ export class ChatStore {
   /** Очередь запусков этой сессии-родителя: ожидающие и недавно завершённые элементы. */
   spawnQueue = $state<SpawnQueueItemView[]>([]);
   phase = $state<Record<string, unknown> | null>(null);
+  /** Текущая фаза context_maintenance уже закрыта более поздним финишем и ждёт новой phase_changed. */
+  #phaseSettled = $state(false);
+  /** Номер события текущей фазы: запоздавший старый финиш не делает новую фазу устаревшей. */
+  #phaseSeq: string | null = null;
   /** Сжатие попросили с этого устройства, а агент о старте ещё не сообщил. */
   compactRequested = $state(false);
   /**
-   * Сессия сжимает контекст: идущая строка ленты, фаза агента или свежий запрос.
+   * Сессия сжимает контекст: идущая строка ленты, свежая фаза агента или запрос.
    * Строку и индикатор поля ввода ведёт один признак.
    */
   readonly compacting = $derived(
     this.compactRequested ||
-      (this.phase as { phase?: string } | null)?.phase === "context_maintenance" ||
+      ((this.phase as { phase?: string } | null)?.phase === "context_maintenance" &&
+        !this.#phaseSettled) ||
       this.timeline.entries.some((entry) => entry.kind === "compaction" && entry.compaction.ok === null),
   );
   /** Последнее прерывание хода; после начала нового хода запись снимается, это уже прошлый ход. */
@@ -676,6 +688,8 @@ export class ChatStore {
   #compactTimer: (() => void) | null = null;
   /** Курсор ленты в момент запроса: эпизод этого сжатия встанет после него. */
   #compactAfter: string | null = null;
+  /** Последнее известное состояние эпизода сжатия: переживает смену окна и защищает итог от устаревших страниц. */
+  readonly #compactions = new SvelteMap<string, { compaction: CompactionModel; seq: string }>();
   /** Запрошенная проекция блока: ревизия и длина текста; повтор того же не шлётся. */
   readonly #inlineAsked = new SvelteMap<string, string>();
   /** Номер последнего запроса проекции на блок: поздний ответ не перетирает новый. */
@@ -816,6 +830,7 @@ export class ChatStore {
     this.blocks.clear();
     this.inputs.clear();
     this.timeline.clear();
+    this.#compactions.clear();
     this.attachments.clear();
     this.requests.items.clear();
     this.secretRequests.clear();
@@ -829,6 +844,8 @@ export class ChatStore {
     this.detail = null;
     this.execution = null;
     this.activity = null;
+    this.#phaseSettled = false;
+    this.#phaseSeq = null;
     this.context = null;
     this.#contextExecution = null;
     this.#contextUnattributed = false;
@@ -1523,6 +1540,17 @@ export class ChatStore {
     this.compactRequested = false;
   }
 
+  /** Единое место слияния сведений об эпизоде сжатия из событий, истории и снимков. */
+  #rememberCompaction(incoming: CompactionModel, seq: string): { compaction: CompactionModel; seq: string } {
+    const known = this.#compactions.get(incoming.id);
+    const compaction = known ? mergeCompactionModel(known.compaction, incoming) : incoming;
+    // Начало эпизода всегда раньше финиша: история уточняет место строки, пришедшей одним финишем.
+    const order = known ? (cmpSeq(known.seq, seq) <= 0 ? known.seq : seq) : seq;
+    const record = { compaction, seq: order };
+    this.#compactions.set(incoming.id, record);
+    return record;
+  }
+
   /** Снимок заменяет пропущенные события: эпизод после запроса или мёртвое исполнение его закрывают. */
   #reconcileCompactRequest(items: HistoryItem[]): void {
     if (!this.compactRequested) return;
@@ -1768,6 +1796,8 @@ export class ChatStore {
       case "phase_changed":
         if (event.kind === "phase_changed") {
           this.phase = { ...event.payload };
+          this.#phaseSeq = event.scope_seq;
+          this.#phaseSettled = false;
           const phase = (event.payload as { phase?: unknown }).phase;
           if (
             this.inlineLive &&
@@ -1808,11 +1838,58 @@ export class ChatStore {
         }
         return;
       case "compaction_finished":
-        this.#settleCompactRequest();
-        intents.forget(`compact:${this.id}`);
-        // Тихая строка уже в истории: подтягиваем хвост, переживает перезагрузку.
-        // Оторванное окно получит её со страницей: перечитанный хвост увёл бы владельца из чтения.
-        if (!this.timeline.tailDetached) this.reloadTail().catch(() => undefined);
+        if (event.kind === "compaction_finished") {
+          this.#settleCompactRequest();
+          intents.forget(`compact:${this.id}`);
+          const id = event.payload.id;
+          const existing = this.timeline.entries.find(
+            (entry) => entry.kind === "compaction" && entry.compaction.id === id,
+          );
+          const remembered = this.#compactions.get(id);
+          const base =
+            existing?.kind === "compaction" ? existing.compaction : remembered?.compaction;
+          if (!base || base.ok === null) {
+            // Фаза context_maintenance, стоявшая до этого финиша, уже исполнена; новая
+            // фаза придёт отдельным phase_changed и снова включит ожидание.
+            if (
+              (this.phase as { phase?: string } | null)?.phase === "context_maintenance" &&
+              (this.#phaseSeq === null || cmpSeq(this.#phaseSeq, event.scope_seq) <= 0)
+            ) {
+              this.#phaseSettled = true;
+            }
+            const at = Date.parse(event.committed_at);
+            const trigger =
+              typeof event.payload.trigger === "string" && event.payload.trigger
+                ? event.payload.trigger
+                : base?.trigger ?? "auto";
+            const candidate: CompactionModel = {
+              id,
+              trigger,
+              preTokens: base?.preTokens ?? null,
+              ok: event.payload.ok === true,
+              createdAt: base && Number.isFinite(base.createdAt) ? base.createdAt : at,
+              finishedAt: at,
+              rewoundBy: base?.rewoundBy,
+            };
+            const seq = remembered?.seq ?? existing?.seq ?? event.scope_seq;
+            const merged = this.#rememberCompaction(candidate, seq);
+            // Знакомая строка оседает на месте даже в оторванном окне; новый итог без старта
+            // не добавляется в чужое окно, чтобы не менять читаемое место.
+            if (existing || (!base && !this.timeline.tailDetached)) {
+              this.timeline.upsert({
+                kind: "compaction",
+                key: `compaction:${id}`,
+                seq: merged.seq,
+                compaction: merged.compaction,
+              });
+            }
+            // Тихая строка уже в истории: подтягиваем хвост, переживает перезагрузку.
+            // Оторванное окно получит её со страницей: перечитанный хвост увёл бы владельца из чтения.
+            if (!this.timeline.tailDetached) this.reloadTail().catch(() => undefined);
+          } else if (existing?.kind === "compaction") {
+            this.#rememberCompaction(base, existing.seq);
+          }
+        }
         return;
       case "compaction_started":
         if (event.kind === "compaction_started") {
@@ -1823,22 +1900,65 @@ export class ChatStore {
           intents.forget(`compact:${this.id}`);
           const id = event.payload.id;
           const key = `compaction:${id}`;
-          const known = this.timeline.entries.find((entry) => entry.key === key);
+          const existing = this.timeline.entries.find(
+            (entry) => entry.kind === "compaction" && entry.compaction.id === id,
+          );
+          const remembered = this.#compactions.get(id);
+          const base =
+            existing?.kind === "compaction" ? existing.compaction : remembered?.compaction;
           // История уже знает итог: запоздавший старт не возвращает анимацию.
-          if (known?.kind === "compaction" && known.compaction.ok !== null) return;
-          this.timeline.upsert({
-            kind: "compaction",
-            key,
-            seq: event.scope_seq,
-            compaction: {
-              id,
-              trigger: event.payload.trigger,
-              preTokens: null,
-              ok: null,
-              createdAt: Date.parse(event.committed_at),
-              finishedAt: null,
-            },
-          });
+          if (base && base.ok !== null) return;
+          const at = Date.parse(event.committed_at);
+          const trigger =
+            typeof event.payload.trigger === "string" && event.payload.trigger
+              ? event.payload.trigger
+              : base?.trigger ?? "auto";
+          if (!base) {
+            const merged = this.#rememberCompaction(
+              {
+                id,
+                trigger,
+                preTokens: null,
+                ok: null,
+                createdAt: at,
+                finishedAt: null,
+              },
+              event.scope_seq,
+            );
+            this.timeline.upsert({
+              kind: "compaction",
+              key,
+              seq: merged.seq,
+              compaction: merged.compaction,
+            });
+          } else if (existing?.kind === "compaction") {
+            // Старт уже известен: не сдвигаем начало и не плодим вторую строку.
+            const merged = this.#rememberCompaction(
+              {
+                ...base,
+                trigger,
+                createdAt: Number.isFinite(base.createdAt) ? base.createdAt : at,
+                finishedAt: null,
+              },
+              remembered?.seq ?? existing.seq,
+            );
+            this.timeline.upsert({
+              ...existing,
+              seq: merged.seq,
+              compaction: merged.compaction,
+            });
+          } else if (remembered) {
+            // Строка вне текущего окна: помним старт, но не оживляем её отдельно.
+            this.#rememberCompaction(
+              {
+                ...base,
+                trigger,
+                createdAt: Number.isFinite(base.createdAt) ? base.createdAt : at,
+                finishedAt: null,
+              },
+              remembered.seq,
+            );
+          }
         }
         return;
       case "session_model_changed":
@@ -2635,7 +2755,16 @@ export class ChatStore {
       this.execution = (data.detail.execution as ChatExecution | null | undefined) ?? null;
       if (data.detail.activity)
         this.activity = data.detail.activity as Record<string, unknown>;
-      this.phase = phaseOf(this.activity);
+      {
+        const previous = this.phase as { phase?: string } | null;
+        const next = phaseOf(this.activity) as { phase?: string } | null;
+        // Снимок с той же незакрытой фазой не воскрешает уже исполненную; смена фазы
+        // из снимка — новая фаза, даже если история уже знает прошлые сжатия.
+        if (next?.phase !== "context_maintenance" || previous?.phase !== "context_maintenance")
+          this.#phaseSettled = false;
+        this.phase = next;
+        this.#phaseSeq = null;
+      }
       this.interrupt = null;
       if (data.detail.settings) {
         const s = data.detail.settings as {
@@ -2883,19 +3012,26 @@ export class ChatStore {
         const rewound_by = this.rewinds.markOf(item.created_seq, item.rewound_by);
         entries.push(branchEntry({ ...item, rewound_by }, item.created_seq, item.created_at));
       } else if (item.kind === "compaction") {
-        entries.push({
-          kind: "compaction",
-          key: `compaction:${item.id}`,
-          seq: item.created_seq,
-          compaction: {
+        const remembered = this.#rememberCompaction(
+          {
             id: item.id,
             trigger: item.trigger,
             preTokens: item.pre_tokens ?? null,
             ok: item.ok ?? null,
             createdAt: Date.parse(item.created_at),
-            finishedAt: item.finished_at ? Date.parse(item.finished_at) : null,
+            finishedAt:
+              item.finished_at !== null && item.finished_at !== undefined
+                ? Date.parse(item.finished_at)
+                : null,
             rewoundBy: this.rewinds.markOf(item.created_seq, item.rewound_by),
           },
+          item.created_seq,
+        );
+        entries.push({
+          kind: "compaction",
+          key: `compaction:${item.id}`,
+          seq: remembered.seq,
+          compaction: remembered.compaction,
         });
       } else if (item.kind === "input") {
         const input = this.#inputFromHistory(item);

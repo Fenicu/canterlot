@@ -368,10 +368,12 @@ class RowAccumulator {
   ) {}
 
   label(stamp: number): string {
-    const key = dayStart(stamp);
+    // Отсутствующая метка времени не должна ронять подпись дня: строка встаёт на текущий день.
+    const at = Number.isFinite(stamp) ? stamp : this.now;
+    const key = dayStart(at);
     let label = this.#labels.get(key);
     if (label === undefined) {
-      label = fmt.dayLabel(stamp, this.now);
+      label = fmt.dayLabel(at, this.now);
       this.#labels.set(key, label);
     }
     return label;

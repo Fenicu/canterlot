@@ -18,6 +18,70 @@ export interface CompactionModel {
 	rewoundBy?: string | null;
 }
 
+function finiteTime(value: number | null | undefined): value is number {
+	return typeof value === 'number' && Number.isFinite(value);
+}
+
+function pickTime(primary: number | null | undefined, fallback: number | null | undefined): number | null {
+	if (finiteTime(primary)) return primary;
+	if (finiteTime(fallback)) return fallback;
+	return null;
+}
+
+function pickStart(primary: number, fallback: number): number {
+	if (finiteTime(primary)) return primary;
+	if (finiteTime(fallback)) return fallback;
+	return primary;
+}
+
+export function sameCompactionModel(a: CompactionModel, b: CompactionModel): boolean {
+	return (
+		a.id === b.id &&
+		a.trigger === b.trigger &&
+		(a.preTokens ?? null) === (b.preTokens ?? null) &&
+		a.ok === b.ok &&
+		Object.is(a.createdAt, b.createdAt) &&
+		Object.is(a.finishedAt, b.finishedAt) &&
+		(a.rewoundBy ?? null) === (b.rewoundBy ?? null)
+	);
+}
+
+/**
+ * Слияние сведений об одном эпизоде сжатия из событий и истории.
+ * Завершённый эпизод не оживает от запоздалого старта или устаревшей страницы,
+ * а авторитетная история может дополнить время и число токенов.
+ */
+export function mergeCompactionModel(a: CompactionModel, b: CompactionModel): CompactionModel {
+	const aTerminal = a.ok !== null;
+	const bTerminal = b.ok !== null;
+	let next: CompactionModel;
+	if (aTerminal && !bTerminal) {
+		next = {
+			...a,
+			trigger: a.trigger || b.trigger,
+			preTokens: a.preTokens ?? b.preTokens,
+			createdAt: pickStart(a.createdAt, b.createdAt),
+			finishedAt: a.finishedAt,
+			rewoundBy: b.rewoundBy !== undefined ? b.rewoundBy : a.rewoundBy,
+		};
+	} else {
+		const createdAt = pickStart(b.createdAt, a.createdAt);
+		const finishedAt = bTerminal ? pickTime(b.finishedAt, a.finishedAt) : null;
+		next = {
+			id: a.id || b.id,
+			trigger: b.trigger || a.trigger,
+			preTokens: b.preTokens ?? a.preTokens,
+			ok: bTerminal ? b.ok : aTerminal ? a.ok : null,
+			createdAt,
+			finishedAt,
+			rewoundBy: b.rewoundBy !== undefined ? b.rewoundBy : a.rewoundBy,
+		};
+	}
+	if (sameCompactionModel(a, next)) return a;
+	if (sameCompactionModel(b, next)) return b;
+	return next;
+}
+
 export interface ModelChangeModel {
 	id: string;
 	previous: string;
@@ -214,10 +278,33 @@ export class TimelineModel {
 
 	upsert(entry: TimelineEntry): void {
 		if (this.tailDetached) {
+			// Знакомая строка сжатия оседает и в оторванном окне: владелец не должен видеть её идущей вечно.
+			if (entry.kind === 'compaction') {
+				const current = this.entries.find((item) => item.key === entry.key);
+				if (current?.kind === 'compaction') {
+					const merged = mergeCompactionModel(current.compaction, entry.compaction);
+					if (merged !== current.compaction) {
+						this.#entries.set(
+							this.entries.map((item) =>
+								item === current ? { ...current, compaction: merged } : item
+							)
+						);
+					}
+					return;
+				}
+			}
 			untrack(() => (this.newerCount += 1));
 			return;
 		}
 		const current = this.entries.find((item) => item.key === entry.key);
+		if (current?.kind === 'compaction' && entry.kind === 'compaction') {
+			const merged = mergeCompactionModel(current.compaction, entry.compaction);
+			if (merged === current.compaction) return;
+			this.#entries.set(
+				this.entries.map((item) => (item === current ? { ...current, compaction: merged } : item))
+			);
+			return;
+		}
 		// Новый массив пересобирает все строки ленты: повтор той же записи (accepted после transmitting) его не создаёт.
 		if (current && sameEntry(current, entry)) return;
 		const without = current ? this.entries.filter((item) => item !== current) : [...this.entries];
@@ -274,12 +361,21 @@ function sameEntry(a: TimelineEntry, b: TimelineEntry): boolean {
 }
 
 function dedupe(items: TimelineEntry[]): TimelineEntry[] {
-	const seen = new Set<string>();
+	const seen = new Map<string, number>();
 	const out: TimelineEntry[] = [];
 	for (const item of items) {
-		if (seen.has(item.key)) continue;
-		seen.add(item.key);
-		out.push(item);
+		const at = seen.get(item.key);
+		if (at === undefined) {
+			seen.set(item.key, out.length);
+			out.push(item);
+			continue;
+		}
+		const previous = out[at]!;
+		if (previous.kind === 'compaction' && item.kind === 'compaction') {
+			const merged = mergeCompactionModel(previous.compaction, item.compaction);
+			if (merged !== previous.compaction)
+				out[at] = { ...previous, compaction: merged };
+		}
 	}
 	return out;
 }

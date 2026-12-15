@@ -877,7 +877,8 @@
     {/if}
     {#if compacting}
       <div class="row" data-row data-kind="compaction" data-key="compaction-live" use:spacer>
-        <CompactionRow compaction={{ id: 'live', trigger: 'auto', preTokens: null, ok: null, createdAt: now, finishedAt: null }} />
+        <!-- Запрос или фаза харнесса — ещё не серверный старт: строка ждёт без счётчика. -->
+        <CompactionRow compaction={{ id: 'live', trigger: 'auto', preTokens: null, ok: null, createdAt: Number.NaN, finishedAt: null }} {now} />
       </div>
     {/if}
     {#if abortText}
@@ -947,7 +948,7 @@
       {:else if row.kind === 'report' && row.report}
         <RoutineReportCard report={row.report} onDismissed={(id) => chat.routineReports.dismiss(id)} />
       {:else if row.kind === 'compaction' && row.entries[0]?.kind === 'compaction'}
-        <CompactionRow compaction={row.entries[0].compaction} />
+        <CompactionRow compaction={row.entries[0].compaction} {now} />
       {:else if row.kind === 'model_change' && row.entries[0]?.kind === 'model_change'}
         <ModelChangeRow change={row.entries[0].change} />
       {:else if row.kind === 'branch' && row.entries[0]?.kind === 'branch'}
