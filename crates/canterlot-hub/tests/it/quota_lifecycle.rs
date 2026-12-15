@@ -238,6 +238,7 @@ async fn set_active_weekly_reserve(
     .unwrap();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn observe_weekly(
     pool: &PgPool,
     owner: Uuid,
