@@ -138,15 +138,19 @@
   let node = $state<HTMLTextAreaElement | null>(null);
   let file = $state<HTMLInputElement | null>(null);
   // Фокус внутри капсулы держит её развёрнутой до первого символа; нажатие, начавшееся
-  // в развёрнутом виде, не даёт ей сложиться под пальцем (см. обработчики капсулы ниже).
+  // в развёрнутом виде (в капсуле или вне её), не даёт ей сложиться под пальцем до клика.
   let focusedWithin = $state(false);
   let pressing = $state(false);
+  let outsidePressing = $state(false);
+  let capsule = $state<HTMLDivElement | null>(null);
   let pointerActive = false;
   // Фокус поля, полученный посреди нажатия: вид раскрываем лишь после отпускания,
   // иначе перестройка уводит точку отпускания на другую кнопку и фокус теряется.
   let pendingFocus = false;
   let pressTimer = 0;
   let pressSeq = 0;
+  let outsidePressTimer = 0;
+  let outsidePressSeq = 0;
   let later = $state(false);
   let snippetsOpen = $state(false);
   let SnippetsSheet = $state<Component<{ open: boolean; projectKey: string; text: string; onclose: () => void; oninsert: (body: string) => void }> | null>(null);
@@ -352,7 +356,7 @@
     restingCompact({
       enabled: compactPhone && pane.mode === 'phone',
       focused: focusedWithin,
-      pressing,
+      pressing: pressing || outsidePressing,
       hasText: model.text.length > 0,
       composing,
       dictating: !!dictationView || !!dictation,
@@ -579,7 +583,11 @@
     const endClick = () => {
       window.clearTimeout(pressTimer);
       pressing = false;
+      window.clearTimeout(outsidePressTimer);
+      outsidePressSeq += 1;
+      outsidePressing = false;
     };
+    window.addEventListener('pointerdown', holdPressOutside, true);
     window.addEventListener('pointerup', releasePointer);
     window.addEventListener('pointercancel', cancelPointerPress);
     window.addEventListener('click', endClick);
@@ -595,10 +603,12 @@
       dictationView = null;
       stopReturned();
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pointerdown', holdPressOutside, true);
       window.removeEventListener('pointerup', releasePointer);
       window.removeEventListener('pointercancel', cancelPointerPress);
       window.removeEventListener('click', endClick);
       window.clearTimeout(pressTimer);
+      window.clearTimeout(outsidePressTimer);
       window.removeEventListener('dragover', blockDrop);
       window.removeEventListener('drop', blockDrop);
       window.removeEventListener('dragend', endDrop);
@@ -1028,6 +1038,20 @@
   }
 
   /**
+   * Нажатие вне капсулы (вариант ответа, кнопка карточки, лента), начавшееся в развёрнутом виде,
+   * держит размер до клика: blur поля посреди касания иначе складывает капсулу и сдвигает цель.
+   * В покое нажатие вид не меняет.
+   */
+  function holdPressOutside(event: PointerEvent) {
+    if (event.isPrimary === false || event.button !== 0) return;
+    if (event.target instanceof Node && capsule?.contains(event.target)) return;
+    if (resting) return;
+    outsidePressSeq += 1;
+    window.clearTimeout(outsidePressTimer);
+    outsidePressing = true;
+  }
+
+  /**
    * Отпускание нажатия. Запасной таймер здесь — только страховка, а не задержка:
    * обычный путь отпускает `pressing` оконный клик после обработчика кнопки, отмена жеста —
    * сразу; таймер в ноль срабатывает лишь когда клика не будет вовсе (отпущено вне окна,
@@ -1039,6 +1063,15 @@
     if (pendingFocus) {
       pendingFocus = false;
       focusedWithin = true;
+    }
+    // Внешнее нажатие ждёт совместимый click: на сенсорном Chromium он приходит после
+    // отпускания отдельной задачей. Запасной таймер нужен только если клика не будет вовсе.
+    if (outsidePressing) {
+      const seq = outsidePressSeq;
+      window.clearTimeout(outsidePressTimer);
+      outsidePressTimer = window.setTimeout(() => {
+        if (outsidePressSeq === seq) outsidePressing = false;
+      }, 250);
     }
     if (!pressing) return;
     const seq = pressSeq;
@@ -1057,6 +1090,9 @@
     }
     pressing = false;
     window.clearTimeout(pressTimer);
+    outsidePressSeq += 1;
+    window.clearTimeout(outsidePressTimer);
+    outsidePressing = false;
   }
 
   function capsuleFocusIn(event: FocusEvent) {
@@ -1111,6 +1147,7 @@
   <!-- Капсула не интерактивна: обработчики только не дают ей сложиться под нажатием до клика кнопки. -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
+    bind:this={capsule}
     class="capsule"
     class:receiving
     class:dictating={dictationView}

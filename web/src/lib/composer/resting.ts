@@ -9,7 +9,7 @@ export interface RestingInput {
 	enabled: boolean;
 	/** Фокус внутри капсулы: поле получило фокус раньше первого символа. */
 	focused: boolean;
-	/** Палец ещё не отпущен после нажатия, начавшегося в развёрнутом виде. */
+	/** Нажатие, начавшееся в развёрнутом виде, ещё не завершено кликом или отменой. */
 	pressing: boolean;
 	hasText: boolean;
 	composing: boolean;

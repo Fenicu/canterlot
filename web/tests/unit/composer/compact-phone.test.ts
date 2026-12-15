@@ -337,6 +337,109 @@ describe('composer/compactPhone', () => {
 		}
 	});
 
+	it('outside_press_keeps_expanded_layout_through_delayed_click_then_rests', async () => {
+		vi.useFakeTimers();
+		try {
+			const target = show();
+			const node = field(target);
+			node.focus();
+			flushSync();
+			expect(resting(target)).toBe(false);
+			const outside = document.createElement('button');
+			outside.type = 'button';
+			document.body.appendChild(outside);
+			let clicks = 0;
+			outside.addEventListener('click', () => {
+				clicks += 1;
+			});
+
+			outside.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true }));
+			node.blur();
+			flushSync();
+			expect(resting(target)).toBe(false);
+			document.body.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+			// Сенсорный Chromium присылает совместимый click отдельной задачей: вид ждёт его.
+			vi.advanceTimersByTime(100);
+			flushSync();
+			expect(resting(target)).toBe(false);
+
+			outside.click();
+			flushSync();
+			expect(clicks).toBe(1);
+			expect(model.calls).toEqual([]);
+			expect(resting(target)).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('cancelled_outside_press_rests_without_click_or_submit', () => {
+		const target = show();
+		const node = field(target);
+		node.focus();
+		flushSync();
+		const outside = document.createElement('button');
+		outside.type = 'button';
+		document.body.appendChild(outside);
+		let clicks = 0;
+		outside.addEventListener('click', () => {
+			clicks += 1;
+		});
+
+		outside.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true }));
+		node.blur();
+		flushSync();
+		expect(resting(target)).toBe(false);
+
+		window.dispatchEvent(new Event('pointercancel'));
+		flushSync();
+		expect(clicks).toBe(0);
+		expect(model.calls).toEqual([]);
+		expect(resting(target)).toBe(true);
+	});
+
+	it('outside_press_released_without_click_rests_via_the_fallback', () => {
+		vi.useFakeTimers();
+		try {
+			const target = show();
+			const node = field(target);
+			node.focus();
+			flushSync();
+			const outside = document.createElement('button');
+			outside.type = 'button';
+			document.body.appendChild(outside);
+
+			outside.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true }));
+			node.blur();
+			document.body.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+			vi.advanceTimersByTime(249);
+			flushSync();
+			expect(resting(target)).toBe(false);
+
+			vi.advanceTimersByTime(1);
+			flushSync();
+			expect(resting(target)).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('outside_press_in_resting_state_does_not_expand_or_hold', () => {
+		const target = show();
+		const outside = document.createElement('button');
+		outside.type = 'button';
+		document.body.appendChild(outside);
+		expect(resting(target)).toBe(true);
+
+		outside.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true }));
+		flushSync();
+		expect(resting(target)).toBe(true);
+		document.body.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+		outside.click();
+		flushSync();
+		expect(resting(target)).toBe(true);
+	});
+
 	it('never_rests_on_desktop_layout_or_when_the_owner_opts_out', () => {
 		const desktop = show();
 		pane.mode = 'desktop';
