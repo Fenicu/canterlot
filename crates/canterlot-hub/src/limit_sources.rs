@@ -1016,10 +1016,10 @@ fn simulate_binding_holds(
         }
     }
     if !delivery.conflict()
-        && let Some(pair) = delivery.pair()
+        && let Some(pair) = crunch::delivery_effective_pair(delivery)
         && subscription_windows(&pair.subscription).contains(&Window::Weekly)
     {
-        let (active, resets_at) = reserve_active.get(pair).copied().unwrap_or((false, None));
+        let (active, resets_at) = reserve_active.get(&pair).copied().unwrap_or((false, None));
         if active {
             let desired = HoldReason::WeeklyReserve {
                 provider: pair.subscription.clone(),
@@ -1030,7 +1030,7 @@ fn simulate_binding_holds(
                 matches!(
                     hold,
                     HoldReason::WeeklyReserve { provider, account, .. }
-                        if crunch::weekly_hold_matches_pair(provider, account, pair)
+                        if crunch::weekly_hold_matches_pair(provider, account, &pair)
                 )
             }) {
                 if next_holds[index] != desired {
@@ -1044,7 +1044,7 @@ fn simulate_binding_holds(
                 !matches!(
                     hold,
                     HoldReason::WeeklyReserve { provider, account, .. }
-                        if crunch::weekly_hold_matches_pair(provider, account, pair)
+                        if crunch::weekly_hold_matches_pair(provider, account, &pair)
                 )
             });
         }
@@ -1185,8 +1185,10 @@ async fn build_impacts(
         .map(|(id, key, generation): (Uuid, String, i64)| ((id, key), generation))
         .collect()
     };
-    let grants: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
-        "select conversation_id, subscription, account, episode_id
+    let grants: Vec<(Uuid, String, String, Uuid, Uuid, String, String, String)> = sqlx::query_as(
+        "select conversation_id, subscription, account, episode_id,
+                binding_machine_id, binding_harness,
+                binding_group_kind, binding_provider_group
            from quota_reserve_grants
           where owner_id=$1 and revoked_at is null
           order by conversation_id, subscription, account, episode_id",
@@ -1195,7 +1197,24 @@ async fn build_impacts(
     .fetch_all(&mut *conn)
     .await?;
     let mut grant_map: BTreeMap<Uuid, Vec<serde_json::Value>> = BTreeMap::new();
-    for (id, subscription, account, episode_id) in grants {
+    let mut relevant_grant_conversations: BTreeSet<Uuid> = BTreeSet::new();
+    for (
+        id,
+        subscription,
+        account,
+        episode_id,
+        binding_machine,
+        binding_harness,
+        group_kind,
+        group_value,
+    ) in grants
+    {
+        if binding_machine == key.machine_id
+            && binding_harness == key.harness
+            && ProviderGroup::parse(&group_kind, &group_value).as_ref() == Some(&key.group)
+        {
+            relevant_grant_conversations.insert(id);
+        }
         grant_map.entry(id).or_default().push(serde_json::json!({
             "subscription": subscription,
             "account": account,
@@ -1236,8 +1255,7 @@ async fn build_impacts(
     for row in rows {
         let current_delivery = resolve_row_delivery(snapshot, owner_id, &row);
         let proposed_delivery = resolve_row_delivery(proposed_snapshot, owner_id, &row);
-        let group =
-            quota_identity::binding_group_for_model(&row.harness, &current_delivery.model).ok();
+        let group = crunch::delivery_binding_group(&current_delivery);
         if group.as_ref() != Some(&key.group) {
             continue;
         }
@@ -1255,10 +1273,11 @@ async fn build_impacts(
             .map(|(generation, key)| (key.as_str(), *generation));
         let proposed_signature = crunch::delivery_signature(&proposed_delivery);
         let (proposed_generation, conversation_changed) = if apply_changes {
-            crate::quota_store::next_conversation_generation(&proposed_signature, state)
+            crate::quota_store::next_binding_change_generation(&proposed_signature, state)
         } else {
             (state.map(|(_, generation)| generation).unwrap_or(0), false)
         };
+        let proposed_pair = crunch::delivery_effective_pair(&proposed_delivery);
         let wakes: Vec<PendingWake> = raw_wakes
             .iter()
             .map(|(job_id, payload)| {
@@ -1272,7 +1291,15 @@ async fn build_impacts(
                     .0
                     .iter()
                     .any(|hold| crate::quota_store::hold_matches_reason_key(hold, &reason_key));
-                let verdict = crate::quota_store::wake_epoch_verdict(
+                let legacy_preserved = proposed_pair.as_ref().is_some_and(|pair| {
+                    pair.subscription == "kimi"
+                        && crunch::legacy_pi_kimi_wake_proven(
+                            &proposed_delivery,
+                            &row.hold_reasons.0,
+                            payload,
+                        )
+                });
+                let verdict = crate::quota_store::wake_epoch_verdict_with_legacy(
                     wake_epochs.get(job_id),
                     owner_id,
                     row.id,
@@ -1282,6 +1309,7 @@ async fn build_impacts(
                     hold_generation,
                     row.resume_intent_generation,
                     active_hold,
+                    legacy_preserved,
                 );
                 PendingWake {
                     payload: payload.clone(),
@@ -1291,6 +1319,7 @@ async fn build_impacts(
             .collect();
         let old_wake_count = wakes.len() as i64;
         let has_grant = grant_map.contains_key(&row.id);
+        let has_relevant_grant = relevant_grant_conversations.contains(&row.id);
         let override_present = row.reserve_override_until.is_some();
         let current_has_waiting = !row.hold_reasons.0.is_empty()
             || !row.pause_reasons.0.is_empty()
@@ -1350,7 +1379,7 @@ async fn build_impacts(
         }
         let (proposed_waiting, proposed_other) =
             quota_wait_lines(&proposed_holds, &proposed_pauses);
-        let reserve_revoked = apply_changes && (has_grant || override_present);
+        let reserve_revoked = apply_changes && (has_relevant_grant || override_present);
         let current_target = resolution_summary(&current_resolution).to_owned();
         let proposed_target = resolution_summary(&proposed_resolution).to_owned();
         let target_changed = current_canonical != proposed_canonical;
@@ -1374,7 +1403,7 @@ async fn build_impacts(
             LimitImpactEffect::HoldAdded
         } else if target_changed {
             LimitImpactEffect::TargetChanged
-        } else if reserve_revoked || wakes_cancelled > 0 || resume_reset {
+        } else if reserve_revoked || wakes_cancelled > 0 || resume_reset || conversation_changed {
             LimitImpactEffect::AuthorizationReset
         } else {
             LimitImpactEffect::Unchanged

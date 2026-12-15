@@ -312,6 +312,16 @@ pub(crate) fn next_conversation_generation(
     }
 }
 
+/// Ротация поколения разговора при смене привязки: даже первое заполнение и
+/// возврат к той же эффективной паре обязаны отличаться от прежнего доказательства.
+pub(crate) fn next_binding_change_generation(
+    _effective_key: &str,
+    stored: Option<(&str, i64)>,
+) -> (i64, bool) {
+    let generation = stored.map_or(0, |(_, generation)| generation);
+    (generation.saturating_add(1), true)
+}
+
 /// Запомнить эффективную идентичность разговора и поднять поколение при реальной
 /// смене модели/цели/привязки. Первое заполнение и подтверждение той же ожидающей
 /// модели поколение не меняют. Вызывающий держит очередь разговора.
@@ -384,6 +394,35 @@ pub fn weekly_reason_key(provider: &str, account: &str) -> String {
     } else {
         format!("weekly:{provider}@{account}")
     }
+}
+
+/// Записать новую эффективную идентичность и всегда поднять поколение разговора:
+/// смена привязки меняет личность ожидания, даже если пара осталась прежней.
+pub(crate) async fn rotate_conversation_generation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    effective_key: &str,
+    now: DateTime<Utc>,
+) -> Result<(i64, bool), sqlx::Error> {
+    let now = micros(now);
+    let generation: i64 = sqlx::query_scalar(
+        "insert into quota_conversation_state
+           (conversation_id, owner_id, hold_generation, effective_key, updated_at)
+         values($1,$2,1,$3,$4)
+         on conflict (conversation_id) do update set
+           hold_generation=quota_conversation_state.hold_generation+1,
+           effective_key=excluded.effective_key,
+           updated_at=excluded.updated_at
+         returning hold_generation",
+    )
+    .bind(conversation_id)
+    .bind(owner_id)
+    .bind(effective_key)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((generation, true))
 }
 
 /// Текущие поколения разговора и его причины ожидания; отсутствие строки равно нулю.
@@ -572,6 +611,36 @@ pub(crate) fn wake_epoch_verdict(
     intent_generation: i64,
     active_hold: bool,
 ) -> WakeEpochCheck {
+    wake_epoch_verdict_with_legacy(
+        epoch,
+        owner_id,
+        conversation_id,
+        job_id,
+        reason_key,
+        conversation_generation,
+        hold_generation,
+        intent_generation,
+        active_hold,
+        false,
+    )
+}
+
+/// То же правило с признаком проверенного старого удержания Pi/Kimi: такое
+/// задание без эпохи принадлежит прежней личности разговора и после её смены
+/// устаревает, но удержание остаётся и получает новый проверяющий таймер.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wake_epoch_verdict_with_legacy(
+    epoch: Option<&WakeEpoch>,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    job_id: Uuid,
+    reason_key: &str,
+    conversation_generation: i64,
+    hold_generation: i64,
+    intent_generation: i64,
+    active_hold: bool,
+    legacy_preserved: bool,
+) -> WakeEpochCheck {
     if let Some(epoch) = epoch {
         if epoch.owner_id != owner_id
             || epoch.conversation_id != conversation_id
@@ -596,6 +665,9 @@ pub(crate) fn wake_epoch_verdict(
         // а также после отзыва или замены намерения продолжить.
         return WakeEpochCheck::Stale;
     }
+    if legacy_preserved && conversation_generation != 0 {
+        return WakeEpochCheck::Stale;
+    }
     if hold_generation == 0 {
         return WakeEpochCheck::NotRecorded;
     }
@@ -612,6 +684,25 @@ pub async fn wake_epoch_matches_current_in_tx(
     conversation_id: Uuid,
     job_id: Uuid,
     reason_key: &str,
+) -> Result<WakeEpochCheck, sqlx::Error> {
+    wake_epoch_matches_current_with_legacy_in_tx(
+        conn,
+        owner_id,
+        conversation_id,
+        job_id,
+        reason_key,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn wake_epoch_matches_current_with_legacy_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    job_id: Uuid,
+    reason_key: &str,
+    legacy_preserved: bool,
 ) -> Result<WakeEpochCheck, sqlx::Error> {
     let intent_generation: i64 =
         sqlx::query_scalar("select resume_intent_generation from conversations where id=$1")
@@ -636,7 +727,7 @@ pub async fn wake_epoch_matches_current_in_tx(
     } else {
         false
     };
-    Ok(wake_epoch_verdict(
+    Ok(wake_epoch_verdict_with_legacy(
         epoch.as_ref(),
         owner_id,
         conversation_id,
@@ -646,6 +737,7 @@ pub async fn wake_epoch_matches_current_in_tx(
         hold_generation,
         intent_generation,
         active_hold,
+        legacy_preserved,
     ))
 }
 

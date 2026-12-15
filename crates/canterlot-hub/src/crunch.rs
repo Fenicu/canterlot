@@ -31,9 +31,10 @@ use crate::{
         DispatchAssignment, EpisodeKind, GrantValidation, ReserveGrantRequest, WakeCheck,
         WakeEpochCheck, WakeRecheckRequest, bump_hold_epoch_in_tx, ensure_active_episode_in_tx,
         grant_reserve_in_tx, record_wake_epoch_in_tx, record_wake_recheck_in_tx,
-        sync_conversation_generation_in_tx, validate_current_episode_in_tx,
-        validate_reserve_grant_in_tx, validate_wake_recheck_in_tx,
-        wake_epoch_matches_current_in_tx, wake_recheck_in_tx,
+        rotate_conversation_generation_in_tx, sync_conversation_generation_in_tx,
+        validate_current_episode_in_tx, validate_reserve_grant_in_tx, validate_wake_recheck_in_tx,
+        wake_epoch_matches_current_in_tx, wake_epoch_matches_current_with_legacy_in_tx,
+        wake_recheck_in_tx,
     },
     scheduler::ClaimedJob,
     session::{Availability, CAPABILITY_PILOT_V1, Registry},
@@ -266,27 +267,21 @@ pub(crate) async fn legacy_native_target_in_tx(
     conversation_id: Uuid,
     delivery: &crate::limits_exemption::ResolvedDelivery,
 ) -> Result<Option<(Uuid, QuotaPair, BindingIdentity)>, sqlx::Error> {
-    if !delivery.legacy_unknown() || !delivery.model.is_empty() || delivery.pending {
-        return Ok(None);
-    }
-    let Some(provider) = canterlot_proto::harness::provider_of(&delivery.harness) else {
+    let Some(pair) = crate::quota_identity::legacy_native_pair_for_delivery(
+        delivery.legacy_unknown(),
+        delivery.pending,
+        &delivery.harness,
+        &delivery.model,
+        &delivery.account,
+    ) else {
         return Ok(None);
     };
-    if crate::quota_identity::is_multi_provider_harness(&delivery.harness)
-        || subscription_registry::by_id(provider).is_none()
-        || !canterlot_proto::limits::valid_account(&delivery.account)
-    {
-        return Ok(None);
-    }
     let Some((owner_id, machine_id)): Option<(Uuid, Uuid)> =
         sqlx::query_as("select owner_id, machine_id from conversations where id=$1")
             .bind(conversation_id)
             .fetch_optional(&mut *conn)
             .await?
     else {
-        return Ok(None);
-    };
-    let Ok(pair) = QuotaPair::new(provider, delivery.account.clone()) else {
         return Ok(None);
     };
     let Ok(key) = crate::quota_identity::BindingKey::new(
@@ -1671,6 +1666,88 @@ fn legacy_pair_matches_delivery(
             == Some(pair.subscription.as_str())
 }
 
+/// Старое удержание Pi, которое на самом деле тратит Kimi: физическая метка
+/// `pi` в удержании не равна подписке пары, но однозначно её обозначает.
+pub(crate) fn legacy_pi_kimi_hold_matches(
+    harness: &str,
+    pair: &QuotaPair,
+    provider: &str,
+    account: &str,
+    window: &str,
+) -> bool {
+    provider == "pi"
+        && account == pair.account
+        && pair.subscription == "kimi"
+        && canterlot_proto::harness::provider_of(harness) == Some("pi")
+        && window_from_wire(window).is_some()
+        && quota_hold_matches_pair(provider, account, pair, harness)
+}
+
+/// Проверенная старая нагрузка таймера Pi/Kimi: провайдер `pi`, та же метка
+/// учётной записи, окно и ключ удержания совпадают с реально сохранённой парой
+/// Kimi. Несовпадающие и чужие таймеры сюда не попадают и не сохраняются.
+pub(crate) fn legacy_pi_kimi_wake_proven(
+    delivery: &crate::limits_exemption::ResolvedDelivery,
+    holds: &[HoldReason],
+    payload: &Value,
+) -> bool {
+    let Some(pair) = delivery.pair() else {
+        return false;
+    };
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let account = payload
+        .get("account")
+        .and_then(Value::as_str)
+        .unwrap_or(canterlot_proto::limits::OWNER_ACCOUNT);
+    let window = payload
+        .get("window")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !legacy_pi_kimi_hold_matches(&delivery.harness, pair, provider, account, window) {
+        return false;
+    }
+    let reason_key = wake_reason_key_from_payload(payload);
+    if reason_key != quota_key(provider, account, window) {
+        return false;
+    }
+    holds.iter().any(|hold| {
+        matches!(
+            hold,
+            HoldReason::QuotaExhausted {
+                provider: p,
+                account: a,
+                window: w,
+                unmetered: false,
+                ..
+            } if p.as_str() == provider
+                && a.as_str() == account
+                && w.as_str() == window
+                && crate::quota_store::hold_matches_reason_key(hold, &reason_key)
+                && quota_hold_matches_pair(p.as_str(), a.as_str(), pair, &delivery.harness)
+        )
+    })
+}
+
+async fn legacy_pi_kimi_wake_proven_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    holds: &[HoldReason],
+    payload: &Value,
+) -> Result<bool, sqlx::Error> {
+    if payload.get("provider").and_then(Value::as_str) != Some("pi") {
+        return Ok(false);
+    }
+    let Some(delivery) =
+        crate::limits_exemption::next_resolved_in_tx(&mut *conn, conversation_id).await?
+    else {
+        return Ok(false);
+    };
+    Ok(legacy_pi_kimi_wake_proven(&delivery, holds, payload))
+}
+
 /// Смена метки в отчёте конкретной машины: чужие машины с той же парой не трогаются.
 #[derive(Clone, Debug)]
 struct RelabelChange {
@@ -1700,6 +1777,41 @@ fn reservation_origin(origin: crate::quota_identity::ResolutionOrigin) -> String
             format!("manual:{revision}")
         }
     }
+}
+
+/// Группа ключа привязки для доставки: обычная модель или настоящий старый
+/// однопровайдерный ход без модели (только его нативная группа).
+pub(crate) fn delivery_binding_group(
+    delivery: &crate::limits_exemption::ResolvedDelivery,
+) -> Option<crate::quota_identity::ProviderGroup> {
+    match crate::quota_identity::binding_group_for_model(&delivery.harness, &delivery.model) {
+        Ok(group) => Some(group),
+        Err(crate::quota_identity::LegacyReason::MissingModel) => {
+            crate::quota_identity::legacy_native_group_for_delivery(
+                delivery.legacy_unknown(),
+                delivery.pending,
+                &delivery.harness,
+                &delivery.model,
+                &delivery.account,
+            )
+        }
+        Err(_) => None,
+    }
+}
+
+/// Эффективная пара доставки, включая настоящий старый нативный ход без модели.
+pub(crate) fn delivery_effective_pair(
+    delivery: &crate::limits_exemption::ResolvedDelivery,
+) -> Option<QuotaPair> {
+    delivery.pair().cloned().or_else(|| {
+        crate::quota_identity::legacy_native_pair_for_delivery(
+            delivery.legacy_unknown(),
+            delivery.pending,
+            &delivery.harness,
+            &delivery.model,
+            &delivery.account,
+        )
+    })
 }
 
 /// Устойчивая эффективная идентичность разговора: модель, цель, привязка и её
@@ -1810,6 +1922,8 @@ async fn reconcile_queue_with_snapshot_in_tx(
     let harness = delivery.harness.as_str();
     let harness_provider = canterlot_proto::harness::provider_of(harness);
     let pair = delivery.pair();
+    let effective_group = delivery_binding_group(delivery);
+    let effective_pair = delivery_effective_pair(delivery);
     let conflict = delivery.conflict();
     let relabelled_old = |account: &str| {
         relabelled.iter().any(|change| {
@@ -1821,9 +1935,26 @@ async fn reconcile_queue_with_snapshot_in_tx(
                 && change.new_account != account
         })
     };
-    let (_conversation_generation, conversation_changed) =
-        sync_delivery_generation_in_tx(&mut *conn, owner_id, conversation_id, delivery, now)
-            .await?;
+    let effective_key = delivery_signature(delivery);
+    let (_conversation_generation, conversation_changed) = if force_clear {
+        rotate_conversation_generation_in_tx(
+            &mut *conn,
+            owner_id,
+            conversation_id,
+            &effective_key,
+            now,
+        )
+        .await?
+    } else {
+        sync_conversation_generation_in_tx(
+            &mut *conn,
+            owner_id,
+            conversation_id,
+            &effective_key,
+            now,
+        )
+        .await?
+    };
     let mut changed = conversation_changed;
     let mut effective_changed = force_clear || conversation_changed;
     let holds_before = queue.hold_reasons.0.len();
@@ -1927,12 +2058,15 @@ async fn reconcile_queue_with_snapshot_in_tx(
             .unwrap_or(false);
         let relabel_reason = relabelled_old(account);
         let reason_key = wake_reason_key_from_payload(&payload);
-        let epoch_check = wake_epoch_matches_current_in_tx(
+        let legacy_preserved =
+            legacy_pi_kimi_wake_proven(delivery, &queue.hold_reasons.0, &payload);
+        let epoch_check = wake_epoch_matches_current_with_legacy_in_tx(
             &mut *conn,
             owner_id,
             conversation_id,
             job_id,
             &reason_key,
+            legacy_preserved,
         )
         .await?;
         let mut cancel: Option<&str> = None;
@@ -2058,6 +2192,37 @@ async fn reconcile_queue_with_snapshot_in_tx(
             }
         }
     }
+    // Смена привязки меняет и личность собственной причины ожидания: старые
+    // подтверждения и эпохи этой пары больше не действуют, соседние удержания
+    // и их таймеры не трогаются.
+    if force_clear
+        && !conflict
+        && let Some(pair) = effective_pair.as_ref()
+    {
+        let mut reason_keys = BTreeSet::new();
+        for hold in &queue.hold_reasons.0 {
+            match hold {
+                HoldReason::QuotaExhausted {
+                    provider,
+                    account,
+                    window,
+                    unmetered: false,
+                    ..
+                } if quota_hold_matches_pair(provider, account, pair, harness) => {
+                    reason_keys.insert(quota_key(provider, account, window));
+                }
+                HoldReason::WeeklyReserve {
+                    provider, account, ..
+                } if weekly_hold_matches_pair(provider, account, pair) => {
+                    reason_keys.insert(weekly_key(provider, account));
+                }
+                _ => {}
+            }
+        }
+        for reason_key in reason_keys {
+            bump_hold_epoch_in_tx(&mut *conn, owner_id, conversation_id, &reason_key, now).await?;
+        }
+    }
     // Сохранившееся подходящее удержание квоты должно иметь действующий таймер:
     // смена модели внутри той же пары или обновление поколения ключа не снимают
     // само удержание, но старое задание с прежней эпохой уже не имеет права его
@@ -2096,14 +2261,24 @@ async fn reconcile_queue_with_snapshot_in_tx(
             .bind(&reason_key)
             .fetch_all(&mut *conn)
             .await?;
+            let legacy_preserved = pair.is_some_and(|pair| {
+                legacy_pi_kimi_hold_matches(
+                    harness,
+                    pair,
+                    provider.as_str(),
+                    account.as_str(),
+                    window_text.as_str(),
+                )
+            });
             let mut current_timer = false;
             for job_id in pending_ids {
-                let check = wake_epoch_matches_current_in_tx(
+                let check = wake_epoch_matches_current_with_legacy_in_tx(
                     &mut *conn,
                     owner_id,
                     conversation_id,
                     job_id,
                     &reason_key,
+                    legacy_preserved,
                 )
                 .await?;
                 if matches!(check, WakeEpochCheck::Current | WakeEpochCheck::NotRecorded) {
@@ -2129,13 +2304,17 @@ async fn reconcile_queue_with_snapshot_in_tx(
                 .as_ref()
                 .and_then(|(_, payload)| payload.get("resets_at").cloned())
                 .unwrap_or(Value::Null);
+            let old_has_account = old
+                .as_ref()
+                .and_then(|(_, payload)| payload.get("account"))
+                .is_some_and(Value::is_string);
             let mut payload = json!({
                 "provider": provider.clone(),
                 "window": window_text.clone(),
                 "hold_key": reason_key.clone(),
                 "resets_at": resets_at,
             });
-            if account != canterlot_proto::limits::OWNER_ACCOUNT {
+            if account != canterlot_proto::limits::OWNER_ACCOUNT || old_has_account {
                 payload["account"] = json!(account.clone());
             }
             if unmetered {
@@ -2212,24 +2391,55 @@ async fn reconcile_queue_with_snapshot_in_tx(
     // тратить резерв после смены модели/аккаунта. Старый голый срок без истории
     // grants не переносится на другую пару.
     if force_clear || conversation_changed || conflict || !delivery.legacy_unknown() {
-        let active_pairs: Vec<(String, String)> = sqlx::query_as(
-            "select distinct subscription, account from quota_reserve_grants
-              where owner_id=$1 and conversation_id=$2 and revoked_at is null
-              order by subscription, account",
-        )
-        .bind(owner_id)
-        .bind(conversation_id)
-        .fetch_all(&mut *conn)
-        .await?;
+        let active_grants: Vec<(Uuid, String, String, Uuid, String, String, String)> =
+            sqlx::query_as(
+                "select id, subscription, account, binding_machine_id, binding_harness,
+                        binding_group_kind, binding_provider_group
+                   from quota_reserve_grants
+                  where owner_id=$1 and conversation_id=$2 and revoked_at is null
+                  order by id",
+            )
+            .bind(owner_id)
+            .bind(conversation_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        let changed_binding_key = if force_clear {
+            effective_group.as_ref().and_then(|group| {
+                crate::quota_identity::BindingKey::new(machine_id, harness, group.clone()).ok()
+            })
+        } else {
+            None
+        };
         let expected_binding = delivery.binding();
-        for (subscription, account) in active_pairs {
-            let Ok(grant_pair) = QuotaPair::new(subscription.clone(), account.clone()) else {
+        for (
+            grant_id,
+            subscription,
+            account,
+            grant_machine,
+            grant_harness,
+            group_kind,
+            group_value,
+        ) in active_grants
+        {
+            let Ok(grant_pair) = QuotaPair::new(subscription, account) else {
                 continue;
             };
-            let keep = if force_clear || conversation_changed || conflict || delivery.exempt() {
+            let grant_key = crate::quota_identity::ProviderGroup::parse(&group_kind, &group_value)
+                .and_then(|group| {
+                    crate::quota_identity::BindingKey::new(grant_machine, &grant_harness, group)
+                        .ok()
+                });
+            let keep = if conflict {
+                false
+            } else if force_clear {
+                match changed_binding_key.as_ref() {
+                    Some(key) => grant_key.as_ref() != Some(key),
+                    None => false,
+                }
+            } else if conversation_changed || delivery.exempt() {
                 false
             } else {
-                match (pair, expected_binding) {
+                match (effective_pair.as_ref(), expected_binding) {
                     (Some(pair), Some(binding)) if pair == &grant_pair => {
                         matches!(
                             validate_reserve_grant_in_tx(
@@ -2251,14 +2461,11 @@ async fn reconcile_queue_with_snapshot_in_tx(
                 sqlx::query(
                     "update quota_reserve_grants
                         set revoked_at=$3, revoked_reason='binding'
-                      where owner_id=$1 and conversation_id=$2 and revoked_at is null
-                        and subscription=$4 and account=$5",
+                      where id=$1 and owner_id=$2 and revoked_at is null",
                 )
+                .bind(grant_id)
                 .bind(owner_id)
-                .bind(conversation_id)
                 .bind(now)
-                .bind(&subscription)
-                .bind(&account)
                 .execute(&mut *conn)
                 .await?;
                 changed = true;
@@ -2282,7 +2489,7 @@ async fn reconcile_queue_with_snapshot_in_tx(
     }
     // Действующий недельный резерв эффективной пары возвращается в очередь, даже
     // если прежняя пара удержания не имела. Kimi недели не получает.
-    if !conflict && let Some(pair) = pair {
+    if !conflict && let Some(pair) = effective_pair.as_ref() {
         let weekly = subscription_registry::by_id(&pair.subscription)
             .is_some_and(|subscription| subscription.windows.contains(&Window::Weekly));
         if weekly {
@@ -2592,16 +2799,17 @@ async fn reconcile_scoped_with_in_tx(
         let stored_changed = states
             .get(id)
             .is_some_and(|stored| !stored.is_empty() && stored != &signature);
-        let group = crate::quota_identity::binding_group_for_model(harness, &delivery.model);
+        let group = delivery_binding_group(delivery);
+        let effective_pair = delivery_effective_pair(delivery);
         let scope_match = scope_keys.iter().any(|key| {
             key.machine_id == *conv_machine
                 && key.harness == *harness
-                && group.as_ref().ok() == Some(&key.group)
+                && group.as_ref() == Some(&key.group)
         });
         let key_match = changed_key.is_some_and(|key| {
             key.machine_id == *conv_machine
                 && key.harness == *harness
-                && group.as_ref().ok() == Some(&key.group)
+                && group.as_ref() == Some(&key.group)
         });
         let relabel_match = relabelled.iter().any(|change| {
             change
@@ -2611,10 +2819,10 @@ async fn reconcile_scoped_with_in_tx(
                 && (change.old_account == delivery.account
                     || change.new_account == delivery.account)
         });
-        let pair_match = delivery
-            .pair()
+        let pair_match = effective_pair
+            .as_ref()
             .is_some_and(|pair| affected_set.contains(pair));
-        let override_match = group.as_ref().ok().is_some_and(|group| {
+        let override_match = group.as_ref().is_some_and(|group| {
             crate::quota_identity::BindingKey::new(*conv_machine, harness, group.clone())
                 .ok()
                 .and_then(|key| snapshot.overrides.get(&key))
@@ -2656,7 +2864,7 @@ async fn reconcile_scoped_with_in_tx(
         if !candidates.contains(id) {
             continue;
         }
-        if let Some(pair) = deliveries[id].pair() {
+        if let Some(pair) = delivery_effective_pair(&deliveries[id]) {
             providers.insert((pair.subscription.clone(), pair.account.clone()));
         } else if let Some(provider) = canterlot_proto::harness::provider_of(harness) {
             providers.insert((provider.to_owned(), deliveries[id].account.clone()));
@@ -2716,10 +2924,7 @@ async fn reconcile_scoped_with_in_tx(
         let force_clear = changed_key.is_some_and(|key| {
             key.machine_id == conv_machine
                 && key.harness == harness
-                && crate::quota_identity::binding_group_for_model(&harness, &delivery.model)
-                    .ok()
-                    .as_ref()
-                    == Some(&key.group)
+                && delivery_binding_group(&delivery).as_ref() == Some(&key.group)
         });
         let changed = reconcile_queue_with_snapshot_in_tx(
             &mut *conn,
@@ -2788,12 +2993,12 @@ pub(crate) async fn binding_reconcile_scope_in_tx(
             &current,
             pending.as_ref(),
         );
-        let group = crate::quota_identity::binding_group_for_model(&harness, &delivery.model);
-        if group.as_ref().ok() != Some(&key.group) {
+        let group = delivery_binding_group(&delivery);
+        if group.as_ref() != Some(&key.group) {
             continue;
         }
         conversation_ids.push(id);
-        if let Some(pair) = delivery.pair() {
+        if let Some(pair) = delivery_effective_pair(&delivery) {
             providers.insert((pair.subscription.clone(), pair.account.clone()));
         } else if let Some(provider) = harness_provider {
             providers.insert((provider.to_owned(), delivery.account.clone()));
@@ -4261,9 +4466,25 @@ async fn cancel_stale_wake_in_tx(
     correlation_id: Uuid,
 ) -> Result<JobOutcome, sqlx::Error> {
     let reason_key = wake_reason_key_from_payload(&job.payload);
-    let epoch_current =
-        wake_epoch_matches_current_in_tx(conn, job.owner_id, id, job.id, &reason_key).await?
-            != WakeEpochCheck::Stale;
+    let has_epoch = crate::quota_store::wake_epoch_in_tx(&mut *conn, job.id)
+        .await?
+        .is_some();
+    let legacy_preserved = if has_epoch {
+        false
+    } else {
+        legacy_pi_kimi_wake_proven_in_tx(&mut *conn, id, &queue.hold_reasons.0, &job.payload)
+            .await?
+    };
+    let epoch_current = wake_epoch_matches_current_with_legacy_in_tx(
+        conn,
+        job.owner_id,
+        id,
+        job.id,
+        &reason_key,
+        legacy_preserved,
+    )
+    .await?
+        != WakeEpochCheck::Stale;
     if epoch_current {
         let before = queue.hold_reasons.0.len();
         remove_hold_for_wake_payload(&mut queue.hold_reasons.0, &job.payload);
@@ -4329,7 +4550,24 @@ pub async fn handle_wake_in_tx(
             None => return Ok(JobOutcome::Cancelled("conversation_not_found")),
         };
     let reason_key = wake_reason_key_from_payload(&job.payload);
-    if wake_epoch_matches_current_in_tx(&mut *conn, job.owner_id, id, job.id, &reason_key).await?
+    let has_epoch = crate::quota_store::wake_epoch_in_tx(&mut *conn, job.id)
+        .await?
+        .is_some();
+    let legacy_preserved = if has_epoch {
+        false
+    } else {
+        legacy_pi_kimi_wake_proven_in_tx(&mut *conn, id, &queue.hold_reasons.0, &job.payload)
+            .await?
+    };
+    if wake_epoch_matches_current_with_legacy_in_tx(
+        &mut *conn,
+        job.owner_id,
+        id,
+        job.id,
+        &reason_key,
+        legacy_preserved,
+    )
+    .await?
         == WakeEpochCheck::Stale
     {
         // Устаревшее задание не трогает более новое удержание и намерение разговора.

@@ -147,6 +147,35 @@ pub fn legacy_native_pair(harness: &str, provider: &str, account: &str) -> Optio
     QuotaPair::new(provider, account).ok()
 }
 
+/// Настоящая цель старого нативного хода: только неожидаемый ход без модели на
+/// однопровайдерном харнессе с известной подпиской. Многопровайдерные и чужие
+/// модели сюда не попадают и не доказывают ни расход подписки, ни освобождение.
+pub fn legacy_native_pair_for_delivery(
+    legacy_unknown: bool,
+    pending: bool,
+    harness: &str,
+    model: &str,
+    account: &str,
+) -> Option<QuotaPair> {
+    if !legacy_unknown || pending || !model.is_empty() {
+        return None;
+    }
+    let provider = canterlot_proto::harness::provider_of(harness)?;
+    legacy_native_pair(harness, provider, account)
+}
+
+/// Группа привязки для настоящего старого нативного хода без модели.
+pub fn legacy_native_group_for_delivery(
+    legacy_unknown: bool,
+    pending: bool,
+    harness: &str,
+    model: &str,
+    account: &str,
+) -> Option<ProviderGroup> {
+    legacy_native_pair_for_delivery(legacy_unknown, pending, harness, model, account)?;
+    Some(ProviderGroup::Native)
+}
+
 /// Фактический префикс модели до первого `/`: обе части должны быть непустыми.
 pub fn split_model_prefix(model: &str) -> Option<(&str, &str)> {
     let (prefix, rest) = model.split_once('/')?;
