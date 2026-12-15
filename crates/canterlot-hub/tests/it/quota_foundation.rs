@@ -4873,6 +4873,136 @@ async fn filtered_pi_prefix_aba_rejects_late_stamped_fact(pool: PgPool) -> TestR
     .fetch_one(&pool)
     .await?;
     assert_eq!(fresh_wake, ("codex".into(), "work".into()));
+
+    // Подтверждённая модель и неизменяемое назначение без строки поколения:
+    // смена метки всё равно поднимает ключ, а старая печать отклоняется.
+    let seed_no_gen = testkit::seed(&pool).await;
+    let owner_no_gen = seed_no_gen.owner_id;
+    let machine_no_gen = seed_no_gen.machine_id;
+    report(
+        &pool,
+        owner_no_gen,
+        machine_no_gen,
+        vec![harness("pi", "pi", "work", &[kimi_model])],
+    )
+    .await;
+    let no_gen_key = BindingKey::new(
+        machine_no_gen,
+        "pi",
+        ProviderGroup::Prefix("openai-codex".into()),
+    )?;
+    assert_eq!(
+        binding_generation(&pool, owner_no_gen, &no_gen_key).await?,
+        0,
+        "unlisted prefix starts without a generation row"
+    );
+    let (no_gen_conv, no_gen_exec) =
+        live_conversation(&pool, owner_no_gen, machine_no_gen, "pi", codex_model).await;
+    let _no_gen_input = submit_for(&pool, owner_no_gen, no_gen_conv).await;
+    let outcome = dispatch_next(&pool, no_gen_conv, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: no_gen_command,
+        attempt: 1,
+        ..
+    } = outcome
+    else {
+        panic!("expected dispatch without listed prefix, got {outcome:?}");
+    };
+    let no_gen_claim = outbox::claim_for_send(&pool, &command_row(&pool, no_gen_command).await)
+        .await?
+        .expect("confirmed unlisted model is claimable without catalog entry");
+    assert!(no_gen_claim.newly_claimed);
+    let no_gen_assignment: i64 = sqlx::query_scalar(
+        "select binding_generation from quota_dispatch_assignments
+          where command_id=$1 and dispatch_attempt=1",
+    )
+    .bind(no_gen_command)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(no_gen_assignment, 0);
+    report(
+        &pool,
+        owner_no_gen,
+        machine_no_gen,
+        vec![harness("pi", "pi", "other", &[kimi_model])],
+    )
+    .await;
+    let no_gen_other = binding_generation(&pool, owner_no_gen, &no_gen_key).await?;
+    assert!(
+        no_gen_other > 0,
+        "confirmed conversation and durable assignment must bump extant key"
+    );
+    report(
+        &pool,
+        owner_no_gen,
+        machine_no_gen,
+        vec![harness("pi", "pi", "work", &[kimi_model])],
+    )
+    .await;
+    let no_gen_returned = binding_generation(&pool, owner_no_gen, &no_gen_key).await?;
+    assert!(no_gen_returned > no_gen_other);
+    let no_gen_batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: no_gen_exec.execution_id.to_string(),
+                        generation: no_gen_exec.generation as u64,
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::LimitReached(LimitReached {
+                        execution_id: no_gen_exec.execution_id.to_string(),
+                        provider: "pi".into(),
+                        window: LimitWindow::FiveHour as i32,
+                        resets_at_ms: reset.timestamp_millis() as u64,
+                        input_command_id: no_gen_command.to_string(),
+                        account: "work".into(),
+                        model: String::new(),
+                    })),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        Ingest::new(pool.clone())
+            .apply_batch(
+                machine_no_gen,
+                &seed_no_gen.credential_digest(),
+                JournalKind::Sj,
+                &no_gen_batch,
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let no_gen_episodes: i64 =
+        sqlx::query_scalar("select count(*) from quota_episodes where owner_id=$1")
+            .bind(owner_no_gen)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        no_gen_episodes, 0,
+        "late fact from pre-ABA assignment must stay stale"
+    );
+    let no_gen_holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(no_gen_conv)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        !no_gen_holds.0.iter().any(|hold| matches!(
+            hold,
+            HoldReason::QuotaExhausted { .. } | HoldReason::WeeklyReserve { .. }
+        )),
+        "stale late fact must not add quota holds: {:?}",
+        no_gen_holds.0
+    );
     Ok(())
 }
 
