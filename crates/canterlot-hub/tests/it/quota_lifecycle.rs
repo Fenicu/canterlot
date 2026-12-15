@@ -6116,8 +6116,8 @@ async fn pi_unknown_reset_hold_blocks_reserve_until_verified_release(pool: PgPoo
     .await;
     tx.rollback().await?;
     assert!(
-        matches!(refused, Err(CrunchError::InvalidState)),
-        "an unverified text-only hold must not be spent through"
+        matches!(refused, Ok(SpendOutcome::NotHeld)),
+        "an unverified text-only hold must not be spent through: {refused:?}"
     );
     let grants: i64 = sqlx::query_scalar(
         "select count(*) from quota_reserve_grants where conversation_id=$1 and revoked_at is null",
