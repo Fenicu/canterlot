@@ -940,9 +940,9 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('claude','owner',960,$1,$2,true,$1,clock_timestamp())
+         values('claude','owner',500,$1,$2,true,$1,clock_timestamp())
          on conflict(provider,account) do update set
-           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_used_permille=500,weekly_resets_at=$1,weekly_observed_at=$2,
            weekly_reserve_active=true,weekly_reserve_resets_at=$1,
            updated_at=clock_timestamp()",
     )

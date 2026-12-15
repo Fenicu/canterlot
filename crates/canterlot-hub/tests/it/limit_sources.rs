@@ -524,7 +524,9 @@ async fn orphaned_rule_is_visible_with_reset_and_preview_reports_waiting_impacts
     .execute(&pool)
     .await
     .unwrap();
-    let reset = Utc::now() + TimeDelta::days(2);
+    let reset =
+        DateTime::from_timestamp_millis((Utc::now() + TimeDelta::days(2)).timestamp_millis())
+            .unwrap();
     sqlx::query("update queue_state set hold_reasons=$2 where conversation_id=$1")
         .bind(conversation)
         .bind(json!([{
