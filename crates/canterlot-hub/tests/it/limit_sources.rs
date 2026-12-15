@@ -1198,6 +1198,16 @@ async fn preview_projects_active_reserve_and_reports_reattached_timer() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query(
+        "insert into quota_hold_epochs(owner_id,conversation_id,reason_key,generation,updated_at)
+         values($1,$2,'quota:codex@work:five_hour',1,$3)",
+    )
+    .bind(f.seed.owner_id)
+    .bind(conv)
+    .bind(anchor)
+    .execute(&pool)
+    .await
+    .unwrap();
     let old_wake = Uuid::now_v7();
     sqlx::query(
         "insert into scheduled_jobs

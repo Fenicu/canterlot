@@ -1400,25 +1400,28 @@ async fn prepare_binding(
     snapshot: &QuotaSnapshot,
     key_view: &LimitSourceKeyView,
     action: &LimitSourceAction,
+    validate: bool,
 ) -> Result<PreparedBinding, LimitSourcesError> {
     let key = key_view.to_key()?;
     let target = action.target()?;
-    match action {
-        LimitSourceAction::Auto => {
-            if !owned_machine_check(conn, owner_id, key.machine_id).await? {
-                return Err(LimitSourcesError::InvalidBinding(
-                    BindingValidationError::ForeignMachine,
-                ));
+    if validate {
+        match action {
+            LimitSourceAction::Auto => {
+                if !owned_machine_check(conn, owner_id, key.machine_id).await? {
+                    return Err(LimitSourcesError::InvalidBinding(
+                        BindingValidationError::ForeignMachine,
+                    ));
+                }
+                if !snapshot.overrides.contains_key(&key) {
+                    return Err(LimitSourcesError::NoManualRule);
+                }
             }
-            if !snapshot.overrides.contains_key(&key) {
-                return Err(LimitSourcesError::NoManualRule);
-            }
-        }
-        LimitSourceAction::Pair { .. } | LimitSourceAction::Outside => {
-            validate_key(snapshot, &key).map_err(LimitSourcesError::InvalidBinding)?;
-            if let Some(target) = &target {
-                validate_target(snapshot, &key, target)
-                    .map_err(LimitSourcesError::InvalidBinding)?;
+            LimitSourceAction::Pair { .. } | LimitSourceAction::Outside => {
+                validate_key(snapshot, &key).map_err(LimitSourcesError::InvalidBinding)?;
+                if let Some(target) = &target {
+                    validate_target(snapshot, &key, target)
+                        .map_err(LimitSourcesError::InvalidBinding)?;
+                }
             }
         }
     }
@@ -1465,12 +1468,24 @@ async fn preview_with_snapshot(
     key_view: &LimitSourceKeyView,
     action: &LimitSourceAction,
 ) -> Result<LimitSourcesPreviewView, LimitSourcesError> {
+    preview_with_snapshot_mode(conn, owner_id, snapshot, revision, key_view, action, true).await
+}
+
+async fn preview_with_snapshot_mode(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    snapshot: &QuotaSnapshot,
+    revision: i64,
+    key_view: &LimitSourceKeyView,
+    action: &LimitSourceAction,
+    validate: bool,
+) -> Result<LimitSourcesPreviewView, LimitSourcesError> {
     if revision != snapshot.binding_revision {
         return Err(LimitSourcesError::Conflict {
             current_revision: snapshot.binding_revision,
         });
     }
-    let prepared = prepare_binding(conn, owner_id, snapshot, key_view, action).await?;
+    let prepared = prepare_binding(conn, owner_id, snapshot, key_view, action, validate).await?;
     let key = &prepared.key;
     let current = key_state(snapshot, owner_id, key);
     let mut proposed = key_state(&prepared.proposed_snapshot, owner_id, key);
@@ -1900,24 +1915,32 @@ pub async fn apply_in_tx(
             current_revision: snapshot.binding_revision,
         });
     }
-    let prepared =
-        prepare_binding(&mut *conn, owner_id, &snapshot, &body.key, &body.action).await?;
+    let initial = preview_with_snapshot_mode(
+        &mut *conn,
+        owner_id,
+        &snapshot,
+        body.revision,
+        &body.key,
+        &body.action,
+        false,
+    )
+    .await?;
+    if initial.preview_id != body.preview_id {
+        return Err(LimitSourcesError::Conflict {
+            current_revision: snapshot.binding_revision,
+        });
+    }
+    let prepared = prepare_binding(
+        &mut *conn,
+        owner_id,
+        &snapshot,
+        &body.key,
+        &body.action,
+        true,
+    )
+    .await?;
     let key = prepared.key.clone();
     if prepared.no_op {
-        let preview = preview_with_snapshot(
-            &mut *conn,
-            owner_id,
-            &snapshot,
-            body.revision,
-            &body.key,
-            &body.action,
-        )
-        .await?;
-        if preview.preview_id != body.preview_id {
-            return Err(LimitSourcesError::Conflict {
-                current_revision: snapshot.binding_revision,
-            });
-        }
         let view = view_in_tx(&mut *conn, owner_id).await?;
         return Ok((view, Vec::new()));
     }
