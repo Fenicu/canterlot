@@ -4263,33 +4263,46 @@ async fn resume_at_reset_in_tx(
         let Some(delivery) = deliveries.get(&id) else {
             return Err(CrunchError::NotFound);
         };
-        if delivery.pair() != Some(&pair) {
-            return Err(CrunchError::InvalidState);
+        match &delivery.identity {
+            crate::quota_identity::QuotaIdentity::Subscription {
+                pair: resolved_pair,
+                ..
+            } => {
+                if resolved_pair != &pair {
+                    return Err(CrunchError::InvalidState);
+                }
+                let Some(binding) = delivery.binding().cloned() else {
+                    return Err(CrunchError::InvalidState);
+                };
+                let episode = ensure_active_episode_in_tx(
+                    &mut *conn,
+                    owner_id,
+                    &pair,
+                    EpisodeKind::Quota,
+                    window,
+                    resets_at,
+                    now,
+                )
+                .await
+                .map_err(|error| match error {
+                    crate::quota_store::QuotaStoreError::Db(error) => CrunchError::Db(error),
+                    _ => CrunchError::InvalidState,
+                })?;
+                Some(QuotaEpisodeBinding {
+                    pair,
+                    binding,
+                    episode_id: episode.id,
+                    episode_kind: EpisodeKind::Quota,
+                    window,
+                })
+            }
+            crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => None,
+            crate::quota_identity::QuotaIdentity::Outside { .. } if unmetered => None,
+            crate::quota_identity::QuotaIdentity::Outside { .. }
+            | crate::quota_identity::QuotaIdentity::Conflict { .. } => {
+                return Err(CrunchError::InvalidState);
+            }
         }
-        let Some(binding) = delivery.binding().cloned() else {
-            return Err(CrunchError::InvalidState);
-        };
-        let episode = ensure_active_episode_in_tx(
-            &mut *conn,
-            owner_id,
-            &pair,
-            EpisodeKind::Quota,
-            window,
-            resets_at,
-            now,
-        )
-        .await
-        .map_err(|error| match error {
-            crate::quota_store::QuotaStoreError::Db(error) => CrunchError::Db(error),
-            _ => CrunchError::InvalidState,
-        })?;
-        Some(QuotaEpisodeBinding {
-            pair,
-            binding,
-            episode_id: episode.id,
-            episode_kind: EpisodeKind::Quota,
-            window,
-        })
     } else {
         None
     };
