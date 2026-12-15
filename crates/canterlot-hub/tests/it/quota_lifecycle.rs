@@ -45,11 +45,12 @@ fn start() -> DateTime<Utc> {
 }
 
 async fn persisted_time(pool: &PgPool, conversation: Uuid) -> DateTime<Utc> {
-    sqlx::query_scalar("select created_at from conversations where id=$1")
+    let at: DateTime<Utc> = sqlx::query_scalar("select created_at from conversations where id=$1")
         .bind(conversation)
         .fetch_one(pool)
         .await
-        .unwrap()
+        .unwrap();
+    DateTime::from_timestamp_millis(at.timestamp_millis()).unwrap()
 }
 
 fn harness(name: &str, provider: &str, account: &str, models: &[&str]) -> HarnessInfo {
