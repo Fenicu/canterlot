@@ -6745,14 +6745,19 @@ async fn fable_hold_is_removed_on_same_account_model_switch_to_opus(pool: PgPool
         "owner",
         "weekly_fable"
     ));
-    executions::set_state(
-        &pool,
-        execution_id,
+    for state in [
+        canterlot_hub::model::ExecutionState::Stopping,
         canterlot_hub::model::ExecutionState::Stopped,
-        Some("user_stop"),
-        Uuid::now_v7(),
-    )
-    .await?;
+    ] {
+        executions::set_state(
+            &pool,
+            execution_id,
+            state,
+            Some("user_stop"),
+            Uuid::now_v7(),
+        )
+        .await?;
+    }
     receipts::apply_input_receipt(&pool, command_id, 1, InputReceipt::Accepted, Uuid::now_v7())
         .await?;
     start_live(&pool, seed.owner_id, seed.conversation_id).await;
