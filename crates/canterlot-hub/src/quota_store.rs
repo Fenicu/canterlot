@@ -498,6 +498,31 @@ pub async fn record_wake_epoch_in_tx(
     Ok(epoch)
 }
 
+fn hold_matches_reason_key(hold: &crate::model::HoldReason, reason_key: &str) -> bool {
+    match hold {
+        crate::model::HoldReason::QuotaExhausted {
+            provider,
+            account,
+            window,
+            ..
+        } => {
+            let key = if account == canterlot_proto::limits::OWNER_ACCOUNT {
+                format!("quota:{provider}:{window}")
+            } else {
+                format!("quota:{provider}@{account}:{window}")
+            };
+            key == reason_key
+        }
+        crate::model::HoldReason::WeeklyReserve {
+            provider, account, ..
+        } => {
+            let key = weekly_reason_key(provider, account);
+            key == reason_key
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeEpochCheck {
     Current,
@@ -516,10 +541,27 @@ pub async fn wake_epoch_matches_current_in_tx(
         let (conversation_generation, hold_generation) =
             current_hold_generation_in_tx(&mut *conn, owner_id, conversation_id, reason_key)
                 .await?;
-        return Ok(if conversation_generation == 0 && hold_generation == 0 {
-            WakeEpochCheck::NotRecorded
-        } else {
+        if conversation_generation != 0 {
+            return Ok(WakeEpochCheck::Stale);
+        }
+        if hold_generation == 0 {
+            return Ok(WakeEpochCheck::NotRecorded);
+        }
+        let active_hold: Option<sqlx::types::Json<Vec<crate::model::HoldReason>>> =
+            sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+                .bind(conversation_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let has_hold = active_hold.is_some_and(|holds| {
+            holds
+                .0
+                .iter()
+                .any(|hold| hold_matches_reason_key(hold, reason_key))
+        });
+        return Ok(if has_hold {
             WakeEpochCheck::Stale
+        } else {
+            WakeEpochCheck::NotRecorded
         });
     };
     if epoch.owner_id != owner_id
