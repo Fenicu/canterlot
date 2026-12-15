@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -911,6 +911,8 @@ struct ConversationWaitRow {
     hold_reasons: sqlx::types::Json<Vec<HoldReason>>,
     pause_reasons: sqlx::types::Json<Vec<PauseReason>>,
     reserve_override_until: Option<chrono::DateTime<Utc>>,
+    resume_pending: bool,
+    resume_intent_generation: i64,
 }
 
 fn resolve_row_delivery(
@@ -1060,7 +1062,8 @@ async fn build_impacts(
 ) -> Result<(Vec<LimitWaitingImpactView>, Vec<serde_json::Value>), sqlx::Error> {
     let rows: Vec<ConversationWaitRow> = sqlx::query_as(
         "select c.id,c.title,c.machine_id,c.harness,c.model,c.pending_settings,
-                q.hold_reasons,q.pause_reasons,c.reserve_override_until
+                q.hold_reasons,q.pause_reasons,c.reserve_override_until,
+                c.resume_pending,c.resume_intent_generation
            from conversations c join queue_state q on q.conversation_id=c.id
           where c.owner_id=$1 and c.machine_id=$2 and c.harness=$3
           order by c.id",
@@ -1102,25 +1105,86 @@ async fn build_impacts(
         .fetch_all(&mut *conn)
         .await?
     };
-    let mut wakes_by_conversation: BTreeMap<Uuid, Vec<PendingWake>> = BTreeMap::new();
-    for (job_id, conversation_id, payload) in wake_rows {
-        let reason_key = crunch::wake_reason_key_from_payload(&payload);
-        let epoch = crate::quota_store::wake_epoch_matches_current_in_tx(
-            &mut *conn,
-            owner_id,
-            conversation_id,
-            job_id,
-            &reason_key,
+    let wake_job_ids: Vec<Uuid> = wake_rows.iter().map(|(job_id, _, _)| *job_id).collect();
+    let wake_epochs: BTreeMap<Uuid, crate::quota_store::WakeEpoch> = if wake_job_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        let rows: Vec<(Uuid, Uuid, Uuid, String, i64, i64, i64)> = sqlx::query_as(
+            "select job_id, owner_id, conversation_id, reason_key,
+                    conversation_generation, hold_generation, intent_generation
+               from quota_wake_epochs where owner_id=$1 and job_id=any($2)",
         )
+        .bind(owner_id)
+        .bind(&wake_job_ids)
+        .fetch_all(&mut *conn)
         .await?;
+        rows.into_iter()
+            .map(
+                |(
+                    job_id,
+                    owner_id,
+                    conversation_id,
+                    reason_key,
+                    conversation_generation,
+                    hold_generation,
+                    intent_generation,
+                )| {
+                    (
+                        job_id,
+                        crate::quota_store::WakeEpoch {
+                            job_id,
+                            owner_id,
+                            conversation_id,
+                            reason_key,
+                            conversation_generation,
+                            hold_generation,
+                            intent_generation,
+                        },
+                    )
+                },
+            )
+            .collect()
+    };
+    let mut wakes_by_conversation: BTreeMap<Uuid, Vec<(Uuid, serde_json::Value)>> = BTreeMap::new();
+    for (job_id, conversation_id, payload) in wake_rows {
         wakes_by_conversation
             .entry(conversation_id)
             .or_default()
-            .push(PendingWake {
-                payload,
-                epoch_not_stale: epoch != crate::quota_store::WakeEpochCheck::Stale,
-            });
+            .push((job_id, payload));
     }
+    let conversation_states: BTreeMap<Uuid, (i64, String)> = if ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        sqlx::query_as(
+            "select conversation_id, hold_generation, effective_key
+               from quota_conversation_state
+              where owner_id=$1 and conversation_id=any($2)
+              order by conversation_id",
+        )
+        .bind(owner_id)
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(id, generation, key): (Uuid, i64, String)| (id, (generation, key)))
+        .collect()
+    };
+    let hold_epochs: BTreeMap<(Uuid, String), i64> = if ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        sqlx::query_as(
+            "select conversation_id, reason_key, generation
+               from quota_hold_epochs
+              where owner_id=$1 and conversation_id=any($2)",
+        )
+        .bind(owner_id)
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(id, key, generation): (Uuid, String, i64)| ((id, key), generation))
+        .collect()
+    };
     let grants: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
         "select conversation_id, subscription, account, episode_id
            from quota_reserve_grants
@@ -1182,10 +1246,49 @@ async fn build_impacts(
             .cloned()
             .unwrap_or_default();
         let queued_inputs = queued_ids.len() as i64;
-        let wakes = wakes_by_conversation
+        let raw_wakes = wakes_by_conversation
             .get(&row.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let state = conversation_states
+            .get(&row.id)
+            .map(|(generation, key)| (key.as_str(), *generation));
+        let proposed_signature = crunch::delivery_signature(&proposed_delivery);
+        let (proposed_generation, conversation_changed) = if apply_changes {
+            crate::quota_store::next_conversation_generation(&proposed_signature, state)
+        } else {
+            (state.map(|(_, generation)| generation).unwrap_or(0), false)
+        };
+        let wakes: Vec<PendingWake> = raw_wakes
+            .iter()
+            .map(|(job_id, payload)| {
+                let reason_key = crunch::wake_reason_key_from_payload(payload);
+                let hold_generation = hold_epochs
+                    .get(&(row.id, reason_key.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                let active_hold = row
+                    .hold_reasons
+                    .0
+                    .iter()
+                    .any(|hold| crate::quota_store::hold_matches_reason_key(hold, &reason_key));
+                let verdict = crate::quota_store::wake_epoch_verdict(
+                    wake_epochs.get(job_id),
+                    owner_id,
+                    row.id,
+                    *job_id,
+                    &reason_key,
+                    proposed_generation,
+                    hold_generation,
+                    row.resume_intent_generation,
+                    active_hold,
+                );
+                PendingWake {
+                    payload: payload.clone(),
+                    epoch_not_stale: verdict != crate::quota_store::WakeEpochCheck::Stale,
+                }
+            })
+            .collect();
         let old_wake_count = wakes.len() as i64;
         let has_grant = grant_map.contains_key(&row.id);
         let override_present = row.reserve_override_until.is_some();
@@ -1201,12 +1304,13 @@ async fn build_impacts(
         let proposed_resolution = resolution_view(&proposed_delivery.identity);
         let current_canonical = canonical_target(&current_delivery.identity);
         let proposed_canonical = canonical_target(&proposed_delivery.identity);
+        let mut queue_changed = false;
         let (proposed_holds, proposed_pauses, reattached, wakes_cancelled) = if apply_changes {
             let (proposed_holds, proposed_pauses) = simulate_binding_holds(
                 &proposed_delivery,
                 &row.hold_reasons.0,
                 &row.pause_reasons.0,
-                wakes,
+                &wakes,
                 &reserve_active,
             );
             let reattached = if proposed_delivery.conflict() {
@@ -1217,7 +1321,14 @@ async fn build_impacts(
                     .filter(|hold| matches!(hold, HoldReason::QuotaExhausted { .. }))
                     .count() as i64
             };
-            let wakes_cancelled = old_wake_count.saturating_sub(reattached);
+            let wakes_cancelled = old_wake_count.saturating_sub(reattached).max(0);
+            let content_changed =
+                proposed_holds != row.hold_reasons.0 || proposed_pauses != row.pause_reasons.0;
+            queue_changed = conversation_changed
+                || old_wake_count > 0
+                || content_changed
+                || has_grant
+                || override_present;
             (proposed_holds, proposed_pauses, reattached, wakes_cancelled)
         } else {
             (
@@ -1227,10 +1338,12 @@ async fn build_impacts(
                 0,
             )
         };
+        let resume_reset = apply_changes && row.resume_pending && queue_changed;
         let proposed_has_waiting = !proposed_holds.is_empty()
             || !proposed_pauses.is_empty()
             || queued_inputs > 0
             || reattached > 0
+            || resume_reset
             || (!apply_changes && (has_grant || override_present));
         if !current_has_waiting && !proposed_has_waiting {
             continue;
@@ -1261,7 +1374,7 @@ async fn build_impacts(
             LimitImpactEffect::HoldAdded
         } else if target_changed {
             LimitImpactEffect::TargetChanged
-        } else if reserve_revoked || wakes_cancelled > 0 {
+        } else if reserve_revoked || wakes_cancelled > 0 || resume_reset {
             LimitImpactEffect::AuthorizationReset
         } else {
             LimitImpactEffect::Unchanged
@@ -1291,6 +1404,9 @@ async fn build_impacts(
                 "Разрешение тратить резерв будет отозвано; подтверждение резерва потребуется заново."
                     .to_owned(),
             );
+        }
+        if resume_reset {
+            reason_parts.push("Ожидающее автопродолжение будет снято.".to_owned());
         }
         if apply_changes && old_wake_count > 0 && reattached > 0 {
             reason_parts.push(format!(
@@ -1344,6 +1460,8 @@ async fn build_impacts(
                 },
                 "reserve_revoked": reserve_revoked,
                 "override_present": override_present,
+                "resume_pending": row.resume_pending,
+                "resume_reset": resume_reset,
                 "grants": grant_map.get(&row.id).cloned().unwrap_or_default(),
                 "queued_input_ids": queued_ids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
                 "wakes": {
@@ -1901,6 +2019,46 @@ pub async fn preview(
     Ok(view)
 }
 
+async fn lock_binding_providers_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    providers: &BTreeSet<(String, String)>,
+) -> Result<(), sqlx::Error> {
+    if providers.is_empty() {
+        return Ok(());
+    }
+    loop {
+        let mut savepoint = conn.begin().await?; // db::begin: savepoint
+        let mut locked = BTreeSet::new();
+        for (provider, account) in providers {
+            if crate::limits::lock_provider_existing(&mut savepoint, provider, account).await? {
+                locked.insert((provider.clone(), account.clone()));
+            }
+        }
+        crate::limits::lock_limit_pair_advisories_in_tx(&mut savepoint, owner_id, providers)
+            .await?;
+        let mut stable = true;
+        for (provider, account) in providers {
+            let exists: bool = sqlx::query_scalar(
+                "select exists(select 1 from provider_limits where provider=$1 and account=$2)",
+            )
+            .bind(provider)
+            .bind(account)
+            .fetch_one(&mut *savepoint)
+            .await?;
+            if exists && !locked.contains(&(provider.clone(), account.clone())) {
+                stable = false;
+                break;
+            }
+        }
+        if stable {
+            savepoint.commit().await?;
+            return Ok(());
+        }
+        savepoint.rollback().await?;
+    }
+}
+
 pub async fn apply_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -1944,10 +2102,12 @@ pub async fn apply_in_tx(
         let view = view_in_tx(&mut *conn, owner_id).await?;
         return Ok((view, Vec::new()));
     }
-    // Захват в общем порядке: владелец уже взят, затем пары, очереди и разговоры
-    // затронутого ключа. Строки пар именно создаются/переводятся под замок, чтобы
-    // смена модели, правило резерва или новое наблюдение не вклинились между
-    // проверкой влияния и сверкой под очередью.
+    // Захват в общем порядке: владелец уже взят, затем существующие строки пар и
+    // per-pair advisory (первое наблюдение отсутствующей пары не создаёт строку),
+    // advisory группы привязки для переходов вне подписки, затем очереди и
+    // задания пробуждения кандидатов. Чужие разговоры того же харнесса не
+    // запираются: переход в редактируемую группу сериализуется или получает
+    // временный отказ, а после замков набор кандидатов перепроверяется.
     let scope_before =
         crunch::binding_reconcile_scope_in_tx(&mut *conn, owner_id, &snapshot, &key).await?;
     let scope_after = crunch::binding_reconcile_scope_in_tx(
@@ -1960,35 +2120,44 @@ pub async fn apply_in_tx(
     let mut providers: BTreeSet<(String, String)> =
         scope_before.providers.iter().cloned().collect();
     providers.extend(scope_after.providers.iter().cloned());
-    for (provider, account) in &providers {
-        crate::limits::lock_provider(&mut *conn, provider, account).await?;
-    }
-    let mut conversation_ids: BTreeSet<Uuid> =
-        scope_before.conversation_ids.iter().copied().collect();
-    conversation_ids.extend(scope_after.conversation_ids.iter().copied());
-    let ids: Vec<Uuid> = conversation_ids.iter().copied().collect();
-    if !ids.is_empty() {
-        let _queues = crunch::lock_queues(&mut *conn, &ids).await?;
-    }
-    // Модель/харнесс разговора меняются под очередью, затем под строкой разговора:
-    // держим строки разговоров этой машины и харнесса до проверки влияния.
-    let conversations: Vec<Uuid> = sqlx::query_scalar(
-        "select id from conversations
-          where owner_id=$1 and machine_id=$2 and harness=$3
-          order by id for no key update",
+    lock_binding_providers_in_tx(&mut *conn, owner_id, &providers).await?;
+    crunch::lock_binding_group_advisory_in_tx(
+        &mut *conn,
+        owner_id,
+        key.machine_id,
+        &key.harness,
+        &key.group,
     )
-    .bind(owner_id)
-    .bind(key.machine_id)
-    .bind(&key.harness)
-    .fetch_all(&mut *conn)
     .await?;
-    let all_conversations: BTreeSet<Uuid> = conversations.iter().copied().collect();
-    if !conversation_ids.is_subset(&all_conversations) {
+    let scope_old_now =
+        crunch::binding_reconcile_scope_in_tx(&mut *conn, owner_id, &snapshot, &key).await?;
+    let scope_new_now = crunch::binding_reconcile_scope_in_tx(
+        &mut *conn,
+        owner_id,
+        &prepared.proposed_snapshot,
+        &key,
+    )
+    .await?;
+    let now_providers: BTreeSet<(String, String)> = scope_old_now
+        .providers
+        .iter()
+        .chain(scope_new_now.providers.iter())
+        .cloned()
+        .collect();
+    if !now_providers.is_subset(&providers) {
         return Err(LimitSourcesError::Conflict {
             current_revision: snapshot.binding_revision,
         });
     }
+    let conversation_ids: BTreeSet<Uuid> = scope_old_now
+        .conversation_ids
+        .iter()
+        .chain(scope_new_now.conversation_ids.iter())
+        .copied()
+        .collect();
+    let ids: Vec<Uuid> = conversation_ids.iter().copied().collect();
     if !ids.is_empty() {
+        let _queues = crunch::lock_queues(&mut *conn, &ids).await?;
         let total: i64 = sqlx::query_scalar(
             "select count(*) from scheduled_jobs
               where conversation_id=any($1) and kind='wake' and state='pending'",
@@ -2010,28 +2179,28 @@ pub async fn apply_in_tx(
             });
         }
     }
-    let scope_old_now =
+    let scope_old_checked =
         crunch::binding_reconcile_scope_in_tx(&mut *conn, owner_id, &snapshot, &key).await?;
-    let scope_new_now = crunch::binding_reconcile_scope_in_tx(
+    let scope_new_checked = crunch::binding_reconcile_scope_in_tx(
         &mut *conn,
         owner_id,
         &prepared.proposed_snapshot,
         &key,
     )
     .await?;
-    let now_ids: BTreeSet<Uuid> = scope_old_now
+    let checked_ids: BTreeSet<Uuid> = scope_old_checked
         .conversation_ids
         .iter()
-        .chain(scope_new_now.conversation_ids.iter())
+        .chain(scope_new_checked.conversation_ids.iter())
         .copied()
         .collect();
-    let now_providers: BTreeSet<(String, String)> = scope_old_now
+    let checked_providers: BTreeSet<(String, String)> = scope_old_checked
         .providers
         .iter()
-        .chain(scope_new_now.providers.iter())
+        .chain(scope_new_checked.providers.iter())
         .cloned()
         .collect();
-    if now_ids != conversation_ids || !now_providers.is_subset(&providers) {
+    if checked_ids != conversation_ids || !checked_providers.is_subset(&providers) {
         return Err(LimitSourcesError::Conflict {
             current_revision: snapshot.binding_revision,
         });

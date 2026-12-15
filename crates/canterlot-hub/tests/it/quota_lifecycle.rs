@@ -5511,6 +5511,103 @@ async fn spend_revalidates_expiry_after_lock_wait(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+/// Расход ждёт замок строки разговора после замка очереди и после него
+/// перепроверяет время, сохраняя исходное время переноса уведомления.
+async fn spend_rechecks_after_conversation_lock_and_keeps_notification_time(
+    pool: PgPool,
+) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    report(
+        &pool,
+        seed.owner_id,
+        seed.machine_id,
+        vec![harness(
+            "synthetic",
+            "claude",
+            "owner",
+            &["synthetic-small"],
+        )],
+    )
+    .await;
+    sqlx::query(
+        "update conversations
+            set harness='synthetic', model='synthetic-small', effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await?;
+    let now = persisted_time(&pool, seed.conversation_id).await;
+    let reset = now + TimeDelta::days(2);
+    set_active_weekly_reserve(&pool, "claude", "owner", 960, reset, now).await;
+    run_weekly_rule(&pool, seed.owner_id, "claude", "owner", now).await;
+    let proof = reserve_proof_for(&pool, seed.owner_id, seed.conversation_id).await;
+    let notification = Uuid::now_v7();
+    let requested_now = now + TimeDelta::seconds(5);
+    let future_run = now + TimeDelta::hours(2);
+    sqlx::query(
+        "insert into scheduled_jobs
+           (id,kind,owner_id,conversation_id,run_at,state,payload,created_at,updated_at)
+         values($1,'session_task',$2,$3,$4,'pending',$5,$6,$6)",
+    )
+    .bind(notification)
+    .bind(seed.owner_id)
+    .bind(seed.conversation_id)
+    .bind(future_run)
+    .bind(serde_json::json!({"action": "event"}))
+    .bind(now)
+    .execute(&pool)
+    .await?;
+
+    let mut barrier = pool.begin().await?;
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(seed.conversation_id)
+        .fetch_one(&mut *barrier)
+        .await?;
+    let barrier_pid = pid(&mut barrier).await;
+    let (owner_id, conversation_id) = (seed.owner_id, seed.conversation_id);
+    let task = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await?;
+            let outcome = crunch::spend_reserve_for_hold_in_tx(
+                &mut tx,
+                owner_id,
+                conversation_id,
+                &proof,
+                requested_now,
+                Uuid::now_v7(),
+            )
+            .await;
+            if outcome.is_ok() {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            Ok::<_, sqlx::Error>(outcome)
+        }
+    });
+    waiting_behind(&pool, barrier_pid, 1).await;
+    barrier.commit().await?;
+    let outcome = task.await??;
+    assert_eq!(outcome?, SpendOutcome::Continued);
+    let override_until: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select reserve_override_until from conversations where id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(override_until.is_some());
+    let run_at: DateTime<Utc> = sqlx::query_scalar("select run_at from scheduled_jobs where id=$1")
+        .bind(notification)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        run_at, requested_now,
+        "notification scheduling keeps the original request time"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn quota_lifecycle_cases() {
     let pool = canterlot_hub::testkit::db().await;
@@ -5543,5 +5640,6 @@ async fn quota_lifecycle_cases() {
         journal_settings_rejection_busy_retries_without_stop_or_missed_cursor,
         reserve_prepare_rechecks_locked_state_and_rolls_back,
         spend_revalidates_expiry_after_lock_wait,
+        spend_rechecks_after_conversation_lock_and_keeps_notification_time,
     );
 }

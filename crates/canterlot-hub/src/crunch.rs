@@ -383,17 +383,77 @@ fn finish_snapshot_rereads<T>(
         .ok_or_else(|| sqlx::Error::Protocol(MODEL_SNAPSHOT_BUSY.to_owned()))
 }
 
+async fn try_lock_binding_group_advisory_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    harness: &str,
+    group: &crate::quota_identity::ProviderGroup,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select pg_try_advisory_xact_lock(hashtextextended(
+            'canterlot:binding-group:' || $1::text || ':' || $2::text || ':' || $3 || ':' || $4 || ':' || $5, 0))",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .bind(harness)
+    .bind(group.kind())
+    .bind(group.value())
+    .fetch_one(&mut *conn)
+    .await
+}
+
+pub(crate) async fn lock_binding_group_advisory_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    harness: &str,
+    group: &crate::quota_identity::ProviderGroup,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended(
+            'canterlot:binding-group:' || $1::text || ':' || $2::text || ':' || $3 || ':' || $4 || ':' || $5, 0))",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .bind(harness)
+    .bind(group.kind())
+    .bind(group.value())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Немедленный замок пары для смены/отката модели под уже взятой очередью:
 /// существующая строка берётся `for share nowait`, отсутствующая не создаётся, но
-/// сериализует первое наблюдение через тот же per-pair advisory. Занятость — маркер
-/// временного повтора без обратного ожидания.
+/// сериализует первое наблюдение через тот же per-pair advisory. Для групп без пары
+/// (явно вне подписки или старая неопределённость) тем же способом берётся
+/// advisory группы привязки. Занятость — маркер временного повтора без обратного
+/// ожидания.
 pub(crate) async fn guard_model_fallback_pair_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
+    machine_id: Uuid,
     delivery: &crate::limits_exemption::ResolvedDelivery,
 ) -> Result<(), sqlx::Error> {
     let Some(pair) = delivery.pair() else {
-        return Ok(());
+        let Ok(group) =
+            crate::quota_identity::binding_group_for_model(&delivery.harness, &delivery.model)
+        else {
+            return Ok(());
+        };
+        if try_lock_binding_group_advisory_in_tx(
+            &mut *conn,
+            owner_id,
+            machine_id,
+            &delivery.harness,
+            &group,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        return Err(sqlx::Error::Protocol(MODEL_PAIR_BUSY.to_owned()));
     };
     let locked = sqlx::query_scalar::<_, String>(
         "select provider from provider_limits
@@ -1645,7 +1705,7 @@ fn reservation_origin(origin: crate::quota_identity::ResolutionOrigin) -> String
 /// Устойчивая эффективная идентичность разговора: модель, цель, привязка и её
 /// поколения. Ожидание не входит, поэтому подтверждение той же ожидающей модели
 /// не меняет поколение; любая настоящая смена модели, цели или привязки меняет.
-fn delivery_signature(delivery: &crate::limits_exemption::ResolvedDelivery) -> String {
+pub(crate) fn delivery_signature(delivery: &crate::limits_exemption::ResolvedDelivery) -> String {
     let base = format!(
         "{}|{}|{}",
         delivery.harness, delivery.model, delivery.account
@@ -2369,7 +2429,7 @@ pub(crate) async fn reconcile_exemption_in_tx(
     else {
         return Ok(false);
     };
-    guard_model_fallback_pair_in_tx(&mut *conn, owner_id, &delivery).await?;
+    guard_model_fallback_pair_in_tx(&mut *conn, owner_id, machine_id, &delivery).await?;
     let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(&mut *conn)
         .await?;
@@ -2520,6 +2580,11 @@ async fn reconcile_scoped_with_in_tx(
             .or_default()
             .push((provider.clone(), account.clone()));
     }
+    let binding_only = changed_key.is_some()
+        && !all_owner
+        && scope_keys.is_empty()
+        && affected_pairs.is_empty()
+        && relabelled.is_empty();
     let mut candidates = BTreeSet::new();
     for (id, conv_machine, harness, current, pending) in &conversations {
         let delivery = &deliveries[id];
@@ -2564,7 +2629,11 @@ async fn reconcile_scoped_with_in_tx(
             })
         });
         let _ = (current, pending);
-        if all_owner
+        if binding_only {
+            if key_match {
+                candidates.insert(*id);
+            }
+        } else if all_owner
             || stored_changed
             || scope_match
             || key_match
@@ -5066,6 +5135,18 @@ fn queue_has_active_full_quota(
     })
 }
 
+fn spend_cutoff(requested: DateTime<Utc>, observed: DateTime<Utc>) -> DateTime<Utc> {
+    if observed > requested {
+        observed
+    } else {
+        requested
+    }
+}
+
+fn reserve_window_expired(reset: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    reset.is_some_and(|at| at.timestamp_micros() <= now.timestamp_micros())
+}
+
 async fn fresh_now_in_tx(
     conn: &mut PgConnection,
     requested: DateTime<Utc>,
@@ -5073,11 +5154,7 @@ async fn fresh_now_in_tx(
     let db_now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(&mut *conn)
         .await?;
-    Ok(if db_now > requested {
-        db_now
-    } else {
-        requested
-    })
+    Ok(spend_cutoff(requested, db_now))
 }
 
 /// Прочитать текущее удержание резерва и данные подтверждения без записи.
@@ -5987,10 +6064,39 @@ async fn spend_in_tx(
     .bind(id)
     .fetch_one(&mut *conn)
     .await?;
+    // После замков состояния разговора и его строки время снова читается
+    // авторитетно: ожидание могло пересечь срок резерва или исчерпание окна.
+    let final_now = fresh_now_in_tx(&mut *conn, now).await?;
+    if reserve_window_expired(weekly_resets, final_now)
+        || pair_full_quota_in_tx(&mut *conn, &pair, subscription.windows, final_now).await?
+        || queue_has_active_full_quota(
+            &queue.hold_reasons.0,
+            &queue.pause_reasons.0,
+            &pair,
+            &delivery.harness,
+            subscription.windows,
+            final_now,
+        )
+    {
+        return if expected_proof.is_some() {
+            Err(CrunchError::InvalidState)
+        } else {
+            Ok(SpendOutcome::NotHeld)
+        };
+    }
+    if let Some(episode) = &episode
+        && reserve_window_expired(episode.resets_at, final_now)
+    {
+        return if expected_proof.is_some() {
+            Err(CrunchError::InvalidState)
+        } else {
+            Ok(SpendOutcome::NotHeld)
+        };
+    }
     // Проверка снимка после блокировки очереди: модель/каталог не могли смениться
     // под замком, а старое доказательство отклоняется без нового разрешения.
     let validation =
-        validate_reserve_grant_in_tx(&mut *conn, owner_id, id, &pair, &binding, effective_now)
+        validate_reserve_grant_in_tx(&mut *conn, owner_id, id, &pair, &binding, final_now)
             .await
             .map_err(CrunchError::Db)?;
     let overridden = match validation {
@@ -6045,20 +6151,15 @@ async fn spend_in_tx(
             owner_id,
             id,
             &weekly_key(&pair.subscription, &pair.account),
-            effective_now,
+            final_now,
         )
         .await?;
     }
     let until = weekly_resets
-        .filter(|at| at.timestamp_micros() > effective_now.timestamp_micros())
-        .unwrap_or(effective_now + TimeDelta::days(7));
+        .filter(|at| at.timestamp_micros() > final_now.timestamp_micros())
+        .unwrap_or(final_now + TimeDelta::days(7));
     crate::quota_store::revoke_reserve_grants_for_pair_in_tx(
-        &mut *conn,
-        owner_id,
-        id,
-        &pair,
-        "replaced",
-        effective_now,
+        &mut *conn, owner_id, id, &pair, "replaced", final_now,
     )
     .await
     .map_err(CrunchError::Db)?;
@@ -6071,7 +6172,7 @@ async fn spend_in_tx(
             episode_id: episode.id,
             binding: &binding,
             expires_at: Some(until),
-            now: effective_now,
+            now: final_now,
         },
     )
     .await
@@ -6621,6 +6722,23 @@ mod tests {
         assert!(matches!(
             error,
             sqlx::Error::Protocol(ref message) if message.as_str() == MODEL_SNAPSHOT_BUSY
+        ));
+    }
+
+    #[test]
+    fn final_spend_cutoff_revalidates_expiry_after_later_locks() {
+        let at = |ms: i64| DateTime::from_timestamp_millis(ms).unwrap();
+        let requested = at(1_000);
+        let after_pair = at(1_010);
+        let after_conversation_locks = at(1_020);
+        let reset = at(1_015);
+        let early = spend_cutoff(requested, after_pair);
+        assert!(!reserve_window_expired(Some(reset), early));
+        let late = spend_cutoff(requested, after_conversation_locks);
+        assert!(reserve_window_expired(Some(reset), late));
+        assert!(!reserve_window_expired(
+            Some(reset),
+            late - TimeDelta::microseconds(1)
         ));
     }
 }

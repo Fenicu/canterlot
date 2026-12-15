@@ -297,6 +297,21 @@ pub async fn conversation_state_in_tx(
     })
 }
 
+/// Чистое правило поколения разговора: отсутствующая строка и первое заполнение
+/// дают ноль без скачка, пустая сохранённая запись дописывается без скачка, та же
+/// подпись подтверждается, другая — поднимает поколение ровно на единицу.
+pub(crate) fn next_conversation_generation(
+    effective_key: &str,
+    stored: Option<(&str, i64)>,
+) -> (i64, bool) {
+    match stored {
+        None => (0, false),
+        Some((key, generation)) if key.is_empty() => (generation, false),
+        Some((key, generation)) if key == effective_key => (generation, false),
+        Some((_, generation)) => (generation.saturating_add(1), true),
+    }
+}
+
 /// Запомнить эффективную идентичность разговора и поднять поколение при реальной
 /// смене модели/цели/привязки. Первое заполнение и подтверждение той же ожидающей
 /// модели поколение не меняют. Вызывающий держит очередь разговора.
@@ -328,6 +343,8 @@ pub async fn sync_conversation_generation_in_tx(
     .bind(owner_id)
     .fetch_one(&mut *conn)
     .await?;
+    let (next_generation, changed) =
+        next_conversation_generation(effective_key, Some((stored.as_str(), generation)));
     if stored.is_empty() {
         sqlx::query(
             "update quota_conversation_state
@@ -340,24 +357,24 @@ pub async fn sync_conversation_generation_in_tx(
         .bind(now)
         .execute(&mut *conn)
         .await?;
-        return Ok((generation, false));
+        return Ok((next_generation, false));
     }
-    if stored != effective_key {
-        let next: i64 = sqlx::query_scalar(
+    if changed {
+        sqlx::query(
             "update quota_conversation_state
-                set hold_generation=hold_generation+1, effective_key=$3, updated_at=$4
-              where conversation_id=$1 and owner_id=$2
-              returning hold_generation",
+                set hold_generation=$3, effective_key=$4, updated_at=$5
+              where conversation_id=$1 and owner_id=$2",
         )
         .bind(conversation_id)
         .bind(owner_id)
+        .bind(next_generation)
         .bind(effective_key)
         .bind(now)
-        .fetch_one(&mut *conn)
+        .execute(&mut *conn)
         .await?;
-        return Ok((next, true));
+        return Ok((next_generation, true));
     }
-    Ok((generation, false))
+    Ok((next_generation, false))
 }
 
 /// Ключ причины недельного резерва: тот же, что в нагрузке задания пробуждения.
@@ -508,7 +525,7 @@ pub async fn record_wake_epoch_in_tx(
     Ok(epoch)
 }
 
-fn hold_matches_reason_key(hold: &crate::model::HoldReason, reason_key: &str) -> bool {
+pub(crate) fn hold_matches_reason_key(hold: &crate::model::HoldReason, reason_key: &str) -> bool {
     match hold {
         crate::model::HoldReason::QuotaExhausted {
             provider,
@@ -540,6 +557,55 @@ pub enum WakeEpochCheck {
     NotRecorded,
 }
 
+/// Чистое правило проверки задания пробуждения по поколениям: используется и
+/// транзакционной проверкой, и предпросмотром (с поколением после синхронизации
+/// эффективной подписи), чтобы обе стороны видели один и тот же Current/Stale.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wake_epoch_verdict(
+    epoch: Option<&WakeEpoch>,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    job_id: Uuid,
+    reason_key: &str,
+    conversation_generation: i64,
+    hold_generation: i64,
+    intent_generation: i64,
+    active_hold: bool,
+) -> WakeEpochCheck {
+    if let Some(epoch) = epoch {
+        if epoch.owner_id != owner_id
+            || epoch.conversation_id != conversation_id
+            || epoch.job_id != job_id
+            || epoch.reason_key != reason_key
+        {
+            return WakeEpochCheck::Stale;
+        }
+        return if epoch.conversation_generation == conversation_generation
+            && epoch.hold_generation == hold_generation
+            && (!reason_key.starts_with("weekly:") || epoch.intent_generation == intent_generation)
+        {
+            WakeEpochCheck::Current
+        } else {
+            WakeEpochCheck::Stale
+        };
+    }
+    if reason_key.starts_with("weekly:") && (conversation_generation != 0 || intent_generation != 0)
+    {
+        // Старое проверенное задание без эпохи не может потратить новый
+        // намеренный resume после реальной смены модели/цели и возврата,
+        // а также после отзыва или замены намерения продолжить.
+        return WakeEpochCheck::Stale;
+    }
+    if hold_generation == 0 {
+        return WakeEpochCheck::NotRecorded;
+    }
+    if active_hold {
+        WakeEpochCheck::Stale
+    } else {
+        WakeEpochCheck::NotRecorded
+    }
+}
+
 pub async fn wake_epoch_matches_current_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -552,56 +618,35 @@ pub async fn wake_epoch_matches_current_in_tx(
             .bind(conversation_id)
             .fetch_one(&mut *conn)
             .await?;
-    let Some(epoch) = wake_epoch_in_tx(&mut *conn, job_id).await? else {
-        let (conversation_generation, hold_generation) =
-            current_hold_generation_in_tx(&mut *conn, owner_id, conversation_id, reason_key)
-                .await?;
-        if reason_key.starts_with("weekly:")
-            && (conversation_generation != 0 || intent_generation != 0)
-        {
-            // Старое проверенное задание без эпохи не может потратить новый
-            // намеренный resume после реальной смены модели/цели и возврата,
-            // а также после отзыва или замены намерения продолжить.
-            return Ok(WakeEpochCheck::Stale);
-        }
-        if hold_generation == 0 {
-            return Ok(WakeEpochCheck::NotRecorded);
-        }
-        let active_hold: Option<sqlx::types::Json<Vec<crate::model::HoldReason>>> =
+    let epoch = wake_epoch_in_tx(&mut *conn, job_id).await?;
+    let (conversation_generation, hold_generation) =
+        current_hold_generation_in_tx(&mut *conn, owner_id, conversation_id, reason_key).await?;
+    let active_hold = if epoch.is_none() && hold_generation != 0 {
+        let rows: Option<sqlx::types::Json<Vec<crate::model::HoldReason>>> =
             sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
                 .bind(conversation_id)
                 .fetch_optional(&mut *conn)
                 .await?;
-        let has_hold = active_hold.is_some_and(|holds| {
+        rows.is_some_and(|holds| {
             holds
                 .0
                 .iter()
                 .any(|hold| hold_matches_reason_key(hold, reason_key))
-        });
-        return Ok(if has_hold {
-            WakeEpochCheck::Stale
-        } else {
-            WakeEpochCheck::NotRecorded
-        });
+        })
+    } else {
+        false
     };
-    if epoch.owner_id != owner_id
-        || epoch.conversation_id != conversation_id
-        || epoch.reason_key != reason_key
-    {
-        return Ok(WakeEpochCheck::Stale);
-    }
-    let (conversation_generation, hold_generation) =
-        current_hold_generation_in_tx(&mut *conn, owner_id, conversation_id, reason_key).await?;
-    Ok(
-        if epoch.conversation_generation == conversation_generation
-            && epoch.hold_generation == hold_generation
-            && (!reason_key.starts_with("weekly:") || epoch.intent_generation == intent_generation)
-        {
-            WakeEpochCheck::Current
-        } else {
-            WakeEpochCheck::Stale
-        },
-    )
+    Ok(wake_epoch_verdict(
+        epoch.as_ref(),
+        owner_id,
+        conversation_id,
+        job_id,
+        reason_key,
+        conversation_generation,
+        hold_generation,
+        intent_generation,
+        active_hold,
+    ))
 }
 
 fn check_binding_shape(owner_id: Uuid, binding: &BindingIdentity) -> Result<(), QuotaStoreError> {
