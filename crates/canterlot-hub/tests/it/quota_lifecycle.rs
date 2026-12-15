@@ -217,7 +217,7 @@ async fn reserve_race_blocks_before_claim_and_retry_stamps_new_attempt(pool: PgP
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('claude','owner',960,$2,$3,true,$2,clock_timestamp())
+         values('claude','owner',960,$1,$2,true,$1,clock_timestamp())
          on conflict(provider,account) do update set
            weekly_used_permille=excluded.weekly_used_permille,
            weekly_resets_at=excluded.weekly_resets_at,
@@ -410,10 +410,10 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('opencode','owner',960,$2,$3,true,$2,clock_timestamp())
+         values('opencode','owner',960,$1,$2,true,$1,clock_timestamp())
          on conflict(provider,account) do update set
-           weekly_used_permille=960,weekly_resets_at=$2,weekly_observed_at=$3,
-           weekly_reserve_active=true,weekly_reserve_resets_at=$2,
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,
            updated_at=clock_timestamp()",
     )
     .bind(reset)
@@ -1106,10 +1106,10 @@ async fn launch_and_pending_invalid_fallback_use_resolved_pair(pool: PgPool) -> 
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('codex','work',960,$2,$3,true,$2,clock_timestamp())
+         values('codex','work',960,$1,$2,true,$1,clock_timestamp())
          on conflict(provider,account) do update set
-           weekly_used_permille=960,weekly_resets_at=$2,weekly_observed_at=$3,
-           weekly_reserve_active=true,weekly_reserve_resets_at=$2,
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,
            updated_at=clock_timestamp()",
     )
     .bind(reset)
@@ -1167,10 +1167,10 @@ async fn launch_and_pending_invalid_fallback_use_resolved_pair(pool: PgPool) -> 
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('opencode','owner',960,$2,$3,true,$2,clock_timestamp())
+         values('opencode','owner',960,$1,$2,true,$1,clock_timestamp())
          on conflict(provider,account) do update set
-           weekly_used_permille=960,weekly_resets_at=$2,weekly_observed_at=$3,
-           weekly_reserve_active=true,weekly_reserve_resets_at=$2,
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,
            updated_at=clock_timestamp()",
     )
     .bind(reset)
