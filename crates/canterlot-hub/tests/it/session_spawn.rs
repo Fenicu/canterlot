@@ -2180,7 +2180,7 @@ async fn routed_approval_rechecks_exact_target_while_explicit_manual_ignores_quo
                 "codex": {"max_weekly_percent": 80, "max_five_hour_percent": 80},
                 "claude": {"max_weekly_percent": 80, "max_five_hour_percent": 80}
             },
-            "unknown_limits": "skip"
+            "unknown_limits": "allow"
         }))
         .execute(&f.pool)
         .await

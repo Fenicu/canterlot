@@ -254,10 +254,15 @@ async fn report_routing_and_alarm_use_the_machine_account(pool: PgPool) {
         "{text}"
     );
 
-    let view = routing::limits_view(&mut pool.acquire().await.unwrap(), seed.machine_id)
-        .await
-        .unwrap();
-    let kimi = &view["kimi"];
+    let quota = routing::load_quota_read(
+        &mut pool.acquire().await.unwrap(),
+        seed.owner_id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let kimi =
+        quota.pair_view(&canterlot_hub::quota_identity::QuotaPair::new("kimi", "c-pi").unwrap());
     assert_eq!(kimi.account.as_deref(), Some("c-pi"));
     assert_eq!(kimi.monthly.as_ref().unwrap().used_percent, 97.0);
 

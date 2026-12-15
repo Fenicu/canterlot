@@ -9,7 +9,7 @@
 //! отвечает ошибкой.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     time::Duration,
 };
 
@@ -25,7 +25,17 @@ use super::{
     whitelist::{self, WhitelistEntry},
 };
 use crate::{
-    free_tier::FreeTierExhaustion, limits::Window, limits_forecast::Forecast, subscription_registry,
+    free_tier::FreeTierExhaustion,
+    limits::Window,
+    limits_forecast::Forecast,
+    provider_status::Status,
+    quota_identity::{
+        AutoSubscription, BindingIdentity, BindingTarget, ConflictReason, LegacyReason,
+        ModelEvidence, QuotaIdentity, QuotaPair, QuotaSnapshot, ReadingState, ResolveQuery,
+        auto_subscription, resolve,
+    },
+    quota_snapshot::{load_snapshot_guarded_in_tx, snapshot_still_current_in_tx},
+    subscription_registry,
 };
 
 /// Имя встроенного пресета исполнителя: ищется по названию среди пресетов
@@ -627,16 +637,19 @@ pub async fn route_on_machine(
 ) -> Result<Result<Decision, RouteError>, sqlx::Error> {
     let catalogs = load_catalogs(conn, machine).await?;
     let list = whitelist::view(conn, owner).await?;
-    let limits = limits_view(conn, machine).await?;
-    let live = live_counts(conn, owner, machine).await?;
+    let quota = load_quota_read(conn, owner, now).await?;
+    let live = load_live_sessions(conn, owner, true, &quota.snapshot).await?;
     let exhausted = crate::free_tier::active_in_tx(conn, machine, now).await?;
-    Ok(route(RouteInputs {
+    Ok(route_quota(QuotaRouteInputs {
         policy,
         revision,
         whitelist: &list.entries,
         catalogs: &catalogs,
-        limits: &limits,
+        quota: &quota,
         live: &live,
+        force_busy: &[],
+        owner_id: owner,
+        machine_id: machine,
         stale,
         now,
         request,
@@ -680,6 +693,477 @@ fn provider_label(provider: &str, view: Option<&ProviderView>, remote: bool) -> 
         Some((account, multi)) if remote || multi => format!("{provider}@{account}"),
         _ => provider.to_owned(),
     }
+}
+
+/// Снимок квоты и прочитанные по нему окна владельца. Показания хранятся по
+/// паре подписка + учётная запись, а публичный статус провайдера — отдельно, по
+/// физическому провайдеру харнесса.
+#[derive(Clone, Debug, Default)]
+pub struct QuotaRead {
+    pub snapshot: QuotaSnapshot,
+    pub views: BTreeMap<QuotaPair, ProviderView>,
+    pub statuses: BTreeMap<String, Status>,
+    pub multi_account: BTreeMap<String, bool>,
+}
+
+impl QuotaRead {
+    pub fn pair_view(&self, pair: &QuotaPair) -> ProviderView {
+        self.views
+            .get(pair)
+            .cloned()
+            .unwrap_or_else(|| ProviderView {
+                account: Some(pair.account.clone()),
+                ..ProviderView::default()
+            })
+    }
+}
+
+/// Итог разрешения цели по снимку: оплачиваемая пара, явное «вне подписки»,
+/// старая резервная форма правила харнесса или неразрешённый конфликт.
+#[derive(Clone, Debug)]
+pub enum TargetQuota {
+    Subscription {
+        pair: QuotaPair,
+        view: ProviderView,
+        identity: BindingIdentity,
+        readings: ReadingState,
+        multi_account: bool,
+    },
+    Outside {
+        identity: BindingIdentity,
+    },
+    Fallback {
+        pair: QuotaPair,
+        view: ProviderView,
+        multi_account: bool,
+        reason: LegacyReason,
+    },
+    Conflict {
+        reason: String,
+        identity: Option<BindingIdentity>,
+        evidence: ModelEvidence,
+    },
+}
+
+fn physical_account(snapshot: &QuotaSnapshot, machine_id: Uuid, harness: &str) -> String {
+    snapshot
+        .harness(machine_id, harness)
+        .filter(|harness| canterlot_proto::limits::valid_account(&harness.account))
+        .map(|harness| harness.account.clone())
+        .unwrap_or_else(|| canterlot_proto::limits::OWNER_ACCOUNT.to_owned())
+}
+
+fn target_label(target: &BindingTarget) -> String {
+    match target {
+        BindingTarget::Pair(pair) => format!("{}@{}", pair.subscription, pair.account),
+        BindingTarget::Outside => "outside".to_owned(),
+    }
+}
+
+fn legacy_reason_text(reason: LegacyReason) -> &'static str {
+    match reason {
+        LegacyReason::UnknownHarness => "unknown harness",
+        LegacyReason::MissingModel => "missing model",
+        LegacyReason::LegacyModelId => "model id lacks a non-empty provider prefix",
+        LegacyReason::UnconfirmedModel => "pending model is not in the catalog",
+    }
+}
+
+fn conflict_reason_text(reason: &ConflictReason, harness: &str, model: &str) -> String {
+    match reason {
+        ConflictReason::ForeignOwner => {
+            format!("quota binding conflict for {harness}/{model}: foreign owner")
+        }
+        ConflictReason::UnknownTargetMachine => {
+            format!("quota binding conflict for {harness}/{model}: target machine is missing")
+        }
+        ConflictReason::ConflictingLocalLabels { accounts } => format!(
+            "quota binding conflict for {harness}/{model}: multiple local accounts {} on the target machine; choose a binding",
+            accounts.join(",")
+        ),
+        ConflictReason::LocalSourceLabelMismatch { auto, local } => format!(
+            "quota binding conflict for {harness}/{model}: target account {auto} differs from local source {}; choose a binding",
+            local.join(",")
+        ),
+        ConflictReason::ManualTargetUnavailable { pair } => format!(
+            "quota binding conflict for {harness}/{model}: manual target {}@{} is unavailable; fix the binding",
+            pair.subscription, pair.account
+        ),
+        ConflictReason::InvalidNativeOverride { target, .. } => format!(
+            "quota binding conflict for {harness}/{model}: native source cannot be redirected to {}",
+            target_label(target)
+        ),
+        ConflictReason::InvalidStoredRule => {
+            format!("quota binding conflict for {harness}/{model}: stored binding rule is invalid")
+        }
+    }
+}
+
+/// Чистое разрешение цели по снимку с отдельным чтением окон её пары.
+pub fn resolve_target_quota(
+    quota: &QuotaRead,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    harness: &str,
+    model: &str,
+    evidence: ModelEvidence,
+) -> TargetQuota {
+    let identity = resolve(
+        &quota.snapshot,
+        &ResolveQuery {
+            owner_id,
+            machine_id,
+            harness,
+            model,
+            evidence,
+        },
+    );
+    match identity {
+        QuotaIdentity::Subscription {
+            pair,
+            identity,
+            readings,
+            ..
+        } => {
+            let multi_account = quota
+                .multi_account
+                .get(&pair.subscription)
+                .copied()
+                .unwrap_or(false);
+            let mut view = quota.pair_view(&pair);
+            view.account = Some(pair.account.clone());
+            view.multi_account = multi_account;
+            view.status = None;
+            TargetQuota::Subscription {
+                pair,
+                view,
+                identity,
+                readings,
+                multi_account,
+            }
+        }
+        QuotaIdentity::Outside { identity, .. } => TargetQuota::Outside { identity },
+        QuotaIdentity::Conflict {
+            reason,
+            identity,
+            evidence,
+        } => TargetQuota::Conflict {
+            reason: conflict_reason_text(&reason, harness, model),
+            identity,
+            evidence,
+        },
+        QuotaIdentity::LegacyUnknown { reason, evidence } => {
+            let physical_provider =
+                canterlot_proto::harness::provider_of(harness).unwrap_or_default();
+            let account = physical_account(&quota.snapshot, machine_id, harness);
+            if subscription_registry::by_id(physical_provider).is_some()
+                && let Ok(pair) = QuotaPair::new(physical_provider, account)
+            {
+                let multi_account = quota
+                    .multi_account
+                    .get(&pair.subscription)
+                    .copied()
+                    .unwrap_or(false);
+                let mut view = quota.pair_view(&pair);
+                view.account = Some(pair.account.clone());
+                view.multi_account = multi_account;
+                view.status = None;
+                TargetQuota::Fallback {
+                    pair,
+                    view,
+                    multi_account,
+                    reason,
+                }
+            } else {
+                TargetQuota::Conflict {
+                    reason: format!(
+                        "quota identity unresolved for {harness}/{model}: {}",
+                        legacy_reason_text(reason)
+                    ),
+                    identity: None,
+                    evidence,
+                }
+            }
+        }
+    }
+}
+
+/// Доказательство модели для маршрута или очереди: подтверждённая модель не
+/// требует каталога, ожидающая проверяется по каталогу целевой машины.
+pub fn model_evidence(
+    quota: &QuotaRead,
+    machine_id: Uuid,
+    harness: &str,
+    model: &str,
+    pending: bool,
+) -> ModelEvidence {
+    if pending {
+        let listed = quota
+            .snapshot
+            .harness(machine_id, harness)
+            .is_some_and(|harness| harness.lists_model(model));
+        ModelEvidence::from_delivery(false, listed)
+    } else {
+        ModelEvidence::Confirmed
+    }
+}
+
+/// Ключи блокировок строк `provider_limits` для цели: физический провайдер
+/// харнесса и эффективная пара подписки.
+pub fn harness_lock_key(
+    quota: &QuotaRead,
+    machine_id: Uuid,
+    harness: &str,
+) -> Option<(String, String)> {
+    let provider = canterlot_proto::harness::provider_of(harness)?;
+    Some((
+        provider.to_owned(),
+        physical_account(&quota.snapshot, machine_id, harness),
+    ))
+}
+
+pub fn target_lock_keys(target: &TargetQuota) -> Vec<(String, String)> {
+    match target {
+        TargetQuota::Subscription { pair, .. } | TargetQuota::Fallback { pair, .. } => {
+            vec![(pair.subscription.clone(), pair.account.clone())]
+        }
+        TargetQuota::Outside { .. } | TargetQuota::Conflict { .. } => Vec::new(),
+    }
+}
+
+fn provider_view_from_limits(provider: &crate::limits::ProviderLimits) -> ProviderView {
+    let window = |state: Option<&crate::limits::WindowState>| {
+        state.map(|reading| WindowReading {
+            used_percent: f64::from(reading.used_permille) / 10.0,
+            observed_at: reading.observed_at,
+            resets_at: reading.resets_at,
+            forecast: reading.forecast.clone(),
+        })
+    };
+    ProviderView {
+        weekly: window(provider.weekly.as_ref()),
+        five_hour: window(provider.five_hour.as_ref()),
+        monthly: window(provider.monthly.as_ref()),
+        weekly_fable: window(provider.weekly_fable.as_ref()),
+        reserve_active: provider.weekly_reserve_active,
+        reserve_resets_at: provider.weekly_reserve_resets_at,
+        status: provider.status.clone(),
+        account: None,
+        multi_account: false,
+    }
+}
+
+/// Когерентное чтение снимка владельца и его окон. Повторяет чтение, если
+/// ревизия привязок, поколение правил или поколение ключей изменились между
+/// чтением снимка и показаний.
+pub async fn load_quota_read(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<QuotaRead, sqlx::Error> {
+    for _ in 0..8 {
+        let Some(snapshot) = load_snapshot_guarded_in_tx(&mut *conn, owner_id).await? else {
+            continue;
+        };
+        let rows = crate::limits::current(&mut *conn).await?;
+        let statuses: BTreeMap<String, Status> = crate::provider_status::load_all(&mut *conn, now)
+            .await?
+            .into_iter()
+            .collect();
+        if !snapshot_still_current_in_tx(&mut *conn, &snapshot).await? {
+            continue;
+        }
+        let mut accounts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for pair in snapshot.sources.keys() {
+            accounts
+                .entry(pair.subscription.clone())
+                .or_default()
+                .insert(pair.account.clone());
+        }
+        for harness in snapshot.harnesses.values() {
+            for model in &harness.models {
+                if let AutoSubscription::Subscription(subscription) =
+                    auto_subscription(&harness.harness, model)
+                {
+                    accounts
+                        .entry(subscription.to_owned())
+                        .or_default()
+                        .insert(harness.account.clone());
+                }
+            }
+        }
+        let multi_account: BTreeMap<String, bool> = accounts
+            .into_iter()
+            .map(|(subscription, accounts)| (subscription, accounts.len() > 1))
+            .collect();
+        let mut views = BTreeMap::new();
+        for pair in snapshot.sources.keys() {
+            let row = rows
+                .iter()
+                .find(|row| row.provider == pair.subscription && row.account == pair.account);
+            let mut view = row.map(provider_view_from_limits).unwrap_or_default();
+            view.account = Some(pair.account.clone());
+            view.multi_account = multi_account
+                .get(&pair.subscription)
+                .copied()
+                .unwrap_or(false);
+            view.status = None;
+            views.insert(pair.clone(), view);
+        }
+        return Ok(QuotaRead {
+            snapshot,
+            views,
+            statuses,
+            multi_account,
+        });
+    }
+    Err(sqlx::Error::Protocol(
+        "quota snapshot changed while reading".into(),
+    ))
+}
+
+/// Живые сеансы для подсчёта параллельности: ключ квоты записи сравнивается с
+/// ключом кандидата, а потолок остаётся по фактической паре харнесс + модель.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveQuotaKey {
+    pub pair: Option<QuotaPair>,
+    pub physical_account: String,
+}
+
+impl LiveQuotaKey {
+    fn matches(&self, other: &LiveQuotaKey) -> bool {
+        match (&self.pair, &other.pair) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => self.physical_account == other.physical_account,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveSession {
+    pub harness: String,
+    pub model: String,
+    pub count: i64,
+    pub key: LiveQuotaKey,
+}
+
+fn target_live_key(target: &TargetQuota) -> Option<LiveQuotaKey> {
+    match target {
+        TargetQuota::Subscription { pair, identity, .. } => Some(LiveQuotaKey {
+            pair: Some(pair.clone()),
+            physical_account: identity.physical_account.clone(),
+        }),
+        TargetQuota::Fallback { pair, .. } => Some(LiveQuotaKey {
+            pair: Some(pair.clone()),
+            physical_account: pair.account.clone(),
+        }),
+        TargetQuota::Outside { identity } => Some(LiveQuotaKey {
+            pair: None,
+            physical_account: identity.physical_account.clone(),
+        }),
+        TargetQuota::Conflict { .. } => None,
+    }
+}
+
+pub async fn load_live_sessions(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    children_only: bool,
+    snapshot: &QuotaSnapshot,
+) -> Result<Vec<LiveSession>, sqlx::Error> {
+    let rows: Vec<(Uuid, String, String, i64)> = sqlx::query_as(
+        "select c.machine_id,c.harness,c.model,count(*) from conversations c
+          join conversation_derived d on d.conversation_id=c.id
+          where c.owner_id=$1 and c.trashed_at is null
+            and (not $2 or c.parent_conversation_id is not null)
+            and (d.activity_state in ('working','stalled')
+              or (d.activity_state='idle' and d.queue_queued > 0)
+              or exists(select 1 from nudge_rules r
+                        where r.conversation_id=c.id and r.state='pending')
+              or (exists(select 1 from executions e
+                         where e.conversation_id=c.id
+                           and e.state not in ('stopped','failed','owner_lost'))
+                  and (exists(select 1 from inputs i
+                              where i.conversation_id=c.id and i.feed_seq is null
+                                and i.state in ('queued','dispatched','on_machine'))
+                       or exists(select 1 from queue_state q
+                                 where q.conversation_id=c.id and q.run_slot <> 'free'))))
+          group by c.machine_id,c.harness,c.model",
+    )
+    .bind(owner)
+    .bind(children_only)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(machine_id, harness, model, count)| {
+            let resolved = resolve(
+                snapshot,
+                &ResolveQuery {
+                    owner_id: owner,
+                    machine_id,
+                    harness: &harness,
+                    model: &model,
+                    evidence: ModelEvidence::Confirmed,
+                },
+            );
+            let key = match resolved {
+                QuotaIdentity::Subscription { pair, .. } => LiveQuotaKey {
+                    pair: Some(pair),
+                    physical_account: physical_account(snapshot, machine_id, &harness),
+                },
+                QuotaIdentity::Outside { identity, .. } => LiveQuotaKey {
+                    pair: None,
+                    physical_account: identity.physical_account,
+                },
+                _ => LiveQuotaKey {
+                    pair: None,
+                    physical_account: physical_account(snapshot, machine_id, &harness),
+                },
+            };
+            LiveSession {
+                harness,
+                model,
+                count,
+                key,
+            }
+        })
+        .collect())
+}
+
+pub fn busy_for_target(
+    live: &[LiveSession],
+    harness: &str,
+    model: &str,
+    target: &TargetQuota,
+) -> i64 {
+    let Some(needle) = target_live_key(target) else {
+        return 0;
+    };
+    live.iter()
+        .filter(|session| {
+            session.harness == harness && session.model == model && session.key.matches(&needle)
+        })
+        .map(|session| session.count)
+        .sum()
+}
+
+/// Число живых сеансов, занимающих тот же слот параллельности, что и цель.
+pub async fn live_busy_for(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    target_machine: Uuid,
+    children_only: bool,
+    harness: &str,
+    model: &str,
+) -> Result<i64, sqlx::Error> {
+    let now = Utc::now();
+    let quota = load_quota_read(&mut *conn, owner, now).await?;
+    let live = load_live_sessions(&mut *conn, owner, children_only, &quota.snapshot).await?;
+    let evidence = model_evidence(&quota, target_machine, harness, model, true);
+    let target = resolve_target_quota(&quota, owner, target_machine, harness, model, evidence);
+    Ok(busy_for_target(&live, harness, model, &target))
 }
 
 /// Кандидат в ответе: пара, вердикт и короткая английская причина.
@@ -842,23 +1326,239 @@ pub fn schedule_window_verdict(
     WindowVerdict { red: None, known }
 }
 
+enum CandidateQuota {
+    Metered {
+        subscription: String,
+        view: ProviderView,
+        live_key: Option<LiveQuotaKey>,
+    },
+    Outside {
+        live_key: Option<LiveQuotaKey>,
+    },
+    Conflict {
+        reason: String,
+    },
+}
+
+trait QuotaOracle {
+    fn resolve_candidate(&self, harness: &str, model: &str) -> CandidateQuota;
+    fn status(&self, physical_provider: &str) -> Option<Status>;
+    fn busy(&self, harness: &str, model: &str, quota: &CandidateQuota) -> i64;
+}
+
+struct LegacyOracle<'a> {
+    limits: &'a HashMap<String, ProviderView>,
+    live: &'a HashMap<(String, String), i64>,
+}
+
+impl QuotaOracle for LegacyOracle<'_> {
+    fn resolve_candidate(&self, harness: &str, model: &str) -> CandidateQuota {
+        match subscription_registry::subscription_of(harness, model) {
+            Some(subscription) => {
+                let view = self
+                    .limits
+                    .get(subscription.id)
+                    .cloned()
+                    .unwrap_or_default();
+                CandidateQuota::Metered {
+                    subscription: subscription.id.to_owned(),
+                    view,
+                    live_key: None,
+                }
+            }
+            None => CandidateQuota::Outside { live_key: None },
+        }
+    }
+
+    fn status(&self, physical_provider: &str) -> Option<Status> {
+        self.limits
+            .get(physical_provider)
+            .and_then(|view| view.status.clone())
+    }
+
+    fn busy(&self, harness: &str, model: &str, _quota: &CandidateQuota) -> i64 {
+        self.live
+            .get(&(harness.to_owned(), model.to_owned()))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+struct SnapshotOracle<'a> {
+    quota: &'a QuotaRead,
+    live: &'a [LiveSession],
+    owner_id: Uuid,
+    machine_id: Uuid,
+}
+
+impl QuotaOracle for SnapshotOracle<'_> {
+    fn resolve_candidate(&self, harness: &str, model: &str) -> CandidateQuota {
+        let ev = model_evidence(self.quota, self.machine_id, harness, model, true);
+        match resolve_target_quota(
+            self.quota,
+            self.owner_id,
+            self.machine_id,
+            harness,
+            model,
+            ev,
+        ) {
+            TargetQuota::Subscription {
+                pair,
+                view,
+                identity,
+                ..
+            } => CandidateQuota::Metered {
+                subscription: pair.subscription.clone(),
+                view,
+                live_key: Some(LiveQuotaKey {
+                    pair: Some(pair),
+                    physical_account: identity.physical_account,
+                }),
+            },
+            TargetQuota::Fallback { pair, view, .. } => CandidateQuota::Metered {
+                subscription: pair.subscription.clone(),
+                view,
+                live_key: Some(LiveQuotaKey {
+                    pair: Some(pair.clone()),
+                    physical_account: pair.account,
+                }),
+            },
+            TargetQuota::Outside { identity } => CandidateQuota::Outside {
+                live_key: Some(LiveQuotaKey {
+                    pair: None,
+                    physical_account: identity.physical_account,
+                }),
+            },
+            TargetQuota::Conflict { reason, .. } => CandidateQuota::Conflict { reason },
+        }
+    }
+
+    fn status(&self, physical_provider: &str) -> Option<Status> {
+        self.quota.statuses.get(physical_provider).cloned()
+    }
+
+    fn busy(&self, harness: &str, model: &str, quota: &CandidateQuota) -> i64 {
+        let key = match quota {
+            CandidateQuota::Metered { live_key, .. } | CandidateQuota::Outside { live_key } => {
+                live_key.as_ref()
+            }
+            CandidateQuota::Conflict { .. } => None,
+        };
+        let Some(key) = key else {
+            return 0;
+        };
+        self.live
+            .iter()
+            .filter(|session| {
+                session.harness == harness && session.model == model && session.key.matches(key)
+            })
+            .map(|session| session.count)
+            .sum()
+    }
+}
+
+struct RouteCoreInputs<'a> {
+    policy: &'a Policy,
+    revision: i64,
+    whitelist: &'a [WhitelistEntry],
+    catalogs: &'a HashMap<String, HarnessCatalog>,
+    stale: Duration,
+    now: DateTime<Utc>,
+    request: &'a RouteRequest,
+    bypass_limits: bool,
+    exhausted: &'a [FreeTierExhaustion],
+    schedule_rules: Option<ScheduleRules>,
+    force_busy: &'a [(String, String)],
+}
+
+/// Вход чистой функции выбора по снимку общей квоты.
+pub struct QuotaRouteInputs<'a> {
+    pub policy: &'a Policy,
+    pub revision: i64,
+    pub whitelist: &'a [WhitelistEntry],
+    pub catalogs: &'a HashMap<String, HarnessCatalog>,
+    pub quota: &'a QuotaRead,
+    pub live: &'a [LiveSession],
+    pub force_busy: &'a [(String, String)],
+    pub owner_id: Uuid,
+    pub machine_id: Uuid,
+    pub stale: Duration,
+    pub now: DateTime<Utc>,
+    pub request: &'a RouteRequest,
+    pub bypass_limits: bool,
+    pub exhausted: &'a [FreeTierExhaustion],
+    pub schedule_rules: Option<ScheduleRules>,
+}
+
 /// Чистая функция выбора (§5.2 + §C1 пп. 5–7): уровень, канонизация через каталог,
 /// белый список, совместимость режима, `exclude_workdirs`, лимиты, параллельность.
 /// Первый прошедший кандидат выбран.
 pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
-    let RouteInputs {
+    let oracle = LegacyOracle {
+        limits: inputs.limits,
+        live: inputs.live,
+    };
+    route_core(
+        RouteCoreInputs {
+            policy: inputs.policy,
+            revision: inputs.revision,
+            whitelist: inputs.whitelist,
+            catalogs: inputs.catalogs,
+            stale: inputs.stale,
+            now: inputs.now,
+            request: inputs.request,
+            bypass_limits: inputs.bypass_limits,
+            exhausted: inputs.exhausted,
+            schedule_rules: inputs.schedule_rules,
+            force_busy: &[],
+        },
+        &oracle,
+    )
+}
+
+/// Выбор по владельческому снимку общей квоты: та же логика, что у [`route`],
+/// но пара подписки и её окна определяются чистым резолвером.
+pub fn route_quota(inputs: QuotaRouteInputs<'_>) -> Result<Decision, RouteError> {
+    let oracle = SnapshotOracle {
+        quota: inputs.quota,
+        live: inputs.live,
+        owner_id: inputs.owner_id,
+        machine_id: inputs.machine_id,
+    };
+    route_core(
+        RouteCoreInputs {
+            policy: inputs.policy,
+            revision: inputs.revision,
+            whitelist: inputs.whitelist,
+            catalogs: inputs.catalogs,
+            stale: inputs.stale,
+            now: inputs.now,
+            request: inputs.request,
+            bypass_limits: inputs.bypass_limits,
+            exhausted: inputs.exhausted,
+            schedule_rules: inputs.schedule_rules,
+            force_busy: inputs.force_busy,
+        },
+        &oracle,
+    )
+}
+
+fn route_core<O: QuotaOracle>(
+    inputs: RouteCoreInputs<'_>,
+    oracle: &O,
+) -> Result<Decision, RouteError> {
+    let RouteCoreInputs {
         policy,
         revision,
         whitelist,
         catalogs,
-        limits,
-        live,
         stale,
         now,
         request,
         bypass_limits,
         exhausted,
         schedule_rules,
+        force_busy,
     } = inputs;
     let task = policy.task_types.get(&request.task_type).ok_or_else(|| {
         let mut available: Vec<String> = policy.task_types.keys().cloned().collect();
@@ -1016,49 +1716,57 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
             ));
             continue;
         }
-        // 6. Лимиты провайдера.
-        // Квоту определяет подписка пары харнесс + модель; без подписки лимиты не проверяются.
-        // Приём расписаний судит тем же правилом, что маршрутизация и итоговая выдача:
-        // модель без подписки не держится окнами харнесса.
-        // Публичный статус провайдера по-прежнему идёт за харнессом.
+        // 6. Лимиты подписки: квоту определяет разрешённая пара харнесс + модель.
+        // Публичный статус провайдера по-прежнему идёт за физическим харнессом.
         let harness_provider =
             canterlot_proto::harness::provider_of(&candidate.harness).unwrap_or_default();
-        let quota =
-            subscription_registry::subscription_of(&candidate.harness, &resolved.id).map(|s| s.id);
-        let provider = quota.unwrap_or(harness_provider).to_owned();
-        let fable = provider == "claude" && is_fable_model(&resolved.id);
-        let unlimited = policy.unlimited_models.iter().any(|entry| {
-            entry == &resolved.id || *entry == format!("{}/{}", candidate.harness, resolved.id)
-        });
-        // Правила расписаний (окна приёма) действуют и на `unlimited_models`:
-        // исключение — про пороги дочерней политики, а не про красное окно.
-        let label = provider_label(&provider, limits.get(&provider), request.remote);
-        if !bypass_limits
-            && quota.is_some()
-            && (!unlimited || schedule_rules.is_some())
-            && let Some((verdict, reason)) = limits_verdict(
-                policy,
-                &provider,
-                &label,
-                limits.get(&provider),
-                stale,
-                now,
-                task.expected_minutes,
-                &mut nearest_reset,
-                fable,
-                schedule_rules,
-            )
+        let quota_choice = oracle.resolve_candidate(&candidate.harness, &resolved.id);
+        if let CandidateQuota::Conflict { reason } = &quota_choice
+            && !bypass_limits
         {
-            considered.push(skip(candidate, verdict, reason));
+            considered.push(skip(candidate, "quota_conflict", reason.clone()));
             continue;
         }
-        // 7. Параллельность.
+        if let CandidateQuota::Metered {
+            subscription, view, ..
+        } = &quota_choice
+        {
+            let fable = subscription.as_str() == "claude" && is_fable_model(&resolved.id);
+            let unlimited = policy.unlimited_models.iter().any(|entry| {
+                entry == &resolved.id || *entry == format!("{}/{}", candidate.harness, resolved.id)
+            });
+            let label = provider_label(subscription, Some(view), request.remote);
+            // Правила расписаний (окна приёма) действуют и на `unlimited_models`:
+            // исключение — про пороги дочерней политики, а не про красное окно.
+            if !bypass_limits
+                && (!unlimited || schedule_rules.is_some())
+                && let Some((verdict, reason)) = limits_verdict(
+                    policy,
+                    subscription,
+                    &label,
+                    Some(view),
+                    stale,
+                    now,
+                    task.expected_minutes,
+                    &mut nearest_reset,
+                    fable,
+                    schedule_rules,
+                )
+            {
+                considered.push(skip(candidate, verdict, reason));
+                continue;
+            }
+        }
+        // 7. Параллельность: потолок задан фактической парой харнесс + модель.
         let pair = format!("{}/{}", candidate.harness, resolved.id);
         if let Some(limit) = policy.max_parallel.get(&pair) {
-            let busy = live
-                .get(&(candidate.harness.clone(), resolved.id.clone()))
-                .copied()
-                .unwrap_or(0);
+            let mut busy = oracle.busy(&candidate.harness, &resolved.id, &quota_choice);
+            if force_busy
+                .iter()
+                .any(|(harness, model)| harness == &candidate.harness && model == &resolved.id)
+            {
+                busy = i64::MAX / 2;
+            }
             if busy >= *limit {
                 considered.push(skip(
                     candidate,
@@ -1082,11 +1790,10 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
             considered: Vec::new(),
         };
         // 8. Публичный статус провайдера: сбой — к следующему кандидату, остальное — заметка.
-        let status = limits
-            .get(harness_provider)
-            .and_then(|view| view.status.as_ref())
+        let status = oracle
+            .status(harness_provider)
             .filter(|status| status.level.is_notable());
-        if let Some(status) = status.filter(|status| status.level.is_outage()) {
+        if let Some(status) = status.as_ref().filter(|status| status.level.is_outage()) {
             considered.push(Considered {
                 harness: candidate.harness.clone(),
                 model: resolved.id.clone(),
@@ -1111,7 +1818,7 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
             ..decision
         });
     }
-    // Статус только советует: если прошёл лишь кандидат со сбоем провайдера, он и выбран.
+    // Статус только советует: если прошёл лишь кандидат со сбой провайдера, он и выбран.
     if let Some((index, decision)) = outage_fallback {
         let entry = &mut considered[index];
         entry.verdict = "chosen".to_owned();
@@ -1594,82 +2301,6 @@ pub async fn status_view(
         .collect())
 }
 
-/// Снимок лимитов и статуса провайдеров для маршрута с машины `machine_id`: по каждому
-/// провайдеру берётся учётная запись харнесса этой машины (нет харнесса — `owner`),
-/// так что подписка другой машины кандидата не краснит и не освобождает.
-pub async fn limits_view(
-    conn: &mut PgConnection,
-    machine_id: Uuid,
-) -> Result<HashMap<String, ProviderView>, sqlx::Error> {
-    let mut accounts: HashMap<String, String> = HashMap::new();
-    for offering in crate::limits::offerings(&mut *conn, None, Some(machine_id)).await? {
-        accounts
-            .entry(offering.provider)
-            .or_insert(offering.account);
-    }
-    // Все учётные записи провайдеров у владельца: у машин и в строках лимитов.
-    let owner_id: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
-        .bind(machine_id)
-        .fetch_one(&mut *conn)
-        .await?;
-    let mut known: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
-    for (provider, account) in crate::limits::offered_accounts(&mut *conn, owner_id).await? {
-        known.entry(provider).or_default().insert(account);
-    }
-    let all_rows = crate::limits::current(&mut *conn).await?;
-    for row in &all_rows {
-        known
-            .entry(row.provider.clone())
-            .or_default()
-            .insert(row.account.clone());
-    }
-    let current: Vec<_> = all_rows
-        .into_iter()
-        .filter(|row| {
-            row.account
-                == accounts
-                    .get(&row.provider)
-                    .map_or(canterlot_proto::limits::OWNER_ACCOUNT, String::as_str)
-        })
-        .collect();
-    let mut out = status_view(conn).await?;
-    for provider in current {
-        let window = |state: Option<crate::limits::WindowState>| {
-            state.map(|reading| WindowReading {
-                used_percent: f64::from(reading.used_permille) / 10.0,
-                observed_at: reading.observed_at,
-                resets_at: reading.resets_at,
-                forecast: reading.forecast,
-            })
-        };
-        out.insert(
-            provider.provider.clone(),
-            ProviderView {
-                weekly: window(provider.weekly),
-                five_hour: window(provider.five_hour),
-                monthly: window(provider.monthly),
-                weekly_fable: window(provider.weekly_fable),
-                reserve_active: provider.weekly_reserve_active,
-                reserve_resets_at: provider.weekly_reserve_resets_at,
-                status: provider.status,
-                ..ProviderView::default()
-            },
-        );
-    }
-    // Учётная запись целевой машины называется в объяснении, поэтому она нужна и тогда, когда
-    // показаний ещё нет.
-    for (provider, account) in &accounts {
-        let view = out.entry(provider.clone()).or_default();
-        view.account = Some(account.clone());
-    }
-    for (provider, set) in known {
-        if let Some(view) = out.get_mut(&provider) {
-            view.multi_account = set.len() > 1;
-        }
-    }
-    Ok(out)
-}
-
 /// Отпечаток занятых пар: живые делегированные сессии владельца с той же
 /// разрешённой парой: `working`, `stalled`, `idle` с очередью, ожидающий толчок.
 /// Потолок `max_parallel` бережёт подписку, поэтому считаются только сессии той же
@@ -1699,40 +2330,28 @@ async fn live_counts_filtered(
     machine_id: Uuid,
     children_only: bool,
 ) -> Result<HashMap<(String, String), i64>, sqlx::Error> {
-    let rows: Vec<(String, String, i64)> = sqlx::query_as(
-        "select c.harness,c.model,count(*) from conversations c
-          join conversation_derived d on d.conversation_id=c.id
-          left join machine_harnesses own on own.machine_id=c.machine_id and own.harness=c.harness
-          left join machine_harnesses target on target.machine_id=$3 and target.harness=c.harness
-          where c.owner_id=$1 and c.trashed_at is null
-            and coalesce(own.account,'owner')=coalesce(target.account,'owner')
-            and (not $2 or c.parent_conversation_id is not null)
-            and (d.activity_state in ('working','stalled')
-              or (d.activity_state='idle' and d.queue_queued > 0)
-              or exists(select 1 from nudge_rules r
-                        where r.conversation_id=c.id and r.state='pending')
-              -- Проекция отстаёт на мгновение: только что созданный делегат с ещё
-              -- не принятым вводом уже занимает слот параллельности. Остановленная
-              -- сессия с замершим вводом слот не держит: нужен живой процесс.
-              or (exists(select 1 from executions e
-                         where e.conversation_id=c.id
-                           and e.state not in ('stopped','failed','owner_lost'))
-                  and (exists(select 1 from inputs i
-                              where i.conversation_id=c.id and i.feed_seq is null
-                                and i.state in ('queued','dispatched','on_machine'))
-                       or exists(select 1 from queue_state q
-                                 where q.conversation_id=c.id and q.run_slot <> 'free'))))
-          group by c.harness,c.model",
-    )
-    .bind(owner)
-    .bind(children_only)
-    .bind(machine_id)
-    .fetch_all(conn)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(harness, model, count)| ((harness, model), count))
-        .collect())
+    let now = Utc::now();
+    let quota = load_quota_read(&mut *conn, owner, now).await?;
+    let live = load_live_sessions(&mut *conn, owner, children_only, &quota.snapshot).await?;
+    let mut out = HashMap::new();
+    for row in &live {
+        let evidence = model_evidence(&quota, machine_id, &row.harness, &row.model, true);
+        let target = resolve_target_quota(
+            &quota,
+            owner,
+            machine_id,
+            &row.harness,
+            &row.model,
+            evidence,
+        );
+        if let Some(needle) = target_live_key(&target)
+            && row.key.matches(&needle)
+        {
+            *out.entry((row.harness.clone(), row.model.clone()))
+                .or_insert(0) += row.count;
+        }
+    }
+    Ok(out)
 }
 
 /// Пресет политики по ссылке (`clean`, UUID) или названию; иначе пресет
@@ -1826,6 +2445,77 @@ pub async fn machine_headroom(
     })
 }
 
+/// Повторная проверка точной цели одобренного маршрута: статус остаётся
+/// советующим, а квота, привязка и активный резерв проверяются заново без
+/// подмены исполнителя.
+#[allow(clippy::too_many_arguments)]
+pub async fn recheck_exact_target(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    harness: &str,
+    model: &str,
+    policy: &Policy,
+    expected_minutes: i64,
+    stale: Duration,
+    now: DateTime<Utc>,
+    remote: bool,
+) -> Result<(), String> {
+    let quota = load_quota_read(conn, owner_id, now)
+        .await
+        .map_err(|_| "quota limits are unavailable".to_owned())?;
+    let listed = quota
+        .snapshot
+        .harness(machine_id, harness)
+        .is_some_and(|harness| harness.lists_model(model));
+    let evidence = ModelEvidence::from_delivery(false, listed);
+    let target = resolve_target_quota(&quota, owner_id, machine_id, harness, model, evidence);
+    match target {
+        TargetQuota::Conflict { reason, .. } => Err(reason),
+        TargetQuota::Outside { .. } => Ok(()),
+        TargetQuota::Subscription {
+            pair,
+            mut view,
+            multi_account,
+            ..
+        }
+        | TargetQuota::Fallback {
+            pair,
+            mut view,
+            multi_account,
+            ..
+        } => {
+            let unlimited = policy
+                .unlimited_models
+                .iter()
+                .any(|entry| entry == model || *entry == format!("{harness}/{model}"));
+            if unlimited {
+                return Ok(());
+            }
+            view.account = Some(pair.account.clone());
+            view.multi_account = multi_account;
+            let label = provider_label(&pair.subscription, Some(&view), remote);
+            let fable = pair.subscription == "claude" && is_fable_model(model);
+            let mut nearest_reset = None;
+            if let Some((verdict, reason)) = limits_verdict(
+                policy,
+                &pair.subscription,
+                &label,
+                Some(&view),
+                stale,
+                now,
+                expected_minutes,
+                &mut nearest_reset,
+                fable,
+                None,
+            ) {
+                return Err(format!("{verdict}: {reason}"));
+            }
+            Ok(())
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Инструмент `route_preview`
 // ---------------------------------------------------------------------------
@@ -1880,8 +2570,8 @@ pub async fn preview(
     let machine = target.unwrap_or(caller.machine_id);
     let catalogs = load_catalogs(&mut tx, machine).await?;
     let list = whitelist::view(&mut tx, caller.owner_id).await?;
-    let limits = limits_view(&mut tx, machine).await?;
-    let live = live_counts(&mut tx, caller.owner_id, machine).await?;
+    let quota = load_quota_read(&mut tx, caller.owner_id, Utc::now()).await?;
+    let live = load_live_sessions(&mut tx, caller.owner_id, true, &quota.snapshot).await?;
     let workdir = match target {
         Some(target) => {
             super::spawn::remote_workdir(&mut tx, target, args.workdir.as_deref()).await?
@@ -1933,13 +2623,16 @@ pub async fn preview(
     };
     let existing = policy.task_types.contains_key(task_type);
     let exhausted = crate::free_tier::active_in_tx(&mut tx, machine, now).await?;
-    match route(RouteInputs {
+    match route_quota(QuotaRouteInputs {
         policy: &policy,
         revision,
         whitelist: &list.entries,
         catalogs: &catalogs,
-        limits: &limits,
+        quota: &quota,
         live: &live,
+        force_busy: &[],
+        owner_id: caller.owner_id,
+        machine_id: machine,
         stale: context.routing_stale,
         now,
         request: &request,

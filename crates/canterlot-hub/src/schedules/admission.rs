@@ -1,5 +1,7 @@
 //! Приём заявленного запуска: проверки, предпроверка и dispatch вне тика.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -13,9 +15,10 @@ use crate::{
     http::AppState,
     limit_settings, limits,
     model::HoldReason,
+    quota_store::{GrantValidation, validate_reserve_grant_in_tx},
     scheduler::Scheduler,
     session::{CAPABILITY_SCHEDULE_PRECHECK_V1, PrecheckFailure},
-    session_tools::routing::{self, RouteError, RouteInputs, RouteRequest},
+    session_tools::routing::{self, QuotaRouteInputs, RouteError, RouteRequest},
 };
 
 use super::{
@@ -411,11 +414,7 @@ async fn admit_inner(
         let model = if copy_model {
             row.1.unwrap_or_default()
         } else {
-            crate::limits_exemption::next_model(
-                row.1.as_deref().unwrap_or_default(),
-                row.2.as_ref(),
-            )
-            .to_owned()
+            effective_next_model(row.1.as_deref().unwrap_or_default(), row.2.as_ref()).to_owned()
         };
         ResolvedExecutor {
             harness: row.0,
@@ -444,17 +443,15 @@ async fn admit_inner(
     // Зонд лимитов (`known`/`unknown`) едет в журнал запуска дальше.
     let mut limits_probe = json!({"limits": "unknown"});
     if !run_anyway && !provider.is_empty() {
-        let account = schedule_account(&mut conn, machine_id, &executor.harness).await?;
         let (skip, probe) = limits_skip(
             &mut conn,
             schedule.owner_id,
             machine_id,
             &executor.harness,
-            provider,
-            &account,
             &executor.model,
             existing_conversation,
             copy_model,
+            None,
             scheduler.limits_config(),
             Utc::now(),
         )
@@ -563,20 +560,16 @@ async fn resolve_route(
         .await
         .map_err(|_| Skip::new(RunState::Failed, "whitelist_unavailable"))?
         .entries;
-    let limits = routing::limits_view(conn, machine_id)
+    let now = Utc::now();
+    let quota = routing::load_quota_read(conn, schedule.owner_id, now)
         .await
         .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?;
     // Занятость считаем с корнями (F): запланированные сессии — корни, как
     // интерактивные. Занятая пара отбрасывает кандидата в маршрутизации,
     // и выбор падает на свободный запасной, а не в отказ на dispatch.
-    let mut live = routing::live_counts_with_roots(conn, schedule.owner_id, machine_id)
+    let live = routing::load_live_sessions(conn, schedule.owner_id, false, &quota.snapshot)
         .await
         .map_err(|_| Skip::new(RunState::Failed, "live_counts_unavailable"))?;
-    // Пара, ставшая занятой после маршрутизации (dispatch под замками), не
-    // выбирается снова: следующий кандидат вместо отказа.
-    for pair in busy_after_routing {
-        live.insert(pair.clone(), i64::MAX / 2);
-    }
     // Правила расписаний общие с приёмом: тот же порог остатка и свежесть.
     let settings = limit_settings::effective(conn, schedule.owner_id, scheduler.limits_config())
         .await
@@ -585,7 +578,6 @@ async fn resolve_route(
         danger_remaining_pct: f64::from(settings.danger_remaining_pct),
         fresh_for: scheduler.limits_config().stale_after,
     };
-    let now = Utc::now();
     let exhausted = crate::free_tier::active_in_tx(conn, machine_id, now)
         .await
         .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?;
@@ -605,13 +597,16 @@ async fn resolve_route(
         workdir,
         remote: false,
     };
-    let decision = routing::route(RouteInputs {
+    let decision = routing::route_quota(QuotaRouteInputs {
         policy: &policy,
         revision,
         whitelist: &whitelist,
         catalogs: &catalogs,
-        limits: &limits,
+        quota: &quota,
         live: &live,
+        force_busy: busy_after_routing,
+        owner_id: schedule.owner_id,
+        machine_id,
         stale: scheduler.routing_stale(),
         now,
         request: &request,
@@ -674,16 +669,70 @@ async fn resolve_route(
     })
 }
 
-/// Учётная запись лимитов запуска: метка харнесса исполнителя на машине расписания.
-/// Подписка у каждой записи своя, поэтому окна и удержания читаются по ней.
-async fn schedule_account(
+fn pending_model(pending: Option<&Value>) -> Option<&str> {
+    pending
+        .and_then(|value| value.get("model"))
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty())
+}
+
+fn effective_next_model<'a>(current: &'a str, pending: Option<&'a Value>) -> &'a str {
+    pending_model(pending).unwrap_or(current)
+}
+
+async fn read_target_row(
     conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<Option<(String, String, Option<Value>)>, sqlx::Error> {
+    let row: Option<(String, Option<String>, Option<Value>)> = sqlx::query_as(
+        "select c.harness,c.model,c.pending_settings from conversations c where c.id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|(harness, model, pending)| (harness, model.unwrap_or_default(), pending)))
+}
+
+async fn prelock_existing_pairs(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
     machine_id: Uuid,
-    harness: &str,
-) -> Result<String, Skip> {
-    limits::harness_account(conn, machine_id, harness)
+    conversation_id: Uuid,
+    copy_model: bool,
+    now: DateTime<Utc>,
+) -> Result<BTreeSet<(String, String)>, Skip> {
+    let (harness, current, pending) = read_target_row(&mut *conn, conversation_id)
         .await
-        .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))
+        .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?
+        .ok_or_else(|| Skip::new(RunState::Failed, "conversation_not_found"))?;
+    let quota = routing::load_quota_read(&mut *conn, owner_id, now)
+        .await
+        .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?;
+    let mut pairs = BTreeSet::new();
+    if let Some(key) = routing::harness_lock_key(&quota, machine_id, &harness) {
+        pairs.insert(key);
+    }
+    {
+        let mut add_model = |model: &str, is_pending: bool| {
+            let evidence = routing::model_evidence(&quota, machine_id, &harness, model, is_pending);
+            let target = routing::resolve_target_quota(
+                &quota, owner_id, machine_id, &harness, model, evidence,
+            );
+            for key in routing::target_lock_keys(&target) {
+                pairs.insert(key);
+            }
+        };
+        add_model(&current, false);
+        if !copy_model && let Some(model) = pending_model(pending.as_ref()) {
+            add_model(model, true);
+        }
+    }
+    for (provider, account) in &pairs {
+        limits::share_provider(&mut *conn, provider, account)
+            .await
+            .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?;
+    }
+    Ok(pairs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -691,151 +740,247 @@ async fn limits_skip(
     conn: &mut PgConnection,
     owner_id: Uuid,
     machine_id: Uuid,
-    harness: &str,
-    provider: &str,
-    account: &str,
-    model: &str,
+    harness_arg: &str,
+    model_arg: &str,
     existing_conversation: Option<Uuid>,
     copy_model: bool,
+    prelocked: Option<&BTreeSet<(String, String)>>,
     config: &LimitsConfig,
     now: DateTime<Utc>,
 ) -> Result<(Option<Value>, Value), Skip> {
-    // Замки раньше чтений (8): сначала разделяемая строка пары (провайдер, учётная запись),
-    // затем очередь существующей сессии — как у обычной отправки. В транзакции
-    // dispatch замки держатся до commit, поэтому окно не краснеет и
-    // удержание не встаёт между чтением и замком.
-    if !provider.is_empty() {
-        limits::share_provider(conn, provider, account)
+    let initial = routing::load_quota_read(conn, owner_id, now)
+        .await
+        .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?;
+    let (harness, current_model, pending) = if let Some(conversation_id) = existing_conversation {
+        read_target_row(conn, conversation_id)
             .await
-            .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?;
+            .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?
+            .ok_or_else(|| Skip::new(RunState::Failed, "conversation_not_found"))?
+    } else {
+        (harness_arg.to_owned(), model_arg.to_owned(), None)
+    };
+    // Замки пар — по возрастанию физической и эффективной пары — до очереди.
+    let mut locked_pairs = prelocked.cloned().unwrap_or_default();
+    if prelocked.is_none() {
+        if let Some(key) = routing::harness_lock_key(&initial, machine_id, &harness) {
+            locked_pairs.insert(key);
+        }
+        {
+            let mut add_model = |model: &str, is_pending: bool| {
+                let evidence =
+                    routing::model_evidence(&initial, machine_id, &harness, model, is_pending);
+                let target = routing::resolve_target_quota(
+                    &initial, owner_id, machine_id, &harness, model, evidence,
+                );
+                for key in routing::target_lock_keys(&target) {
+                    locked_pairs.insert(key);
+                }
+            };
+            if existing_conversation.is_some() {
+                add_model(&current_model, false);
+                if !copy_model && let Some(model) = pending_model(pending.as_ref()) {
+                    add_model(model, true);
+                }
+            } else {
+                add_model(model_arg, true);
+            }
+        }
+        for (provider, account) in &locked_pairs {
+            limits::share_provider(&mut *conn, provider, account)
+                .await
+                .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?;
+        }
     }
-    let mut model = model.to_owned();
     if let Some(conversation_id) = existing_conversation {
         sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
             .bind(conversation_id)
             .fetch_optional(&mut *conn)
             .await
             .map_err(|_| Skip::new(RunState::Failed, "queue_unavailable"))?;
-        if copy_model {
-            // Копия отчёта идёт на подтверждённой модели родителя, а не на ожидающей
-            // смене: сверка по ней же решает, тратит ли копия подписку харнесса.
-            if crate::limits_exemption::confirmed_delivery_in_tx(conn, conversation_id)
+    }
+    // Перечитываем снимок и авторитетную модель под замками: ожидающая смена
+    // у входящего в разговор важнее подтверждённой, копия отчёта идёт только по
+    // подтверждённой модели родителя.
+    let quota = routing::load_quota_read(conn, owner_id, now)
+        .await
+        .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?;
+    let (harness, effective_model, is_pending) =
+        if let Some(conversation_id) = existing_conversation {
+            let (harness, current, pending) = read_target_row(conn, conversation_id)
                 .await
                 .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?
-                .is_some_and(|delivery| delivery.exempt)
-            {
-                return Ok((None, json!({"limits": "unmetered"})));
+                .ok_or_else(|| Skip::new(RunState::Failed, "conversation_not_found"))?;
+            if copy_model {
+                (harness, current, false)
+            } else if let Some(model) = pending_model(pending.as_ref()) {
+                (harness, model.to_owned(), true)
+            } else {
+                (harness, current, false)
             }
         } else {
-            // Авторитетная модель под замком очереди: её меняет транзакция подтверждённых
-            // настроек, проекция может отставать. Ожидающая смена важнее действующей.
-            // Решение здесь и в итоговой выдаче одно.
-            if let Some(delivery) =
-                crate::limits_exemption::next_delivery_in_tx(conn, conversation_id)
-                    .await
-                    .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?
-            {
-                model = delivery.model;
-                if delivery.exempt {
-                    return Ok((None, json!({"limits": "unmetered"})));
-                }
-            }
-        }
-    } else if crate::limits_exemption::launch_delivery_in_tx(conn, machine_id, harness, &model)
-        .await
-        .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?
-        .exempt
-    {
-        return Ok((None, json!({"limits": "unmetered"})));
+            (harness_arg.to_owned(), model_arg.to_owned(), true)
+        };
+    let evidence =
+        routing::model_evidence(&quota, machine_id, &harness, &effective_model, is_pending);
+    let target = routing::resolve_target_quota(
+        &quota,
+        owner_id,
+        machine_id,
+        &harness,
+        &effective_model,
+        evidence,
+    );
+    let target_keys = routing::target_lock_keys(&target);
+    let physical_key = routing::harness_lock_key(&quota, machine_id, &harness);
+    let drift = target_keys.iter().any(|key| !locked_pairs.contains(key))
+        || physical_key
+            .as_ref()
+            .is_some_and(|key| !locked_pairs.contains(key));
+    if drift {
+        // Под очередью новые пары не берутся: расхождение привязки прерывает попытку.
+        return Err(Skip::with(
+            RunState::Failed,
+            json!({"reason": "quota_binding_changed"}),
+        ));
     }
+    let (pair, view, identity) = match target {
+        routing::TargetQuota::Subscription {
+            pair,
+            view,
+            identity,
+            ..
+        } => (pair, view, Some(identity)),
+        routing::TargetQuota::Fallback { pair, view, .. } => (pair, view, None),
+        routing::TargetQuota::Outside { .. } => {
+            return Ok((None, json!({"limits": "unmetered"})));
+        }
+        routing::TargetQuota::Conflict { reason, .. } => {
+            return Err(Skip::with(
+                RunState::Failed,
+                json!({"reason": "quota_conflict", "detail": reason}),
+            ));
+        }
+    };
     let settings = limit_settings::effective(conn, owner_id, config)
         .await
         .map_err(|_| Skip::new(RunState::Failed, "limit_settings_unavailable"))?;
-    let all = limits::current_for(conn, Some((provider, account)))
-        .await
-        .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?;
     // Предикат окон один с маршрутизацией (`schedule_window_verdict`):
     // строгое сравнение остатка, как PWA, только свежие показания.
     let mut probe = json!({"limits": "unknown"});
-    if let Some(entry) = all.first() {
-        // Окно Fable — только для Claude-моделей Fable, как в маршрутизации.
-        let fable = provider == "claude" && model.to_ascii_lowercase().contains("fable");
-        let reading = |window: Option<&limits::WindowState>| {
-            window.map(|w| {
-                (
-                    f64::from(w.used_permille) / 10.0,
-                    w.observed_at,
-                    w.resets_at,
-                )
-            })
-        };
-        let mut windows = vec![
-            ("five_hour", reading(entry.five_hour.as_ref())),
-            ("weekly", reading(entry.weekly.as_ref())),
-        ];
-        if fable {
-            windows.push(("weekly_fable", reading(entry.weekly_fable.as_ref())));
-        }
-        let verdict = routing::schedule_window_verdict(
-            windows,
-            routing::ScheduleRules {
-                danger_remaining_pct: f64::from(settings.danger_remaining_pct),
-                fresh_for: config.stale_after,
-            },
-            now,
-        );
-        if let Some((name, remaining)) = verdict.red {
-            return Ok((
-                Some(json!({"reason": "red_window", "window": name, "remaining_pct": remaining})),
-                probe,
-            ));
-        }
-        if verdict.known {
-            probe = json!({"limits": "known"});
-        }
+    let fable =
+        pair.subscription == "claude" && effective_model.to_ascii_lowercase().contains("fable");
+    let reading = |window: Option<&routing::WindowReading>| {
+        window.map(|w| (w.used_percent, w.observed_at, w.resets_at))
+    };
+    let mut windows = vec![
+        ("five_hour", reading(view.five_hour.as_ref())),
+        ("weekly", reading(view.weekly.as_ref())),
+    ];
+    if fable {
+        windows.push(("weekly_fable", reading(view.weekly_fable.as_ref())));
     }
-    if let Some(conversation_id) = existing_conversation {
-        // Замок уже взят выше: повторное чтение видит то же состояние.
-        let (holds, override_active): (sqlx::types::Json<Vec<HoldReason>>, bool) = sqlx::query_as(
-            "select hold_reasons,coalesce(reserve_override_until>clock_timestamp(),false)
-             from queue_state join conversations on conversations.id=queue_state.conversation_id
-             where queue_state.conversation_id=$1",
-        )
-        .bind(conversation_id)
-        .fetch_one(conn)
-        .await
-        .map_err(|_| Skip::new(RunState::Failed, "queue_unavailable"))?;
-        if !override_active
-            && holds.0.iter().any(|hold| {
-                matches!(
-                    hold,
-                    HoldReason::QuotaExhausted { provider: p, account: a, .. } | HoldReason::WeeklyReserve { provider: p, account: a, .. }
-                        if p == provider && a == account
-                )
-            })
+    let verdict = routing::schedule_window_verdict(
+        windows,
+        routing::ScheduleRules {
+            danger_remaining_pct: f64::from(settings.danger_remaining_pct),
+            fresh_for: config.stale_after,
+        },
+        now,
+    );
+    if let Some((name, remaining)) = verdict.red {
+        return Ok((
+            Some(json!({
+                "reason": "red_window",
+                "window": name,
+                "remaining_pct": remaining,
+                "provider": pair.subscription,
+                "account": pair.account
+            })),
+            probe,
+        ));
+    }
+    if verdict.known {
+        probe = json!({"limits": "known"});
+    }
+    // Недельный резерв читается из строки эффективной пары, а не только из
+    // проекции удержаний; голый срок разрешения не действует.
+    let active_reserve = view.reserve_active;
+    if existing_conversation.is_some() && !copy_model {
+        let conversation_id = existing_conversation.unwrap();
+        let (holds,): (sqlx::types::Json<Vec<HoldReason>>,) =
+            sqlx::query_as("select hold_reasons from queue_state where conversation_id=$1")
+                .bind(conversation_id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|_| Skip::new(RunState::Failed, "queue_unavailable"))?;
+        let has_quota_hold = holds.0.iter().any(|hold| {
+            matches!(
+                hold,
+                HoldReason::QuotaExhausted { provider, account, .. }
+                    if provider == &pair.subscription && account == &pair.account
+            )
+        });
+        let has_weekly_hold = holds.0.iter().any(|hold| {
+            matches!(
+                hold,
+                HoldReason::WeeklyReserve { provider, account, .. }
+                    if provider == &pair.subscription && account == &pair.account
+            )
+        });
+        let weekly_blocked = active_reserve || has_weekly_hold;
+        let mut grant_active = false;
+        if weekly_blocked
+            && !has_quota_hold
+            && let Some(identity) = identity.as_ref()
         {
-            return Ok((Some(json!({"reason": "queue_hold", "provider": provider})), probe));
+            match validate_reserve_grant_in_tx(
+                &mut *conn,
+                owner_id,
+                conversation_id,
+                &pair,
+                identity,
+                now,
+            )
+            .await
+            {
+                Ok(GrantValidation::Active(_)) => grant_active = true,
+                Ok(_) => {}
+                Err(_) => {
+                    return Err(Skip::new(RunState::Failed, "database_unavailable"));
+                }
+            }
         }
-    } else if !provider.is_empty() {
-        let holds = crunch_holds(conn, provider, account).await?;
-        if !holds.is_empty() {
+        if has_quota_hold {
             return Ok((
-                Some(json!({"reason": "initial_hold", "provider": provider})),
+                Some(json!({
+                    "reason": "queue_hold",
+                    "provider": pair.subscription,
+                    "account": pair.account
+                })),
                 probe,
             ));
         }
+        if weekly_blocked && !grant_active {
+            return Ok((
+                Some(json!({
+                    "reason": "queue_hold",
+                    "provider": pair.subscription,
+                    "account": pair.account
+                })),
+                probe,
+            ));
+        }
+    } else if active_reserve {
+        return Ok((
+            Some(json!({
+                "reason": "initial_hold",
+                "provider": pair.subscription,
+                "account": pair.account
+            })),
+            probe,
+        ));
     }
     Ok((None, probe))
-}
-
-async fn crunch_holds(
-    conn: &mut PgConnection,
-    provider: &str,
-    account: &str,
-) -> Result<Vec<HoldReason>, Skip> {
-    crate::crunch::initial_holds_in_tx(conn, provider, account)
-        .await
-        .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))
 }
 
 async fn precheck(
@@ -1103,16 +1248,19 @@ async fn dispatch(
             let Some(limit) = policy.max_parallel.get(&pair) else {
                 break;
             };
-            // Тот же запрос занятости, что в маршрутизации (с корнями и
-            // ожидающими толчками): иначе явный исполнитель и маршрут расходятся.
-            let busy: i64 =
-                routing::live_counts_with_roots(&mut tx, schedule.owner_id, busy_machine)
-                    .await
-                    .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
-                    .map_err(fail)?
-                    .get(&(executor.harness.clone(), executor.model.clone()))
-                    .copied()
-                    .unwrap_or(0);
+            // Та же занятость по эффективной паре, что в маршрутизации (с корнями
+            // и ожидающими толчками): иначе явный исполнитель и маршрут расходятся.
+            let busy = routing::live_busy_for(
+                &mut tx,
+                schedule.owner_id,
+                busy_machine,
+                false,
+                &executor.harness,
+                &executor.model,
+            )
+            .await
+            .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
+            .map_err(fail)?;
             let injected = super::fault::hit(schedule.id, super::fault::Fault::BusyAfterRouting);
             if busy < *limit && !injected {
                 break;
@@ -1139,9 +1287,8 @@ async fn dispatch(
         }
     }
     // Действующая модель существующей сессии перечитывается под замками (8):
-    // сначала разделяемая строка провайдера, затем очередь, и только потом
-    // чтение. До предпроверки модель могла смениться, окно — вместе с ней.
-    // Учётная запись — метка харнесса исполнителя на машине расписания.
+    // сначала разделяемые строки физической и эффективной пар, затем очередь,
+    // и только потом чтение. До предпроверки модель могла смениться, окно — вместе с ней.
     let schedule_machine: Uuid = match &schedule.target {
         ScheduleTarget::NewSession { machine_id, .. } => *machine_id,
         other => match other.conversation_id() {
@@ -1156,16 +1303,19 @@ async fn dispatch(
             None => Uuid::nil(),
         },
     };
-    let account = schedule_account(&mut tx, schedule_machine, &executor.harness)
+    let copy_model = matches!(&schedule.target, ScheduleTarget::SessionReport { .. });
+    let mut locked_pairs: Option<BTreeSet<(String, String)>> = None;
+    if let Some(conversation_id) = schedule.target.conversation_id() {
+        let pairs = prelock_existing_pairs(
+            &mut tx,
+            schedule.owner_id,
+            schedule_machine,
+            conversation_id,
+            copy_model,
+            Utc::now(),
+        )
         .await
         .map_err(fail)?;
-    if let Some(conversation_id) = schedule.target.conversation_id() {
-        if !provider.is_empty() {
-            limits::share_provider(&mut tx, &provider, &account)
-                .await
-                .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))
-                .map_err(fail)?;
-        }
         sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
             .bind(conversation_id)
             .fetch_optional(&mut *tx)
@@ -1184,10 +1334,7 @@ async fn dispatch(
                    from conversations c where c.id = $1",
         )
         .bind(conversation_id)
-        .bind(matches!(
-            &schedule.target,
-            ScheduleTarget::SessionReport { .. }
-        ))
+        .bind(copy_model)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
@@ -1219,6 +1366,7 @@ async fn dispatch(
             }
             executor.model = model;
         }
+        locked_pairs = Some(pairs);
     }
     // Повторная проверка лимитов внутри транзакции dispatch под замками:
     // между ранней проверкой и commit лежит ожидание воркера,
@@ -1231,11 +1379,10 @@ async fn dispatch(
             schedule.owner_id,
             schedule_machine,
             &executor.harness,
-            &provider,
-            &account,
             &executor.model,
             existing,
-            matches!(&schedule.target, ScheduleTarget::SessionReport { .. }),
+            copy_model,
+            locked_pairs.as_ref(),
             scheduler.limits_config(),
             Utc::now(),
         )

@@ -982,8 +982,12 @@ pub(crate) async fn validate_routed(
     let remote = machine != caller.machine_id;
     let catalogs = super::routing::load_catalogs(conn, machine).await?;
     let list = whitelist::view(conn, caller.owner_id).await?;
-    let limits = super::routing::limits_view(conn, machine).await?;
-    let live = super::routing::live_counts(conn, caller.owner_id, machine).await?;
+    let quota = super::routing::load_quota_read(conn, caller.owner_id, now).await?;
+    let live = if bypass_queue {
+        Vec::new()
+    } else {
+        super::routing::load_live_sessions(conn, caller.owner_id, true, &quota.snapshot).await?
+    };
     let exhausted = crate::free_tier::active_in_tx(conn, machine, now).await?;
     let place = place_for(
         conn,
@@ -1008,20 +1012,18 @@ pub(crate) async fn validate_routed(
         workdir,
         remote,
     };
-    // «Запустить сейчас» не смотрит лимиты, но сбой провайдера по-прежнему уводит к другому.
-    let no_limits = if bypass_queue {
-        super::routing::status_view(conn).await?
-    } else {
-        std::collections::HashMap::new()
-    };
-    let no_live = std::collections::HashMap::new();
-    let mut decision = match super::routing::route(super::routing::RouteInputs {
+    // «Запустить сейчас» не смотрит лимиты и занятость, но сбой провайдера по-прежнему
+    // уводит к другому кандидату по статусу физического провайдера.
+    let mut decision = match super::routing::route_quota(super::routing::QuotaRouteInputs {
         policy: &policy,
         revision,
         whitelist: &list.entries,
         catalogs: &catalogs,
-        limits: if bypass_queue { &no_limits } else { &limits },
-        live: if bypass_queue { &no_live } else { &live },
+        quota: &quota,
+        live: &live,
+        force_busy: &[],
+        owner_id: caller.owner_id,
+        machine_id: machine,
         stale: context.routing_stale,
         now,
         request: &request,
@@ -1977,12 +1979,16 @@ fn denied(request: Uuid, depth: i32, message: Option<&str>) -> Resolution {
     }
 }
 
-fn failed(request: Uuid, depth: i32, code: &str) -> Resolution {
+fn failed(request: Uuid, depth: i32, code: &str, message: Option<&str>) -> Resolution {
+    let detail = message
+        .filter(|message| !message.trim().is_empty())
+        .map(|message| format!(" ({message})"))
+        .unwrap_or_default();
     Resolution {
         state: RequestState::DecisionNotApplied,
         reason: code.to_owned(),
         text: format!(
-            "[canterlot] The owner allowed your session_spawn request {request}, but the session could not start: {code}."
+            "[canterlot] The owner allowed your session_spawn request {request}, but the session could not start: {code}{detail}."
         ),
         origin: origin::note_origin(depth),
         event: origin::HubEvent::approval("failed", request, None, Some(code)),
@@ -2037,6 +2043,41 @@ async fn allow(conn: &mut PgConnection, launch: Launch<'_>) -> Result<Started, T
     // Владелец одобрял карточку без пометки: стать сильнее родителя запуск не может.
     if mode.wider_than_parent && !launch.spec.wider_than_parent {
         return Err(ToolError::new(ToolErrorCode::PermissionModeTooWide));
+    }
+    // Маршрутизированная карточка одобряет конкретного исполнителя: точную цель
+    // перепроверяем без выбора запасного кандидата. Явный ручной запуск остаётся
+    // ручным и квотой маршрута не режется.
+    if launch.spec.routing.is_some() {
+        let (policy, _) = super::routing::load_policy(conn, launch.owner).await?;
+        let expected_minutes = launch
+            .spec
+            .routing
+            .as_ref()
+            .and_then(|value| {
+                serde_json::from_value::<super::routing::Decision>(value.clone()).ok()
+            })
+            .map(|decision| decision.expected_minutes)
+            .unwrap_or(super::routing::DEFAULT_EXPECTED_MINUTES);
+        let remote = launch.machine != launch.parent.machine_id;
+        if let Err(reason) = super::routing::recheck_exact_target(
+            conn,
+            launch.owner,
+            launch.machine,
+            &launch.spec.harness,
+            &launch.spec.model,
+            &policy,
+            expected_minutes,
+            std::time::Duration::from_secs(30 * 60),
+            Utc::now(),
+            remote,
+        )
+        .await
+        {
+            return Err(ToolError::with_message(
+                ToolErrorCode::NoExecutorAvailable,
+                reason,
+            ));
+        }
     }
     // Вложенная точка сохранения на уже открытой транзакции, не новое соединение.
     let mut attempt = conn.begin().await?; // db::begin: savepoint
@@ -2115,7 +2156,12 @@ pub(crate) async fn run_job(
             };
             match outcome {
                 Ok(child) => started(request_id, &spec, &child),
-                Err(error) => failed(request_id, depth, error.code.as_str()),
+                Err(error) => failed(
+                    request_id,
+                    depth,
+                    error.code.as_str(),
+                    Some(error.message.as_str()),
+                ),
             }
         }
         (
@@ -2125,7 +2171,7 @@ pub(crate) async fn run_job(
             }),
             _,
         ) => denied(request_id, depth, message.as_deref()),
-        _ => failed(request_id, depth, "invalid_payload"),
+        _ => failed(request_id, depth, "invalid_payload", None),
     };
     let close = json!({
         "action": "spawn_close",
@@ -2249,7 +2295,7 @@ pub(crate) async fn abandon_spawn_in_tx(
         .bind(parent_id)
         .fetch_one(&mut *conn)
         .await?;
-    let resolution = failed(request_id, depth.unwrap_or(0), REASON_JOB_FAILED);
+    let resolution = failed(request_id, depth.unwrap_or(0), REASON_JOB_FAILED, None);
     subs::insert_job(
         conn,
         owner,

@@ -7,9 +7,7 @@ use canterlot_hub::{
     config::SessionToolsConfig,
     dispatcher::Dispatcher,
     http,
-    limits::{
-        DataConfidence, Observation, ObservationSource, Window, record_observation_in_tx,
-    },
+    limits::{DataConfidence, Observation, ObservationSource, Window, record_observation_in_tx},
     quota_identity::{BindingKey, BindingTarget, ProviderGroup, QuotaPair},
     quota_store::set_override_in_tx,
     session::Registry,
@@ -1453,12 +1451,7 @@ async fn observe_account(
     tx.commit().await.unwrap();
 }
 
-async fn set_routing(
-    pool: &PgPool,
-    owner: Uuid,
-    policy: Value,
-    whitelist: Value,
-) {
+async fn set_routing(pool: &PgPool, owner: Uuid, policy: Value, whitelist: Value) {
     sqlx::query("update owners set routing_policy=$2, spawn_whitelist=$3 where id=$1")
         .bind(owner)
         .bind(policy)
@@ -1472,11 +1465,13 @@ async fn set_routing(
 async fn pi_openai_codex_uses_codex_pair_by_account_and_manual_binding_wins() {
     let pool = canterlot_hub::testkit::db().await;
     let f = Fx::new(pool).await;
-    sqlx::query("update machine_harnesses set account='work' where machine_id=$1 and harness='codex'")
-        .bind(f.machine)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "update machine_harnesses set account='work' where machine_id=$1 and harness='codex'",
+    )
+    .bind(f.machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     catalog_account(
         &f.pool,
         f.machine,
@@ -1671,6 +1666,7 @@ async fn pi_opencode_go_and_api_openai_do_not_cross_quotas_and_kimi_stays_native
                     {"harness": "pi", "model": "kimi-coding/k3", "effort": "high"}
                 ]}
             },
+            "providers": {"opencode": {"max_weekly_percent": 95, "max_five_hour_percent": 95, "max_monthly_percent": 95}},
             "unknown_limits": "skip"
         }),
         json!([
@@ -1723,12 +1719,19 @@ async fn pi_opencode_go_and_api_openai_do_not_cross_quotas_and_kimi_stays_native
 async fn remote_pi_only_uses_exact_remote_account_and_conflict_is_not_retried_as_outside() {
     let pool = canterlot_hub::testkit::db().await;
     let f = Fx::new(pool).await;
-    sqlx::query("update machine_harnesses set account='work' where machine_id=$1 and harness='codex'")
-        .bind(f.machine)
+    sqlx::query(
+        "update machine_harnesses set account='work' where machine_id=$1 and harness='codex'",
+    )
+    .bind(f.machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let remote = second_machine(&f.pool, f.owner, "pi-only").await;
+    sqlx::query("update machines set allowed_roots='[\"/tmp\"]' where id=$1")
+        .bind(remote)
         .execute(&f.pool)
         .await
         .unwrap();
-    let remote = second_machine(&f.pool, f.owner, "pi-only").await;
     catalog_account(
         &f.pool,
         remote,
@@ -1796,4 +1799,106 @@ async fn remote_pi_only_uses_exact_remote_account_and_conflict_is_not_retried_as
         "{}",
         error.message
     );
+}
+
+#[tokio::test]
+async fn missing_stale_and_projected_windows_keep_their_separate_policies() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    set_routing(
+        &f.pool,
+        f.owner,
+        json!({
+            "task_types": {"probe": {"title": "Probe", "candidates": [
+                {"harness": "codex", "model": "gpt-6.1-sol", "effort": "high"}
+            ]}},
+            "providers": {"codex": {"max_weekly_percent": 80, "max_five_hour_percent": 80}},
+            "unknown_limits": "skip"
+        }),
+        json!([{"harness": "codex", "model": "gpt-6.1-sol"}]),
+    )
+    .await;
+    // Отсутствующее показание при skip — неизвестность, а не освобождение.
+    let error = f
+        .call("routing.preview", json!({"task_type": "probe"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Code::NoExecutorAvailable, "{}", error.message);
+    assert!(
+        error.message.contains("limits unknown"),
+        "{}",
+        error.message
+    );
+    let now = Utc::now();
+    let reset = now + TimeDelta::days(7);
+    let stale_seen = now - TimeDelta::minutes(120);
+    observe_account(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "codex",
+        "owner",
+        Window::Weekly,
+        900,
+        reset,
+        stale_seen,
+    )
+    .await;
+    // Давнее высокое показание с будущим сбросом всё ещё блокирует порог.
+    let error = f
+        .call("routing.preview", json!({"task_type": "probe"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Code::NoExecutorAvailable, "{}", error.message);
+    assert!(
+        error.message.contains("weekly 90% > 80%"),
+        "{}",
+        error.message
+    );
+
+    // Независимый прогноз блокирует ровно 50% при пороге 50%.
+    set_routing(
+        &f.pool,
+        f.owner,
+        json!({
+            "task_types": {"probe": {"title": "Probe", "candidates": [
+                {"harness": "codex", "model": "gpt-6.1-sol", "effort": "high"}
+            ]}},
+            "providers": {"codex": {"max_weekly_percent": 50, "max_five_hour_percent": 50}},
+            "unknown_limits": "skip"
+        }),
+        json!([{"harness": "codex", "model": "gpt-6.1-sol"}]),
+    )
+    .await;
+    let reset = now + TimeDelta::days(4);
+    let seen = now - TimeDelta::minutes(1);
+    sqlx::query(
+        "insert into limit_snapshots(provider,window_kind,used_permille,resets_at,observed_at,
+                source,machine_id,account)
+         values('codex','weekly',400,$1,$2,'session',$3,'owner')",
+    )
+    .bind(reset)
+    .bind(now - TimeDelta::minutes(120))
+    .bind(f.machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    observe_account(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "codex",
+        "owner",
+        Window::Weekly,
+        500,
+        reset,
+        seen,
+    )
+    .await;
+    let error = f
+        .call("routing.preview", json!({"task_type": "probe"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Code::NoExecutorAvailable, "{}", error.message);
+    assert!(error.message.contains("projected"), "{}", error.message);
 }

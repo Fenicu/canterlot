@@ -6,7 +6,7 @@ use canterlot_hub::{
     limits::{
         self, DataConfidence, Observation, ObservationSource, Window, record_observation_in_tx,
     },
-    quota_identity::{ModelEvidence, QuotaIdentity, QuotaPair, ResolveQuery},
+    quota_identity::{ModelEvidence, QuotaIdentity, ResolveQuery},
     quota_snapshot::snapshot,
     quota_store::{
         EpisodeKind, ReserveGrantRequest, ensure_active_episode_in_tx, grant_reserve_in_tx,
@@ -3401,6 +3401,7 @@ async fn a_codex_read_only_new_session_run_names_the_missing_sandbox() {
     assert_eq!(detail["reason"], "codex_sandbox_unavailable", "{detail}");
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn observe_on(
     pool: &PgPool,
     owner: Uuid,
@@ -3483,10 +3484,7 @@ async fn valid_weekly_grant(
             evidence: ModelEvidence::Confirmed,
         },
     );
-    let QuotaIdentity::Subscription {
-        pair, identity, ..
-    } = identity
-    else {
+    let QuotaIdentity::Subscription { pair, identity, .. } = identity else {
         panic!("expected a subscription for {harness}/{model}");
     };
     let mut tx = pool.begin().await.unwrap();
