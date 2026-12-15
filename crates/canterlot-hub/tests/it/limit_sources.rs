@@ -3184,7 +3184,7 @@ async fn binding_put_late_row_and_join_are_rejected_without_unchecked_scope() {
     .await;
     assert_eq!(status, 200);
     let preview_id = preview["preview_id"].as_str().unwrap().to_owned();
-    let (mut barrier, barrier_pid) = hold_owner_state(&pool, owner).await;
+    let (barrier, barrier_pid) = hold_owner_state(&pool, owner).await;
     let client = f.client.clone();
     let put_key = key.clone();
     let put_action = action.clone();
@@ -3233,7 +3233,7 @@ async fn binding_put_late_row_and_join_are_rejected_without_unchecked_scope() {
     .unwrap();
     observation_tx.commit().await.unwrap();
 
-    let join_error = conversations::change_settings(
+    let join_error = match conversations::change_settings(
         &pool,
         owner,
         conv,
@@ -3245,7 +3245,10 @@ async fn binding_put_late_row_and_join_are_rejected_without_unchecked_scope() {
         Uuid::now_v7(),
     )
     .await
-    .expect_err("joining the group under the binding writer must retry");
+    {
+        Ok(_) => panic!("joining the group under the binding writer must retry"),
+        Err(error) => error,
+    };
     let join_error = match join_error {
         SettingsError::Db(error) => error,
         other => panic!("expected retryable database busy, got {other}"),
@@ -3365,7 +3368,7 @@ async fn binding_put_late_pair_row_conflicts_with_waiting_weekly_report() {
     .await;
     assert_eq!(status, 200);
     let preview_id = preview["preview_id"].as_str().unwrap().to_owned();
-    let (mut barrier, barrier_pid) = hold_owner_state(&pool, owner).await;
+    let (barrier, barrier_pid) = hold_owner_state(&pool, owner).await;
     let client = f.client.clone();
     let put_key = key.clone();
     let put_action = action.clone();
