@@ -401,16 +401,15 @@ async fn prepare_hub(args: &JoinArgs, addr: &HubAddr) -> Result<PreparedHub, Ctl
     Ok(PreparedHub { ca_der, verified })
 }
 
-/// Шаг 3: код читается и отправляется только после подготовки выпуска и проверки
-/// совместимости хранилища. Ошибки не несут код или токен.
+/// Шаг 3: уже прочитанный и проверенный локально код отправляется хабу.
+/// Ошибки не несут код или токен.
 async fn redeem_code(
-    args: &JoinArgs,
+    code: String,
     addr: &HubAddr,
     host: &WorkerHost,
     version: &Version,
     prepared: PreparedHub,
 ) -> Result<Joined, CtlError> {
-    let code = read_code(args, host)?;
     let reply = WorkerEnrollClient::new(prepared.verified.channel.clone())
         .join(JoinRequest {
             code,
@@ -754,18 +753,20 @@ pub async fn join(
             stale
         }
         None => {
-            if let Some(last) = ops::latest(&ops_dir)?
-                && last.kind == OpKind::Install
-                && exchange_unresolved(&last)
+            if let Some(outstanding) = ops::all(&ops_dir)?
+                .into_iter()
+                .rev()
+                .find(|rec| rec.kind == OpKind::Install && exchange_unresolved(rec))
             {
-                return Err(exchange_uncertain_error(&last, layout));
+                return Err(exchange_uncertain_error(&outstanding, layout));
             }
             let class = state::classify_worker(layout)?;
             if class == WorkerClass::Installed && !args.replace {
                 return Err(CtlError::AlreadyJoined);
             }
             let mut rec = OpRecord::new(OpKind::Install, Some(version.clone()));
-            let resume_identity = class != WorkerClass::Installed && identity_present(layout);
+            let resume_identity =
+                class != WorkerClass::Installed && identity_present(layout) && !args.replace;
             rec.details.join_context = Some(context);
             rec.details.join_replace = Some(args.replace);
             rec.details.join_resume = Some(resume_identity);
@@ -779,8 +780,18 @@ pub async fn join(
             ops::begin(&ops_dir, rec)?
         }
     };
+    let mut local_input_failed = false;
     let outcome = run(
-        args, &addr, layout, runner, src, host, &version, &ops_dir, &mut rec,
+        args,
+        &addr,
+        layout,
+        runner,
+        src,
+        host,
+        &version,
+        &ops_dir,
+        &mut rec,
+        &mut local_input_failed,
     )
     .await;
     match outcome {
@@ -789,6 +800,9 @@ pub async fn join(
             Ok(report)
         }
         Err(err) => {
+            if local_input_failed {
+                return Err(err);
+            }
             let text = err.to_string();
             let switched = rec.history.iter().any(|(_, phase)| phase == "switch");
             let exchange_uncertain =
@@ -1001,6 +1015,7 @@ async fn run(
     version: &Version,
     ops_dir: &Path,
     rec: &mut OpRecord,
+    local_input_failed: &mut bool,
 ) -> Result<JoinReport, CtlError> {
     let home = worker::home_of(layout)?;
     let mut notes = Vec::new();
@@ -1083,6 +1098,16 @@ async fn run(
         // Агенты ищутся до обмена кода: код одноразовый, а запись тождества
         // должна случиться сразу после успешного обмена.
         let agents = worker::detect_agents(runner, None).await;
+        let code = match read_code(args, host) {
+            Ok(code) => code,
+            Err(error) => {
+                if prior_switch || gates.iter().any(|gate| gate.preexisting) {
+                    *local_input_failed = true;
+                    return Err(error);
+                }
+                return Err(fail_prechange(&gates, &rec.id.0, false, error));
+            }
+        };
         let before_exchange = rec.clone();
         rec.details.join_exchange_uncertain = true;
         if let Err(error) = ops::advance(ops_dir, rec, "exchange") {
@@ -1092,7 +1117,7 @@ async fn run(
             )));
         }
         let prepared = prepared_hub.expect("prepared hub is created before exchange");
-        let joined = match redeem_code(args, addr, host, version, prepared).await {
+        let joined = match redeem_code(code, addr, host, version, prepared).await {
             Ok(joined) => joined,
             Err(error) => {
                 if matches!(error, CtlError::JoinRefused(_)) {

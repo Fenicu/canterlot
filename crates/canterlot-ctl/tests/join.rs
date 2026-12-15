@@ -1611,3 +1611,396 @@ async fn join_resumed_after_switch_preserves_barrier_on_ctl_failure() {
     assert_eq!(still.id, first.id);
     assert_eq!(still.result, None);
 }
+
+fn write_partial_retained_identity(layout: &Layout, data_dir: &std::path::Path) {
+    let config = layout.worker_config_dir();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("worker.toml"),
+        format!(
+            "hub_url = \"https://127.0.0.1:1\"\nmachine_id = \"00000000-0000-7000-8000-000000000077\"\ninstallation_id = \"{}\"\nrestore_generation = \"{FLOOR_GEN}\"\ndata_dir = {:?}\n",
+            support::INSTALLATION,
+            data_dir.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::write(config.join("token"), "old-token").unwrap();
+}
+
+#[tokio::test]
+async fn join_local_input_failure_is_retryable_without_exchange_uncertainty() {
+    for missing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_of(dir.path());
+        let layout = Layout::new(dir.path().into(), Some(home));
+        let ca = new_ca().unwrap();
+        let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+        let release = tempfile::tempdir().unwrap();
+        release_dir(release.path(), VERSION);
+        let mut join_args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+        join_args.version = None;
+        join_args.from_dir = Some(release.path().to_path_buf());
+        join_args.code = if missing { None } else { Some(String::new()) };
+
+        let err = join(
+            &join_args,
+            &layout,
+            &connected_runner(),
+            &offline_source(),
+            &host(),
+        )
+        .await
+        .unwrap_err();
+        if missing {
+            assert!(matches!(err, CtlError::MissingAnswer("--code")), "{err:?}");
+        } else {
+            assert!(matches!(err, CtlError::BadAnswer(_)), "{err:?}");
+        }
+        assert_eq!(stub.join_requests(), 0);
+        assert_eq!(stub.accepted_exchanges(), 0);
+        assert!(!stub.joined());
+        let record = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+        assert!(
+            matches!(
+                record.result,
+                Some(canterlot_ctl::ops::OpResult::FailedBeforeChange { .. })
+            ),
+            "{:?}",
+            record.result
+        );
+        assert!(!record.details.join_exchange_uncertain);
+        assert!(!record.history.iter().any(|(_, phase)| phase == "exchange"));
+        assert!(!layout.worker_data_dir().join(FLOOR_ROLLBACK).exists());
+        assert!(!layout.worker_current().exists());
+        assert!(!layout.worker_unit().exists());
+
+        join_args.code = Some("good-code".into());
+        let report = join(
+            &join_args,
+            &layout,
+            &connected_runner(),
+            &offline_source(),
+            &host(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.version.as_str(), VERSION);
+        assert_eq!(stub.join_requests(), 1);
+        assert_eq!(stub.accepted_exchanges(), 1);
+        let done = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+        assert_ne!(done.id, record.id);
+        assert_eq!(done.result, Some(canterlot_ctl::ops::OpResult::Done));
+        assert!(!layout.worker_data_dir().join(FLOOR_ROLLBACK).exists());
+        assert_eq!(
+            std::fs::read_link(layout.worker_current()).unwrap(),
+            std::path::Path::new("releases").join(VERSION)
+        );
+    }
+}
+
+#[tokio::test]
+async fn join_resumed_pre_exchange_input_failure_preserves_owned_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let pin = pin_of(&ca.cert_der);
+    let version = Version::parse(VERSION).unwrap();
+    let data_dir = layout.worker_data_dir();
+    private_data_dir(&data_dir);
+    let mut rec = OpRecord::new(OpKind::Install, Some(version.clone()));
+    rec.details.join_context = Some(format!("{}|{}", stub.addr, pin.trim().to_ascii_lowercase()));
+    rec.details.join_replace = Some(false);
+    rec.details.join_resume = Some(false);
+    rec.details.join_gate_dirs = vec![data_dir.clone()];
+    let rec = ops::begin(&layout.worker_ops_dir(), rec).unwrap();
+    let mut advanced = rec.clone();
+    ops::advance(&layout.worker_ops_dir(), &mut advanced, "release").unwrap();
+    let marker = marker_bytes(&rec.id.0);
+    write_private(&data_dir.join(FLOOR_ROLLBACK), &marker);
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), VERSION);
+    let mut join_args = args(stub.addr.to_string(), pin);
+    join_args.version = Some(version);
+    join_args.from_dir = Some(release.path().to_path_buf());
+    join_args.code = Some(String::new());
+
+    let err = join(
+        &join_args,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CtlError::BadAnswer(_)), "{err:?}");
+    assert_eq!(stub.join_requests(), 0);
+    assert_eq!(stub.accepted_exchanges(), 0);
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker
+    );
+    let resumed = ops::unfinished(&layout.worker_ops_dir())
+        .unwrap()
+        .expect("pre-exchange local input failure keeps the operation resumable");
+    assert_eq!(resumed.id, rec.id);
+    assert_eq!(resumed.result, None);
+    assert!(!resumed.details.join_exchange_uncertain);
+    assert!(!resumed.history.iter().any(|(_, phase)| phase == "exchange"));
+    assert!(!layout.worker_current().exists());
+    assert!(!layout.worker_unit().exists());
+
+    join_args.code = Some("good-code".into());
+    let report = join(
+        &join_args,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.version.as_str(), VERSION);
+    assert_eq!(stub.join_requests(), 1);
+    assert_eq!(stub.accepted_exchanges(), 1);
+    let done = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(done.id, rec.id);
+    assert_eq!(done.result, Some(canterlot_ctl::ops::OpResult::Done));
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+}
+
+#[tokio::test]
+async fn join_outstanding_uncertain_exchange_is_found_behind_unrelated_record() {
+    let unrelated_records = [
+        (
+            OpKind::Update,
+            canterlot_ctl::ops::OpResult::Done,
+            Some(Version::parse("1.76.0").unwrap()),
+        ),
+        (
+            OpKind::Uninstall,
+            canterlot_ctl::ops::OpResult::FailedBeforeChange {
+                reason: "unrelated failure".into(),
+            },
+            None,
+        ),
+    ];
+    for (kind, result, target) in unrelated_records {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_of(dir.path());
+        let layout = Layout::new(dir.path().into(), Some(home));
+        let ca = new_ca().unwrap();
+        let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+        let pin = pin_of(&ca.cert_der);
+        let version = Version::parse(VERSION).unwrap();
+        let data_dir = layout.worker_data_dir();
+        private_data_dir(&data_dir);
+        let mut old = OpRecord::new(OpKind::Install, Some(version));
+        old.details.join_context =
+            Some(format!("{}|{}", stub.addr, pin.trim().to_ascii_lowercase()));
+        old.details.join_replace = Some(false);
+        old.details.join_resume = Some(false);
+        old.details.join_exchange_uncertain = true;
+        old.details.join_gate_dirs = vec![data_dir.clone()];
+        let old = ops::begin(&layout.worker_ops_dir(), old).unwrap();
+        let mut old_done = old.clone();
+        ops::advance(&layout.worker_ops_dir(), &mut old_done, "exchange").unwrap();
+        ops::finish(
+            &layout.worker_ops_dir(),
+            &mut old_done,
+            canterlot_ctl::ops::OpResult::NeedsOwner {
+                steps: vec!["old uncertain exchange".into()],
+            },
+        )
+        .unwrap();
+        let marker = marker_bytes(&old_done.id.0);
+        write_private(&data_dir.join(FLOOR_ROLLBACK), &marker);
+        let old_path = layout
+            .worker_ops_dir()
+            .join(format!("{}.json", old_done.id));
+        let old_bytes = std::fs::read(&old_path).unwrap();
+
+        let mut unrelated =
+            ops::begin(&layout.worker_ops_dir(), OpRecord::new(kind, target)).unwrap();
+        ops::finish(&layout.worker_ops_dir(), &mut unrelated, result).unwrap();
+        let unrelated_id = unrelated.id.clone();
+
+        let floor = "1.76.0";
+        let release = tempfile::tempdir().unwrap();
+        release_dir(release.path(), floor);
+        let mut join_args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+        join_args.replace = true;
+        join_args.version = None;
+        join_args.from_dir = Some(release.path().to_path_buf());
+        let err = join(
+            &join_args,
+            &layout,
+            &connected_runner(),
+            &offline_source(),
+            &host(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("join_exchange_uncertain"), "{err}");
+        assert_eq!(stub.join_requests(), 0);
+        assert_eq!(stub.accepted_exchanges(), 0);
+        assert_eq!(std::fs::read(&old_path).unwrap(), old_bytes);
+        assert_eq!(
+            std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+            marker
+        );
+        let latest = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+        assert_eq!(latest.id, unrelated_id);
+        assert!(!layout.worker_current().exists());
+    }
+}
+
+#[tokio::test]
+async fn join_definitive_refusal_and_completed_exchange_are_not_unresolved() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), VERSION);
+    let mut join_args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    join_args.version = None;
+    join_args.from_dir = Some(release.path().to_path_buf());
+    join_args.code = Some("used-code-value".into());
+
+    let err = join(
+        &join_args,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("join_code_invalid"), "{err}");
+    assert_eq!(stub.join_requests(), 1);
+    assert_eq!(stub.accepted_exchanges(), 0);
+    let refused = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+    assert!(matches!(
+        refused.result,
+        Some(canterlot_ctl::ops::OpResult::FailedBeforeChange { .. })
+    ));
+    assert!(!refused.details.join_exchange_uncertain);
+
+    join_args.code = Some("good-code".into());
+    let report = join(
+        &join_args,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.version.as_str(), VERSION);
+    assert_eq!(stub.join_requests(), 2);
+    assert_eq!(stub.accepted_exchanges(), 1);
+    let done = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(done.result, Some(canterlot_ctl::ops::OpResult::Done));
+    let replay = join(
+        &join_args,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(replay, CtlError::AlreadyJoined), "{replay:?}");
+    assert_eq!(stub.join_requests(), 2);
+}
+
+#[tokio::test]
+async fn join_explicit_replace_replaces_retained_identity_without_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let data_dir = layout.worker_data_dir();
+    write_partial_retained_identity(&layout, &data_dir);
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), VERSION);
+    let mut replace = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    replace.replace = true;
+    replace.version = None;
+    replace.from_dir = Some(release.path().to_path_buf());
+    let report = join(
+        &replace,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.version.as_str(), VERSION);
+    assert_eq!(stub.join_requests(), 1);
+    assert_eq!(stub.accepted_exchanges(), 1);
+    assert_eq!(
+        std::fs::read_to_string(layout.worker_config_dir().join("token")).unwrap(),
+        TOKEN
+    );
+    let config: toml::Table = toml::from_str(
+        &std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["machine_id"].as_str(), Some(MACHINE));
+    let expected_hub = format!("https://{}", stub.addr);
+    assert_eq!(config["hub_url"].as_str(), Some(expected_hub.as_str()));
+    assert_eq!(
+        std::fs::read_link(layout.worker_current()).unwrap(),
+        std::path::Path::new("releases").join(VERSION)
+    );
+    assert!(layout.worker_unit().is_file());
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let data_dir = layout.worker_data_dir();
+    write_partial_retained_identity(&layout, &data_dir);
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), VERSION);
+    let mut keep = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    keep.version = None;
+    keep.from_dir = Some(release.path().to_path_buf());
+    let config_before =
+        std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).unwrap();
+    let report = join(
+        &keep,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.version.as_str(), VERSION);
+    assert_eq!(stub.join_requests(), 0);
+    assert_eq!(stub.accepted_exchanges(), 0);
+    assert_eq!(
+        std::fs::read_to_string(layout.worker_config_dir().join("token")).unwrap(),
+        "old-token"
+    );
+    assert_eq!(
+        std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).unwrap(),
+        config_before
+    );
+    assert_eq!(
+        std::fs::read_link(layout.worker_current()).unwrap(),
+        std::path::Path::new("releases").join(VERSION)
+    );
+    assert!(layout.worker_unit().is_file());
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+}
