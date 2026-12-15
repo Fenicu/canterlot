@@ -2308,10 +2308,14 @@ async fn routed_approval_uses_configured_staleness_without_substitution() {
     set_owner_window(&f.pool, "codex", 500, reset, fresh).await;
     set_owner_window(&f.pool, "claude", 500, reset, fresh).await;
     // В пределах настроенной свежести 10 минут маршрут и предпросмотр выбирают Codex.
-    let preview = f
-        .call("routing.preview", json!({"task_type": "audit_one"}))
-        .await
-        .unwrap();
+    let preview = session_tools::call(
+        &f.context,
+        &f.caller(),
+        "routing.preview",
+        json!({"task_type": "audit_one"}),
+    )
+    .await
+    .unwrap();
     assert_eq!(preview["decision"]["model"], "gpt-first", "{preview}");
     let stale_request = f
         .pending(json!({
@@ -2324,20 +2328,28 @@ async fn routed_approval_uses_configured_staleness_without_substitution() {
     // точной цели, хотя запасной Claude свеж и прошёл бы маршрут.
     let stale_seen = Utc::now() - chrono::TimeDelta::minutes(15);
     set_owner_window(&f.pool, "codex", 500, reset, stale_seen).await;
-    let error = f
-        .call("routing.preview", json!({"task_type": "audit_one"}))
-        .await
-        .unwrap_err();
+    let error = session_tools::call(
+        &f.context,
+        &f.caller(),
+        "routing.preview",
+        json!({"task_type": "audit_one"}),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code, Code::NoExecutorAvailable, "{}", error.message);
     assert!(
         error.message.contains("limits unknown"),
         "{}",
         error.message
     );
-    let fallback = f
-        .call("routing.preview", json!({"task_type": "audit_fallback"}))
-        .await
-        .unwrap();
+    let fallback = session_tools::call(
+        &f.context,
+        &f.caller(),
+        "routing.preview",
+        json!({"task_type": "audit_fallback"}),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         fallback["decision"]["model"], "sonnet[1m]",
         "the fallback is eligible for normal routing: {fallback}"
@@ -2363,10 +2375,14 @@ async fn routed_approval_uses_configured_staleness_without_substitution() {
     // Обновлённое показание в пределах тех же десяти минут снова допускает точную цель.
     let fresh_again = Utc::now() - chrono::TimeDelta::minutes(5);
     set_owner_window(&f.pool, "codex", 500, reset, fresh_again).await;
-    let preview = f
-        .call("routing.preview", json!({"task_type": "audit_one"}))
-        .await
-        .unwrap();
+    let preview = session_tools::call(
+        &f.context,
+        &f.caller(),
+        "routing.preview",
+        json!({"task_type": "audit_one"}),
+    )
+    .await
+    .unwrap();
     assert_eq!(preview["decision"]["model"], "gpt-first", "{preview}");
     let valid_request = f
         .pending(json!({
