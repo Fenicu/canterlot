@@ -1970,6 +1970,11 @@ async fn stale_wake_keeps_other_reason_and_newer_hold(pool: PgPool) -> TestResul
     ] {
         executions::set_state(&pool, execution.execution_id, state, None, Uuid::now_v7()).await?;
     }
+    let _input = submit(&pool, &seed).await;
+    let (command, _) = dispatch(&pool, seed.conversation_id).await;
+    outbox::claim_for_send(&pool, &command_row(&pool, command).await)
+        .await?
+        .expect("first claim");
     let now = start();
     let week_reset = now + TimeDelta::days(2);
     sqlx::query(
@@ -1998,11 +2003,6 @@ async fn stale_wake_keeps_other_reason_and_newer_hold(pool: PgPool) -> TestResul
     )
     .await?;
     tx.commit().await?;
-    let _input = submit(&pool, &seed).await;
-    let (command, _) = dispatch(&pool, seed.conversation_id).await;
-    outbox::claim_for_send(&pool, &command_row(&pool, command).await)
-        .await?
-        .expect("first claim");
     let reset_1 = now + TimeDelta::hours(1);
     let fact_1 = LimitReached {
         execution_id: execution.execution_id.to_string(),
