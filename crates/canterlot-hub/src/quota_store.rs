@@ -718,7 +718,7 @@ pub async fn record_dispatch_assignment_in_tx(
     // исполнению: подменённые клиентом номер попытки, held-команда, чужая метка
     // или несовпавшая модель не получают новую печать.
     let row: Option<sqlx::postgres::PgRow> = sqlx::query(
-        "select c.kind, c.delivery_state, c.dispatch_attempt,
+        "select c.kind, c.delivery_state, c.dispatch_attempt, c.dispatch_claimed_at,
                 c.machine_id, c.conversation_id, c.execution_id, c.execution_generation,
                 c.stored_at, c.completed_at, c.last_status, c.last_status_rank,
                 c.payload->'settings'->>'model' as settings_model,
@@ -745,6 +745,7 @@ pub async fn record_dispatch_assignment_in_tx(
     let kind: String = row.try_get("kind")?;
     let delivery_state: String = row.try_get("delivery_state")?;
     let actual_attempt: i32 = row.try_get("dispatch_attempt")?;
+    let claimed_at: Option<DateTime<Utc>> = row.try_get("dispatch_claimed_at")?;
     let command_machine: Uuid = row.try_get("machine_id")?;
     let command_conversation: Uuid = row.try_get("conversation_id")?;
     let command_execution: Option<Uuid> = row.try_get("execution_id")?;
@@ -777,6 +778,9 @@ pub async fn record_dispatch_assignment_in_tx(
     }
     if actual_attempt != assignment.dispatch_attempt {
         return Err(QuotaStoreError::NotFirstClaim("dispatch attempt mismatch"));
+    }
+    if claimed_at.is_some() {
+        return Err(QuotaStoreError::NotFirstClaim("command already claimed"));
     }
     if command_machine != assignment.machine_id
         || conversation_machine != assignment.machine_id

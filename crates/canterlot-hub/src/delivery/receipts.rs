@@ -15,12 +15,24 @@ pub enum InputReceipt {
     TransmissionStarted,
     Accepted,
     AcceptanceUndetermined,
-    ExplicitRejection { reason: String },
-    RejectedBeforeTransmission { reason: String },
+    ExplicitRejection {
+        reason: String,
+    },
+    RejectedBeforeTransmission {
+        reason: String,
+    },
     CancelWon,
     CancelLost,
     Withdrawn,
-    DispatchDeferred { reason: String },
+    DispatchDeferred {
+        reason: String,
+    },
+    /// Выдача остановлена проверкой квоты до первого захвата: ввод возвращается в очередь,
+    /// удержание пары фиксируется явно, а ложный `NoLiveExecution` не добавляется.
+    DispatchBlocked {
+        reason: String,
+        hold: Option<HoldReason>,
+    },
 }
 
 impl InputReceipt {
@@ -43,7 +55,7 @@ impl InputReceipt {
             Self::CancelWon => "cancel_won",
             Self::CancelLost => "cancel_lost",
             Self::Withdrawn => "withdrawn",
-            Self::DispatchDeferred { .. } => "dispatch_deferred",
+            Self::DispatchDeferred { .. } | Self::DispatchBlocked { .. } => "dispatch_deferred",
         }
     }
 
@@ -51,9 +63,49 @@ impl InputReceipt {
         match self {
             Self::ExplicitRejection { reason }
             | Self::RejectedBeforeTransmission { reason }
-            | Self::DispatchDeferred { reason } => Some(reason),
+            | Self::DispatchDeferred { reason }
+            | Self::DispatchBlocked { reason, .. } => Some(reason),
             _ => None,
         }
+    }
+}
+
+/// Обновляет удержание той же пары, не перенося его на другую пару и не теряя
+/// независимые причины ожидания.
+fn push_quota_hold(holds: &mut Vec<HoldReason>, hold: HoldReason) {
+    let same = |existing: &HoldReason| match (existing, &hold) {
+        (
+            HoldReason::WeeklyReserve {
+                provider: p1,
+                account: a1,
+                ..
+            },
+            HoldReason::WeeklyReserve {
+                provider: p2,
+                account: a2,
+                ..
+            },
+        ) => p1 == p2 && a1 == a2,
+        (
+            HoldReason::QuotaExhausted {
+                provider: p1,
+                account: a1,
+                window: w1,
+                ..
+            },
+            HoldReason::QuotaExhausted {
+                provider: p2,
+                account: a2,
+                window: w2,
+                ..
+            },
+        ) => p1 == p2 && a1 == a2 && w1 == w2,
+        _ => false,
+    };
+    if let Some(position) = holds.iter().position(same) {
+        holds[position] = hold;
+    } else if !holds.contains(&hold) {
+        holds.push(hold);
     }
 }
 
@@ -224,6 +276,7 @@ pub async fn apply_input_receipt_in_tx(
         receipt,
         InputReceipt::Withdrawn
             | InputReceipt::DispatchDeferred { .. }
+            | InputReceipt::DispatchBlocked { .. }
             | InputReceipt::CancelWon
             | InputReceipt::CancelLost
     ) {
@@ -277,6 +330,7 @@ pub async fn apply_input_receipt_in_tx(
                 receipt,
                 InputReceipt::Withdrawn
                     | InputReceipt::DispatchDeferred { .. }
+                    | InputReceipt::DispatchBlocked { .. }
                     | InputReceipt::CancelWon
                     | InputReceipt::RejectedBeforeTransmission { .. }
             ))
@@ -407,7 +461,9 @@ pub async fn apply_input_receipt_in_tx(
             InputState::Cancelled
         }
         InputReceipt::CancelLost => state,
-        InputReceipt::Withdrawn | InputReceipt::DispatchDeferred { .. } => {
+        InputReceipt::Withdrawn
+        | InputReceipt::DispatchDeferred { .. }
+        | InputReceipt::DispatchBlocked { .. } => {
             if steer {
                 // Ход кончился между кликом и доставкой: ввод остаётся в очереди
                 // и уйдёт следующим ходом, дубля нет. Отказ воркера (запрос,
@@ -415,7 +471,12 @@ pub async fn apply_input_receipt_in_tx(
                 delivery = "completed";
                 InputState::Queued
             } else {
-                if let InputReceipt::DispatchDeferred { reason } = &receipt
+                if let InputReceipt::DispatchBlocked {
+                    hold: Some(hold), ..
+                } = &receipt
+                {
+                    push_quota_hold(&mut queue.hold_reasons.0, hold.clone());
+                } else if let InputReceipt::DispatchDeferred { reason } = &receipt
                     && executions::live(conn, queue.conversation_id)
                         .await?
                         .is_some_and(|(id, _, _)| Some(id) == target.execution_id)

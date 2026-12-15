@@ -178,11 +178,15 @@ pub async fn save_in_tx(
     settings: Option<LimitSettings>,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // Владелец раньше строк пар и очередей: смена порогов идёт общим порядком замков.
+    crate::conversations::lock_owner(conn, owner_id).await?;
     let before = effective(conn, owner_id, config).await?;
     replace(conn, owner_id, settings).await?;
     let after = effective(conn, owner_id, config).await?;
     if before.reserve_remaining_pct != after.reserve_remaining_pct {
         // Пересчёт сразу в той же транзакции: сохранение не ждёт следующего показания.
+        // Старые разрешения и голые сроки отзываются пофайлово в пересчёте, без
+        // подъёма общего поколения, чтобы не гасить чужие пробуждения.
         crunch::reapply_reserve_in_tx(conn, owner_id, config, Utc::now(), correlation_id).await?;
     }
     Ok(())

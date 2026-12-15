@@ -195,13 +195,39 @@ pub async fn apply_report_with_capabilities(
  .bind(machine_id).bind(&report.worker_version).bind(json!(report.allowed_roots)).bind(&report.containment).bind(&report.os).bind(report.max_attachment_bytes==MAX_ATTACHMENT_BYTES && report.max_attachments_per_input as usize==MAX_ATTACHMENTS_PER_INPUT).bind(&report.home_dir).bind(&report.worktree_root).bind(&capabilities).bind(json!(report.memory_work_roots)).bind(i32::try_from(report.jobs_max_running).unwrap_or(0)).execute(&mut *conn).await?;
     let offered = crate::limits::offered_accounts(&mut *conn, owner_id).await?;
     let harness_state = crate::machine_updates::previous_for_report(&mut *conn, machine_id).await?;
-    // Метки до отчёта: сменившаяся метка снимает удержания по прежней учётной записи.
-    let previous_accounts: Vec<(String, String, String)> = sqlx::query_as(
-        "select harness, provider, account from machine_harnesses where machine_id=$1 order by harness",
+    // Метки и каталог до отчёта: смена метки или набора моделей поднимает поколение
+    // затронутых ключей, включая возврат A→B→A и пересоздание строк.
+    let previous_harnesses: Vec<(String, String, String, serde_json::Value)> = sqlx::query_as(
+        "select harness, provider, account, models from machine_harnesses
+          where machine_id=$1 order by harness",
     )
     .bind(machine_id)
     .fetch_all(&mut *conn)
     .await?;
+    let previous_accounts: Vec<(String, String, String)> = previous_harnesses
+        .iter()
+        .map(|(harness, provider, account, _)| {
+            (harness.clone(), provider.clone(), account.clone())
+        })
+        .collect();
+    let existing_keys: Vec<(String, String, String)> = sqlx::query_as(
+        "select harness, group_kind, provider_group from quota_binding_generations
+          where owner_id=$1 and machine_id=$2",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let existing_keys: std::collections::BTreeSet<crate::quota_identity::BindingKey> =
+        existing_keys
+            .into_iter()
+            .filter_map(|(harness, kind, group)| {
+                crate::quota_identity::ProviderGroup::parse(&kind, &group)
+                    .and_then(|group| {
+                        crate::quota_identity::BindingKey::new(machine_id, &harness, group).ok()
+                    })
+            })
+            .collect();
     // Пометки потерянного входа до отчёта: по их смене открывается и закрывается эпизод.
     let previous_auth: Vec<(String, sqlx::types::Json<Vec<AuthMark>>)> = sqlx::query_as(
         "select harness, auth_required from machine_harnesses where machine_id=$1",
@@ -285,29 +311,129 @@ pub async fn apply_report_with_capabilities(
     }
     // Пуши могли быть выключены при открытии эпизода: при следующем отчёте попробуем снова.
     crate::opencode_login::push_pending_episodes_in_tx(&mut *conn, machine_id).await?;
-    let mut released = Vec::new();
-    for (harness, provider, old_account) in &previous_accounts {
-        let Some(current) = report.harnesses.iter().find(|h| &h.harness == harness) else {
-            continue;
-        };
-        let new_account = reported_account(&previous_accounts, current);
-        if new_account != old_account {
-            released.extend(
-                crate::crunch::release_relabelled_in_tx(
-                    &mut *conn,
-                    owner_id,
-                    machine_id,
-                    harness,
-                    provider,
-                    old_account,
-                    new_account,
-                    chrono::Utc::now(),
-                    correlation_id,
+    let mut relabelled = Vec::new();
+    let mut affected = std::collections::BTreeSet::new();
+    let model_ids = |models: &serde_json::Value| -> Vec<String> {
+        models
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let keys_for = |harness: &str, models: &[String]| -> Vec<crate::quota_identity::BindingKey> {
+        if crate::quota_identity::is_multi_provider_harness(harness) {
+            models
+                .iter()
+                .filter_map(|model| {
+                    let (prefix, _) = crate::quota_identity::split_model_prefix(model)?;
+                    crate::quota_identity::BindingKey::new(
+                        machine_id,
+                        harness,
+                        crate::quota_identity::ProviderGroup::Prefix(prefix.to_owned()),
+                    )
+                    .ok()
+                })
+                .collect()
+        } else {
+            crate::quota_identity::BindingKey::new(
+                machine_id,
+                harness,
+                crate::quota_identity::ProviderGroup::Native,
+            )
+            .ok()
+            .into_iter()
+            .collect()
+        }
+    };
+    let old_by_harness: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
+        previous_harnesses
+            .iter()
+            .map(|(harness, provider, account, models)| {
+                (
+                    harness.clone(),
+                    (provider.clone(), account.clone(), model_ids(models)),
                 )
-                .await?,
+            })
+            .collect();
+    let new_by_harness: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
+        report
+            .harnesses
+            .iter()
+            .map(|h| {
+                let account = reported_account(&previous_accounts, h);
+                (
+                    h.harness.clone(),
+                    (
+                        h.provider.clone(),
+                        account.to_owned(),
+                        h.models.iter().map(|m| m.id.clone()).collect(),
+                    ),
+                )
+            })
+            .collect();
+    let mut harness_names: std::collections::BTreeSet<String> =
+        old_by_harness.keys().cloned().collect();
+    harness_names.extend(new_by_harness.keys().cloned());
+    for harness in harness_names {
+        let old = old_by_harness.get(&harness);
+        let new = new_by_harness.get(&harness);
+        let old_keys = old
+            .map(|(_, _, models)| keys_for(&harness, models))
+            .unwrap_or_default();
+        let new_keys = new
+            .map(|(_, _, models)| keys_for(&harness, models))
+            .unwrap_or_default();
+        let changed = match (old, new) {
+            (Some((old_provider, old_account, old_models)), Some((new_provider, new_account, new_models))) => {
+                let mut old_sorted = old_models.to_vec();
+                let mut new_sorted = new_models.to_vec();
+                old_sorted.sort();
+                new_sorted.sort();
+                old_provider != new_provider
+                    || old_account != new_account
+                    || old_sorted != new_sorted
+            }
+            _ => true,
+        };
+        if old.is_some() && changed {
+            affected.extend(old_keys);
+            affected.extend(new_keys);
+        } else if old.is_none() {
+            affected.extend(
+                new_keys
+                    .into_iter()
+                    .filter(|key| existing_keys.contains(key)),
             );
+        } else if new.is_none() {
+            affected.extend(old_keys);
+        }
+        if let (Some((_, old_account, _)), Some((_, new_account, _))) = (old, new)
+            && old_account != new_account
+        {
+            relabelled.push((harness, old_account.to_string(), new_account.to_string()));
         }
     }
+    if !affected.is_empty() {
+        let keys: Vec<_> = affected.into_iter().collect();
+        crate::quota_store::bump_binding_generations_in_tx(&mut *conn, owner_id, &keys)
+            .await
+            .map_err(|error| match error {
+                crate::quota_store::QuotaStoreError::Db(error) => error,
+                other => sqlx::Error::Protocol(other.to_string()),
+            })?;
+    }
+    let released = crate::crunch::reconcile_after_report_in_tx(
+        &mut *conn,
+        owner_id,
+        &relabelled,
+        now,
+        correlation_id,
+    )
+    .await?;
     let missing = missing_harnesses(&report, &capabilities);
     sqlx::query("update machines set missing_harnesses=$2 where id=$1")
         .bind(machine_id)
