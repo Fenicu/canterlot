@@ -170,7 +170,10 @@ async fn extant_binding_keys_in_tx(
     owner_id: Uuid,
     machine_id: Uuid,
 ) -> Result<
-    std::collections::BTreeMap<String, std::collections::BTreeSet<crate::quota_identity::BindingKey>>,
+    std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<crate::quota_identity::BindingKey>,
+    >,
     sqlx::Error,
 > {
     let mut keys: std::collections::BTreeMap<
@@ -194,8 +197,7 @@ async fn extant_binding_keys_in_tx(
     for (harness, group_kind, provider_group) in stored {
         if let Some(group) =
             crate::quota_identity::ProviderGroup::parse(&group_kind, &provider_group)
-            && let Ok(key) =
-                crate::quota_identity::BindingKey::new(machine_id, &harness, group)
+            && let Ok(key) = crate::quota_identity::BindingKey::new(machine_id, &harness, group)
         {
             keys.entry(harness).or_default().insert(key);
         }
@@ -210,8 +212,7 @@ async fn extant_binding_keys_in_tx(
     .await?;
     for (harness, model) in confirmed {
         if let Ok(group) = crate::quota_identity::binding_group_for_model(&harness, &model)
-            && let Ok(key) =
-                crate::quota_identity::BindingKey::new(machine_id, &harness, group)
+            && let Ok(key) = crate::quota_identity::BindingKey::new(machine_id, &harness, group)
         {
             keys.entry(harness).or_default().insert(key);
         }

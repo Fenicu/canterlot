@@ -602,6 +602,7 @@ type OverlapRow = (
     DateTime<Utc>,
     Option<DateTime<Utc>>,
     String,
+    String,
 );
 
 type AssignmentTarget = (String, Option<String>, Option<String>);
@@ -643,7 +644,7 @@ async fn build_overlap_runs(
     Ok(rows
         .into_iter()
         .map(
-            |(input_command_id, provider, account, started_at, finished_at, model)| {
+            |(input_command_id, provider, account, started_at, finished_at, model, harness)| {
                 let (attempt, proof) = commands.get(&input_command_id).copied().unwrap_or((1, 0));
                 let entries: Vec<AssignmentTarget> = assignments
                     .remove(&input_command_id)
@@ -666,6 +667,17 @@ async fn build_overlap_runs(
                         has_outside = true;
                     }
                 }
+                let provider = provider.unwrap_or_default();
+                // Старый однопровайдерный ход без модели и печати всё ещё тратит
+                // единственную подписку харнесса: выводим ту же пару, чтобы не
+                // подтверждать точность общего прироста.
+                if count == 0
+                    && model.is_empty()
+                    && let Some(pair) =
+                        crate::quota_identity::legacy_native_pair(&harness, &provider, &account)
+                {
+                    pair_keys.insert((pair.subscription, pair.account));
+                }
                 let unproven = attempt.saturating_sub(proof);
                 // Нет печати (старая строка) с известной моделью или попытка без
                 // печати рядом с печатью: канал не доказан.
@@ -674,7 +686,7 @@ async fn build_overlap_runs(
                     || (count == 0 && !model.is_empty());
                 OverlapRun {
                     input_command_id,
-                    provider: provider.unwrap_or_default(),
+                    provider,
                     account,
                     started_at,
                     ended: finished_at.unwrap_or(DateTime::<Utc>::MAX_UTC),
@@ -736,7 +748,7 @@ async fn overlap_rows_by_ids(
     let ids = ids.to_vec();
     sqlx::query_as::<_, OverlapRow>(
         "select r.input_command_id, r.provider, r.account, r.started_at, r.finished_at,
-                c.model
+                c.model, c.harness
            from runs r join conversations c on c.id=r.conversation_id
           where r.input_command_id = any($1)
           order by r.input_command_id",
@@ -755,12 +767,23 @@ async fn overlap_candidate_ids(
     ended_before: Option<DateTime<Utc>>,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     let include_changed = include_changed.to_vec();
+    let (native_harnesses, native_providers): (Vec<String>, Vec<String>) =
+        canterlot_proto::harness::HARNESS_PROVIDERS
+            .iter()
+            .filter_map(|(harness, _)| {
+                crate::quota_identity::native_subscription_provider(harness)
+                    .map(|provider| ((*harness).to_owned(), provider.to_owned()))
+            })
+            .unzip();
     sqlx::query_scalar::<_, Uuid>(
         "with changed_pairs as (
            select * from unnest($1::text[], $2::text[]) as t(subscription, account)
          ),
          changed_physical as (
            select * from unnest($3::text[], $4::text[]) as t(provider, account)
+         ),
+         native_harnesses as (
+           select * from unnest($11::text[], $12::text[]) as t(harness, provider)
          )
          select r.input_command_id
            from runs r
@@ -796,7 +819,14 @@ async fn overlap_candidate_ids(
                  as has_physical,
                ((active.active_count > 0
                    and cmd.dispatch_attempt - cmd.proven_unsent_through > active.active_count)
-                 or (active.active_count = 0 and conv.model <> '')) as uncertain
+                 or (active.active_count = 0 and conv.model <> '')) as uncertain,
+               (active.active_count = 0 and conv.model = ''
+                 and exists (
+                   select 1 from native_harnesses nh
+                     join changed_pairs cp
+                       on cp.subscription = nh.provider and cp.account = r.account
+                    where nh.harness = conv.harness and nh.provider = r.provider
+                 )) as legacy_native
            ) k
           where r.provider is not null
             and (
@@ -808,6 +838,7 @@ async fn overlap_candidate_ids(
                      or coalesce(r.finished_at,'infinity'::timestamptz) <= $10::timestamptz)
                 and (
                   active.pair_matches
+                  or k.legacy_native
                   or (k.has_physical and exists (
                        select 1 from changed_physical ch
                         where ch.provider = r.provider and ch.account = r.account))
@@ -829,6 +860,8 @@ async fn overlap_candidate_ids(
     .bind(ended_after)
     .bind(started_before)
     .bind(ended_before)
+    .bind(&native_harnesses)
+    .bind(&native_providers)
     .fetch_all(&mut *conn)
     .await
 }

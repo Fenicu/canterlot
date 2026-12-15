@@ -116,16 +116,9 @@ async fn report_released(
         harnesses,
         ..Default::default()
     };
-    machine_info::apply_report_with_capabilities(
-        pool,
-        owner,
-        machine,
-        &report,
-        &[],
-        Uuid::now_v7(),
-    )
-    .await
-    .unwrap()
+    machine_info::apply_report_with_capabilities(pool, owner, machine, &report, &[], Uuid::now_v7())
+        .await
+        .unwrap()
 }
 
 async fn report(pool: &PgPool, owner: Uuid, machine: Uuid, harnesses: Vec<HarnessInfo>) {
@@ -4647,12 +4640,11 @@ async fn filtered_pi_prefix_aba_rejects_late_stamped_fact(pool: PgPool) -> TestR
             .bind(conversation)
             .fetch_one(&pool)
             .await?;
-    let before_inputs: i64 = sqlx::query_scalar(
-        "select count(*) from inputs where conversation_id=$1",
-    )
-    .bind(conversation)
-    .fetch_one(&pool)
-    .await?;
+    let before_inputs: i64 =
+        sqlx::query_scalar("select count(*) from inputs where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
     let before_limits: Option<i32> = sqlx::query_scalar(
         "select five_hour_used_permille from provider_limits where provider='codex' and account='work'",
     )
@@ -4705,7 +4697,10 @@ async fn filtered_pi_prefix_aba_rejects_late_stamped_fact(pool: PgPool) -> TestR
             .bind(conversation)
             .fetch_one(&pool)
             .await?;
-    assert_eq!(after_holds.0, before_holds.0, "stale fact must not add holds");
+    assert_eq!(
+        after_holds.0, before_holds.0,
+        "stale fact must not add holds"
+    );
     let episodes: i64 = sqlx::query_scalar(
         "select count(*) from quota_episodes
           where owner_id=$1 and subscription='codex' and account='work'",
@@ -4722,13 +4717,15 @@ async fn filtered_pi_prefix_aba_rejects_late_stamped_fact(pool: PgPool) -> TestR
     .fetch_one(&pool)
     .await?;
     assert_eq!(wakes, 0, "stale fact must not schedule a wake");
-    let inputs_after: i64 = sqlx::query_scalar(
-        "select count(*) from inputs where conversation_id=$1",
-    )
-    .bind(conversation)
-    .fetch_one(&pool)
-    .await?;
-    assert_eq!(inputs_after, before_inputs, "stale fact must not add a resume");
+    let inputs_after: i64 =
+        sqlx::query_scalar("select count(*) from inputs where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        inputs_after, before_inputs,
+        "stale fact must not add a resume"
+    );
     let resume_pending: bool =
         sqlx::query_scalar("select resume_pending from conversations where id=$1")
             .bind(conversation)
@@ -4756,16 +4753,23 @@ async fn filtered_pi_prefix_aba_rejects_late_stamped_fact(pool: PgPool) -> TestR
     .fetch_optional(&pool)
     .await?
     .flatten();
-    assert_eq!(after_limits, before_limits, "stale fact must not write numeric limits");
-    let assignment_after: (String, String, String, i64, String, String, String, String) = sqlx::query_as(
-        "select target_kind,subscription,account,binding_generation,group_kind,
+    assert_eq!(
+        after_limits, before_limits,
+        "stale fact must not write numeric limits"
+    );
+    let assignment_after: (String, String, String, i64, String, String, String, String) =
+        sqlx::query_as(
+            "select target_kind,subscription,account,binding_generation,group_kind,
                 provider_group,sent_model,model_evidence
            from quota_dispatch_assignments where command_id=$1 and dispatch_attempt=1",
-    )
-    .bind(command_id)
-    .fetch_one(&pool)
-    .await?;
-    assert_eq!(assignment_after, assignment, "prior assignment must stay intact");
+        )
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        assignment_after, assignment,
+        "prior assignment must stay intact"
+    );
 
     // Новая законная выдача после возврата метки получает текущее поколение и работает.
     let (fresh_conv, fresh_exec) =
@@ -4895,12 +4899,11 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
     .await;
     let (legacy_conv, legacy_exec, legacy_cmd) =
         live_claimed_command(&pool, owner, machine, "codex", "").await;
-    let legacy_assignments: i64 = sqlx::query_scalar(
-        "select count(*) from quota_dispatch_assignments where command_id=$1",
-    )
-    .bind(legacy_cmd)
-    .fetch_one(&pool)
-    .await?;
+    let legacy_assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(legacy_cmd)
+            .fetch_one(&pool)
+            .await?;
     assert_eq!(legacy_assignments, 0, "model-less legacy run has no stamp");
     let (native_conv, native_exec, native_cmd) =
         live_claimed_command(&pool, owner, machine, "codex", "gpt-6.1").await;
@@ -5073,12 +5076,12 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
         (None, None, false, true),
         "outside API run stays independent"
     );
-    assert_eq!(run_samples(&pool, claude_cmd).await?, (None, None, false, true));
+    assert_eq!(
+        run_samples(&pool, claude_cmd).await?,
+        (None, None, false, true)
+    );
     let mut conn = pool.acquire().await?;
-    for (conversation, command) in [
-        (legacy_conv, legacy_cmd),
-        (native_conv, native_cmd),
-    ] {
+    for (conversation, command) in [(legacy_conv, legacy_cmd), (native_conv, native_cmd)] {
         let costs = history::run_costs(&mut conn, conversation, &[command]).await?;
         let limit = costs[0].limit.as_ref().expect("Codex weekly limit");
         assert_eq!(limit.weekly_delta_permille, 2);
@@ -5145,7 +5148,15 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
         DateTime::from_timestamp_millis((now() - Duration::hours(2)).timestamp_millis()).unwrap();
     let reset_b = base_b + Duration::days(3);
     set_weekly_reading(&pool, "codex", "workb", 701, reset_b, base_b).await;
-    start_run(&pool, native_cmd_b, native_exec_b, native_conv_b, machine_b, base_b).await?;
+    start_run(
+        &pool,
+        native_cmd_b,
+        native_exec_b,
+        native_conv_b,
+        machine_b,
+        base_b,
+    )
+    .await?;
     start_run(
         &pool,
         pi_cmd_b,
@@ -5209,12 +5220,12 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
         (Some(701), Some(703), true, true),
         "late stamped finish keeps recalculation"
     );
-    assert_eq!(run_samples(&pool, pi_cmd_b).await?, (None, None, true, true));
+    assert_eq!(
+        run_samples(&pool, pi_cmd_b).await?,
+        (None, None, true, true)
+    );
     let mut conn = pool.acquire().await?;
-    for (conversation, command) in [
-        (legacy_conv_b, legacy_cmd_b),
-        (native_conv_b, native_cmd_b),
-    ] {
+    for (conversation, command) in [(legacy_conv_b, legacy_cmd_b), (native_conv_b, native_cmd_b)] {
         let costs = history::run_costs(&mut conn, conversation, &[command]).await?;
         let limit = costs[0].limit.as_ref().expect("Codex weekly limit");
         assert_eq!(limit.weekly_delta_permille, 2);
@@ -5248,7 +5259,15 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
     let reset_c = base_c + Duration::days(3);
     set_weekly_reading(&pool, "codex", "work", 701, reset_c, base_c).await;
     set_weekly_reading(&pool, "codex", "other", 701, reset_c, base_c).await;
-    start_run(&pool, stamped_cmd, stamped_exec, stamped_conv, machine_work, base_c).await?;
+    start_run(
+        &pool,
+        stamped_cmd,
+        stamped_exec,
+        stamped_conv,
+        machine_work,
+        base_c,
+    )
+    .await?;
     start_run(
         &pool,
         other_cmd,
@@ -5304,10 +5323,7 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
         (Some(701), Some(703), false, true)
     );
     let mut conn = pool.acquire().await?;
-    for (conversation, command) in [
-        (other_conv, other_cmd),
-        (stamped_conv, stamped_cmd),
-    ] {
+    for (conversation, command) in [(other_conv, other_cmd), (stamped_conv, stamped_cmd)] {
         let costs = history::run_costs(&mut conn, conversation, &[command]).await?;
         let limit = costs[0].limit.as_ref().expect("Codex weekly limit");
         assert_eq!(limit.weekly_delta_permille, 2);
@@ -5333,7 +5349,11 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
         vec![harness("codex", "codex", "manual", &["gpt-6.1"])],
     )
     .await;
-    let manual_key = BindingKey::new(machine_pi, "pi", ProviderGroup::Prefix("openai-codex".into()))?;
+    let manual_key = BindingKey::new(
+        machine_pi,
+        "pi",
+        ProviderGroup::Prefix("openai-codex".into()),
+    )?;
     let manual_target = BindingTarget::Pair(QuotaPair::new("codex", "manual")?);
     let mut tx = pool.begin().await?;
     set_override_in_tx(&mut tx, owner_d, &manual_key, &manual_target, 0).await?;
@@ -5350,10 +5370,19 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
     let (remote_conv, remote_exec, remote_cmd) =
         live_claimed_command(&pool, owner_d, machine_codex, "codex", "").await;
     let base_d =
-        DateTime::from_timestamp_millis((now() - Duration::minutes(30)).timestamp_millis()).unwrap();
+        DateTime::from_timestamp_millis((now() - Duration::minutes(30)).timestamp_millis())
+            .unwrap();
     let reset_d = base_d + Duration::days(3);
     set_weekly_reading(&pool, "codex", "manual", 701, reset_d, base_d).await;
-    start_run(&pool, manual_cmd, manual_exec, manual_conv, machine_pi, base_d).await?;
+    start_run(
+        &pool,
+        manual_cmd,
+        manual_exec,
+        manual_conv,
+        machine_pi,
+        base_d,
+    )
+    .await?;
     start_run(
         &pool,
         remote_cmd,
@@ -5390,7 +5419,10 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
         "gpt-6.1",
     )
     .await?;
-    assert_eq!(run_samples(&pool, manual_cmd).await?, (None, None, true, true));
+    assert_eq!(
+        run_samples(&pool, manual_cmd).await?,
+        (None, None, true, true)
+    );
     assert_eq!(
         run_samples(&pool, remote_cmd).await?,
         (Some(701), Some(703), true, true),

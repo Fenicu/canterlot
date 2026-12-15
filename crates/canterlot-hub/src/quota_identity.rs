@@ -125,6 +125,28 @@ pub fn is_multi_provider_harness(harness: &str) -> bool {
     )
 }
 
+/// Единственный провайдер однопровайдерного харнесса, если он есть в реестре
+/// подписок: только по нему старый ход без модели выводит свою пару без догадок
+/// по имени модели или харнесса.
+pub fn native_subscription_provider(harness: &str) -> Option<&'static str> {
+    let provider = canterlot_proto::harness::provider_of(harness)?;
+    if is_multi_provider_harness(harness) || subscription_registry::by_id(provider).is_none() {
+        return None;
+    }
+    Some(provider)
+}
+
+/// Пара старого однопровайдерного хода без модели и печати: физический
+/// провайдер и метка учётной записи совпадают с единственной подпиской харнесса.
+pub fn legacy_native_pair(harness: &str, provider: &str, account: &str) -> Option<QuotaPair> {
+    if native_subscription_provider(harness)? != provider
+        || !canterlot_proto::limits::valid_account(account)
+    {
+        return None;
+    }
+    QuotaPair::new(provider, account).ok()
+}
+
 /// Фактический префикс модели до первого `/`: обе части должны быть непустыми.
 pub fn split_model_prefix(model: &str) -> Option<(&str, &str)> {
     let (prefix, rest) = model.split_once('/')?;
