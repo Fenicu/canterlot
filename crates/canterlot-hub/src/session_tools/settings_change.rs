@@ -1578,10 +1578,13 @@ pub(crate) async fn run_job(
         {
             Ok(resolution) => resolution,
             Err(SubmitError::Db(sqlx::Error::Protocol(message)))
-                if message == crate::limit_settings::RESERVE_LOCK_BUSY =>
+                if message.as_str() == crate::limit_settings::RESERVE_LOCK_BUSY =>
             {
                 // Настройка откатилась внутри savepoint, запрос остался decision_saved.
-                return Ok(JobOutcome::Retry { at: now, poll: false });
+                return Ok(JobOutcome::Retry {
+                    at: now,
+                    poll: false,
+                });
             }
             Err(error) => return Err(error),
         },
