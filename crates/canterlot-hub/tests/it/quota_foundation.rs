@@ -2304,7 +2304,8 @@ async fn claim_revalidates_unlisted_pending_model_and_preserves_legacy(pool: PgP
 
     // Реальная квитанция принятия и настоящий SJ-факт после повтора относятся к попытке 2.
     let fact_reset =
-        DateTime::from_timestamp_millis((now() + Duration::hours(2)).timestamp_millis()).unwrap();
+        DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+            .unwrap();
     let records = vec![
         JournalRecord {
             seq: 1,
@@ -2322,7 +2323,7 @@ async fn claim_revalidates_unlisted_pending_model_and_preserves_legacy(pool: PgP
                 body: Some(Body::InputAccepted(InputAccepted {
                     command_id: command_id.to_string(),
                     dispatch_attempt: 2,
-                    machine_time_ms: now().timestamp_millis() as u64,
+                    machine_time_ms: Utc::now().timestamp_millis() as u64,
                     fork_cut: None,
                 })),
             }),
@@ -2662,7 +2663,8 @@ async fn released_proven_unsent_assignment_conflict_requeues_new_attempt(
     // Принятие и настоящий SJ-факт относятся к последней отправленной попытке 3,
     // а старые доказанно неотправленные печати остаются неизменяемой историей.
     let fact_reset =
-        DateTime::from_timestamp_millis((now() + Duration::hours(2)).timestamp_millis()).unwrap();
+        DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+            .unwrap();
     let records = vec![
         JournalRecord {
             seq: 1,
@@ -2680,7 +2682,7 @@ async fn released_proven_unsent_assignment_conflict_requeues_new_attempt(
                 body: Some(Body::InputAccepted(InputAccepted {
                     command_id: command_id.to_string(),
                     dispatch_attempt: 3,
-                    machine_time_ms: now().timestamp_millis() as u64,
+                    machine_time_ms: Utc::now().timestamp_millis() as u64,
                     fork_cut: None,
                 })),
             }),
@@ -2780,8 +2782,8 @@ async fn sj_foreign_second_record_does_not_roll_episode_or_timer(pool: PgPool) -
         .await?
         .expect("claim");
     assert!(claimed.newly_claimed);
-    let t1 =
-        DateTime::from_timestamp_millis((now() + Duration::hours(2)).timestamp_millis()).unwrap();
+    let t1 = DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+        .unwrap();
     let ingest = Ingest::new(pool.clone());
     let initial = JournalRecords {
         journal_id: Uuid::now_v7().to_string(),
@@ -2945,8 +2947,8 @@ async fn pi_text_stop_preserves_timed_shared_episode_without_numeric_usage(
         .await?
         .expect("native claim");
     assert!(native_claim.newly_claimed);
-    let t1 =
-        DateTime::from_timestamp_millis((now() + Duration::hours(2)).timestamp_millis()).unwrap();
+    let t1 = DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+        .unwrap();
     let native_batch = JournalRecords {
         journal_id: Uuid::now_v7().to_string(),
         records: vec![
@@ -3799,7 +3801,8 @@ async fn blocked_preclaim_retry_is_attributed_to_real_retry_fact(pool: PgPool) -
     assert_eq!(proof, 1);
 
     let fact_reset =
-        DateTime::from_timestamp_millis((now() + Duration::hours(2)).timestamp_millis()).unwrap();
+        DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+            .unwrap();
     let records = vec![
         JournalRecord {
             seq: 1,
@@ -3817,7 +3820,7 @@ async fn blocked_preclaim_retry_is_attributed_to_real_retry_fact(pool: PgPool) -
                 body: Some(Body::InputAccepted(InputAccepted {
                     command_id: command_id.to_string(),
                     dispatch_attempt: 2,
-                    machine_time_ms: now().timestamp_millis() as u64,
+                    machine_time_ms: Utc::now().timestamp_millis() as u64,
                     fork_cut: None,
                 })),
             }),
@@ -4010,7 +4013,8 @@ async fn released_stamped_command_legacy_retry_never_uses_old_stamp(pool: PgPool
     assert_eq!(stamps, vec![(1, "codex".into(), "work".into())]);
 
     let fact_reset =
-        DateTime::from_timestamp_millis((now() + Duration::hours(2)).timestamp_millis()).unwrap();
+        DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+            .unwrap();
     let records = vec![
         JournalRecord {
             seq: 1,
@@ -4028,7 +4032,7 @@ async fn released_stamped_command_legacy_retry_never_uses_old_stamp(pool: PgPool
                 body: Some(Body::InputAccepted(InputAccepted {
                     command_id: command_id.to_string(),
                     dispatch_attempt: 2,
-                    machine_time_ms: now().timestamp_millis() as u64,
+                    machine_time_ms: Utc::now().timestamp_millis() as u64,
                     fork_cut: None,
                 })),
             }),
