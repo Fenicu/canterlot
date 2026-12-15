@@ -2761,13 +2761,24 @@ async fn wait_backend_waiting_for_lock(pool: &PgPool, backend: i32) {
 async fn enable_pi_midsession(pool: &PgPool, machine: Uuid) {
     sqlx::query(
         "update machine_harnesses
-            set settings_midsession=true, settings_midsession_effort=true
+            set settings_midsession=true, settings_midsession_effort=true,
+                permission_modes='[\"bypass\"]'::jsonb
           where machine_id=$1 and harness='pi'",
     )
     .bind(machine)
     .execute(pool)
     .await
     .unwrap();
+}
+
+#[derive(sqlx::FromRow)]
+struct AttemptState {
+    delivery_state: String,
+    claimed_at: Option<DateTime<Utc>>,
+    input_state: String,
+    slot: String,
+    slot_input: Option<Uuid>,
+    slot_attempt: Option<i32>,
 }
 
 #[tokio::test]
@@ -2812,16 +2823,10 @@ async fn preview_binds_unclaimed_dispatch_attempt_until_claim_and_release() {
     };
     assert_eq!(dispatched_input, input_id);
     assert_eq!(attempt, 1);
-    let (delivery_state, claimed_at, input_state, slot, slot_input, slot_attempt): (
-        String,
-        Option<DateTime<Utc>>,
-        String,
-        String,
-        Option<Uuid>,
-        Option<i32>,
-    ) = sqlx::query_as(
-        "select c.delivery_state, c.dispatch_claimed_at, i.state, q.run_slot,
-                q.run_slot_input_id, q.run_slot_attempt
+    let state: AttemptState = sqlx::query_as(
+        "select c.delivery_state, c.dispatch_claimed_at as claimed_at, i.state as input_state,
+                q.run_slot as slot, q.run_slot_input_id as slot_input,
+                q.run_slot_attempt as slot_attempt
            from commands c join inputs i on i.command_id=c.id
            join queue_state q on q.conversation_id=i.conversation_id
           where c.id=$1",
@@ -2830,12 +2835,12 @@ async fn preview_binds_unclaimed_dispatch_attempt_until_claim_and_release() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(delivery_state, "pending");
-    assert!(claimed_at.is_none());
-    assert_eq!(input_state, "dispatched");
-    assert_eq!(slot, "dispatching");
-    assert_eq!(slot_input, Some(input_id));
-    assert_eq!(slot_attempt, Some(1));
+    assert_eq!(state.delivery_state, "pending");
+    assert!(state.claimed_at.is_none());
+    assert_eq!(state.input_state, "dispatched");
+    assert_eq!(state.slot, "dispatching");
+    assert_eq!(state.slot_input, Some(input_id));
+    assert_eq!(state.slot_attempt, Some(1));
 
     let (status, stale) = send_json(
         &f,
@@ -2885,12 +2890,17 @@ async fn preview_binds_unclaimed_dispatch_attempt_until_claim_and_release() {
     assert!(reason.contains("первую выдачу"), "{reason}");
     assert!(reason.contains("1"), "{reason}");
     assert!(
-        impacts[0]["current"]["target"]["subscription"]
+        impacts[0]["current"]["target"]
             .as_str()
             .unwrap()
-            .contains("codex")
+            .contains("codex@work")
     );
-    assert_eq!(impacts[0]["proposed"]["target"]["subscription"], "kimi");
+    assert!(
+        impacts[0]["proposed"]["target"]
+            .as_str()
+            .unwrap()
+            .contains("kimi@work")
+    );
     let fresh_id = fresh["preview_id"].as_str().unwrap().to_owned();
     let (status, saved) = send_json(
         &f,
@@ -2914,14 +2924,10 @@ async fn preview_binds_unclaimed_dispatch_attempt_until_claim_and_release() {
             .await
             .unwrap();
     assert_eq!(assignments, 0, "save must not stamp the pending attempt");
-    let (delivery_state, claimed_at, input_state, slot, slot_attempt): (
-        String,
-        Option<DateTime<Utc>>,
-        String,
-        String,
-        Option<i32>,
-    ) = sqlx::query_as(
-        "select c.delivery_state, c.dispatch_claimed_at, i.state, q.run_slot, q.run_slot_attempt
+    let state: AttemptState = sqlx::query_as(
+        "select c.delivery_state, c.dispatch_claimed_at as claimed_at, i.state as input_state,
+                q.run_slot as slot, q.run_slot_input_id as slot_input,
+                q.run_slot_attempt as slot_attempt
            from commands c join inputs i on i.command_id=c.id
            join queue_state q on q.conversation_id=i.conversation_id
           where c.id=$1",
@@ -2930,11 +2936,12 @@ async fn preview_binds_unclaimed_dispatch_attempt_until_claim_and_release() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(delivery_state, "pending");
-    assert!(claimed_at.is_none());
-    assert_eq!(input_state, "dispatched");
-    assert_eq!(slot, "dispatching");
-    assert_eq!(slot_attempt, Some(1));
+    assert_eq!(state.delivery_state, "pending");
+    assert!(state.claimed_at.is_none());
+    assert_eq!(state.input_state, "dispatched");
+    assert_eq!(state.slot, "dispatching");
+    assert_eq!(state.slot_input, Some(input_id));
+    assert_eq!(state.slot_attempt, Some(1));
 
     // Предпросмотр снятия правила до захвата: после реального захвата старый
     // идентификатор обязан стать негодным, а захваченная попытка больше не «ждёт».
@@ -3167,6 +3174,7 @@ async fn binding_put_late_row_and_join_are_rejected_without_unchecked_scope() {
     let owner = f.seed.owner_id;
     let machine = f.seed.machine_id;
     report(&pool, owner, machine, pi_harnesses_with_openai()).await;
+    enable_pi_midsession(&pool, machine).await;
     let conv = f.seed.conversation_id;
     set_pi_conversation_model(&pool, conv, "openai/gpt-6.1").await;
     clear_queue_reasons(&pool, conv).await;
