@@ -1793,8 +1793,44 @@ export function cancelResumeAtReset(
   );
 }
 
+export function getReserveHold(
+  conversationId: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<
+    Ok<operations["get__api_v1_conversations__id__spend_reserve"]>
+  >
+> {
+  return http(
+    "GET",
+    `/api/v1/conversations/${id(conversationId)}/spend-reserve`,
+    undefined,
+    opts,
+  );
+}
+
+export function prepareReserveHold(
+  conversationId: string,
+  key: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<
+    Ok<operations["post__api_v1_conversations__id__spend_reserve_prepare"]>
+  >
+> {
+  return http(
+    "POST",
+    `/api/v1/conversations/${id(conversationId)}/spend-reserve/prepare`,
+    undefined,
+    keyed(key, opts),
+  );
+}
+
 export function spendReserve(
   conversationId: string,
+  proof: Body<
+    operations["post__api_v1_conversations__id__spend_reserve"]
+  >,
   key: string,
   opts?: RequestOptions,
 ): Promise<
@@ -1803,9 +1839,30 @@ export function spendReserve(
   return http(
     "POST",
     `/api/v1/conversations/${id(conversationId)}/spend-reserve`,
-    undefined,
+    proof,
     keyed(key, opts),
   );
+}
+
+export function getLimitSources(
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["get__api_v1_limit_sources"]>>> {
+  return http("GET", "/api/v1/limit-sources", undefined, opts);
+}
+
+export function previewLimitSource(
+  body: Body<operations["post__api_v1_limit_sources_preview"]>,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["post__api_v1_limit_sources_preview"]>>> {
+  return http("POST", "/api/v1/limit-sources/preview", body, opts);
+}
+
+export function putLimitSource(
+  body: Body<operations["put__api_v1_limit_sources"]>,
+  key: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["put__api_v1_limit_sources"]>>> {
+  return http("PUT", "/api/v1/limit-sources", body, keyed(key, opts));
 }
 
 export type PresetPurpose = "instructions" | "nudge";

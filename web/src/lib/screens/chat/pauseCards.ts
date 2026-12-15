@@ -66,8 +66,48 @@ export interface PauseCardsContext {
   rewinding?: boolean;
   /** Причина сбоя из активности сессии. */
   failureReason?: string | null;
+  /** Действующий недельный резерв владельца из настроек; без него процент не подставляется. */
+  reserveRemainingPct?: number;
   /** Вводы разговора: из них карточка неподтверждённой доставки берёт текст и отправителя. */
   inputs?: Iterable<InputView>;
+}
+
+export type ReserveHoldDetails = components["schemas"]["ReserveHoldDetails"];
+
+export interface ReserveConfirmation {
+  subscription: string;
+  model: string;
+  remaining: string;
+  reset: string;
+  threshold: string;
+  note: string;
+}
+
+/** Данные подтверждения резерва показываются из ответа хаба, без пересчёта порога клиентом. */
+export function reserveConfirmation(
+  details: ReserveHoldDetails,
+  now: number,
+): ReserveConfirmation {
+  const subscription = `${details.subscription_label} · ${details.account}`;
+  const model = details.pending
+    ? `${details.effective_model} (ожидающая смена)`
+    : details.effective_model;
+  const remaining =
+    details.weekly_remaining_pct != null
+      ? `Остаток недели: ${fmt.pct(Math.round(details.weekly_remaining_pct * 10))}`
+      : "Остаток недели: данных пока нет";
+  let reset = "Сброс недели: время пока неизвестно";
+  if (details.weekly_resets_at) {
+    const at = Date.parse(details.weekly_resets_at);
+    if (Number.isFinite(at)) {
+      const until = untilText(at - now);
+      reset = `Сброс недели: ${fmt.resetAt(at, now)}${until ? ` (${until})` : ""}`;
+    }
+  }
+  const threshold = `Резерв владельца: ${details.reserve_remaining_pct}% (порог расхода ${details.reserve_used_pct}%)`;
+  const note =
+    "Подтверждение относится к показанному удержанию этой сессии и не меняет оплату, вход, модель или доступ к модели.";
+  return { subscription, model, remaining, reset, threshold, note };
 }
 
 const ACTION_LABELS: Record<
@@ -542,10 +582,14 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
           body.push("Пауза снимется после сброса недельного лимита.");
         }
         body.push("Оставшийся резерв сохранён для ваших задач.");
+        const percent =
+          ctx.reserveRemainingPct != null
+            ? ` ${100 - ctx.reserveRemainingPct}%`
+            : "";
         cards.push({
           key: "hold:weekly_reserve",
           tone: "warning",
-          title: `Пауза: недельный лимит ${name} 95% · резерв владельца`,
+          title: `Пауза: недельный лимит ${name}${percent} · резерв владельца`,
           body,
           actions: [
             { id: "spend_reserve", label: ACTION_LABELS.spend_reserve },

@@ -1,18 +1,23 @@
 <script lang="ts">
 	import { executionLive, type ChatStore } from '#lib/stores/chat.svelte.js';
-	import { RESOLVE_WARNING, continueOnRun, pauseHoldCards, type CardAction, type QueueView } from './pauseCards';
+	import { RESOLVE_WARNING, continueOnRun, pauseHoldCards, reserveConfirmation, type CardAction, type QueueView } from './pauseCards';
 	import {
 		cancelResumeAtReset,
 		compactSessionContext,
 		continueSessionQueue,
+		loadReserveHold,
+		prepareReserveHold,
 		resolveOwnerLost,
 		resumeAtReset,
 		resumeSession,
 		spendSessionReserve,
-		updateCrunch
+		updateCrunch,
+		type ReserveHoldView
 	} from './controls';
 	import { announce } from '#lib/a11y/announce.js';
 	import { errorText } from '#lib/api/errors.js';
+	import { ApiError, NetworkError } from '#lib/api/http.js';
+	import { limitThresholds } from '#lib/stores/limitThresholds.svelte.js';
 	import { cancelInput, retryAsNew } from '#lib/timeline/QueueActions.js';
 	import Button from '#lib/ui/Button.svelte';
 	import ConfirmDialog from '#lib/ui/ConfirmDialog.svelte';
@@ -42,11 +47,39 @@
 			rewinding: chat.rewinding,
 			executionOwnerLost: chat.execution?.state === 'owner_lost',
 			failureReason: failure?.state === 'failed' ? (failure.evidence?.reason ?? null) : null,
+			reserveRemainingPct: limitThresholds.reserve_remaining_pct,
 			inputs: chat.inputs.values()
 		})
 	);
 
+	const contextSignature = $derived.by(() => {
+		const effective = chat.settings.effective as { model?: string } | null | undefined;
+		return JSON.stringify({
+			id: chat.id,
+			holds: chat.queue.hold_reasons,
+			rev: chat.settings.rev,
+			model: effective?.model ?? null,
+			pending: chat.settings.pending ?? null
+		});
+	});
+
+	function reserveDisconnected(): boolean {
+		return (
+			chat.status === 'reconnecting' ||
+			chat.status === 'degraded' ||
+			chat.status === 'idle' ||
+			chat.status === 'forbidden' ||
+			chat.status === 'deleted' ||
+			chat.status === 'incompatible'
+		);
+	}
+
 	let spendMessage = $state<string | null>(null);
+	let reserveView = $state<ReserveHoldView | null>(null);
+	let reserveStep = $state<'idle' | 'loading' | 'confirm' | 'spending' | 'stale' | 'error'>('idle');
+	let reserveSignature = $state<string | null>(null);
+	let reserveError = $state<string | null>(null);
+	let reserveBusy = $state(false);
 	let resumeText = $state('Лимиты восстановлены, продолжай с того места, где остановился.');
 	let editingCrunch = $state(false);
 	let savingCrunch = $state(false);
@@ -91,6 +124,141 @@
 		prevKeys = currentKeys;
 	});
 
+	function resetReserve() {
+		reserveView = null;
+		reserveStep = 'idle';
+		reserveSignature = null;
+		reserveError = null;
+		reserveBusy = false;
+		spendMessage = null;
+	}
+
+	function isStaleError(err: unknown): boolean {
+		return (
+			err instanceof ApiError &&
+			(err.code === 'invalid_state' ||
+				err.code === 'idempotency_conflict' ||
+				err.code === 'not_found' ||
+				err.code === 'limit_sources_conflict')
+		);
+	}
+
+	function invalidateReserve() {
+		if (reserveStep === 'spending') return;
+		reserveView = null;
+		reserveSignature = null;
+		reserveStep = 'stale';
+		reserveError =
+			'Условия резерва изменились или связь прерывалась. Обновите условия и подтвердите заново.';
+	}
+
+	function closeReserve() {
+		if (reserveStep === 'spending') return;
+		reserveView = null;
+		reserveSignature = null;
+		reserveStep = 'idle';
+		reserveError = null;
+	}
+
+	let lastChatId = '';
+	$effect(() => {
+		const id = chat.id;
+		if (id === lastChatId) return;
+		lastChatId = id;
+		resetReserve();
+	});
+
+	$effect(() => {
+		if (reserveStep !== 'loading' && reserveStep !== 'confirm') return;
+		if (reserveSignature === null) return;
+		if (reserveDisconnected() || contextSignature !== reserveSignature) {
+			invalidateReserve();
+		}
+	});
+
+	async function openReserveFlow() {
+		if (reserveBusy || reserveStep === 'spending') return;
+		const started = contextSignature;
+		reserveBusy = true;
+		reserveSignature = started;
+		reserveStep = 'loading';
+		reserveError = null;
+		spendMessage = null;
+		reserveView = null;
+		try {
+			if (reserveDisconnected()) {
+				invalidateReserve();
+				return;
+			}
+			let view = await loadReserveHold(chat.id);
+			if (reserveDisconnected() || contextSignature !== started) {
+				invalidateReserve();
+				return;
+			}
+			if (view.state === 'prepare_required') {
+				view = await prepareReserveHold(chat.id);
+				if (reserveDisconnected() || contextSignature !== started) {
+					invalidateReserve();
+					return;
+				}
+			}
+			if (view.state !== 'ready' || !view.proof || !view.details) {
+				reserveView = null;
+				reserveSignature = null;
+				reserveStep = 'idle';
+				spendMessage = view.state === 'not_held' ? 'Пауза уже снята' : 'Резерв сейчас не предлагается';
+				return;
+			}
+			reserveView = view;
+			reserveSignature = contextSignature;
+			reserveStep = 'confirm';
+		} catch (err) {
+			if (isStaleError(err)) {
+				invalidateReserve();
+			} else if (reserveStep === 'loading') {
+				reserveStep = 'error';
+				reserveError = errorText(err, 'Не удалось проверить условия резерва');
+			}
+		} finally {
+			reserveBusy = false;
+		}
+	}
+
+	async function confirmReserve() {
+		if (reserveStep !== 'confirm' || !reserveView?.proof || reserveBusy) return;
+		const proof = reserveView.proof;
+		reserveStep = 'spending';
+		reserveError = null;
+		spendMessage = null;
+		reserveBusy = true;
+		try {
+			const res = await spendSessionReserve(chat.id, proof);
+			reserveView = null;
+			reserveSignature = null;
+			reserveStep = 'idle';
+			if (res.message) spendMessage = res.message;
+		} catch (err) {
+			if (isStaleError(err)) {
+				reserveView = null;
+				reserveSignature = null;
+				reserveStep = 'stale';
+				reserveError =
+					err instanceof ApiError && err.code === 'idempotency_conflict'
+						? 'Это подтверждение уже использовано с другими условиями. Обновите условия резерва.'
+						: 'Условия резерва изменились. Обновите карточку и подтвердите заново.';
+			} else if (err instanceof NetworkError) {
+				reserveStep = 'confirm';
+				reserveError =
+					'Связь прервалась. Нажмите «Подтвердить» ещё раз — запрос повторится с тем же ключом.';
+			} else {
+				reserveStep = 'confirm';
+				reserveError = errorText(err, 'Не удалось потратить резерв');
+			}
+		} finally {
+			reserveBusy = false;
+		}
+	}
+
 	async function handleAction(action: CardAction) {
 		if (acting) return;
 		spendMessage = null;
@@ -115,8 +283,7 @@
 					await resumeSession(chat.id, { continue_queue: continueOnRun(chat.queue.pause_reasons) });
 					break;
 				case 'spend_reserve': {
-					const res = await spendSessionReserve(chat.id);
-					if (res.message) spendMessage = res.message;
+					await openReserveFlow();
 					break;
 				}
 				case 'edit_resume_text':
@@ -245,7 +412,9 @@
 				{#if card.actions.length > 0}
 					<div class="card-actions">
 						{#each card.actions as action (action.id)}
-							{#if action.id === 'edit_resume_text'}
+							{#if action.id === 'spend_reserve' && reserveStep !== 'idle'}
+								<!-- Подтверждение и ошибки показаны ниже отдельным блоком. -->
+							{:else if action.id === 'edit_resume_text'}
 								<button
 									type="button"
 									class="button secondary full"
@@ -282,6 +451,70 @@
 							{/if}
 						{/each}
 					</div>
+				{/if}
+
+				{#if card.actions.some((a) => a.id === 'spend_reserve')}
+					{#if reserveStep === 'loading'}
+						<p class="card-note" role="status">Проверяем условия резерва…</p>
+					{:else if (reserveStep === 'confirm' || reserveStep === 'spending') && reserveView?.proof && reserveView.details}
+						{@const info = reserveConfirmation(reserveView.details, now)}
+						<div class="reserve-confirm" role="group" aria-label="Подтверждение резерва">
+							<p class="reserve-line"><strong>Подписка:</strong> {info.subscription}</p>
+							<p class="reserve-line"><strong>Модель:</strong> {info.model}</p>
+							<p class="reserve-line">{info.remaining}</p>
+							<p class="reserve-line">{info.reset}</p>
+							<p class="reserve-line">{info.threshold}</p>
+							<p class="reserve-line reserve-note">{info.note}</p>
+							{#if reserveError}
+								<p class="card-error" role="alert">{reserveError}</p>
+							{/if}
+							<div class="card-actions">
+								<button
+									type="button"
+									class="button primary full"
+									onclick={confirmReserve}
+								>
+									{reserveStep === 'spending' ? 'Продолжаем…' : 'Подтвердить и продолжить'}
+								</button>
+								<button
+									type="button"
+									class="button secondary full"
+									onclick={closeReserve}
+								>
+									Отмена
+								</button>
+							</div>
+						</div>
+					{:else if reserveStep === 'stale' || reserveStep === 'error'}
+						<div
+							class="reserve-confirm"
+							role="group"
+							aria-label={reserveStep === 'stale' ? 'Условия резерва устарели' : 'Ошибка проверки резерва'}
+						>
+							<p class="card-error" role="alert">
+								{reserveError ??
+									(reserveStep === 'stale'
+										? 'Условия резерва изменились. Обновите карточку и подтвердите заново.'
+										: 'Не удалось проверить условия резерва')}
+							</p>
+							<div class="card-actions">
+								<button
+									type="button"
+									class="button primary full"
+									onclick={openReserveFlow}
+								>
+									{reserveStep === 'stale' ? 'Обновить условия' : 'Повторить'}
+								</button>
+								<button
+									type="button"
+									class="button secondary full"
+									onclick={closeReserve}
+								>
+									Закрыть
+								</button>
+							</div>
+						</div>
+					{/if}
 				{/if}
 			</section>
 		{/each}
@@ -415,6 +648,22 @@
 	.button.secondary {
 		background: var(--raised);
 		color: var(--text);
+	}
+	.reserve-confirm {
+		display: flex;
+		flex-direction: column;
+		gap: var(--s2);
+		margin-top: var(--s2);
+	}
+	.pause-card .reserve-line {
+		color: var(--text);
+	}
+	.pause-card .reserve-line strong {
+		font-weight: var(--weight-semibold);
+	}
+	.pause-card .reserve-note {
+		color: var(--muted);
+		font-size: var(--fs-sm);
 	}
 	.edit-crunch-field {
 		display: flex;
