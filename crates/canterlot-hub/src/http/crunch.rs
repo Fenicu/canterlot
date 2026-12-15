@@ -30,7 +30,7 @@ async fn reserve_hold(
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<ReserveHoldView>, ApiError> {
     Ok(Json(
-        crunch::reserve_hold_view(&s.pool, o.owner_id, id, &s.limits).await?,
+        crunch::reserve_hold_view(&s.pool, o.owner_id, id, &s.limits, chrono::Utc::now()).await?,
     ))
 }
 

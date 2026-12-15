@@ -1732,6 +1732,33 @@ pub async fn revoke_reserve_grants_in_tx(
     .rows_affected())
 }
 
+/// Отозвать активные разрешения только этой пары и разговора: ручной расход
+/// резерва одной подписки не должен затрагивать соседнюю пару или её разрешение.
+pub async fn revoke_reserve_grants_for_pair_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    pair: &QuotaPair,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "update quota_reserve_grants
+            set revoked_at=$4, revoked_reason=$5
+          where owner_id=$1 and conversation_id=$2 and revoked_at is null
+            and subscription=$3 and account=$6 and window_kind='weekly'",
+    )
+    .bind(owner_id)
+    .bind(conversation_id)
+    .bind(&pair.subscription)
+    .bind(micros(now))
+    .bind(reason)
+    .bind(&pair.account)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GrantValidation {
     Active(ReserveGrant),

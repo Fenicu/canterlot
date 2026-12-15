@@ -13,14 +13,19 @@ use canterlot_hub::{
     testkit,
 };
 use canterlot_proto::worker::v1::{LimitReached, LimitWindow};
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
-use serde_json::Value;
+use chrono::{DateTime, SecondsFormat, TimeDelta};
+use serde_json::{Value, json};
 use std::time::Duration;
 use support::Fixture;
 use uuid::Uuid;
 
-fn start() -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap()
+async fn fixture_anchor(f: &Fixture) -> DateTime<Utc> {
+    let at: DateTime<Utc> = sqlx::query_scalar("select created_at from conversations where id=$1")
+        .bind(f.seed.conversation_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    DateTime::from_timestamp_millis(at.timestamp_millis()).unwrap()
 }
 fn wire(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -81,6 +86,18 @@ pub(crate) async fn reserve_proof(f: &Fixture) -> Value {
     reserve_view(f).await["proof"].clone()
 }
 
+async fn set_queue_reasons(pool: &sqlx::PgPool, conversation: Uuid, holds: Value, pauses: Value) {
+    sqlx::query(
+        "update queue_state set hold_reasons=$2, pause_reasons=$3 where conversation_id=$1",
+    )
+    .bind(conversation)
+    .bind(holds)
+    .bind(pauses)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 async fn spend_with(
     f: &Fixture,
     path: &str,
@@ -99,7 +116,7 @@ async fn spend_reserve_endpoint_requires_shown_proof_and_is_idempotent() {
     let pool = canterlot_hub::testkit::db().await;
     let f = Fixture::new(pool.clone()).await;
     let other = testkit::seed_conversation(&pool, f.seed.owner_id, f.seed.machine_id).await;
-    let now = start();
+    let now = fixture_anchor(&f).await;
     let weekly_reset = now + TimeDelta::days(2);
     enter_reserve(&f, weekly_reset, now).await;
 
@@ -247,17 +264,20 @@ async fn spend_reserve_endpoint_requires_shown_proof_and_is_idempotent() {
     assert_eq!(after["proof"], Value::Null);
 }
 
-async fn legacy_active_reserve(f: &Fixture, reset: DateTime<Utc>) -> DateTime<Utc> {
-    let now = start();
+async fn legacy_active_reserve(
+    f: &Fixture,
+    reset: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
     sqlx::query(
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('claude','owner',960,$1,$2,true,$1,clock_timestamp())
+         values('claude','owner',960,$1,$2,true,$1,$2)
          on conflict(provider,account) do update set
            weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
            weekly_reserve_active=true,weekly_reserve_resets_at=$1,
-           updated_at=clock_timestamp()",
+           updated_at=excluded.updated_at",
     )
     .bind(reset)
     .bind(now)
@@ -282,8 +302,9 @@ async fn legacy_active_reserve(f: &Fixture, reset: DateTime<Utc>) -> DateTime<Ut
 async fn reserve_get_is_read_only_and_legacy_preparation_spends_nothing() {
     let pool = canterlot_hub::testkit::db().await;
     let f = Fixture::new(pool.clone()).await;
-    let reset = start() + TimeDelta::days(2);
-    legacy_active_reserve(&f, reset).await;
+    let now = fixture_anchor(&f).await;
+    let reset = now + TimeDelta::days(2);
+    legacy_active_reserve(&f, reset, now).await;
     let view = reserve_view(&f).await;
     assert_eq!(view["state"], "prepare_required");
     assert_eq!(view["proof"], Value::Null);
@@ -354,7 +375,7 @@ async fn stale_displayed_proof_is_rejected_after_threshold_model_and_aba_changes
         .execute(&pool)
         .await
         .unwrap();
-    let now = start();
+    let now = fixture_anchor(&f).await;
     let reset = now + TimeDelta::days(2);
     enter_reserve(&f, reset, now).await;
 
@@ -446,7 +467,7 @@ async fn reserve_spend_rejects_wrong_target_full_quota_expiry_and_expired_episod
     let pool = canterlot_hub::testkit::db().await;
     let f = Fixture::new(pool.clone()).await;
     let other = testkit::seed_conversation(&pool, f.seed.owner_id, f.seed.machine_id).await;
-    let now = start();
+    let now = fixture_anchor(&f).await;
     let reset = now + TimeDelta::days(2);
     enter_reserve(&f, reset, now).await;
     let proof = reserve_proof(&f).await;
@@ -503,7 +524,7 @@ async fn reserve_spend_rejects_wrong_target_full_quota_expiry_and_expired_episod
     .execute(&pool)
     .await
     .unwrap();
-    let past = Utc::now() - TimeDelta::minutes(1);
+    let past = now - TimeDelta::minutes(1);
     sqlx::query(
         "update provider_limits
             set weekly_resets_at=$1, weekly_reserve_resets_at=$1
@@ -555,7 +576,7 @@ async fn reserve_lost_response_replays_and_siblings_keep_their_own_proof() {
         .execute(&pool)
         .await
         .unwrap();
-    let now = start();
+    let now = fixture_anchor(&f).await;
     let reset = now + TimeDelta::days(2);
     enter_reserve(&f, reset, now).await;
     let proof = reserve_proof(&f).await;
@@ -661,7 +682,7 @@ async fn limits_endpoint_exposes_reserve_state_and_holds() {
         .await
         .unwrap();
     let execution = live(&f, id).await;
-    let now = start();
+    let now = fixture_anchor(&f).await;
     let weekly_reset = now + TimeDelta::days(2);
     enter_reserve(&f, weekly_reset, now).await;
     let reset = now + TimeDelta::hours(1);
@@ -693,7 +714,7 @@ async fn limits_endpoint_exposes_reserve_state_and_holds() {
     activity::refresh(
         &pool,
         id,
-        Utc::now(),
+        now,
         &activity::Thresholds {
             stalled_generating: Duration::from_secs(300),
             stalled_tool: Duration::from_secs(1800),
@@ -740,4 +761,415 @@ async fn limits_endpoint_exposes_reserve_state_and_holds() {
     let snapshot = f.get("/api/v1/snapshot/conversations").await;
     let limits = snapshot["data"]["limits"].as_array().unwrap();
     assert_eq!(limits[0]["weekly_reserve_resets_at"], wire(weekly_reset));
+}
+
+#[tokio::test]
+async fn reserve_view_hides_non_actionable_states_and_rejects_text_only_full_holds() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let now = fixture_anchor(&f).await;
+    let reset = now + TimeDelta::days(2);
+    let wake_at = now + TimeDelta::hours(1);
+    let wire_reset = wire(reset);
+    enter_reserve(&f, reset, now).await;
+    let ready = reserve_view(&f).await;
+    assert_eq!(ready["state"], "ready");
+    let proof = ready["proof"].clone();
+
+    let weekly_hold = json!([{
+        "reason": "weekly_reserve",
+        "provider": "claude",
+        "account": "owner",
+        "resets_at": wire_reset,
+    }]);
+    let quota_hold = json!({
+        "reason": "quota_exhausted",
+        "provider": "claude",
+        "account": "owner",
+        "window": "five_hour",
+        "wake_at": wire(wake_at),
+    });
+    let mut both_holds = weekly_hold.clone();
+    both_holds.as_array_mut().unwrap().push(quota_hold);
+    let path = f.path("/spend-reserve");
+
+    // Численное полное исчерпание не даёт готового доказательства и не тратит резерв.
+    sqlx::query(
+        "update provider_limits set weekly_used_permille=1000
+          where provider='claude' and account='owner'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let full_view = reserve_view(&f).await;
+    assert_eq!(full_view["state"], "not_held");
+    assert!(full_view["proof"].is_null());
+    let full = f
+        .client
+        .send(
+            Method::POST,
+            &path,
+            Some("spend-numeric-full"),
+            Some(proof.clone()),
+        )
+        .await;
+    assert_eq!(full.status, 409);
+    assert_eq!(full.json::<Value>()["error"]["code"], "invalid_state");
+    let grants: i64 = sqlx::query_scalar(
+        "select count(*) from quota_reserve_grants where conversation_id=$1 and revoked_at is null",
+    )
+    .bind(f.seed.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grants, 0);
+    sqlx::query(
+        "update provider_limits set weekly_used_permille=960
+          where provider='claude' and account='owner'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Текстовое удержание лимита той же пары закрывает ручной расход без чисел.
+    set_queue_reasons(&pool, f.seed.conversation_id, both_holds.clone(), json!([])).await;
+    let held_view = reserve_view(&f).await;
+    assert_eq!(held_view["state"], "not_held");
+    assert!(held_view["proof"].is_null());
+    let held = f
+        .client
+        .send(
+            Method::POST,
+            &path,
+            Some("spend-local-hold"),
+            Some(proof.clone()),
+        )
+        .await;
+    assert_eq!(held.status, 409);
+    assert_eq!(held.json::<Value>()["error"]["code"], "invalid_state");
+
+    // Локальная пауза той же пары (например, текстовый факт Pi) тоже не обходится.
+    let matching_pause = json!([{
+        "reason": "limit_reached",
+        "provider": "claude",
+        "account": "owner",
+        "window": "five_hour",
+        "resets_at": wire(wake_at),
+        "unmetered": false,
+    }]);
+    set_queue_reasons(
+        &pool,
+        f.seed.conversation_id,
+        weekly_hold.clone(),
+        matching_pause,
+    )
+    .await;
+    assert_eq!(reserve_view(&f).await["state"], "not_held");
+    let paused = f
+        .client
+        .send(
+            Method::POST,
+            &path,
+            Some("spend-local-pause"),
+            Some(proof.clone()),
+        )
+        .await;
+    assert_eq!(paused.status, 409);
+    assert_eq!(paused.json::<Value>()["error"]["code"], "invalid_state");
+
+    // Чужое удержание у соседа и чужая пара/разрешение не инвалидируют этот расход.
+    let sibling = testkit::seed_conversation(&pool, f.seed.owner_id, f.seed.machine_id).await;
+    sqlx::query("update conversations set model='synthetic-small' where id=$1")
+        .bind(sibling)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update queue_state set hold_reasons=$2, pause_reasons='[]' where conversation_id=$1",
+    )
+    .bind(sibling)
+    .bind(both_holds.clone())
+    .execute(&pool)
+    .await
+    .unwrap();
+    set_queue_reasons(
+        &pool,
+        f.seed.conversation_id,
+        weekly_hold.clone(),
+        json!([{
+            "reason": "limit_reached",
+            "provider": "codex",
+            "account": "owner",
+            "window": "five_hour",
+            "resets_at": wire(wake_at),
+            "unmetered": false,
+        }]),
+    )
+    .await;
+    let codex_episode = Uuid::now_v7();
+    sqlx::query(
+        "insert into quota_episodes(id,owner_id,subscription,account,kind,window_kind,
+                                    resets_at,config_generation,state,opened_at)
+         values($1,$2,'codex','owner','weekly_reserve','weekly',$3,0,'active',$4)",
+    )
+    .bind(codex_episode)
+    .bind(f.seed.owner_id)
+    .bind(reset)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let codex_grant = Uuid::now_v7();
+    sqlx::query(
+        "insert into quota_reserve_grants
+           (id,owner_id,conversation_id,subscription,account,window_kind,episode_id,
+            binding_machine_id,binding_harness,binding_group_kind,binding_provider_group,
+            binding_physical_account,binding_generation,override_revision,config_generation,
+            conversation_generation,hold_generation,granted_at,expires_at)
+         values($1,$2,$3,'codex','owner','weekly',$4,$5,'synthetic','native','',
+                'owner',0,null,0,0,0,$6,$7)",
+    )
+    .bind(codex_grant)
+    .bind(f.seed.owner_id)
+    .bind(f.seed.conversation_id)
+    .bind(codex_episode)
+    .bind(f.seed.machine_id)
+    .bind(now)
+    .bind(reset)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unaffected = reserve_view(&f).await;
+    assert_eq!(unaffected["state"], "ready");
+    assert_eq!(unaffected["proof"]["episode_id"], proof["episode_id"]);
+    let spent = f
+        .client
+        .send(
+            Method::POST,
+            &path,
+            Some("spend-unaffected"),
+            Some(proof.clone()),
+        )
+        .await;
+    assert_eq!(spent.status, 200);
+    assert_eq!(spent.json::<Value>(), "continued");
+    let revoked: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select revoked_at from quota_reserve_grants where id=$1")
+            .bind(codex_grant)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        revoked.is_none(),
+        "unrelated pair grant must stay untouched"
+    );
+}
+
+#[tokio::test]
+async fn reserve_view_rejects_inactive_expired_and_mismatched_episode_and_prepare_rotates() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let now = fixture_anchor(&f).await;
+    let reset = now + TimeDelta::days(2);
+    let past = now - TimeDelta::minutes(1);
+    enter_reserve(&f, reset, now).await;
+    let ready = reserve_view(&f).await;
+    assert_eq!(ready["state"], "ready");
+    let old_episode = ready["proof"]["episode_id"].as_str().unwrap().to_owned();
+    let old_proof = ready["proof"].clone();
+    let path = f.path("/spend-reserve");
+
+    // Неактивный резерв не действие.
+    sqlx::query(
+        "update provider_limits set weekly_reserve_active=false
+          where provider='claude' and account='owner'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let view = reserve_view(&f).await;
+    assert_eq!(view["state"], "not_held");
+    assert!(view["proof"].is_null());
+    let rejected = f
+        .client
+        .send(
+            Method::POST,
+            &path,
+            Some("spend-inactive"),
+            Some(old_proof.clone()),
+        )
+        .await;
+    assert_eq!(rejected.status, 409);
+    assert_eq!(rejected.json::<Value>()["error"]["code"], "invalid_state");
+    sqlx::query(
+        "update provider_limits set weekly_reserve_active=true
+          where provider='claude' and account='owner'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Истёкший срок окна не даёт готового доказательства.
+    sqlx::query(
+        "update provider_limits
+            set weekly_resets_at=$1, weekly_reserve_resets_at=$1
+          where provider='claude' and account='owner'",
+    )
+    .bind(past)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update quota_episodes set resets_at=$1
+          where owner_id=$2 and kind='weekly_reserve' and state='active'",
+    )
+    .bind(past)
+    .bind(f.seed.owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let view = reserve_view(&f).await;
+    assert_eq!(view["state"], "not_held");
+    assert!(view["proof"].is_null());
+    let rejected = f
+        .client
+        .send(
+            Method::POST,
+            &path,
+            Some("spend-expired-view"),
+            Some(old_proof.clone()),
+        )
+        .await;
+    assert_eq!(rejected.status, 409);
+    assert_eq!(rejected.json::<Value>()["error"]["code"], "invalid_state");
+    sqlx::query(
+        "update provider_limits
+            set weekly_resets_at=$1, weekly_reserve_resets_at=$1
+          where provider='claude' and account='owner'",
+    )
+    .bind(reset)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update quota_episodes set resets_at=$1
+          where owner_id=$2 and kind='weekly_reserve' and state='active'",
+    )
+    .bind(reset)
+    .bind(f.seed.owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Новое наблюдённое окно расходится с действующим эпизодом: только явная подготовка.
+    let new_reset = reset + TimeDelta::days(7);
+    sqlx::query(
+        "update provider_limits
+            set weekly_resets_at=$1, weekly_observed_at=$2
+          where provider='claude' and account='owner'",
+    )
+    .bind(new_reset)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let view = reserve_view(&f).await;
+    assert_eq!(view["state"], "prepare_required");
+    assert!(view["proof"].is_null());
+    let rejected = f
+        .client
+        .send(
+            Method::POST,
+            &path,
+            Some("spend-mismatch"),
+            Some(old_proof.clone()),
+        )
+        .await;
+    assert_eq!(rejected.status, 409);
+    assert_eq!(rejected.json::<Value>()["error"]["code"], "invalid_state");
+    let grants: i64 = sqlx::query_scalar(
+        "select count(*) from quota_reserve_grants where conversation_id=$1 and revoked_at is null",
+    )
+    .bind(f.seed.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grants, 0);
+    let prepare_path = f.path("/spend-reserve/prepare");
+    let prepared = f
+        .client
+        .send(Method::POST, &prepare_path, Some("prepare-window"), None)
+        .await;
+    assert_eq!(prepared.status, 200);
+    let prepared_view: Value = prepared.json();
+    assert_eq!(prepared_view["state"], "ready");
+    let new_episode = prepared_view["proof"]["episode_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(new_episode, old_episode);
+    let grants: i64 = sqlx::query_scalar(
+        "select count(*) from quota_reserve_grants where conversation_id=$1 and revoked_at is null",
+    )
+    .bind(f.seed.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grants, 0, "preparation must not grant reserve");
+    let replay = f
+        .client
+        .send(Method::POST, &prepare_path, Some("prepare-window"), None)
+        .await;
+    assert_eq!(replay.status, 200);
+    assert_eq!(replay.body, prepared.body);
+    assert_eq!(reserve_view(&f).await["state"], "ready");
+
+    // Точный повтор удачного расхода остаётся прежним и после истечения окна.
+    let proof = reserve_view(&f).await["proof"].clone();
+    let spent = f
+        .client
+        .send(
+            Method::POST,
+            &path,
+            Some("spend-replay-expire"),
+            Some(proof.clone()),
+        )
+        .await;
+    assert_eq!(spent.status, 200);
+    assert_eq!(spent.json::<Value>(), "continued");
+    sqlx::query(
+        "update provider_limits
+            set weekly_reserve_active=false, weekly_resets_at=$1, weekly_reserve_resets_at=$1
+          where provider='claude' and account='owner'",
+    )
+    .bind(past)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update quota_episodes set resets_at=$1
+          where owner_id=$2 and kind='weekly_reserve' and state='active'",
+    )
+    .bind(past)
+    .bind(f.seed.owner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let replay = f
+        .client
+        .send(
+            Method::POST,
+            &path,
+            Some("spend-replay-expire"),
+            Some(proof.clone()),
+        )
+        .await;
+    assert_eq!(replay.status, 200);
+    assert_eq!(replay.body, spent.body);
+    let stale = f
+        .client
+        .send(Method::POST, &path, Some("spend-after-expire"), Some(proof))
+        .await;
+    assert_eq!(stale.status, 409);
+    assert_eq!(stale.json::<Value>()["error"]["code"], "invalid_state");
 }

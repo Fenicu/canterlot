@@ -915,7 +915,15 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
     // Резерв: готовый разговор с эпизодом для траты и сосед с тем же удержанием для подготовки.
     let spend_ready = testkit::seed_conversation(&pool, owner, machine).await;
     let prepare_ready = testkit::seed_conversation(&pool, owner, machine).await;
-    let reserve_reset = chrono::Utc::now() + chrono::TimeDelta::days(2);
+    let reserve_anchor: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("select created_at from conversations where id=$1")
+            .bind(spend_ready)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let reserve_anchor =
+        chrono::DateTime::from_timestamp_millis(reserve_anchor.timestamp_millis()).unwrap();
+    let reserve_reset = reserve_anchor + chrono::TimeDelta::days(2);
     for conversation in [spend_ready, prepare_ready] {
         sqlx::query(
             "update conversations set harness='synthetic', model='synthetic-small', effort='high' where id=$1",
@@ -940,25 +948,26 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('claude','owner',500,$1,$2,true,$1,clock_timestamp())
+         values('claude','owner',500,$1,$2,true,$1,$2)
          on conflict(provider,account) do update set
            weekly_used_permille=500,weekly_resets_at=$1,weekly_observed_at=$2,
            weekly_reserve_active=true,weekly_reserve_resets_at=$1,
-           updated_at=clock_timestamp()",
+           updated_at=excluded.updated_at",
     )
     .bind(reserve_reset)
-    .bind(chrono::Utc::now())
+    .bind(reserve_anchor)
     .execute(&pool)
     .await
     .unwrap();
     sqlx::query(
         "insert into quota_episodes(id,owner_id,subscription,account,kind,window_kind,resets_at,
                                     config_generation,state,opened_at)
-         values($1,$2,'claude','owner','weekly_reserve','weekly',$3,0,'active',clock_timestamp())",
+         values($1,$2,'claude','owner','weekly_reserve','weekly',$3,0,'active',$4)",
     )
     .bind(Uuid::now_v7())
     .bind(owner)
     .bind(reserve_reset)
+    .bind(reserve_anchor)
     .execute(&pool)
     .await
     .unwrap();
@@ -974,8 +983,18 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
     let reserve_proof: Value = reserve_response.json::<Value>()["proof"].clone();
     let mut changed_proof = reserve_proof.clone();
     changed_proof["episode_id"] = json!(Uuid::now_v7());
+    // Отдельная машина для привязки: чужие разговоры и их ожидания не входят
+    // в материал предпросмотра и не меняют его во время обхода остальных маршрутов.
+    let limit_machine = Uuid::now_v7();
+    sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'limit-test')")
+        .bind(limit_machine)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    testkit::seed_catalog(&pool, limit_machine).await;
     let limit_sources_key = json!({
-        "machine_id": machine,
+        "machine_id": limit_machine,
         "harness": "synthetic",
         "group": {"kind": "native"},
     });

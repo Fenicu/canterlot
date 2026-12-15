@@ -2326,29 +2326,36 @@ async fn hold_subscriber_weekly(
 }
 
 /// Старое активное удержание резерва с эпизодом: доказательство и полная квота для ручной траты.
-async fn prepare_weekly_reserve(pool: &PgPool, p: &Pair, wake_at: DateTime<Utc>) {
+async fn prepare_weekly_reserve(
+    pool: &PgPool,
+    p: &Pair,
+    wake_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) {
     sqlx::query(
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('claude','owner',960,$1,$1,true,$1,clock_timestamp())
+         values('claude','owner',960,$1,$1,true,$1,$2)
          on conflict(provider,account) do update set
            weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$1,
            weekly_reserve_active=true,weekly_reserve_resets_at=$1,
-           updated_at=clock_timestamp()",
+           updated_at=excluded.updated_at",
     )
     .bind(wake_at)
+    .bind(now)
     .execute(pool)
     .await
     .unwrap();
     sqlx::query(
         "insert into quota_episodes(id,owner_id,subscription,account,kind,window_kind,
                                     resets_at,config_generation,state,opened_at)
-         values($1,$2,'claude','owner','weekly_reserve','weekly',$3,0,'active',clock_timestamp())",
+         values($1,$2,'claude','owner','weekly_reserve','weekly',$3,0,'active',$4)",
     )
     .bind(Uuid::now_v7())
     .bind(p.owner)
     .bind(wake_at)
+    .bind(now)
     .execute(pool)
     .await
     .unwrap();
@@ -2462,7 +2469,7 @@ async fn a_hold_removed_early_delivers_postponed_notifications_right_away(pool: 
     );
 
     // Владелец тратит резерв раньше срока: держать уведомление больше нечем.
-    prepare_weekly_reserve(&pool, &p, wake_at).await;
+    prepare_weekly_reserve(&pool, &p, wake_at, now).await;
     let proof = {
         let mut conn = pool.acquire().await.unwrap();
         crunch::reserve_hold_proof_in_tx(&mut conn, p.owner, p.subscriber)
@@ -2556,7 +2563,7 @@ async fn a_postponed_event_never_arrives_after_a_newer_one(pool: PgPool) {
         .unwrap();
     assert!(delivered(&pool, p.subscriber).await.is_empty());
 
-    prepare_weekly_reserve(&pool, &p, wake_at).await;
+    prepare_weekly_reserve(&pool, &p, wake_at, now).await;
     let proof = {
         let mut conn = pool.acquire().await.unwrap();
         crunch::reserve_hold_proof_in_tx(&mut conn, p.owner, p.subscriber)

@@ -224,7 +224,7 @@ async fn set_active_weekly_reserve(
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values($1,$2,$3,$4,$5,true,$4,clock_timestamp())
+         values($1,$2,$3,$4,$5,true,$4,$5)
          on conflict(provider,account) do update set
            weekly_used_permille=excluded.weekly_used_permille,
            weekly_resets_at=excluded.weekly_resets_at,
@@ -232,7 +232,7 @@ async fn set_active_weekly_reserve(
            weekly_reserve_active=true,
            weekly_reserve_resets_at=excluded.weekly_reserve_resets_at,
            weekly_low_count=0, weekly_low_at=null,
-           updated_at=clock_timestamp()",
+           updated_at=excluded.updated_at",
     )
     .bind(provider)
     .bind(account)
@@ -5245,18 +5245,18 @@ async fn reserve_prepare_rechecks_locked_state_and_rolls_back(pool: PgPool) -> T
         .bind(seed.conversation_id)
         .execute(&pool)
         .await?;
-    let now = start();
+    let now = persisted_time(&pool, seed.conversation_id).await;
     let reset_one = now + TimeDelta::days(2);
     let reset_two = now + TimeDelta::days(3);
     sqlx::query(
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('claude','owner',960,$1,$2,true,$1,clock_timestamp())
+         values('claude','owner',960,$1,$2,true,$1,$2)
          on conflict(provider,account) do update set
            weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
            weekly_reserve_active=true,weekly_reserve_resets_at=$1,
-           updated_at=clock_timestamp()",
+           updated_at=excluded.updated_at",
     )
     .bind(reset_one)
     .bind(now)
@@ -5397,6 +5397,120 @@ async fn reserve_prepare_rechecks_locked_state_and_rolls_back(pool: PgPool) -> T
     Ok(())
 }
 
+/// Расход перепроверяет срок уже после ожидания замка пары: время запроса,
+/// снятое до блокировки, не даёт потратить истёкший резерв.
+async fn spend_revalidates_expiry_after_lock_wait(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    report(
+        &pool,
+        seed.owner_id,
+        seed.machine_id,
+        vec![harness(
+            "synthetic",
+            "claude",
+            "owner",
+            &["synthetic-small"],
+        )],
+    )
+    .await;
+    sqlx::query(
+        "update conversations
+            set harness='synthetic', model='synthetic-small', effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await?;
+    let anchor = persisted_time(&pool, seed.conversation_id).await;
+    let requested_now = anchor - TimeDelta::days(1);
+    let reset = anchor - TimeDelta::milliseconds(1);
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                                     weekly_observed_at,weekly_reserve_active,
+                                     weekly_reserve_resets_at,updated_at)
+         values('claude','owner',960,$1,$2,true,$1,$2)
+         on conflict(provider,account) do update set
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,updated_at=$2",
+    )
+    .bind(reset)
+    .bind(anchor)
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    crunch::apply_weekly_rule_in_tx(
+        &mut tx,
+        seed.owner_id,
+        "claude",
+        "owner",
+        &LimitsConfig::default(),
+        requested_now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    let proof = reserve_proof_for(&pool, seed.owner_id, seed.conversation_id).await;
+    let episode_id = proof.episode_id;
+
+    let mut barrier = pool.begin().await?;
+    sqlx::query(
+        "select provider from provider_limits where provider='claude' and account='owner' for update",
+    )
+    .fetch_one(&mut *barrier)
+    .await?;
+    let barrier_pid = pid(&mut barrier).await;
+    let (owner_id, conversation_id) = (seed.owner_id, seed.conversation_id);
+    let task = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await?;
+            let outcome = crunch::spend_reserve_for_hold_in_tx(
+                &mut tx,
+                owner_id,
+                conversation_id,
+                &proof,
+                requested_now,
+                Uuid::now_v7(),
+            )
+            .await;
+            if outcome.is_ok() {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            Ok::<_, sqlx::Error>(outcome)
+        }
+    });
+    waiting_behind(&pool, barrier_pid, 1).await;
+    barrier.commit().await?;
+    let outcome = task.await??;
+    let outcome_debug = format!("{outcome:?}");
+    assert!(
+        matches!(outcome, Err(CrunchError::InvalidState)),
+        "expired reserve must be refused after waiting for the pair lock: {outcome_debug}"
+    );
+    let grants: i64 = sqlx::query_scalar(
+        "select count(*) from quota_reserve_grants
+          where owner_id=$1 and conversation_id=$2 and revoked_at is null",
+    )
+    .bind(seed.owner_id)
+    .bind(seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(grants, 0);
+    assert!(has_weekly(
+        &queue_holds(&pool, seed.conversation_id).await,
+        "claude",
+        "owner"
+    ));
+    let episode_state: String = sqlx::query_scalar("select state from quota_episodes where id=$1")
+        .bind(episode_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(episode_state, "active");
+    Ok(())
+}
+
 #[tokio::test]
 async fn quota_lifecycle_cases() {
     let pool = canterlot_hub::testkit::db().await;
@@ -5428,5 +5542,6 @@ async fn quota_lifecycle_cases() {
         pending_revalidation_fallback_at_dispatch_retries_without_stale_hold,
         journal_settings_rejection_busy_retries_without_stop_or_missed_cursor,
         reserve_prepare_rechecks_locked_state_and_rolls_back,
+        spend_revalidates_expiry_after_lock_wait,
     );
 }

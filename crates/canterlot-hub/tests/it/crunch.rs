@@ -3177,7 +3177,13 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
     let spender = env.conversation(true, true).await;
     let settings = env.conversation(false, true).await;
     let stopper = env.conversation(false, true).await;
-    let base = start();
+    let base: DateTime<Utc> =
+        sqlx::query_scalar("select created_at from conversations where id=$1")
+            .bind(wake_target)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let base = DateTime::from_timestamp_millis(base.timestamp_millis()).unwrap();
     let far = base + TimeDelta::days(10);
     sqlx::query("insert into provider_limits(provider,five_hour_used_permille,five_hour_resets_at,five_hour_observed_at) values('claude',10,$1,$2) on conflict(provider,account) do update set five_hour_used_permille=10,five_hour_resets_at=$1,five_hour_observed_at=$2")
         .bind(far).bind(base).execute(&pool).await.unwrap();
@@ -3190,11 +3196,17 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
         idle_quiet: Duration::from_secs(5),
         idle_background_max: std::time::Duration::from_secs(15 * 60),
     };
-    let machine_ms = Utc::now().timestamp_millis();
+    let machine_ms = base.timestamp_millis();
     let before = deadlocks(&pool).await;
-    for round in 0..i64::from(crate::stress_rounds(100)) {
-        sqlx::query("update provider_limits set weekly_reserve_active=false,weekly_reserve_resets_at=null,weekly_used_permille=900,weekly_low_count=0 where provider='claude'")
-            .execute(&pool).await.unwrap();
+    let rounds = i64::from(crate::stress_rounds(100));
+    let mut continued = 0i64;
+    for round in 0..rounds {
+        sqlx::query("update provider_limits set weekly_reserve_active=true,weekly_resets_at=$1,weekly_reserve_resets_at=$1,weekly_observed_at=$2,weekly_used_permille=960,weekly_low_count=0,weekly_low_at=null where provider='claude'")
+            .bind(far)
+            .bind(base)
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("update conversations set crunch_enabled=true where id=$1")
             .bind(wake_target)
             .execute(&pool)
@@ -3205,7 +3217,32 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query("delete from quota_reserve_grants where owner_id=$1 and conversation_id=$2")
+            .bind(env.owner)
+            .bind(spender)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("update conversations set reserve_override_until=null where id=$1")
+            .bind(spender)
+            .execute(&pool)
+            .await
+            .unwrap();
         let now = base + TimeDelta::minutes(round + 1);
+        let owner = env.owner;
+        let mut weekly_tx = pool.begin().await.unwrap();
+        crunch::apply_weekly_rule_in_tx(
+            &mut weekly_tx,
+            owner,
+            "claude",
+            "owner",
+            &env.config,
+            now,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        weekly_tx.commit().await.unwrap();
         env.limit_reached(
             wake_target,
             "claude",
@@ -3239,7 +3276,6 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
                 ..Default::default()
             }),
         ];
-        let owner = env.owner;
         let effort = if round % 2 == 0 { "high" } else { "low" };
         let (crunch_key, spend_key, settings_key, stop_key) = (
             format!("crunch-off-{round}"),
@@ -3252,6 +3288,7 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
             crunch::reserve_hold_proof_in_tx(&mut conn, owner, spender)
                 .await
                 .unwrap()
+                .expect("spender must have an actionable reserve proof under contention")
         };
         let (ingested, submitted, crunch_off, ticked, spent, changed, refreshed, stopped) = tokio::join!(
             async {
@@ -3267,7 +3304,7 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
                     content: text("Первая задача раунда"),
                     attachment_ids: vec![],
                     retry_of: None,
-                    received_at: Utc::now(),
+                    received_at: now,
                 },
                 Uuid::now_v7(),
             ),
@@ -3284,26 +3321,16 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
                 Uuid::now_v7(),
             ),
             scheduler.tick(now),
-            async {
-                let Some(proof) = spend_proof else {
-                    return Ok(SpendOutcome::NotHeld);
-                };
-                match crunch::spend_reserve(
-                    &pool,
-                    owner,
-                    spender,
-                    &spend_key,
-                    &proof,
-                    now,
-                    &env.dispatcher,
-                    Uuid::now_v7(),
-                )
-                .await
-                {
-                    Err(crunch::CrunchError::InvalidState) => Ok(SpendOutcome::NotHeld),
-                    other => other,
-                }
-            },
+            crunch::spend_reserve(
+                &pool,
+                owner,
+                spender,
+                &spend_key,
+                &spend_proof,
+                now,
+                &env.dispatcher,
+                Uuid::now_v7(),
+            ),
             conversations::change_settings(
                 &pool,
                 owner,
@@ -3317,7 +3344,7 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
             ),
             async {
                 for id in [wake_target, spender, settings] {
-                    activity::refresh(&pool, id, Utc::now(), &thresholds, Uuid::now_v7()).await?;
+                    activity::refresh(&pool, id, base, &thresholds, Uuid::now_v7()).await?;
                 }
                 Ok::<_, sqlx::Error>(())
             },
@@ -3335,7 +3362,12 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
             crunch_off.as_ref().err()
         );
         assert!(ticked.is_ok(), "round {round}: {:?}", ticked.as_ref().err());
-        assert!(spent.is_ok(), "round {round}: {:?}", spent.as_ref().err());
+        assert!(
+            matches!(spent, Ok(SpendOutcome::Continued)),
+            "round {round}: proof-based spend must actually continue: {:?}",
+            spent.as_ref().err()
+        );
+        continued += 1;
         assert!(
             changed.is_ok(),
             "round {round}: {:?}",
@@ -3352,6 +3384,11 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
             stopped.as_ref().err()
         );
     }
+    assert!(rounds > 0, "stress rounds must be non-empty");
+    assert_eq!(
+        continued, rounds,
+        "every round must execute a positive spend"
+    );
     assert_eq!(deadlocks(&pool).await, before);
 }
 
