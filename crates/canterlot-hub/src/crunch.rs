@@ -4098,7 +4098,22 @@ pub async fn handle_wake_in_tx(
         // Устаревшее задание не трогает более новое удержание и намерение разговора.
         return Ok(JobOutcome::Cancelled("stale_epoch"));
     }
-    if payload.verified && !queue.hold_reasons.0.is_empty() {
+    let verified_blocked = payload.verified
+        && queue.hold_reasons.0.iter().any(|hold| {
+            !matches!(
+                hold,
+                HoldReason::QuotaExhausted {
+                    provider: held_provider,
+                    account: held_account,
+                    window: held_window,
+                    unmetered: false,
+                    ..
+                } if held_provider == provider
+                    && held_account == account
+                    && held_window == &payload.window
+            )
+        });
+    if verified_blocked {
         // Проверенное недельное пробуждение относится к выходу из резерва, а не
         // к активному удержанию другого окна или новому входу в резерв: глобальный
         // resume_pending мог уже принадлежать новому намерению.
