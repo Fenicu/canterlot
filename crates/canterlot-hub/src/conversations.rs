@@ -2346,7 +2346,7 @@ async fn model_pair_for_prelock_in_tx(
             return Ok(subscription
                 .zip(account)
                 .and_then(|(subscription, account)| {
-                    QuotaPair::new(subscription, account)
+                    crate::quota_identity::QuotaPair::new(subscription, account)
                         .ok()
                         .map(|pair| (pair.subscription, pair.account))
                 }));
@@ -2355,14 +2355,14 @@ async fn model_pair_for_prelock_in_tx(
     match crate::quota_identity::auto_subscription(harness, model) {
         crate::quota_identity::AutoSubscription::Subscription(subscription) => {
             let account = crate::limits::harness_account(&mut *conn, machine_id, harness).await?;
-            Ok(QuotaPair::new(subscription, account)
+            Ok(crate::quota_identity::QuotaPair::new(subscription, account)
                 .ok()
                 .map(|pair| (pair.subscription, pair.account)))
         }
         crate::quota_identity::AutoSubscription::Outside => Ok(None),
         crate::quota_identity::AutoSubscription::Legacy(_) => {
             let account = crate::limits::harness_account(&mut *conn, machine_id, harness).await?;
-            Ok(QuotaPair::new(provider, account)
+            Ok(crate::quota_identity::QuotaPair::new(provider, account)
                 .ok()
                 .map(|pair| (pair.subscription, pair.account)))
         }
