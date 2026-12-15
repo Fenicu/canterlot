@@ -3473,13 +3473,9 @@ async fn reserve_prepare_rechecks_locked_state_and_rolls_back(pool: PgPool) -> T
         let pool = pool.clone();
         async move {
             let mut tx = pool.begin().await?;
-            let result = crunch::initialize_reserve_episode_in_tx(
-                &mut tx,
-                owner_id,
-                conversation_id,
-                now,
-            )
-            .await;
+            let result =
+                crunch::initialize_reserve_episode_in_tx(&mut tx, owner_id, conversation_id, now)
+                    .await;
             tx.rollback().await?;
             Ok::<_, sqlx::Error>(result)
         }
@@ -3538,13 +3534,9 @@ async fn reserve_prepare_rechecks_locked_state_and_rolls_back(pool: PgPool) -> T
         let pool = pool.clone();
         async move {
             let mut tx = pool.begin().await?;
-            let result = crunch::initialize_reserve_episode_in_tx(
-                &mut tx,
-                owner_id,
-                conversation_id,
-                now,
-            )
-            .await;
+            let result =
+                crunch::initialize_reserve_episode_in_tx(&mut tx, owner_id, conversation_id, now)
+                    .await;
             tx.rollback().await?;
             Ok::<_, sqlx::Error>(result)
         }
