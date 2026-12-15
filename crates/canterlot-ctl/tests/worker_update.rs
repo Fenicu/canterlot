@@ -1025,12 +1025,12 @@ async fn cancelled_update_after_link_switch_keeps_rollback_intent() {
     assert!(!data_dir.join(FLOOR_WITNESS).exists());
 }
 
-fn status_json(version: &str, connected: bool, attached: bool) -> String {
+fn status_json_with_hub(version: &str, hub: &str, connected: bool, attached: bool) -> String {
     json!({
         "version": version,
         "connected": connected,
         "connected_since": "2026-11-27T00:00:00Z",
-        "hub_version": FLOOR_RELEASE,
+        "hub_version": hub,
         "executions": [{
             "id": "e1",
             "attached": attached,
@@ -1038,6 +1038,10 @@ fn status_json(version: &str, connected: bool, attached: bool) -> String {
         }],
     })
     .to_string()
+}
+
+fn status_json(version: &str, connected: bool, attached: bool) -> String {
+    status_json_with_hub(version, FLOOR_RELEASE, connected, attached)
 }
 
 #[tokio::test]
@@ -1296,7 +1300,7 @@ async fn worker_update_compatible_rollback_does_not_verify_disappeared_execution
             seen.store(true, Ordering::SeqCst);
         }
         let body = if running == 0 {
-            status_json(FLOOR_RELEASE, true, true)
+            status_json_with_hub(FLOOR_RELEASE, LATER_RELEASE, true, true)
         } else {
             // e1 finished naturally during staging, so no successful status contains it.
             json!({
@@ -1363,8 +1367,9 @@ async fn worker_update_compatible_rollback_writes_no_intent_before_first_poll() 
             .file_name()?
             .to_string_lossy()
             .into_owned();
-        Some(Output::ok(status_json(
+        Some(Output::ok(status_json_with_hub(
             &version,
+            LATER_RELEASE,
             true,
             version == FLOOR_RELEASE,
         )))
