@@ -149,6 +149,7 @@ pub async fn release_server(versions: &[&str]) -> ReleaseSource {
 struct Enroll {
     served_ca: Vec<u8>,
     join_called: Arc<AtomicBool>,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
     endpoint: String,
 }
 
@@ -171,6 +172,9 @@ impl WorkerEnroll for Enroll {
         if request.into_inner().code != "good-code" {
             return Err(Status::unauthenticated("join_code_invalid"));
         }
+        if self.accepted.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Err(Status::unauthenticated("join_code_already_used"));
+        }
         Ok(TonicResponse::new(JoinResponse {
             machine_id: MACHINE.into(),
             installation_id: INSTALLATION.into(),
@@ -185,11 +189,16 @@ impl WorkerEnroll for Enroll {
 pub struct Stub {
     pub addr: SocketAddr,
     pub join_called: Arc<AtomicBool>,
+    pub accepted: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Stub {
     pub fn joined(&self) -> bool {
         self.join_called.load(Ordering::SeqCst)
+    }
+
+    pub fn accepted_exchanges(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
     }
 }
 
@@ -200,9 +209,11 @@ pub async fn enroll_stub(served: &Ca, signer: &Ca, names: &[&str], endpoint: &st
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let join_called = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let service = Enroll {
         served_ca: served.cert_der.clone(),
         join_called: join_called.clone(),
+        accepted: accepted.clone(),
         endpoint: endpoint.into(),
     };
     let server = Server::builder()
@@ -215,7 +226,11 @@ pub async fn enroll_stub(served: &Ca, signer: &Ca, names: &[&str], endpoint: &st
             .await
             .unwrap();
     });
-    Stub { addr, join_called }
+    Stub {
+        addr,
+        join_called,
+        accepted,
+    }
 }
 
 pub fn home_of(root: &std::path::Path) -> PathBuf {

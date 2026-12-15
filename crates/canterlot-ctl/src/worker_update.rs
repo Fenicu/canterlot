@@ -186,7 +186,7 @@ pub async fn update_worker(
         return launch_in_unit(args, layout, runner, src, host, &target).await;
     }
     let ops_dir = layout.worker_ops_dir();
-    let _lock = ops::lock(&ops_dir)?;
+    let _guard = ops::lock_operation(&ops_dir)?;
     let mut rec = ops::begin(
         &ops_dir,
         OpRecord::new(OpKind::Update, Some(target.clone())),

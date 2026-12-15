@@ -58,6 +58,7 @@ pub struct StatusReport {
     pub running: Option<OpSummary>,
     pub last: Option<OpSummary>,
     pub worker_running: Option<OpSummary>,
+    pub worker_last: Option<OpSummary>,
 }
 
 /// Версия — имя каталога, на который указывает ссылка `current`/`build`.
@@ -137,6 +138,12 @@ pub async fn status(layout: &Layout, runner: &dyn Runner) -> Result<StatusReport
             Some(wl) => ops::unfinished(&wl.worker_ops_dir())?.map(OpSummary::from),
             None => None,
         },
+        worker_last: match &worker_layout {
+            Some(wl) => ops::latest(&wl.worker_ops_dir())?
+                .filter(|rec| rec.result.is_some())
+                .map(OpSummary::from),
+            None => None,
+        },
     })
 }
 
@@ -206,6 +213,16 @@ impl fmt::Display for StatusReport {
                 outcome(&op.result)
             )?;
         }
+        if let Some(op) = &self.worker_last {
+            writeln!(
+                f,
+                "last worker: {} {} {}: {}",
+                kind(op.kind),
+                opt(&op.target),
+                op.id,
+                outcome(&op.result)
+            )?;
+        }
         Ok(())
     }
 }
@@ -248,11 +265,16 @@ mod tests {
                 reason: "probe failed".into(),
             }))),
             worker_running: None,
+            worker_last: Some(summary(Some(OpResult::NeedsOwner {
+                steps: vec!["inspect worker record".into()],
+            }))),
         };
         let text = report.to_string();
         assert!(text.contains("running: update"), "{text}");
         assert!(text.contains("last: update"), "{text}");
         assert!(text.contains("rolled back: probe failed"), "{text}");
+        assert!(text.contains("last worker: update"), "{text}");
+        assert!(text.contains("inspect worker record"), "{text}");
         assert!(!text.contains("RolledBack"), "{text}");
         assert!(!text.contains("Some("), "{text}");
 

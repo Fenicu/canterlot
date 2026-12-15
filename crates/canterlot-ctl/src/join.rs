@@ -518,29 +518,6 @@ async fn enable_linger(runner: &dyn Runner, host: &WorkerHost, notes: &mut Vec<S
     }
 }
 
-fn active_marker_path(ops_dir: &Path, id: &ops::OpId) -> PathBuf {
-    ops_dir.join(format!(".active-{}.pid", id.0))
-}
-
-fn mark_join_active(ops_dir: &Path, id: &ops::OpId) -> Result<(), CtlError> {
-    let pid = std::process::id().to_string();
-    crate::fsx::write_atomic_mode(&active_marker_path(ops_dir, id), pid.as_bytes(), 0o600)
-}
-
-fn active_join_is_alive(ops_dir: &Path, id: &ops::OpId) -> bool {
-    let Ok(text) = std::fs::read_to_string(active_marker_path(ops_dir, id)) else {
-        return false;
-    };
-    let Ok(pid) = text.trim().parse::<u32>() else {
-        return false;
-    };
-    Path::new("/proc").join(pid.to_string()).exists()
-}
-
-fn clear_active_marker(ops_dir: &Path, id: &ops::OpId) {
-    let _ = std::fs::remove_file(active_marker_path(ops_dir, id));
-}
-
 fn resolve_join_version(args: &JoinArgs) -> Result<Version, CtlError> {
     match &args.from_dir {
         Some(dir) => {
@@ -562,6 +539,10 @@ fn resolve_join_version(args: &JoinArgs) -> Result<Version, CtlError> {
     }
 }
 
+fn join_context(addr: &HubAddr, pin: &str) -> String {
+    format!("{}|{}", addr.authority(), pin.trim().to_ascii_lowercase())
+}
+
 pub async fn join(
     args: &JoinArgs,
     layout: &Layout,
@@ -570,88 +551,75 @@ pub async fn join(
     host: &WorkerHost,
 ) -> Result<JoinReport, CtlError> {
     let addr = HubAddr::parse(&args.hub)?;
+    let version = resolve_join_version(args)?;
     let ops_dir = layout.worker_ops_dir();
-    let (version, class, mut rec) = {
-        let _lock = ops::lock(&ops_dir)?;
-        // Прерванное обновление не переквалифицируется join в отказ до изменений:
-        // его свидетельство и возможное намерение остаются для разбора вперёд.
-        if let Some(stale) = ops::unfinished(&ops_dir)? {
+    let _guard = ops::lock_operation(&ops_dir)?;
+    let context = join_context(&addr, &args.pin);
+    let mut rec = match ops::unfinished(&ops_dir)? {
+        Some(stale) => {
+            // Прерванное обновление не переквалифицируется join в отказ до изменений:
+            // его свидетельство и возможное намерение остаются для разбора вперёд.
             if stale.kind == OpKind::Update {
                 if worker_files_installed(layout) && !args.replace {
                     return Err(CtlError::AlreadyJoined);
                 }
                 return Err(CtlError::Unfinished(stale));
             }
-            if active_join_is_alive(&ops_dir, &stale.id) {
+            if stale.kind != OpKind::Install {
                 return Err(CtlError::Unfinished(stale));
             }
-            let id = stale.id.clone();
-            let mut stale = stale;
-            ops::finish(
-                &ops_dir,
-                &mut stale,
-                OpResult::FailedBeforeChange {
-                    reason: "interrupted; superseded by a new join".into(),
-                },
-            )?;
-            clear_active_marker(&ops_dir, &id);
+            if stale.target.as_ref() != Some(&version)
+                || stale.details.join_context.as_deref() != Some(context.as_str())
+            {
+                return Err(CtlError::Unfinished(stale));
+            }
+            stale
         }
-        let class = state::classify_worker(layout)?;
-        if class == WorkerClass::Installed && !args.replace {
-            return Err(CtlError::AlreadyJoined);
+        None => {
+            let class = state::classify_worker(layout)?;
+            if class == WorkerClass::Installed && !args.replace {
+                return Err(CtlError::AlreadyJoined);
+            }
+            let mut rec = OpRecord::new(OpKind::Install, Some(version.clone()));
+            let resume_identity = class != WorkerClass::Installed && identity_present(layout);
+            rec.details.join_context = Some(context);
+            rec.details.join_replace = Some(args.replace);
+            rec.details.join_resume = Some(resume_identity);
+            ops::begin(&ops_dir, rec)?
         }
-        let version = resolve_join_version(args)?;
-        let mut rec = ops::begin(
-            &ops_dir,
-            OpRecord::new(OpKind::Install, Some(version.clone())),
-        )?;
-        if let Err(error) = mark_join_active(&ops_dir, &rec.id) {
-            let _ = ops::finish(
-                &ops_dir,
-                &mut rec,
-                OpResult::FailedBeforeChange {
-                    reason: error.to_string(),
-                },
-            );
-            clear_active_marker(&ops_dir, &rec.id);
-            return Err(error);
-        }
-        (version, class, rec)
     };
-    // Замок каталога операций отпущен на время сети: активная запись с pid не даёт
-    // другому join принять её за упавшую, а update/install видят незавершённую запись.
     let outcome = run(
-        args, &addr, layout, runner, src, host, &version, class, &ops_dir, &mut rec,
+        args, &addr, layout, runner, src, host, &version, &ops_dir, &mut rec,
     )
     .await;
-    {
-        let _lock = ops::lock(&ops_dir)?;
-        match outcome {
-            Ok(report) => {
-                let finish = ops::finish(&ops_dir, &mut rec, OpResult::Done);
-                clear_active_marker(&ops_dir, &rec.id);
-                finish.map(|()| report)
-            }
-            Err(err) => {
-                let switched = rec.history.iter().any(|(_, phase)| phase == "switch");
-                let marker_cleanup = err.to_string().contains("join_marker_cleanup_failed")
-                    || err.to_string().contains("join_marker_unresolved");
-                let result = if switched || marker_cleanup {
-                    OpResult::NeedsOwner {
-                        steps: vec![
-                            err.to_string(),
-                            "join changed the worker link or marker state before failing; inspect the current link, unit, running process, and rollback marker, then recover forward instead of deleting evidence".into(),
-                        ],
-                    }
-                } else {
-                    OpResult::FailedBeforeChange {
-                        reason: err.to_string(),
-                    }
+    match outcome {
+        Ok(report) => {
+            ops::finish(&ops_dir, &mut rec, OpResult::Done)?;
+            Ok(report)
+        }
+        Err(err) => {
+            let text = err.to_string();
+            let switched = rec.history.iter().any(|(_, phase)| phase == "switch");
+            let marker_cleanup = text.contains("join_marker_cleanup_failed")
+                || text.contains("join_marker_unresolved");
+            let link_uncertain = text.contains("join_current_link_sync_failed");
+            let resumable_phase = matches!(rec.phase.as_str(), "unit" | "connect");
+            if marker_cleanup || link_uncertain || (switched && !resumable_phase) {
+                let result = OpResult::NeedsOwner {
+                    steps: vec![
+                        text,
+                        "join changed the worker link or marker state before failing; inspect the current link, unit, running process, and rollback marker, then recover forward instead of deleting evidence".into(),
+                    ],
                 };
                 let _ = ops::finish(&ops_dir, &mut rec, result);
-                clear_active_marker(&ops_dir, &rec.id);
-                Err(err)
+            } else if !resumable_phase {
+                let _ = ops::finish(
+                    &ops_dir,
+                    &mut rec,
+                    OpResult::FailedBeforeChange { reason: text },
+                );
             }
+            Err(err)
         }
     }
 }
@@ -663,23 +631,25 @@ fn worker_files_installed(layout: &Layout) -> bool {
         && layout.worker_unit().is_file()
 }
 
-fn open_join_floor_gates(
+fn join_floor_data_dirs(
     layout: &Layout,
     version: &Version,
     resume: bool,
-    operation: &str,
-) -> Result<Vec<PreFloorSwitch>, CtlError> {
+    prior: &[PathBuf],
+) -> Result<Vec<PathBuf>, CtlError> {
     if worker_floor::floor_aware(version.as_str()) {
         return Ok(Vec::new());
     }
-    let mut data_dirs = Vec::new();
+    let mut data_dirs = prior.to_vec();
     if resume || layout.worker_config_dir().join("worker.toml").is_file() {
         let existing = worker_floor::configured_data_dir(layout).map_err(|detail| {
             CtlError::Other(format!(
                 "worker_reader_floor_data_dir: {detail}; refusing pre-floor join on retained or replace state"
             ))
         })?;
-        data_dirs.push(existing);
+        if !data_dirs.contains(&existing) {
+            data_dirs.push(existing);
+        }
     }
     if !resume {
         let effective = layout.worker_data_dir();
@@ -687,9 +657,16 @@ fn open_join_floor_gates(
             data_dirs.push(effective);
         }
     }
+    Ok(data_dirs)
+}
+
+fn open_join_floor_gates(
+    data_dirs: &[PathBuf],
+    operation: &str,
+) -> Result<Vec<PreFloorSwitch>, CtlError> {
     let mut gates = Vec::new();
     for data_dir in data_dirs {
-        match worker_floor::open_pre_floor_switch(&data_dir, operation) {
+        match worker_floor::open_pre_floor_switch(data_dir, operation) {
             Ok(gate) => gates.push(gate),
             Err(detail) => {
                 let _ = cleanup_owned_join_gates(&gates, operation);
@@ -740,80 +717,90 @@ async fn run(
     src: &ReleaseSource,
     host: &WorkerHost,
     version: &Version,
-    class: WorkerClass,
     ops_dir: &Path,
     rec: &mut OpRecord,
 ) -> Result<JoinReport, CtlError> {
     let home = worker::home_of(layout)?;
-    // Тождество без юнита — прошлый join упал после обмена: код второй раз не нужен.
-    let resume = class != WorkerClass::Installed && identity_present(layout);
     let mut notes = Vec::new();
-    let prepared_hub = if resume {
-        None
-    } else {
-        Some(prepare_hub(args, addr).await?)
-    };
-    let resumed = if resume {
+    let identity_owned = rec.details.join_resume == Some(true);
+    let needs_restart = rec.details.join_replace == Some(true) || args.replace;
+    let resumed = if identity_owned {
         Some((read_machine_id(layout)?, read_hub_url(layout)?))
     } else {
         None
     };
+    let prepared_hub = if identity_owned {
+        None
+    } else {
+        Some(prepare_hub(args, addr).await?)
+    };
 
+    let gate_dirs =
+        join_floor_data_dirs(layout, version, identity_owned, &rec.details.join_gate_dirs)?;
+    rec.details.join_gate_dirs = gate_dirs.clone();
     ops::advance(ops_dir, rec, "release")?;
-    let gates = open_join_floor_gates(layout, version, resume, &rec.id.0)?;
+    let gates = open_join_floor_gates(&gate_dirs, &rec.id.0)?;
 
     let assets = release::asset_names(version);
-    let names = [assets.worker.as_str(), "SHA256SUMS"];
-    let staged_result = match &args.from_dir {
-        Some(dir) => release::from_dir(dir, &names),
-        None => {
-            let staging = layout.worker_staging();
-            match crate::fsx::ensure_dir(home, &staging, 0o700) {
-                Ok(_) => release::fetch(src, version, &names, &staging).await,
-                Err(err) => Err(err),
+    let release_bin = layout.worker_release(version).join("bin/canterlot-worker");
+    if !release_bin.exists() {
+        let names = [assets.worker.as_str(), "SHA256SUMS"];
+        let staged_result = match &args.from_dir {
+            Some(dir) => release::from_dir(dir, &names),
+            None => {
+                let staging = layout.worker_staging();
+                match crate::fsx::ensure_dir(home, &staging, 0o700) {
+                    Ok(_) => release::fetch(src, version, &names, &staging).await,
+                    Err(err) => Err(err),
+                }
             }
+        };
+        let (staged, fetched) = match staged_result {
+            Ok(staged) => (staged, args.from_dir.is_none()),
+            Err(error) => return Err(fail_prechange(&gates, &rec.id.0, error)),
+        };
+        if staged.version != *version {
+            let error = CtlError::Other(format!(
+                "version_mismatch: {} holds {}, the operation targets {version}",
+                staged.dir.display(),
+                staged.version
+            ));
+            if fetched {
+                let _ = std::fs::remove_dir_all(&staged.dir);
+            }
+            return Err(fail_prechange(&gates, &rec.id.0, error));
         }
-    };
-    let (staged, fetched) = match staged_result {
-        Ok(staged) => (staged, args.from_dir.is_none()),
-        Err(error) => return Err(fail_prechange(&gates, &rec.id.0, error)),
-    };
-    if staged.version != *version {
-        let error = CtlError::Other(format!(
-            "version_mismatch: {} holds {}, the operation targets {version}",
-            staged.dir.display(),
-            staged.version
-        ));
+        let Some(archive) = staged.files.get(&assets.worker) else {
+            let error = CtlError::AssetMissing(assets.worker.clone());
+            if fetched {
+                let _ = std::fs::remove_dir_all(&staged.dir);
+            }
+            return Err(fail_prechange(&gates, &rec.id.0, error));
+        };
+        let installed = worker::install_release(layout, archive, version);
         if fetched {
             let _ = std::fs::remove_dir_all(&staged.dir);
         }
-        return Err(fail_prechange(&gates, &rec.id.0, error));
-    }
-    let Some(archive) = staged.files.get(&assets.worker) else {
-        let error = CtlError::AssetMissing(assets.worker.clone());
-        if fetched {
-            let _ = std::fs::remove_dir_all(&staged.dir);
+        if let Err(error) = installed {
+            return Err(fail_prechange(&gates, &rec.id.0, error));
         }
-        return Err(fail_prechange(&gates, &rec.id.0, error));
-    };
-    let installed = worker::install_release(layout, archive, version);
-    if fetched {
-        let _ = std::fs::remove_dir_all(&staged.dir);
-    }
-    if let Err(error) = installed {
-        return Err(fail_prechange(&gates, &rec.id.0, error));
     }
 
-    let (machine_id, hub_url) = if let Some(prepared) = prepared_hub {
+    let (machine_id, hub_url) = if let Some(resumed) = resumed {
+        resumed
+    } else {
+        // Агенты ищутся до обмена кода: код одноразовый, а запись тождества
+        // должна случиться сразу после успешного обмена.
+        let agents = worker::detect_agents(runner, None).await;
         if let Err(error) = ops::advance(ops_dir, rec, "exchange") {
             return Err(fail_prechange(&gates, &rec.id.0, error));
         }
+        let prepared = prepared_hub.expect("prepared hub is created before exchange");
         let joined = match redeem_code(args, addr, host, version, prepared).await {
             Ok(joined) => joined,
             Err(error) => return Err(fail_prechange(&gates, &rec.id.0, error)),
         };
         let hub_url = format!("https://{}", joined.hub.authority());
-        let agents = worker::detect_agents(runner, None).await;
         if let Err(error) = worker::write_identity(
             layout,
             &joined.ids,
@@ -824,10 +811,12 @@ async fn run(
         ) {
             return Err(fail_prechange(&gates, &rec.id.0, error));
         }
+        rec.details.join_resume = Some(true);
+        if let Err(error) = ops::advance(ops_dir, rec, "identity") {
+            return Err(fail_prechange(&gates, &rec.id.0, error));
+        }
         notes.extend(joined.notes);
         (joined.ids.machine_id, hub_url)
-    } else {
-        resumed.expect("resume identity is read before gates")
     };
 
     if let Some(exe) = &host.self_exe {
@@ -880,7 +869,7 @@ async fn run(
         worker::systemctl_user(&["enable", "--now", "canterlot-worker"]),
     )
     .await?;
-    if class == WorkerClass::Installed {
+    if needs_restart {
         run_ok(
             runner,
             "systemctl --user restart",
