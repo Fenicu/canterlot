@@ -441,7 +441,21 @@ pub async fn run_in_tx_with_cloud(
             )
             .await
         }
-        Action::Spawn => spawn::run_job(conn, job, subscriber, registry, now, correlation_id).await,
+        Action::Spawn => {
+            let routing_stale = spawn_runtime
+                .map(|runtime| runtime.routing_stale)
+                .unwrap_or_else(|| crate::config::RoutingConfig::default().stale_limits);
+            spawn::run_job(
+                conn,
+                job,
+                subscriber,
+                registry,
+                now,
+                routing_stale,
+                correlation_id,
+            )
+            .await
+        }
         Action::SpawnClose => spawn::close_job(conn, job, subscriber, correlation_id).await,
         Action::SettingsChange => {
             crate::session_tools::settings_change::run_job(

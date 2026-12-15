@@ -1979,10 +1979,19 @@ fn denied(request: Uuid, depth: i32, message: Option<&str>) -> Resolution {
     }
 }
 
-fn failed(request: Uuid, depth: i32, code: &str, message: Option<&str>) -> Resolution {
-    let detail = message
-        .filter(|message| !message.trim().is_empty())
-        .map(|message| format!(" ({message})"))
+const APPROVAL_FAILURE_DETAIL_MAX_CHARS: usize = 256;
+
+fn failed(request: Uuid, depth: i32, code: &str, detail: Option<&str>) -> Resolution {
+    let detail = detail
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty())
+        .map(|detail| {
+            let bounded: String = detail
+                .chars()
+                .take(APPROVAL_FAILURE_DETAIL_MAX_CHARS)
+                .collect();
+            format!(" ({bounded})")
+        })
         .unwrap_or_default();
     Resolution {
         state: RequestState::DecisionNotApplied,
@@ -2029,7 +2038,12 @@ fn started(request: Uuid, spec: &SpawnSpec, child: &Started) -> Resolution {
 
 /// Разрешение проходит те же правила, кроме списка: за время ожидания родитель мог сузиться,
 /// а каталог измениться. Отказ откатывает только эту попытку: закрыть запрос ещё нужно.
-async fn allow(conn: &mut PgConnection, launch: Launch<'_>) -> Result<Started, ToolError> {
+async fn allow(
+    conn: &mut PgConnection,
+    launch: Launch<'_>,
+    now: DateTime<Utc>,
+    routing_stale: std::time::Duration,
+) -> Result<Started, ToolError> {
     let mode = resolve_mode(
         &launch.parent.harness,
         parent_mode(
@@ -2067,8 +2081,8 @@ async fn allow(conn: &mut PgConnection, launch: Launch<'_>) -> Result<Started, T
             &launch.spec.model,
             &policy,
             expected_minutes,
-            std::time::Duration::from_secs(30 * 60),
-            Utc::now(),
+            routing_stale,
+            now,
             remote,
         )
         .await
@@ -2100,6 +2114,7 @@ pub(crate) async fn run_job(
     parent_id: Uuid,
     registry: Option<&Registry>,
     now: DateTime<Utc>,
+    routing_stale: std::time::Duration,
     correlation_id: Uuid,
 ) -> Result<JobOutcome, SubmitError> {
     let Ok(SpawnJob { request_id }) = serde_json::from_value(job.payload.clone()) else {
@@ -2149,6 +2164,8 @@ pub(crate) async fn run_job(
                             key: format!("spawn:{request_id}"),
                             correlation_id,
                         },
+                        now,
+                        routing_stale,
                     )
                     .await
                 }
@@ -2156,12 +2173,11 @@ pub(crate) async fn run_job(
             };
             match outcome {
                 Ok(child) => started(request_id, &spec, &child),
-                Err(error) => failed(
-                    request_id,
-                    depth,
-                    error.code.as_str(),
-                    Some(error.message.as_str()),
-                ),
+                Err(error) => {
+                    let quota_reason = (error.code == ToolErrorCode::NoExecutorAvailable)
+                        .then_some(error.message.as_str());
+                    failed(request_id, depth, error.code.as_str(), quota_reason)
+                }
             }
         }
         (

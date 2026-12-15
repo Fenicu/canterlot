@@ -251,6 +251,25 @@ impl Fx {
         self.scheduler.tick(Utc::now()).await.unwrap();
     }
 
+    async fn set_routing_stale(&mut self, stale: std::time::Duration) {
+        self.context.routing_stale = stale;
+        let orchestrator = canterlot_hub::config::OrchestratorConfig {
+            routing: canterlot_hub::config::RoutingConfig {
+                stale_limits: stale,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        self.scheduler = Scheduler::new(
+            self.pool.clone(),
+            Dispatcher::channel().0,
+            SchedulerConfig::default(),
+        )
+        .with_limits(self.context.registry.clone(), LimitsConfig::default())
+        .with_session_tools((*self.context.config).clone())
+        .with_orchestrator(&orchestrator);
+    }
+
     async fn sessions(&self) -> i64 {
         sqlx::query_scalar("select count(*) from conversations where owner_id=$1")
             .bind(self.owner)
@@ -2222,4 +2241,150 @@ async fn routed_approval_rechecks_exact_target_while_explicit_manual_ignores_quo
     f.tick().await;
     assert!(f.child().await.is_some());
     assert_eq!(f.request_state(manual).await, "decision_applied");
+}
+
+async fn set_owner_window(
+    pool: &PgPool,
+    provider: &str,
+    used_permille: i32,
+    resets_at: chrono::DateTime<Utc>,
+    observed_at: chrono::DateTime<Utc>,
+) {
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                weekly_observed_at)
+         values($1,'owner',$2,$3,$4)
+         on conflict(provider,account) do update set
+           weekly_used_permille=$2,weekly_resets_at=$3,weekly_observed_at=$4",
+    )
+    .bind(provider)
+    .bind(used_permille)
+    .bind(resets_at)
+    .bind(observed_at)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn routed_approval_uses_configured_staleness_without_substitution() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut f = Fx::new(pool).await;
+    f.set_routing_stale(std::time::Duration::from_secs(10 * 60))
+        .await;
+    sqlx::query("update conversations set permission_mode='ask' where id=$1")
+        .bind(f.parent)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update owners set routing_policy=$2, spawn_whitelist=$3 where id=$1")
+        .bind(f.owner)
+        .bind(json!({
+            "task_types": {
+                "audit_one": {"title": "Один", "candidates": [
+                    {"harness": "codex", "model": "gpt-first", "effort": "medium"}
+                ]},
+                "audit_fallback": {"title": "Запасной", "candidates": [
+                    {"harness": "codex", "model": "gpt-first", "effort": "medium"},
+                    {"harness": "claude_code", "model": "sonnet[1m]", "effort": "high"}
+                ]}
+            },
+            "providers": {
+                "codex": {"max_weekly_percent": 80},
+                "claude": {"max_weekly_percent": 80}
+            },
+            "unknown_limits": "skip"
+        }))
+        .bind(json!([
+            {"harness": "codex", "model": "default"},
+            {"harness": "claude_code", "model": "sonnet[1m]"}
+        ]))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let reset = now + chrono::TimeDelta::days(7);
+    let fresh = now - chrono::TimeDelta::minutes(5);
+    set_owner_window(&f.pool, "codex", 500, reset, fresh).await;
+    set_owner_window(&f.pool, "claude", 500, reset, fresh).await;
+    // В пределах настроенной свежести 10 минут маршрут и предпросмотр выбирают Codex.
+    let preview = f
+        .call("routing.preview", json!({"task_type": "audit_one"}))
+        .await
+        .unwrap();
+    assert_eq!(preview["decision"]["model"], "gpt-first", "{preview}");
+    let stale_request = f
+        .pending(json!({
+            "route": {"task_type": "audit_fallback"},
+            "permission_mode": "ask",
+            "brief": "Проверь"
+        }))
+        .await;
+    // Пятнадцать минут старше настроенных десяти: неизвестность при skip отказывает
+    // точной цели, хотя запасной Claude свеж и прошёл бы маршрут.
+    let stale_seen = Utc::now() - chrono::TimeDelta::minutes(15);
+    set_owner_window(&f.pool, "codex", 500, reset, stale_seen).await;
+    let error = f
+        .call("routing.preview", json!({"task_type": "audit_one"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Code::NoExecutorAvailable, "{}", error.message);
+    assert!(
+        error.message.contains("limits unknown"),
+        "{}",
+        error.message
+    );
+    let fallback = f
+        .call("routing.preview", json!({"task_type": "audit_fallback"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback["decision"]["model"], "sonnet[1m]",
+        "the fallback is eligible for normal routing: {fallback}"
+    );
+    f.decide(stale_request, PermissionBehavior::Allow).await;
+    f.tick().await;
+    assert!(f.child().await.is_none(), "approval must not substitute");
+    assert_eq!(f.request_state(stale_request).await, "decision_not_applied");
+    assert_eq!(
+        f.closed_reason(stale_request).await.as_deref(),
+        Some("no_executor_available")
+    );
+    assert!(
+        f.notes()
+            .await
+            .iter()
+            .any(|note| note.contains("no_executor_available")
+                && note.contains("limits_unknown: codex weekly limits unknown")),
+        "the quota reason is bounded and visible: {:?}",
+        f.notes().await
+    );
+
+    // Обновлённое показание в пределах тех же десяти минут снова допускает точную цель.
+    let fresh_again = Utc::now() - chrono::TimeDelta::minutes(5);
+    set_owner_window(&f.pool, "codex", 500, reset, fresh_again).await;
+    let preview = f
+        .call("routing.preview", json!({"task_type": "audit_one"}))
+        .await
+        .unwrap();
+    assert_eq!(preview["decision"]["model"], "gpt-first", "{preview}");
+    let valid_request = f
+        .pending(json!({
+            "route": {"task_type": "audit_fallback"},
+            "permission_mode": "ask",
+            "brief": "Проверь ещё раз"
+        }))
+        .await;
+    f.decide(valid_request, PermissionBehavior::Allow).await;
+    f.tick().await;
+    let child = f.child().await.expect("fresh routed approval starts");
+    let (harness, model): (String, String) =
+        sqlx::query_as("select harness,model from conversations where id=$1")
+            .bind(child)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(harness, "codex");
+    assert_eq!(model, "gpt-first");
+    assert_eq!(f.request_state(valid_request).await, "decision_applied");
 }

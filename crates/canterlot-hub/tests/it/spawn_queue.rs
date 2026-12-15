@@ -55,6 +55,33 @@ async fn catalog(pool: &PgPool, machine: Uuid, harness: &str, provider: &str, mo
     .unwrap();
 }
 
+async fn catalog_account(
+    pool: &PgPool,
+    machine: Uuid,
+    harness: &str,
+    provider: &str,
+    account: &str,
+    models: Value,
+) {
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,account,images,
+                                       settings_midsession,permission_modes,models,
+                                       settings_midsession_effort)
+         values($1,$2,$3,$2,$4,true,true,'[\"owner\",\"ask\",\"bypass\",\"read_only\"]',$5,true)
+         on conflict(machine_id,harness) do update set
+           provider=excluded.provider,account=excluded.account,models=excluded.models,
+           permission_modes=excluded.permission_modes",
+    )
+    .bind(machine)
+    .bind(harness)
+    .bind(provider)
+    .bind(account)
+    .bind(models)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 impl Fx {
     async fn new(pool: PgPool) -> Self {
         // Фикстуры создают детей вплотную: пауза запусков включается только там,
@@ -2846,4 +2873,163 @@ async fn zero_stagger_disables_the_pause() {
     assert_eq!(first["status"], "started", "{first}");
     let second = f.spawn_direct().await.unwrap();
     assert_eq!(second["status"], "started", "{second}");
+}
+
+#[tokio::test]
+async fn dequeue_rechecks_shared_pi_codex_conflict_and_spares_independent_api() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    catalog_account(
+        &f.pool,
+        f.machine,
+        "codex",
+        "codex",
+        "work",
+        json!([model("gpt-6.1", &["high"])]),
+    )
+    .await;
+    catalog_account(
+        &f.pool,
+        f.machine,
+        "pi",
+        "pi",
+        "work",
+        json!([
+            model("openai-codex/gpt-6.1", &["high"]),
+            model("openai/gpt-6.1", &["high"])
+        ]),
+    )
+    .await;
+    sqlx::query("update owners set routing_policy=$2, spawn_whitelist=$3 where id=$1")
+        .bind(f.owner)
+        .bind(json!({
+            "task_types": {
+                "shared": {"title": "Общая", "candidates": [
+                    {"harness": "pi", "model": "openai-codex/gpt-6.1", "effort": "high"}
+                ]},
+                "api": {"title": "API", "candidates": [
+                    {"harness": "pi", "model": "openai/gpt-6.1", "effort": "high"}
+                ]}
+            },
+            "providers": {"codex": {"max_weekly_percent": 80}},
+            "max_parallel": {
+                "pi/openai-codex/gpt-6.1": 1,
+                "pi/openai/gpt-6.1": 1
+            },
+            "unknown_limits": "allow"
+        }))
+        .bind(json!([
+            {"harness": "pi", "model": "openai-codex/gpt-6.1"},
+            {"harness": "pi", "model": "openai/gpt-6.1"}
+        ]))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let busy_shared = child_of(&f.pool, f.parent, "pi", "openai-codex/gpt-6.1", "working").await;
+    let busy_api = child_of(&f.pool, f.parent, "pi", "openai/gpt-6.1", "working").await;
+    let queued_shared = f
+        .call(
+            "sessions.spawn",
+            json!({"route": {"task_type": "shared"}, "brief": "общая"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued_shared["status"], "queued", "{queued_shared}");
+    assert_eq!(queued_shared["reason"], "concurrency", "{queued_shared}");
+    let shared_id: Uuid = serde_json::from_value(queued_shared["queue_id"].clone()).unwrap();
+    let queued_api = f
+        .call(
+            "sessions.spawn",
+            json!({"route": {"task_type": "api"}, "brief": "api"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued_api["status"], "queued", "{queued_api}");
+    assert_eq!(queued_api["reason"], "concurrency", "{queued_api}");
+    let api_id: Uuid = serde_json::from_value(queued_api["queue_id"].clone()).unwrap();
+
+    // Общая пара Pi/Codex сменила метку: локальный источник codex@work больше
+    // не совпадает с Pi@owner, а неделя codex@work ещё и красная.
+    sqlx::query(
+        "update machine_harnesses set account='owner' where machine_id=$1 and harness='pi'",
+    )
+    .bind(f.machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let now = Utc::now();
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                weekly_observed_at)
+         values('codex','work',990,$1,$2)
+         on conflict(provider,account) do update set
+           weekly_used_permille=990,weekly_resets_at=$1,weekly_observed_at=$2",
+    )
+    .bind(now + chrono::TimeDelta::days(7))
+    .bind(now - chrono::TimeDelta::minutes(1))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update conversation_derived set activity_state='stopped'
+          where conversation_id = any($1)",
+    )
+    .bind(vec![busy_shared, busy_api])
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update spawn_queue set not_before=now()-interval '1 second'
+          where id = any($1)",
+    )
+    .bind(vec![shared_id, api_id])
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    // Настоящий обработчик задания очереди: конфликт общей цели закрывает элемент
+    // без перезапуска, независимый API-ключ openai/* стартует.
+    f.run_dequeue(shared_id, Utc::now()).await;
+    f.run_dequeue(shared_id, Utc::now()).await;
+    let (shared_state, shared_result, shared_child, shared_attempts): (
+        String,
+        Option<Value>,
+        Option<Uuid>,
+        i32,
+    ) = sqlx::query_as("select state,result,child_id,attempts from spawn_queue where id=$1")
+        .bind(shared_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(shared_state, "failed", "{shared_result:?}");
+    assert_eq!(
+        shared_result.unwrap()["code"],
+        "no_executor_available",
+        "config conflict is terminal"
+    );
+    assert!(shared_child.is_none(), "no stale shared selection started");
+    assert_eq!(shared_attempts, 0, "terminal failure is not rescheduled");
+    let (api_state, api_child): (String, Option<Uuid>) =
+        sqlx::query_as("select state,child_id from spawn_queue where id=$1")
+            .bind(api_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(api_state, "started");
+    let child = api_child.expect("independent API spawn started");
+    let (harness, model): (String, String) =
+        sqlx::query_as("select harness,model from conversations where id=$1")
+            .bind(child)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(harness, "pi");
+    assert_eq!(model, "openai/gpt-6.1");
+    let still_queued: i64 = sqlx::query_scalar(
+        "select count(*) from spawn_queue where parent_id=$1 and state='queued'",
+    )
+    .bind(f.parent)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(still_queued, 0, "no retry loop remains");
 }
