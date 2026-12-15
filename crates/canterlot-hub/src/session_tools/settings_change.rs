@@ -1515,8 +1515,22 @@ pub(crate) async fn run_job(
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     };
     crate::conversations::lock_owner(conn, job.owner_id).await?;
-    // Строки пар резерва раньше очереди: решение владельца о резерве не ждёт их под ней.
-    crate::crunch::prelock_owner_reserve_providers_in_tx(conn, job.owner_id).await?;
+    let reserve_change: bool = sqlx::query_scalar(
+        "select exists(
+            select 1 from requests
+             where id=$1 and conversation_id=$2 and kind='settings_change'
+               and state='decision_saved'
+               and request_payload->>'setting'='owner_reserve')",
+    )
+    .bind(request_id)
+    .bind(parent)
+    .fetch_one(&mut *conn)
+    .await?;
+    if reserve_change {
+        // Строки пар резерва и per-pair advisory раньше очереди: решение владельца
+        // о резерве не ждёт их под ней и не пропускает первое наблюдение.
+        crate::crunch::prelock_owner_reserve_providers_in_tx(conn, job.owner_id).await?;
+    }
     // Тот же порядок, что у HTTP-решения: очередь, затем строка запроса.
     send::lock_queue(conn, parent).await?;
     let row: Option<(RequestState, Value, Option<Value>)> = sqlx::query_as(

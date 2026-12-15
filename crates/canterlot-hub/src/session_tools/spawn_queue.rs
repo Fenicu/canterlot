@@ -9,6 +9,8 @@
 //! потом очередь родителя. Поэтому подсчёт частоты, занятости и вставка элемента не
 //! расходятся с параллельным запуском.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -931,6 +933,7 @@ pub async fn start_now_in_tx(
         .bind(owner_id)
         .fetch_optional(&mut *savepoint)
         .await?;
+        let mut prelocked = BTreeSet::new();
         if let Some(row) = pre_row
             && row.state == STATE_QUEUED
             && row.expires_at > now
@@ -950,7 +953,8 @@ pub async fn start_now_in_tx(
             )
             .await?
             {
-                spawn::prelock_launch_pairs_in_tx(&mut savepoint, owner_id, &[target]).await?;
+                prelocked =
+                    spawn::prelock_launch_pairs_in_tx(&mut savepoint, owner_id, &[target]).await?;
             }
         }
         match start_now_locked(
@@ -962,6 +966,7 @@ pub async fn start_now_in_tx(
             queue_id,
             correlation_id,
             now,
+            &prelocked,
         )
         .await?
         {
@@ -986,6 +991,7 @@ async fn start_now_locked(
     queue_id: Uuid,
     correlation_id: Uuid,
     now: DateTime<Utc>,
+    prelocked: &BTreeSet<(String, String)>,
 ) -> Result<StartNowAttempt, ToolError> {
     // Очередь раньше строки разговора (README, шаги 6–7): продолжение остановленного
     // родителя (`executions::start_in_tx`) держит очередь и правит ту же строку.
@@ -1052,6 +1058,7 @@ async fn start_now_locked(
         now,
         correlation_id,
         true,
+        prelocked,
     )
     .await?
     {
@@ -1298,6 +1305,7 @@ async fn try_start(
     now: DateTime<Utc>,
     correlation_id: Uuid,
     start_now: bool,
+    prelocked: &BTreeSet<(String, String)>,
 ) -> Result<Attempt, sqlx::Error> {
     let Some(registry) = runtime.registry else {
         return Ok(Attempt::Blocked {
@@ -1508,6 +1516,7 @@ async fn try_start(
             correlation_id,
         },
         false,
+        prelocked,
     )
     .await;
     match started {
@@ -1664,6 +1673,7 @@ pub(crate) async fn run_job_in_tx(
     conversations::lock_owner(&mut *conn, job.owner_id).await?;
     // Строки пар целей берутся до очереди родителя: встречный SJ держит пару
     // и идёт в эту же очередь, поэтому ждать пару под очередью нельзя.
+    let mut prelocked = BTreeSet::new();
     if let Some(pre_parent) = access::session_any_in_tx(&mut *conn, job.owner_id, parent).await?
         && !pre_parent.archived
         && !parent_stopped_in_tx(&mut *conn, parent).await?
@@ -1696,7 +1706,7 @@ pub(crate) async fn run_job_in_tx(
                 targets.push(target);
             }
         }
-        spawn::prelock_launch_pairs_in_tx(&mut *conn, job.owner_id, &targets).await?;
+        prelocked = spawn::prelock_launch_pairs_in_tx(&mut *conn, job.owner_id, &targets).await?;
     }
     crate::session_tools::send::lock_queue(conn, parent).await?;
     let Some(parent_session) = access::session_any_in_tx(conn, job.owner_id, parent).await? else {
@@ -1762,6 +1772,7 @@ pub(crate) async fn run_job_in_tx(
             now,
             correlation_id,
             false,
+            &prelocked,
         )
         .await?
         {

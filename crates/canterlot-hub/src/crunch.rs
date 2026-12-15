@@ -2849,15 +2849,13 @@ async fn owner_reserve_pairs_in_tx(
     Ok(providers)
 }
 
-/// Заранее взять строки пар, которые понадобятся пересчёту резерва после решения
-/// владельца, до очереди: иначе решение о резерве ждало бы строку пары под очередью.
-pub(crate) async fn prelock_owner_reserve_providers_in_tx(
+/// Отсортированно берёт существующие строки пар и per-pair advisory-замок
+/// владельца до очереди. Advisory не даёт первому наблюдению отсутствующей
+/// пары прочитать старый порог и зафиксироваться после смены настроек.
+async fn lock_owner_reserve_existing_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    // Набор пар может измениться, пока берём строки: новая строка пары появляется
-    // после первого наблюдения. Откатываем точку сохранения (она освобождает взятые
-    // строки) и заново берём весь отсортированный набор, чтобы не ждать строку не по порядку.
+) -> Result<BTreeSet<(String, String)>, sqlx::Error> {
     loop {
         let mut savepoint = conn.begin().await?; // db::begin: savepoint
         let providers = owner_reserve_pairs_in_tx(&mut savepoint, owner_id).await?;
@@ -2866,6 +2864,17 @@ pub(crate) async fn prelock_owner_reserve_providers_in_tx(
             if limits::lock_provider_existing(&mut savepoint, provider, account).await? {
                 locked.insert((provider.clone(), account.clone()));
             }
+        }
+        for (provider, account) in &providers {
+            sqlx::query(
+                "select pg_advisory_xact_lock(hashtextextended(
+                    'canterlot:limit-pair:' || $1::text || ':' || $2 || ':' || $3, 0))",
+            )
+            .bind(owner_id)
+            .bind(provider)
+            .bind(account)
+            .execute(&mut *savepoint)
+            .await?;
         }
         let after = owner_reserve_pairs_in_tx(&mut savepoint, owner_id).await?;
         let mut stable = after == providers;
@@ -2886,10 +2895,19 @@ pub(crate) async fn prelock_owner_reserve_providers_in_tx(
         }
         if stable {
             savepoint.commit().await?;
-            break;
+            break locked;
         }
         savepoint.rollback().await?;
     }
+}
+
+/// Заранее взять строки пар, которые понадобятся пересчёту резерва после решения
+/// владельца, до очереди: иначе решение о резерве ждало бы строку пары под очередью.
+pub(crate) async fn prelock_owner_reserve_providers_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let _locked = lock_owner_reserve_existing_in_tx(conn, owner_id).await?;
     sqlx::query("select set_config('canterlot.reserve_prelocked','on',true)")
         .execute(conn)
         .await?;
@@ -2915,8 +2933,24 @@ pub async fn reapply_reserve_in_tx(
     .await?
     .as_deref()
         == Some("on");
-    let providers = if prelocked {
+    let locked = if prelocked {
         let providers = owner_reserve_pairs_in_tx(&mut *conn, owner_id).await?;
+        for (provider, account) in &providers {
+            let held: bool = sqlx::query_scalar(
+                "select pg_try_advisory_xact_lock(hashtextextended(
+                    'canterlot:limit-pair:' || $1::text || ':' || $2 || ':' || $3, 0))",
+            )
+            .bind(owner_id)
+            .bind(provider)
+            .bind(account)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !held {
+                return Err(sqlx::Error::Protocol(
+                    crate::limit_settings::RESERVE_LOCK_BUSY.to_owned(),
+                ));
+            }
+        }
         let mut locked = BTreeSet::new();
         for (provider, account) in &providers {
             let found: Option<String> = sqlx::query_scalar(
@@ -2966,43 +3000,12 @@ pub async fn reapply_reserve_in_tx(
                 crate::limit_settings::RESERVE_LOCK_BUSY.to_owned(),
             ));
         }
-        providers
+        locked
     } else {
-        loop {
-            let mut savepoint = conn.begin().await?; // db::begin: savepoint
-            let providers = owner_reserve_pairs_in_tx(&mut savepoint, owner_id).await?;
-            let mut locked = BTreeSet::new();
-            for (provider, account) in &providers {
-                if limits::lock_provider_existing(&mut savepoint, provider, account).await? {
-                    locked.insert((provider.clone(), account.clone()));
-                }
-            }
-            let after = owner_reserve_pairs_in_tx(&mut savepoint, owner_id).await?;
-            let mut stable = after == providers;
-            if stable {
-                for (provider, account) in &after {
-                    let exists: bool = sqlx::query_scalar(
-                        "select exists(select 1 from provider_limits where provider=$1 and account=$2)",
-                    )
-                    .bind(provider)
-                    .bind(account)
-                    .fetch_one(&mut *savepoint)
-                    .await?;
-                    if exists && !locked.contains(&(provider.clone(), account.clone())) {
-                        stable = false;
-                        break;
-                    }
-                }
-            }
-            if stable {
-                savepoint.commit().await?;
-                break providers;
-            }
-            savepoint.rollback().await?;
-        }
+        lock_owner_reserve_existing_in_tx(&mut *conn, owner_id).await?
     };
 
-    for (provider, account) in providers {
+    for (provider, account) in locked {
         let row: Option<ReserveState> = sqlx::query_as(
             "select weekly_reserve_active,weekly_used_permille,weekly_resets_at,weekly_reserve_resets_at,weekly_low_count from provider_limits where provider=$1 and account=$2",
         )

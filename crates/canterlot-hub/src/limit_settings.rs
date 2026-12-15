@@ -184,6 +184,27 @@ pub async fn save_in_tx(
 ) -> Result<(), sqlx::Error> {
     // Владелец раньше строк пар и очередей: смена порогов идёт общим порядком замков.
     crate::conversations::lock_owner(conn, owner_id).await?;
+    let before_reserve = effective(&mut *conn, owner_id, config)
+        .await?
+        .reserve_remaining_pct;
+    let after_reserve = settings
+        .unwrap_or_else(|| default_settings(config))
+        .reserve_remaining_pct;
+    if before_reserve != after_reserve {
+        let prelocked: bool = sqlx::query_scalar::<_, Option<String>>(
+            "select current_setting('canterlot.reserve_prelocked', true)",
+        )
+        .fetch_one(&mut *conn)
+        .await?
+        .as_deref()
+            == Some("on");
+        if !prelocked {
+            // HTTP-путь без очереди: до сохранения берём отсортированные строки пар
+            // и advisory-замки, чтобы первое наблюдение отсутствующей пары не
+            // прочитало старый порог. Пути под очередью уже сделали это заранее.
+            crunch::prelock_owner_reserve_providers_in_tx(conn, owner_id).await?;
+        }
+    }
     // Точка сохранения: если пересчёт под очередью встретил занятую пару, новая
     // настройка откатывается вместе с ним и решение повторится без потери одобрения.
     let mut savepoint = conn.begin().await?; // db::begin: savepoint

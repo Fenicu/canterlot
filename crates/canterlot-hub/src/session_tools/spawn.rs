@@ -3,7 +3,7 @@
 //! Разрешённый запуск выполняют два задания: `spawn` создаёт сессию, держа только её очередь,
 //! `spawn_close` закрывает запрос под очередью родителя. Так две очереди не блокируются вместе.
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use chrono::{DateTime, Utc};
@@ -1175,12 +1175,12 @@ pub(crate) async fn prelock_launch_pairs_in_tx(
     conn: &mut PgConnection,
     owner: Uuid,
     targets: &[(Uuid, String, String)],
-) -> Result<(), sqlx::Error> {
+) -> Result<BTreeSet<(String, String)>, sqlx::Error> {
+    let mut pairs = BTreeSet::new();
     if targets.is_empty() {
-        return Ok(());
+        return Ok(pairs);
     }
     let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, owner).await?;
-    let mut pairs = std::collections::BTreeSet::new();
     for (machine, harness, model) in targets {
         let delivery = crate::limits_exemption::resolve_command_from_snapshot(
             &snapshot, owner, *machine, harness, model, true,
@@ -1197,16 +1197,17 @@ pub(crate) async fn prelock_launch_pairs_in_tx(
             _ => {}
         }
     }
-    for (provider, account) in pairs {
-        crate::limits::share_provider(conn, &provider, &account).await?;
+    for (provider, account) in &pairs {
+        crate::limits::share_provider(conn, provider, account).await?;
     }
-    Ok(())
+    Ok(pairs)
 }
 
 pub(crate) async fn start_child(
     conn: &mut PgConnection,
     launch: Launch<'_>,
     publish_attributes: bool,
+    prelocked: &BTreeSet<(String, String)>,
 ) -> Result<Started, StartChildError> {
     check_parent_domain(launch.parent)?;
     let Launch {
@@ -1273,6 +1274,7 @@ pub(crate) async fn start_child(
         correlation_id,
         registry,
         None,
+        prelocked,
     )
     .await
     {
@@ -1547,36 +1549,36 @@ async fn prelock_direct_spawn_if_starting(
     context: &ToolContext,
     caller: &Caller,
     args: &SpawnArgs,
-) -> Result<(), sqlx::Error> {
+) -> Result<BTreeSet<(String, String)>, sqlx::Error> {
     if spawn_queue::find_by_call(conn, caller.owner_id, caller.call_id)
         .await?
         .is_some()
         || spawn_queue::parent_stopped_in_tx(conn, caller.conversation_id).await?
     {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let Ok(parent) = access::caller_in_tx(conn, caller.owner_id, caller.conversation_id).await
     else {
-        return Ok(());
+        return Ok(BTreeSet::new());
     };
     if check_parent_domain(&parent).is_err()
         || parent.spawn_depth >= context.config.max_spawn_depth as i32
     {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let mut prepared = args.clone();
     let Ok(machine) = resolve_machine(conn, caller, prepared.machine.as_deref()).await else {
-        return Ok(());
+        return Ok(BTreeSet::new());
     };
     if machine.is_some() && refuse_runner(conn, machine).await.is_err() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     prepared.machine_id = machine;
     let Ok(depth) = access::current_depth(conn, parent.id).await else {
-        return Ok(());
+        return Ok(BTreeSet::new());
     };
     if access::check_depth(&context.config, depth + 1).is_err() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let now = Utc::now();
     let spawn_context = SpawnContext::of(context);
@@ -1607,21 +1609,21 @@ async fn prelock_direct_spawn_if_starting(
         },
     };
     let Some((spec, first_model)) = candidate else {
-        return Ok(());
+        return Ok(BTreeSet::new());
     };
     let list = whitelist::view(conn, caller.owner_id).await?;
     let needs_card = spec.wider_than_parent
         || !whitelist::allows(&list.entries, &spec.harness, &spec.model, &first_model);
     if needs_card {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let rate = access::rate_state(conn, &context.config, parent.id, now).await?;
     if rate.blocked {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let target = spec.launch_machine(caller.machine_id);
     if spawn_queue::remote_block(&context.registry, target, spec.machine_id).is_some() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let guard = guard::check_in_tx(
         conn,
@@ -1633,7 +1635,7 @@ async fn prelock_direct_spawn_if_starting(
     )
     .await?;
     if guard.blocked() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let retry_at = now
         + chrono::TimeDelta::from_std(context.spawn_queue.retry_delay)
@@ -1642,7 +1644,7 @@ async fn prelock_direct_spawn_if_starting(
         .await?
         .is_some()
     {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     prelock_launch_pairs_in_tx(
         conn,
@@ -1670,7 +1672,7 @@ pub async fn spawn(
         conversations::lock_owner(&mut tx, caller.owner_id).await?;
         // Строка пары запуска раньше очереди родителя: встречный путь SJ держит
         // пару и идёт в ту же очередь, поэтому ждать её под очередью нельзя.
-        prelock_direct_spawn_if_starting(&mut tx, context, caller, &args).await?;
+        let prelocked = prelock_direct_spawn_if_starting(&mut tx, context, caller, &args).await?;
         // Очередь родителя: остановка и постановка идут через одну блокировку.
         send::lock_queue(&mut tx, caller.conversation_id).await?;
         // Повтор вызова, который уже встал в очередь, отвечает тем же элементом.
@@ -1980,6 +1982,7 @@ pub async fn spawn(
                 correlation_id: caller.call_id,
             },
             true,
+            &prelocked,
         )
         .await
         {
@@ -2252,7 +2255,7 @@ async fn allow(
     // Маршрутизированная карточка одобряет конкретного исполнителя: точную цель
     // перепроверяем без выбора запасного кандидата. Явный ручной запуск остаётся
     // ручным и квотой маршрута не режется.
-    if launch.spec.routing.is_some() {
+    let routed_recheck = if launch.spec.routing.is_some() {
         let (policy, _) = super::routing::load_policy(conn, launch.owner).await?;
         let expected_minutes = launch
             .spec
@@ -2264,17 +2267,22 @@ async fn allow(
             .map(|decision| decision.expected_minutes)
             .unwrap_or(super::routing::DEFAULT_EXPECTED_MINUTES);
         let remote = launch.spec.machine_id.is_some();
+        Some((policy, expected_minutes, remote))
+    } else {
+        None
+    };
+    if let Some((policy, expected_minutes, remote)) = &routed_recheck {
         if let Err(reason) = super::routing::recheck_exact_target(
             conn,
             launch.owner,
             launch.machine,
             &launch.spec.harness,
             &launch.spec.model,
-            &policy,
-            expected_minutes,
+            policy,
+            *expected_minutes,
             routing_stale,
             now,
-            remote,
+            *remote,
         )
         .await
         {
@@ -2282,7 +2290,7 @@ async fn allow(
         }
     }
     // Строка пары одобренного запуска берётся до любых записей и не под очередью.
-    prelock_launch_pairs_in_tx(
+    let prelocked = prelock_launch_pairs_in_tx(
         conn,
         launch.owner,
         &[(
@@ -2292,9 +2300,29 @@ async fn allow(
         )],
     )
     .await?;
+    // Чтение квоты для точной цели должно быть после захвата строки пары:
+    // иначе ожидание строки пропустит изменившийся расход.
+    if let Some((policy, expected_minutes, remote)) = &routed_recheck {
+        if let Err(reason) = super::routing::recheck_exact_target(
+            conn,
+            launch.owner,
+            launch.machine,
+            &launch.spec.harness,
+            &launch.spec.model,
+            policy,
+            *expected_minutes,
+            routing_stale,
+            now,
+            *remote,
+        )
+        .await
+        {
+            return Err(ToolError::with_message(ToolErrorCode::NoExecutorAvailable, reason).into());
+        }
+    }
     // Вложенная точка сохранения на уже открытой транзакции, не новое соединение.
     let mut attempt = conn.begin().await?; // db::begin: savepoint
-    match start_child(&mut attempt, launch, true).await {
+    match start_child(&mut attempt, launch, true, &prelocked).await {
         Ok(child) => {
             attempt.commit().await?;
             Ok(child)

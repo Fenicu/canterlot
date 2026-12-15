@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::{
     activity,
     branches::{self, BranchError, BranchFrom},
@@ -1680,7 +1682,7 @@ pub(crate) async fn create_in_tx(
     registry: &Registry,
     fork: Option<&executions::ForkRecipe>,
 ) -> Result<Created, CreateError> {
-    create_in_tx_impl(conn, req, limits, correlation_id, registry, fork, true).await
+    create_in_tx_impl(conn, req, limits, correlation_id, registry, fork, None).await
 }
 
 pub(crate) async fn create_prelocked_in_tx(
@@ -1690,8 +1692,18 @@ pub(crate) async fn create_prelocked_in_tx(
     correlation_id: Uuid,
     registry: &Registry,
     fork: Option<&executions::ForkRecipe>,
+    prelocked: &BTreeSet<(String, String)>,
 ) -> Result<Created, CreateError> {
-    create_in_tx_impl(conn, req, limits, correlation_id, registry, fork, false).await
+    create_in_tx_impl(
+        conn,
+        req,
+        limits,
+        correlation_id,
+        registry,
+        fork,
+        Some(prelocked),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1702,7 +1714,7 @@ async fn create_in_tx_impl(
     correlation_id: Uuid,
     registry: &Registry,
     fork: Option<&executions::ForkRecipe>,
-    wait_for_pair: bool,
+    prelocked: Option<&BTreeSet<(String, String)>>,
 ) -> Result<Created, CreateError> {
     lock_owner(conn, req.owner_id).await?;
     let m = sqlx::query("select * from machines where id=$1 and owner_id=$2 for no key update")
@@ -1868,12 +1880,18 @@ async fn create_in_tx_impl(
         _ => None,
     };
     if let Some((provider, account)) = pair {
-        if wait_for_pair {
+        if let Some(prelocked) = prelocked {
+            // Под очередью цель обязана остаться ровно той парой, чья строка
+            // захвачена до очереди: новую свободную пару здесь не берём.
+            if !prelocked.contains(&(provider.clone(), account.clone()))
+                || !crate::executions::try_share_provider(conn, &provider, &account).await?
+            {
+                return Err(CreateError::Db(sqlx::Error::Protocol(
+                    LAUNCH_PAIR_BUSY.to_owned(),
+                )));
+            }
+        } else {
             crate::limits::share_provider(conn, &provider, &account).await?;
-        } else if !crate::executions::try_share_provider(conn, &provider, &account).await? {
-            return Err(CreateError::Db(sqlx::Error::Protocol(
-                LAUNCH_PAIR_BUSY.to_owned(),
-            )));
         }
     }
     let id = Uuid::now_v7();

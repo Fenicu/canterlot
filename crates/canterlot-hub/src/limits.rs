@@ -460,6 +460,19 @@ pub(crate) async fn record_in_tx(
         }).bind(&o.provider).bind(i32::from(o.used_permille)).bind(o.resets_at).bind(observed_at).bind(o.data_confidence.as_str()).bind(now).bind(&o.account).execute(&mut *conn).await?;
     }
     if newer && o.window == Window::Weekly {
+        // Узкая синхронизация с решением о недельном резерве: per-pair advisory
+        // берётся после строки пары и до чтения порогов, поэтому первое
+        // наблюдение отсутствующей пары не прочитает старый порог после
+        // фиксации новых настроек. Не блокирует чужие пары и обычные наблюдения.
+        sqlx::query(
+            "select pg_advisory_xact_lock(hashtextextended(
+                'canterlot:limit-pair:' || $1::text || ':' || $2 || ':' || $3, 0))",
+        )
+        .bind(owner_id)
+        .bind(&o.provider)
+        .bind(&o.account)
+        .execute(&mut *conn)
+        .await?;
         weekly_stage(conn, owner_id, o, observed_at, now, config).await?;
     }
     // Свежее показание сперва попадает в `provider_limits`, поэтому условие будильника
