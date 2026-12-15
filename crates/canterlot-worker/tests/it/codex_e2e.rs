@@ -2869,7 +2869,7 @@ async fn codex_multiple_choice_preanswer_cancel_clears_wait_phase() {
     let nonwait = events[closed + 1..].iter().position(|event| {
         matches!(
             event,
-            AdapterEvent::Phase { ref phase, .. }
+            AdapterEvent::Phase { phase, .. }
                 if !matches!(phase, Phase::AwaitingAnswer | Phase::AwaitingPermission)
         )
     });
