@@ -4417,7 +4417,7 @@ async fn weekly_rule_exit_races_model_switch_from_outside(pool: PgPool) -> TestR
         tx.commit().await?;
         Ok::<crunch::WeeklyEffect, sqlx::Error>(effect)
     });
-    let leave_pid = leave_pid_rx.expect("leave backend pid");
+    let leave_pid = leave_pid_rx.await.expect("leave backend pid");
     waiting_behind(&pool, barrier_pid, 1).await;
 
     let done = Arc::new(AtomicBool::new(false));
