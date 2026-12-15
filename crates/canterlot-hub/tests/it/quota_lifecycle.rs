@@ -5716,7 +5716,7 @@ async fn full_window_before_claim_rejects_grant_before_and_after_rule(pool: PgPo
         "the existing grant stays but is inert while the window is full"
     );
 
-    // Задание правила не оживляет разрешение и не меняет отказ.
+    // После задания правила повторные обходы не создают попыток и событий.
     run_weekly_rule(
         &pool,
         seed.owner_id,
@@ -5737,23 +5737,37 @@ async fn full_window_before_claim_rejects_grant_before_and_after_rule(pool: PgPo
         active_grant_id(&pool, seed.owner_id, seed.conversation_id).await,
         Some(grant)
     );
-    let retry = dispatch_next(&pool, seed.conversation_id, gate(), Uuid::now_v7()).await?;
-    let DispatchOutcome::Dispatched {
-        command_id: retry_command,
-        attempt: retry_attempt,
-        ..
-    } = retry
-    else {
-        panic!("expected a revalidated dispatch, got {retry:?}");
-    };
-    assert_eq!(retry_command, command_id);
-    assert_eq!(retry_attempt, 2);
-    assert!(
-        outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
-            .await?
-            .is_none(),
-        "the rule must not make the frozen claim admissible"
-    );
+    let before: (i32, i32, String) = sqlx::query_as(
+        "select dispatch_attempt, proven_unsent_through, delivery_state
+           from commands where id=$1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    let events_before: i64 = sqlx::query_scalar("select count(*) from events where scope=$1")
+        .bind(format!("conversation:{}", seed.conversation_id))
+        .fetch_one(&pool)
+        .await?;
+    for _ in 0..2 {
+        let outcome = dispatch_next(&pool, seed.conversation_id, gate(), Uuid::now_v7()).await?;
+        assert!(
+            matches!(outcome, DispatchOutcome::Blocked(_)),
+            "full window must block the sweep without a new attempt: {outcome:?}"
+        );
+    }
+    let after: (i32, i32, String) = sqlx::query_as(
+        "select dispatch_attempt, proven_unsent_through, delivery_state
+           from commands where id=$1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(after, before, "no attempt or delivery churn while full");
+    let events_after: i64 = sqlx::query_scalar("select count(*) from events where scope=$1")
+        .bind(format!("conversation:{}", seed.conversation_id))
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(events_after, events_before, "no event churn while full");
     let assignments: i64 =
         sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
             .bind(command_id)
@@ -5765,6 +5779,13 @@ async fn full_window_before_claim_rejects_grant_before_and_after_rule(pool: PgPo
         .fetch_one(&pool)
         .await?;
     assert_eq!(input_state, "queued");
+    let slot: String =
+        sqlx::query_scalar("select run_slot from queue_state where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(slot, "free");
+
     let sibling_holds = queue_holds(&pool, sibling).await;
     assert!(has_weekly(&sibling_holds, "claude", "owner"));
     assert!(
@@ -5780,8 +5801,8 @@ async fn full_window_before_claim_rejects_grant_before_and_after_rule(pool: PgPo
         "a refused claim must not add a permanent numeric hold: {sibling_holds:?}"
     );
 
-    // Короткое пятичасовое окно полно при свободной неделе: отказ другой причины
-    // и без удержания, а после очистки окна тот же ввод проходит.
+    // Короткое пятичасовое окно полно при свободной неделе: обход заблокирован
+    // без новой попытки и без удержания, а после очистки окна ввод проходит один раз.
     sqlx::query(
         "update provider_limits
             set weekly_used_permille=960, five_hour_used_permille=1000,
@@ -5793,22 +5814,16 @@ async fn full_window_before_claim_rejects_grant_before_and_after_rule(pool: PgPo
     .execute(&pool)
     .await?;
     let short = dispatch_next(&pool, seed.conversation_id, gate(), Uuid::now_v7()).await?;
-    let DispatchOutcome::Dispatched {
-        command_id: short_command,
-        attempt: short_attempt,
-        ..
-    } = short
-    else {
-        panic!("expected a revalidated dispatch, got {short:?}");
-    };
-    assert_eq!(short_command, command_id);
-    assert_eq!(short_attempt, 3);
     assert!(
-        outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
-            .await?
-            .is_none(),
-        "a full five-hour window must also reject the frozen claim"
+        matches!(short, DispatchOutcome::Blocked(_)),
+        "a full five-hour window must block the sweep: {short:?}"
     );
+    let after_short: (i32, String) =
+        sqlx::query_as("select dispatch_attempt, delivery_state from commands where id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(after_short, (before.0, "held".into()));
     let holds = queue_holds(&pool, seed.conversation_id).await;
     assert!(
         !holds.iter().any(|hold| matches!(
@@ -5817,12 +5832,6 @@ async fn full_window_before_claim_rejects_grant_before_and_after_rule(pool: PgPo
         )),
         "the refusal must not leave a permanent numeric hold: {holds:?}"
     );
-    let assignments: i64 =
-        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
-            .bind(command_id)
-            .fetch_one(&pool)
-            .await?;
-    assert_eq!(assignments, 0);
 
     sqlx::query(
         "update provider_limits set five_hour_used_permille=0
@@ -5837,10 +5846,10 @@ async fn full_window_before_claim_rejects_grant_before_and_after_rule(pool: PgPo
         ..
     } = clear
     else {
-        panic!("expected a revalidated dispatch, got {clear:?}");
+        panic!("expected one dispatch after the window clears, got {clear:?}");
     };
     assert_eq!(clear_command, command_id);
-    assert_eq!(clear_attempt, 4);
+    assert_eq!(clear_attempt, 2, "cleared window resumes exactly once");
     let claimed = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
         .await?
         .expect("cleared windows admit the grant again");
@@ -5852,7 +5861,17 @@ async fn full_window_before_claim_rejects_grant_before_and_after_rule(pool: PgPo
     .bind(command_id)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(assignment, ("claude".into(), "synthetic-small".into(), 4));
+    assert_eq!(assignment, ("claude".into(), "synthetic-small".into(), 2));
+    let next = dispatch_next(&pool, seed.conversation_id, gate(), Uuid::now_v7()).await?;
+    assert!(
+        !matches!(next, DispatchOutcome::Dispatched { .. }),
+        "a claimed input must not dispatch again: {next:?}"
+    );
+    let attempts: i32 = sqlx::query_scalar("select dispatch_attempt from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(attempts, 2);
     Ok(())
 }
 
@@ -6092,6 +6111,22 @@ async fn pi_unknown_reset_hold_blocks_reserve_until_verified_release(pool: PgPoo
 
     // Пробуждение ещё не может снять удержание: срок повтора не является сбросом.
     let retry_check = retry_at + TimeDelta::seconds(30);
+    let held_proof = reserve_proof_for(&pool, seed.owner_id, seed.conversation_id).await;
+    let mut tx = pool.begin().await?;
+    let proof_refused = crunch::spend_reserve_for_hold_in_tx(
+        &mut tx,
+        seed.owner_id,
+        seed.conversation_id,
+        &held_proof,
+        retry_check,
+        Uuid::now_v7(),
+    )
+    .await;
+    tx.rollback().await?;
+    assert!(
+        matches!(proof_refused, Err(CrunchError::InvalidState)),
+        "a proof-bound spend must also reject the unverified hold"
+    );
     let mut conn = pool.acquire().await?;
     let view = crunch::reserve_hold_view_in_tx(
         &mut conn,
@@ -6413,6 +6448,431 @@ async fn prepare_rejects_bootstrap_expired_after_lock_wait(pool: PgPool) -> Test
     Ok(())
 }
 
+/// Полное окно, пришедшее после разрешённой выдачи, блокирует первый захват
+/// независимо от задания правила: это отдельный от пре-диспетчерского стража путь.
+async fn full_window_after_permitted_dispatch_blocks_first_claim(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    report(
+        &pool,
+        seed.owner_id,
+        seed.machine_id,
+        vec![harness(
+            "synthetic",
+            "claude",
+            "owner",
+            &["synthetic-small"],
+        )],
+    )
+    .await;
+    sqlx::query(
+        "update conversations
+            set harness='synthetic', model='synthetic-small', effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await?;
+    start_live(&pool, seed.owner_id, seed.conversation_id).await;
+    let now = persisted_time(&pool, seed.conversation_id).await;
+    let reset = now + TimeDelta::days(2);
+    set_active_weekly_reserve(&pool, "claude", "owner", 960, reset, now).await;
+    run_weekly_rule(&pool, seed.owner_id, "claude", "owner", now).await;
+    let proof = reserve_proof_for(&pool, seed.owner_id, seed.conversation_id).await;
+    assert_eq!(
+        spend_proof(
+            &pool,
+            seed.owner_id,
+            seed.conversation_id,
+            &proof,
+            now + TimeDelta::seconds(1),
+        )
+        .await,
+        SpendOutcome::Continued
+    );
+    let grant = active_grant_id(&pool, seed.owner_id, seed.conversation_id)
+        .await
+        .expect("grant");
+    let input = submit(&pool, &seed).await;
+    let (command_id, attempt) = dispatch(&pool, seed.conversation_id).await;
+    assert_eq!(attempt, 1);
+
+    // Чтение стало полным уже после разрешённой выдачи, но до первого захвата.
+    sqlx::query(
+        "update provider_limits set weekly_used_permille=1000
+          where provider='claude' and account='owner'",
+    )
+    .execute(&pool)
+    .await?;
+    assert!(
+        outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+            .await?
+            .is_none(),
+        "the authoritative first claim must refuse the frozen input"
+    );
+    let (state, claimed_at, result, attempt_after): (String, Option<DateTime<Utc>>, Value, i32) =
+        sqlx::query_as(
+            "select delivery_state, dispatch_claimed_at, result, dispatch_attempt
+               from commands where id=$1",
+        )
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(state, "held");
+    assert!(claimed_at.is_none());
+    assert_eq!(result["reason"], "quota_hold");
+    assert_eq!(attempt_after, 1);
+    let assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(assignments, 0);
+    let input_state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(input.input_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(input_state, "queued");
+    assert_eq!(
+        active_grant_id(&pool, seed.owner_id, seed.conversation_id).await,
+        Some(grant)
+    );
+    Ok(())
+}
+
+/// Обычный ручной ввод без резерва и без разрешения не получает нового численного
+/// запрета: прежняя политика касается только расхода недельного резерва.
+async fn manual_full_stale_windows_keep_owner_input(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let kimi = testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await;
+    report(
+        &pool,
+        seed.owner_id,
+        seed.machine_id,
+        vec![
+            harness("synthetic", "claude", "owner", &["synthetic-small"]),
+            harness("pi", "pi", "owner", &["kimi-coding/k3"]),
+        ],
+    )
+    .await;
+    sqlx::query(
+        "update conversations
+            set harness='synthetic', model='synthetic-small', effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model='kimi-coding/k3', effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(kimi)
+    .execute(&pool)
+    .await?;
+    start_live(&pool, seed.owner_id, seed.conversation_id).await;
+    start_live(&pool, seed.owner_id, kimi).await;
+    let now = persisted_time(&pool, seed.conversation_id).await;
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                                     weekly_observed_at,weekly_reserve_active,
+                                     five_hour_used_permille,five_hour_resets_at,
+                                     five_hour_observed_at,updated_at)
+         values('claude','owner',1000,null,$1,false,1000,null,$1,$1)
+         on conflict(provider,account) do update set
+           weekly_used_permille=1000,weekly_resets_at=null,weekly_observed_at=$1,
+           weekly_reserve_active=false,five_hour_used_permille=1000,
+           five_hour_resets_at=null,five_hour_observed_at=$1,updated_at=$1",
+    )
+    .bind(now - TimeDelta::hours(1))
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_reserve_active,
+                                     five_hour_used_permille,five_hour_resets_at,
+                                     five_hour_observed_at,updated_at)
+         values('kimi','owner',false,1000,null,$1,$1)
+         on conflict(provider,account) do update set
+           weekly_reserve_active=false,five_hour_used_permille=1000,
+           five_hour_resets_at=null,five_hour_observed_at=$1,updated_at=$1",
+    )
+    .bind(now - TimeDelta::hours(1))
+    .execute(&pool)
+    .await?;
+
+    for (conversation, model) in [
+        (seed.conversation_id, "synthetic-small"),
+        (kimi, "kimi-coding/k3"),
+    ] {
+        let local = Seed {
+            owner_id: seed.owner_id,
+            machine_id: seed.machine_id,
+            conversation_id: conversation,
+        };
+        let _input = submit(&pool, &local).await;
+        let (command_id, attempt) = dispatch(&pool, conversation).await;
+        assert_eq!(attempt, 1);
+        let claimed = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+            .await?
+            .expect("manual owner input keeps its previous admission");
+        assert!(claimed.newly_claimed);
+        let assignment: (String, String) = sqlx::query_as(
+            "select subscription, sent_model from quota_dispatch_assignments where command_id=$1",
+        )
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            assignment,
+            (
+                if model.starts_with("kimi") {
+                    "kimi"
+                } else {
+                    "claude"
+                }
+                .into(),
+                model.into()
+            )
+        );
+    }
+    Ok(())
+}
+
+/// Смена Fable→Opus на той же паре снимает только недельное удержание Fable,
+/// оставляет удержание Fable у соседа и не трогает обычные паузы.
+async fn fable_hold_is_removed_on_same_account_model_switch_to_opus(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let sibling = testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await;
+    report(
+        &pool,
+        seed.owner_id,
+        seed.machine_id,
+        vec![harness(
+            "synthetic",
+            "claude",
+            "owner",
+            &["claude-fable-5", "claude-opus-4-8"],
+        )],
+    )
+    .await;
+    sqlx::query(
+        "update machine_harnesses
+            set settings_midsession=true, settings_midsession_effort=true, models=$2
+          where machine_id=$1 and harness='synthetic'",
+    )
+    .bind(seed.machine_id)
+    .bind(serde_json::json!([
+        {"id": "claude-fable-5", "title": "Fable", "efforts": ["low", "high"]},
+        {"id": "claude-opus-4-8", "title": "Opus", "efforts": ["low", "high"]}
+    ]))
+    .execute(&pool)
+    .await?;
+    for conversation in [seed.conversation_id, sibling] {
+        sqlx::query(
+            "update conversations
+                set harness='synthetic', model='claude-fable-5', effort='low', crunch_enabled=true
+              where id=$1",
+        )
+        .bind(conversation)
+        .execute(&pool)
+        .await?;
+        start_live(&pool, seed.owner_id, conversation).await;
+    }
+    let now = persisted_time(&pool, seed.conversation_id).await;
+    let reset = now + TimeDelta::days(2);
+    let _input = submit(&pool, &seed).await;
+    let (command_id, _) = dispatch(&pool, seed.conversation_id).await;
+    let claimed = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("first Fable claim");
+    assert!(claimed.newly_claimed);
+    let execution_id: Uuid = sqlx::query_scalar(
+        "select id from executions where conversation_id=$1 order by generation desc limit 1",
+    )
+    .bind(seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    let generation: i64 = sqlx::query_scalar("select generation from executions where id=$1")
+        .bind(execution_id)
+        .fetch_one(&pool)
+        .await?;
+    let journal = Uuid::now_v7();
+    let records = vec![
+        JournalRecord {
+            seq: 1,
+            body: Some(RecordBody {
+                body: Some(Body::JournalOpened(JournalOpened {
+                    execution_id: execution_id.to_string(),
+                    generation: generation as u64,
+                    supervisor_protocol_version: 1,
+                })),
+            }),
+        },
+        JournalRecord {
+            seq: 2,
+            body: Some(RecordBody {
+                body: Some(Body::LimitReached(LimitReached {
+                    execution_id: execution_id.to_string(),
+                    provider: "claude".into(),
+                    window: LimitWindow::WeeklyFable as i32,
+                    resets_at_ms: reset.timestamp_millis() as u64,
+                    input_command_id: command_id.to_string(),
+                    account: "owner".into(),
+                    model: String::new(),
+                })),
+            }),
+        },
+    ];
+    let ingest = Ingest::new(pool.clone());
+    assert_eq!(
+        ingest
+            .apply_batch(
+                seed.machine_id,
+                &seed.credential_digest(),
+                JournalKind::Sj,
+                &JournalRecords {
+                    journal_id: journal.to_string(),
+                    records,
+                },
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    assert!(has_quota(
+        &queue_holds(&pool, seed.conversation_id).await,
+        "claude",
+        "owner",
+        "weekly_fable"
+    ));
+    sqlx::query("update queue_state set hold_reasons=$2 where conversation_id=$1")
+        .bind(sibling)
+        .bind(serde_json::json!([{
+            "reason": "quota_exhausted",
+            "provider": "claude",
+            "account": "owner",
+            "window": "weekly_fable",
+            "wake_at": reset.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        }]))
+        .execute(&pool)
+        .await?;
+    let _second = submit(&pool, &seed).await;
+    assert!(
+        matches!(
+            dispatch_next(&pool, seed.conversation_id, gate(), Uuid::now_v7()).await?,
+            DispatchOutcome::Blocked(_)
+        ),
+        "a Fable conversation stays blocked by its Fable hold"
+    );
+
+    conversations::change_settings(
+        &pool,
+        seed.owner_id,
+        seed.conversation_id,
+        "fable-to-opus",
+        SettingsPatch {
+            model: Some("claude-opus-4-8".into()),
+            ..Default::default()
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    let holds = queue_holds(&pool, seed.conversation_id).await;
+    assert!(
+        !has_quota(&holds, "claude", "owner", "weekly_fable"),
+        "the Fable-only hold must not follow Opus: {holds:?}"
+    );
+    // Обычная пауза другого окна не снимается сменой модели.
+    sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
+        .bind(seed.conversation_id)
+        .bind(serde_json::json!([{
+            "reason": "limit_reached",
+            "provider": "claude",
+            "account": "owner",
+            "window": "five_hour",
+            "resets_at": reset.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "unmetered": false
+        }]))
+        .execute(&pool)
+        .await?;
+    let unrelated = dispatch_next(&pool, seed.conversation_id, gate(), Uuid::now_v7()).await?;
+    assert!(
+        matches!(unrelated, DispatchOutcome::Blocked(_)),
+        "an unrelated five-hour pause must still hold: {unrelated:?}"
+    );
+    sqlx::query("update queue_state set pause_reasons='[]' where conversation_id=$1")
+        .bind(seed.conversation_id)
+        .execute(&pool)
+        .await?;
+    // Пауза самого окна Fable у Opus снимается тем же правилом.
+    sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
+        .bind(seed.conversation_id)
+        .bind(serde_json::json!([{
+            "reason": "limit_reached",
+            "provider": "claude",
+            "account": "owner",
+            "window": "weekly_fable",
+            "resets_at": reset.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "unmetered": false
+        }]))
+        .execute(&pool)
+        .await?;
+    let dispatched = dispatch_next(&pool, seed.conversation_id, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: opus_command,
+        attempt: opus_attempt,
+        ..
+    } = dispatched
+    else {
+        panic!("Opus must be reachable after the Fable hold is gone: {dispatched:?}");
+    };
+    let pauses: Json<Vec<canterlot_hub::model::PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        pauses.0.is_empty(),
+        "the Fable-only pause must not follow Opus: {pauses:?}"
+    );
+    let claimed = outbox::claim_for_send(&pool, &command_row(&pool, opus_command).await)
+        .await?
+        .expect("Opus claim");
+    assert!(claimed.newly_claimed);
+    let assignment: (String, String, i32) = sqlx::query_as(
+        "select subscription, sent_model, dispatch_attempt
+           from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(opus_command)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        assignment,
+        ("claude".into(), "claude-opus-4-8".into(), opus_attempt)
+    );
+
+    let _sibling_input = submit(
+        &pool,
+        &Seed {
+            owner_id: seed.owner_id,
+            machine_id: seed.machine_id,
+            conversation_id: sibling,
+        },
+    )
+    .await;
+    let sibling_outcome = dispatch_next(&pool, sibling, gate(), Uuid::now_v7()).await?;
+    assert!(
+        matches!(sibling_outcome, DispatchOutcome::Blocked(_)),
+        "a Fable sibling keeps its own Fable hold: {sibling_outcome:?}"
+    );
+    assert!(has_quota(
+        &queue_holds(&pool, sibling).await,
+        "claude",
+        "owner",
+        "weekly_fable"
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn quota_lifecycle_cases() {
     let pool = canterlot_hub::testkit::db().await;
@@ -6447,7 +6907,10 @@ async fn quota_lifecycle_cases() {
         spend_revalidates_expiry_after_lock_wait,
         spend_rechecks_after_conversation_lock_and_keeps_notification_time,
         full_window_before_claim_rejects_grant_before_and_after_rule,
+        full_window_after_permitted_dispatch_blocks_first_claim,
+        manual_full_stale_windows_keep_owner_input,
         fable_full_window_keeps_other_model_grant_and_claim_usable,
+        fable_hold_is_removed_on_same_account_model_switch_to_opus,
         pi_unknown_reset_hold_blocks_reserve_until_verified_release,
         prepare_rejects_bootstrap_expired_after_lock_wait,
     );

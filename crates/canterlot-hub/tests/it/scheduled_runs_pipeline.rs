@@ -3764,3 +3764,78 @@ async fn report_copy_does_not_inherit_the_parent_reserve_grant() {
     .unwrap();
     assert_eq!(copies, 0);
 }
+
+/// Полное окно не обходится разрешением резерва в расписании, но без разрешения
+/// прежняя строгая/устаревшая политика окон не меняется.
+#[tokio::test]
+async fn schedule_grant_does_not_bypass_full_window_and_stale_control_stays() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = testkit::fake_session(&f.state.registry, f.seed.machine_id, &caps(), true);
+    let now: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select created_at from conversations where id=$1")
+            .bind(f.seed.conversation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let stale = now - TimeDelta::hours(1);
+    let reset = now + TimeDelta::days(2);
+
+    // Без резерва и разрешения устаревшее полное чтение не закрывает запуск.
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                weekly_observed_at,weekly_reserve_active,weekly_reserve_resets_at)
+         values('claude','owner',1000,null,$1,false,null)
+         on conflict(provider,account) do update set
+           weekly_used_permille=1000,weekly_resets_at=null,weekly_observed_at=$1,
+           weekly_reserve_active=false,weekly_reserve_resets_at=null",
+    )
+    .bind(stale)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let free = testkit::seed_conversation(&pool, f.seed.owner_id, f.seed.machine_id).await;
+    sqlx::query("update conversations set model='synthetic-small' where id=$1")
+        .bind(free)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let id = create(
+        &f,
+        json!({"kind": "existing_session", "conversation_id": free}),
+        "0 9 * * *",
+    )
+    .await;
+    due(&pool, &id, now - TimeDelta::seconds(30)).await;
+    scheduler(&f).tick(now).await.unwrap();
+    wait_state(&pool, run_id(&pool, &id).await, "started").await;
+
+    // Действующее разрешение снимает недельное удержание, но не полное окно.
+    sqlx::query(
+        "update provider_limits
+            set weekly_reserve_active=true, weekly_reserve_resets_at=$1
+          where provider='claude' and account='owner'",
+    )
+    .bind(reset)
+    .execute(&pool)
+    .await
+    .unwrap();
+    valid_weekly_grant(
+        &pool,
+        f.seed.owner_id,
+        f.seed.conversation_id,
+        f.seed.machine_id,
+        "synthetic",
+        "synthetic-small",
+        now,
+    )
+    .await;
+    let id2 = create(&f, existing(&f), "0 9 * * *").await;
+    due(&pool, &id2, now + TimeDelta::seconds(30)).await;
+    scheduler(&f)
+        .tick(now + TimeDelta::seconds(60))
+        .await
+        .unwrap();
+    let detail = wait_state(&pool, run_id(&pool, &id2).await, "skipped_limits").await;
+    assert_eq!(detail["reason"], "queue_hold", "{detail}");
+}
