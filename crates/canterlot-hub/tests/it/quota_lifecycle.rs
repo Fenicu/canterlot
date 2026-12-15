@@ -2291,6 +2291,17 @@ async fn machine_report_scopes_relabel_prefixes_and_remote_source(pool: PgPool) 
     .bind(now)
     .execute(&pool)
     .await?;
+    let mut conn = pool.acquire().await?;
+    let m1_delivery = canterlot_hub::limits_exemption::next_resolved_in_tx(&mut conn, m1_conv)
+        .await?
+        .expect("m1 delivery");
+    assert_eq!(
+        m1_delivery.pair(),
+        Some(&QuotaPair::new("codex", "other")?),
+        "m1 delivery pair: {:?}",
+        m1_delivery
+    );
+    drop(conn);
     let mut tx = pool.begin().await?;
     crunch::apply_weekly_rule_in_tx(
         &mut tx,
@@ -2303,11 +2314,21 @@ async fn machine_report_scopes_relabel_prefixes_and_remote_source(pool: PgPool) 
     )
     .await?;
     tx.commit().await?;
-    assert!(has_weekly(
-        &queue_holds(&pool, m1_conv).await,
-        "codex",
-        "other"
-    ));
+    let holds = queue_holds(&pool, m1_conv).await;
+    let provider_row: (bool, Option<i32>, i16, String) = sqlx::query_as(
+        "select weekly_reserve_active, weekly_used_permille, weekly_low_count,
+                coalesce((select account from machine_harnesses
+                           where machine_id=$1 and harness='pi'), 'missing')
+           from provider_limits where provider='codex' and account='other'",
+    )
+    .bind(machine_1)
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        has_weekly(&holds, "codex", "other"),
+        "m1 holds={holds:?} provider={provider_row:?} delivery={:?}",
+        m1_delivery.pair()
+    );
     let codex_key = BindingKey::new(
         seed.machine_id,
         "pi",
