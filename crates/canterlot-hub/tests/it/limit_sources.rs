@@ -2893,13 +2893,13 @@ async fn preview_binds_unclaimed_dispatch_attempt_until_claim_and_release() {
         impacts[0]["current"]["target"]
             .as_str()
             .unwrap()
-            .contains("codex@work")
+            .contains("ChatGPT@work")
     );
     assert!(
         impacts[0]["proposed"]["target"]
             .as_str()
             .unwrap()
-            .contains("kimi@work")
+            .contains("Kimi@work")
     );
     let fresh_id = fresh["preview_id"].as_str().unwrap().to_owned();
     let (status, saved) = send_json(
