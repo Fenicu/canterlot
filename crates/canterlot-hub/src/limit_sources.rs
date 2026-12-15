@@ -684,7 +684,95 @@ fn resolution_summary(resolution: &LimitResolutionView) -> &str {
     }
 }
 
-fn preview_hash(snapshot: &QuotaSnapshot, key: &BindingKey, action: &LimitSourceAction) -> String {
+fn canonical_origin(origin: ResolutionOrigin) -> serde_json::Value {
+    match origin {
+        ResolutionOrigin::Auto => serde_json::json!("auto"),
+        ResolutionOrigin::Manual { revision } => serde_json::json!({"manual": revision}),
+    }
+}
+
+fn canonical_target(identity: &QuotaIdentity) -> serde_json::Value {
+    match identity {
+        QuotaIdentity::Subscription { pair, origin, .. } => serde_json::json!({
+            "kind": "subscription",
+            "subscription": pair.subscription,
+            "account": pair.account,
+            "origin": canonical_origin(*origin),
+        }),
+        QuotaIdentity::Outside { origin, .. } => serde_json::json!({
+            "kind": "outside",
+            "origin": canonical_origin(*origin),
+        }),
+        QuotaIdentity::Conflict { reason, .. } => {
+            let reason = match reason {
+                ConflictReason::ForeignOwner => serde_json::json!("foreign_owner"),
+                ConflictReason::UnknownTargetMachine => {
+                    serde_json::json!("unknown_target_machine")
+                }
+                ConflictReason::ConflictingLocalLabels { accounts } => {
+                    let mut accounts = accounts.clone();
+                    accounts.sort();
+                    serde_json::json!({"conflicting_local_labels": accounts})
+                }
+                ConflictReason::LocalSourceLabelMismatch { auto, local } => {
+                    let mut local = local.clone();
+                    local.sort();
+                    serde_json::json!({
+                        "local_source_label_mismatch": {"auto": auto, "local": local}
+                    })
+                }
+                ConflictReason::ManualTargetUnavailable { pair } => serde_json::json!({
+                    "manual_target_unavailable": {
+                        "subscription": pair.subscription,
+                        "account": pair.account,
+                    }
+                }),
+                ConflictReason::InvalidNativeOverride { key, target } => serde_json::json!({
+                    "invalid_native_override": {
+                        "machine_id": key.machine_id,
+                        "harness": key.harness,
+                        "group_kind": key.group.kind(),
+                        "provider_group": key.group.value(),
+                        "target": target_wire(target),
+                    }
+                }),
+                ConflictReason::InvalidStoredRule => serde_json::json!("invalid_stored_rule"),
+            };
+            serde_json::json!({"kind": "conflict", "reason": reason})
+        }
+        QuotaIdentity::LegacyUnknown { reason, .. } => {
+            let code = match reason {
+                LegacyReason::UnknownHarness => "unknown_harness",
+                LegacyReason::MissingModel => "missing_model",
+                LegacyReason::LegacyModelId => "legacy_model_id",
+                LegacyReason::UnconfirmedModel => "unconfirmed_model",
+            };
+            serde_json::json!({"kind": "legacy", "reason": code})
+        }
+    }
+}
+
+fn wake_material(payload: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "hold_key": payload.get("hold_key").and_then(serde_json::Value::as_str),
+        "provider": payload.get("provider").and_then(serde_json::Value::as_str),
+        "window": payload.get("window").and_then(serde_json::Value::as_str),
+        "account": payload
+            .get("account")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(canterlot_proto::limits::OWNER_ACCOUNT),
+        "verified": payload.get("verified").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        "one_shot": payload.get("one_shot").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        "unmetered": payload.get("unmetered").and_then(serde_json::Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn preview_hash(
+    snapshot: &QuotaSnapshot,
+    key: &BindingKey,
+    action: &LimitSourceAction,
+    material: &[serde_json::Value],
+) -> String {
     let snapshot_value = serde_json::json!({
         "owner_id": snapshot.owner_id,
         "binding_revision": snapshot.binding_revision,
@@ -727,10 +815,11 @@ fn preview_hash(snapshot: &QuotaSnapshot, key: &BindingKey, action: &LimitSource
             "provider_group": key.group.value(),
         },
         "action": action,
+        "material_effects": material,
     });
     let encoded = serde_json::to_vec(&snapshot_value).expect("preview snapshot serialises");
     let mut hasher = Sha256::new();
-    hasher.update(b"canterlot:limit-sources-preview:v1:");
+    hasher.update(b"canterlot:limit-sources-preview:v2:");
     hasher.update(encoded);
     hasher
         .finalize()
@@ -811,43 +900,52 @@ fn quota_wait_lines(holds: &[HoldReason], pauses: &[PauseReason]) -> (Vec<String
     (lines, other)
 }
 
-fn hold_matches_pair(provider: &str, account: &str, pair: &QuotaPair, harness: &str) -> bool {
-    if account != pair.account {
-        return false;
-    }
-    provider == pair.subscription
-        || (pair.subscription == "kimi"
-            && provider == "pi"
-            && canterlot_proto::harness::provider_of(harness) == Some("pi"))
+#[derive(sqlx::FromRow)]
+struct ConversationWaitRow {
+    id: Uuid,
+    title: String,
+    machine_id: Uuid,
+    harness: String,
+    model: String,
+    pending_settings: Option<serde_json::Value>,
+    hold_reasons: sqlx::types::Json<Vec<HoldReason>>,
+    pause_reasons: sqlx::types::Json<Vec<PauseReason>>,
+    reserve_override_until: Option<chrono::DateTime<Utc>>,
 }
 
-fn pause_matches_pair(
-    provider: Option<&str>,
-    account: &str,
-    pair: &QuotaPair,
-    harness: &str,
-    unmetered: bool,
-) -> bool {
-    if unmetered {
-        return false;
-    }
-    let Some(provider) = provider else {
-        return false;
-    };
-    if provider == pair.subscription && account == pair.account {
-        return true;
-    }
-    pair.subscription == "kimi"
-        && provider == "pi"
-        && canterlot_proto::harness::provider_of(harness) == Some("pi")
-        && account == pair.account
+fn resolve_row_delivery(
+    snapshot: &QuotaSnapshot,
+    owner_id: Uuid,
+    row: &ConversationWaitRow,
+) -> crate::limits_exemption::ResolvedDelivery {
+    let pending = row
+        .pending_settings
+        .as_ref()
+        .and_then(|value| value.get("model"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|model| !model.is_empty());
+    let model = crate::limits_exemption::next_model(&row.model, row.pending_settings.as_ref());
+    crate::limits_exemption::resolve_command_from_snapshot(
+        snapshot,
+        owner_id,
+        row.machine_id,
+        &row.harness,
+        model,
+        pending,
+    )
 }
 
-fn simulate_holds(
+struct PendingWake {
+    payload: serde_json::Value,
+    epoch_not_stale: bool,
+}
+
+fn simulate_binding_holds(
     delivery: &crate::limits_exemption::ResolvedDelivery,
     holds: &[HoldReason],
     pauses: &[PauseReason],
-    reserve_active: &BTreeMap<(String, String), bool>,
+    wakes: &[PendingWake],
+    reserve_active: &BTreeMap<QuotaPair, (bool, Option<DateTime<Utc>>)>,
 ) -> (Vec<HoldReason>, Vec<PauseReason>) {
     let harness = delivery.harness.as_str();
     let mut next_holds = holds.to_vec();
@@ -883,94 +981,65 @@ fn simulate_holds(
                     account,
                     unmetered: false,
                     ..
-                } => hold_matches_pair(provider, account, pair, harness),
+                } => crunch::quota_hold_matches_pair(provider, account, pair, harness),
                 HoldReason::QuotaExhausted {
                     unmetered: true, ..
                 } => false,
                 HoldReason::WeeklyReserve {
                     provider, account, ..
-                } => provider == &pair.subscription && account == &pair.account,
+                } => crunch::weekly_hold_matches_pair(provider, account, pair),
                 _ => true,
             });
             next_pauses.retain(|pause| match pause {
-                PauseReason::LimitReached {
-                    provider,
-                    account,
-                    unmetered,
-                    ..
-                } => pause_matches_pair(provider.as_deref(), account, pair, harness, *unmetered),
+                PauseReason::LimitReached { .. } => {
+                    matches!(crunch::pause_matches_pair(pause, pair, harness), Some(true))
+                }
                 _ => true,
             });
-            let weekly = subscription_windows(&pair.subscription).contains(&Window::Weekly);
-            if weekly {
-                let active = reserve_active
-                    .get(&(pair.subscription.clone(), pair.account.clone()))
-                    .copied()
-                    .unwrap_or(false);
-                if active {
-                    if !next_holds.iter().any(|hold| {
-                        matches!(
-                            hold,
-                            HoldReason::WeeklyReserve { provider, account, .. }
-                                if provider == &pair.subscription && account == &pair.account
-                        )
-                    }) {
-                        next_holds.push(HoldReason::WeeklyReserve {
-                            provider: pair.subscription.clone(),
-                            account: pair.account.clone(),
-                            resets_at: None,
-                        });
-                    }
-                } else {
-                    next_holds.retain(|hold| {
-                        !matches!(
-                            hold,
-                            HoldReason::WeeklyReserve { provider, account, .. }
-                                if provider == &pair.subscription && account == &pair.account
-                        )
-                    });
+        }
+    }
+    // Отмена старых заданий пробуждения силой смены привязки снимает удержание,
+    // которое это задание будило, если эпоха задания ещё не устарела.
+    for wake in wakes {
+        if wake.epoch_not_stale {
+            crunch::remove_hold_for_wake_payload(&mut next_holds, &wake.payload);
+        }
+    }
+    if !delivery.conflict()
+        && let Some(pair) = delivery.pair()
+        && subscription_windows(&pair.subscription).contains(&Window::Weekly)
+    {
+        let (active, resets_at) = reserve_active.get(pair).copied().unwrap_or((false, None));
+        if active {
+            let desired = HoldReason::WeeklyReserve {
+                provider: pair.subscription.clone(),
+                account: pair.account.clone(),
+                resets_at,
+            };
+            if let Some(index) = next_holds.iter().position(|hold| {
+                matches!(
+                    hold,
+                    HoldReason::WeeklyReserve { provider, account, .. }
+                        if crunch::weekly_hold_matches_pair(provider, account, pair)
+                )
+            }) {
+                if next_holds[index] != desired {
+                    next_holds[index] = desired;
                 }
+            } else {
+                next_holds.push(desired);
             }
+        } else {
+            next_holds.retain(|hold| {
+                !matches!(
+                    hold,
+                    HoldReason::WeeklyReserve { provider, account, .. }
+                        if crunch::weekly_hold_matches_pair(provider, account, pair)
+                )
+            });
         }
     }
     (next_holds, next_pauses)
-}
-
-#[derive(sqlx::FromRow)]
-struct ConversationWaitRow {
-    id: Uuid,
-    title: String,
-    machine_id: Uuid,
-    harness: String,
-    model: String,
-    pending_settings: Option<serde_json::Value>,
-    hold_reasons: sqlx::types::Json<Vec<HoldReason>>,
-    pause_reasons: sqlx::types::Json<Vec<PauseReason>>,
-    reserve_override_until: Option<chrono::DateTime<Utc>>,
-    queued_inputs: i64,
-    wake_jobs: i64,
-}
-
-fn resolve_row_delivery(
-    snapshot: &QuotaSnapshot,
-    owner_id: Uuid,
-    row: &ConversationWaitRow,
-) -> crate::limits_exemption::ResolvedDelivery {
-    let pending = row
-        .pending_settings
-        .as_ref()
-        .and_then(|value| value.get("model"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|model| !model.is_empty());
-    let model = crate::limits_exemption::next_model(&row.model, row.pending_settings.as_ref());
-    crate::limits_exemption::resolve_command_from_snapshot(
-        snapshot,
-        owner_id,
-        row.machine_id,
-        &row.harness,
-        model,
-        pending,
-    )
 }
 
 async fn build_impacts(
@@ -979,12 +1048,11 @@ async fn build_impacts(
     snapshot: &QuotaSnapshot,
     proposed_snapshot: &QuotaSnapshot,
     key: &BindingKey,
-) -> Result<Vec<LimitWaitingImpactView>, sqlx::Error> {
+    apply_changes: bool,
+) -> Result<(Vec<LimitWaitingImpactView>, Vec<serde_json::Value>), sqlx::Error> {
     let rows: Vec<ConversationWaitRow> = sqlx::query_as(
         "select c.id,c.title,c.machine_id,c.harness,c.model,c.pending_settings,
-                q.hold_reasons,q.pause_reasons,c.reserve_override_until,
-                (select count(*) from inputs i where i.conversation_id=c.id and i.state='queued') as queued_inputs,
-                (select count(*) from scheduled_jobs j where j.conversation_id=c.id and j.kind='wake' and j.state='pending') as wake_jobs
+                q.hold_reasons,q.pause_reasons,c.reserve_override_until
            from conversations c join queue_state q on q.conversation_id=c.id
           where c.owner_id=$1 and c.machine_id=$2 and c.harness=$3
           order by c.id",
@@ -994,36 +1062,111 @@ async fn build_impacts(
     .bind(&key.harness)
     .fetch_all(&mut *conn)
     .await?;
-    let grants: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "select conversation_id, subscription, account from quota_reserve_grants
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let queued_rows: Vec<(Uuid, Uuid)> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "select conversation_id, id from inputs
+              where conversation_id=any($1) and state='queued'
+              order by conversation_id, id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    let mut queued_by_conversation: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+    for (conversation_id, input_id) in queued_rows {
+        queued_by_conversation
+            .entry(conversation_id)
+            .or_default()
+            .push(input_id);
+    }
+    let wake_rows: Vec<(Uuid, Uuid, serde_json::Value)> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "select id, conversation_id, payload from scheduled_jobs
+              where conversation_id=any($1) and kind='wake' and state='pending'
+              order by conversation_id, id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    let mut wakes_by_conversation: BTreeMap<Uuid, Vec<PendingWake>> = BTreeMap::new();
+    for (job_id, conversation_id, payload) in wake_rows {
+        let reason_key = crunch::wake_reason_key_from_payload(&payload);
+        let epoch = crate::quota_store::wake_epoch_matches_current_in_tx(
+            &mut *conn,
+            owner_id,
+            conversation_id,
+            job_id,
+            &reason_key,
+        )
+        .await?;
+        wakes_by_conversation
+            .entry(conversation_id)
+            .or_default()
+            .push(PendingWake {
+                payload,
+                epoch_not_stale: epoch != crate::quota_store::WakeEpochCheck::Stale,
+            });
+    }
+    let grants: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
+        "select conversation_id, subscription, account, episode_id
+           from quota_reserve_grants
           where owner_id=$1 and revoked_at is null
-          order by conversation_id, subscription, account",
+          order by conversation_id, subscription, account, episode_id",
     )
     .bind(owner_id)
     .fetch_all(&mut *conn)
     .await?;
-    let mut grant_map: BTreeMap<Uuid, Vec<(String, String)>> = BTreeMap::new();
-    for (id, subscription, account) in grants {
-        grant_map
-            .entry(id)
-            .or_default()
-            .push((subscription, account));
+    let mut grant_map: BTreeMap<Uuid, Vec<serde_json::Value>> = BTreeMap::new();
+    for (id, subscription, account, episode_id) in grants {
+        grant_map.entry(id).or_default().push(serde_json::json!({
+            "subscription": subscription,
+            "account": account,
+            "episode_id": episode_id,
+        }));
     }
-    let reserve_rows: Vec<(String, String, bool)> = sqlx::query_as(
-        "select provider, account, weekly_reserve_active from provider_limits
-          order by provider, account",
+    let reserve_rows: Vec<(
+        String,
+        String,
+        bool,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+    )> = sqlx::query_as(
+        "select provider, account, weekly_reserve_active,
+                weekly_reserve_resets_at, weekly_resets_at
+           from provider_limits order by provider, account",
     )
     .fetch_all(&mut *conn)
     .await?;
     let mut reserve_active = BTreeMap::new();
-    for (provider, account, active) in reserve_rows {
-        if let Ok(pair) = QuotaPair::new(provider, account)
-            && snapshot.sources.contains_key(&pair)
-        {
-            reserve_active.insert((pair.subscription, pair.account), active);
-        }
+    for (provider, account, active, stored, current) in reserve_rows {
+        let Ok(pair) = QuotaPair::new(provider, account) else {
+            continue;
+        };
+        let value = if active {
+            let new_window = matches!(
+                (current, stored),
+                (Some(current), Some(stored))
+                    if current > stored + chrono::TimeDelta::hours(1)
+            );
+            let resets_at = if new_window {
+                current.or(stored)
+            } else {
+                stored.or(current)
+            };
+            (true, resets_at)
+        } else {
+            (false, None)
+        };
+        reserve_active.insert(pair, value);
     }
     let mut impacts = Vec::new();
+    let mut material = Vec::new();
     for row in rows {
         let current_delivery = resolve_row_delivery(snapshot, owner_id, &row);
         let proposed_delivery = resolve_row_delivery(proposed_snapshot, owner_id, &row);
@@ -1032,32 +1175,70 @@ async fn build_impacts(
         if group.as_ref() != Some(&key.group) {
             continue;
         }
+        let queued_ids = queued_by_conversation
+            .get(&row.id)
+            .cloned()
+            .unwrap_or_default();
+        let queued_inputs = queued_ids.len() as i64;
+        let wakes = wakes_by_conversation
+            .get(&row.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let old_wake_count = wakes.len() as i64;
         let has_grant = grant_map.contains_key(&row.id);
-        let has_waiting = !row.hold_reasons.0.is_empty()
+        let override_present = row.reserve_override_until.is_some();
+        let current_has_waiting = !row.hold_reasons.0.is_empty()
             || !row.pause_reasons.0.is_empty()
-            || row.queued_inputs > 0
-            || row.wake_jobs > 0
+            || queued_inputs > 0
+            || old_wake_count > 0
             || has_grant
-            || row.reserve_override_until.is_some();
-        if !has_waiting {
-            continue;
-        }
+            || override_present;
         let (current_waiting, current_other) =
             quota_wait_lines(&row.hold_reasons.0, &row.pause_reasons.0);
         let current_resolution = resolution_view(&current_delivery.identity);
         let proposed_resolution = resolution_view(&proposed_delivery.identity);
-        let (proposed_holds, proposed_pauses) = simulate_holds(
-            &proposed_delivery,
-            &row.hold_reasons.0,
-            &row.pause_reasons.0,
-            &reserve_active,
-        );
+        let current_canonical = canonical_target(&current_delivery.identity);
+        let proposed_canonical = canonical_target(&proposed_delivery.identity);
+        let (proposed_holds, proposed_pauses, reattached, wakes_cancelled) = if apply_changes {
+            let (proposed_holds, proposed_pauses) = simulate_binding_holds(
+                &proposed_delivery,
+                &row.hold_reasons.0,
+                &row.pause_reasons.0,
+                wakes,
+                &reserve_active,
+            );
+            let reattached = if proposed_delivery.conflict() {
+                0
+            } else {
+                proposed_holds
+                    .iter()
+                    .filter(|hold| matches!(hold, HoldReason::QuotaExhausted { .. }))
+                    .count() as i64
+            };
+            let wakes_cancelled = old_wake_count.saturating_sub(reattached);
+            (proposed_holds, proposed_pauses, reattached, wakes_cancelled)
+        } else {
+            (
+                row.hold_reasons.0.clone(),
+                row.pause_reasons.0.clone(),
+                old_wake_count,
+                0,
+            )
+        };
+        let proposed_has_waiting = !proposed_holds.is_empty()
+            || !proposed_pauses.is_empty()
+            || queued_inputs > 0
+            || reattached > 0
+            || (!apply_changes && (has_grant || override_present));
+        if !current_has_waiting && !proposed_has_waiting {
+            continue;
+        }
         let (proposed_waiting, proposed_other) =
             quota_wait_lines(&proposed_holds, &proposed_pauses);
-        let reserve_revoked = has_grant || row.reserve_override_until.is_some();
-        let wakes_cancelled = row.wake_jobs;
+        let reserve_revoked = apply_changes && (has_grant || override_present);
         let current_target = resolution_summary(&current_resolution).to_owned();
         let proposed_target = resolution_summary(&proposed_resolution).to_owned();
+        let target_changed = current_canonical != proposed_canonical;
         let removed: Vec<String> = current_waiting
             .iter()
             .filter(|line| !proposed_waiting.contains(line))
@@ -1076,7 +1257,7 @@ async fn build_impacts(
             LimitImpactEffect::HoldsRemoved
         } else if !added.is_empty() {
             LimitImpactEffect::HoldAdded
-        } else if current_target != proposed_target {
+        } else if target_changed {
             LimitImpactEffect::TargetChanged
         } else if reserve_revoked || wakes_cancelled > 0 {
             LimitImpactEffect::AuthorizationReset
@@ -1084,7 +1265,13 @@ async fn build_impacts(
             LimitImpactEffect::Unchanged
         };
         let mut reason_parts = Vec::new();
-        if current_target == proposed_target {
+        if !apply_changes {
+            reason_parts.push(format!("Цель не изменится: {proposed_target}."));
+            reason_parts.push(
+                "Сохранённая ручная привязка уже совпадает с выбранной: ревизия, разрешения и таймеры не изменятся."
+                    .to_owned(),
+            );
+        } else if !target_changed {
             reason_parts.push(format!("Цель не изменится: {proposed_target}."));
         } else {
             reason_parts.push(format!(
@@ -1103,9 +1290,22 @@ async fn build_impacts(
                     .to_owned(),
             );
         }
-        if wakes_cancelled > 0 {
+        if apply_changes && old_wake_count > 0 && reattached > 0 {
+            reason_parts.push(format!(
+                "Старые задания пробуждения будут отменены: {old_wake_count}; для сохранившихся удержаний таймеры будут пересозданы: {reattached}."
+            ));
+        } else if apply_changes && reattached > 0 {
+            reason_parts.push(format!(
+                "Для сохранившихся удержаний будут созданы задания пробуждения: {reattached}."
+            ));
+        } else if wakes_cancelled > 0 {
             reason_parts.push(format!(
                 "Запланированные пробуждения будут отменены: {wakes_cancelled}."
+            ));
+        }
+        if wakes_cancelled > 0 && reattached > 0 {
+            reason_parts.push(format!(
+                "Без замены отменятся пробуждения: {wakes_cancelled}."
             ));
         }
         if conflict_next && let LimitResolutionView::Conflict { reason, .. } = &proposed_resolution
@@ -1118,13 +1318,44 @@ async fn build_impacts(
         if proposed_other {
             reason_parts.push("Другие паузы и удержания очереди сохранятся.".to_owned());
         }
-        if row.queued_inputs > 0 {
-            reason_parts.push(format!("В очереди ждёт сообщений: {}.", row.queued_inputs));
+        if queued_inputs > 0 {
+            reason_parts.push(format!("В очереди ждёт сообщений: {queued_inputs}."));
+        }
+        if apply_changes {
+            let mut wake_jobs: Vec<serde_json::Value> = wakes
+                .iter()
+                .map(|wake| wake_material(&wake.payload))
+                .collect();
+            wake_jobs.sort_by_key(|value| value.to_string());
+            material.push(serde_json::json!({
+                "conversation_id": row.id,
+                "effect": serde_json::to_value(effect).unwrap_or(serde_json::Value::Null),
+                "current": {
+                    "target": current_canonical.clone(),
+                    "waiting": current_waiting.clone(),
+                    "other_waiting": current_other,
+                },
+                "proposed": {
+                    "target": proposed_canonical.clone(),
+                    "waiting": proposed_waiting.clone(),
+                    "other_waiting": proposed_other,
+                },
+                "reserve_revoked": reserve_revoked,
+                "override_present": override_present,
+                "grants": grant_map.get(&row.id).cloned().unwrap_or_default(),
+                "queued_input_ids": queued_ids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+                "wakes": {
+                    "old": old_wake_count,
+                    "reattached": reattached,
+                    "cancelled": wakes_cancelled,
+                    "jobs": wake_jobs,
+                },
+            }));
         }
         impacts.push(LimitWaitingImpactView {
             conversation_id: row.id,
             title: row.title,
-            queued_inputs: row.queued_inputs,
+            queued_inputs,
             current: LimitWaitingStateView {
                 target: current_target,
                 waiting: current_waiting,
@@ -1141,22 +1372,33 @@ async fn build_impacts(
             reason: reason_parts.join(" "),
         });
     }
-    Ok(impacts)
+    Ok((impacts, material))
 }
 
-async fn preview_with_snapshot(
+struct PreparedBinding {
+    key: BindingKey,
+    target: Option<BindingTarget>,
+    proposed_snapshot: QuotaSnapshot,
+    no_op: bool,
+}
+
+fn bump_proposed_generation(snapshot: &mut QuotaSnapshot, key: &BindingKey) {
+    let next = snapshot
+        .generations
+        .get(key)
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+    snapshot.generations.insert(key.clone(), next);
+}
+
+async fn prepare_binding(
     conn: &mut PgConnection,
     owner_id: Uuid,
     snapshot: &QuotaSnapshot,
-    revision: i64,
     key_view: &LimitSourceKeyView,
     action: &LimitSourceAction,
-) -> Result<LimitSourcesPreviewView, LimitSourcesError> {
-    if revision != snapshot.binding_revision {
-        return Err(LimitSourcesError::Conflict {
-            current_revision: snapshot.binding_revision,
-        });
-    }
+) -> Result<PreparedBinding, LimitSourcesError> {
     let key = key_view.to_key()?;
     let target = action.target()?;
     match action {
@@ -1178,13 +1420,21 @@ async fn preview_with_snapshot(
             }
         }
     }
+    let no_op = matches!(
+        action,
+        LimitSourceAction::Pair { .. } | LimitSourceAction::Outside
+    ) && snapshot
+        .overrides
+        .get(&key)
+        .is_some_and(|rule| target.as_ref().is_some_and(|target| &rule.target == target));
     let mut proposed_snapshot = snapshot.clone();
     match action {
         LimitSourceAction::Auto => {
             proposed_snapshot.overrides.remove(&key);
+            bump_proposed_generation(&mut proposed_snapshot, &key);
         }
         _ => {
-            if let Some(target) = target {
+            if !no_op && let Some(target) = target.clone() {
                 proposed_snapshot.overrides.insert(
                     key.clone(),
                     BindingOverride {
@@ -1193,12 +1443,36 @@ async fn preview_with_snapshot(
                         revision: snapshot.binding_revision.saturating_add(1),
                     },
                 );
+                bump_proposed_generation(&mut proposed_snapshot, &key);
             }
         }
     }
-    let current = key_state(snapshot, owner_id, &key);
-    let mut proposed = key_state(&proposed_snapshot, owner_id, &key);
-    if !matches!(action, LimitSourceAction::Auto) {
+    Ok(PreparedBinding {
+        key,
+        target,
+        proposed_snapshot,
+        no_op,
+    })
+}
+
+async fn preview_with_snapshot(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    snapshot: &QuotaSnapshot,
+    revision: i64,
+    key_view: &LimitSourceKeyView,
+    action: &LimitSourceAction,
+) -> Result<LimitSourcesPreviewView, LimitSourcesError> {
+    if revision != snapshot.binding_revision {
+        return Err(LimitSourcesError::Conflict {
+            current_revision: snapshot.binding_revision,
+        });
+    }
+    let prepared = prepare_binding(conn, owner_id, snapshot, key_view, action).await?;
+    let key = &prepared.key;
+    let current = key_state(snapshot, owner_id, key);
+    let mut proposed = key_state(&prepared.proposed_snapshot, owner_id, key);
+    if !prepared.no_op && !matches!(action, LimitSourceAction::Auto) {
         proposed.rule = proposed.rule.map(|mut rule| {
             rule.saved = false;
             rule.revision = None;
@@ -1209,17 +1483,26 @@ async fn preview_with_snapshot(
         .machines
         .get(&key.machine_id)
         .map(|machine| machine.name.clone());
-    let impacts = build_impacts(conn, owner_id, snapshot, &proposed_snapshot, &key).await?;
-    let changed = current.rule != proposed.rule
-        || current.summary != proposed.summary
-        || current.models.len() != proposed.models.len()
-        || current.models.iter().zip(&proposed.models).any(|(a, b)| {
-            a.model != b.model
-                || resolution_summary(&a.resolution) != resolution_summary(&b.resolution)
-        })
-        || !impacts.is_empty();
-    let orphan = !quota_identity::key_present(snapshot, &key);
-    let reason = match action {
+    let (impacts, material) = build_impacts(
+        conn,
+        owner_id,
+        snapshot,
+        &prepared.proposed_snapshot,
+        key,
+        !prepared.no_op,
+    )
+    .await?;
+    let changed = !prepared.no_op
+        && (current.rule != proposed.rule
+            || current.summary != proposed.summary
+            || current.models.len() != proposed.models.len()
+            || current.models.iter().zip(&proposed.models).any(|(a, b)| {
+                a.model != b.model
+                    || resolution_summary(&a.resolution) != resolution_summary(&b.resolution)
+            })
+            || !material.is_empty());
+    let orphan = !quota_identity::key_present(snapshot, key);
+    let base_reason = match action {
         LimitSourceAction::Auto => {
             if orphan {
                 "Сброс к авто: осиротевшее правило будет удалено, ключ отсутствует в каталоге машины.".to_owned()
@@ -1228,18 +1511,26 @@ async fn preview_with_snapshot(
             }
         }
         LimitSourceAction::Outside => {
-            "Явное «Вне подписки»: модели этой группы не будут расходовать квоту подписки. Это не меняет оплату, вход, модель или доступ к платной модели.".to_owned()
+            "Явное «Вне подписки»: расход этой группы не будет сопоставляться с квотой подписки. Это меняет только учёт лимитов, а не способ оплаты, входа, модель, соединение, ключи, аккаунты CLI или доступ к платной модели.".to_owned()
         }
         LimitSourceAction::Pair {
             subscription,
             account,
         } => format!(
-            "Ручная привязка к {}: модели этой группы будут расходовать выбранную квоту. Это не меняет оплату, вход, модель, соединение, ключи или доступ к модели.",
+            "Ручная привязка к {}: показания лимитов этой группы будут учитываться как расход подписки {}. Фактический аккаунт списания, способ оплаты, входа, модель, соединение, ключи и доступ к модели не меняются.",
+            pair_display(subscription, account),
             pair_display(subscription, account)
         ),
     };
+    let reason = if prepared.no_op {
+        format!(
+            "Сохранённая ручная привязка уже совпадает с выбранной: ревизия, разрешения и таймеры не изменятся. {base_reason}"
+        )
+    } else {
+        base_reason
+    };
     Ok(LimitSourcesPreviewView {
-        preview_id: preview_hash(snapshot, &key, action),
+        preview_id: preview_hash(snapshot, key, action, &material),
         revision: snapshot.binding_revision,
         machine_id: key.machine_id,
         machine_name,
@@ -1600,7 +1891,6 @@ pub async fn apply_in_tx(
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<(LimitSourcesView, Vec<Uuid>), LimitSourcesError> {
-    let key = body.key.to_key()?;
     lock_owner(&mut *conn, owner_id).await?;
     let snapshot = load_snapshot_in_tx(&mut *conn, owner_id).await?;
     if body.revision != snapshot.binding_revision {
@@ -1608,13 +1898,121 @@ pub async fn apply_in_tx(
             current_revision: snapshot.binding_revision,
         });
     }
-    if preview_hash(&snapshot, &key, &body.action) != body.preview_id {
+    let prepared =
+        prepare_binding(&mut *conn, owner_id, &snapshot, &body.key, &body.action).await?;
+    let key = prepared.key.clone();
+    if prepared.no_op {
+        let preview = preview_with_snapshot(
+            &mut *conn,
+            owner_id,
+            &snapshot,
+            body.revision,
+            &body.key,
+            &body.action,
+        )
+        .await?;
+        if preview.preview_id != body.preview_id {
+            return Err(LimitSourcesError::Conflict {
+                current_revision: snapshot.binding_revision,
+            });
+        }
+        let view = view_in_tx(&mut *conn, owner_id).await?;
+        return Ok((view, Vec::new()));
+    }
+    // Захват в общем порядке: владелец уже взят, затем пары, очереди и разговоры
+    // затронутого ключа. Строки пар именно создаются/переводятся под замок, чтобы
+    // смена модели, правило резерва или новое наблюдение не вклинились между
+    // проверкой влияния и сверкой под очередью.
+    let scope_before =
+        crunch::binding_reconcile_scope_in_tx(&mut *conn, owner_id, &snapshot, &key).await?;
+    let scope_after = crunch::binding_reconcile_scope_in_tx(
+        &mut *conn,
+        owner_id,
+        &prepared.proposed_snapshot,
+        &key,
+    )
+    .await?;
+    let mut providers: BTreeSet<(String, String)> =
+        scope_before.providers.iter().cloned().collect();
+    providers.extend(scope_after.providers.iter().cloned());
+    for (provider, account) in &providers {
+        crate::limits::lock_provider(&mut *conn, provider, account).await?;
+    }
+    let mut conversation_ids: BTreeSet<Uuid> =
+        scope_before.conversation_ids.iter().copied().collect();
+    conversation_ids.extend(scope_after.conversation_ids.iter().copied());
+    let ids: Vec<Uuid> = conversation_ids.into_iter().collect();
+    if !ids.is_empty() {
+        let _queues = crunch::lock_queues(&mut *conn, &ids).await?;
+    }
+    // Модель/харнесс разговора меняются под очередью, затем под строкой разговора:
+    // держим строки разговоров этой машины и харнесса до проверки влияния.
+    let conversations: Vec<Uuid> = sqlx::query_scalar(
+        "select id from conversations
+          where owner_id=$1 and machine_id=$2 and harness=$3
+          order by id for no key update",
+    )
+    .bind(owner_id)
+    .bind(key.machine_id)
+    .bind(&key.harness)
+    .fetch_all(&mut *conn)
+    .await?;
+    let all_conversations: BTreeSet<Uuid> = conversations.iter().copied().collect();
+    if !conversation_ids.is_subset(&all_conversations) {
         return Err(LimitSourcesError::Conflict {
             current_revision: snapshot.binding_revision,
         });
     }
-    preview_with_snapshot(
-        conn,
+    if !ids.is_empty() {
+        let total: i64 = sqlx::query_scalar(
+            "select count(*) from scheduled_jobs
+              where conversation_id=any($1) and kind='wake' and state='pending'",
+        )
+        .bind(&ids)
+        .fetch_one(&mut *conn)
+        .await?;
+        let locked: Vec<Uuid> = sqlx::query_scalar(
+            "select id from scheduled_jobs
+              where conversation_id=any($1) and kind='wake' and state='pending'
+              order by id for update skip locked",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        if locked.len() as i64 != total {
+            return Err(LimitSourcesError::Conflict {
+                current_revision: snapshot.binding_revision,
+            });
+        }
+    }
+    let scope_old_now =
+        crunch::binding_reconcile_scope_in_tx(&mut *conn, owner_id, &snapshot, &key).await?;
+    let scope_new_now = crunch::binding_reconcile_scope_in_tx(
+        &mut *conn,
+        owner_id,
+        &prepared.proposed_snapshot,
+        &key,
+    )
+    .await?;
+    let now_ids: BTreeSet<Uuid> = scope_old_now
+        .conversation_ids
+        .iter()
+        .chain(scope_new_now.conversation_ids.iter())
+        .copied()
+        .collect();
+    let now_providers: BTreeSet<(String, String)> = scope_old_now
+        .providers
+        .iter()
+        .chain(scope_new_now.providers.iter())
+        .cloned()
+        .collect();
+    if now_ids != conversation_ids || !now_providers.is_subset(&providers) {
+        return Err(LimitSourcesError::Conflict {
+            current_revision: snapshot.binding_revision,
+        });
+    }
+    let preview = preview_with_snapshot(
+        &mut *conn,
         owner_id,
         &snapshot,
         body.revision,
@@ -1622,14 +2020,19 @@ pub async fn apply_in_tx(
         &body.action,
     )
     .await?;
+    if preview.preview_id != body.preview_id {
+        return Err(LimitSourcesError::Conflict {
+            current_revision: snapshot.binding_revision,
+        });
+    }
     match &body.action {
         LimitSourceAction::Auto => {
             quota_store::reset_override_in_tx(&mut *conn, owner_id, &key, body.revision).await?;
         }
         LimitSourceAction::Pair { .. } | LimitSourceAction::Outside => {
-            let target = body
-                .action
-                .target()?
+            let target = prepared
+                .target
+                .clone()
                 .ok_or(LimitSourcesError::InvalidAction("missing_target"))?;
             quota_store::set_override_in_tx(&mut *conn, owner_id, &key, &target, body.revision)
                 .await?;

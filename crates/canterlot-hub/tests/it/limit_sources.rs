@@ -1,9 +1,10 @@
 use crate::support::task7 as support;
 
+use crate::support::locks::{pid, waiting_behind};
 use axum::http::{Method, StatusCode};
 use canterlot_hub::{machine_info, quota_identity::BindingKey, quota_store};
 use canterlot_proto::worker::v1::{HarnessInfo, MachineReport, ModelInfo};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use support::Fixture;
@@ -91,6 +92,15 @@ fn key_body(machine: Uuid, harness: &str, prefix: Option<&str>) -> Value {
 
 fn pair_action(subscription: &str, account: &str) -> Value {
     json!({"kind": "pair", "subscription": subscription, "account": account})
+}
+
+async fn persisted_anchor(pool: &PgPool, conversation: Uuid) -> DateTime<Utc> {
+    let at: DateTime<Utc> = sqlx::query_scalar("select created_at from conversations where id=$1")
+        .bind(conversation)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    DateTime::from_timestamp_millis(at.timestamp_millis()).unwrap()
 }
 
 #[tokio::test]
@@ -524,9 +534,9 @@ async fn orphaned_rule_is_visible_with_reset_and_preview_reports_waiting_impacts
     .execute(&pool)
     .await
     .unwrap();
+    let anchor = persisted_anchor(&pool, conversation).await;
     let reset =
-        DateTime::from_timestamp_millis((Utc::now() + TimeDelta::days(2)).timestamp_millis())
-            .unwrap();
+        DateTime::from_timestamp_millis((anchor + TimeDelta::days(2)).timestamp_millis()).unwrap();
     sqlx::query("update queue_state set hold_reasons=$2 where conversation_id=$1")
         .bind(conversation)
         .bind(json!([{
@@ -548,14 +558,14 @@ async fn orphaned_rule_is_visible_with_reset_and_preview_reports_waiting_impacts
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('codex','work',970,$1,$2,true,$1,clock_timestamp())
+         values('codex','work',970,$1,$2,true,$1,$2)
          on conflict(provider,account) do update set
            weekly_used_permille=970,weekly_resets_at=$1,weekly_observed_at=$2,
            weekly_reserve_active=true,weekly_reserve_resets_at=$1,
-           updated_at=clock_timestamp()",
+           updated_at=excluded.updated_at",
     )
     .bind(reset)
-    .bind(Utc::now())
+    .bind(anchor)
     .execute(&pool)
     .await
     .unwrap();
@@ -730,4 +740,859 @@ async fn orphaned_rule_is_visible_with_reset_and_preview_reports_waiting_impacts
         .unwrap();
     assert!(reset.current.is_none());
     tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_binds_material_waiting_work_and_ignores_unrelated_churn() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    report(
+        &pool,
+        f.seed.owner_id,
+        f.seed.machine_id,
+        standard_harnesses(),
+    )
+    .await;
+    let conv = f.seed.conversation_id;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model='openai-codex/gpt-6.1-sol', effort='high'
+          where id=$1",
+    )
+    .bind(conv)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update queue_state set hold_reasons='[]', pause_reasons='[]' where conversation_id=$1",
+    )
+    .bind(conv)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let key = key_body(f.seed.machine_id, "pi", Some("openai-codex"));
+    let action = pair_action("kimi", "work");
+    let (status, first) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 0, "key": key, "action": action})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(first["changed"], true);
+    assert!(first["impacts"].as_array().unwrap().is_empty());
+    let first_id = first["preview_id"].as_str().unwrap().to_owned();
+
+    // Новый ожидающий разговор в той же группе меняет эффект после предпросмотра.
+    let second =
+        canterlot_hub::testkit::seed_conversation(&pool, f.seed.owner_id, f.seed.machine_id).await;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model='openai-codex/gpt-6.1-sol', effort='high'
+          where id=$1",
+    )
+    .bind(second)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let input_b = support::input(&pool, f.seed.owner_id, second, "queued-b").await;
+    let (status, stale) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("bind-material-1"),
+        Some(json!({"revision": 0, "preview_id": first_id, "key": key, "action": action})),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(stale["error"]["code"], "limit_sources_conflict");
+
+    let (status, second_preview) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 0, "key": key, "action": action})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let impacts = second_preview["impacts"].as_array().unwrap();
+    assert_eq!(impacts.len(), 1);
+    assert_eq!(impacts[0]["conversation_id"], second.to_string());
+    assert_eq!(impacts[0]["queued_inputs"], 1);
+    let second_id = second_preview["preview_id"].as_str().unwrap().to_owned();
+    assert_ne!(second_id, first_id);
+
+    // Замена одного ожидающего ввода другим при том же количестве — дрейф.
+    let input_c = support::input(&pool, f.seed.owner_id, second, "queued-c").await;
+    sqlx::query("delete from inputs where id=$1")
+        .bind(input_b.input_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, stale) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("bind-material-2"),
+        Some(json!({"revision": 0, "preview_id": second_id, "key": key, "action": action})),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(stale["error"]["code"], "limit_sources_conflict");
+    let overrides: i64 = sqlx::query_scalar("select count(*) from quota_binding_overrides")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(overrides, 0);
+    let revision: i64 = sqlx::query_scalar(
+        "select coalesce((select binding_revision from quota_owner_state where owner_id=$1), 0)",
+    )
+    .bind(f.seed.owner_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(revision, 0);
+
+    // Заголовок и постороннее показание без смены действий не инвалидируют предпросмотр.
+    let (status, third_preview) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 0, "key": key, "action": action})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let third_id = third_preview["preview_id"].as_str().unwrap().to_owned();
+    let anchor = persisted_anchor(&pool, second).await;
+    sqlx::query("update conversations set title='renamed after preview' where id=$1")
+        .bind(second)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,five_hour_used_permille,
+                                     five_hour_observed_at,weekly_reserve_active,updated_at)
+         values('codex','work',123,321,$1,false,$1)
+         on conflict(provider,account) do update set
+           five_hour_used_permille=321, five_hour_observed_at=$1, updated_at=$1",
+    )
+    .bind(anchor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, saved) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("bind-material-3"),
+        Some(json!({"revision": 0, "preview_id": third_id, "key": key, "action": action})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved["revision"], 1);
+
+    // Исчезновение ожидающей работы тоже меняет эффект.
+    let (status, reset_preview) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 1, "key": key, "action": {"kind": "auto"}})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let reset_id = reset_preview["preview_id"].as_str().unwrap().to_owned();
+    sqlx::query("delete from inputs where id=$1")
+        .bind(input_c.input_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update queue_state set hold_reasons='[]', pause_reasons='[]' where conversation_id=$1",
+    )
+    .bind(second)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, stale) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("bind-material-reset-old"),
+        Some(json!({
+            "revision": 1,
+            "preview_id": reset_id,
+            "key": key,
+            "action": {"kind": "auto"},
+        })),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(stale["error"]["code"], "limit_sources_conflict");
+    let rules: i64 = sqlx::query_scalar("select count(*) from quota_binding_overrides")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rules, 1);
+    let (status, fresh_reset) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 1, "key": key, "action": {"kind": "auto"}})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, reset) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("bind-material-reset-new"),
+        Some(json!({
+            "revision": 1,
+            "preview_id": fresh_reset["preview_id"],
+            "key": key,
+            "action": {"kind": "auto"},
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(reset["revision"], 2);
+}
+
+#[tokio::test]
+async fn identical_manual_assignment_is_noop_and_auto_to_manual_same_pair_is_change() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    report(
+        &pool,
+        f.seed.owner_id,
+        f.seed.machine_id,
+        standard_harnesses(),
+    )
+    .await;
+    let conv = f.seed.conversation_id;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model='openai-codex/gpt-6.1-sol', effort='high'
+          where id=$1",
+    )
+    .bind(conv)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let key = key_body(f.seed.machine_id, "pi", Some("openai-codex"));
+    let action = pair_action("codex", "work");
+    let (status, preview) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 0, "key": key, "action": action})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        preview["changed"], true,
+        "auto to manual same pair is a change"
+    );
+    assert_eq!(
+        preview["current"]["models"][0]["resolution"]["origin"]["kind"],
+        "auto"
+    );
+    assert_eq!(
+        preview["proposed"]["models"][0]["resolution"]["origin"]["kind"],
+        "manual"
+    );
+    let (status, saved) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("bind-auto-manual"),
+        Some(json!({
+            "revision": 0,
+            "preview_id": preview["preview_id"],
+            "key": key,
+            "action": action,
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved["revision"], 1);
+
+    let anchor = persisted_anchor(&pool, conv).await;
+    let episode = Uuid::now_v7();
+    let reset = anchor + TimeDelta::days(2);
+    sqlx::query(
+        "insert into quota_episodes(id,owner_id,subscription,account,kind,window_kind,
+                                    resets_at,config_generation,state,opened_at)
+         values($1,$2,'codex','work','weekly_reserve','weekly',$3,0,'active',$4)",
+    )
+    .bind(episode)
+    .bind(f.seed.owner_id)
+    .bind(reset)
+    .bind(anchor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let grant = Uuid::now_v7();
+    sqlx::query(
+        "insert into quota_reserve_grants
+           (id,owner_id,conversation_id,subscription,account,window_kind,episode_id,
+            binding_machine_id,binding_harness,binding_group_kind,binding_provider_group,
+            binding_physical_account,binding_generation,override_revision,config_generation,
+            conversation_generation,hold_generation,granted_at,expires_at)
+         values($1,$2,$3,'codex','work','weekly',$4,$5,'pi','prefix','openai-codex',
+                'work',1,1,0,0,0,$6,$7)",
+    )
+    .bind(grant)
+    .bind(f.seed.owner_id)
+    .bind(conv)
+    .bind(episode)
+    .bind(f.seed.machine_id)
+    .bind(anchor)
+    .bind(reset)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let wake = Uuid::now_v7();
+    sqlx::query(
+        "insert into scheduled_jobs
+           (id,kind,owner_id,conversation_id,run_at,state,payload,created_at,updated_at)
+         values($1,'wake',$2,$3,$4,'pending',$5,$6,$6)",
+    )
+    .bind(wake)
+    .bind(f.seed.owner_id)
+    .bind(conv)
+    .bind(reset)
+    .bind(json!({
+        "provider": "codex",
+        "account": "work",
+        "window": "weekly",
+        "hold_key": "weekly:codex@work",
+        "verified": true,
+        "resets_at": reset.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    }))
+    .bind(anchor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let generation_before: i64 = sqlx::query_scalar(
+        "select generation from quota_binding_generations
+          where owner_id=$1 and machine_id=$2 and harness='pi'
+            and group_kind='prefix' and provider_group='openai-codex'",
+    )
+    .bind(f.seed.owner_id)
+    .bind(f.seed.machine_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (status, noop_preview) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 1, "key": key, "action": action})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(noop_preview["changed"], false);
+    if let Some(impact) = noop_preview["impacts"].as_array().unwrap().first() {
+        assert_eq!(impact["effect"], "unchanged");
+        assert_eq!(impact["reserve_revoked"], false);
+        assert_eq!(impact["wakes_cancelled"], 0);
+    }
+    let (status, noop) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("bind-noop"),
+        Some(json!({
+            "revision": 1,
+            "preview_id": noop_preview["preview_id"],
+            "key": key,
+            "action": action,
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        noop["revision"], 1,
+        "identical manual target must not advance revision"
+    );
+    let rule = noop["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["harness"] == "pi" && rule["group"]["prefix"] == "openai-codex")
+        .expect("rule kept");
+    assert_eq!(rule["revision"], 1);
+    let revoked: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select revoked_at from quota_reserve_grants where id=$1")
+            .bind(grant)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(revoked.is_none(), "no-op must not revoke grant");
+    let wake_state: String = sqlx::query_scalar("select state from scheduled_jobs where id=$1")
+        .bind(wake)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(wake_state, "pending", "no-op must not cancel timer");
+    let generation_after: i64 = sqlx::query_scalar(
+        "select generation from quota_binding_generations
+          where owner_id=$1 and machine_id=$2 and harness='pi'
+            and group_kind='prefix' and provider_group='openai-codex'",
+    )
+    .bind(f.seed.owner_id)
+    .bind(f.seed.machine_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(generation_after, generation_before);
+}
+
+#[tokio::test]
+async fn preview_projects_active_reserve_and_reports_reattached_timer() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    report(
+        &pool,
+        f.seed.owner_id,
+        f.seed.machine_id,
+        standard_harnesses(),
+    )
+    .await;
+    let conv = f.seed.conversation_id;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model='openai-codex/gpt-6.1-sol', effort='high'
+          where id=$1",
+    )
+    .bind(conv)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let anchor = persisted_anchor(&pool, conv).await;
+    let reset = anchor + TimeDelta::days(2);
+    let wake_at = anchor + TimeDelta::hours(2);
+    let key = key_body(f.seed.machine_id, "pi", Some("openai-codex"));
+    let action = pair_action("codex", "work");
+    sqlx::query(
+        "update queue_state set hold_reasons=$2, pause_reasons=$3 where conversation_id=$1",
+    )
+    .bind(conv)
+    .bind(json!([{
+        "reason": "quota_exhausted",
+        "provider": "codex",
+        "account": "work",
+        "window": "five_hour",
+        "wake_at": wake_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    }]))
+    .bind(json!([{"reason": "user_stop"}]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let old_wake = Uuid::now_v7();
+    sqlx::query(
+        "insert into scheduled_jobs
+           (id,kind,owner_id,conversation_id,run_at,state,payload,created_at,updated_at)
+         values($1,'wake',$2,$3,$4,'pending',$5,$6,$6)",
+    )
+    .bind(old_wake)
+    .bind(f.seed.owner_id)
+    .bind(conv)
+    .bind(wake_at)
+    .bind(json!({
+        "provider": "codex",
+        "account": "work",
+        "window": "five_hour",
+        "hold_key": "quota:codex@work:five_hour",
+        "resets_at": wake_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    }))
+    .bind(anchor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, preview) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 0, "key": key, "action": action})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let impact = &preview["impacts"][0];
+    assert_eq!(impact["wakes_cancelled"], 0);
+    assert_eq!(impact["proposed"]["other_waiting"], true);
+    assert!(
+        impact["reason"]
+            .as_str()
+            .unwrap()
+            .contains("пересозданы: 1")
+    );
+    assert!(
+        impact["proposed"]["waiting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("ChatGPT@work"))
+    );
+    let (status, saved) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("bind-reattach"),
+        Some(json!({
+            "revision": 0,
+            "preview_id": preview["preview_id"],
+            "key": key,
+            "action": action,
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved["revision"], 1);
+    let old_state: String = sqlx::query_scalar("select state from scheduled_jobs where id=$1")
+        .bind(old_wake)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(old_state, "cancelled");
+    let new_pending: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'
+            and payload->>'hold_key'='quota:codex@work:five_hour'",
+    )
+    .bind(conv)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        new_pending, 1,
+        "matching timer is reattached, not permanently gone"
+    );
+    let holds: Value =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conv)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(holds.as_array().unwrap().iter().any(|hold| {
+        hold["reason"] == "quota_exhausted"
+            && hold["provider"] == "codex"
+            && hold["window"] == "five_hour"
+    }));
+
+    // Активный недельный резерв на новой цели создаёт удержание даже без прежней очереди.
+    sqlx::query(
+        "update queue_state set hold_reasons='[]', pause_reasons='[]' where conversation_id=$1",
+    )
+    .bind(conv)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                                     weekly_observed_at,weekly_reserve_active,
+                                     weekly_reserve_resets_at,updated_at)
+         values('claude','owner',970,$1,$2,true,$1,$2)
+         on conflict(provider,account) do update set
+           weekly_used_permille=970,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,updated_at=$2",
+    )
+    .bind(reset)
+    .bind(anchor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, reserve_preview) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 1, "key": key, "action": pair_action("claude", "owner")})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let impact = reserve_preview["impacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|impact| impact["conversation_id"] == conv.to_string())
+        .expect("new waiting impact from active reserve");
+    assert_eq!(impact["effect"], "hold_added");
+    assert!(
+        impact["proposed"]["waiting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("owner"))
+    );
+    let (status, saved) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("bind-active-reserve"),
+        Some(json!({
+            "revision": 1,
+            "preview_id": reserve_preview["preview_id"],
+            "key": key,
+            "action": pair_action("claude", "owner"),
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved["revision"], 2);
+    let holds: Value =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conv)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(holds.as_array().unwrap().iter().any(|hold| {
+        hold["reason"] == "weekly_reserve"
+            && hold["provider"] == "claude"
+            && hold["account"] == "owner"
+    }));
+}
+
+#[tokio::test]
+async fn transaction_barriers_reject_join_and_queue_drift_without_writes() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    report(
+        &pool,
+        f.seed.owner_id,
+        f.seed.machine_id,
+        standard_harnesses(),
+    )
+    .await;
+    let conv = f.seed.conversation_id;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model='kimi-coding/k3', effort='high'
+          where id=$1",
+    )
+    .bind(conv)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let _input = support::input(&pool, f.seed.owner_id, conv, "outside-group").await;
+    let key = key_body(f.seed.machine_id, "pi", Some("openai-codex"));
+    let action = pair_action("kimi", "work");
+    let anchor = persisted_anchor(&pool, conv).await;
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_reserve_active,updated_at)
+         values('codex','work',100,false,$1)
+         on conflict(provider,account) do update set weekly_reserve_active=false, updated_at=$1",
+    )
+    .bind(anchor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, preview) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 0, "key": key, "action": action})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(preview["impacts"].as_array().unwrap().is_empty());
+    let preview_id = preview["preview_id"].as_str().unwrap().to_owned();
+
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query(
+        "select provider from provider_limits where provider='codex' and account='work' for update",
+    )
+    .fetch_one(&mut *barrier)
+    .await
+    .unwrap();
+    let barrier_pid = pid(&mut barrier).await;
+    let client = f.client.clone();
+    let put_key = key.clone();
+    let put_action = action.clone();
+    let put = tokio::spawn(async move {
+        let body = json!({
+            "revision": 0,
+            "preview_id": preview_id,
+            "key": put_key,
+            "action": put_action,
+        });
+        let response = client
+            .send(
+                Method::PUT,
+                "/api/v1/limit-sources",
+                Some("race-join"),
+                Some(body),
+            )
+            .await;
+        (
+            response.status.as_u16(),
+            serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null),
+        )
+    });
+    waiting_behind(&pool, barrier_pid, 1).await;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model='openai-codex/gpt-6.1-sol'
+          where id=$1",
+    )
+    .bind(conv)
+    .execute(&mut *barrier)
+    .await
+    .unwrap();
+    barrier.commit().await.unwrap();
+    let (status, conflict) = put.await.unwrap();
+    assert_eq!(status, 409);
+    assert_eq!(conflict["error"]["code"], "limit_sources_conflict");
+    let overrides: i64 = sqlx::query_scalar("select count(*) from quota_binding_overrides")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(overrides, 0);
+    let revision: i64 = sqlx::query_scalar(
+        "select coalesce((select binding_revision from quota_owner_state where owner_id=$1), 0)",
+    )
+    .bind(f.seed.owner_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(revision, 0);
+    let queued: i64 = sqlx::query_scalar(
+        "select count(*) from inputs where conversation_id=$1 and state='queued'",
+    )
+    .bind(conv)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
+
+    // Повтор с новым ключом и свежим предпросмотром применяет привязку и пересчитывает группу.
+    let (status, fresh) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 0, "key": key, "action": action})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(fresh["impacts"].as_array().unwrap().len(), 1);
+    let (status, saved) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("race-join-fresh"),
+        Some(json!({
+            "revision": 0,
+            "preview_id": fresh["preview_id"],
+            "key": key,
+            "action": action,
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved["revision"], 1);
+
+    // Очередь меняется, пока запись ждёт замок очереди после раннего снимка.
+    let second =
+        canterlot_hub::testkit::seed_conversation(&pool, f.seed.owner_id, f.seed.machine_id).await;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model='openai-codex/gpt-6.1-sol', effort='high'
+          where id=$1",
+    )
+    .bind(second)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update queue_state set hold_reasons='[]', pause_reasons='[]' where conversation_id=$1",
+    )
+    .bind(second)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let _second_input = support::input(&pool, f.seed.owner_id, second, "queue-barrier").await;
+    let (status, queue_preview) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 1, "key": key, "action": {"kind": "auto"}})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let queue_preview_id = queue_preview["preview_id"].as_str().unwrap().to_owned();
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(second)
+        .fetch_one(&mut *barrier)
+        .await
+        .unwrap();
+    let barrier_pid = pid(&mut barrier).await;
+    let client = f.client.clone();
+    let put_key = key.clone();
+    let put = tokio::spawn(async move {
+        let body = json!({
+            "revision": 1,
+            "preview_id": queue_preview_id,
+            "key": put_key,
+            "action": {"kind": "auto"},
+        });
+        let response = client
+            .send(
+                Method::PUT,
+                "/api/v1/limit-sources",
+                Some("race-queue"),
+                Some(body),
+            )
+            .await;
+        (
+            response.status.as_u16(),
+            serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null),
+        )
+    });
+    waiting_behind(&pool, barrier_pid, 1).await;
+    sqlx::query("update queue_state set hold_reasons=$2 where conversation_id=$1")
+        .bind(second)
+        .bind(json!([{
+            "reason": "weekly_reserve",
+            "provider": "kimi",
+            "account": "work",
+            "resets_at": (anchor + TimeDelta::days(3)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        }]))
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    barrier.commit().await.unwrap();
+    let (status, conflict) = put.await.unwrap();
+    assert_eq!(status, 409);
+    assert_eq!(conflict["error"]["code"], "limit_sources_conflict");
+    let revision: i64 =
+        sqlx::query_scalar("select binding_revision from quota_owner_state where owner_id=$1")
+            .bind(f.seed.owner_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        revision, 1,
+        "queue drift leaves the committed rule untouched"
+    );
+    let hold: Value =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(second)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(hold[0]["reason"], "weekly_reserve");
 }
