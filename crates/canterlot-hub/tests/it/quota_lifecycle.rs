@@ -4,6 +4,7 @@
 use canterlot_hub::{
     blocks::ExecutionRef,
     config::LimitsConfig,
+    conversations::{self, SettingsPatch},
     crunch::{self, CrunchError, SpendOutcome},
     delivery::{
         ContentBlock, SubmitInput,
@@ -20,6 +21,7 @@ use canterlot_hub::{
         self, EpisodeKind, GrantValidation, reset_override_in_tx, set_override_in_tx,
         validate_reserve_grant_in_tx,
     },
+    scheduler::{ClaimedJob, JobKind},
     testkit::{self, Seed},
 };
 use canterlot_proto::worker::v1::{
@@ -56,7 +58,12 @@ fn harness(name: &str, provider: &str, account: &str, models: &[&str]) -> Harnes
     }
 }
 
-async fn report(pool: &PgPool, owner: Uuid, machine: Uuid, harnesses: Vec<HarnessInfo>) {
+async fn report(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    harnesses: Vec<HarnessInfo>,
+) -> Vec<Uuid> {
     let report = MachineReport {
         worker_version: "test".into(),
         allowed_roots: vec!["/tmp".into()],
@@ -67,9 +74,9 @@ async fn report(pool: &PgPool, owner: Uuid, machine: Uuid, harnesses: Vec<Harnes
         harnesses,
         ..Default::default()
     };
-    machine_info::apply_report(pool, owner, machine, &report, Uuid::now_v7())
+    machine_info::apply_report_with_capabilities(pool, owner, machine, &report, &[], Uuid::now_v7())
         .await
-        .unwrap();
+        .unwrap()
 }
 
 fn gate() -> GateInputs {
@@ -405,6 +412,31 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     ] {
         executions::set_state(&pool, execution.execution_id, state, None, Uuid::now_v7()).await?;
     }
+    // Сосед на нативном Codex делит ту же пару codex/owner, но свой ключ.
+    let sibling = testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await;
+    sqlx::query(
+        "update conversations
+            set harness='codex', model='gpt-6.1', effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(sibling)
+    .execute(&pool)
+    .await?;
+    let sibling_execution =
+        executions::start(&pool, seed.owner_id, sibling, Uuid::now_v7()).await?;
+    for state in [
+        canterlot_hub::model::ExecutionState::Starting,
+        canterlot_hub::model::ExecutionState::Running,
+    ] {
+        executions::set_state(
+            &pool,
+            sibling_execution.execution_id,
+            state,
+            None,
+            Uuid::now_v7(),
+        )
+        .await?;
+    }
 
     let now = start();
     let reset = now + TimeDelta::days(3);
@@ -439,6 +471,11 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
         "codex",
         "owner"
     ));
+    assert!(has_weekly(
+        &queue_holds(&pool, sibling).await,
+        "codex",
+        "owner"
+    ));
     let (pair, episode_id): (String, Uuid) = sqlx::query_as(
         "select subscription, id from quota_episodes
           where owner_id=$1 and kind='weekly_reserve' and window_kind='weekly'
@@ -448,18 +485,43 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     .fetch_one(&pool)
     .await?;
     assert_eq!(pair, "codex");
+    let mut conn = pool.acquire().await?;
+    let main_proof =
+        crunch::reserve_hold_proof_in_tx(&mut conn, seed.owner_id, seed.conversation_id)
+            .await?
+            .expect("main reserve proof");
+    let sibling_proof = crunch::reserve_hold_proof_in_tx(&mut conn, seed.owner_id, sibling)
+        .await?
+        .expect("sibling reserve proof");
+    drop(conn);
+    assert_eq!(main_proof.episode_id, episode_id);
+    assert_eq!(sibling_proof.episode_id, episode_id);
 
     let mut tx = pool.begin().await?;
-    let outcome = crunch::spend_reserve_for_episode_in_tx(
+    let outcome = crunch::spend_reserve_for_hold_in_tx(
         &mut tx,
         seed.owner_id,
         seed.conversation_id,
-        episode_id,
+        &main_proof,
         now + TimeDelta::seconds(10),
         Uuid::now_v7(),
     )
     .await?;
     assert_eq!(outcome, SpendOutcome::Continued);
+    tx.commit().await?;
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        crunch::spend_reserve_for_hold_in_tx(
+            &mut tx,
+            seed.owner_id,
+            sibling,
+            &sibling_proof,
+            now + TimeDelta::seconds(11),
+            Uuid::now_v7(),
+        )
+        .await?,
+        SpendOutcome::Continued
+    );
     tx.commit().await?;
     assert!(!has_weekly(
         &queue_holds(&pool, seed.conversation_id).await,
@@ -472,41 +534,46 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
             .fetch_one(&pool)
             .await?;
     assert!(override_until.is_some());
-    let opencode_pair = QuotaPair::new("codex", "owner")?;
-    let mut conn = pool.acquire().await?;
-    let delivery =
-        canterlot_hub::limits_exemption::next_resolved_in_tx(&mut conn, seed.conversation_id)
-            .await?
-            .expect("resolved delivery");
-    let binding = delivery.binding().cloned().expect("bound pair");
-    assert!(matches!(
-        validate_reserve_grant_in_tx(
-            &mut conn,
-            seed.owner_id,
-            seed.conversation_id,
-            &opencode_pair,
-            &binding,
-            now + TimeDelta::seconds(11),
-        )
-        .await?,
-        GrantValidation::Active(_)
-    ));
-    drop(conn);
 
-    let mut tx = pool.begin().await?;
-    assert!(matches!(
-        crunch::spend_reserve_for_episode_in_tx(
-            &mut tx,
+    // Независимое удержание и пробуждение соседа на той же паре.
+    let pause_reset = now + TimeDelta::hours(2);
+    sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
+        .bind(sibling)
+        .bind(serde_json::json!([{
+            "reason": "limit_reached",
+            "provider": "codex",
+            "window": "five_hour",
+            "resets_at": pause_reset.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        }]))
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        crunch::resume_at_reset(
+            &pool,
             seed.owner_id,
-            seed.conversation_id,
-            Uuid::now_v7(),
+            sibling,
+            "sibling-auto",
+            &LimitsConfig::default(),
             now + TimeDelta::seconds(12),
             Uuid::now_v7(),
         )
-        .await,
-        Err(CrunchError::InvalidState)
+        .await?,
+        crunch::ResumeAtResetOutcome::Armed
+    );
+    assert!(has_quota(
+        &queue_holds(&pool, sibling).await,
+        "codex",
+        "owner",
+        "five_hour"
     ));
-    tx.rollback().await?;
+    let sibling_wake: (Uuid, String) = sqlx::query_as(
+        "select id, state from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and payload->>'hold_key' like 'quota:%'",
+    )
+    .bind(sibling)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(sibling_wake.1, "pending");
 
     // Ввод с активным разрешением допускается и получает назначение пары A.
     let _input = submit(&pool, &seed).await;
@@ -523,7 +590,8 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     .await?;
     assert_eq!(target, "codex");
 
-    // Ручная привязка A→B→A: старый grant/эпизод не переживают смену.
+    // Ручная привязка A→B→A: старый grant/намерение основного разговора не
+    // переживают смену, а сосед на другой ключевой группе сохраняет своё.
     let key = BindingKey::new(
         seed.machine_id,
         "pi",
@@ -542,6 +610,7 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     .await?;
     tx.commit().await?;
     assert!(changed.contains(&seed.conversation_id));
+    assert!(!changed.contains(&sibling));
     let active_grants: i64 = sqlx::query_scalar(
         "select count(*) from quota_reserve_grants
           where owner_id=$1 and conversation_id=$2 and revoked_at is null",
@@ -561,7 +630,56 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
         .bind(episode_id)
         .fetch_one(&pool)
         .await?;
-    assert_eq!(episode_state, "closed");
+    assert_eq!(
+        episode_state, "active",
+        "shared pair episode is not closed by one key edit"
+    );
+    let sibling_grants: i64 = sqlx::query_scalar(
+        "select count(*) from quota_reserve_grants
+          where owner_id=$1 and conversation_id=$2 and revoked_at is null",
+    )
+    .bind(seed.owner_id)
+    .bind(sibling)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        sibling_grants, 1,
+        "sibling grant on shared pair is retained"
+    );
+    let mut conn = pool.acquire().await?;
+    let sibling_delivery = canterlot_hub::limits_exemption::next_resolved_in_tx(&mut conn, sibling)
+        .await?
+        .expect("sibling delivery");
+    let sibling_binding = sibling_delivery
+        .binding()
+        .cloned()
+        .expect("sibling binding");
+    let sibling_pair = sibling_delivery.pair().cloned().expect("sibling pair");
+    assert!(matches!(
+        validate_reserve_grant_in_tx(
+            &mut conn,
+            seed.owner_id,
+            sibling,
+            &sibling_pair,
+            &sibling_binding,
+            now + TimeDelta::seconds(21),
+        )
+        .await?,
+        GrantValidation::Active(_)
+    ));
+    drop(conn);
+    assert!(has_quota(
+        &queue_holds(&pool, sibling).await,
+        "codex",
+        "owner",
+        "five_hour"
+    ));
+    let sibling_wake_state: String =
+        sqlx::query_scalar("select state from scheduled_jobs where id=$1")
+            .bind(sibling_wake.0)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(sibling_wake_state, "pending", "sibling wake is retained");
 
     let mut tx = pool.begin().await?;
     reset_override_in_tx(&mut tx, seed.owner_id, &key, 1).await?;
@@ -580,14 +698,15 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
         "owner"
     ));
 
-    // Старый голый срок после смены и возврата не выдаёт разрешение заново.
+    // Старое показанное доказательство после смены и возврата не выдаёт разрешение,
+    // даже когда общий UUID эпизода всё ещё активен.
     let mut tx = pool.begin().await?;
     assert!(matches!(
-        crunch::spend_reserve_for_episode_in_tx(
+        crunch::spend_reserve_for_hold_in_tx(
             &mut tx,
             seed.owner_id,
             seed.conversation_id,
-            episode_id,
+            &main_proof,
             now + TimeDelta::seconds(31),
             Uuid::now_v7(),
         )
@@ -1214,6 +1333,1215 @@ async fn launch_and_pending_invalid_fallback_use_resolved_pair(pool: PgPool) -> 
     Ok(())
 }
 
+/// Голый срок без истории не разрешает захват; типизированное разрешение на
+/// ожидающую модель переживает её подтверждение и первый захват выдачи.
+async fn bare_timestamp_never_authorizes_and_pending_proof_survives_promotion(
+    pool: PgPool,
+) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    report(
+        &pool,
+        seed.owner_id,
+        seed.machine_id,
+        vec![harness(
+            "synthetic",
+            "claude",
+            "owner",
+            &["synthetic-small", "synthetic-large"],
+        )],
+    )
+    .await;
+    sqlx::query(
+        "update machine_harnesses set models=$2, settings_midsession=true,
+                settings_midsession_effort=true
+          where machine_id=$1 and harness='synthetic'",
+    )
+    .bind(seed.machine_id)
+    .bind(serde_json::json!([
+        {"id": "synthetic-small", "title": "Small", "efforts": ["low", "high"]},
+        {"id": "synthetic-large", "title": "Large", "efforts": ["low", "high"]}
+    ]))
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "update conversations
+            set harness='synthetic', model='synthetic-small', effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await?;
+    let execution =
+        executions::start(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7()).await?;
+    for state in [
+        canterlot_hub::model::ExecutionState::Starting,
+        canterlot_hub::model::ExecutionState::Running,
+    ] {
+        executions::set_state(&pool, execution.execution_id, state, None, Uuid::now_v7()).await?;
+    }
+    let now = start();
+    let reset = now + TimeDelta::days(2);
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                                     weekly_observed_at,weekly_reserve_active,
+                                     weekly_reserve_resets_at,updated_at)
+         values('claude','owner',960,$1,$2,true,$1,clock_timestamp())
+         on conflict(provider,account) do update set
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,
+           updated_at=clock_timestamp()",
+    )
+    .bind(reset)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    crunch::apply_weekly_rule_in_tx(
+        &mut tx,
+        seed.owner_id,
+        "claude",
+        "owner",
+        &LimitsConfig::default(),
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    // Голый срок без единого grant в истории не даёт обойти резерв на захвате.
+    sqlx::query("update conversations set reserve_override_until=$2 where id=$1")
+        .bind(seed.conversation_id)
+        .bind(reset)
+        .execute(&pool)
+        .await?;
+    let _input = submit(&pool, &seed).await;
+    let outcome = dispatch_next(&pool, seed.conversation_id, gate(), Uuid::now_v7()).await?;
+    assert!(
+        matches!(outcome, DispatchOutcome::Blocked(ref reasons) if reasons.iter().any(|reason| matches!(reason, BlockReason::Held(holds) if has_weekly(holds, "claude", "owner")))),
+        "bare timestamp without grant history must not authorize: {outcome:?}"
+    );
+
+    conversations::change_settings(
+        &pool,
+        seed.owner_id,
+        seed.conversation_id,
+        "pending-large",
+        SettingsPatch {
+            model: Some("synthetic-large".into()),
+            effort: None,
+            permission_mode: None,
+            instruction_profile: None,
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    let mut conn = pool.acquire().await?;
+    let proof = crunch::reserve_hold_proof_in_tx(&mut conn, seed.owner_id, seed.conversation_id)
+        .await?
+        .expect("reserve proof for pending model");
+    assert!(proof.pending);
+    assert_eq!(proof.effective_model, "synthetic-large");
+    drop(conn);
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        crunch::spend_reserve_for_hold_in_tx(
+            &mut tx,
+            seed.owner_id,
+            seed.conversation_id,
+            &proof,
+            now + TimeDelta::seconds(10),
+            Uuid::now_v7(),
+        )
+        .await?,
+        SpendOutcome::Continued
+    );
+    tx.commit().await?;
+
+    let (command, _) = dispatch(&pool, seed.conversation_id).await;
+    let claimed = outbox::claim_for_send(&pool, &command_row(&pool, command).await)
+        .await?
+        .expect("typed proof on pending model allows first claim");
+    assert!(claimed.newly_claimed);
+    let mut tx = pool.begin().await?;
+    conversations::promote_settings_in_tx(&mut tx, command, Uuid::now_v7()).await?;
+    tx.commit().await?;
+    let model: String = sqlx::query_scalar("select model from conversations where id=$1")
+        .bind(seed.conversation_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(model, "synthetic-large");
+    let pending_model: bool =
+        sqlx::query_scalar("select pending_settings ? 'model' from conversations where id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(!pending_model);
+    let mut conn = pool.acquire().await?;
+    let delivery =
+        canterlot_hub::limits_exemption::next_resolved_in_tx(&mut conn, seed.conversation_id)
+            .await?
+            .expect("delivery after promotion");
+    let binding = delivery
+        .binding()
+        .cloned()
+        .expect("binding after promotion");
+    let pair = delivery.pair().cloned().expect("pair after promotion");
+    assert!(matches!(
+        validate_reserve_grant_in_tx(
+            &mut conn,
+            seed.owner_id,
+            seed.conversation_id,
+            &pair,
+            &binding,
+            now + TimeDelta::seconds(20),
+        )
+        .await?,
+        GrantValidation::Active(_)
+    ));
+    Ok(())
+}
+
+/// Смена порога внутри гистерезиса отзывает разрешение и ротирует доказательство;
+/// выход и повторный вход в резерв с тем же сроком тоже.
+async fn threshold_hysteresis_and_exit_reentry_rotate_proof(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    report(
+        &pool,
+        seed.owner_id,
+        seed.machine_id,
+        vec![harness(
+            "synthetic",
+            "claude",
+            "owner",
+            &["synthetic-small"],
+        )],
+    )
+    .await;
+    let other = testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await;
+    for id in [seed.conversation_id, other] {
+        sqlx::query(
+            "update conversations
+                set harness='synthetic', model='synthetic-small', effort='low', crunch_enabled=true
+              where id=$1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    }
+    let now = start();
+    let reset = now + TimeDelta::days(2);
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                                     weekly_observed_at,weekly_reserve_active,
+                                     weekly_reserve_resets_at,updated_at)
+         values('claude','owner',955,$1,$2,true,$1,clock_timestamp())
+         on conflict(provider,account) do update set
+           weekly_used_permille=955,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,
+           updated_at=clock_timestamp()",
+    )
+    .bind(reset)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    crunch::apply_weekly_rule_in_tx(
+        &mut tx,
+        seed.owner_id,
+        "claude",
+        "owner",
+        &LimitsConfig::default(),
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(has_weekly(
+        &queue_holds(&pool, seed.conversation_id).await,
+        "claude",
+        "owner"
+    ));
+    assert!(has_weekly(
+        &queue_holds(&pool, other).await,
+        "claude",
+        "owner"
+    ));
+    let episode_id: Uuid = sqlx::query_scalar(
+        "select id from quota_episodes
+          where owner_id=$1 and subscription='claude' and account='owner'
+            and kind='weekly_reserve' and state='active'",
+    )
+    .bind(seed.owner_id)
+    .fetch_one(&pool)
+    .await?;
+    let mut conn = pool.acquire().await?;
+    let spent_proof =
+        crunch::reserve_hold_proof_in_tx(&mut conn, seed.owner_id, seed.conversation_id)
+            .await?
+            .expect("spent proof");
+    let kept_proof = crunch::reserve_hold_proof_in_tx(&mut conn, seed.owner_id, other)
+        .await?
+        .expect("kept proof");
+    drop(conn);
+    assert_eq!(spent_proof.episode_id, episode_id);
+    assert_eq!(kept_proof.episode_id, episode_id);
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        crunch::spend_reserve_for_hold_in_tx(
+            &mut tx,
+            seed.owner_id,
+            seed.conversation_id,
+            &spent_proof,
+            now + TimeDelta::seconds(5),
+            Uuid::now_v7(),
+        )
+        .await?,
+        SpendOutcome::Continued
+    );
+    tx.commit().await?;
+    assert!(!has_weekly(
+        &queue_holds(&pool, seed.conversation_id).await,
+        "claude",
+        "owner"
+    ));
+
+    // 5% -> 4%: порог 960, выход 940, расход 955 остаётся в гистерезисе.
+    let mut tx = pool.begin().await?;
+    limit_settings::save_in_tx(
+        &mut tx,
+        seed.owner_id,
+        &LimitsConfig::default(),
+        Some(LimitSettings {
+            warn_remaining_pct: 20,
+            danger_remaining_pct: 5,
+            reserve_remaining_pct: 4,
+        }),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    let active: bool = sqlx::query_scalar(
+        "select weekly_reserve_active from provider_limits
+          where provider='claude' and account='owner'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(active, "hysteresis keeps reserve active");
+    assert!(has_weekly(
+        &queue_holds(&pool, seed.conversation_id).await,
+        "claude",
+        "owner"
+    ));
+    assert!(has_weekly(
+        &queue_holds(&pool, other).await,
+        "claude",
+        "owner"
+    ));
+    let active_grants: i64 = sqlx::query_scalar(
+        "select count(*) from quota_reserve_grants
+          where owner_id=$1 and conversation_id=$2 and revoked_at is null",
+    )
+    .bind(seed.owner_id)
+    .bind(seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(active_grants, 0);
+    let override_until: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select reserve_override_until from conversations where id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(override_until.is_none());
+    for (id, proof) in [(seed.conversation_id, &spent_proof), (other, &kept_proof)] {
+        let mut tx = pool.begin().await?;
+        assert!(
+            matches!(
+                crunch::spend_reserve_for_hold_in_tx(
+                    &mut tx,
+                    seed.owner_id,
+                    id,
+                    proof,
+                    now + TimeDelta::seconds(20),
+                    Uuid::now_v7(),
+                )
+                .await,
+                Err(CrunchError::InvalidState)
+            ),
+            "threshold change must stale the shown token for {id}"
+        );
+        tx.rollback().await?;
+    }
+    let episode_after: String = sqlx::query_scalar("select state from quota_episodes where id=$1")
+        .bind(episode_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(episode_after, "active", "shared episode UUID is unchanged");
+
+    // Выход из резерва и повторный вход с прежним сроком сброса.
+    let mut conn = pool.acquire().await?;
+    let reentry_proof = crunch::reserve_hold_proof_in_tx(&mut conn, seed.owner_id, other)
+        .await?
+        .expect("proof before exit");
+    drop(conn);
+    sqlx::query("update provider_limits set weekly_used_permille=100 where provider='claude' and account='owner'")
+        .execute(&pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    crunch::apply_weekly_rule_in_tx(
+        &mut tx,
+        seed.owner_id,
+        "claude",
+        "owner",
+        &LimitsConfig::default(),
+        now + TimeDelta::seconds(30),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(!has_weekly(
+        &queue_holds(&pool, other).await,
+        "claude",
+        "owner"
+    ));
+    sqlx::query(
+        "update provider_limits
+            set weekly_used_permille=955, weekly_reserve_active=true,
+                weekly_reserve_resets_at=$1, weekly_resets_at=$1,
+                weekly_observed_at=$2
+          where provider='claude' and account='owner'",
+    )
+    .bind(reset)
+    .bind(now + TimeDelta::seconds(31))
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    crunch::apply_weekly_rule_in_tx(
+        &mut tx,
+        seed.owner_id,
+        "claude",
+        "owner",
+        &LimitsConfig::default(),
+        now + TimeDelta::seconds(32),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(has_weekly(
+        &queue_holds(&pool, other).await,
+        "claude",
+        "owner"
+    ));
+    let mut tx = pool.begin().await?;
+    assert!(matches!(
+        crunch::spend_reserve_for_hold_in_tx(
+            &mut tx,
+            seed.owner_id,
+            other,
+            &reentry_proof,
+            now + TimeDelta::seconds(33),
+            Uuid::now_v7(),
+        )
+        .await,
+        Err(CrunchError::InvalidState)
+    ));
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// Заблокированное проверенное недельное задание, пропущенное сверкой, после
+/// A→outside→A не добавляет лишний ход.
+async fn locked_verified_wake_skipped_by_reconcile_is_stale_after_aba(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    let outside_model = "openai/gpt";
+    report(
+        &pool,
+        seed.owner_id,
+        seed.machine_id,
+        vec![
+            harness(
+                "pi",
+                "pi",
+                "owner",
+                &[codex_model, outside_model, "kimi-coding/k3"],
+            ),
+            harness("codex", "codex", "owner", &["gpt-6.1"]),
+        ],
+    )
+    .await;
+    sqlx::query(
+        "update machine_harnesses set settings_midsession=true,
+                settings_midsession_effort=true, models=$2
+          where machine_id=$1 and harness='pi'",
+    )
+    .bind(seed.machine_id)
+    .bind(serde_json::json!([
+        {"id": codex_model, "title": "Codex", "efforts": ["low", "high"]},
+        {"id": outside_model, "title": "API", "efforts": ["low", "high"]},
+        {"id": "kimi-coding/k3", "title": "Kimi", "efforts": ["low", "high"]}
+    ]))
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model=$2, effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .bind(codex_model)
+    .execute(&pool)
+    .await?;
+    let execution =
+        executions::start(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7()).await?;
+    for state in [
+        canterlot_hub::model::ExecutionState::Starting,
+        canterlot_hub::model::ExecutionState::Running,
+    ] {
+        executions::set_state(&pool, execution.execution_id, state, None, Uuid::now_v7()).await?;
+    }
+    let now = start();
+    let reset = now + TimeDelta::days(2);
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                                     weekly_observed_at,weekly_reserve_active,
+                                     weekly_reserve_resets_at,updated_at)
+         values('codex','owner',960,$1,$2,true,$1,clock_timestamp())
+         on conflict(provider,account) do update set
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,
+           updated_at=clock_timestamp()",
+    )
+    .bind(reset)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    crunch::apply_weekly_rule_in_tx(
+        &mut tx,
+        seed.owner_id,
+        "codex",
+        "owner",
+        &LimitsConfig::default(),
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(has_weekly(
+        &queue_holds(&pool, seed.conversation_id).await,
+        "codex",
+        "owner"
+    ));
+    sqlx::query(
+        "update conversations set resume_pending=true, resume_pending_until=$2 where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .bind(reset)
+    .execute(&pool)
+    .await?;
+    // Подтверждённый выход из резерва создаёт проверенное недельное пробуждение.
+    sqlx::query("update provider_limits set weekly_used_permille=100, weekly_low_count=2 where provider='codex' and account='owner'")
+        .execute(&pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    crunch::apply_weekly_rule_in_tx(
+        &mut tx,
+        seed.owner_id,
+        "codex",
+        "owner",
+        &LimitsConfig::default(),
+        now + TimeDelta::seconds(1),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    let job: (Uuid, Value) = sqlx::query_as(
+        "select id, payload from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'
+            and payload->>'hold_key' = 'weekly:codex'",
+    )
+    .bind(seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(job.1["verified"], true);
+    // Задание уже захвачено планировщиком: сверка не ждёт его строку и пропускает.
+    let mut blocker = pool.begin().await?;
+    let locked: Uuid = sqlx::query_scalar("select id from scheduled_jobs where id=$1 for update")
+        .bind(job.0)
+        .fetch_one(&mut *blocker)
+        .await?;
+    assert_eq!(locked, job.0);
+    conversations::change_settings(
+        &pool,
+        seed.owner_id,
+        seed.conversation_id,
+        "aba-outside",
+        SettingsPatch {
+            model: Some(outside_model.into()),
+            effort: None,
+            permission_mode: None,
+            instruction_profile: None,
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    conversations::change_settings(
+        &pool,
+        seed.owner_id,
+        seed.conversation_id,
+        "aba-back",
+        SettingsPatch {
+            model: Some(codex_model.into()),
+            effort: None,
+            permission_mode: None,
+            instruction_profile: None,
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    blocker.rollback().await?;
+    let resume_pending: bool =
+        sqlx::query_scalar("select resume_pending from conversations where id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        !resume_pending,
+        "effective model change clears resume intent"
+    );
+    let mut tx = pool.begin().await?;
+    let outcome = crunch::handle_wake_in_tx(
+        &mut tx,
+        &ClaimedJob {
+            id: job.0,
+            kind: JobKind::Wake,
+            owner_id: seed.owner_id,
+            conversation_id: Some(seed.conversation_id),
+            run_at: now + TimeDelta::seconds(2),
+            payload: job.1,
+            attempts: 0,
+        },
+        &LimitsConfig::default(),
+        now + TimeDelta::seconds(30),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(outcome, crunch::JobOutcome::Cancelled("stale_epoch"));
+    let wake_inputs: i64 = sqlx::query_scalar(
+        "select count(*) from inputs
+          where conversation_id=$1 and idempotency_key like 'wake:%'",
+    )
+    .bind(seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(wake_inputs, 0, "stale verified wake must not add a turn");
+    Ok(())
+}
+
+/// Устаревшее задание не снимает более новое удержание и не трогает вторую
+/// независимую причину ожидания (недельную квоту рядом с резервом).
+async fn stale_wake_keeps_other_reason_and_newer_hold(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    report(
+        &pool,
+        seed.owner_id,
+        seed.machine_id,
+        vec![harness(
+            "synthetic",
+            "claude",
+            "owner",
+            &["synthetic-small"],
+        )],
+    )
+    .await;
+    sqlx::query(
+        "update conversations
+            set harness='synthetic', model='synthetic-small', effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await?;
+    let execution =
+        executions::start(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7()).await?;
+    for state in [
+        canterlot_hub::model::ExecutionState::Starting,
+        canterlot_hub::model::ExecutionState::Running,
+    ] {
+        executions::set_state(&pool, execution.execution_id, state, None, Uuid::now_v7()).await?;
+    }
+    let now = start();
+    let week_reset = now + TimeDelta::days(2);
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                                     weekly_observed_at,weekly_reserve_active,
+                                     weekly_reserve_resets_at,updated_at)
+         values('claude','owner',960,$1,$2,true,$1,clock_timestamp())
+         on conflict(provider,account) do update set
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,
+           updated_at=clock_timestamp()",
+    )
+    .bind(week_reset)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    crunch::apply_weekly_rule_in_tx(
+        &mut tx,
+        seed.owner_id,
+        "claude",
+        "owner",
+        &LimitsConfig::default(),
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    let _input = submit(&pool, &seed).await;
+    let (command, _) = dispatch(&pool, seed.conversation_id).await;
+    outbox::claim_for_send(&pool, &command_row(&pool, command).await)
+        .await?
+        .expect("first claim");
+    let reset_1 = now + TimeDelta::hours(1);
+    let fact_1 = LimitReached {
+        execution_id: execution.execution_id.to_string(),
+        provider: "claude".into(),
+        window: LimitWindow::Weekly as i32,
+        resets_at_ms: reset_1.timestamp_millis() as u64,
+        input_command_id: command.to_string(),
+        account: "owner".into(),
+        model: String::new(),
+    };
+    let run = ExecutionRef {
+        execution_id: execution.execution_id,
+        conversation_id: seed.conversation_id,
+        machine_id: seed.machine_id,
+    };
+    let mut tx = pool.begin().await?;
+    limits::on_limit_reached_in_tx(
+        &mut tx,
+        seed.owner_id,
+        &run,
+        &fact_1,
+        &LimitsConfig::default(),
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    let holds = queue_holds(&pool, seed.conversation_id).await;
+    assert!(has_weekly(&holds, "claude", "owner"));
+    assert!(has_quota(&holds, "claude", "owner", "weekly"));
+    let old_job: (Uuid, Value) = sqlx::query_as(
+        "select id, payload from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'
+            and payload->>'hold_key' like 'quota:%'",
+    )
+    .bind(seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    // Старое задание уже взято планировщиком, а лимит тем же разговорам пришёл
+    // с более поздним сроком: появляется новое удержание и новое задание.
+    let mut blocker = pool.begin().await?;
+    let _: Uuid = sqlx::query_scalar("select id from scheduled_jobs where id=$1 for update")
+        .bind(old_job.0)
+        .fetch_one(&mut *blocker)
+        .await?;
+    let reset_2 = now + TimeDelta::hours(2);
+    let fact_2 = LimitReached {
+        resets_at_ms: reset_2.timestamp_millis() as u64,
+        ..fact_1.clone()
+    };
+    let mut tx = pool.begin().await?;
+    limits::on_limit_reached_in_tx(
+        &mut tx,
+        seed.owner_id,
+        &run,
+        &fact_2,
+        &LimitsConfig::default(),
+        now + TimeDelta::seconds(5),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    blocker.rollback().await?;
+    let newer_wake: Uuid = sqlx::query_scalar(
+        "select id from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'
+            and payload->>'hold_key' like 'quota:%' and id <> $2",
+    )
+    .bind(seed.conversation_id)
+    .bind(old_job.0)
+    .fetch_one(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    let outcome = crunch::handle_wake_in_tx(
+        &mut tx,
+        &ClaimedJob {
+            id: old_job.0,
+            kind: JobKind::Wake,
+            owner_id: seed.owner_id,
+            conversation_id: Some(seed.conversation_id),
+            run_at: now,
+            payload: old_job.1,
+            attempts: 0,
+        },
+        &LimitsConfig::default(),
+        now + TimeDelta::seconds(30),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(outcome, crunch::JobOutcome::Cancelled("stale_epoch"));
+    let holds = queue_holds(&pool, seed.conversation_id).await;
+    assert!(has_weekly(&holds, "claude", "owner"));
+    assert!(
+        holds.iter().any(|hold| matches!(
+            hold,
+            canterlot_hub::model::HoldReason::QuotaExhausted { wake_at, .. } if *wake_at == reset_2
+        )),
+        "newer quota hold survives stale cleanup: {holds:?}"
+    );
+    // Устаревшая отмена по новому эпизоду снимает только причину квоты, не резерв.
+    let mut tx = pool.begin().await?;
+    quota_store::ensure_active_episode_in_tx(
+        &mut tx,
+        seed.owner_id,
+        &QuotaPair::new("claude", "owner")?,
+        EpisodeKind::Quota,
+        Window::Weekly,
+        Some(reset_2 + TimeDelta::days(7)),
+        now + TimeDelta::seconds(31),
+    )
+    .await?;
+    tx.commit().await?;
+    let payload: Value = sqlx::query_scalar("select payload from scheduled_jobs where id=$1")
+        .bind(newer_wake)
+        .fetch_one(&pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    let outcome = crunch::handle_wake_in_tx(
+        &mut tx,
+        &ClaimedJob {
+            id: newer_wake,
+            kind: JobKind::Wake,
+            owner_id: seed.owner_id,
+            conversation_id: Some(seed.conversation_id),
+            run_at: now + TimeDelta::seconds(30),
+            payload,
+            attempts: 0,
+        },
+        &LimitsConfig::default(),
+        now + TimeDelta::seconds(60),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(outcome, crunch::JobOutcome::Cancelled("stale_episode"));
+    let holds = queue_holds(&pool, seed.conversation_id).await;
+    assert!(!has_quota(&holds, "claude", "owner", "weekly"));
+    assert!(
+        has_weekly(&holds, "claude", "owner"),
+        "independent reserve hold remains: {holds:?}"
+    );
+    Ok(())
+}
+
+/// Отчёт машины не трогает соседнюю машину с той же парой, чужие префиксы Pi и
+/// переживает исчезновение/возврат последнего удалённого источника.
+async fn machine_report_scopes_relabel_prefixes_and_remote_source(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let machine_1 = seed.machine_id;
+    let machine_2 = Uuid::now_v7();
+    sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'second')")
+        .bind(machine_2)
+        .bind(seed.owner_id)
+        .execute(&pool)
+        .await?;
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    let m1_harnesses = vec![
+        harness("pi", "pi", "work", &["kimi-coding/k3", codex_model]),
+        harness("codex", "codex", "owner", &["gpt-6.1"]),
+    ];
+    report(&pool, seed.owner_id, machine_1, m1_harnesses.clone()).await;
+    report(
+        &pool,
+        seed.owner_id,
+        machine_2,
+        vec![harness(
+            "pi",
+            "pi",
+            "work",
+            &["kimi-coding/k3", codex_model],
+        )],
+    )
+    .await;
+
+    // M2 на той же паре pi/work: старое удержание и пробуждение Pi Kimi.
+    let m2_conv = testkit::seed_conversation(&pool, seed.owner_id, machine_2).await;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model='kimi-coding/k3', effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(m2_conv)
+    .execute(&pool)
+    .await?;
+    let m2_execution = executions::start(&pool, seed.owner_id, m2_conv, Uuid::now_v7()).await?;
+    for state in [
+        canterlot_hub::model::ExecutionState::Starting,
+        canterlot_hub::model::ExecutionState::Running,
+    ] {
+        executions::set_state(
+            &pool,
+            m2_execution.execution_id,
+            state,
+            None,
+            Uuid::now_v7(),
+        )
+        .await?;
+    }
+    let now = start();
+    let reset = now + TimeDelta::hours(2);
+    let mut tx = pool.begin().await?;
+    limits::on_limit_reached_in_tx(
+        &mut tx,
+        seed.owner_id,
+        &ExecutionRef {
+            execution_id: m2_execution.execution_id,
+            conversation_id: m2_conv,
+            machine_id: machine_2,
+        },
+        &LimitReached {
+            execution_id: m2_execution.execution_id.to_string(),
+            provider: "pi".into(),
+            window: LimitWindow::FiveHour as i32,
+            resets_at_ms: reset.timestamp_millis() as u64,
+            input_command_id: String::new(),
+            account: "work".into(),
+            model: String::new(),
+        },
+        &LimitsConfig::default(),
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(has_quota(
+        &queue_holds(&pool, m2_conv).await,
+        "pi",
+        "work",
+        "five_hour"
+    ));
+    let m2_wake: (Uuid, String) = sqlx::query_as(
+        "select id, state from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and payload->>'provider'='pi'",
+    )
+    .bind(m2_conv)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(m2_wake.1, "pending");
+
+    // Переименование метки только M1 не трогает M2.
+    report(
+        &pool,
+        seed.owner_id,
+        machine_1,
+        vec![
+            harness("pi", "pi", "other", &["kimi-coding/k3", codex_model]),
+            harness("codex", "codex", "owner", &["gpt-6.1"]),
+        ],
+    )
+    .await;
+    assert!(has_quota(
+        &queue_holds(&pool, m2_conv).await,
+        "pi",
+        "work",
+        "five_hour"
+    ));
+    let m2_wake_state: String = sqlx::query_scalar("select state from scheduled_jobs where id=$1")
+        .bind(m2_wake.0)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(m2_wake_state, "pending");
+
+    // Несвязанный новый префикс Pi не поднимает поколение Codex-ожидания.
+    let m1_conv = testkit::seed_conversation(&pool, seed.owner_id, machine_1).await;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model=$2, effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(m1_conv)
+    .bind(codex_model)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                                     weekly_observed_at,weekly_reserve_active,
+                                     weekly_reserve_resets_at,updated_at)
+         values('codex','other',960,$1,$2,true,$1,clock_timestamp())
+         on conflict(provider,account) do update set
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,
+           updated_at=clock_timestamp()",
+    )
+    .bind(reset)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    crunch::apply_weekly_rule_in_tx(
+        &mut tx,
+        seed.owner_id,
+        "codex",
+        "other",
+        &LimitsConfig::default(),
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(has_weekly(
+        &queue_holds(&pool, m1_conv).await,
+        "codex",
+        "other"
+    ));
+    let codex_key = BindingKey::new(
+        seed.machine_id,
+        "pi",
+        ProviderGroup::Prefix("openai-codex".into()),
+    )?;
+    let generation_before: i64 = sqlx::query_scalar(
+        "select coalesce((select generation from quota_binding_generations
+          where owner_id=$1 and machine_id=$2 and harness=$3
+            and group_kind=$4 and provider_group=$5), 0)",
+    )
+    .bind(seed.owner_id)
+    .bind(codex_key.machine_id)
+    .bind(&codex_key.harness)
+    .bind(codex_key.group.kind())
+    .bind(codex_key.group.value())
+    .fetch_one(&pool)
+    .await?;
+    report(
+        &pool,
+        seed.owner_id,
+        machine_1,
+        vec![
+            harness(
+                "pi",
+                "pi",
+                "other",
+                &["kimi-coding/k3", codex_model, "openai/y"],
+            ),
+            harness("codex", "codex", "owner", &["gpt-6.1"]),
+        ],
+    )
+    .await;
+    let generation_after: i64 = sqlx::query_scalar(
+        "select coalesce((select generation from quota_binding_generations
+          where owner_id=$1 and machine_id=$2 and harness=$3
+            and group_kind=$4 and provider_group=$5), 0)",
+    )
+    .bind(seed.owner_id)
+    .bind(codex_key.machine_id)
+    .bind(&codex_key.harness)
+    .bind(codex_key.group.kind())
+    .bind(codex_key.group.value())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(generation_before, generation_after);
+    assert!(has_weekly(
+        &queue_holds(&pool, m1_conv).await,
+        "codex",
+        "other"
+    ));
+    assert!(has_quota(
+        &queue_holds(&pool, m2_conv).await,
+        "pi",
+        "work",
+        "five_hour"
+    ));
+
+    // Последний удалённый ручной источник codex/owner исчезает и возвращается:
+    // старое разрешение M2 не воскресает, удержаний-сирот нет.
+    let m2_manual = testkit::seed_conversation(&pool, seed.owner_id, machine_2).await;
+    sqlx::query(
+        "update conversations
+            set harness='pi', model=$2, effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(m2_manual)
+    .bind(codex_model)
+    .execute(&pool)
+    .await?;
+    let manual_key = BindingKey::new(
+        machine_2,
+        "pi",
+        ProviderGroup::Prefix("openai-codex".into()),
+    )?;
+    let manual_target = BindingTarget::Pair(QuotaPair::new("codex", "owner")?);
+    let mut tx = pool.begin().await?;
+    set_override_in_tx(&mut tx, seed.owner_id, &manual_key, &manual_target, 0).await?;
+    crunch::reconcile_binding_change_in_tx(
+        &mut tx,
+        seed.owner_id,
+        &manual_key,
+        now + TimeDelta::seconds(10),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                                     weekly_observed_at,weekly_reserve_active,
+                                     weekly_reserve_resets_at,updated_at)
+         values('codex','owner',960,$1,$2,true,$1,clock_timestamp())
+         on conflict(provider,account) do update set
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,
+           updated_at=clock_timestamp()",
+    )
+    .bind(reset)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    crunch::apply_weekly_rule_in_tx(
+        &mut tx,
+        seed.owner_id,
+        "codex",
+        "owner",
+        &LimitsConfig::default(),
+        now + TimeDelta::seconds(11),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(has_weekly(
+        &queue_holds(&pool, m2_manual).await,
+        "codex",
+        "owner"
+    ));
+    let mut conn = pool.acquire().await?;
+    let proof = crunch::reserve_hold_proof_in_tx(&mut conn, seed.owner_id, m2_manual)
+        .await?
+        .expect("manual target proof");
+    drop(conn);
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        crunch::spend_reserve_for_hold_in_tx(
+            &mut tx,
+            seed.owner_id,
+            m2_manual,
+            &proof,
+            now + TimeDelta::seconds(12),
+            Uuid::now_v7(),
+        )
+        .await?,
+        SpendOutcome::Continued
+    );
+    tx.commit().await?;
+    // Исчезновение codex/owner на M1: ручная цель M2 недоступна, grant отозван.
+    report(
+        &pool,
+        seed.owner_id,
+        machine_1,
+        vec![harness(
+            "pi",
+            "pi",
+            "other",
+            &["kimi-coding/k3", codex_model, "openai/y"],
+        )],
+    )
+    .await;
+    let active_grants: i64 = sqlx::query_scalar(
+        "select count(*) from quota_reserve_grants
+          where owner_id=$1 and conversation_id=$2 and revoked_at is null",
+    )
+    .bind(seed.owner_id)
+    .bind(m2_manual)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(active_grants, 0);
+    let override_until: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select reserve_override_until from conversations where id=$1")
+            .bind(m2_manual)
+            .fetch_one(&pool)
+            .await?;
+    assert!(override_until.is_none());
+    sqlx::query("update provider_limits set weekly_reserve_active=false where provider='codex' and account='owner'")
+        .execute(&pool)
+        .await?;
+    report(
+        &pool,
+        seed.owner_id,
+        machine_1,
+        vec![
+            harness(
+                "pi",
+                "pi",
+                "other",
+                &["kimi-coding/k3", codex_model, "openai/y"],
+            ),
+            harness("codex", "codex", "owner", &["gpt-6.1"]),
+        ],
+    )
+    .await;
+    assert!(!has_weekly(
+        &queue_holds(&pool, m2_manual).await,
+        "codex",
+        "owner"
+    ));
+    let active_grants: i64 = sqlx::query_scalar(
+        "select count(*) from quota_reserve_grants
+          where owner_id=$1 and conversation_id=$2 and revoked_at is null",
+    )
+    .bind(seed.owner_id)
+    .bind(m2_manual)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(active_grants, 0);
+    let mut tx = pool.begin().await?;
+    assert!(matches!(
+        crunch::spend_reserve_for_hold_in_tx(
+            &mut tx,
+            seed.owner_id,
+            m2_manual,
+            &proof,
+            now + TimeDelta::seconds(20),
+            Uuid::now_v7(),
+        )
+        .await,
+        Err(CrunchError::InvalidState)
+    ));
+    tx.rollback().await?;
+    let inputs: i64 = sqlx::query_scalar("select count(*) from inputs where conversation_id=$1")
+        .bind(m2_manual)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(inputs, 0, "source ABA must not add a turn");
+
+    // Совпадающий отчёт не возвращает изменённых очередей и не поднимает поколения.
+    let unchanged = vec![
+        harness(
+            "pi",
+            "pi",
+            "other",
+            &["kimi-coding/k3", codex_model, "openai/y"],
+        ),
+        harness("codex", "codex", "owner", &["gpt-6.1"]),
+    ];
+    let released = report(&pool, seed.owner_id, machine_1, unchanged).await;
+    assert!(
+        released.is_empty(),
+        "unchanged report changed queues: {released:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn quota_lifecycle_cases() {
     let pool = canterlot_hub::testkit::db().await;
@@ -1226,5 +2554,10 @@ async fn quota_lifecycle_cases() {
         weekly_reserve_pair_resolution_and_threshold_invalidation,
         assigned_wake_checks_episode_and_rollover_cancels_stale,
         launch_and_pending_invalid_fallback_use_resolved_pair,
+        bare_timestamp_never_authorizes_and_pending_proof_survives_promotion,
+        threshold_hysteresis_and_exit_reentry_rotate_proof,
+        locked_verified_wake_skipped_by_reconcile_is_stale_after_aba,
+        stale_wake_keeps_other_reason_and_newer_hold,
+        machine_report_scopes_relabel_prefixes_and_remote_source,
     );
 }
