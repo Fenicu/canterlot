@@ -9906,12 +9906,205 @@
       }
     },
     "/api/v1/conversations/{id}/spend-reserve": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Текущее удержание резерва и данные для подтверждения. Чтение без записи:\nстарый резерв без эпизода требует явной подготовки.",
+        "operationId": "get__api_v1_conversations__id__spend_reserve",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Текущее предложение потратить резерв",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReserveHoldView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Разговор не найден",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "conversations"
         ],
-        "summary": "Ручное продолжение одной сессии за счёт недельного резерва до сброса недели.",
+        "summary": "Ручное продолжение одной сессии за счёт недельного резерва до сброса недели.\nТело — показанное владельцу доказательство удержания; без него действие не\nпринимается и старый путь без защиты не остаётся.",
         "operationId": "post__api_v1_conversations__id__spend_reserve",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReserveHoldProof"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Решение о продолжении за счёт резерва",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpendOutcome"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Разговор не найден",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Доказательство устарело или конфликт ключа",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conversations/{id}/spend-reserve/prepare": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Явная не-расходная подготовка старого активного резерва без эпизода.",
+        "operationId": "post__api_v1_conversations__id__spend_reserve_prepare",
         "parameters": [
           {
             "name": "id",
@@ -9933,7 +10126,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Решение о продолжении за счёт резерва",
+            "description": "Эпизод резерва подготовлен без выдачи разрешения",
             "headers": {
               "X-Server-Time-Ms": {
                 "schema": {
@@ -9946,7 +10139,45 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SpendOutcome"
+                  "$ref": "#/components/schemas/ReserveHoldView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Разговор не найден",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Резерв уже не ждёт подтверждения",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -11847,6 +12078,254 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/LimitSettingsView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/limit-sources": {
+      "get": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "get__api_v1_limit_sources",
+        "responses": {
+          "200": {
+            "description": "Источники лимитов и ручные привязки владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LimitSourcesView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "put__api_v1_limit_sources",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LimitSourcesPutBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Привязка сохранена и ожидающие ходы пересчитаны",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LimitSourcesView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Ревизия или предпросмотр устарели",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Негодная привязка",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/limit-sources/preview": {
+      "post": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "post__api_v1_limit_sources_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LimitSourcesPreviewBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Предпросмотр привязки без изменений",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LimitSourcesPreviewView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Ревизия изменилась",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Негодная привязка",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -22649,6 +23128,8 @@
           "message_snippet_invalid",
           "spawn_whitelist_invalid",
           "limit_settings_invalid",
+          "limit_sources_invalid",
+          "limit_sources_conflict",
           "provider_billing_invalid",
           "routing_policy_invalid",
           "routing_policy_conflict",
@@ -25707,6 +26188,58 @@
           }
         }
       },
+      "LimitBindingAvailabilityView": {
+        "type": "string",
+        "enum": [
+          "available",
+          "orphaned_key",
+          "orphaned_target",
+          "invalid_native_target"
+        ]
+      },
+      "LimitConflictCode": {
+        "type": "string",
+        "enum": [
+          "foreign_owner",
+          "unknown_target_machine",
+          "conflicting_local_labels",
+          "local_source_label_mismatch",
+          "manual_target_unavailable",
+          "invalid_native_override",
+          "invalid_stored_rule"
+        ]
+      },
+      "LimitConflictView": {
+        "type": "object",
+        "required": [
+          "code",
+          "text"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "code": {
+            "$ref": "#/components/schemas/LimitConflictCode"
+          },
+          "target": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LimitSourceTargetView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
       "LimitDaysNote": {
         "type": "object",
         "description": "Пометка, которая появляется за `days` дней до события.",
@@ -25842,6 +26375,275 @@
         },
         "additionalProperties": false
       },
+      "LimitEvidenceView": {
+        "type": "string",
+        "enum": [
+          "confirmed",
+          "pending_listed",
+          "pending_unlisted",
+          "legacy"
+        ]
+      },
+      "LimitImpactEffect": {
+        "type": "string",
+        "enum": [
+          "holds_removed",
+          "hold_added",
+          "conflict",
+          "target_changed",
+          "authorization_reset",
+          "unchanged"
+        ]
+      },
+      "LimitLegacyCode": {
+        "type": "string",
+        "enum": [
+          "unknown_harness",
+          "missing_model",
+          "legacy_model_id",
+          "unconfirmed_model"
+        ]
+      },
+      "LimitLegacyModelView": {
+        "type": "object",
+        "required": [
+          "machine_id",
+          "machine_name",
+          "harness",
+          "model",
+          "resolution"
+        ],
+        "properties": {
+          "harness": {
+            "type": "string"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "resolution": {
+            "$ref": "#/components/schemas/LimitResolutionView"
+          }
+        }
+      },
+      "LimitLegacyView": {
+        "type": "object",
+        "required": [
+          "code",
+          "text"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/LimitLegacyCode"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "LimitMachineView": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "LimitOriginView": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "auto"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "revision",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "manual"
+                ]
+              },
+              "revision": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          }
+        ]
+      },
+      "LimitPhysicalView": {
+        "type": "object",
+        "required": [
+          "provider",
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "Проверенная метка учётной записи; негодная читается как `owner`."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Провайдер, от имени которого харнесс сообщает показания."
+          }
+        }
+      },
+      "LimitReadingView": {
+        "type": "string",
+        "enum": [
+          "observed",
+          "missing"
+        ]
+      },
+      "LimitResolutionView": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "subscription",
+              "subscription_label",
+              "account",
+              "origin",
+              "readings",
+              "evidence",
+              "summary",
+              "kind"
+            ],
+            "properties": {
+              "account": {
+                "type": "string"
+              },
+              "evidence": {
+                "$ref": "#/components/schemas/LimitEvidenceView"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "subscription"
+                ]
+              },
+              "origin": {
+                "$ref": "#/components/schemas/LimitOriginView"
+              },
+              "readings": {
+                "$ref": "#/components/schemas/LimitReadingView"
+              },
+              "subscription": {
+                "type": "string"
+              },
+              "subscription_label": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "origin",
+              "evidence",
+              "summary",
+              "kind"
+            ],
+            "properties": {
+              "evidence": {
+                "$ref": "#/components/schemas/LimitEvidenceView"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "outside"
+                ]
+              },
+              "origin": {
+                "$ref": "#/components/schemas/LimitOriginView"
+              },
+              "summary": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "reason",
+              "evidence",
+              "summary",
+              "kind"
+            ],
+            "properties": {
+              "evidence": {
+                "$ref": "#/components/schemas/LimitEvidenceView"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "conflict"
+                ]
+              },
+              "reason": {
+                "$ref": "#/components/schemas/LimitConflictView"
+              },
+              "summary": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "reason",
+              "summary",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "legacy"
+                ]
+              },
+              "reason": {
+                "$ref": "#/components/schemas/LimitLegacyView"
+              },
+              "summary": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
       "LimitSettings": {
         "type": "object",
         "required": [
@@ -25910,6 +26712,499 @@
           }
         }
       },
+      "LimitSourceAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "auto"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "subscription",
+              "account",
+              "kind"
+            ],
+            "properties": {
+              "account": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "pair"
+                ]
+              },
+              "subscription": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "outside"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "LimitSourceConsumerView": {
+        "type": "object",
+        "required": [
+          "machine_id",
+          "machine_name",
+          "harness",
+          "group",
+          "physical",
+          "models",
+          "options",
+          "allows_outside"
+        ],
+        "properties": {
+          "allows_outside": {
+            "type": "boolean"
+          },
+          "group": {
+            "$ref": "#/components/schemas/ProviderGroupView"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LimitSourceModelView"
+            }
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LimitSourceTargetView"
+            }
+          },
+          "physical": {
+            "$ref": "#/components/schemas/LimitPhysicalView"
+          },
+          "rule_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "LimitSourceKeyView": {
+        "type": "object",
+        "required": [
+          "machine_id",
+          "harness",
+          "group"
+        ],
+        "properties": {
+          "group": {
+            "$ref": "#/components/schemas/ProviderGroupView"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false
+      },
+      "LimitSourceModelView": {
+        "type": "object",
+        "required": [
+          "model",
+          "resolution"
+        ],
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "resolution": {
+            "$ref": "#/components/schemas/LimitResolutionView"
+          }
+        }
+      },
+      "LimitSourcePairView": {
+        "type": "object",
+        "required": [
+          "subscription",
+          "subscription_label",
+          "short_label",
+          "account",
+          "machines",
+          "readings",
+          "summary"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "machines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LimitMachineView"
+            }
+          },
+          "readings": {
+            "$ref": "#/components/schemas/LimitReadingView"
+          },
+          "short_label": {
+            "type": "string"
+          },
+          "subscription": {
+            "type": "string"
+          },
+          "subscription_label": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      },
+      "LimitSourceRuleBriefView": {
+        "type": "object",
+        "required": [
+          "target",
+          "saved"
+        ],
+        "properties": {
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "saved": {
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/components/schemas/LimitSourceTargetView"
+          }
+        }
+      },
+      "LimitSourceRuleView": {
+        "type": "object",
+        "required": [
+          "machine_id",
+          "harness",
+          "group",
+          "target",
+          "revision",
+          "availability",
+          "orphaned",
+          "reset_allowed",
+          "summary"
+        ],
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/LimitBindingAvailabilityView"
+          },
+          "group": {
+            "$ref": "#/components/schemas/ProviderGroupView"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "orphaned": {
+            "type": "boolean"
+          },
+          "reset_allowed": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/LimitSourceTargetView"
+          }
+        }
+      },
+      "LimitSourceTargetView": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "subscription",
+              "subscription_label",
+              "short_label",
+              "account",
+              "kind"
+            ],
+            "properties": {
+              "account": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "pair"
+                ]
+              },
+              "short_label": {
+                "type": "string"
+              },
+              "subscription": {
+                "type": "string"
+              },
+              "subscription_label": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "outside"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "LimitSourcesKeyStateView": {
+        "type": "object",
+        "required": [
+          "models",
+          "summary"
+        ],
+        "properties": {
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LimitSourceModelView"
+            }
+          },
+          "rule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LimitSourceRuleBriefView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      },
+      "LimitSourcesPreviewBody": {
+        "type": "object",
+        "required": [
+          "revision",
+          "key",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/LimitSourceAction"
+          },
+          "key": {
+            "$ref": "#/components/schemas/LimitSourceKeyView"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "LimitSourcesPreviewView": {
+        "type": "object",
+        "required": [
+          "preview_id",
+          "revision",
+          "machine_id",
+          "harness",
+          "group",
+          "action",
+          "changed",
+          "current",
+          "proposed",
+          "reason",
+          "notice",
+          "impacts"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/LimitSourceAction"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "current": {
+            "$ref": "#/components/schemas/LimitSourcesKeyStateView"
+          },
+          "group": {
+            "$ref": "#/components/schemas/ProviderGroupView"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "impacts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LimitWaitingImpactView"
+            }
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notice": {
+            "type": "string"
+          },
+          "preview_id": {
+            "type": "string"
+          },
+          "proposed": {
+            "$ref": "#/components/schemas/LimitSourcesKeyStateView"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "LimitSourcesPutBody": {
+        "type": "object",
+        "required": [
+          "revision",
+          "preview_id",
+          "key",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/LimitSourceAction"
+          },
+          "key": {
+            "$ref": "#/components/schemas/LimitSourceKeyView"
+          },
+          "preview_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "LimitSourcesView": {
+        "type": "object",
+        "required": [
+          "revision",
+          "machines",
+          "sources",
+          "consumers",
+          "legacy",
+          "rules",
+          "notice"
+        ],
+        "properties": {
+          "consumers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LimitSourceConsumerView"
+            }
+          },
+          "legacy": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LimitLegacyModelView"
+            }
+          },
+          "machines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LimitMachineView"
+            }
+          },
+          "notice": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LimitSourceRuleView"
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LimitSourcePairView"
+            }
+          }
+        }
+      },
       "LimitThresholdsView": {
         "type": "object",
         "required": [
@@ -25972,6 +27267,74 @@
           }
         },
         "additionalProperties": false
+      },
+      "LimitWaitingImpactView": {
+        "type": "object",
+        "required": [
+          "conversation_id",
+          "title",
+          "queued_inputs",
+          "current",
+          "proposed",
+          "effect",
+          "reserve_revoked",
+          "wakes_cancelled",
+          "reason"
+        ],
+        "properties": {
+          "conversation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "current": {
+            "$ref": "#/components/schemas/LimitWaitingStateView"
+          },
+          "effect": {
+            "$ref": "#/components/schemas/LimitImpactEffect"
+          },
+          "proposed": {
+            "$ref": "#/components/schemas/LimitWaitingStateView"
+          },
+          "queued_inputs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "reserve_revoked": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "wakes_cancelled": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "LimitWaitingStateView": {
+        "type": "object",
+        "required": [
+          "target",
+          "waiting",
+          "other_waiting"
+        ],
+        "properties": {
+          "other_waiting": {
+            "type": "boolean"
+          },
+          "target": {
+            "type": "string"
+          },
+          "waiting": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
       },
       "LimitWindowKind": {
         "type": "string",
@@ -30143,6 +31506,42 @@
           }
         }
       },
+      "ProviderGroupView": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "native"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "prefix",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "prefix"
+                ]
+              },
+              "prefix": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
       "ProviderIncident": {
         "type": "object",
         "description": "Незакрытый инцидент страницы статуса.",
@@ -31056,6 +32455,165 @@
           },
           "provider": {
             "type": "string"
+          }
+        }
+      },
+      "ReserveHoldDetails": {
+        "type": "object",
+        "description": "Данные для показа владельцу перед подтверждением резерва: что именно тратится\nи какой остаток и срок сброса известны сейчас.",
+        "required": [
+          "subscription",
+          "subscription_label",
+          "account",
+          "effective_model",
+          "pending",
+          "reserve_remaining_pct",
+          "reserve_used_pct"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "effective_model": {
+            "type": "string"
+          },
+          "pending": {
+            "type": "boolean"
+          },
+          "reserve_remaining_pct": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "reserve_used_pct": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "subscription": {
+            "type": "string"
+          },
+          "subscription_label": {
+            "type": "string"
+          },
+          "weekly_observed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "weekly_remaining_pct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "weekly_resets_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "weekly_used_permille": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "ReserveHoldProof": {
+        "type": "object",
+        "description": "Идентичность показанного владельцу удержания резерва для действия фазы C:\nобщий эпизод окна дополнен поколениями разговора и конкретной причины ожидания.",
+        "required": [
+          "conversation_id",
+          "subscription",
+          "account",
+          "episode_id",
+          "conversation_generation",
+          "hold_generation",
+          "effective_model",
+          "pending"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "conversation_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "conversation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "effective_model": {
+            "type": "string"
+          },
+          "episode_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "hold_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "pending": {
+            "type": "boolean",
+            "description": "Информационно для карточки; подтверждение той же модели не меняет доказательство."
+          },
+          "subscription": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReserveHoldState": {
+        "type": "string",
+        "description": "Состояние действия резерва для разговора.",
+        "enum": [
+          "ready",
+          "prepare_required",
+          "not_held"
+        ]
+      },
+      "ReserveHoldView": {
+        "type": "object",
+        "description": "Ответ чтения и явной подготовки резерва; GET не пишет и не заводит эпизод.",
+        "required": [
+          "conversation_id",
+          "state"
+        ],
+        "properties": {
+          "conversation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "details": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReserveHoldDetails"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proof": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReserveHoldProof"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReserveHoldState"
           }
         }
       },
