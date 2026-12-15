@@ -359,6 +359,20 @@ pub(crate) async fn reserve_active_reset_in_tx(
 /// очередью запрещено (правило держит её раньше очередей), поэтому вызывающий
 /// получает временный отказ и повторяет транзакцию целиком.
 pub(crate) const MODEL_PAIR_BUSY: &str = "model fallback pair is busy";
+/// Маркер несогласованного снимка владельца после ограниченного числа повторов.
+pub(crate) const MODEL_SNAPSHOT_BUSY: &str = "model fallback snapshot is busy";
+
+/// Выбрать первый согласованный снимок из ограниченной серии чтений; пустая серия
+/// означает, что страж менялся на каждом чтении и транзакцию нужно повторить.
+fn finish_snapshot_rereads<T>(
+    reads: impl IntoIterator<Item = Option<T>>,
+) -> Result<T, sqlx::Error> {
+    reads
+        .into_iter()
+        .flatten()
+        .next()
+        .ok_or_else(|| sqlx::Error::Protocol(MODEL_SNAPSHOT_BUSY.to_owned()))
+}
 
 /// Немедленный замок пары для смены/отката модели под уже взятой очередью:
 /// существующая строка берётся `for share nowait`, отсутствующая не создаётся, но
@@ -2325,11 +2339,18 @@ pub(crate) async fn reconcile_exemption_in_tx(
     let Some((owner_id, machine_id)) = owner else {
         return Ok(false);
     };
-    let snapshot =
-        match crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await? {
-            Some(snapshot) => snapshot,
-            None => return Ok(false),
-        };
+    // `None` от guarded-чтения значит «страж изменился, перечитай», а не «пусто»:
+    // без устойчивого снимка откат модели нельзя коммитить без сверки и замка пары.
+    let mut reads = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let read = crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await?;
+        let stable = read.is_some();
+        reads.push(read);
+        if stable {
+            break;
+        }
+    }
+    let snapshot = finish_snapshot_rereads(reads)?;
     let Some(delivery) = crate::limits_exemption::resolve_next_for_snapshot_in_tx(
         &mut *conn,
         &snapshot,
@@ -5710,4 +5731,22 @@ pub(crate) async fn expire_pending(pool: &PgPool, now: DateTime<Utc>) -> Result<
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_snapshot_reread_takes_first_value_or_reports_busy() {
+        assert_eq!(
+            finish_snapshot_rereads(vec![None, Some(7), Some(9)]).unwrap(),
+            7
+        );
+        let error = finish_snapshot_rereads(vec![None::<i32>; 4]).unwrap_err();
+        assert!(matches!(
+            error,
+            sqlx::Error::Protocol(ref message) if message.as_str() == MODEL_SNAPSHOT_BUSY
+        ));
+    }
 }
