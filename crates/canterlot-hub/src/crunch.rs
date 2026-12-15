@@ -464,6 +464,28 @@ pub(crate) async fn decide_claim_in_tx(
         context.pending,
     );
     let holds = &context.queue.hold_reasons.0;
+    // Замороженная выдача обязана совпадать с текущей эффективной доставкой под
+    // очередью: иначе новое разрешение другой модели допустило бы старый payload.
+    // Отказ без удержания возвращает тот же ввод на новую попытку с актуальными
+    // настройками, не теряя действующее разрешение.
+    let current = crate::limits_exemption::resolve_next_for_snapshot_in_tx(
+        &mut *conn,
+        context.snapshot,
+        context.conversation_id,
+    )
+    .await?;
+    let Some(current) = current else {
+        return Ok(ClaimQuotaDecision::Blocked {
+            reason: "delivery_changed",
+            hold: None,
+        });
+    };
+    if delivery_signature(&delivery) != delivery_signature(&current) {
+        return Ok(ClaimQuotaDecision::Blocked {
+            reason: "delivery_changed",
+            hold: None,
+        });
+    }
     // Ожидающая смена выбранной модели больше не подтверждена каталогом: это не
     // старый неизвестный id, а негодная заявка. Возвращаем ввод на перепроверку,
     // чтобы следующая попытка проверила фактический фолбэк, а не шла мимо квоты.
