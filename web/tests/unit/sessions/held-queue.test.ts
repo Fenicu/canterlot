@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { heldQueueAction, heldQueueLine } from '#lib/screens/sessions/heldQueue.js';
 
-const BILLING = 'подписка провайдера не оплачена или приостановлена: продлите её';
+const BILLING = 'оплата или баланс провайдера: проверьте баланс API или подписку';
 
 describe('heldQueueLine', () => {
 	const queue = (queued: number, reasons: string[]) => ({
@@ -35,6 +35,15 @@ describe('heldQueueLine', () => {
 		expect(heldQueueLine(queue(1, ['fatal_error']))).toBe(
 			'Ждёт 1 сообщение · ошибка агента',
 		);
+	});
+
+	it('provider_billing не утверждает, что виновата только подписка', () => {
+		const line = heldQueueLine(queue(1, ['fatal_error']), 'provider_billing');
+		expect(line).toContain('оплата или баланс провайдера');
+		expect(line).toContain('баланс API');
+		expect(line).toContain('подписку');
+		expect(line).not.toContain('не оплачена');
+		expect(line).not.toContain('продлите');
 	});
 
 	it('повтор отказа важнее общего fatal_error рядом', () => {

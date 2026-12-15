@@ -125,6 +125,138 @@ describe('timeline/apiError opencode', () => {
   });
 });
 
+describe('timeline/apiError depleted API balance', () => {
+  const CANONICAL =
+    'credit_balance_exhausted: You have no credits remaining. Add credits to your OpenAI account at https://platform.openai.com/settings/organization/billing/ or choose another model.';
+  const block = (message: string, kind = 'provider.quota') =>
+    `Ошибка OpenCode (${kind}): ${message}`;
+
+  it('the canonical provider.quota refusal with the official billing URL proves OpenAI', () => {
+    const text = block(CANONICAL);
+    expect(providerApiError(text, 'opencode')).toMatchObject({
+      provider: 'opencode',
+      kind: 'openai_balance',
+      status: null,
+      href: null,
+      text
+    });
+    expect(
+      providerApiError(block(`${CANONICAL} HTTP 429`), 'opencode'),
+      'an explicit status does not turn the refusal into a rate limit'
+    ).toMatchObject({ provider: 'opencode', kind: 'openai_balance', status: 429 });
+    expect(
+      providerApiError(text, null),
+      'the OpenCode header proves the harness even without a hint'
+    ).toMatchObject({ provider: 'opencode', kind: 'openai_balance' });
+  });
+
+  it('a standard official billing URL is accepted with its overview path or query', () => {
+    for (const url of [
+      'https://platform.openai.com/settings/organization/billing',
+      'https://platform.openai.com/settings/organization/billing/overview?tab=plan'
+    ]) {
+      const message = `credit_balance_exhausted: You have no credits remaining. See ${url}.`;
+      expect(providerApiError(block(message), 'opencode'), url).toMatchObject({
+        kind: 'openai_balance'
+      });
+    }
+  });
+
+  it('without provider evidence the card stays a neutral depleted balance', () => {
+    const text = block('credit_balance_exhausted: You have no credits remaining.');
+    expect(providerApiError(text, 'opencode')).toMatchObject({
+      provider: 'opencode',
+      kind: 'balance_depleted',
+      status: null,
+      href: null,
+      text
+    });
+  });
+
+  it('the structured-only error block marker renders the same neutral card and keeps detail', () => {
+    const text =
+      'Ошибка OpenCode (provider.quota): credit_balance_exhausted: You have no credits remaining. Upstream request failed';
+    expect(providerApiError(text, 'opencode')).toMatchObject({
+      provider: 'opencode',
+      kind: 'balance_depleted',
+      status: null,
+      href: null,
+      text
+    });
+    expect(providerApiError(block('credit_balance_exhausted: You have no credits remaining.\nMore advice'), 'opencode')).toMatchObject({
+      kind: 'balance_depleted'
+    });
+    expect(providerApiError(block('\ncredit_balance_exhausted: You have no credits remaining.'), 'opencode')).toMatchObject({
+      kind: 'balance_depleted'
+    });
+  });
+
+  it('a period glued to the next word is not the canonical refusal', () => {
+    for (const suffix of ['.evil', '.more']) {
+      const message = `credit_balance_exhausted: You have no credits remaining${suffix}`;
+      expect(providerApiError(block(message), 'opencode'), message).toMatchObject({
+        kind: 'rate_limit'
+      });
+    }
+  });
+
+  it('lookalike hosts, non-standard paths, insecure or other provider links never prove OpenAI', () => {
+    for (const url of [
+      'https://platform.openai.com.evil.example/settings/organization/billing/',
+      'https://evil.example/platform.openai.com/settings/organization/billing/',
+      'https://platform.openai.com@evil.example/settings/organization/billing/',
+      'http://platform.openai.com/settings/organization/billing/',
+      'https://platform.openai.com:8443/settings/organization/billing/',
+      'https://chatgpt.com/settings/organization/billing/',
+      'https://platform.openai.com/account',
+      'https://platform.openai.com/settings/organization/billing.evil/',
+      'https://opencode.ai/go?url=https://platform.openai.com/settings/organization/billing/'
+    ]) {
+      const message = `credit_balance_exhausted: You have no credits remaining. Pay at ${url} and choose a model.`;
+      const parsed = providerApiError(block(message), 'opencode');
+      expect(parsed, url).toMatchObject({
+        provider: 'opencode',
+        kind: 'balance_depleted',
+        href: null
+      });
+    }
+  });
+
+  it('the canonical phrase must be the whole provider prefix, not a quote or later mention', () => {
+    for (const message of [
+      'Provider advised: "credit_balance_exhausted: You have no credits remaining."',
+      '{"error":{"code":"credit_balance_exhausted","message":"You have no credits remaining."}}',
+      'credit_balance_exhausted: You have no credits remaining',
+      'credit_balance_exhausted: You have no credits remaining. More text',
+      'You have no credits remaining.'
+    ]) {
+      const parsed = providerApiError(block(message), 'opencode');
+      const expected = message.startsWith('credit_balance_exhausted: You have no credits remaining.')
+        ? 'balance_depleted'
+        : 'rate_limit';
+      expect(parsed, message).toMatchObject({ kind: expected });
+    }
+  });
+
+  it('only provider.quota carries the canonical refusal', () => {
+    for (const kind of ['provider.rate-limit', 'provider.go-limit', 'provider.free-limit']) {
+      expect(providerApiError(block(CANONICAL, kind), 'opencode'), kind).toMatchObject({
+        kind: 'rate_limit'
+      });
+    }
+  });
+
+  it('ordinary text, tool output and untyped notices are not provider refusals', () => {
+    for (const text of [
+      'credit_balance_exhausted: You have no credits remaining. https://platform.openai.com/settings/organization/billing/',
+      `Assistant: ${CANONICAL}`,
+      '{"code":"credit_balance_exhausted"}',
+      'Ошибка OpenCode (unknown): credit_balance_exhausted: You have no credits remaining.'
+    ])
+      expect(providerApiError(text, 'opencode'), text).toBeNull();
+  });
+});
+
 describe('timeline/apiError region', () => {
   it('a region refusal is its own kind for any provider', () => {
     for (const text of [

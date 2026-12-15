@@ -154,7 +154,7 @@ describe("format/labels", () => {
   it("provider account refusals have their own russian reasons", () => {
     for (const [reason, contains] of [
       ["provider_account_disabled", "апелляция"],
-      ["provider_billing", "продлите"],
+      ["provider_billing", "баланс API"],
     ] as const) {
       expect(failureLabel(reason)).not.toMatch(RAW);
       expect(failureLabel(reason)).not.toBe(failureLabel("something_new"));
@@ -163,6 +163,16 @@ describe("format/labels", () => {
         executionOutcomeLabel("something_new"),
       );
     }
+  });
+
+  it("provider billing stays truthful for both subscription and API balance refusals", () => {
+    const label = failureLabel("provider_billing");
+    expect(label).toContain("оплата");
+    expect(label).toContain("баланс API");
+    expect(label).toContain("подписку");
+    expect(label).not.toContain("не оплачена");
+    expect(label).not.toContain("продлите");
+    expect(executionOutcomeLabel("provider_billing")).toContain("Оплата или баланс");
   });
 
   it("unknown_values_get_a_neutral_russian_fallback_never_the_raw_string", () => {

@@ -56,8 +56,14 @@ describe('rowLine', () => {
       queue: { queued: 1, pause_reasons: [{ reason: 'limit_reached' }, { reason: 'fatal_error' }], hold_reasons: [] }
     });
     expect(rowLine(billing, NOW)).toMatchObject({
-      text: 'Ждёт 1 сообщение · подписка провайдера не оплачена или приостановлена: продлите её',
+      text: 'Ждёт 1 сообщение · оплата или баланс провайдера: проверьте баланс API или подписку',
       tone: 'warning',
+      preview: false
+    });
+    const failed = row({ activity: { state: 'failed', evidence: { reason: 'provider_billing' } } });
+    expect(rowLine(failed, NOW)).toMatchObject({
+      text: 'Сбой: оплата или баланс провайдера: проверьте баланс API или подписку',
+      tone: 'danger',
       preview: false
     });
   });

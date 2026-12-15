@@ -4,8 +4,10 @@ export type ProviderId = 'claude' | 'codex' | 'opencode';
 /**
  * `account` — вход или проверка аккаунта, `region` — модель недоступна в регионе аккаунта,
  * `account_disabled` — провайдер отключил организацию или аккаунт, `billing` — подписка или
- * оплата приостановлены, `rate_limit` — 429 и упор в квоту, `overloaded` — 529 и явная
- * перегрузка, `server` — прочие 5xx, `api_other` — остальное.
+ * оплата приостановлены, `openai_balance` — закончился баланс OpenAI API,
+ * `balance_depleted` — закончился баланс API без доказанного провайдера,
+ * `rate_limit` — 429 и упор в квоту, `overloaded` — 529 и явная перегрузка,
+ * `server` — прочие 5xx, `api_other` — остальное.
  */
 export type ApiErrorKind =
   | 'account'
@@ -13,6 +15,8 @@ export type ApiErrorKind =
   | 'account_disabled'
   | 'billing'
   | 'openrouter_credits'
+  | 'openai_balance'
+  | 'balance_depleted'
   | 'rate_limit'
   | 'overloaded'
   | 'server'
@@ -37,6 +41,9 @@ type Found = { provider: ProviderId | null; kind: ApiErrorKind; status: number |
 
 /** Домены, ссылки с которых можно открыть владельцу: только сам провайдер. */
 const PROVIDER_DOMAINS = ['anthropic.com', 'claude.ai', 'claude.com', 'openai.com', 'chatgpt.com'];
+
+/** Единственная безопасная ссылка действия для доказанного баланса OpenAI API. */
+export const OPENAI_BILLING_URL = 'https://platform.openai.com/settings/organization/billing/';
 
 const PROVIDER_NAMES: [RegExp, ProviderId][] = [
   [/opencode/, 'opencode'],
@@ -137,6 +144,41 @@ function linkIn(text: string): string | null {
     return href;
   }
   return null;
+}
+
+/** Канонический отказ OpenCode о пустом балансе API, включая старые блоки истории. */
+const OPENCODE_BALANCE_TEXT =
+  /^Ошибка OpenCode \(provider\.quota\):\s*credit_balance_exhausted: You have no credits remaining\.(?:\s|$)/u;
+
+/** Доказательство OpenAI — только стандартный HTTPS-адрес биллинга на его домене. */
+function provesOpenAiBilling(text: string): boolean {
+  for (const match of text.matchAll(URL_TEXT)) {
+    const href = match[0].replace(URL_TAIL, '');
+    let url: URL;
+    try {
+      url = new URL(href);
+    } catch {
+      continue;
+    }
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) continue;
+    if (url.hostname.toLowerCase() !== 'platform.openai.com') continue;
+    const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/u, '') : url.pathname;
+    if (
+      path === '/settings/organization/billing' ||
+      path.startsWith('/settings/organization/billing/')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function opencodeBalanceKind(
+  text: string,
+  provider: ProviderId | null
+): 'openai_balance' | 'balance_depleted' | null {
+  if (provider !== 'opencode' || !OPENCODE_BALANCE_TEXT.test(text)) return null;
+  return provesOpenAiBilling(text) ? 'openai_balance' : 'balance_depleted';
 }
 
 function claudeError(text: string, provider: ProviderId | null): Found | null {
@@ -407,6 +449,11 @@ export function providerApiError(text: string, provider: ProviderId | null = nul
     return { provider: null, kind: 'openrouter_credits', status: 402, href: null, text, limits };
   }
   const owner = provider ?? providerFromText(trimmed);
+  const balance = opencodeBalanceKind(trimmed, owner);
+  if (balance) {
+    // Ссылку действия даёт только продукт, а тело отказа не становится целью ссылки.
+    return { provider: owner, kind: balance, status: statusOf(trimmed), href: null, text };
+  }
   let found: Found | null;
   // Регион важнее типа отказа: `provider.auth` у OpenCode и 403 у остальных значат не про вход.
   if (isRegionText(trimmed)) {

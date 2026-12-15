@@ -466,6 +466,108 @@ describe('timeline/system api error', () => {
     ).toMatchObject({ title: 'OpenCode: нужен повторный вход' });
   });
 
+  it('a depleted OpenAI API balance uses the fixed official billing action', () => {
+    const text =
+      'Ошибка OpenCode (provider.quota): credit_balance_exhausted: You have no credits remaining. ' +
+      'Add credits at https://platform.openai.com/settings/organization/billing/ or choose another model.';
+    const view = apiErrorView(
+      { kind: 'error', text },
+      { id: 'opencode', provider: 'opencode' }
+    );
+    expect(view).toMatchObject({
+      kind: 'api_error',
+      icon: 'warning',
+      title: 'OpenAI API: закончились средства',
+      tone: 'danger',
+      reason:
+        'Пополните баланс OpenAI API или выберите другую модель. Затем отправьте сообщение снова.',
+      action: {
+        kind: 'link',
+        label: 'Открыть баланс OpenAI',
+        href: 'https://platform.openai.com/settings/organization/billing/',
+        external: true
+      },
+      foldLabel: 'Подробнее',
+      plain: true,
+      text
+    });
+    expect(view?.reason).not.toContain('OpenCode');
+    expect(view?.reason).not.toContain('ожидайте');
+  });
+
+  it('a depleted balance without trustworthy provider evidence is neutral and has no link', () => {
+    for (const url of [
+      '',
+      ' Details: https://platform.openai.com.evil.example/settings/organization/billing/',
+      ' Details: https://chatgpt.com/settings/organization/billing/',
+      ' Details: http://platform.openai.com/settings/organization/billing/'
+    ]) {
+      const text = `Ошибка OpenCode (provider.quota): credit_balance_exhausted: You have no credits remaining.${url}`;
+      const view = apiErrorView(
+        { kind: 'error', text },
+        { id: 'opencode', provider: 'opencode' }
+      );
+      expect(view, url).toMatchObject({
+        kind: 'api_error',
+        title: 'Закончились средства API',
+        tone: 'danger',
+        reason: 'Пополните баланс провайдера API или выберите другую модель. Затем отправьте сообщение снова.'
+      });
+      expect(view?.action, url).toBeUndefined();
+      expect(view?.text, url).not.toContain('OpenAI API:');
+    }
+  });
+
+  it('a structured-only worker marker is a neutral depleted card with the safe detail', () => {
+    const text =
+      'Ошибка OpenCode (provider.quota): credit_balance_exhausted: You have no credits remaining. Upstream request failed';
+    const view = apiErrorView(
+      { kind: 'error', text },
+      { id: 'opencode', provider: 'opencode' }
+    );
+    expect(view).toMatchObject({
+      kind: 'api_error',
+      title: 'Закончились средства API',
+      tone: 'danger',
+      reason: 'Пополните баланс провайдера API или выберите другую модель. Затем отправьте сообщение снова.',
+      foldLabel: 'Подробнее',
+      plain: true,
+      text
+    });
+    expect(view?.action).toBeUndefined();
+  });
+
+  it('a depleted balance never reflects a hostile billing URL as its action', () => {
+    const text =
+      'Ошибка OpenCode (provider.quota): credit_balance_exhausted: You have no credits remaining. ' +
+      'Open https://platform.openai.com.evil.example/settings/organization/billing/ now.';
+    const view = apiErrorView(
+      { kind: 'error', text },
+      { id: 'opencode', provider: 'opencode' }
+    );
+    expect(view?.action).toBeUndefined();
+    expect(view?.text).toBe(text);
+  });
+
+  it('genuine OpenCode quota limits and overload keep their existing cards', () => {
+    expect(
+      apiErrorView(
+        { kind: 'error', text: 'Ошибка OpenCode (provider.quota): Go usage limit reached' },
+        { id: 'opencode', provider: 'opencode' }
+      )
+    ).toMatchObject({ title: 'OpenCode: слишком много запросов', tone: 'warning' });
+    expect(
+      apiErrorView(
+        { kind: 'error', text: 'Ошибка OpenCode (provider.overloaded): The inference service is overloaded.' },
+        { id: 'opencode', provider: 'opencode' }
+      )
+    ).toMatchObject({ title: 'OpenCode перегружен', tone: 'warning' });
+    expect(apiErrorView({ kind: 'error', text: '529: API Error: Overloaded' }, HARNESS)).toMatchObject({
+      title: 'Claude перегружен',
+      tone: 'warning'
+    });
+  });
+
   it('a region refusal says that signing in again will not help', () => {
     const region =
       'Ошибка OpenCode (provider.auth): RegionError: This model is not available in your country';

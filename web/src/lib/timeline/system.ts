@@ -1,6 +1,12 @@
 import { modelLabel, providerLabel } from '#lib/format/labels.js';
 import { fmt } from '#lib/format/ru.js';
-import { providerApiError, providerOf, type ProviderApiError, type ProviderId } from '#lib/timeline/apiError.js';
+import {
+  OPENAI_BILLING_URL,
+  providerApiError,
+  providerOf,
+  type ProviderApiError,
+  type ProviderId
+} from '#lib/timeline/apiError.js';
 import { SESSION_STATE_WORD, windowLabel } from '#lib/timeline/hubEvent.js';
 import type { InputOrigin } from '#lib/stores/inputs.js';
 import type { IconName } from '#lib/ui/icons.js';
@@ -393,6 +399,10 @@ function apiErrorTitle(error: ProviderApiError): string {
       return `${name}: подписка не оплачена`;
     case 'openrouter_credits':
       return 'OpenRouter: недостаточно кредитов для этого запроса';
+    case 'openai_balance':
+      return 'OpenAI API: закончились средства';
+    case 'balance_depleted':
+      return 'Закончились средства API';
     case 'rate_limit':
       return `${name}: слишком много запросов`;
     case 'overloaded':
@@ -425,6 +435,10 @@ function apiErrorReason(error: ProviderApiError): string {
       return 'Подписка или оплата приостановлены. Вход заново не поможет: продлите подписку у провайдера.';
     case 'openrouter_credits':
       return 'Уменьшите maxTokens для этой модели или пополните баланс, затем отправьте сообщение снова. Если лимит уже изменён, проверьте, что сессия Pi использует новое значение.';
+    case 'openai_balance':
+      return 'Пополните баланс OpenAI API или выберите другую модель. Затем отправьте сообщение снова.';
+    case 'balance_depleted':
+      return 'Пополните баланс провайдера API или выберите другую модель. Затем отправьте сообщение снова.';
     case 'rate_limit':
       return 'Провайдер ограничил частоту запросов. Повторите запрос позже.';
     case 'overloaded':
@@ -476,14 +490,23 @@ export function apiErrorView(
             href: 'https://openrouter.ai/settings/credits',
             external: true
           }
-        : error.href
+        : error.kind === 'openai_balance'
           ? {
               kind: 'link',
-              label: 'Открыть страницу провайдера',
-              href: error.href,
+              label: 'Открыть баланс OpenAI',
+              href: OPENAI_BILLING_URL,
               external: true
             }
-          : undefined,
+          : error.kind === 'balance_depleted'
+            ? undefined
+            : error.href
+              ? {
+                  kind: 'link',
+                  label: 'Открыть страницу провайдера',
+                  href: error.href,
+                  external: true
+                }
+              : undefined,
     foldLabel: 'Подробнее',
     plain: true,
     text: error.text

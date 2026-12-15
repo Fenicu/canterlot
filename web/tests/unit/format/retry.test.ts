@@ -39,7 +39,7 @@ describe("retryText", () => {
     ["authentication_failed", "ошибка доступа"],
     ["oauth_org_not_allowed", "ошибка доступа"],
     ["account_on_hold", "ошибка доступа"],
-    ["billing_error", "ошибка доступа"],
+    ["billing_error", "оплата или баланс"],
     ["cloud_credential_error", "ошибка доступа"],
     ["invalid_request", "ошибка запроса"],
     ["model_not_found", "ошибка запроса"],

@@ -161,7 +161,7 @@ const FAILURES: Record<string, string> = {
   provider_account_disabled:
     "аккаунт провайдера отключён: вход заново не поможет, нужна апелляция у провайдера",
   provider_billing:
-    "подписка провайдера не оплачена или приостановлена: продлите её",
+    "оплата или баланс провайдера: проверьте баланс API или подписку",
   storage_failure: "ошибка хранилища на машине",
   supervisor_died: "процесс сопровождения завершился",
   admin_resolved: "закрыто администратором",
@@ -220,7 +220,7 @@ const RETRY_CATEGORY: Record<string, string> = {
   authentication_failed: "ошибка доступа",
   oauth_org_not_allowed: "ошибка доступа",
   account_on_hold: "ошибка доступа",
-  billing_error: "ошибка доступа",
+  billing_error: "оплата или баланс",
   cloud_credential_error: "ошибка доступа",
   invalid_request: "ошибка запроса",
   model_not_found: "ошибка запроса",
