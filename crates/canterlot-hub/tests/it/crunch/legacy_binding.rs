@@ -89,6 +89,16 @@ fn pair_action(subscription: &str, account: &str) -> Value {
 }
 
 async fn setup_native_legacy(f: &support::Fixture) -> (Uuid, DateTime<Utc>, DateTime<Utc>) {
+    let conv = f.seed.conversation_id;
+    sqlx::query(
+        "update conversations
+            set harness='synthetic', model='', effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(conv)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     report_harnesses(
         &f.pool,
         f.seed.owner_id,
@@ -101,16 +111,6 @@ async fn setup_native_legacy(f: &support::Fixture) -> (Uuid, DateTime<Utc>, Date
         )],
     )
     .await;
-    let conv = f.seed.conversation_id;
-    sqlx::query(
-        "update conversations
-            set harness='synthetic', model='', effort='low', crunch_enabled=true
-          where id=$1",
-    )
-    .bind(conv)
-    .execute(&f.pool)
-    .await
-    .unwrap();
     let anchor = persisted_anchor(&f.pool, conv).await;
     let reset = anchor + TimeDelta::days(2);
     sqlx::query(
@@ -364,16 +364,6 @@ async fn legacy_native_binding_rotates_proofs_and_preserves_hold() {
 async fn legacy_native_granted_binding_preview_revokes_only_relevant_grant() {
     let pool = canterlot_hub::testkit::db().await;
     let f = support::Fixture::new(pool.clone()).await;
-    report_harnesses(
-        &pool,
-        f.seed.owner_id,
-        f.seed.machine_id,
-        vec![
-            harness_info("synthetic", "claude", "owner", &["synthetic-small"]),
-            harness_info("pi", "pi", "owner", &["kimi-coding/k3"]),
-        ],
-    )
-    .await;
     let conv = f.seed.conversation_id;
     sqlx::query(
         "update conversations
@@ -384,6 +374,16 @@ async fn legacy_native_granted_binding_preview_revokes_only_relevant_grant() {
     .execute(&pool)
     .await
     .unwrap();
+    report_harnesses(
+        &pool,
+        f.seed.owner_id,
+        f.seed.machine_id,
+        vec![
+            harness_info("synthetic", "claude", "owner", &["synthetic-small"]),
+            harness_info("pi", "pi", "owner", &["kimi-coding/k3"]),
+        ],
+    )
+    .await;
     let anchor = persisted_anchor(&pool, conv).await;
     let reset = anchor + TimeDelta::days(2);
     sqlx::query(
@@ -678,16 +678,6 @@ async fn legacy_native_granted_binding_preview_revokes_only_relevant_grant() {
 async fn multi_provider_model_less_legacy_stays_out_of_native_binding_reconcile() {
     let pool = canterlot_hub::testkit::db().await;
     let f = support::Fixture::new(pool.clone()).await;
-    report_harnesses(
-        &pool,
-        f.seed.owner_id,
-        f.seed.machine_id,
-        vec![
-            harness_info("synthetic", "claude", "owner", &["synthetic-small"]),
-            harness_info("pi", "pi", "owner", &["kimi-coding/k3"]),
-        ],
-    )
-    .await;
     let conv = f.seed.conversation_id;
     sqlx::query(
         "update conversations
@@ -698,6 +688,16 @@ async fn multi_provider_model_less_legacy_stays_out_of_native_binding_reconcile(
     .execute(&pool)
     .await
     .unwrap();
+    report_harnesses(
+        &pool,
+        f.seed.owner_id,
+        f.seed.machine_id,
+        vec![
+            harness_info("synthetic", "claude", "owner", &["synthetic-small"]),
+            harness_info("pi", "pi", "owner", &["kimi-coding/k3"]),
+        ],
+    )
+    .await;
     let anchor = persisted_anchor(&pool, conv).await;
     let reset = anchor + TimeDelta::days(2);
     sqlx::query(
@@ -1307,13 +1307,18 @@ async fn binding_save_keeps_queued_input_held_and_unstamped_through_verification
         ),
         "old Pi/Kimi hold must block admission before reset: {outcome:?}"
     );
-    let commands_before: i64 =
-        sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
-            .bind(conv)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(commands_before, 0, "no early dispatch or stamp");
+    let queued_command: (String, i32, Option<DateTime<Utc>>) = sqlx::query_as(
+        "select c.delivery_state,c.dispatch_attempt,c.dispatch_claimed_at
+           from inputs i join commands c on c.id=i.command_id
+          where i.conversation_id=$1 and i.idempotency_key='queued-owner-during-migration'",
+    )
+    .bind(conv)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued_command.0, "held");
+    assert_eq!(queued_command.1, 0);
+    assert!(queued_command.2.is_none(), "no early dispatch or stamp");
     let queued_state: String = sqlx::query_scalar(
         "select state from inputs where conversation_id=$1 and idempotency_key='queued-owner-during-migration'",
     )
@@ -1339,13 +1344,21 @@ async fn binding_save_keeps_queued_input_held_and_unstamped_through_verification
         .await
         .unwrap();
     assert!(matches!(blocked_again, DispatchOutcome::Blocked(_)));
-    let commands_still: i64 =
-        sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
-            .bind(conv)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(commands_still, 0);
+    let still_queued: (String, i32, Option<DateTime<Utc>>) = sqlx::query_as(
+        "select c.delivery_state,c.dispatch_attempt,c.dispatch_claimed_at
+           from inputs i join commands c on c.id=i.command_id
+          where i.conversation_id=$1 and i.idempotency_key='queued-owner-during-migration'",
+    )
+    .bind(conv)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(still_queued.0, "held");
+    assert_eq!(still_queued.1, 0);
+    assert!(
+        still_queued.2.is_none(),
+        "still unstamped after full reading"
+    );
     assert_eq!(
         holds(&pool, conv).await,
         vec![quota_hold("pi", "five_hour", reset)]
