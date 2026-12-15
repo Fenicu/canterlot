@@ -2805,17 +2805,22 @@ async fn reconcile_scoped_with_in_tx(
         let stored_changed = states
             .get(id)
             .is_some_and(|stored| !stored.is_empty() && stored != &signature);
-        let group = delivery_binding_group(delivery);
-        let effective_pair = delivery_effective_pair(delivery);
+        let normal_group =
+            crate::quota_identity::binding_group_for_model(harness, &delivery.model).ok();
+        let binding_group = if changed_key.is_some() {
+            delivery_binding_group(delivery)
+        } else {
+            normal_group.clone()
+        };
         let scope_match = scope_keys.iter().any(|key| {
             key.machine_id == *conv_machine
                 && key.harness == *harness
-                && group.as_ref() == Some(&key.group)
+                && normal_group.as_ref() == Some(&key.group)
         });
         let key_match = changed_key.is_some_and(|key| {
             key.machine_id == *conv_machine
                 && key.harness == *harness
-                && group.as_ref() == Some(&key.group)
+                && binding_group.as_ref() == Some(&key.group)
         });
         let relabel_match = relabelled.iter().any(|change| {
             change
@@ -2825,10 +2830,14 @@ async fn reconcile_scoped_with_in_tx(
                 && (change.old_account == delivery.account
                     || change.new_account == delivery.account)
         });
-        let pair_match = effective_pair
-            .as_ref()
-            .is_some_and(|pair| affected_set.contains(pair));
-        let override_match = group.as_ref().is_some_and(|group| {
+        let pair_match = if changed_key.is_some() {
+            delivery_effective_pair(delivery)
+        } else {
+            delivery.pair().cloned()
+        }
+        .as_ref()
+        .is_some_and(|pair| affected_set.contains(pair));
+        let override_match = normal_group.as_ref().is_some_and(|group| {
             crate::quota_identity::BindingKey::new(*conv_machine, harness, group.clone())
                 .ok()
                 .and_then(|key| snapshot.overrides.get(&key))
