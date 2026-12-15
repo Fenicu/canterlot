@@ -2742,6 +2742,15 @@ async fn released_proven_unsent_assignment_conflict_requeues_new_attempt(
     .fetch_one(&pool)
     .await?;
     assert_eq!(wake, ("codex".into(), "third".into()));
+    let episode: (String, Option<DateTime<Utc>>) = sqlx::query_as(
+        "select subscription,resets_at from quota_episodes
+          where owner_id=$1 and subscription='codex' and account='third'
+            and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(episode, ("codex".into(), Some(fact_reset)));
     let stamps: Vec<(i32, String, String)> = sqlx::query_as(
         "select dispatch_attempt,subscription,account from quota_dispatch_assignments
           where command_id=$1 order by dispatch_attempt",
@@ -4088,6 +4097,14 @@ async fn released_stamped_command_legacy_retry_never_uses_old_stamp(pool: PgPool
         hold,
         HoldReason::QuotaExhausted { provider, .. } if provider == "codex"
     )));
+    let wake: (String, String) = sqlx::query_as(
+        "select payload->>'provider', payload->>'account' from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(wake, ("pi".into(), "work".into()));
     let episodes: i64 = sqlx::query_scalar("select count(*) from quota_episodes where owner_id=$1")
         .bind(owner)
         .fetch_one(&pool)
