@@ -149,6 +149,7 @@ pub async fn release_server(versions: &[&str]) -> ReleaseSource {
 struct Enroll {
     served_ca: Vec<u8>,
     join_called: Arc<AtomicBool>,
+    requests: Arc<std::sync::atomic::AtomicUsize>,
     accepted: Arc<std::sync::atomic::AtomicUsize>,
     endpoint: String,
 }
@@ -169,6 +170,7 @@ impl WorkerEnroll for Enroll {
         request: Request<JoinRequest>,
     ) -> Result<TonicResponse<JoinResponse>, Status> {
         self.join_called.store(true, Ordering::SeqCst);
+        self.requests.fetch_add(1, Ordering::SeqCst);
         if request.into_inner().code != "good-code" {
             return Err(Status::unauthenticated("join_code_invalid"));
         }
@@ -189,6 +191,7 @@ impl WorkerEnroll for Enroll {
 pub struct Stub {
     pub addr: SocketAddr,
     pub join_called: Arc<AtomicBool>,
+    pub requests: Arc<std::sync::atomic::AtomicUsize>,
     pub accepted: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -200,6 +203,10 @@ impl Stub {
     pub fn accepted_exchanges(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
     }
+
+    pub fn join_requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
 }
 
 /// `served` отдаётся в `GetCa`; сертификат сервера подписан `signer` и называет `names`.
@@ -209,10 +216,12 @@ pub async fn enroll_stub(served: &Ca, signer: &Ca, names: &[&str], endpoint: &st
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let join_called = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let service = Enroll {
         served_ca: served.cert_der.clone(),
         join_called: join_called.clone(),
+        requests: requests.clone(),
         accepted: accepted.clone(),
         endpoint: endpoint.into(),
     };
@@ -229,6 +238,7 @@ pub async fn enroll_stub(served: &Ca, signer: &Ca, names: &[&str], endpoint: &st
     Stub {
         addr,
         join_called,
+        requests,
         accepted,
     }
 }

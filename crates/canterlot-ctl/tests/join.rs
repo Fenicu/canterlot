@@ -735,10 +735,33 @@ async fn join_transient_failure_retry_needs_no_second_exchange() {
     .unwrap_err();
     assert!(matches!(err, CtlError::Io(_)), "{err}");
     assert!(stub.joined());
+    assert_eq!(stub.join_requests(), 1);
+    assert_eq!(stub.accepted_exchanges(), 1);
     assert!(layout.worker_config_dir().join("token").is_file());
     assert!(!layout.worker_current().exists());
     assert!(!layout.worker_unit().exists());
-    assert!(!layout.worker_data_dir().join(FLOOR_ROLLBACK).exists());
+    let first = ops::unfinished(&layout.worker_ops_dir())
+        .unwrap()
+        .expect("proven identity failure remains resumable");
+    assert_eq!(first.result, None);
+    assert_eq!(first.phase, "identity");
+    assert_eq!(
+        first.details.join_machine_id.map(|id| id.to_string()),
+        Some(MACHINE.to_owned())
+    );
+    assert_eq!(
+        first.details.join_installation_id.map(|id| id.to_string()),
+        Some(support::INSTALLATION.to_owned())
+    );
+    let expected_hub = format!("https://{}", stub.addr);
+    assert_eq!(
+        first.details.join_hub_endpoint.as_deref(),
+        Some(expected_hub.as_str())
+    );
+    assert_eq!(
+        std::fs::read(layout.worker_data_dir().join(FLOOR_ROLLBACK)).unwrap(),
+        marker_bytes(&first.id.0)
+    );
 
     stub.join_called.store(false, Ordering::SeqCst);
     let report = join(
@@ -751,7 +774,12 @@ async fn join_transient_failure_retry_needs_no_second_exchange() {
     .await
     .unwrap();
     assert_eq!(report.version.as_str(), VERSION);
+    assert_eq!(stub.join_requests(), 1);
+    assert_eq!(stub.accepted_exchanges(), 1);
     assert!(!stub.joined(), "resume exchanged the code a second time");
+    let done = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(done.id, first.id);
+    assert_eq!(done.result, Some(canterlot_ctl::ops::OpResult::Done));
     assert_eq!(
         std::fs::read_link(layout.worker_current()).unwrap(),
         std::path::Path::new("releases").join(VERSION)
@@ -1047,45 +1075,90 @@ async fn join_resumes_interrupted_fetch_operation_with_same_marker_and_no_new_re
 async fn join_resumes_after_identity_without_exchange_or_second_record() {
     let dir = tempfile::tempdir().unwrap();
     let home = home_of(dir.path());
-    let layout = Layout::new(dir.path().into(), Some(home));
+    let layout = Layout::new(dir.path().into(), Some(home.clone()));
     let data_dir = layout.worker_data_dir();
-    private_data_dir(&data_dir);
     retained_worker(&layout, &data_dir);
+    std::fs::create_dir_all(layout.worker_unit().parent().unwrap()).unwrap();
+    std::fs::write(layout.worker_unit(), "old-unit").unwrap();
     let ca = new_ca().unwrap();
     let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
-    let pin = pin_of(&ca.cert_der);
-    let version = Version::parse(VERSION).unwrap();
-    let mut rec = OpRecord::new(OpKind::Install, Some(version.clone()));
-    rec.details.join_context = Some(format!("{}|{}", stub.addr, pin.trim().to_ascii_lowercase()));
-    rec.details.join_replace = Some(false);
-    rec.details.join_resume = Some(true);
-    rec.details.join_gate_dirs = vec![data_dir.clone()];
-    let rec = ops::begin(&layout.worker_ops_dir(), rec).unwrap();
-    let mut advanced = rec.clone();
-    ops::advance(&layout.worker_ops_dir(), &mut advanced, "identity").unwrap();
-    write_private(&data_dir.join(FLOOR_ROLLBACK), &marker_bytes(&rec.id.0));
     let release = tempfile::tempdir().unwrap();
     release_dir(release.path(), VERSION);
-    let mut join_args = args(stub.addr.to_string(), pin);
-    join_args.version = Some(version);
-    join_args.from_dir = Some(release.path().to_path_buf());
-
-    let report = join(
-        &join_args,
+    let mut replace = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    replace.replace = true;
+    replace.version = None;
+    replace.from_dir = Some(release.path().to_path_buf());
+    let mut first_host = host();
+    first_host.self_exe = Some(home.join("missing-self-exe"));
+    let err = join(
+        &replace,
         &layout,
         &connected_runner(),
         &offline_source(),
-        &host(),
+        &first_host,
     )
     .await
-    .unwrap();
+    .unwrap_err();
+    assert!(matches!(err, CtlError::Io(_)), "{err}");
+    assert_eq!(stub.join_requests(), 1);
+    assert_eq!(stub.accepted_exchanges(), 1);
+    let first = ops::unfinished(&layout.worker_ops_dir())
+        .unwrap()
+        .expect("proven identity failure remains resumable");
+    assert_eq!(first.result, None);
+    assert_eq!(first.phase, "identity");
+    assert_eq!(
+        first.details.join_machine_id.map(|id| id.to_string()),
+        Some(MACHINE.to_owned())
+    );
+    let token_before = std::fs::read(layout.worker_config_dir().join("token")).unwrap();
+    let config_before =
+        std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).unwrap();
+    let ca_before = std::fs::read(layout.worker_config_dir().join("ca.pem")).unwrap();
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker_bytes(&first.id.0)
+    );
+
+    stub.join_called.store(false, Ordering::SeqCst);
+    let healthy = connected_runner();
+    let report = join(&replace, &layout, &healthy, &offline_source(), &host())
+        .await
+        .unwrap();
     assert_eq!(report.version.as_str(), VERSION);
-    assert_eq!(stub.accepted_exchanges(), 0);
+    assert_eq!(stub.join_requests(), 1);
+    assert_eq!(stub.accepted_exchanges(), 1);
     assert!(!stub.joined());
     let done = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
-    assert_eq!(done.id, rec.id);
+    assert_eq!(done.id, first.id);
     assert_eq!(done.result, Some(canterlot_ctl::ops::OpResult::Done));
+    assert_eq!(
+        std::fs::read(layout.worker_config_dir().join("token")).unwrap(),
+        token_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).unwrap(),
+        config_before
+    );
+    assert_eq!(
+        std::fs::read(layout.worker_config_dir().join("ca.pem")).unwrap(),
+        ca_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(layout.worker_unit()).unwrap(),
+        render_worker_unit()
+    );
+    assert_eq!(
+        std::fs::read_link(layout.worker_current()).unwrap(),
+        std::path::Path::new("releases").join(VERSION)
+    );
     assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+    assert!(
+        healthy
+            .calls()
+            .iter()
+            .any(|c| { c.program == "systemctl" && c.args.iter().any(|a| a == "restart") })
+    );
 }
 
 #[tokio::test]
@@ -1157,4 +1230,384 @@ async fn join_while_another_join_guard_is_held_does_not_supersede_it() {
     .await
     .unwrap();
     assert_eq!(stub.accepted_exchanges(), 1);
+}
+
+#[tokio::test]
+async fn join_uncertain_exchange_after_redemption_blocks_replay_even_with_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), VERSION);
+    let mut join_args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    join_args.version = None;
+    join_args.from_dir = Some(release.path().to_path_buf());
+    let config = layout.worker_config_dir();
+    std::fs::create_dir_all(config.join("token")).unwrap();
+
+    let err = join(
+        &join_args,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("join_exchange_uncertain"), "{err}");
+    assert_eq!(stub.join_requests(), 1);
+    assert_eq!(stub.accepted_exchanges(), 1);
+    let first = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+    match &first.result {
+        Some(canterlot_ctl::ops::OpResult::NeedsOwner { steps }) => {
+            let text = steps.join("\n");
+            assert!(text.contains("join_exchange_uncertain"), "{text}");
+            assert!(text.contains("fresh code"), "{text}");
+            assert!(text.contains("join --replace"), "{text}");
+        }
+        other => panic!("expected NeedsOwner, got {other:?}"),
+    }
+    let data_dir = layout.worker_data_dir();
+    let marker = marker_bytes(&first.id.0);
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker
+    );
+    let record_text =
+        std::fs::read_to_string(layout.worker_ops_dir().join(format!("{}.json", first.id)))
+            .unwrap();
+    assert!(!record_text.contains("good-code"), "{record_text}");
+    assert!(!record_text.contains(TOKEN), "{record_text}");
+    assert!(!layout.worker_current().exists());
+    assert!(!layout.worker_unit().exists());
+
+    stub.join_called.store(false, Ordering::SeqCst);
+    let replay = join(
+        &join_args,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        replay.to_string().contains("join_exchange_uncertain"),
+        "{replay}"
+    );
+    assert_eq!(stub.join_requests(), 1);
+    assert_eq!(stub.accepted_exchanges(), 1);
+    assert!(!stub.joined());
+    assert_eq!(
+        ops::latest(&layout.worker_ops_dir()).unwrap().unwrap().id,
+        first.id
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker
+    );
+
+    let mut replace = join_args.clone();
+    replace.replace = true;
+    let replay_replace = join(
+        &replace,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        replay_replace
+            .to_string()
+            .contains("join_exchange_uncertain"),
+        "{replay_replace}"
+    );
+    assert_eq!(stub.join_requests(), 1);
+    assert_eq!(stub.accepted_exchanges(), 1);
+    assert!(!stub.joined());
+    assert_eq!(
+        ops::latest(&layout.worker_ops_dir()).unwrap().unwrap().id,
+        first.id
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker
+    );
+    assert!(config.join("token").is_dir());
+}
+
+#[tokio::test]
+async fn join_unfinished_uncertain_exchange_record_does_not_send_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let pin = pin_of(&ca.cert_der);
+    let version = Version::parse(VERSION).unwrap();
+    let data_dir = layout.worker_data_dir();
+    private_data_dir(&data_dir);
+    let mut rec = OpRecord::new(OpKind::Install, Some(version.clone()));
+    rec.details.join_context = Some(format!("{}|{}", stub.addr, pin.trim().to_ascii_lowercase()));
+    rec.details.join_replace = Some(false);
+    rec.details.join_resume = Some(false);
+    rec.details.join_exchange_uncertain = true;
+    rec.details.join_gate_dirs = vec![data_dir.clone()];
+    let rec = ops::begin(&layout.worker_ops_dir(), rec).unwrap();
+    let mut advanced = rec.clone();
+    ops::advance(&layout.worker_ops_dir(), &mut advanced, "exchange").unwrap();
+    let marker = marker_bytes(&rec.id.0);
+    write_private(&data_dir.join(FLOOR_ROLLBACK), &marker);
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), VERSION);
+    let mut join_args = args(stub.addr.to_string(), pin);
+    join_args.version = Some(version);
+    join_args.from_dir = Some(release.path().to_path_buf());
+
+    let err = join(
+        &join_args,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("join_exchange_uncertain"), "{err}");
+    assert_eq!(stub.join_requests(), 0);
+    assert_eq!(stub.accepted_exchanges(), 0);
+    let finished = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(finished.id, rec.id);
+    assert!(matches!(
+        finished.result,
+        Some(canterlot_ctl::ops::OpResult::NeedsOwner { .. })
+    ));
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker
+    );
+    assert!(!layout.worker_current().exists());
+}
+
+#[tokio::test]
+async fn join_mutated_identity_after_daemon_reload_failure_is_rejected_without_exchange() {
+    for mutation in ["machine_id", "installation_id", "hub_url"] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_of(dir.path());
+        let layout = Layout::new(dir.path().into(), Some(home));
+        let ca = new_ca().unwrap();
+        let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+        let release = tempfile::tempdir().unwrap();
+        release_dir(release.path(), VERSION);
+        let mut join_args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+        join_args.version = None;
+        join_args.from_dir = Some(release.path().to_path_buf());
+        let failing = connected_runner();
+        failing.script(
+            "systemctl",
+            &["--user", "daemon-reload"],
+            Output::failed(1, "reload failed"),
+        );
+        let err = join(&join_args, &layout, &failing, &offline_source(), &host())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("daemon-reload"), "{err}");
+        assert_eq!(stub.join_requests(), 1, "{mutation}");
+        assert_eq!(stub.accepted_exchanges(), 1, "{mutation}");
+        let first = ops::unfinished(&layout.worker_ops_dir())
+            .unwrap()
+            .expect("daemon reload failure remains resumable");
+        assert_eq!(first.phase, "unit");
+        let marker = marker_bytes(&first.id.0);
+        let data_dir = layout.worker_data_dir();
+        assert_eq!(
+            std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+            marker
+        );
+        let config_path = layout.worker_config_dir().join("worker.toml");
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        let mut table: toml::Table = toml::from_str(&text).unwrap();
+        let value = match mutation {
+            "machine_id" => "00000000-0000-7000-8000-000000000099",
+            "installation_id" => "00000000-0000-7000-8000-000000000098",
+            "hub_url" => "https://127.0.0.1:9",
+            _ => unreachable!(),
+        };
+        table.insert(mutation.to_owned(), toml::Value::String(value.to_owned()));
+        std::fs::write(&config_path, toml::to_string(&table).unwrap()).unwrap();
+        let mutated_config = std::fs::read_to_string(&config_path).unwrap();
+
+        stub.join_called.store(false, Ordering::SeqCst);
+        let err = join(
+            &join_args,
+            &layout,
+            &connected_runner(),
+            &offline_source(),
+            &host(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("join_identity_mismatch"),
+            "{mutation}: {err}"
+        );
+        assert_eq!(stub.join_requests(), 1, "{mutation}");
+        assert_eq!(stub.accepted_exchanges(), 1, "{mutation}");
+        assert!(!stub.joined(), "{mutation}");
+        let after = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+        assert_eq!(after.id, first.id, "{mutation}");
+        assert!(
+            matches!(
+                after.result,
+                Some(canterlot_ctl::ops::OpResult::NeedsOwner { .. })
+            ),
+            "{mutation}: {:?}",
+            after.result
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            mutated_config,
+            "{mutation}"
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+            marker,
+            "{mutation}"
+        );
+        assert_eq!(
+            std::fs::read_link(layout.worker_current()).unwrap(),
+            std::path::Path::new("releases").join(VERSION),
+            "{mutation}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn join_reopened_gate_failure_preserves_preexisting_owned_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home.clone()));
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let pin = pin_of(&ca.cert_der);
+    let version = Version::parse(VERSION).unwrap();
+    let custom = home.join("custom-data");
+    private_data_dir(&custom);
+    let default = layout.worker_data_dir();
+    private_data_dir(&default);
+    let config = layout.worker_config_dir();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("worker.toml"),
+        format!(
+            "hub_url = \"https://127.0.0.1:7443\"\nmachine_id = \"{}\"\ninstallation_id = \"{}\"\nrestore_generation = \"{FLOOR_GEN}\"\ndata_dir = {:?}\n",
+            MACHINE,
+            support::INSTALLATION,
+            custom.display().to_string()
+        ),
+    )
+    .unwrap();
+    write_private(
+        &default.join("hub.toml"),
+        format!("restore_generation = {{ version = 2, uuid = \"{FLOOR_GEN}\" }}\n").as_bytes(),
+    );
+    write_private(&default.join(FLOOR_WITNESS), b"version = 2\n");
+    let mut rec = OpRecord::new(OpKind::Install, Some(version.clone()));
+    rec.details.join_context = Some(format!("{}|{}", stub.addr, pin.trim().to_ascii_lowercase()));
+    rec.details.join_replace = Some(true);
+    rec.details.join_resume = Some(false);
+    rec.details.join_gate_dirs = vec![custom.clone(), default.clone()];
+    let rec = ops::begin(&layout.worker_ops_dir(), rec).unwrap();
+    let mut advanced = rec.clone();
+    ops::advance(&layout.worker_ops_dir(), &mut advanced, "release").unwrap();
+    let marker = marker_bytes(&rec.id.0);
+    write_private(&custom.join(FLOOR_ROLLBACK), &marker);
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), VERSION);
+    let mut join_args = args(stub.addr.to_string(), pin);
+    join_args.version = Some(version);
+    join_args.from_dir = Some(release.path().to_path_buf());
+    join_args.replace = true;
+
+    let err = join(
+        &join_args,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &host(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("join_barrier_preserved"), "{err}");
+    assert_eq!(stub.join_requests(), 0);
+    assert_eq!(std::fs::read(custom.join(FLOOR_ROLLBACK)).unwrap(), marker);
+    assert!(!default.join(FLOOR_ROLLBACK).exists());
+    let after = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(after.id, rec.id);
+    assert!(matches!(
+        after.result,
+        Some(canterlot_ctl::ops::OpResult::NeedsOwner { .. })
+    ));
+}
+
+#[tokio::test]
+async fn join_resumed_after_switch_preserves_barrier_on_ctl_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home.clone()));
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), VERSION);
+    let mut join_args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    join_args.version = None;
+    join_args.from_dir = Some(release.path().to_path_buf());
+    let failing = connected_runner();
+    failing.script(
+        "systemctl",
+        &["--user", "daemon-reload"],
+        Output::failed(1, "reload failed"),
+    );
+    join(&join_args, &layout, &failing, &offline_source(), &host())
+        .await
+        .unwrap_err();
+    let first = ops::unfinished(&layout.worker_ops_dir())
+        .unwrap()
+        .expect("daemon reload failure remains resumable");
+    let marker = marker_bytes(&first.id.0);
+    let data_dir = layout.worker_data_dir();
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker
+    );
+
+    stub.join_called.store(false, Ordering::SeqCst);
+    let mut ctl_host = host();
+    ctl_host.self_exe = Some(home.join("missing-self-exe"));
+    let err = join(
+        &join_args,
+        &layout,
+        &connected_runner(),
+        &offline_source(),
+        &ctl_host,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CtlError::Io(_)), "{err}");
+    assert_eq!(stub.join_requests(), 1);
+    assert_eq!(stub.accepted_exchanges(), 1);
+    assert!(!stub.joined());
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker
+    );
+    let still = ops::unfinished(&layout.worker_ops_dir())
+        .unwrap()
+        .expect("resumed operation remains unfinished");
+    assert_eq!(still.id, first.id);
+    assert_eq!(still.result, None);
 }

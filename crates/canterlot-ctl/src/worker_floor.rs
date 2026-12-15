@@ -45,6 +45,8 @@ impl Drop for DataDirLock {
 pub(crate) struct PreFloorSwitch {
     pub(crate) data_dir: PathBuf,
     pub(crate) created_dirs: Vec<PathBuf>,
+    /// Намерение для этого каталога уже существовало до текущего открытия ворот.
+    pub(crate) preexisting: bool,
 }
 
 #[cfg(debug_assertions)]
@@ -507,6 +509,7 @@ pub(crate) fn open_pre_floor_switch(
     Ok(PreFloorSwitch {
         data_dir: data_dir.to_path_buf(),
         created_dirs: Vec::new(),
+        preexisting: false,
     })
 }
 
@@ -534,5 +537,6 @@ pub(crate) fn open_root_pre_floor_switch(
     Ok(PreFloorSwitch {
         data_dir: data_dir.to_path_buf(),
         created_dirs,
+        preexisting: false,
     })
 }

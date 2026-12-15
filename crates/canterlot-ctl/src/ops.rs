@@ -260,6 +260,17 @@ pub struct OpDetails {
     /// повтор после смены конфигурации принимает и снимает только эти маркеры.
     #[serde(default)]
     pub join_gate_dirs: Vec<PathBuf>,
+    /// Обмен кода join начат, но завершённое тождество не подтверждено записью:
+    /// повтор не имеет права отправлять код ещё раз без явной новой привязки.
+    #[serde(default)]
+    pub join_exchange_uncertain: bool,
+    /// Неконфиденциальное подтверждённое тождество завершённого обмена join.
+    #[serde(default)]
+    pub join_machine_id: Option<Uuid>,
+    #[serde(default)]
+    pub join_installation_id: Option<Uuid>,
+    #[serde(default)]
+    pub join_hub_endpoint: Option<String>,
     /// Отпечаток сгенерированного `compose.yaml`: доказательство, что файл написал
     /// установщик, а не оператор после него.
     #[serde(default)]

@@ -25,7 +25,10 @@ use rustls::{
     crypto::CryptoProvider,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::{
+    Code,
+    transport::{Channel, Endpoint, Uri},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -415,20 +418,53 @@ async fn redeem_code(
             worker_version: version.to_string(),
         })
         .await
-        .map_err(|status| CtlError::JoinRefused(status.message().to_owned()))?
+        .map_err(|status| match status.code() {
+            Code::Unauthenticated
+            | Code::PermissionDenied
+            | Code::InvalidArgument
+            | Code::FailedPrecondition
+            | Code::NotFound
+            | Code::AlreadyExists
+            | Code::ResourceExhausted => CtlError::JoinRefused(status.message().to_owned()),
+            other => CtlError::Other(format!(
+                "join_exchange_uncertain: hub join request failed ({other:?}): {}",
+                status.message()
+            )),
+        })?
         .into_inner();
     if reply.ca_der != prepared.ca_der {
-        return Err(CtlError::JoinRefused(
-            "ca_changed: the hub answered with a different CA than the pinned one".into(),
+        return Err(CtlError::Other(
+            "join_exchange_uncertain: ca_changed: the hub accepted the join code but answered with a different CA than the pinned one"
+                .into(),
         ));
     }
     let ids = MachineIds {
-        machine_id: parse_uuid(&reply.machine_id, "machine_id")?,
-        installation_id: parse_uuid(&reply.installation_id, "installation_id")?,
-        restore_generation: parse_uuid(&reply.restore_generation, "restore_generation")?,
+        machine_id: parse_uuid(&reply.machine_id, "machine_id").map_err(|_| {
+            CtlError::Other(
+                "join_exchange_uncertain: the hub accepted the join code but returned an invalid machine_id"
+                    .into(),
+            )
+        })?,
+        installation_id: parse_uuid(&reply.installation_id, "installation_id").map_err(|_| {
+            CtlError::Other(
+                "join_exchange_uncertain: the hub accepted the join code but returned an invalid installation_id"
+                    .into(),
+            )
+        })?,
+        restore_generation: parse_uuid(&reply.restore_generation, "restore_generation").map_err(
+            |_| {
+                CtlError::Other(
+                    "join_exchange_uncertain: the hub accepted the join code but returned an invalid restore_generation"
+                        .into(),
+                )
+            },
+        )?,
     };
     if reply.token.is_empty() {
-        return Err(CtlError::BadOutput("join response token".into()));
+        return Err(CtlError::Other(
+            "join_exchange_uncertain: the hub accepted the join code but returned an empty token"
+                .into(),
+        ));
     }
     // Адрес из ответа берётся, только если его называет уже проверенный сертификат;
     // иначе воркер ходит туда, где имя проверено.
@@ -465,6 +501,16 @@ fn read_machine_id(layout: &Layout) -> Result<Uuid, CtlError> {
         .and_then(|v| v.as_str())
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| CtlError::BadOutput("worker.toml machine_id".into()))
+}
+
+fn read_installation_id(layout: &Layout) -> Result<Uuid, CtlError> {
+    let text = std::fs::read_to_string(layout.worker_config_dir().join("worker.toml"))?;
+    let table: toml::Table = toml::from_str(&text)?;
+    table
+        .get("installation_id")
+        .and_then(|v| v.as_str())
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| CtlError::BadOutput("worker.toml installation_id".into()))
 }
 
 fn read_hub_url(layout: &Layout) -> Result<String, CtlError> {
@@ -543,6 +589,132 @@ fn join_context(addr: &HubAddr, pin: &str) -> String {
     format!("{}|{}", addr.authority(), pin.trim().to_ascii_lowercase())
 }
 
+fn pin_join_identity(rec: &mut OpRecord, ids: &MachineIds, hub_url: &str) {
+    rec.details.join_machine_id = Some(ids.machine_id);
+    rec.details.join_installation_id = Some(ids.installation_id);
+    rec.details.join_hub_endpoint = Some(hub_url.to_owned());
+}
+
+fn identity_checkpoint_complete(rec: &OpRecord) -> bool {
+    rec.details.join_resume == Some(true)
+        && rec.details.join_machine_id.is_some()
+        && rec.details.join_installation_id.is_some()
+        && rec.details.join_hub_endpoint.is_some()
+}
+
+fn completed_exchange_identity(rec: &OpRecord) -> bool {
+    identity_checkpoint_complete(rec) && rec.history.iter().any(|(_, phase)| phase == "exchange")
+}
+
+fn exchange_unresolved(rec: &OpRecord) -> bool {
+    if identity_checkpoint_complete(rec) {
+        return false;
+    }
+    rec.details.join_exchange_uncertain
+        || rec.phase == "exchange"
+        || (rec.result.is_none() && rec.history.iter().any(|(_, phase)| phase == "exchange"))
+}
+
+fn join_marker_dir(layout: &Layout) -> PathBuf {
+    worker_floor::configured_data_dir(layout).unwrap_or_else(|_| layout.worker_data_dir())
+}
+
+fn exchange_uncertain_steps(rec: &OpRecord, layout: &Layout) -> Vec<String> {
+    let data_dir = join_marker_dir(layout);
+    let record_path = layout.worker_ops_dir().join(format!("{}.json", rec.id));
+    vec![
+        "join exchange outcome is uncertain: the hub may have accepted the one-time code, but no completed worker identity checkpoint was saved; a repeated join will not send the code again".into(),
+        format!(
+            "inspect the worker identity files in {}, the current link, the unit, running processes and the rollback marker in {}; do not overwrite or delete evidence blindly",
+            layout.worker_config_dir().display(),
+            data_dir.display()
+        ),
+        format!(
+            "operation record {} preserves this uncertain exchange; to deliberately enroll again, confirm no worker switch or process from this operation is pending, archive that record, remove only a rollback marker whose operation id is {}, then run join --replace with a fresh code",
+            record_path.display(),
+            rec.id
+        ),
+    ]
+}
+
+fn exchange_uncertain_error(rec: &OpRecord, layout: &Layout) -> CtlError {
+    let steps = exchange_uncertain_steps(rec, layout);
+    CtlError::Other(format!(
+        "join_exchange_uncertain: {}; {}; {}",
+        steps[0], steps[1], steps[2]
+    ))
+}
+
+fn identity_mismatch_steps(rec: &OpRecord, layout: &Layout, detail: &str) -> Vec<String> {
+    let data_dir = join_marker_dir(layout);
+    let record_path = layout.worker_ops_dir().join(format!("{}.json", rec.id));
+    vec![
+        format!(
+            "join_identity_mismatch: {detail}; no code exchange was sent and the rollback marker was preserved"
+        ),
+        format!(
+            "inspect {} and the completed operation checkpoint (machine_id, installation_id and effective hub endpoint) in {}; the worker identity was not overwritten",
+            layout.worker_config_dir().display(),
+            record_path.display()
+        ),
+        format!(
+            "restore the verified identity files or deliberately enroll again after confirming no switch is pending, archiving {}, removing only the marker for operation {} from {}, and running join --replace with a fresh code",
+            record_path.display(),
+            rec.id,
+            data_dir.display()
+        ),
+    ]
+}
+
+fn identity_mismatch_error(rec: &OpRecord, layout: &Layout, detail: &str) -> CtlError {
+    let steps = identity_mismatch_steps(rec, layout, detail);
+    CtlError::Other(format!(
+        "join_identity_mismatch: {}; {}; {}",
+        steps[0].trim_start_matches("join_identity_mismatch: "),
+        steps[1],
+        steps[2]
+    ))
+}
+
+fn validate_pinned_identity(layout: &Layout, rec: &OpRecord) -> Result<(Uuid, String), CtlError> {
+    let (Some(expected_machine), Some(expected_installation), Some(expected_hub)) = (
+        rec.details.join_machine_id,
+        rec.details.join_installation_id,
+        rec.details.join_hub_endpoint.as_deref(),
+    ) else {
+        return Err(identity_mismatch_error(
+            rec,
+            layout,
+            "completed join checkpoint has no pinned machine_id, installation_id or hub endpoint",
+        ));
+    };
+    let actual_machine = read_machine_id(layout).map_err(|_| {
+        identity_mismatch_error(rec, layout, "worker.toml machine_id cannot be read")
+    })?;
+    let actual_installation = read_installation_id(layout).map_err(|_| {
+        identity_mismatch_error(rec, layout, "worker.toml installation_id cannot be read")
+    })?;
+    let actual_hub = read_hub_url(layout)
+        .map_err(|_| identity_mismatch_error(rec, layout, "worker.toml hub_url cannot be read"))?;
+    if actual_machine != expected_machine
+        || actual_installation != expected_installation
+        || actual_hub != expected_hub
+    {
+        return Err(identity_mismatch_error(
+            rec,
+            layout,
+            "worker identity files differ from the pinned nonsecret checkpoint",
+        ));
+    }
+    Ok((actual_machine, actual_hub))
+}
+
+fn worker_files_installed(layout: &Layout) -> bool {
+    layout.worker_config_dir().join("worker.toml").is_file()
+        && layout.worker_config_dir().join("token").is_file()
+        && layout.worker_unit().is_file()
+}
+
 pub async fn join(
     args: &JoinArgs,
     layout: &Layout,
@@ -573,9 +745,21 @@ pub async fn join(
             {
                 return Err(CtlError::Unfinished(stale));
             }
+            if exchange_unresolved(&stale) {
+                let steps = exchange_uncertain_steps(&stale, layout);
+                let error = exchange_uncertain_error(&stale, layout);
+                ops::finish(&ops_dir, &mut stale, OpResult::NeedsOwner { steps })?;
+                return Err(error);
+            }
             stale
         }
         None => {
+            if let Some(last) = ops::latest(&ops_dir)?
+                && last.kind == OpKind::Install
+                && exchange_unresolved(&last)
+            {
+                return Err(exchange_uncertain_error(&last, layout));
+            }
             let class = state::classify_worker(layout)?;
             if class == WorkerClass::Installed && !args.replace {
                 return Err(CtlError::AlreadyJoined);
@@ -585,6 +769,13 @@ pub async fn join(
             rec.details.join_context = Some(context);
             rec.details.join_replace = Some(args.replace);
             rec.details.join_resume = Some(resume_identity);
+            if resume_identity {
+                // Историческая политика сохранённого тождества: фиксируем
+                // неконфиденциальные поля из уже существующего конфига.
+                rec.details.join_machine_id = read_machine_id(layout).ok();
+                rec.details.join_installation_id = read_installation_id(layout).ok();
+                rec.details.join_hub_endpoint = read_hub_url(layout).ok();
+            }
             ops::begin(&ops_dir, rec)?
         }
     };
@@ -600,19 +791,39 @@ pub async fn join(
         Err(err) => {
             let text = err.to_string();
             let switched = rec.history.iter().any(|(_, phase)| phase == "switch");
+            let exchange_uncertain =
+                rec.details.join_exchange_uncertain || text.contains("join_exchange_uncertain");
+            let identity_mismatch = text.contains("join_identity_mismatch");
+            let barrier_preserved = text.contains("join_barrier_preserved");
             let marker_cleanup = text.contains("join_marker_cleanup_failed")
                 || text.contains("join_marker_unresolved");
             let link_uncertain = text.contains("join_current_link_sync_failed");
-            let resumable_phase = matches!(rec.phase.as_str(), "unit" | "connect");
-            if marker_cleanup || link_uncertain || (switched && !resumable_phase) {
+            if exchange_uncertain {
+                let steps = exchange_uncertain_steps(&rec, layout);
+                let _ = ops::finish(&ops_dir, &mut rec, OpResult::NeedsOwner { steps });
+            } else if identity_mismatch {
+                let steps = identity_mismatch_steps(&rec, layout, &text);
+                let _ = ops::finish(&ops_dir, &mut rec, OpResult::NeedsOwner { steps });
+            } else if marker_cleanup || link_uncertain || barrier_preserved {
                 let result = OpResult::NeedsOwner {
                     steps: vec![
                         text,
-                        "join changed the worker link or marker state before failing; inspect the current link, unit, running process, and rollback marker, then recover forward instead of deleting evidence".into(),
+                        "join changed or preserved the worker link or marker state before failing; inspect the current link, unit, running process, rollback marker and worker operation record, then recover forward instead of deleting evidence".into(),
                     ],
                 };
                 let _ = ops::finish(&ops_dir, &mut rec, result);
-            } else if !resumable_phase {
+            } else if completed_exchange_identity(&rec) {
+                // Завершённое тождество и собственный маркер сохраняются: повтор
+                // продолжит ту же запись и ту же операцию без нового обмена.
+            } else if switched {
+                let result = OpResult::NeedsOwner {
+                    steps: vec![
+                        text,
+                        "join changed the worker link before failing; inspect the current link, unit, running process, and rollback marker, then recover forward instead of deleting evidence".into(),
+                    ],
+                };
+                let _ = ops::finish(&ops_dir, &mut rec, result);
+            } else {
                 let _ = ops::finish(
                     &ops_dir,
                     &mut rec,
@@ -622,13 +833,6 @@ pub async fn join(
             Err(err)
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn worker_files_installed(layout: &Layout) -> bool {
-    layout.worker_config_dir().join("worker.toml").is_file()
-        && layout.worker_config_dir().join("token").is_file()
-        && layout.worker_unit().is_file()
 }
 
 fn join_floor_data_dirs(
@@ -660,21 +864,13 @@ fn join_floor_data_dirs(
     Ok(data_dirs)
 }
 
-fn open_join_floor_gates(
-    data_dirs: &[PathBuf],
-    operation: &str,
-) -> Result<Vec<PreFloorSwitch>, CtlError> {
-    let mut gates = Vec::new();
-    for data_dir in data_dirs {
-        match worker_floor::open_pre_floor_switch(data_dir, operation) {
-            Ok(gate) => gates.push(gate),
-            Err(detail) => {
-                let _ = cleanup_owned_join_gates(&gates, operation);
-                return Err(CtlError::Other(detail));
-            }
-        }
-    }
-    Ok(gates)
+fn workdir_owned_marker_preexisting(data_dir: &Path, operation: &str) -> bool {
+    matches!(
+        worker_floor::inspect_rollback_intent(data_dir),
+        worker_floor::RollbackIntent::Known {
+            operation: Some(existing)
+        } if existing == operation
+    )
 }
 
 fn cleanup_owned_join_gates(gates: &[PreFloorSwitch], operation: &str) -> Result<(), String> {
@@ -691,12 +887,72 @@ fn cleanup_owned_join_gates(gates: &[PreFloorSwitch], operation: &str) -> Result
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fail_prechange(gates: &[PreFloorSwitch], operation: &str, error: CtlError) -> CtlError {
-    match cleanup_owned_join_gates(gates, operation) {
-        Ok(()) => error,
-        Err(detail) => CtlError::Other(format!("{error}; {detail}")),
+fn cleanup_join_gates_on_failure(
+    gates: &[PreFloorSwitch],
+    operation: &str,
+    preserve_all: bool,
+    extra_preserved: bool,
+    detail: String,
+) -> CtlError {
+    let mut errors = Vec::new();
+    let mut preserved = preserve_all || extra_preserved;
+    for gate in gates {
+        if gate.preexisting || preserve_all {
+            preserved = true;
+            continue;
+        }
+        if let Err(error) = worker_floor::remove_owned_intent(&gate.data_dir, operation) {
+            errors.push(error);
+        }
     }
+    let mut text = detail;
+    if !errors.is_empty() {
+        text = format!("join_marker_cleanup_failed: {text}; {}", errors.join("; "));
+    }
+    if preserved {
+        CtlError::Other(format!("join_barrier_preserved: {text}"))
+    } else {
+        CtlError::Other(text)
+    }
+}
+
+fn open_join_floor_gates(
+    data_dirs: &[PathBuf],
+    operation: &str,
+    preserve_all: bool,
+) -> Result<Vec<PreFloorSwitch>, CtlError> {
+    let mut gates = Vec::new();
+    for data_dir in data_dirs {
+        let preexisting = workdir_owned_marker_preexisting(data_dir, operation);
+        match worker_floor::open_pre_floor_switch(data_dir, operation) {
+            Ok(mut gate) => {
+                gate.preexisting = preexisting;
+                gates.push(gate);
+            }
+            Err(detail) => {
+                return Err(cleanup_join_gates_on_failure(
+                    &gates,
+                    operation,
+                    preserve_all,
+                    preexisting,
+                    detail,
+                ));
+            }
+        }
+    }
+    Ok(gates)
+}
+
+fn fail_prechange(
+    gates: &[PreFloorSwitch],
+    operation: &str,
+    preserve_all: bool,
+    error: CtlError,
+) -> CtlError {
+    if gates.is_empty() {
+        return error;
+    }
+    cleanup_join_gates_on_failure(gates, operation, preserve_all, false, error.to_string())
 }
 
 fn settle_join_marker_after_success(layout: &Layout) -> Result<(), String> {
@@ -722,10 +978,13 @@ async fn run(
 ) -> Result<JoinReport, CtlError> {
     let home = worker::home_of(layout)?;
     let mut notes = Vec::new();
+    let prior_switch = rec.history.iter().any(|(_, phase)| phase == "switch");
+    if rec.details.join_resume != Some(true) && exchange_unresolved(rec) {
+        return Err(exchange_uncertain_error(rec, layout));
+    }
     let identity_owned = rec.details.join_resume == Some(true);
-    let needs_restart = rec.details.join_replace == Some(true) || args.replace;
     let resumed = if identity_owned {
-        Some((read_machine_id(layout)?, read_hub_url(layout)?))
+        Some(validate_pinned_identity(layout, rec)?)
     } else {
         None
     };
@@ -738,8 +997,12 @@ async fn run(
     let gate_dirs =
         join_floor_data_dirs(layout, version, identity_owned, &rec.details.join_gate_dirs)?;
     rec.details.join_gate_dirs = gate_dirs.clone();
-    ops::advance(ops_dir, rec, "release")?;
-    let gates = open_join_floor_gates(&gate_dirs, &rec.id.0)?;
+    if rec.history.iter().any(|(_, phase)| phase == "release") {
+        ops::checkpoint(ops_dir, rec)?;
+    } else {
+        ops::advance(ops_dir, rec, "release")?;
+    }
+    let gates = open_join_floor_gates(&gate_dirs, &rec.id.0, prior_switch)?;
 
     let assets = release::asset_names(version);
     let release_bin = layout.worker_release(version).join("bin/canterlot-worker");
@@ -757,7 +1020,9 @@ async fn run(
         };
         let (staged, fetched) = match staged_result {
             Ok(staged) => (staged, args.from_dir.is_none()),
-            Err(error) => return Err(fail_prechange(&gates, &rec.id.0, error)),
+            Err(error) => {
+                return Err(fail_prechange(&gates, &rec.id.0, prior_switch, error));
+            }
         };
         if staged.version != *version {
             let error = CtlError::Other(format!(
@@ -768,21 +1033,21 @@ async fn run(
             if fetched {
                 let _ = std::fs::remove_dir_all(&staged.dir);
             }
-            return Err(fail_prechange(&gates, &rec.id.0, error));
+            return Err(fail_prechange(&gates, &rec.id.0, prior_switch, error));
         }
         let Some(archive) = staged.files.get(&assets.worker) else {
             let error = CtlError::AssetMissing(assets.worker.clone());
             if fetched {
                 let _ = std::fs::remove_dir_all(&staged.dir);
             }
-            return Err(fail_prechange(&gates, &rec.id.0, error));
+            return Err(fail_prechange(&gates, &rec.id.0, prior_switch, error));
         };
         let installed = worker::install_release(layout, archive, version);
         if fetched {
             let _ = std::fs::remove_dir_all(&staged.dir);
         }
         if let Err(error) = installed {
-            return Err(fail_prechange(&gates, &rec.id.0, error));
+            return Err(fail_prechange(&gates, &rec.id.0, prior_switch, error));
         }
     }
 
@@ -792,13 +1057,31 @@ async fn run(
         // Агенты ищутся до обмена кода: код одноразовый, а запись тождества
         // должна случиться сразу после успешного обмена.
         let agents = worker::detect_agents(runner, None).await;
+        let before_exchange = rec.clone();
+        rec.details.join_exchange_uncertain = true;
         if let Err(error) = ops::advance(ops_dir, rec, "exchange") {
-            return Err(fail_prechange(&gates, &rec.id.0, error));
+            *rec = before_exchange;
+            return Err(CtlError::Other(format!(
+                "join_exchange_uncertain: exchange phase could not be recorded: {error}"
+            )));
         }
         let prepared = prepared_hub.expect("prepared hub is created before exchange");
         let joined = match redeem_code(args, addr, host, version, prepared).await {
             Ok(joined) => joined,
-            Err(error) => return Err(fail_prechange(&gates, &rec.id.0, error)),
+            Err(error) => {
+                if matches!(error, CtlError::JoinRefused(_)) {
+                    rec.details.join_exchange_uncertain = false;
+                    return Err(fail_prechange(&gates, &rec.id.0, prior_switch, error));
+                }
+                let message = error.to_string();
+                return Err(CtlError::Other(
+                    if message.starts_with("join_exchange_uncertain:") {
+                        message
+                    } else {
+                        format!("join_exchange_uncertain: {message}")
+                    },
+                ));
+            }
         };
         let hub_url = format!("https://{}", joined.hub.authority());
         if let Err(error) = worker::write_identity(
@@ -809,24 +1092,39 @@ async fn run(
             &hub_url,
             &agents,
         ) {
-            return Err(fail_prechange(&gates, &rec.id.0, error));
+            return Err(CtlError::Other(format!(
+                "join_exchange_uncertain: the hub accepted the join code but the worker identity could not be written durably: {error}"
+            )));
         }
+        let before_identity = rec.clone();
+        pin_join_identity(rec, &joined.ids, &hub_url);
         rec.details.join_resume = Some(true);
+        rec.details.join_exchange_uncertain = false;
         if let Err(error) = ops::advance(ops_dir, rec, "identity") {
-            return Err(fail_prechange(&gates, &rec.id.0, error));
+            *rec = before_identity;
+            return Err(CtlError::Other(format!(
+                "join_exchange_uncertain: identity checkpoint could not be recorded after the code exchange: {error}"
+            )));
         }
         notes.extend(joined.notes);
         (joined.ids.machine_id, hub_url)
     };
 
+    let preserve_barrier = completed_exchange_identity(rec) || prior_switch;
     if let Some(exe) = &host.self_exe {
         let own = Version::parse(env!("CARGO_PKG_VERSION"))?;
         if let Err(error) = worker::install_ctl(layout, exe, &own) {
-            return Err(fail_prechange(&gates, &rec.id.0, error));
+            if preserve_barrier {
+                return Err(error);
+            }
+            return Err(fail_prechange(&gates, &rec.id.0, prior_switch, error));
         }
     }
     if let Err(error) = ops::advance(ops_dir, rec, "switch") {
-        return Err(fail_prechange(&gates, &rec.id.0, error));
+        if preserve_barrier {
+            return Err(error);
+        }
+        return Err(fail_prechange(&gates, &rec.id.0, prior_switch, error));
     }
     match crate::fsx::replace_symlink_synced(
         &Path::new("releases").join(version.as_str()),
@@ -834,7 +1132,10 @@ async fn run(
     ) {
         Ok(()) => {}
         Err(crate::fsx::LinkSwitchError::BeforeRename(error)) => {
-            return Err(fail_prechange(&gates, &rec.id.0, error));
+            if preserve_barrier {
+                return Err(error);
+            }
+            return Err(fail_prechange(&gates, &rec.id.0, prior_switch, error));
         }
         Err(crate::fsx::LinkSwitchError::AfterRenameSync(error)) => {
             let mut message = format!(
@@ -869,7 +1170,7 @@ async fn run(
         worker::systemctl_user(&["enable", "--now", "canterlot-worker"]),
     )
     .await?;
-    if needs_restart {
+    if needs_restart(rec, args) {
         run_ok(
             runner,
             "systemctl --user restart",
@@ -910,6 +1211,10 @@ async fn run(
         hub_url,
         notes,
     })
+}
+
+fn needs_restart(rec: &OpRecord, args: &JoinArgs) -> bool {
+    rec.details.join_replace == Some(true) || args.replace
 }
 
 #[cfg(test)]
