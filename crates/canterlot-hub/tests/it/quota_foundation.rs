@@ -100,7 +100,12 @@ fn harness(name: &str, provider: &str, account: &str, models: &[&str]) -> Harnes
     }
 }
 
-async fn report(pool: &PgPool, owner: Uuid, machine: Uuid, harnesses: Vec<HarnessInfo>) {
+async fn report_released(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    harnesses: Vec<HarnessInfo>,
+) -> Vec<Uuid> {
     let report = MachineReport {
         worker_version: "test".into(),
         allowed_roots: vec!["/tmp".into()],
@@ -111,9 +116,39 @@ async fn report(pool: &PgPool, owner: Uuid, machine: Uuid, harnesses: Vec<Harnes
         harnesses,
         ..Default::default()
     };
-    machine_info::apply_report(pool, owner, machine, &report, Uuid::now_v7())
-        .await
-        .unwrap();
+    machine_info::apply_report_with_capabilities(
+        pool,
+        owner,
+        machine,
+        &report,
+        &[],
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn report(pool: &PgPool, owner: Uuid, machine: Uuid, harnesses: Vec<HarnessInfo>) {
+    report_released(pool, owner, machine, harnesses).await;
+}
+
+async fn binding_generation(
+    pool: &PgPool,
+    owner: Uuid,
+    key: &BindingKey,
+) -> Result<i64, sqlx::Error> {
+    Ok(sqlx::query_scalar(
+        "select coalesce((select generation from quota_binding_generations
+          where owner_id=$1 and machine_id=$2 and harness=$3
+            and group_kind=$4 and provider_group=$5), 0)",
+    )
+    .bind(owner)
+    .bind(key.machine_id)
+    .bind(&key.harness)
+    .bind(key.group.kind())
+    .bind(key.group.value())
+    .fetch_one(pool)
+    .await?)
 }
 
 fn gate() -> GateInputs {
@@ -4450,6 +4485,380 @@ async fn opencode_go_and_outside_attribute_weekly_samples_by_assignment(
     Ok(())
 }
 
+async fn filtered_pi_prefix_aba_rejects_late_stamped_fact(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    let kimi_model = "kimi-coding/k3";
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "work", &[codex_model, kimi_model])],
+    )
+    .await;
+    let control_machine = new_machine(&pool, owner, "aba-control").await;
+    report(
+        &pool,
+        owner,
+        control_machine,
+        vec![harness("codex", "codex", "work", &["gpt-6.1"])],
+    )
+    .await;
+    let control_key = BindingKey::new(control_machine, "codex", ProviderGroup::Native)?;
+    let control_generation = binding_generation(&pool, owner, &control_key).await?;
+
+    let (conversation, execution) =
+        live_conversation(&pool, owner, machine, "pi", codex_model).await;
+    let _input = submit_for(&pool, owner, conversation).await;
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id,
+        attempt: 1,
+        ..
+    } = outcome
+    else {
+        panic!("expected dispatch, got {outcome:?}");
+    };
+
+    // Последний openai-codex/* исчезает из каталога до первого захвата: подтверждённая
+    // модель всё ещё допустима, но ключ уже получил новое поколение.
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "work", &[kimi_model])],
+    )
+    .await;
+    let key = BindingKey::new(machine, "pi", ProviderGroup::Prefix("openai-codex".into()))?;
+    let generation_after_removal = binding_generation(&pool, owner, &key).await?;
+    let claimed = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("confirmed unlisted model remains claimable");
+    assert!(claimed.newly_claimed);
+    let assignment: (String, String, String, i64, String, String, String, String) = sqlx::query_as(
+        "select target_kind,subscription,account,binding_generation,group_kind,
+                provider_group,sent_model,model_evidence
+           from quota_dispatch_assignments where command_id=$1 and dispatch_attempt=1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        assignment,
+        (
+            "pair".into(),
+            "codex".into(),
+            "work".into(),
+            generation_after_removal,
+            "prefix".into(),
+            "openai-codex".into(),
+            codex_model.into(),
+            "confirmed".into(),
+        )
+    );
+
+    // Учётная запись возвращается A→B→A, пока префикс так и не появился в каталоге:
+    // поколение обязано вырасти, иначе замороженная привязка снова совпала бы.
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "other", &[kimi_model])],
+    )
+    .await;
+    let generation_other = binding_generation(&pool, owner, &key).await?;
+    assert!(
+        generation_other > generation_after_removal,
+        "unlisted extant prefix must bump on account change"
+    );
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "work", &[kimi_model])],
+    )
+    .await;
+    let generation_work = binding_generation(&pool, owner, &key).await?;
+    assert!(
+        generation_work > generation_other,
+        "unlisted extant prefix must bump on account return"
+    );
+    assert_eq!(
+        binding_generation(&pool, owner, &control_key).await?,
+        control_generation,
+        "other machine key is untouched"
+    );
+    let unrelated = BindingKey::new(machine, "pi", ProviderGroup::Prefix("openai".into()))?;
+    assert_eq!(
+        binding_generation(&pool, owner, &unrelated).await?,
+        0,
+        "prefix never present must not be backfilled"
+    );
+    let unchanged = vec![harness("pi", "pi", "work", &[kimi_model])];
+    let released = report_released(&pool, owner, machine, unchanged.clone()).await;
+    assert!(
+        released.is_empty(),
+        "identical report changed queues: {released:?}"
+    );
+    assert_eq!(
+        binding_generation(&pool, owner, &key).await?,
+        generation_work,
+        "identical report must not bump generation"
+    );
+
+    // Исчезновение и возврат харнесса тоже поднимают поколение существующего ключа.
+    report(&pool, owner, machine, vec![]).await;
+    let generation_absent = binding_generation(&pool, owner, &key).await?;
+    assert!(
+        generation_absent > generation_work,
+        "disappearing harness must bump extant unlisted key"
+    );
+    report(&pool, owner, machine, unchanged).await;
+    let generation_returned = binding_generation(&pool, owner, &key).await?;
+    assert!(
+        generation_returned > generation_absent,
+        "reappearing harness must bump extant unlisted key"
+    );
+    assert_eq!(
+        binding_generation(&pool, owner, &control_key).await?,
+        control_generation,
+        "other machine key stays untouched through harness ABA"
+    );
+
+    // Поздний SJ факт с прежней печатью подтверждается журналом, но не даёт эффектов.
+    let reset = now() + Duration::hours(2);
+    let before_holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    let before_inputs: i64 = sqlx::query_scalar(
+        "select count(*) from inputs where conversation_id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+    let before_limits: Option<Option<i32>> = sqlx::query_scalar(
+        "select five_hour_used_permille from provider_limits where provider='codex' and account='work'",
+    )
+    .fetch_optional(&pool)
+    .await?
+    .flatten();
+    let late_batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: execution.execution_id.to_string(),
+                        generation: execution.generation as u64,
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::LimitReached(LimitReached {
+                        execution_id: execution.execution_id.to_string(),
+                        provider: "pi".into(),
+                        window: LimitWindow::FiveHour as i32,
+                        resets_at_ms: reset.timestamp_millis() as u64,
+                        input_command_id: command_id.to_string(),
+                        account: "work".into(),
+                        model: String::new(),
+                    })),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        Ingest::new(pool.clone())
+            .apply_batch(
+                machine,
+                &seed.credential_digest(),
+                JournalKind::Sj,
+                &late_batch,
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 2 },
+        "stale late fact must still be acknowledged in the journal"
+    );
+    let after_holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(after_holds.0, before_holds.0, "stale fact must not add holds");
+    let episodes: i64 = sqlx::query_scalar(
+        "select count(*) from quota_episodes
+          where owner_id=$1 and subscription='codex' and account='work'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(episodes, 0, "stale fact must not open an episode");
+    let wakes: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs
+          where conversation_id=$1 and kind='wake'",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(wakes, 0, "stale fact must not schedule a wake");
+    let inputs_after: i64 = sqlx::query_scalar(
+        "select count(*) from inputs where conversation_id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(inputs_after, before_inputs, "stale fact must not add a resume");
+    let resume_pending: bool =
+        sqlx::query_scalar("select resume_pending from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert!(!resume_pending, "stale fact must not mark resume intent");
+    let snapshots: i64 = sqlx::query_scalar("select count(*) from limit_snapshots")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(snapshots, 0, "stale fact must not write numeric usage");
+    let limit_events: i64 = sqlx::query_scalar(
+        "select count(*) from events where kind='limit_reached' and conversation_id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(limit_events, 0, "stale fact must not emit a limit event");
+    let free: i64 = sqlx::query_scalar("select count(*) from free_tier_exhaustions")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(free, 0, "stale fact must not record a free-tier stop");
+    let after_limits: Option<Option<i32>> = sqlx::query_scalar(
+        "select five_hour_used_permille from provider_limits where provider='codex' and account='work'",
+    )
+    .fetch_optional(&pool)
+    .await?
+    .flatten();
+    assert_eq!(after_limits, before_limits, "stale fact must not write numeric limits");
+    let assignment_after: (String, String, String, i64, String, String, String, String) = sqlx::query_as(
+        "select target_kind,subscription,account,binding_generation,group_kind,
+                provider_group,sent_model,model_evidence
+           from quota_dispatch_assignments where command_id=$1 and dispatch_attempt=1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(assignment_after, assignment, "prior assignment must stay intact");
+
+    // Новая законная выдача после возврата метки получает текущее поколение и работает.
+    let (fresh_conv, fresh_exec) =
+        live_conversation(&pool, owner, machine, "pi", codex_model).await;
+    let _fresh_input = submit_for(&pool, owner, fresh_conv).await;
+    let outcome = dispatch_next(&pool, fresh_conv, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: fresh_command,
+        attempt: 1,
+        ..
+    } = outcome
+    else {
+        panic!("expected fresh dispatch, got {outcome:?}");
+    };
+    let fresh_claim = outbox::claim_for_send(&pool, &command_row(&pool, fresh_command).await)
+        .await?
+        .expect("fresh confirmed model admitted");
+    assert!(fresh_claim.newly_claimed);
+    let fresh_generation: i64 = sqlx::query_scalar(
+        "select binding_generation from quota_dispatch_assignments
+          where command_id=$1 and dispatch_attempt=1",
+    )
+    .bind(fresh_command)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        fresh_generation, generation_returned,
+        "new legitimate assignment must bind current generation"
+    );
+    let fresh_batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: fresh_exec.execution_id.to_string(),
+                        generation: fresh_exec.generation as u64,
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::LimitReached(LimitReached {
+                        execution_id: fresh_exec.execution_id.to_string(),
+                        provider: "pi".into(),
+                        window: LimitWindow::FiveHour as i32,
+                        resets_at_ms: reset.timestamp_millis() as u64,
+                        input_command_id: fresh_command.to_string(),
+                        account: "work".into(),
+                        model: String::new(),
+                    })),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        Ingest::new(pool.clone())
+            .apply_batch(
+                machine,
+                &seed.credential_digest(),
+                JournalKind::Sj,
+                &fresh_batch,
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let fresh_holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(fresh_conv)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        fresh_holds.0.iter().any(|hold| matches!(
+            hold,
+            HoldReason::QuotaExhausted {
+                provider,
+                account,
+                window,
+                ..
+            } if provider == "codex" && account == "work" && window == "five_hour"
+        )),
+        "fresh timestamped fact must create the pair hold: {:?}",
+        fresh_holds.0
+    );
+    let active_episode: String = sqlx::query_scalar(
+        "select subscription from quota_episodes
+          where owner_id=$1 and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(active_episode, "codex");
+    let fresh_wake: (String, String) = sqlx::query_as(
+        "select payload->>'provider', payload->>'account' from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'",
+    )
+    .bind(fresh_conv)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(fresh_wake, ("codex".into(), "work".into()));
+    Ok(())
+}
+
 /// Настоящие случаи на шаблоне базы хаба с откатом снимка перед каждым.
 #[tokio::test]
 async fn quota_foundation_cases() {
@@ -4476,5 +4885,6 @@ async fn quota_foundation_cases() {
         released_stamped_command_legacy_retry_never_uses_old_stamp,
         overlap_locks_only_relevant_runs,
         opencode_go_and_outside_attribute_weekly_samples_by_assignment,
+        filtered_pi_prefix_aba_rejects_late_stamped_fact,
     );
 }
