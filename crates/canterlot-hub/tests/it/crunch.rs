@@ -3286,7 +3286,7 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
             scheduler.tick(now),
             async {
                 let Some(proof) = spend_proof else {
-                    return Err(crunch::CrunchError::InvalidState);
+                    return Ok(SpendOutcome::NotHeld);
                 };
                 crunch::spend_reserve(
                     &pool,
