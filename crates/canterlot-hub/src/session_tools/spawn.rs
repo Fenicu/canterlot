@@ -2058,7 +2058,7 @@ async fn allow(conn: &mut PgConnection, launch: Launch<'_>) -> Result<Started, T
             })
             .map(|decision| decision.expected_minutes)
             .unwrap_or(super::routing::DEFAULT_EXPECTED_MINUTES);
-        let remote = launch.machine != launch.parent.machine_id;
+        let remote = launch.spec.machine_id.is_some();
         if let Err(reason) = super::routing::recheck_exact_target(
             conn,
             launch.owner,
