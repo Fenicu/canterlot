@@ -370,6 +370,8 @@ pub(crate) async fn reserve_active_reset_in_tx(
 pub(crate) const MODEL_PAIR_BUSY: &str = "model fallback pair is busy";
 /// Маркер несогласованного снимка владельца после ограниченного числа повторов.
 pub(crate) const MODEL_SNAPSHOT_BUSY: &str = "model fallback snapshot is busy";
+/// Маркер дрейфа проверенного набора разговоров/пар при записи привязки.
+pub(crate) const BINDING_SCOPE_BUSY: &str = "binding reconcile scope is busy";
 
 /// Выбрать первый согласованный снимок из ограниченной серии чтений; пустая серия
 /// означает, что страж менялся на каждом чтении и транзакцию нужно повторить.
@@ -383,7 +385,7 @@ fn finish_snapshot_rereads<T>(
         .ok_or_else(|| sqlx::Error::Protocol(MODEL_SNAPSHOT_BUSY.to_owned()))
 }
 
-async fn try_lock_binding_group_advisory_in_tx(
+async fn try_lock_binding_group_advisory_shared_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     machine_id: Uuid,
@@ -391,7 +393,7 @@ async fn try_lock_binding_group_advisory_in_tx(
     group: &crate::quota_identity::ProviderGroup,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "select pg_try_advisory_xact_lock(hashtextextended(
+        "select pg_try_advisory_xact_lock_shared(hashtextextended(
             'canterlot:binding-group:' || $1::text || ':' || $2::text || ':' || $3 || ':' || $4 || ':' || $5, 0))",
     )
     .bind(owner_id)
@@ -436,13 +438,40 @@ pub(crate) async fn guard_model_fallback_pair_in_tx(
     machine_id: Uuid,
     delivery: &crate::limits_exemption::ResolvedDelivery,
 ) -> Result<(), sqlx::Error> {
-    let Some(pair) = delivery.pair() else {
-        let Ok(group) =
-            crate::quota_identity::binding_group_for_model(&delivery.harness, &delivery.model)
-        else {
-            return Ok(());
-        };
-        if try_lock_binding_group_advisory_in_tx(
+    // Порядок тот же, что у писателя привязки: сначала строка/пара, затем общий
+    // замок группы. Все замки неблокирующие: под очередью ждать нельзя.
+    if let Some(pair) = delivery.pair() {
+        let locked = sqlx::query_scalar::<_, String>(
+            "select provider from provider_limits
+              where provider=$1 and account=$2 for share nowait",
+        )
+        .bind(&pair.subscription)
+        .bind(&pair.account)
+        .fetch_optional(&mut *conn)
+        .await;
+        match locked {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if !crate::limits::try_lock_limit_pair_advisory_in_tx(
+                    &mut *conn,
+                    owner_id,
+                    &pair.subscription,
+                    &pair.account,
+                )
+                .await?
+                {
+                    return Err(sqlx::Error::Protocol(MODEL_PAIR_BUSY.to_owned()));
+                }
+            }
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+                return Err(sqlx::Error::Protocol(MODEL_PAIR_BUSY.to_owned()));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if let Ok(group) =
+        crate::quota_identity::binding_group_for_model(&delivery.harness, &delivery.model)
+        && !try_lock_binding_group_advisory_shared_in_tx(
             &mut *conn,
             owner_id,
             machine_id,
@@ -450,40 +479,10 @@ pub(crate) async fn guard_model_fallback_pair_in_tx(
             &group,
         )
         .await?
-        {
-            return Ok(());
-        }
+    {
         return Err(sqlx::Error::Protocol(MODEL_PAIR_BUSY.to_owned()));
-    };
-    let locked = sqlx::query_scalar::<_, String>(
-        "select provider from provider_limits
-          where provider=$1 and account=$2 for share nowait",
-    )
-    .bind(&pair.subscription)
-    .bind(&pair.account)
-    .fetch_optional(&mut *conn)
-    .await;
-    match locked {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => {
-            if crate::limits::try_lock_limit_pair_advisory_in_tx(
-                &mut *conn,
-                owner_id,
-                &pair.subscription,
-                &pair.account,
-            )
-            .await?
-            {
-                Ok(())
-            } else {
-                Err(sqlx::Error::Protocol(MODEL_PAIR_BUSY.to_owned()))
-            }
-        }
-        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
-            Err(sqlx::Error::Protocol(MODEL_PAIR_BUSY.to_owned()))
-        }
-        Err(error) => Err(error),
     }
+    Ok(())
 }
 
 /// Удержания резерва для ещё не начатого/возобновляемого разговора по его
@@ -2394,6 +2393,68 @@ pub(crate) async fn remember_conversation_effective_in_tx(
     Ok(())
 }
 
+async fn load_reconcile_snapshot(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<QuotaSnapshot, sqlx::Error> {
+    let mut reads = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let read = crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await?;
+        let stable = read.is_some();
+        reads.push(read);
+        if stable {
+            break;
+        }
+    }
+    finish_snapshot_rereads(reads)
+}
+
+#[cfg(feature = "testkit")]
+#[derive(Clone)]
+pub struct ReconcileGuardGate {
+    pub entered: std::sync::Arc<tokio::sync::Notify>,
+    pub release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(feature = "testkit")]
+static RECONCILE_GUARD_STALLS: std::sync::Mutex<Vec<(Uuid, ReconcileGuardGate)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Управляемая остановка перед замком пары/группы под очередью для проверки
+/// гонки с уже зафиксированным писателем привязки.
+#[cfg(feature = "testkit")]
+pub fn arm_reconcile_guard_stall(conversation_id: Uuid) -> ReconcileGuardGate {
+    let gate = ReconcileGuardGate {
+        entered: std::sync::Arc::new(tokio::sync::Notify::new()),
+        release: std::sync::Arc::new(tokio::sync::Notify::new()),
+    };
+    RECONCILE_GUARD_STALLS
+        .lock()
+        .expect("reconcile guard stalls")
+        .push((conversation_id, gate.clone()));
+    gate
+}
+
+#[cfg(feature = "testkit")]
+async fn stall_before_reconcile_guard(conversation_id: Uuid) {
+    let gate = {
+        let mut stalls = RECONCILE_GUARD_STALLS
+            .lock()
+            .expect("reconcile guard stalls");
+        stalls
+            .iter()
+            .position(|(id, _)| *id == conversation_id)
+            .map(|index| stalls.remove(index).1)
+    };
+    if let Some(gate) = gate {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+}
+
+#[cfg(not(feature = "testkit"))]
+async fn stall_before_reconcile_guard(_conversation_id: Uuid) {}
+
 pub(crate) async fn reconcile_exemption_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
@@ -2408,51 +2469,69 @@ pub(crate) async fn reconcile_exemption_in_tx(
     let Some((owner_id, machine_id)) = owner else {
         return Ok(false);
     };
-    // `None` от guarded-чтения значит «страж изменился, перечитай», а не «пусто»:
-    // без устойчивого снимка откат модели нельзя коммитить без сверки и замка пары.
-    let mut reads = Vec::with_capacity(4);
+    // Писатель привязки мог зафиксироваться между разрешением и взятым общим
+    // замком группы: после стражей снимок перепроверяется и разрешение
+    // повторяется ограниченное число раз, без ожидания под очередью.
     for _ in 0..4 {
-        let read = crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await?;
-        let stable = read.is_some();
-        reads.push(read);
-        if stable {
-            break;
+        let snapshot = load_reconcile_snapshot(&mut *conn, owner_id).await?;
+        let Some(delivery) = crate::limits_exemption::resolve_next_for_snapshot_in_tx(
+            &mut *conn,
+            &snapshot,
+            conversation_id,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        stall_before_reconcile_guard(conversation_id).await;
+        guard_model_fallback_pair_in_tx(&mut *conn, owner_id, machine_id, &delivery).await?;
+        let Some(after) =
+            crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await?
+        else {
+            continue;
+        };
+        if after.guard() != snapshot.guard() {
+            continue;
         }
-    }
-    let snapshot = finish_snapshot_rereads(reads)?;
-    let Some(delivery) = crate::limits_exemption::resolve_next_for_snapshot_in_tx(
-        &mut *conn,
-        &snapshot,
-        conversation_id,
-    )
-    .await?
-    else {
-        return Ok(false);
-    };
-    guard_model_fallback_pair_in_tx(&mut *conn, owner_id, machine_id, &delivery).await?;
-    let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
-        .fetch_one(&mut *conn)
+        let Some(delivery_now) = crate::limits_exemption::resolve_next_for_snapshot_in_tx(
+            &mut *conn,
+            &after,
+            conversation_id,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        if delivery_signature(&delivery_now) != delivery_signature(&delivery) {
+            guard_model_fallback_pair_in_tx(&mut *conn, owner_id, machine_id, &delivery_now)
+                .await?;
+            continue;
+        }
+        let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?;
+        let changed = reconcile_queue_with_snapshot_in_tx(
+            &mut *conn,
+            owner_id,
+            conversation_id,
+            machine_id,
+            queue,
+            &delivery_now,
+            now,
+            false,
+            &[],
+        )
         .await?;
-    let changed = reconcile_queue_with_snapshot_in_tx(
-        &mut *conn,
-        owner_id,
-        conversation_id,
-        machine_id,
-        queue,
-        &delivery,
-        now,
-        false,
-        &[],
-    )
-    .await?;
-    if !changed {
-        return Ok(false);
+        if !changed {
+            return Ok(false);
+        }
+        clear_resume_in_tx(conn, conversation_id, None, correlation_id).await?;
+        let slot = queue.slot()?;
+        queue.save(conn, &slot, None, correlation_id).await?;
+        release_held_notifications_in_tx(conn, conversation_id, now).await?;
+        return Ok(true);
     }
-    clear_resume_in_tx(conn, conversation_id, None, correlation_id).await?;
-    let slot = queue.slot()?;
-    queue.save(conn, &slot, None, correlation_id).await?;
-    release_held_notifications_in_tx(conn, conversation_id, now).await?;
-    Ok(true)
+    Err(sqlx::Error::Protocol(MODEL_SNAPSHOT_BUSY.to_owned()))
 }
 
 fn resolved_next_from_row(
@@ -2527,6 +2606,47 @@ async fn owner_queue_pairs_in_tx(
     .await
 }
 
+/// Проверенный и уже запертый набор разговоров и пар для записи привязки:
+/// пересчёт не расширяет его и не ждёт недостающие строки пар под очередью.
+pub(crate) struct CheckedBindingScope {
+    pub conversation_ids: BTreeSet<Uuid>,
+    pub providers: BTreeSet<(String, String)>,
+    pub locked_providers: BTreeSet<(String, String)>,
+}
+
+async fn guard_checked_binding_providers_in_tx(
+    conn: &mut PgConnection,
+    checked: &CheckedBindingScope,
+) -> Result<(), sqlx::Error> {
+    for (provider, account) in &checked.providers {
+        if checked
+            .locked_providers
+            .contains(&(provider.clone(), account.clone()))
+        {
+            continue;
+        }
+        let found = sqlx::query_scalar::<_, String>(
+            "select provider from provider_limits
+              where provider=$1 and account=$2 for share nowait",
+        )
+        .bind(provider)
+        .bind(account)
+        .fetch_optional(&mut *conn)
+        .await;
+        match found {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err(sqlx::Error::Protocol(BINDING_SCOPE_BUSY.to_owned()));
+            }
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+                return Err(sqlx::Error::Protocol(BINDING_SCOPE_BUSY.to_owned()));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_scoped_with_in_tx(
     conn: &mut PgConnection,
@@ -2539,6 +2659,7 @@ async fn reconcile_scoped_with_in_tx(
     relabelled: &[RelabelChange],
     changed_key: Option<&crate::quota_identity::BindingKey>,
     all_owner: bool,
+    checked: Option<&CheckedBindingScope>,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     if !all_owner
         && machine_id.is_none()
@@ -2646,6 +2767,12 @@ async fn reconcile_scoped_with_in_tx(
         }
     }
     if candidates.is_empty() {
+        if let Some(checked) = checked {
+            if !checked.conversation_ids.is_empty() {
+                return Err(sqlx::Error::Protocol(BINDING_SCOPE_BUSY.to_owned()));
+            }
+            guard_checked_binding_providers_in_tx(&mut *conn, checked).await?;
+        }
         return Ok(Vec::new());
     }
     let mut providers: BTreeSet<(String, String)> = affected_set
@@ -2674,8 +2801,15 @@ async fn reconcile_scoped_with_in_tx(
             }
         }
     }
-    for (provider, account) in &providers {
-        limits::lock_provider_existing(&mut *conn, provider, account).await?;
+    if let Some(checked) = checked {
+        if candidates != checked.conversation_ids || !providers.is_subset(&checked.providers) {
+            return Err(sqlx::Error::Protocol(BINDING_SCOPE_BUSY.to_owned()));
+        }
+        guard_checked_binding_providers_in_tx(&mut *conn, checked).await?;
+    } else {
+        for (provider, account) in &providers {
+            limits::lock_provider_existing(&mut *conn, provider, account).await?;
+        }
     }
     let ids: Vec<Uuid> = candidates.iter().copied().collect();
     let mut queues = lock_queues(&mut *conn, &ids).await?;
@@ -2685,9 +2819,11 @@ async fn reconcile_scoped_with_in_tx(
         .collect();
     let fresh_snapshot = load_owner_snapshot_guarded(&mut *conn, owner_id).await?;
     if fresh_snapshot.guard() != snapshot.guard() {
-        return Err(sqlx::Error::Protocol(
-            "quota snapshot changed while reconciling owner".into(),
-        ));
+        return Err(sqlx::Error::Protocol(if checked.is_some() {
+            BINDING_SCOPE_BUSY.to_owned()
+        } else {
+            "quota snapshot changed while reconciling owner".into()
+        }));
     }
     let mut fresh_deliveries = crate::limits_exemption::resolve_owner_conversations_with_snapshot(
         &mut *conn,
@@ -2869,6 +3005,7 @@ pub async fn reconcile_after_report_in_tx(
         &changes,
         None,
         true,
+        None,
     )
     .await
 }
@@ -2910,6 +3047,7 @@ pub async fn reconcile_machine_catalog_in_tx(
         &changes,
         None,
         false,
+        None,
     )
     .await
 }
@@ -2936,6 +3074,31 @@ pub async fn reconcile_binding_change_in_tx(
         &[],
         Some(key),
         false,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn reconcile_binding_change_checked_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    key: &crate::quota_identity::BindingKey,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+    checked: &CheckedBindingScope,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    reconcile_scoped_with_in_tx(
+        conn,
+        owner_id,
+        now,
+        correlation_id,
+        Some(key.machine_id),
+        &[],
+        &[],
+        &[],
+        Some(key),
+        false,
+        Some(checked),
     )
     .await
 }

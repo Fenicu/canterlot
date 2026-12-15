@@ -937,6 +937,52 @@ fn resolve_row_delivery(
     )
 }
 
+/// Уже выданная, но ещё ни разу не захваченная попытка: слот `dispatching`
+/// указывает на ожидающий ввод, команда ещё не захвачена и не менялась.
+#[derive(sqlx::FromRow)]
+struct UnclaimedAttemptRow {
+    conversation_id: Uuid,
+    input_id: Uuid,
+    command_id: Uuid,
+    dispatch_attempt: i32,
+    execution_id: Option<Uuid>,
+    execution_generation: Option<i64>,
+    payload: Option<serde_json::Value>,
+    input_state: String,
+    delivery_state: String,
+}
+
+fn resolve_attempt_delivery(
+    snapshot: &QuotaSnapshot,
+    owner_id: Uuid,
+    row: &ConversationWaitRow,
+    attempt: &UnclaimedAttemptRow,
+) -> (crate::limits_exemption::ResolvedDelivery, String, bool) {
+    let settings_model = attempt
+        .payload
+        .as_ref()
+        .and_then(|value| value.get("settings"))
+        .and_then(|settings| settings.get("model"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned);
+    let pending = settings_model.is_some();
+    let sent_model = settings_model.as_deref().unwrap_or(&row.model);
+    let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+        snapshot,
+        owner_id,
+        row.machine_id,
+        &row.harness,
+        sent_model,
+        pending,
+    );
+    (delivery, sent_model.to_owned(), pending)
+}
+
+fn attempt_wait_line(count: i64) -> String {
+    format!("Ожидает первую выдачу сообщений: {count}")
+}
+
 struct PendingWake {
     payload: serde_json::Value,
     epoch_not_stale: bool,
@@ -1093,6 +1139,36 @@ async fn build_impacts(
             .or_default()
             .push(input_id);
     }
+    let attempt_rows: Vec<UnclaimedAttemptRow> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "select q.conversation_id, i.id as input_id, i.command_id,
+                    c.dispatch_attempt, c.execution_id, c.execution_generation, c.payload,
+                    i.state as input_state, c.delivery_state
+               from queue_state q
+               join inputs i on i.id=q.run_slot_input_id and i.conversation_id=q.conversation_id
+               join commands c on c.id=i.command_id
+              where q.conversation_id=any($1)
+                and q.run_slot='dispatching'
+                and q.run_slot_attempt=c.dispatch_attempt
+                and c.kind='deliver_input'
+                and c.delivery_state='pending'
+                and c.dispatch_claimed_at is null
+                and i.state='dispatched'
+              order by q.conversation_id, i.id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    let mut attempts_by_conversation: BTreeMap<Uuid, Vec<UnclaimedAttemptRow>> = BTreeMap::new();
+    for attempt in attempt_rows {
+        attempts_by_conversation
+            .entry(attempt.conversation_id)
+            .or_default()
+            .push(attempt);
+    }
     let wake_rows: Vec<(Uuid, Uuid, serde_json::Value)> = if ids.is_empty() {
         Vec::new()
     } else {
@@ -1238,14 +1314,62 @@ async fn build_impacts(
         let proposed_delivery = resolve_row_delivery(proposed_snapshot, owner_id, &row);
         let group =
             quota_identity::binding_group_for_model(&row.harness, &current_delivery.model).ok();
-        if group.as_ref() != Some(&key.group) {
+        let row_in_group = group.as_ref() == Some(&key.group);
+        let raw_attempts = attempts_by_conversation.remove(&row.id).unwrap_or_default();
+        let mut attempt_materials = Vec::new();
+        let mut relevant_attempts = 0_i64;
+        let mut attempt_target_changed = false;
+        let mut attempt_conflict_now = false;
+        let mut attempt_conflict_next = false;
+        for attempt in raw_attempts {
+            let (attempt_current, sent_model, pending) =
+                resolve_attempt_delivery(snapshot, owner_id, &row, &attempt);
+            let (attempt_proposed, _, _) =
+                resolve_attempt_delivery(proposed_snapshot, owner_id, &row, &attempt);
+            let attempt_group =
+                quota_identity::binding_group_for_model(&row.harness, &attempt_current.model).ok();
+            if !row_in_group && attempt_group.as_ref() != Some(&key.group) {
+                continue;
+            }
+            relevant_attempts += 1;
+            let attempt_current_canonical = canonical_target(&attempt_current.identity);
+            let attempt_proposed_canonical = canonical_target(&attempt_proposed.identity);
+            if attempt_current_canonical != attempt_proposed_canonical {
+                attempt_target_changed = true;
+            }
+            attempt_conflict_now |=
+                matches!(attempt_current.identity, QuotaIdentity::Conflict { .. });
+            attempt_conflict_next |=
+                matches!(attempt_proposed.identity, QuotaIdentity::Conflict { .. });
+            attempt_materials.push(serde_json::json!({
+                "input_id": attempt.input_id,
+                "command_id": attempt.command_id,
+                "dispatch_attempt": attempt.dispatch_attempt,
+                "execution_id": attempt.execution_id,
+                "execution_generation": attempt.execution_generation,
+                "input_state": attempt.input_state,
+                "delivery_state": attempt.delivery_state,
+                "slot": {
+                    "kind": "dispatching",
+                    "input_id": attempt.input_id,
+                    "attempt": attempt.dispatch_attempt,
+                },
+                "claim_state": "unclaimed",
+                "model": sent_model,
+                "pending": pending,
+                "current": attempt_current_canonical,
+                "proposed": attempt_proposed_canonical,
+            }));
+        }
+        if !row_in_group && attempt_materials.is_empty() {
             continue;
         }
         let queued_ids = queued_by_conversation
             .get(&row.id)
             .cloned()
             .unwrap_or_default();
-        let queued_inputs = queued_ids.len() as i64;
+        let queued_only = queued_ids.len() as i64;
+        let queued_inputs = queued_only + relevant_attempts;
         let raw_wakes = wakes_by_conversation
             .get(&row.id)
             .map(Vec::as_slice)
@@ -1298,7 +1422,7 @@ async fn build_impacts(
             || old_wake_count > 0
             || has_grant
             || override_present;
-        let (current_waiting, current_other) =
+        let (mut current_waiting, current_other) =
             quota_wait_lines(&row.hold_reasons.0, &row.pause_reasons.0);
         let current_resolution = resolution_view(&current_delivery.identity);
         let proposed_resolution = resolution_view(&proposed_delivery.identity);
@@ -1348,12 +1472,21 @@ async fn build_impacts(
         if !current_has_waiting && !proposed_has_waiting {
             continue;
         }
-        let (proposed_waiting, proposed_other) =
+        let (mut proposed_waiting, proposed_other) =
             quota_wait_lines(&proposed_holds, &proposed_pauses);
+        if relevant_attempts > 0 {
+            let line = attempt_wait_line(relevant_attempts);
+            current_waiting.push(line.clone());
+            current_waiting.sort();
+            current_waiting.dedup();
+            proposed_waiting.push(line);
+            proposed_waiting.sort();
+            proposed_waiting.dedup();
+        }
         let reserve_revoked = apply_changes && (has_grant || override_present);
         let current_target = resolution_summary(&current_resolution).to_owned();
         let proposed_target = resolution_summary(&proposed_resolution).to_owned();
-        let target_changed = current_canonical != proposed_canonical;
+        let target_changed = current_canonical != proposed_canonical || attempt_target_changed;
         let removed: Vec<String> = current_waiting
             .iter()
             .filter(|line| !proposed_waiting.contains(line))
@@ -1364,8 +1497,10 @@ async fn build_impacts(
             .filter(|line| !current_waiting.contains(line))
             .cloned()
             .collect();
-        let conflict_now = matches!(current_delivery.identity, QuotaIdentity::Conflict { .. });
-        let conflict_next = matches!(proposed_delivery.identity, QuotaIdentity::Conflict { .. });
+        let conflict_now = matches!(current_delivery.identity, QuotaIdentity::Conflict { .. })
+            || attempt_conflict_now;
+        let conflict_next = matches!(proposed_delivery.identity, QuotaIdentity::Conflict { .. })
+            || attempt_conflict_next;
         let effect = if conflict_next && !conflict_now {
             LimitImpactEffect::Conflict
         } else if !removed.is_empty() {
@@ -1436,8 +1571,13 @@ async fn build_impacts(
         if proposed_other {
             reason_parts.push("Другие паузы и удержания очереди сохранятся.".to_owned());
         }
-        if queued_inputs > 0 {
-            reason_parts.push(format!("В очереди ждёт сообщений: {queued_inputs}."));
+        if queued_only > 0 {
+            reason_parts.push(format!("В очереди ждёт сообщений: {queued_only}."));
+        }
+        if relevant_attempts > 0 {
+            reason_parts.push(format!(
+                "Ожидает первую выдачу сообщений: {relevant_attempts}."
+            ));
         }
         if apply_changes {
             let mut wake_jobs: Vec<serde_json::Value> = wakes
@@ -1445,7 +1585,7 @@ async fn build_impacts(
                 .map(|wake| wake_material(&wake.payload))
                 .collect();
             wake_jobs.sort_by_key(|value| value.to_string());
-            material.push(serde_json::json!({
+            let mut entry = serde_json::json!({
                 "conversation_id": row.id,
                 "effect": serde_json::to_value(effect).unwrap_or(serde_json::Value::Null),
                 "current": {
@@ -1470,7 +1610,11 @@ async fn build_impacts(
                     "cancelled": wakes_cancelled,
                     "jobs": wake_jobs,
                 },
-            }));
+            });
+            if !attempt_materials.is_empty() {
+                entry["unclaimed_attempts"] = serde_json::Value::Array(attempt_materials);
+            }
+            material.push(entry);
         }
         impacts.push(LimitWaitingImpactView {
             conversation_id: row.id,
@@ -2023,11 +2167,11 @@ async fn lock_binding_providers_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     providers: &BTreeSet<(String, String)>,
-) -> Result<(), sqlx::Error> {
+) -> Result<BTreeSet<(String, String)>, sqlx::Error> {
     if providers.is_empty() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
-    loop {
+    for _ in 0..4 {
         let mut savepoint = conn.begin().await?; // db::begin: savepoint
         let mut locked = BTreeSet::new();
         for (provider, account) in providers {
@@ -2053,9 +2197,24 @@ async fn lock_binding_providers_in_tx(
         }
         if stable {
             savepoint.commit().await?;
-            return Ok(());
+            return Ok(locked);
         }
         savepoint.rollback().await?;
+    }
+    Err(sqlx::Error::Protocol(crunch::BINDING_SCOPE_BUSY.to_owned()))
+}
+
+fn binding_write_error(error: sqlx::Error, current_revision: i64) -> LimitSourcesError {
+    match error {
+        sqlx::Error::Protocol(ref message)
+            if matches!(
+                message.as_str(),
+                crunch::BINDING_SCOPE_BUSY | crunch::MODEL_PAIR_BUSY
+            ) =>
+        {
+            LimitSourcesError::Conflict { current_revision }
+        }
+        other => LimitSourcesError::from(other),
     }
 }
 
@@ -2120,7 +2279,9 @@ pub async fn apply_in_tx(
     let mut providers: BTreeSet<(String, String)> =
         scope_before.providers.iter().cloned().collect();
     providers.extend(scope_after.providers.iter().cloned());
-    lock_binding_providers_in_tx(&mut *conn, owner_id, &providers).await?;
+    let locked_providers = lock_binding_providers_in_tx(&mut *conn, owner_id, &providers)
+        .await
+        .map_err(|error| binding_write_error(error, snapshot.binding_revision))?;
     crunch::lock_binding_group_advisory_in_tx(
         &mut *conn,
         owner_id,
@@ -2219,6 +2380,11 @@ pub async fn apply_in_tx(
             current_revision: snapshot.binding_revision,
         });
     }
+    let checked = crunch::CheckedBindingScope {
+        conversation_ids: checked_ids,
+        providers: checked_providers,
+        locked_providers,
+    };
     match &body.action {
         LimitSourceAction::Auto => {
             quota_store::reset_override_in_tx(&mut *conn, owner_id, &key, body.revision).await?;
@@ -2232,9 +2398,16 @@ pub async fn apply_in_tx(
                 .await?;
         }
     }
-    let affected =
-        crunch::reconcile_binding_change_in_tx(&mut *conn, owner_id, &key, now, correlation_id)
-            .await?;
+    let affected = crunch::reconcile_binding_change_checked_in_tx(
+        &mut *conn,
+        owner_id,
+        &key,
+        now,
+        correlation_id,
+        &checked,
+    )
+    .await
+    .map_err(|error| binding_write_error(error, snapshot.binding_revision))?;
     let view = view_in_tx(&mut *conn, owner_id).await?;
     Ok((view, affected))
 }

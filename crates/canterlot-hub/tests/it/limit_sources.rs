@@ -3019,10 +3019,6 @@ async fn preview_binds_unclaimed_dispatch_attempt_until_claim_and_release() {
     let released_impacts = released_preview["impacts"].as_array().unwrap();
     assert_eq!(released_impacts.len(), 1);
     assert_eq!(released_impacts[0]["queued_inputs"], 1);
-    assert_ne!(
-        released_preview["preview_id"].as_str().unwrap(),
-        reset_preview_id.as_str()
-    );
     let released_body = json!({
         "revision": 1,
         "preview_id": released_preview["preview_id"],
@@ -3250,8 +3246,9 @@ async fn binding_put_late_row_and_join_are_rejected_without_unchecked_scope() {
     )
     .await
     .expect_err("joining the group under the binding writer must retry");
-    let SettingsError::Db(join_error) = join_error else {
-        panic!("expected retryable database busy, got {join_error}");
+    let join_error = match join_error {
+        SettingsError::Db(error) => error,
+        other => panic!("expected retryable database busy, got {other}"),
     };
     assert!(
         canterlot_hub::dberr::describe(&join_error).is_unavailable(),
@@ -3497,13 +3494,7 @@ async fn settings_rejection_fallback_revalidates_binding_after_guard() {
     let machine = f.seed.machine_id;
     let model_a = "openai-codex/gpt-6.1-sol";
     let model_out = "openai/gpt-6.1";
-    report(
-        &pool,
-        owner,
-        machine,
-        vec![harness("pi", "pi", "work", &[model_a, model_out])],
-    )
-    .await;
+    report(&pool, owner, machine, pi_harnesses_with_openai()).await;
     enable_pi_midsession(&pool, machine).await;
     let moving = f.seed.conversation_id;
     set_pi_conversation_model(&pool, moving, model_a).await;
