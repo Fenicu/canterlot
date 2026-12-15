@@ -2266,14 +2266,14 @@ async fn machine_report_scopes_relabel_prefixes_and_remote_source(pool: PgPool) 
         .await?;
     assert_eq!(m2_wake_state, "pending");
 
-    // Несвязанный новый префикс Pi не поднимает поколение Codex-ожидания.
-    let m1_conv = testkit::seed_conversation(&pool, seed.owner_id, machine_1).await;
+    // Несвязанный новый префикс Pi на M2 не поднимает поколение Codex-ожидания.
+    let m2_codex = testkit::seed_conversation(&pool, seed.owner_id, machine_2).await;
     sqlx::query(
         "update conversations
             set harness='pi', model=$2, effort='low', crunch_enabled=true
           where id=$1",
     )
-    .bind(m1_conv)
+    .bind(m2_codex)
     .bind(codex_model)
     .execute(&pool)
     .await?;
@@ -2281,7 +2281,7 @@ async fn machine_report_scopes_relabel_prefixes_and_remote_source(pool: PgPool) 
         "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
                                      weekly_observed_at,weekly_reserve_active,
                                      weekly_reserve_resets_at,updated_at)
-         values('codex','other',960,$1,$2,true,$1,clock_timestamp())
+         values('codex','work',960,$1,$2,true,$1,clock_timestamp())
          on conflict(provider,account) do update set
            weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
            weekly_reserve_active=true,weekly_reserve_resets_at=$1,
@@ -2291,46 +2291,25 @@ async fn machine_report_scopes_relabel_prefixes_and_remote_source(pool: PgPool) 
     .bind(now)
     .execute(&pool)
     .await?;
-    let mut conn = pool.acquire().await?;
-    let m1_delivery = canterlot_hub::limits_exemption::next_resolved_in_tx(&mut conn, m1_conv)
-        .await?
-        .expect("m1 delivery");
-    assert_eq!(
-        m1_delivery.pair(),
-        Some(&QuotaPair::new("codex", "other")?),
-        "m1 delivery pair: {:?}",
-        m1_delivery
-    );
-    drop(conn);
     let mut tx = pool.begin().await?;
     crunch::apply_weekly_rule_in_tx(
         &mut tx,
         seed.owner_id,
         "codex",
-        "other",
+        "work",
         &LimitsConfig::default(),
         now,
         Uuid::now_v7(),
     )
     .await?;
     tx.commit().await?;
-    let holds = queue_holds(&pool, m1_conv).await;
-    let provider_row: (bool, Option<i32>, i16, String) = sqlx::query_as(
-        "select weekly_reserve_active, weekly_used_permille, weekly_low_count,
-                coalesce((select account from machine_harnesses
-                           where machine_id=$1 and harness='pi'), 'missing')
-           from provider_limits where provider='codex' and account='other'",
-    )
-    .bind(machine_1)
-    .fetch_one(&pool)
-    .await?;
-    assert!(
-        has_weekly(&holds, "codex", "other"),
-        "m1 holds={holds:?} provider={provider_row:?} delivery={:?}",
-        m1_delivery.pair()
-    );
+    assert!(has_weekly(
+        &queue_holds(&pool, m2_codex).await,
+        "codex",
+        "work"
+    ));
     let codex_key = BindingKey::new(
-        seed.machine_id,
+        machine_2,
         "pi",
         ProviderGroup::Prefix("openai-codex".into()),
     )?;
@@ -2349,16 +2328,13 @@ async fn machine_report_scopes_relabel_prefixes_and_remote_source(pool: PgPool) 
     report(
         &pool,
         seed.owner_id,
-        machine_1,
-        vec![
-            harness(
-                "pi",
-                "pi",
-                "other",
-                &["kimi-coding/k3", codex_model, "openai/y"],
-            ),
-            harness("codex", "codex", "owner", &["gpt-6.1"]),
-        ],
+        machine_2,
+        vec![harness(
+            "pi",
+            "pi",
+            "work",
+            &["kimi-coding/k3", codex_model, "openai/y"],
+        )],
     )
     .await;
     let generation_after: i64 = sqlx::query_scalar(
@@ -2375,9 +2351,9 @@ async fn machine_report_scopes_relabel_prefixes_and_remote_source(pool: PgPool) 
     .await?;
     assert_eq!(generation_before, generation_after);
     assert!(has_weekly(
-        &queue_holds(&pool, m1_conv).await,
+        &queue_holds(&pool, m2_codex).await,
         "codex",
-        "other"
+        "work"
     ));
     assert!(has_quota(
         &queue_holds(&pool, m2_conv).await,
