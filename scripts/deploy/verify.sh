@@ -304,7 +304,7 @@ REQUIRED_HARNESSES_FALLBACK="${REQUIRED_HARNESSES:-claude_code codex opencode}"
 # Возможности, которые воркер объявляет только при выполнении условия в worker.toml
 # (advertised_capabilities в crates/canterlot-worker/src/session.rs). Только имена.
 # Guard-тест scripts/deploy/tests/capability-sync-check.py сверяет список с фильтрами.
-CONDITIONAL_CAPABILITIES="claude_histories_v1 opencode_login_v1 runners_v1"
+CONDITIONAL_CAPABILITIES="claude_histories_v1 codex_multiple_choice_v1 opencode_login_v1 runners_v1"
 EXPECT_FILE="${DIST_BASE:-${REPO_ROOT}/dist}/${WORKER_SHA}/EXPECT"
 EXPECT_SOURCE=""
 REQUIRED_CAPABILITIES=""

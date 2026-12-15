@@ -394,6 +394,7 @@ pub fn started_turn_id(result: &Value) -> Option<String> {
         .get("turn")
         .and_then(|turn| turn.get("id"))
         .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
         .map(str::to_owned)
 }
 
@@ -448,6 +449,13 @@ pub fn threshold_note(
 pub struct ActiveTurn {
     pub turn_id: String,
     pub command_id: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdoptedTurn {
+    None,
+    Match,
+    Mismatch,
 }
 
 pub struct Outbox {
@@ -553,13 +561,51 @@ impl Outbox {
         self.adopted.is_some() && self.active.is_none()
     }
 
-    // Ответ подтвердил принятый ход (он мог уже и закончиться).
-    pub fn take_adopted(&mut self, turn_id: &str) -> bool {
-        let adopted = self.adopted.take().is_some_and(|id| id == turn_id);
-        if adopted {
+    // Ответ подтвердил принятый ход (он мог уже и закончиться). Отдельно отличаем
+    // противоречивый ответ на другой id от обычного отсутствия принятого хода.
+    pub fn take_adopted_checked(&mut self, turn_id: &str) -> AdoptedTurn {
+        let Some(adopted) = self.adopted.take() else {
+            return AdoptedTurn::None;
+        };
+        if adopted != turn_id {
+            // Отвергнутый adopted id уже нельзя принимать в позднем ответе.
+            self.known_turns.insert(adopted);
+            return AdoptedTurn::Mismatch;
+        }
+        if !self.known_turns.insert(turn_id.to_owned()) {
+            return AdoptedTurn::Mismatch;
+        }
+        AdoptedTurn::Match
+    }
+
+    // Принятый, но уже закончившийся ход без ответа turn/start не должен
+    // сверяться с новым запуском: его id остаётся известным как чужой повтор.
+    pub fn forget_ended_adopted(&mut self) {
+        if self.active.is_some() {
+            return;
+        }
+        if let Some(adopted) = self.adopted.take() {
+            self.known_turns.insert(adopted);
+        }
+    }
+
+    pub fn clear_adopted(&mut self, turn_id: &str) {
+        if self.adopted.as_deref() == Some(turn_id) {
+            self.adopted = None;
             self.known_turns.insert(turn_id.to_owned());
         }
-        adopted
+    }
+
+    // turn/started без ожидаемого ответа turn/start (например ручное сжатие)
+    // закрывает id как известный, чтобы поздний ответ не принял его за новый ход.
+    pub fn seal_announced(&mut self, turn_id: &str) {
+        if self.announced_turns.remove(turn_id) {
+            self.known_turns.insert(turn_id.to_owned());
+        }
+    }
+
+    pub fn announced_or_known(&self, turn_id: &str) -> bool {
+        self.knows(turn_id)
     }
 
     // Привязка к живому ходу после проверки истории: без диагностики слияния.
@@ -627,4 +673,42 @@ pub fn terminals_to_terminate(list: &Value, turn_items: &HashSet<String>) -> Vec
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn adopted_turn_mismatch_and_reused_ids_are_not_accepted() {
+        let command = Uuid::now_v7();
+        let mut outbox = Outbox::new();
+        outbox.adopt("turn-a", command);
+        assert_eq!(outbox.take_adopted_checked("turn-b"), AdoptedTurn::Mismatch);
+        assert_eq!(outbox.active().unwrap().turn_id, "turn-a");
+        let mut outbox = Outbox::new();
+        outbox.adopt("turn-a", command);
+        assert_eq!(outbox.take_adopted_checked("turn-a"), AdoptedTurn::Match);
+        assert_eq!(outbox.active().unwrap().turn_id, "turn-a");
+        assert_eq!(outbox.take_adopted_checked("turn-a"), AdoptedTurn::None);
+        // Повтор уже известного id хода не принимается даже через adopted.
+        let mut outbox = Outbox::new();
+        assert!(outbox.on_turn_response(command, "turn-a").is_none());
+        outbox.adopt("turn-a", Uuid::now_v7());
+        assert_eq!(outbox.take_adopted_checked("turn-a"), AdoptedTurn::Mismatch);
+        assert!(outbox.announced_or_known("turn-a"));
+        assert!(outbox.on_turn_response(Uuid::now_v7(), "turn-a").is_some());
+        // Закрытый объявленный id (например ручное сжатие) тоже нельзя
+        // переиспользовать в ответе turn/start.
+        let mut outbox = Outbox::new();
+        outbox.on_turn_started("turn-announced");
+        outbox.seal_announced("turn-announced");
+        assert!(
+            outbox
+                .on_turn_response(Uuid::now_v7(), "turn-announced")
+                .is_some()
+        );
+        assert!(outbox.known_turns.contains("turn-announced"));
+    }
 }

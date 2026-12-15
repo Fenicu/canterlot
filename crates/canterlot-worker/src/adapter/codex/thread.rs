@@ -5,7 +5,7 @@ use super::process::LaunchError;
 use crate::adapter::{InstructionMode, InstructionSpec};
 use serde_json::Value;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionMode {
@@ -109,6 +109,10 @@ pub struct Effective {
     /// Каталог из ответа сервера, если он его назвал; расхождение верхнего
     /// уровня и треда читается как отсутствие, а не как выбор одного.
     pub cwd: Option<String>,
+    /// Родной путь рулона из ответа `thread/start|resume`, если сервер его назвал.
+    pub rollout_path: Option<PathBuf>,
+    /// Родословная форка из ответа треда; обычный корень её не имеет.
+    pub forked_from: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,9 +318,25 @@ pub fn thread_start_params(
     workdir: &Path,
     developer_instructions: &str,
 ) -> Value {
+    thread_start_params_with_dynamic_tools(mode, model, workdir, developer_instructions, None)
+}
+
+/// `thread/start` с необязательным списком динамических инструментов. Поле
+/// `dynamicTools` есть только у нового `thread/start`: resume/fork его не
+/// принимают, поэтому регистрация не повторяется на возобновлении и копии.
+pub fn thread_start_params_with_dynamic_tools(
+    mode: PermissionMode,
+    model: Option<&str>,
+    workdir: &Path,
+    developer_instructions: &str,
+    dynamic_tools: Option<&Value>,
+) -> Value {
     let mut params = base_params(mode, model, workdir, developer_instructions);
     params.insert("ephemeral".to_owned(), false.into());
     params.insert("serviceName".to_owned(), "canterlot".into());
+    if let Some(tools) = dynamic_tools {
+        params.insert("dynamicTools".to_owned(), tools.clone());
+    }
     Value::Object(params)
 }
 
@@ -572,6 +592,16 @@ pub fn parse_thread_result(result: &Value) -> Result<Effective, StartError> {
             .and_then(Value::as_str)
             .ok_or(StartError::Protocol)?
             .to_owned(),
+        rollout_path: thread
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+        forked_from: thread
+            .get("forkedFromId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
         cwd: {
             let top = result.get("cwd").and_then(Value::as_str);
             let nested = thread.get("cwd").and_then(Value::as_str);

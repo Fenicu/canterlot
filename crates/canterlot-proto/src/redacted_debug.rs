@@ -17,6 +17,7 @@ impl fmt::Debug for DeliverInput {
             .field("conversation_id", &self.conversation_id)
             .field("content", &self.content)
             .field("merge_branches", &self.merge_branches.len())
+            .field("direct_owner_input", &self.direct_owner_input)
             .finish()
     }
 }
