@@ -1386,12 +1386,15 @@ pub async fn ensure_active_episode_in_tx(
     let now = micros(now);
     let resets_at = resets_at.map(micros);
     let config_generation = owner_config_generation_in_tx(&mut *conn, owner_id).await?;
+    // Держим запрет на смену неключевого состояния эпизода, но не блокируем FK
+    // KEY SHARE ссылок на него из-под очереди разговора: иначе смена настроек,
+    // держащая очередь, и SJ/правило, держащие эпизод, образуют цикл замков.
     let active: Option<(Uuid, Option<DateTime<Utc>>, i64)> = sqlx::query_as(
         "select id, resets_at, config_generation
            from quota_episodes
           where owner_id=$1 and subscription=$2 and account=$3
             and kind=$4 and window_kind=$5 and state='active'
-          for update",
+          for no key update",
     )
     .bind(owner_id)
     .bind(&pair.subscription)

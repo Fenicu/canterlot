@@ -1024,11 +1024,14 @@ impl Ingest {
                 episode_locks.sort();
                 episode_locks.dedup();
                 for (subscription, account, window) in episode_locks {
+                    // Только запрет смены неключевого состояния: FK проверки
+                    // перепроверок пробуждения берут KEY SHARE и не должны
+                    // сталкиваться с этим замком, ожидая очередь разговора.
                     sqlx::query(
                         "select id from quota_episodes
                           where owner_id=$1 and subscription=$2 and account=$3
                             and kind='quota' and window_kind=$4 and state='active'
-                          order by id for update",
+                          order by id for no key update",
                     )
                     .bind(owner_id)
                     .bind(&subscription)
