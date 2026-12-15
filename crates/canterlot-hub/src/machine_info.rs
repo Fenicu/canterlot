@@ -210,24 +210,6 @@ pub async fn apply_report_with_capabilities(
             (harness.clone(), provider.clone(), account.clone())
         })
         .collect();
-    let existing_keys: Vec<(String, String, String)> = sqlx::query_as(
-        "select harness, group_kind, provider_group from quota_binding_generations
-          where owner_id=$1 and machine_id=$2",
-    )
-    .bind(owner_id)
-    .bind(machine_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    let existing_keys: std::collections::BTreeSet<crate::quota_identity::BindingKey> =
-        existing_keys
-            .into_iter()
-            .filter_map(|(harness, kind, group)| {
-                crate::quota_identity::ProviderGroup::parse(&kind, &group)
-                    .and_then(|group| {
-                        crate::quota_identity::BindingKey::new(machine_id, &harness, group).ok()
-                    })
-            })
-            .collect();
     // Пометки потерянного входа до отчёта: по их смене открывается и закрывается эпизод.
     let previous_auth: Vec<(String, sqlx::types::Json<Vec<AuthMark>>)> = sqlx::query_as(
         "select harness, auth_required from machine_harnesses where machine_id=$1",
@@ -402,14 +384,6 @@ pub async fn apply_report_with_capabilities(
         if old.is_some() && changed {
             affected.extend(old_keys);
             affected.extend(new_keys);
-        } else if old.is_none() {
-            affected.extend(
-                new_keys
-                    .into_iter()
-                    .filter(|key| existing_keys.contains(key)),
-            );
-        } else if new.is_none() {
-            affected.extend(old_keys);
         }
         if let (Some((_, old_account, _)), Some((_, new_account, _))) = (old, new)
             && old_account != new_account
