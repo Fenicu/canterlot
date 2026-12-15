@@ -3752,7 +3752,7 @@ pub async fn handle_wake_in_tx(
             };
             let pair_ok = delivery.pair() == Some(&expected_pair)
                 || legacy_pair_matches_delivery(&delivery, &expected_pair);
-            if !pair_ok || delivery.binding().is_none() {
+            if !pair_ok {
                 return cancel_stale_wake_in_tx(
                     &mut *conn,
                     id,
