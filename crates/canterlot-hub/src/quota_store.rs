@@ -541,7 +541,11 @@ pub async fn wake_epoch_matches_current_in_tx(
         let (conversation_generation, hold_generation) =
             current_hold_generation_in_tx(&mut *conn, owner_id, conversation_id, reason_key)
                 .await?;
-        let _ = conversation_generation;
+        if reason_key.starts_with("weekly:") && conversation_generation != 0 {
+            // Старое проверенное задание без эпохи не может потратить новый
+            // намеренный resume после реальной смены модели/цели и возврата.
+            return Ok(WakeEpochCheck::Stale);
+        }
         if hold_generation == 0 {
             return Ok(WakeEpochCheck::NotRecorded);
         }

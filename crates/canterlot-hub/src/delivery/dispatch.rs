@@ -115,12 +115,19 @@ pub(crate) async fn derived_reserve(
             let Some(provider) = canterlot_proto::harness::provider_of(&delivery.harness) else {
                 return Ok(None);
             };
-            let overridden: bool =
-                sqlx::query_scalar("select coalesce(reserve_override_until > clock_timestamp(), false) from conversations where id = $1")
-                    .bind(conversation_id)
-                    .fetch_one(&mut *conn)
-                    .await?;
-            if overridden {
+            if let Some((owner_id, pair, binding)) =
+                crate::crunch::legacy_native_target_in_tx(&mut *conn, conversation_id, &delivery)
+                    .await?
+                && crate::crunch::reserve_override_active_in_tx(
+                    &mut *conn,
+                    owner_id,
+                    conversation_id,
+                    &pair,
+                    &binding,
+                    now,
+                )
+                .await?
+            {
                 return Ok(None);
             }
             let account = &delivery.account;
