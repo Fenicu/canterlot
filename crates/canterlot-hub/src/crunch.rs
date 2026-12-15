@@ -2851,6 +2851,11 @@ async fn leave_pair_in_tx(
         let (_, fresh) = owner_deliveries_with_snapshot(&mut *conn, owner_id).await?;
         deliveries = fresh;
     }
+    // Смена модели под очередью не поднимает страж снимка: перечитываем текущие
+    // разговоры уже под их замками, чтобы не будить и не трогать ушедшего с пары.
+    deliveries.extend(
+        crate::limits_exemption::resolve_conversations_in_tx(&mut *conn, owner_id, &ids).await?,
+    );
     #[derive(sqlx::FromRow)]
     struct Row {
         id: Uuid,
@@ -3069,6 +3074,11 @@ async fn apply_weekly_rule_pair_in_tx(
         let (_, fresh_deliveries) = owner_deliveries_with_snapshot(&mut *conn, owner_id).await?;
         deliveries = fresh_deliveries;
     }
+    // Под очередью модель могла смениться без изменения стража снимка: решение о
+    // входе в резерв и отзыве выдачи принимается по текущей записи разговора.
+    deliveries.extend(
+        crate::limits_exemption::resolve_conversations_in_tx(&mut *conn, owner_id, &ids).await?,
+    );
     let hold = HoldReason::WeeklyReserve {
         provider: pair.subscription.clone(),
         account: pair.account.clone(),

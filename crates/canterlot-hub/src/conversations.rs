@@ -2312,6 +2312,84 @@ impl From<idempotency::IdempotencyConflict> for SettingsError {
     }
 }
 
+/// Делит строки эффективных пар до очереди: правило недельного резерва тоже
+/// берёт строку пары раньше очередей, поэтому смена модели не может проскочить
+/// между его чтением моделей и установкой или снятием удержания.
+async fn prelock_settings_model_pairs_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    id: Uuid,
+    new_model: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let row: Option<(Uuid, String, String, Option<Value>)> = sqlx::query_as(
+        "select machine_id, harness, model, pending_settings
+           from conversations where id=$1 and owner_id=$2",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((machine_id, harness, current, pending)) = row else {
+        return Ok(());
+    };
+    let snapshot = {
+        let mut found = None;
+        for _ in 0..4 {
+            if let Some(snapshot) =
+                crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await?
+            {
+                found = Some(snapshot);
+                break;
+            }
+        }
+        found
+    };
+    let mut pairs = BTreeSet::new();
+    if let Some(snapshot) = snapshot {
+        let pending_model = pending
+            .as_ref()
+            .and_then(|value| value.get("model"))
+            .and_then(Value::as_str)
+            .filter(|model| !model.is_empty());
+        let mut models = vec![(current.as_str(), false)];
+        if let Some(model) = pending_model {
+            models.push((model, true));
+        }
+        if let Some(model) = new_model {
+            models.push((model, true));
+        }
+        for (model, is_pending) in models {
+            let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+                &snapshot, owner_id, machine_id, &harness, model, is_pending,
+            );
+            match &delivery.identity {
+                crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
+                    pairs.insert((pair.subscription.clone(), pair.account.clone()));
+                }
+                crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+                    if let Some(provider) = canterlot_proto::harness::provider_of(&harness) {
+                        pairs.insert((provider.to_owned(), delivery.account.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if let Some(provider) = canterlot_proto::harness::provider_of(&harness) {
+        let account = crate::limits::harness_account(&mut *conn, machine_id, &harness).await?;
+        pairs.insert((provider.to_owned(), account));
+    }
+    for (provider, account) in pairs {
+        sqlx::query(
+            "select provider from provider_limits where provider=$1 and account=$2 for share",
+        )
+        .bind(&provider)
+        .bind(&account)
+        .fetch_optional(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn change_settings(
     pool: &PgPool,
     owner_id: Uuid,
@@ -2331,7 +2409,9 @@ pub async fn change_settings(
         return Err(SettingsError::NotFound);
     }
     let request = json!({"id": id, "settings": patch});
+    let requested_model = request["settings"]["model"].as_str().map(str::to_owned);
     Ok(idempotency::run_in_tx(pool, owner_id, key, "change_settings", &request, Some(id), move |conn| Box::pin(async move {
+        prelock_settings_model_pairs_in_tx(&mut *conn, owner_id, id, requested_model.as_deref()).await?;
         sqlx::query("select q.conversation_id from queue_state q join conversations c on c.id=q.conversation_id where c.id=$1 and c.owner_id=$2 for update of q").bind(id).bind(owner_id).fetch_optional(&mut *conn).await?.ok_or(SettingsError::NotFound)?;
                 let row = sqlx::query("select c.*, m.capabilities, h.models, h.permission_modes, h.sandbox_unavailable, h.settings_midsession, h.settings_midsession_effort from conversations c join machines m on m.id=c.machine_id left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness where c.id=$1 and c.owner_id=$2 for no key update of c").bind(id).bind(owner_id).fetch_optional(&mut *conn).await?.ok_or(SettingsError::NotFound)?;
                 if !row.try_get::<Vec<String>, _>("capabilities")?.iter().any(|v| v == "pilot_v1") { return Err(SettingsError::CapabilityMissing); }
