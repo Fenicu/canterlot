@@ -892,6 +892,27 @@ async fn on_assigned_limit_reached_in_tx(
         crate::quota_identity::BindingTarget::Pair(pair) => {
             let resets_at =
                 crate::crunch::pair_reset_in_tx(&mut *conn, pair, window, fact_resets, now).await?;
+            // Текстовый останов без известного срока не должен затирать уже известный
+            // срок общего активного эпизода пары: иначе чужой таймер и окно теряют
+            // привязку к конкретному сбросу. Новый срок из показаний выше главнее.
+            let resets_at = match resets_at {
+                Some(at) => Some(at),
+                None => {
+                    let active: Option<Option<DateTime<Utc>>> =
+                        sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                            "select resets_at from quota_episodes
+                          where owner_id=$1 and subscription=$2 and account=$3
+                            and kind='quota' and window_kind=$4 and state='active'",
+                        )
+                        .bind(owner_id)
+                        .bind(&pair.subscription)
+                        .bind(&pair.account)
+                        .bind(window.as_str())
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                    active.flatten()
+                }
+            };
             let episode = crate::quota_store::ensure_active_episode_in_tx(
                 &mut *conn,
                 owner_id,

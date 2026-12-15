@@ -3,16 +3,20 @@
 //! и проверки пробуждений на настоящей базе хаба.
 
 use canterlot_hub::{
+    blocks::ExecutionRef,
     config::LimitsConfig,
+    crunch,
     delivery::{
         self, ContentBlock, SubmitInput,
         dispatch::{DispatchOutcome, GateInputs, dispatch_next},
         receipts::{self, ApplyOutcome, InputReceipt},
     },
-    executions,
+    executions, history,
+    ingest::{Ingest, IngestError, IngestOutcome, JournalKind},
     limits::{self, DataConfidence, Observation, ObservationSource, Window},
     machine_info,
-    model::ExecutionState,
+    model::{ExecutionState, HoldReason},
+    outbox,
     quota_identity::{
         BindingAvailability, BindingIdentity, BindingKey, BindingTarget, ConflictReason,
         LegacyReason, ModelEvidence, ProviderGroup, QuotaIdentity, QuotaPair, ReadingState,
@@ -31,16 +35,22 @@ use canterlot_hub::{
         record_wake_recheck_in_tx, reset_override_in_tx, set_override_in_tx,
         validate_reserve_grant_in_tx, validate_wake_recheck_in_tx,
     },
-    testkit,
+    runs, testkit,
 };
-use canterlot_proto::worker::v1::{HarnessInfo, MachineReport, ModelInfo};
+use canterlot_proto::worker::v1::{
+    HarnessInfo, InputAccepted, JournalOpened, JournalRecord, JournalRecords, LimitReached,
+    LimitWindow, MachineReport, ModelInfo, ModelUsage, RecordBody, RunFinished, record_body::Body,
+};
 use chrono::{DateTime, Duration, Utc};
-use sqlx::PgPool;
+use serde_json::{Value, json};
+use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
 use crate::support::cases::{Snapshot, restore, run_cases};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type DeferredStateRow = (String, Option<Value>, Option<DateTime<Utc>>, String, String);
+type BlockedStateRow = (String, Option<Value>, String, String);
 
 fn now() -> DateTime<Utc> {
     DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap()
@@ -82,6 +92,7 @@ fn harness(name: &str, provider: &str, account: &str, models: &[&str]) -> Harnes
             .iter()
             .map(|id| ModelInfo {
                 id: (*id).into(),
+                efforts: vec!["low".into(), "high".into()],
                 ..Default::default()
             })
             .collect(),
@@ -103,6 +114,190 @@ async fn report(pool: &PgPool, owner: Uuid, machine: Uuid, harnesses: Vec<Harnes
     machine_info::apply_report(pool, owner, machine, &report, Uuid::now_v7())
         .await
         .unwrap();
+}
+
+fn gate() -> GateInputs {
+    GateInputs {
+        machine_available: true,
+        machine_reconciled: true,
+        session_capabilities: vec!["pilot_v1".into(), "instructions_v1".into()],
+    }
+}
+
+async fn submit_for(pool: &PgPool, owner: Uuid, conversation: Uuid) -> delivery::SubmittedInput {
+    delivery::submit_input(
+        pool,
+        SubmitInput {
+            owner_id: owner,
+            conversation_id: conversation,
+            idempotency_key: Uuid::now_v7().to_string(),
+            content: vec![ContentBlock::Text {
+                text: "input".into(),
+            }],
+            received_at: Utc::now(),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn command_row(pool: &PgPool, command: Uuid) -> outbox::CommandRow {
+    sqlx::query_as::<_, outbox::CommandRow>(
+        "select id, machine_id, conversation_id, execution_id, execution_generation,
+                kind, payload, dispatch_attempt
+           from commands where id=$1",
+    )
+    .bind(command)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn live_conversation(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    harness: &str,
+    model: &str,
+) -> (Uuid, executions::StartedExecution) {
+    let conversation = new_conversation(pool, owner, machine).await;
+    sqlx::query(
+        "update conversations
+            set harness=$2, model=$3, effort='low', crunch_enabled=true
+          where id=$1",
+    )
+    .bind(conversation)
+    .bind(harness)
+    .bind(model)
+    .execute(pool)
+    .await
+    .unwrap();
+    let started = executions::start(pool, owner, conversation, Uuid::now_v7())
+        .await
+        .unwrap();
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        executions::set_state(pool, started.execution_id, state, None, Uuid::now_v7())
+            .await
+            .unwrap();
+    }
+    (conversation, started)
+}
+
+async fn live_claimed_command(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    harness: &str,
+    model: &str,
+) -> (Uuid, Uuid, Uuid) {
+    let (conversation, execution) = live_conversation(pool, owner, machine, harness, model).await;
+    let _input = submit_for(pool, owner, conversation).await;
+    let outcome = dispatch_next(pool, conversation, gate(), Uuid::now_v7())
+        .await
+        .unwrap();
+    let DispatchOutcome::Dispatched { command_id, .. } = outcome else {
+        panic!("expected dispatch, got {outcome:?}");
+    };
+    let claim = outbox::claim_for_send(pool, &command_row(pool, command_id).await)
+        .await
+        .unwrap()
+        .expect("first claim");
+    assert!(claim.newly_claimed);
+    (conversation, execution.execution_id, command_id)
+}
+
+fn execution_ref(execution: Uuid, conversation: Uuid, machine: Uuid) -> ExecutionRef {
+    ExecutionRef {
+        execution_id: execution,
+        conversation_id: conversation,
+        machine_id: machine,
+    }
+}
+
+async fn start_run(
+    pool: &PgPool,
+    command: Uuid,
+    execution: Uuid,
+    conversation: Uuid,
+    machine: Uuid,
+    at: DateTime<Utc>,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    runs::start_in_tx(
+        &mut tx,
+        command,
+        &execution_ref(execution, conversation, machine),
+        at,
+        at,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn finish_run(
+    pool: &PgPool,
+    command: Uuid,
+    run: ExecutionRef,
+    at: DateTime<Utc>,
+    duration_ms: u64,
+    model: &str,
+) -> TestResult {
+    let fact = RunFinished {
+        execution_id: run.execution_id.to_string(),
+        input_command_id: command.to_string(),
+        duration_ms,
+        usage: vec![ModelUsage {
+            model: model.into(),
+            agent: "main".into(),
+            input_tokens: 10,
+            output_tokens: 20,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut tx = pool.begin().await?;
+    runs::finish_in_tx(
+        &mut tx,
+        &fact,
+        &run,
+        at,
+        at,
+        &canterlot_hub::pricing::PriceBook::default(),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn set_weekly_reading(
+    pool: &PgPool,
+    provider: &str,
+    account: &str,
+    used: i32,
+    reset: DateTime<Utc>,
+    at: DateTime<Utc>,
+) {
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+             weekly_observed_at,updated_at)
+         values($1,$2,$3,$4,$5,clock_timestamp())
+         on conflict(provider,account) do update set
+           weekly_used_permille=excluded.weekly_used_permille,
+           weekly_resets_at=excluded.weekly_resets_at,
+           weekly_observed_at=excluded.weekly_observed_at,
+           updated_at=clock_timestamp()",
+    )
+    .bind(provider)
+    .bind(account)
+    .bind(used)
+    .bind(reset)
+    .bind(at)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn observe(
@@ -1948,6 +2143,2313 @@ async fn override_write_rolls_back_in_transaction(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+async fn claim_revalidates_unlisted_pending_model_and_preserves_legacy(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    let kimi_model = "kimi-coding/k3";
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "work", &[codex_model, kimi_model])],
+    )
+    .await;
+    let (conversation, execution) =
+        live_conversation(&pool, owner, machine, "pi", kimi_model).await;
+    sqlx::query("update conversations set pending_settings=$2 where id=$1")
+        .bind(conversation)
+        .bind(json!({"model": codex_model}))
+        .execute(&pool)
+        .await?;
+    let input = submit_for(&pool, owner, conversation).await;
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id,
+        attempt: 1,
+        ..
+    } = outcome
+    else {
+        panic!("expected dispatch, got {outcome:?}");
+    };
+    let payload_model: Option<String> =
+        sqlx::query_scalar("select payload->'settings'->>'model' from commands where id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(payload_model.as_deref(), Some(codex_model));
+
+    // Каталог убрал выбранную модель между выдачей и захватом; резерв Codex активен.
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "work", &[kimi_model])],
+    )
+    .await;
+    let now = now();
+    let reset = now + Duration::days(2);
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+             weekly_observed_at,weekly_reserve_active,weekly_reserve_resets_at,updated_at)
+         values('codex','work',960,$1,$2,true,$1,clock_timestamp())
+         on conflict(provider,account) do update set
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,updated_at=clock_timestamp()",
+    )
+    .bind(reset)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+
+    let claimed = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await).await?;
+    assert!(
+        claimed.is_none(),
+        "an unlisted pending model must wait for revalidation instead of using the legacy path"
+    );
+    let (delivery, result, claimed_at, input_state, slot): DeferredStateRow = sqlx::query_as(
+        "select c.delivery_state, c.result, c.dispatch_claimed_at, i.state, q.run_slot
+           from commands c join inputs i on i.command_id=c.id
+           join queue_state q on q.conversation_id=c.conversation_id
+          where c.id=$1 and i.id=$2",
+    )
+    .bind(command_id)
+    .bind(input.input_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(delivery, "held");
+    assert_eq!(input_state, "queued");
+    assert_eq!(slot, "free");
+    assert!(claimed_at.is_none());
+    assert_eq!(
+        result
+            .as_ref()
+            .and_then(|value| value.get("reason"))
+            .and_then(Value::as_str),
+        Some("model_unlisted")
+    );
+    let holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        !holds.0.contains(&HoldReason::NoLiveExecution),
+        "requeue for revalidation must not add NoLiveExecution: {holds:?}"
+    );
+    let assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(assignments, 0);
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        proof, 1,
+        "blocked pre-claim attempt is durably proven unsent"
+    );
+
+    // Следующая выдача отбрасывает негодную смену и проверяет реальный фолбэк.
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: retried,
+        attempt: 2,
+        ..
+    } = outcome
+    else {
+        panic!("expected redispatch after revalidation, got {outcome:?}");
+    };
+    assert_eq!(retried, command_id);
+    let pending: Value =
+        sqlx::query_scalar("select pending_settings from conversations where id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert!(pending.get("model").is_none(), "{pending}");
+    let payload: Value = sqlx::query_scalar("select payload from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert!(payload.pointer("/settings/model").is_none(), "{payload}");
+    let claimed = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("the confirmed fallback is admitted");
+    assert!(claimed.newly_claimed);
+    let assignment: (String, String, String, String, i32) = sqlx::query_as(
+        "select target_kind,subscription,account,sent_model,dispatch_attempt
+           from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        assignment,
+        (
+            "pair".into(),
+            "kimi".into(),
+            "work".into(),
+            kimi_model.into(),
+            2
+        )
+    );
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(proof, 1);
+
+    // Реальная квитанция принятия и настоящий SJ-факт после повтора относятся к попытке 2.
+    let fact_reset =
+        DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+            .unwrap();
+    let records = vec![
+        JournalRecord {
+            seq: 1,
+            body: Some(RecordBody {
+                body: Some(Body::JournalOpened(JournalOpened {
+                    execution_id: execution.execution_id.to_string(),
+                    generation: execution.generation as u64,
+                    supervisor_protocol_version: 1,
+                })),
+            }),
+        },
+        JournalRecord {
+            seq: 2,
+            body: Some(RecordBody {
+                body: Some(Body::InputAccepted(InputAccepted {
+                    command_id: command_id.to_string(),
+                    dispatch_attempt: 2,
+                    machine_time_ms: Utc::now().timestamp_millis() as u64,
+                    fork_cut: None,
+                })),
+            }),
+        },
+        JournalRecord {
+            seq: 3,
+            body: Some(RecordBody {
+                body: Some(Body::LimitReached(LimitReached {
+                    execution_id: execution.execution_id.to_string(),
+                    provider: "pi".into(),
+                    window: LimitWindow::FiveHour as i32,
+                    resets_at_ms: fact_reset.timestamp_millis() as u64,
+                    input_command_id: command_id.to_string(),
+                    account: "work".into(),
+                    model: String::new(),
+                })),
+            }),
+        },
+    ];
+    assert_eq!(
+        Ingest::new(pool.clone())
+            .apply_batch(
+                machine,
+                &seed.credential_digest(),
+                JournalKind::Sj,
+                &JournalRecords {
+                    journal_id: Uuid::now_v7().to_string(),
+                    records,
+                },
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        holds.0.iter().any(|hold| matches!(
+            hold,
+            HoldReason::QuotaExhausted {
+                provider,
+                account,
+                window,
+                ..
+            } if provider == "kimi" && account == "work" && window == "five_hour"
+        )),
+        "retry fact must create the Kimi pair hold: {:?}",
+        holds.0
+    );
+    let wake: (String, String) = sqlx::query_as(
+        "select payload->>'provider', payload->>'account' from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(wake, ("kimi".into(), "work".into()));
+    let episode: (String, Option<DateTime<Utc>>) = sqlx::query_as(
+        "select subscription,resets_at from quota_episodes
+          where owner_id=$1 and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(episode, ("kimi".into(), Some(fact_reset)));
+    let snapshots: i64 = sqlx::query_scalar("select count(*) from limit_snapshots")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        snapshots, 0,
+        "revalidating pending settings must not invent numeric usage"
+    );
+    let assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(assignments, 1);
+
+    // Настоящая старая модель без каталога не становится ожиданием: прежний путь сохранён.
+    let (legacy_conv, _legacy_exec) =
+        live_conversation(&pool, owner, machine, "pi", "legacy-model").await;
+    let _legacy_input = submit_for(&pool, owner, legacy_conv).await;
+    let outcome = dispatch_next(&pool, legacy_conv, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: legacy_command,
+        attempt: 1,
+        ..
+    } = outcome
+    else {
+        panic!("expected legacy dispatch, got {outcome:?}");
+    };
+    let legacy_claim = outbox::claim_for_send(&pool, &command_row(&pool, legacy_command).await)
+        .await?
+        .expect("genuine legacy unknown remains allowed");
+    assert!(legacy_claim.newly_claimed);
+    let legacy_assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(legacy_command)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(legacy_assignments, 0);
+    Ok(())
+}
+
+async fn released_proven_unsent_assignment_conflict_requeues_new_attempt(
+    pool: PgPool,
+) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "work", &[codex_model])],
+    )
+    .await;
+    let (conversation, execution) =
+        live_conversation(&pool, owner, machine, "pi", codex_model).await;
+    let _input = submit_for(&pool, owner, conversation).await;
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id,
+        attempt: 1,
+        ..
+    } = outcome
+    else {
+        panic!("expected dispatch, got {outcome:?}");
+    };
+    let first = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("first claim");
+    assert!(first.newly_claimed);
+    let assignment1: (String, String) = sqlx::query_as(
+        "select subscription,account from quota_dispatch_assignments
+          where command_id=$1 and dispatch_attempt=1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(assignment1, ("codex".into(), "work".into()));
+
+    // Полный канал: захват доказанно не попал в транспорт и снимается.
+    let command = outbox::to_proto(&first.row)?;
+    let (full, _full_rx) = tokio::sync::mpsc::channel(1);
+    full.try_send(Default::default()).unwrap();
+    assert!(matches!(
+        outbox::hand_off(&pool, &first.row, command, &full, true).await,
+        outbox::HandOff::Full
+    ));
+    let claimed_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select dispatch_claimed_at from commands where id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(claimed_at.is_none());
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(proof, 1);
+    // Точный повтор после доказанно несостоявшейся отправки переигрывает прежнюю печать.
+    let replay = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("released claim is retried");
+    assert!(replay.newly_claimed);
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        proof, 0,
+        "replayed stamped attempt is sent again under its stamp"
+    );
+    let assignment_count: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(assignment_count, 1);
+
+    // Закрытый канал снимает захват; затем метка меняется work → other.
+    let command = outbox::to_proto(&replay.row)?;
+    let (closed, closed_rx) = tokio::sync::mpsc::channel(1);
+    drop(closed_rx);
+    assert!(matches!(
+        outbox::hand_off(&pool, &replay.row, command, &closed, replay.newly_claimed).await,
+        outbox::HandOff::Closed
+    ));
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(proof, 1);
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "other", &[codex_model])],
+    )
+    .await;
+    let conflicted = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await).await?;
+    assert!(
+        conflicted.is_none(),
+        "a changed target for a proven-unsent attempt is requeued, not skipped forever"
+    );
+    let (delivery, result, claimed_at, input_state, slot): DeferredStateRow = sqlx::query_as(
+        "select c.delivery_state, c.result, c.dispatch_claimed_at, i.state, q.run_slot
+           from commands c join inputs i on i.command_id=c.id
+           join queue_state q on q.conversation_id=c.conversation_id
+          where c.id=$1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(delivery, "held");
+    assert_eq!(input_state, "queued");
+    assert_eq!(slot, "free");
+    assert!(claimed_at.is_none());
+    assert_eq!(
+        result
+            .as_ref()
+            .and_then(|value| value.get("reason"))
+            .and_then(Value::as_str),
+        Some("assignment_changed")
+    );
+    let holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert!(!holds.0.contains(&HoldReason::NoLiveExecution));
+    let attempts: Vec<i32> = sqlx::query_scalar(
+        "select dispatch_attempt from quota_dispatch_assignments
+          where command_id=$1 order by dispatch_attempt",
+    )
+    .bind(command_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(attempts, vec![1]);
+
+    // Новая попытка проверяет новую цель и оставляет обе неизменяемые печати.
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: retried,
+        attempt: 2,
+        ..
+    } = outcome
+    else {
+        panic!("expected redispatch, got {outcome:?}");
+    };
+    assert_eq!(retried, command_id);
+    let second = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("new attempt claims with the new target");
+    assert!(second.newly_claimed);
+    let rows: Vec<(i32, String, String, String)> = sqlx::query_as(
+        "select dispatch_attempt,target_kind,subscription,account
+           from quota_dispatch_assignments where command_id=$1 order by dispatch_attempt",
+    )
+    .bind(command_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        rows,
+        vec![
+            (1, "pair".into(), "codex".into(), "work".into()),
+            (2, "pair".into(), "codex".into(), "other".into())
+        ]
+    );
+
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(proof, 1);
+
+    // Тот же путь освобождения после SessionChanged: прежняя попытка доказанно не ушла.
+    outbox::test_release_claim(&pool, &second.row).await;
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(proof, 2);
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "third", &[codex_model])],
+    )
+    .await;
+    let conflicted = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await).await?;
+    assert!(conflicted.is_none());
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: retried,
+        attempt: 3,
+        ..
+    } = outcome
+    else {
+        panic!("expected redispatch after session-changed release, got {outcome:?}");
+    };
+    assert_eq!(retried, command_id);
+    let third = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("third attempt claims");
+    assert!(third.newly_claimed);
+    let latest: (String, String) = sqlx::query_as(
+        "select subscription,account from quota_dispatch_assignments
+          where command_id=$1 and dispatch_attempt=3",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(latest, ("codex".into(), "third".into()));
+    // Уже захваченная попытка остаётся одной и той же неизменяемой печатью и не переставляется.
+    let claimed_replay = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("already-claimed attempt replays");
+    assert!(!claimed_replay.newly_claimed);
+    let total: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(total, 3);
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(proof, 2);
+
+    // Принятие и настоящий SJ-факт относятся к последней отправленной попытке 3,
+    // а старые доказанно неотправленные печати остаются неизменяемой историей.
+    let fact_reset =
+        DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+            .unwrap();
+    let records = vec![
+        JournalRecord {
+            seq: 1,
+            body: Some(RecordBody {
+                body: Some(Body::JournalOpened(JournalOpened {
+                    execution_id: execution.execution_id.to_string(),
+                    generation: execution.generation as u64,
+                    supervisor_protocol_version: 1,
+                })),
+            }),
+        },
+        JournalRecord {
+            seq: 2,
+            body: Some(RecordBody {
+                body: Some(Body::InputAccepted(InputAccepted {
+                    command_id: command_id.to_string(),
+                    dispatch_attempt: 3,
+                    machine_time_ms: Utc::now().timestamp_millis() as u64,
+                    fork_cut: None,
+                })),
+            }),
+        },
+        JournalRecord {
+            seq: 3,
+            body: Some(RecordBody {
+                body: Some(Body::LimitReached(LimitReached {
+                    execution_id: execution.execution_id.to_string(),
+                    provider: "pi".into(),
+                    window: LimitWindow::FiveHour as i32,
+                    resets_at_ms: fact_reset.timestamp_millis() as u64,
+                    input_command_id: command_id.to_string(),
+                    account: "third".into(),
+                    model: String::new(),
+                })),
+            }),
+        },
+    ];
+    assert_eq!(
+        Ingest::new(pool.clone())
+            .apply_batch(
+                machine,
+                &seed.credential_digest(),
+                JournalKind::Sj,
+                &JournalRecords {
+                    journal_id: Uuid::now_v7().to_string(),
+                    records,
+                },
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        holds.0.iter().any(|hold| matches!(
+            hold,
+            HoldReason::QuotaExhausted {
+                provider,
+                account,
+                window,
+                ..
+            } if provider == "codex" && account == "third" && window == "five_hour"
+        )),
+        "retry fact must hold the current pair: {:?}",
+        holds.0
+    );
+    let wake: (String, String) = sqlx::query_as(
+        "select payload->>'provider', payload->>'account' from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(wake, ("codex".into(), "third".into()));
+    let episode: (String, Option<DateTime<Utc>>) = sqlx::query_as(
+        "select subscription,resets_at from quota_episodes
+          where owner_id=$1 and subscription='codex' and account='third'
+            and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(episode, ("codex".into(), Some(fact_reset)));
+    let stamps: Vec<(i32, String, String)> = sqlx::query_as(
+        "select dispatch_attempt,subscription,account from quota_dispatch_assignments
+          where command_id=$1 order by dispatch_attempt",
+    )
+    .bind(command_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        stamps,
+        vec![
+            (1, "codex".into(), "work".into()),
+            (2, "codex".into(), "other".into()),
+            (3, "codex".into(), "third".into())
+        ]
+    );
+    Ok(())
+}
+
+async fn sj_foreign_second_record_does_not_roll_episode_or_timer(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("codex", "codex", "work", &["gpt-6.1"])],
+    )
+    .await;
+    let (conversation, execution) =
+        live_conversation(&pool, owner, machine, "codex", "gpt-6.1").await;
+    let _input = submit_for(&pool, owner, conversation).await;
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched { command_id, .. } = outcome else {
+        panic!("expected dispatch, got {outcome:?}");
+    };
+    let claimed = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("claim");
+    assert!(claimed.newly_claimed);
+    let t1 = DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+        .unwrap();
+    let ingest = Ingest::new(pool.clone());
+    let initial = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: execution.execution_id.to_string(),
+                        generation: execution.generation as u64,
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::LimitReached(LimitReached {
+                        execution_id: execution.execution_id.to_string(),
+                        provider: "codex".into(),
+                        window: LimitWindow::FiveHour as i32,
+                        resets_at_ms: t1.timestamp_millis() as u64,
+                        input_command_id: command_id.to_string(),
+                        account: "work".into(),
+                        model: String::new(),
+                    })),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        ingest
+            .apply_batch(
+                machine,
+                &seed.credential_digest(),
+                JournalKind::Sj,
+                &initial
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let (episode_id, episode_reset): (Uuid, Option<DateTime<Utc>>) = sqlx::query_as(
+        "select id,resets_at from quota_episodes
+          where owner_id=$1 and subscription='codex' and account='work'
+            and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(episode_reset, Some(t1));
+    let (wake_id, wake_at, wake_payload): (Uuid, DateTime<Utc>, Value) = sqlx::query_as(
+        "select id,run_at,payload from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+
+    // Вторая запись пачки — чужое исполнение с другим сроком сброса при том же
+    // назначении на машине. Она не должна перекатить эпизод и таймер до проверки.
+    let journal2 = Uuid::now_v7();
+    let t2 = t1 + Duration::hours(1);
+    let batch = JournalRecords {
+        journal_id: journal2.to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: execution.execution_id.to_string(),
+                        generation: execution.generation as u64,
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::LimitReached(LimitReached {
+                        execution_id: Uuid::now_v7().to_string(),
+                        provider: "codex".into(),
+                        window: LimitWindow::FiveHour as i32,
+                        resets_at_ms: t2.timestamp_millis() as u64,
+                        input_command_id: command_id.to_string(),
+                        account: "work".into(),
+                        model: String::new(),
+                    })),
+                }),
+            },
+        ],
+    };
+    let result = ingest
+        .apply_batch(machine, &seed.credential_digest(), JournalKind::Sj, &batch)
+        .await;
+    assert!(
+        matches!(result, Err(IngestError::ForeignExecution)),
+        "foreign record must fail after a valid committed prefix"
+    );
+    let committed: i64 = sqlx::query_scalar(
+        "select committed_seq from journal_cursors where machine_id=$1 and journal_id=$2",
+    )
+    .bind(machine)
+    .bind(journal2)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(committed, 1, "valid prefix record still commits");
+    let active: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "select id,resets_at from quota_episodes
+          where owner_id=$1 and subscription='codex' and account='work'
+            and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(owner)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(active, vec![(episode_id, Some(t1))]);
+    let total: i64 = sqlx::query_scalar("select count(*) from quota_episodes where owner_id=$1")
+        .bind(owner)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(total, 1, "foreign record must not roll the episode");
+    let (after_at, after_payload): (DateTime<Utc>, Value) =
+        sqlx::query_as("select run_at,payload from scheduled_jobs where id=$1")
+            .bind(wake_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(after_at, wake_at);
+    assert_eq!(after_payload, wake_payload);
+    Ok(())
+}
+
+async fn pi_text_stop_preserves_timed_shared_episode_without_numeric_usage(
+    pool: PgPool,
+) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![
+            harness("pi", "pi", "work", &[codex_model]),
+            harness("codex", "codex", "work", &["gpt-6.1"]),
+        ],
+    )
+    .await;
+    let ingest = Ingest::new(pool.clone());
+    let (native_conv, native_exec) =
+        live_conversation(&pool, owner, machine, "codex", "gpt-6.1").await;
+    let _native_input = submit_for(&pool, owner, native_conv).await;
+    let outcome = dispatch_next(&pool, native_conv, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: native_command,
+        ..
+    } = outcome
+    else {
+        panic!("expected native dispatch, got {outcome:?}");
+    };
+    let native_claim = outbox::claim_for_send(&pool, &command_row(&pool, native_command).await)
+        .await?
+        .expect("native claim");
+    assert!(native_claim.newly_claimed);
+    let t1 = DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+        .unwrap();
+    let native_batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: native_exec.execution_id.to_string(),
+                        generation: native_exec.generation as u64,
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::LimitReached(LimitReached {
+                        execution_id: native_exec.execution_id.to_string(),
+                        provider: "codex".into(),
+                        window: LimitWindow::FiveHour as i32,
+                        resets_at_ms: t1.timestamp_millis() as u64,
+                        input_command_id: native_command.to_string(),
+                        account: "work".into(),
+                        model: String::new(),
+                    })),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        ingest
+            .apply_batch(
+                machine,
+                &seed.credential_digest(),
+                JournalKind::Sj,
+                &native_batch
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let (episode_id, episode_reset): (Uuid, Option<DateTime<Utc>>) = sqlx::query_as(
+        "select id,resets_at from quota_episodes
+          where owner_id=$1 and subscription='codex' and account='work'
+            and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(episode_reset, Some(t1));
+    let native_holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(native_conv)
+            .fetch_one(&pool)
+            .await?;
+    let native_wake: (Uuid, DateTime<Utc>, Value) = sqlx::query_as(
+        "select id,run_at,payload from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'",
+    )
+    .bind(native_conv)
+    .fetch_one(&pool)
+    .await?;
+
+    let (pi_conv, pi_exec) = live_conversation(&pool, owner, machine, "pi", codex_model).await;
+    let _pi_input = submit_for(&pool, owner, pi_conv).await;
+    let outcome = dispatch_next(&pool, pi_conv, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: pi_command,
+        ..
+    } = outcome
+    else {
+        panic!("expected Pi dispatch, got {outcome:?}");
+    };
+    let pi_claim = outbox::claim_for_send(&pool, &command_row(&pool, pi_command).await)
+        .await?
+        .expect("Pi claim");
+    assert!(pi_claim.newly_claimed);
+    let assignment: (String, String) = sqlx::query_as(
+        "select subscription,account from quota_dispatch_assignments
+          where command_id=$1 and dispatch_attempt=1",
+    )
+    .bind(pi_command)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(assignment, ("codex".into(), "work".into()));
+
+    // Текстовый останов Pi без срока сброса и без чисел: общий эпизод и таймер
+    // нативного Codex должны сохранить известный срок, а не стать NULL.
+    let pi_batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: pi_exec.execution_id.to_string(),
+                        generation: pi_exec.generation as u64,
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::LimitReached(LimitReached {
+                        execution_id: pi_exec.execution_id.to_string(),
+                        provider: "pi".into(),
+                        window: LimitWindow::FiveHour as i32,
+                        resets_at_ms: 0,
+                        input_command_id: pi_command.to_string(),
+                        account: "work".into(),
+                        model: String::new(),
+                    })),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        ingest
+            .apply_batch(
+                machine,
+                &seed.credential_digest(),
+                JournalKind::Sj,
+                &pi_batch
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    let active: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "select id,resets_at from quota_episodes
+          where owner_id=$1 and subscription='codex' and account='work'
+            and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(owner)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(active, vec![(episode_id, Some(t1))]);
+    let total: i64 = sqlx::query_scalar("select count(*) from quota_episodes where owner_id=$1")
+        .bind(owner)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(total, 1, "text stop must not replace the timed episode");
+    let snapshots: i64 = sqlx::query_scalar("select count(*) from limit_snapshots")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(snapshots, 0, "text-only stop must not invent numeric usage");
+    let numeric: (Option<i32>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "select five_hour_used_permille,five_hour_resets_at
+           from provider_limits where provider='codex' and account='work'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(numeric, (None, None));
+    let free: i64 = sqlx::query_scalar("select count(*) from free_tier_exhaustions")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(free, 0);
+    let after_native_holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(native_conv)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(after_native_holds.0, native_holds.0);
+    let after_wake: (DateTime<Utc>, Value) =
+        sqlx::query_as("select run_at,payload from scheduled_jobs where id=$1")
+            .bind(native_wake.0)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(after_wake, (native_wake.1, native_wake.2));
+    let pi_holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(pi_conv)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        pi_holds.0.iter().any(|hold| matches!(
+            hold,
+            HoldReason::QuotaExhausted {
+                provider,
+                account,
+                window,
+                wake_at,
+                ..
+            } if provider == "codex"
+                && account == "work"
+                && window == "five_hour"
+                && wake_at.timestamp_millis() == t1.timestamp_millis()
+        )),
+        "Pi conversation gets its own hold with the shared reset: {:?}",
+        pi_holds.0
+    );
+    Ok(())
+}
+
+async fn mixed_stamped_and_unstamped_attempts_do_not_lie_about_late_fact(
+    pool: PgPool,
+) -> TestResult {
+    let owner = new_owner(&pool).await;
+    let machine = new_machine(&pool, owner, "mixed-late").await;
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "work", &[codex_model])],
+    )
+    .await;
+    let (conversation, execution) =
+        live_conversation(&pool, owner, machine, "pi", codex_model).await;
+    let _input = submit_for(&pool, owner, conversation).await;
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id,
+        attempt: 1,
+        ..
+    } = outcome
+    else {
+        panic!("expected dispatch, got {outcome:?}");
+    };
+    let first = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("first claim");
+    assert!(first.newly_claimed);
+    let assignment: (String, String) = sqlx::query_as(
+        "select subscription,account from quota_dispatch_assignments
+          where command_id=$1 and dispatch_attempt=1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(assignment, ("codex".into(), "work".into()));
+
+    // Попытка 1 подтверждена и назначена; затем она отозвана, а попытка 2 идёт
+    // старым путём без печати. Пока текущая попытка не отправлена, факт мог быть
+    // только от попытки 1; после её захвата различать нечем.
+    let withdrawn = receipts::apply_input_receipt(
+        &pool,
+        command_id,
+        1,
+        InputReceipt::Withdrawn,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert!(matches!(withdrawn, ApplyOutcome::Applied { .. }));
+    sqlx::query("update conversations set model='legacy-model' where id=$1")
+        .bind(conversation)
+        .execute(&pool)
+        .await?;
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: retried,
+        attempt: 2,
+        ..
+    } = outcome
+    else {
+        panic!("expected second attempt, got {outcome:?}");
+    };
+    assert_eq!(retried, command_id);
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        dispatch_assignment_for_command_in_tx(&mut conn, command_id).await?,
+        CommandAssignment::Ambiguous,
+        "a withdrawn stamped attempt is not proven to have sent"
+    );
+    drop(conn);
+    let second = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("legacy attempt is admitted");
+    assert!(second.newly_claimed);
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        dispatch_assignment_for_command_in_tx(&mut conn, command_id).await?,
+        CommandAssignment::Ambiguous
+    );
+    drop(conn);
+
+    let now = now();
+    let reset = now + Duration::hours(1);
+    let before_snapshots: i64 = sqlx::query_scalar("select count(*) from limit_snapshots")
+        .fetch_one(&pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    let effect = limits::on_limit_reached_in_tx(
+        &mut tx,
+        owner,
+        &execution_ref(execution.execution_id, conversation, machine),
+        &LimitReached {
+            execution_id: execution.execution_id.to_string(),
+            provider: "pi".into(),
+            window: LimitWindow::FiveHour as i32,
+            resets_at_ms: reset.timestamp_millis() as u64,
+            input_command_id: command_id.to_string(),
+            account: "work".into(),
+            model: String::new(),
+        },
+        &LimitsConfig::default(),
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(effect, limits::LimitReachedEffect::Stale);
+    let holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert!(!holds.0.iter().any(|hold| matches!(
+        hold,
+        HoldReason::QuotaExhausted { .. } | HoldReason::WeeklyReserve { .. }
+    )));
+    let after_snapshots: i64 = sqlx::query_scalar("select count(*) from limit_snapshots")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(after_snapshots, before_snapshots);
+    let wakes: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs where conversation_id=$1 and kind='wake'",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(wakes, 0);
+    let events: i64 = sqlx::query_scalar("select count(*) from events where kind='limit_reached'")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(events, 0);
+    let free: i64 = sqlx::query_scalar("select count(*) from free_tier_exhaustions")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(free, 0);
+    let assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(assignments, 1);
+
+    // Без доказанного префикса отзыв попытки не делает старую печать однозначной.
+    let withdrawn = receipts::apply_input_receipt(
+        &pool,
+        command_id,
+        2,
+        InputReceipt::Withdrawn,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert!(matches!(withdrawn, ApplyOutcome::Applied { .. }));
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(proof, 0, "worker withdrawal is not local pre-claim proof");
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        dispatch_assignment_for_command_in_tx(&mut conn, command_id).await?,
+        CommandAssignment::Ambiguous
+    );
+    Ok(())
+}
+
+async fn shared_assignment_overlap_suppresses_exact_weekly_delta_without_changing_tokens(
+    pool: PgPool,
+) -> TestResult {
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    let api_model = "openai/gpt-api";
+
+    // Pi openai-codex и нативный Codex тратят одну пару codex/work.
+    let owner = new_owner(&pool).await;
+    let machine = new_machine(&pool, owner, "runs-shared").await;
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![
+            harness("pi", "pi", "work", &[codex_model]),
+            harness("codex", "codex", "work", &["gpt-6.1"]),
+        ],
+    )
+    .await;
+    let (native_conv, native_exec, native_cmd) =
+        live_claimed_command(&pool, owner, machine, "codex", "gpt-6.1").await;
+    let (pi_conv, pi_exec, pi_cmd) =
+        live_claimed_command(&pool, owner, machine, "pi", codex_model).await;
+    let base =
+        DateTime::from_timestamp_millis((now() - Duration::hours(3)).timestamp_millis()).unwrap();
+    let reset = base + Duration::days(3);
+    set_weekly_reading(&pool, "codex", "work", 701, reset, base).await;
+    start_run(&pool, native_cmd, native_exec, native_conv, machine, base).await?;
+    start_run(
+        &pool,
+        pi_cmd,
+        pi_exec,
+        pi_conv,
+        machine,
+        base + Duration::seconds(1),
+    )
+    .await?;
+    set_weekly_reading(
+        &pool,
+        "codex",
+        "work",
+        703,
+        reset,
+        base + Duration::seconds(2),
+    )
+    .await;
+    finish_run(
+        &pool,
+        pi_cmd,
+        execution_ref(pi_exec, pi_conv, machine),
+        base + Duration::seconds(4),
+        3000,
+        codex_model,
+    )
+    .await?;
+    finish_run(
+        &pool,
+        native_cmd,
+        execution_ref(native_exec, native_conv, machine),
+        base + Duration::seconds(5),
+        5000,
+        "gpt-6.1",
+    )
+    .await?;
+    let overlapped: (bool, bool) = sqlx::query_as(
+        "select
+           (select overlapped from runs where input_command_id=$1),
+           (select overlapped from runs where input_command_id=$2)",
+    )
+    .bind(native_cmd)
+    .bind(pi_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(overlapped, (true, true));
+    let mut conn = pool.acquire().await?;
+    let costs = history::run_costs(&mut conn, native_conv, &[native_cmd]).await?;
+    let limit = costs[0].limit.as_ref().expect("native weekly limit");
+    assert_eq!(limit.weekly_delta_permille, 2);
+    assert!(
+        !limit.exact,
+        "shared Pi/Codex overlap must suppress exact native delta"
+    );
+    let rows = limits::usage_by_day(
+        &pool,
+        owner,
+        None,
+        base - Duration::minutes(1),
+        base + Duration::minutes(1),
+        "UTC",
+    )
+    .await?;
+    assert!(
+        rows.iter()
+            .any(|row| row.provider == "pi" && row.model == codex_model && row.input_tokens == 10)
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.provider == "codex" && row.model == "gpt-6.1" && row.input_tokens == 10)
+    );
+    assert_eq!(rows.iter().map(|row| row.input_tokens).sum::<i64>(), 20);
+    assert_eq!(rows.iter().map(|row| row.output_tokens).sum::<i64>(), 40);
+    let native_usage = rows
+        .iter()
+        .find(|row| row.provider == "codex" && row.model == "gpt-6.1")
+        .unwrap();
+    assert_eq!(native_usage.weekly_delta_permille, 0);
+
+    // Неопределённая атрибуция (одна печать и неподписанная отправленная попытка)
+    // тоже не даёт считать нативный прирост точным.
+    let owner_u = new_owner(&pool).await;
+    let machine_u = new_machine(&pool, owner_u, "runs-uncertain").await;
+    report(
+        &pool,
+        owner_u,
+        machine_u,
+        vec![
+            harness("pi", "pi", "work", &[api_model]),
+            harness("codex", "codex", "work", &["gpt-6.1"]),
+        ],
+    )
+    .await;
+    let (codex_conv_u, codex_exec_u, codex_cmd_u) =
+        live_claimed_command(&pool, owner_u, machine_u, "codex", "gpt-6.1").await;
+    let (mixed_conv_u, mixed_exec_u, mixed_cmd_u) =
+        live_claimed_command(&pool, owner_u, machine_u, "pi", api_model).await;
+    let withdrawn = receipts::apply_input_receipt(
+        &pool,
+        mixed_cmd_u,
+        1,
+        InputReceipt::Withdrawn,
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert!(matches!(withdrawn, ApplyOutcome::Applied { .. }));
+    sqlx::query("update conversations set model='legacy-model' where id=$1")
+        .bind(mixed_conv_u)
+        .execute(&pool)
+        .await?;
+    let outcome = dispatch_next(&pool, mixed_conv_u, gate(), Uuid::now_v7()).await?;
+    assert!(matches!(
+        outcome,
+        DispatchOutcome::Dispatched { attempt: 2, .. }
+    ));
+    let second = outbox::claim_for_send(&pool, &command_row(&pool, mixed_cmd_u).await)
+        .await?
+        .expect("unstamped legacy attempt claims");
+    assert!(second.newly_claimed);
+    let base_u =
+        DateTime::from_timestamp_millis((now() - Duration::hours(2)).timestamp_millis()).unwrap();
+    let reset_u = base_u + Duration::days(3);
+    set_weekly_reading(&pool, "codex", "work", 701, reset_u, base_u).await;
+    start_run(
+        &pool,
+        codex_cmd_u,
+        codex_exec_u,
+        codex_conv_u,
+        machine_u,
+        base_u,
+    )
+    .await?;
+    start_run(
+        &pool,
+        mixed_cmd_u,
+        mixed_exec_u,
+        mixed_conv_u,
+        machine_u,
+        base_u + Duration::seconds(1),
+    )
+    .await?;
+    set_weekly_reading(
+        &pool,
+        "codex",
+        "work",
+        703,
+        reset_u,
+        base_u + Duration::seconds(2),
+    )
+    .await;
+    finish_run(
+        &pool,
+        mixed_cmd_u,
+        execution_ref(mixed_exec_u, mixed_conv_u, machine_u),
+        base_u + Duration::seconds(4),
+        3000,
+        "legacy-model",
+    )
+    .await?;
+    finish_run(
+        &pool,
+        codex_cmd_u,
+        execution_ref(codex_exec_u, codex_conv_u, machine_u),
+        base_u + Duration::seconds(5),
+        5000,
+        "gpt-6.1",
+    )
+    .await?;
+    let mixed_overlap: (bool, bool) = sqlx::query_as(
+        "select
+           (select overlapped from runs where input_command_id=$1),
+           (select overlapped from runs where input_command_id=$2)",
+    )
+    .bind(codex_cmd_u)
+    .bind(mixed_cmd_u)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(mixed_overlap, (true, true));
+    let mut conn = pool.acquire().await?;
+    let costs = history::run_costs(&mut conn, codex_conv_u, &[codex_cmd_u]).await?;
+    let limit = costs[0].limit.as_ref().expect("codex weekly limit");
+    assert_eq!(limit.weekly_delta_permille, 2);
+    assert!(
+        !limit.exact,
+        "uncertain attribution must suppress exact delta"
+    );
+
+    // Независимый API и другая учётная запись не считаются перекрытием общей пары.
+    let owner_i = new_owner(&pool).await;
+    let machine_i = new_machine(&pool, owner_i, "runs-independent").await;
+    report(
+        &pool,
+        owner_i,
+        machine_i,
+        vec![
+            harness("pi", "pi", "work", &[codex_model, api_model]),
+            harness("codex", "codex", "work", &["gpt-6.1"]),
+        ],
+    )
+    .await;
+    let machine_other = new_machine(&pool, owner_i, "runs-other-account").await;
+    report(
+        &pool,
+        owner_i,
+        machine_other,
+        vec![harness("codex", "codex", "other", &["gpt-6.1"])],
+    )
+    .await;
+    let (work_conv, work_exec, work_cmd) =
+        live_claimed_command(&pool, owner_i, machine_i, "codex", "gpt-6.1").await;
+    let (api_conv, api_exec, api_cmd) =
+        live_claimed_command(&pool, owner_i, machine_i, "pi", api_model).await;
+    let api_target: String = sqlx::query_scalar(
+        "select target_kind from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(api_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(api_target, "outside");
+    let (other_conv, other_exec, other_cmd) =
+        live_claimed_command(&pool, owner_i, machine_other, "codex", "gpt-6.1").await;
+    let base_i =
+        DateTime::from_timestamp_millis((now() - Duration::hours(1)).timestamp_millis()).unwrap();
+    let reset_i = base_i + Duration::days(3);
+    set_weekly_reading(&pool, "codex", "work", 701, reset_i, base_i).await;
+    set_weekly_reading(&pool, "codex", "other", 500, reset_i, base_i).await;
+    start_run(&pool, work_cmd, work_exec, work_conv, machine_i, base_i).await?;
+    start_run(
+        &pool,
+        api_cmd,
+        api_exec,
+        api_conv,
+        machine_i,
+        base_i + Duration::seconds(1),
+    )
+    .await?;
+    start_run(
+        &pool,
+        other_cmd,
+        other_exec,
+        other_conv,
+        machine_other,
+        base_i + Duration::seconds(1),
+    )
+    .await?;
+    set_weekly_reading(
+        &pool,
+        "codex",
+        "work",
+        703,
+        reset_i,
+        base_i + Duration::seconds(2),
+    )
+    .await;
+    set_weekly_reading(
+        &pool,
+        "codex",
+        "other",
+        501,
+        reset_i,
+        base_i + Duration::seconds(2),
+    )
+    .await;
+    finish_run(
+        &pool,
+        api_cmd,
+        execution_ref(api_exec, api_conv, machine_i),
+        base_i + Duration::seconds(3),
+        2000,
+        api_model,
+    )
+    .await?;
+    finish_run(
+        &pool,
+        work_cmd,
+        execution_ref(work_exec, work_conv, machine_i),
+        base_i + Duration::seconds(4),
+        4000,
+        "gpt-6.1",
+    )
+    .await?;
+    finish_run(
+        &pool,
+        other_cmd,
+        execution_ref(other_exec, other_conv, machine_other),
+        base_i + Duration::seconds(4),
+        3000,
+        "gpt-6.1",
+    )
+    .await?;
+    let overlap_flags: (bool, bool, bool) = sqlx::query_as(
+        "select
+           (select overlapped from runs where input_command_id=$1),
+           (select overlapped from runs where input_command_id=$2),
+           (select overlapped from runs where input_command_id=$3)",
+    )
+    .bind(work_cmd)
+    .bind(api_cmd)
+    .bind(other_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(overlap_flags, (false, false, false));
+    let mut conn = pool.acquire().await?;
+    let work_costs = history::run_costs(&mut conn, work_conv, &[work_cmd]).await?;
+    let work_limit = work_costs[0].limit.as_ref().expect("work weekly limit");
+    assert_eq!(work_limit.weekly_delta_permille, 2);
+    assert!(work_limit.exact);
+    let other_costs = history::run_costs(&mut conn, other_conv, &[other_cmd]).await?;
+    let other_limit = other_costs[0].limit.as_ref().expect("other weekly limit");
+    assert_eq!(other_limit.weekly_delta_permille, 1);
+    assert!(other_limit.exact);
+    let api_costs = history::run_costs(&mut conn, api_conv, &[api_cmd]).await?;
+    assert!(api_costs[0].limit.is_none());
+    let rows = limits::usage_by_day(
+        &pool,
+        owner_i,
+        None,
+        base_i - Duration::minutes(1),
+        base_i + Duration::minutes(1),
+        "UTC",
+    )
+    .await?;
+    assert_eq!(rows.iter().map(|row| row.input_tokens).sum::<i64>(), 30);
+    assert_eq!(rows.iter().map(|row| row.output_tokens).sum::<i64>(), 60);
+    assert!(
+        rows.iter()
+            .any(|row| row.provider == "pi" && row.model == api_model)
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.provider == "codex" && row.model == "gpt-6.1")
+    );
+    Ok(())
+}
+
+async fn blocked_preclaim_retry_is_attributed_to_real_retry_fact(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "work", &[codex_model])],
+    )
+    .await;
+    let (conversation, execution) =
+        live_conversation(&pool, owner, machine, "pi", codex_model).await;
+    let _input = submit_for(&pool, owner, conversation).await;
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id,
+        attempt: 1,
+        ..
+    } = outcome
+    else {
+        panic!("expected dispatch, got {outcome:?}");
+    };
+    let now = now();
+    let reset = now + Duration::days(2);
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+             weekly_observed_at,weekly_reserve_active,weekly_reserve_resets_at,updated_at)
+         values('codex','work',960,$1,$2,true,$1,clock_timestamp())
+         on conflict(provider,account) do update set
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,updated_at=clock_timestamp()",
+    )
+    .bind(reset)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let claimed = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await).await?;
+    assert!(
+        claimed.is_none(),
+        "active weekly reserve blocks first claim"
+    );
+    let (delivery, result, input_state, slot): BlockedStateRow = sqlx::query_as(
+        "select c.delivery_state, c.result, i.state, q.run_slot
+           from commands c join inputs i on i.command_id=c.id
+           join queue_state q on q.conversation_id=c.conversation_id
+          where c.id=$1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        (delivery.as_str(), input_state.as_str(), slot.as_str()),
+        ("held", "queued", "free")
+    );
+    assert_eq!(
+        result
+            .as_ref()
+            .and_then(|value| value.get("reason"))
+            .and_then(Value::as_str),
+        Some("quota_hold")
+    );
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(proof, 1);
+    let assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(assignments, 0);
+    let holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert!(!holds.0.contains(&HoldReason::NoLiveExecution));
+
+    sqlx::query(
+        "update provider_limits
+            set weekly_reserve_active=false, weekly_reserve_resets_at=null,
+                weekly_used_permille=100, weekly_low_count=0, weekly_low_at=null
+          where provider='codex' and account='work'",
+    )
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    let released = crunch::reconcile_after_report_in_tx(
+        &mut tx,
+        owner,
+        &[],
+        now + Duration::seconds(1),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(released.contains(&conversation));
+
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: retried,
+        attempt: 2,
+        ..
+    } = outcome
+    else {
+        panic!("expected retry dispatch, got {outcome:?}");
+    };
+    assert_eq!(retried, command_id);
+    let claimed = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("retry claim is admitted");
+    assert!(claimed.newly_claimed);
+    let assignment: (String, String, i32) = sqlx::query_as(
+        "select subscription,account,dispatch_attempt from quota_dispatch_assignments
+          where command_id=$1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(assignment, ("codex".into(), "work".into(), 2));
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(proof, 1);
+
+    let fact_reset =
+        DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+            .unwrap();
+    let records = vec![
+        JournalRecord {
+            seq: 1,
+            body: Some(RecordBody {
+                body: Some(Body::JournalOpened(JournalOpened {
+                    execution_id: execution.execution_id.to_string(),
+                    generation: execution.generation as u64,
+                    supervisor_protocol_version: 1,
+                })),
+            }),
+        },
+        JournalRecord {
+            seq: 2,
+            body: Some(RecordBody {
+                body: Some(Body::InputAccepted(InputAccepted {
+                    command_id: command_id.to_string(),
+                    dispatch_attempt: 2,
+                    machine_time_ms: Utc::now().timestamp_millis() as u64,
+                    fork_cut: None,
+                })),
+            }),
+        },
+        JournalRecord {
+            seq: 3,
+            body: Some(RecordBody {
+                body: Some(Body::LimitReached(LimitReached {
+                    execution_id: execution.execution_id.to_string(),
+                    provider: "pi".into(),
+                    window: LimitWindow::FiveHour as i32,
+                    resets_at_ms: fact_reset.timestamp_millis() as u64,
+                    input_command_id: command_id.to_string(),
+                    account: "work".into(),
+                    model: String::new(),
+                })),
+            }),
+        },
+    ];
+    assert_eq!(
+        Ingest::new(pool.clone())
+            .apply_batch(
+                machine,
+                &seed.credential_digest(),
+                JournalKind::Sj,
+                &JournalRecords {
+                    journal_id: Uuid::now_v7().to_string(),
+                    records,
+                },
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        holds.0.iter().any(|hold| matches!(
+            hold,
+            HoldReason::QuotaExhausted {
+                provider,
+                account,
+                window,
+                ..
+            } if provider == "codex" && account == "work" && window == "five_hour"
+        )),
+        "retry fact must create the pair hold: {:?}",
+        holds.0
+    );
+    let wake: (String, String) = sqlx::query_as(
+        "select payload->>'provider', payload->>'account' from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(wake, ("codex".into(), "work".into()));
+    let episode: (String, Option<DateTime<Utc>>) = sqlx::query_as(
+        "select subscription,resets_at from quota_episodes
+          where owner_id=$1 and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(episode, ("codex".into(), Some(fact_reset)));
+
+    // Контроль: чужая учётная запись того же факта остаётся устаревшей без побочных эффектов.
+    let mut tx = pool.begin().await?;
+    let effect = limits::on_limit_reached_in_tx(
+        &mut tx,
+        owner,
+        &execution_ref(execution.execution_id, conversation, machine),
+        &LimitReached {
+            execution_id: execution.execution_id.to_string(),
+            provider: "pi".into(),
+            window: LimitWindow::FiveHour as i32,
+            resets_at_ms: (fact_reset + Duration::minutes(5)).timestamp_millis() as u64,
+            input_command_id: command_id.to_string(),
+            account: "other".into(),
+            model: String::new(),
+        },
+        &LimitsConfig::default(),
+        now + Duration::seconds(2),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(effect, limits::LimitReachedEffect::Stale);
+    let snapshots: i64 = sqlx::query_scalar("select count(*) from limit_snapshots")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(snapshots, 0);
+    let assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(assignments, 1);
+    Ok(())
+}
+
+async fn released_stamped_command_legacy_retry_never_uses_old_stamp(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "work", &[codex_model])],
+    )
+    .await;
+    let (conversation, execution) =
+        live_conversation(&pool, owner, machine, "pi", codex_model).await;
+    let _input = submit_for(&pool, owner, conversation).await;
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id,
+        attempt: 1,
+        ..
+    } = outcome
+    else {
+        panic!("expected dispatch, got {outcome:?}");
+    };
+    let first = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("first claim");
+    assert!(first.newly_claimed);
+    let command = outbox::to_proto(&first.row)?;
+    let (closed, closed_rx) = tokio::sync::mpsc::channel(1);
+    drop(closed_rx);
+    assert!(matches!(
+        outbox::hand_off(&pool, &first.row, command, &closed, first.newly_claimed).await,
+        outbox::HandOff::Closed
+    ));
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(proof, 1);
+    sqlx::query("update conversations set model='legacy-model' where id=$1")
+        .bind(conversation)
+        .execute(&pool)
+        .await?;
+    let blocked = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await).await?;
+    assert!(
+        blocked.is_none(),
+        "released stamped attempt must not be reused by the unstamped legacy path"
+    );
+    let result: Option<Value> = sqlx::query_scalar("select result from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        result
+            .as_ref()
+            .and_then(|value| value.get("reason"))
+            .and_then(Value::as_str),
+        Some("released_attempt_reused")
+    );
+    let outcome = dispatch_next(&pool, conversation, gate(), Uuid::now_v7()).await?;
+    let DispatchOutcome::Dispatched {
+        command_id: retried,
+        attempt: 2,
+        ..
+    } = outcome
+    else {
+        panic!("expected legacy redispatch, got {outcome:?}");
+    };
+    assert_eq!(retried, command_id);
+    let legacy = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await?
+        .expect("legacy path claims the new attempt");
+    assert!(legacy.newly_claimed);
+    let proof: i32 = sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(proof, 1);
+    let stamps: Vec<(i32, String, String)> = sqlx::query_as(
+        "select dispatch_attempt,subscription,account from quota_dispatch_assignments
+          where command_id=$1 order by dispatch_attempt",
+    )
+    .bind(command_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(stamps, vec![(1, "codex".into(), "work".into())]);
+
+    let fact_reset =
+        DateTime::from_timestamp_millis((Utc::now() + Duration::hours(2)).timestamp_millis())
+            .unwrap();
+    let records = vec![
+        JournalRecord {
+            seq: 1,
+            body: Some(RecordBody {
+                body: Some(Body::JournalOpened(JournalOpened {
+                    execution_id: execution.execution_id.to_string(),
+                    generation: execution.generation as u64,
+                    supervisor_protocol_version: 1,
+                })),
+            }),
+        },
+        JournalRecord {
+            seq: 2,
+            body: Some(RecordBody {
+                body: Some(Body::InputAccepted(InputAccepted {
+                    command_id: command_id.to_string(),
+                    dispatch_attempt: 2,
+                    machine_time_ms: Utc::now().timestamp_millis() as u64,
+                    fork_cut: None,
+                })),
+            }),
+        },
+        JournalRecord {
+            seq: 3,
+            body: Some(RecordBody {
+                body: Some(Body::LimitReached(LimitReached {
+                    execution_id: execution.execution_id.to_string(),
+                    provider: "pi".into(),
+                    window: LimitWindow::FiveHour as i32,
+                    resets_at_ms: fact_reset.timestamp_millis() as u64,
+                    input_command_id: command_id.to_string(),
+                    account: "work".into(),
+                    model: String::new(),
+                })),
+            }),
+        },
+    ];
+    assert_eq!(
+        Ingest::new(pool.clone())
+            .apply_batch(
+                machine,
+                &seed.credential_digest(),
+                JournalKind::Sj,
+                &JournalRecords {
+                    journal_id: Uuid::now_v7().to_string(),
+                    records,
+                },
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let holds: Json<Vec<HoldReason>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        holds.0.iter().any(|hold| matches!(
+            hold,
+            HoldReason::QuotaExhausted {
+                provider,
+                account,
+                window,
+                ..
+            } if provider == "pi" && account == "work" && window == "five_hour"
+        )),
+        "legacy path holds physical Pi, not the released stamp pair: {:?}",
+        holds.0
+    );
+    assert!(!holds.0.iter().any(|hold| matches!(
+        hold,
+        HoldReason::QuotaExhausted { provider, .. } if provider == "codex"
+    )));
+    let wake: (String, String) = sqlx::query_as(
+        "select payload->>'provider', payload->>'account' from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(wake, ("pi".into(), "work".into()));
+    let episodes: i64 = sqlx::query_scalar("select count(*) from quota_episodes where owner_id=$1")
+        .bind(owner)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        episodes, 0,
+        "old released stamp must not create pair episode"
+    );
+    let stamps: Vec<(i32, String, String)> = sqlx::query_as(
+        "select dispatch_attempt,subscription,account from quota_dispatch_assignments
+          where command_id=$1 order by dispatch_attempt",
+    )
+    .bind(command_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(stamps, vec![(1, "codex".into(), "work".into())]);
+    Ok(())
+}
+
+async fn overlap_locks_only_relevant_runs(pool: PgPool) -> TestResult {
+    let owner = new_owner(&pool).await;
+    let machine = new_machine(&pool, owner, "overlap-lock").await;
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![
+            harness("synthetic", "claude", "owner", &["synthetic-small"]),
+            harness("codex", "codex", "work", &["gpt-6.1"]),
+        ],
+    )
+    .await;
+    let (codex_conv, codex_exec, codex_cmd) =
+        live_claimed_command(&pool, owner, machine, "codex", "gpt-6.1").await;
+    let (claude_conv, claude_exec, claude_cmd) =
+        live_claimed_command(&pool, owner, machine, "synthetic", "synthetic-small").await;
+    let (next_conv, next_exec, next_cmd) =
+        live_claimed_command(&pool, owner, machine, "codex", "gpt-6.1").await;
+    let base =
+        DateTime::from_timestamp_millis((now() - Duration::hours(1)).timestamp_millis()).unwrap();
+    start_run(&pool, claude_cmd, claude_exec, claude_conv, machine, base).await?;
+    start_run(
+        &pool,
+        codex_cmd,
+        codex_exec,
+        codex_conv,
+        machine,
+        base + Duration::seconds(1),
+    )
+    .await?;
+
+    let mut tx = pool.begin().await?;
+    runs::start_in_tx(
+        &mut tx,
+        next_cmd,
+        &execution_ref(next_exec, next_conv, machine),
+        base + Duration::seconds(2),
+        base + Duration::seconds(2),
+    )
+    .await?;
+    let mut observer = pool.acquire().await?;
+    let unrelated: Option<Uuid> = sqlx::query_scalar(
+        "select input_command_id from runs where input_command_id=$1 for update nowait",
+    )
+    .bind(claude_cmd)
+    .fetch_optional(&mut *observer)
+    .await?;
+    assert_eq!(
+        unrelated,
+        Some(claude_cmd),
+        "unrelated subscription run must stay unlocked"
+    );
+    let locked = sqlx::query_scalar::<_, Uuid>(
+        "select input_command_id from runs where input_command_id=$1 for update nowait",
+    )
+    .bind(codex_cmd)
+    .fetch_optional(&mut *observer)
+    .await;
+    match locked {
+        Err(sqlx::Error::Database(db)) => {
+            assert_eq!(
+                db.code().as_deref(),
+                Some("55P03"),
+                "same pair run is locked"
+            );
+        }
+        other => panic!("relevant same-pair run must be locked, got {other:?}"),
+    }
+    drop(observer);
+    tx.rollback().await?;
+
+    let mut tx = pool.begin().await?;
+    let fact = RunFinished {
+        execution_id: codex_exec.to_string(),
+        input_command_id: codex_cmd.to_string(),
+        duration_ms: 5000,
+        ..Default::default()
+    };
+    runs::finish_in_tx(
+        &mut tx,
+        &fact,
+        &execution_ref(codex_exec, codex_conv, machine),
+        base + Duration::seconds(6),
+        base + Duration::seconds(6),
+        &canterlot_hub::pricing::PriceBook::default(),
+    )
+    .await?;
+    let mut observer = pool.acquire().await?;
+    let unrelated: Option<Uuid> = sqlx::query_scalar(
+        "select input_command_id from runs where input_command_id=$1 for update nowait",
+    )
+    .bind(claude_cmd)
+    .fetch_optional(&mut *observer)
+    .await?;
+    assert_eq!(
+        unrelated,
+        Some(claude_cmd),
+        "finish must not lock an unrelated subscription run"
+    );
+    drop(observer);
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn opencode_go_and_outside_attribute_weekly_samples_by_assignment(
+    pool: PgPool,
+) -> TestResult {
+    let owner = new_owner(&pool).await;
+    let machine = new_machine(&pool, owner, "runs-opencode").await;
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness(
+            "opencode",
+            "opencode",
+            "work",
+            &["opencode-go/x", "openai/x"],
+        )],
+    )
+    .await;
+    let (go_conv, go_exec, go_cmd) =
+        live_claimed_command(&pool, owner, machine, "opencode", "opencode-go/x").await;
+    let (api_conv, api_exec, api_cmd) =
+        live_claimed_command(&pool, owner, machine, "opencode", "openai/x").await;
+    let go_target: (String, String) = sqlx::query_as(
+        "select target_kind,subscription from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(go_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(go_target, ("pair".into(), "opencode".into()));
+    let api_target: String = sqlx::query_scalar(
+        "select target_kind from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(api_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(api_target, "outside");
+    let base =
+        DateTime::from_timestamp_millis((now() - Duration::hours(1)).timestamp_millis()).unwrap();
+    let reset = base + Duration::days(3);
+    set_weekly_reading(&pool, "opencode", "work", 701, reset, base).await;
+    start_run(&pool, go_cmd, go_exec, go_conv, machine, base).await?;
+    start_run(
+        &pool,
+        api_cmd,
+        api_exec,
+        api_conv,
+        machine,
+        base + Duration::seconds(1),
+    )
+    .await?;
+    set_weekly_reading(
+        &pool,
+        "opencode",
+        "work",
+        703,
+        reset,
+        base + Duration::seconds(2),
+    )
+    .await;
+    finish_run(
+        &pool,
+        api_cmd,
+        execution_ref(api_exec, api_conv, machine),
+        base + Duration::seconds(3),
+        2000,
+        "openai/x",
+    )
+    .await?;
+    finish_run(
+        &pool,
+        go_cmd,
+        execution_ref(go_exec, go_conv, machine),
+        base + Duration::seconds(4),
+        4000,
+        "opencode-go/x",
+    )
+    .await?;
+    let go_samples: (Option<i32>, Option<i32>, bool, bool) = sqlx::query_as(
+        "select weekly_before_permille,weekly_after_permille,exact,overlapped
+           from runs where input_command_id=$1",
+    )
+    .bind(go_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(go_samples, (Some(701), Some(703), true, false));
+    let api_samples: (Option<i32>, Option<i32>, bool, bool) = sqlx::query_as(
+        "select weekly_before_permille,weekly_after_permille,exact,overlapped
+           from runs where input_command_id=$1",
+    )
+    .bind(api_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        api_samples,
+        (None, None, true, false),
+        "proved Outside run must not take physical weekly samples"
+    );
+    let mut conn = pool.acquire().await?;
+    let go_costs = history::run_costs(&mut conn, go_conv, &[go_cmd]).await?;
+    let go_limit = go_costs[0].limit.as_ref().expect("Go weekly limit");
+    assert_eq!(go_limit.weekly_delta_permille, 2);
+    assert!(go_limit.exact);
+    let api_costs = history::run_costs(&mut conn, api_conv, &[api_cmd]).await?;
+    assert!(
+        api_costs[0].limit.is_none(),
+        "API-only run has no Go RunLimit"
+    );
+    let rows = limits::usage_by_day(
+        &pool,
+        owner,
+        None,
+        base - Duration::minutes(1),
+        base + Duration::minutes(1),
+        "UTC",
+    )
+    .await?;
+    let go_row = rows
+        .iter()
+        .find(|row| row.model == "opencode-go/x")
+        .expect("Go usage row");
+    assert_eq!(go_row.weekly_delta_permille, 2);
+    assert_eq!((go_row.input_tokens, go_row.output_tokens), (10, 20));
+    let api_row = rows
+        .iter()
+        .find(|row| row.model == "openai/x")
+        .expect("API usage row");
+    assert_eq!(api_row.weekly_delta_permille, 0);
+    assert_eq!((api_row.input_tokens, api_row.output_tokens), (10, 20));
+    assert!(
+        rows.iter()
+            .all(|row| row.provider == "opencode" && row.account == "work")
+    );
+    assert_eq!(rows.iter().map(|row| row.input_tokens).sum::<i64>(), 20);
+    assert_eq!(rows.iter().map(|row| row.output_tokens).sum::<i64>(), 40);
+
+    // Ручная привязка на другую учётную запись не приписывает физические показания work.
+    let owner2 = new_owner(&pool).await;
+    let main = new_machine(&pool, owner2, "runs-manual-main").await;
+    let other = new_machine(&pool, owner2, "runs-manual-other").await;
+    report(
+        &pool,
+        owner2,
+        main,
+        vec![harness("opencode", "opencode", "work", &["openai/x"])],
+    )
+    .await;
+    report(
+        &pool,
+        owner2,
+        other,
+        vec![harness("opencode", "opencode", "other", &["openai/x"])],
+    )
+    .await;
+    let key = BindingKey::new(main, "opencode", ProviderGroup::Prefix("openai".into()))?;
+    let target = BindingTarget::Pair(QuotaPair::new("opencode", "other")?);
+    let mut tx = pool.begin().await?;
+    set_override_in_tx(&mut tx, owner2, &key, &target, 0).await?;
+    tx.commit().await?;
+    let (conv, exec, cmd) = live_claimed_command(&pool, owner2, main, "opencode", "openai/x").await;
+    let target_pair: (String, String, String) = sqlx::query_as(
+        "select target_kind,subscription,account from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        target_pair,
+        ("pair".into(), "opencode".into(), "other".into())
+    );
+    let base2 =
+        DateTime::from_timestamp_millis((now() - Duration::hours(2)).timestamp_millis()).unwrap();
+    let reset2 = base2 + Duration::days(3);
+    set_weekly_reading(&pool, "opencode", "work", 701, reset2, base2).await;
+    start_run(&pool, cmd, exec, conv, main, base2).await?;
+    set_weekly_reading(
+        &pool,
+        "opencode",
+        "work",
+        703,
+        reset2,
+        base2 + Duration::seconds(2),
+    )
+    .await;
+    finish_run(
+        &pool,
+        cmd,
+        execution_ref(exec, conv, main),
+        base2 + Duration::seconds(4),
+        4000,
+        "openai/x",
+    )
+    .await?;
+    let samples: (Option<i32>, Option<i32>, bool, bool) = sqlx::query_as(
+        "select weekly_before_permille,weekly_after_permille,exact,overlapped
+           from runs where input_command_id=$1",
+    )
+    .bind(cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        samples,
+        (None, None, true, false),
+        "manual pair/account mismatch must not take physical work samples"
+    );
+    let mut conn = pool.acquire().await?;
+    let costs = history::run_costs(&mut conn, conv, &[cmd]).await?;
+    assert!(costs[0].limit.is_none());
+    let rows = limits::usage_by_day(
+        &pool,
+        owner2,
+        None,
+        base2 - Duration::minutes(1),
+        base2 + Duration::minutes(1),
+        "UTC",
+    )
+    .await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].weekly_delta_permille, 0);
+    assert_eq!((rows[0].input_tokens, rows[0].output_tokens), (10, 20));
+    Ok(())
+}
+
 /// Настоящие случаи на шаблоне базы хаба с откатом снимка перед каждым.
 #[tokio::test]
 async fn quota_foundation_cases() {
@@ -1964,5 +4466,15 @@ async fn quota_foundation_cases() {
         wake_recheck_survives_reset_until_rollover,
         snapshot_reads_are_coherent_and_guarded,
         override_write_rolls_back_in_transaction,
+        claim_revalidates_unlisted_pending_model_and_preserves_legacy,
+        released_proven_unsent_assignment_conflict_requeues_new_attempt,
+        sj_foreign_second_record_does_not_roll_episode_or_timer,
+        pi_text_stop_preserves_timed_shared_episode_without_numeric_usage,
+        mixed_stamped_and_unstamped_attempts_do_not_lie_about_late_fact,
+        shared_assignment_overlap_suppresses_exact_weekly_delta_without_changing_tokens,
+        blocked_preclaim_retry_is_attributed_to_real_retry_fact,
+        released_stamped_command_legacy_retry_never_uses_old_stamp,
+        overlap_locks_only_relevant_runs,
+        opencode_go_and_outside_attribute_weekly_samples_by_assignment,
     );
 }

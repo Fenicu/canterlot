@@ -1,3 +1,5 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use crate::blocks::ExecutionRef;
 use canterlot_proto::worker::v1::{GitFacts, RunFinished};
 use chrono::{DateTime, Utc};
@@ -213,6 +215,40 @@ async fn provider_of_input(
     )))
 }
 
+async fn weekly_sample_for_run_in_tx(
+    conn: &mut PgConnection,
+    command: Uuid,
+    provider: Option<&'static str>,
+    account: &str,
+) -> Result<Option<i32>, sqlx::Error> {
+    let Some(provider) = provider else {
+        return Ok(None);
+    };
+    let eligible =
+        match crate::quota_store::dispatch_assignment_for_command_in_tx(&mut *conn, command).await?
+        {
+            crate::quota_store::CommandAssignment::Missing => true,
+            crate::quota_store::CommandAssignment::Ambiguous => false,
+            crate::quota_store::CommandAssignment::Unique(assignment) => match &assignment.target {
+                crate::quota_identity::BindingTarget::Pair(pair) => {
+                    pair.subscription.as_str() == provider && pair.account.as_str() == account
+                }
+                crate::quota_identity::BindingTarget::Outside => false,
+            },
+        };
+    if !eligible {
+        return Ok(None);
+    }
+    let sample: Option<Option<i32>> = sqlx::query_scalar(
+        "select weekly_used_permille from provider_limits where provider=$1 and account=$2",
+    )
+    .bind(provider)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(sample.flatten())
+}
+
 pub async fn start_in_tx(
     conn: &mut PgConnection,
     input_command_id: Uuid,
@@ -223,12 +259,12 @@ pub async fn start_in_tx(
     let Some((provider, account)) = provider_of_input(conn, input_command_id, run).await? else {
         return Ok(());
     };
-    let inserted = sqlx::query("insert into runs(input_command_id,execution_id,conversation_id,provider,started_at,weekly_before_permille,exact,account) values($1,$2,$3,$4,$5,(select weekly_used_permille from provider_limits where provider=$4 and account=$7),$6,$7) on conflict do nothing")
-        .bind(input_command_id).bind(run.execution_id).bind(run.conversation_id).bind(provider).bind(at).bind(now - at <= EXACT_WINDOW).bind(&account).execute(&mut *conn).await?.rows_affected();
-    if inserted > 0
-        && let Some(provider) = provider
-    {
-        refresh_overlap(conn, provider, &account, at).await?;
+    let weekly_before =
+        weekly_sample_for_run_in_tx(conn, input_command_id, provider, &account).await?;
+    let inserted = sqlx::query("insert into runs(input_command_id,execution_id,conversation_id,provider,started_at,weekly_before_permille,exact,account) values($1,$2,$3,$4,$5,$6,$7,$8) on conflict do nothing")
+        .bind(input_command_id).bind(run.execution_id).bind(run.conversation_id).bind(provider).bind(at).bind(weekly_before).bind(now - at <= EXACT_WINDOW).bind(&account).execute(&mut *conn).await?.rows_affected();
+    if inserted > 0 && provider.is_some() {
+        refresh_overlap(conn, &[input_command_id], at).await?;
     }
     Ok(())
 }
@@ -264,13 +300,22 @@ pub async fn finish_in_tx(
     // Ход без сохранённого начала восстанавливается по длительности и исключается из оценки.
     sqlx::query("insert into runs(input_command_id,execution_id,conversation_id,provider,started_at,exact,account) values($1,$2,$3,$4,$5,false,$6) on conflict do nothing")
         .bind(command).bind(run.execution_id).bind(run.conversation_id).bind(provider).bind(restored).bind(&account).execute(&mut *conn).await?;
-    let started: DateTime<Utc> =
-        sqlx::query_scalar("select started_at from runs where input_command_id=$1")
+    let (started, stored_provider, stored_account): (DateTime<Utc>, Option<String>, String) =
+        sqlx::query_as("select started_at, provider, account from runs where input_command_id=$1")
             .bind(command)
             .fetch_one(&mut *conn)
             .await?;
-    if let Some(provider) = provider {
-        lock_provider_runs(conn, provider, &account, started).await?;
+    let same_physical = matches!(
+        (stored_provider.as_deref(), provider),
+        (Some(stored), Some(current)) if stored == current
+    ) && stored_account == account;
+    let weekly_after = if same_physical {
+        weekly_sample_for_run_in_tx(conn, command, provider, &account).await?
+    } else {
+        None
+    };
+    if provider.is_some() {
+        prelock_overlap(conn, &[command], started).await?;
     }
     // Подпись отказа — из категории и текста блока ошибки этого хода. Блок закрыт
     // раньше конца хода, поэтому читается здесь; без блока остаётся категория.
@@ -282,8 +327,8 @@ pub async fn finish_in_tx(
     } else {
         None
     };
-    let changed=sqlx::query("update runs set finished_at=started_at+($2::bigint * interval '1 millisecond'),duration_ms=$2,outcome=$7,error_category=nullif($8,''),error_signature=$9,last_block_seq=(select max(created_seq) from blocks where conversation_id=(select conversation_id from runs where input_command_id=$1)),context_tokens=$3,context_window_tokens=$4,weekly_after_permille=(select weekly_used_permille from provider_limits where provider=runs.provider and account=runs.account),exact=exact and $5,git=coalesce($6,git),forced_close=false,working_ms=null,finish_count=finish_count+1 where input_command_id=$1 and (finished_at is null or forced_close)")
-        .bind(command).bind(duration).bind(context_value(fact.context_tokens)?).bind(context_value(fact.context_window_tokens)?).bind(now - at <= EXACT_WINDOW).bind(git_json(fact)?).bind(outcome_of(fact.end)).bind(&fact.error_category).bind(error_signature).execute(&mut *conn).await?.rows_affected();
+    let changed=sqlx::query("update runs set finished_at=started_at+($2::bigint * interval '1 millisecond'),duration_ms=$2,outcome=$7,error_category=nullif($8,''),error_signature=$9,last_block_seq=(select max(created_seq) from blocks where conversation_id=(select conversation_id from runs where input_command_id=$1)),context_tokens=$3,context_window_tokens=$4,weekly_after_permille=$10,exact=exact and $5,git=coalesce($6,git),forced_close=false,working_ms=null,finish_count=finish_count+1 where input_command_id=$1 and (finished_at is null or forced_close)")
+        .bind(command).bind(duration).bind(context_value(fact.context_tokens)?).bind(context_value(fact.context_window_tokens)?).bind(now - at <= EXACT_WINDOW).bind(git_json(fact)?).bind(outcome_of(fact.end)).bind(&fact.error_category).bind(error_signature).bind(weekly_after).execute(&mut *conn).await?.rows_affected();
     if changed == 0 {
         if fact.adopted {
             // Номер конца хода: задание продолжения, поставленное после прежнего конца,
@@ -317,8 +362,8 @@ pub async fn finish_in_tx(
         sqlx::query("insert into run_model_usage(input_command_id,model,agent,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_micro_usd,cost_source,cost_complete) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict(input_command_id,model,agent) do update set input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,cache_read_tokens=excluded.cache_read_tokens,cache_write_tokens=excluded.cache_write_tokens,cost_micro_usd=excluded.cost_micro_usd,cost_source=excluded.cost_source,cost_complete=excluded.cost_complete")
             .bind(command).bind(&usage.model).bind(if usage.agent.is_empty(){"main"}else{&usage.agent}).bind(number(usage.input_tokens)?).bind(number(usage.output_tokens)?).bind(number(usage.cache_read_tokens)?).bind(number(usage.cache_write_tokens)?).bind(cost).bind(source).bind(complete).execute(&mut *conn).await?;
     }
-    if let Some(provider) = provider {
-        refresh_overlap(conn, provider, &account, started).await?;
+    if provider.is_some() {
+        refresh_overlap(conn, &[command], started).await?;
     }
     announce_cost(conn, command, run).await?;
     Ok(true)
@@ -360,16 +405,18 @@ pub async fn close_open_in_tx(
     conn: &mut PgConnection,
     execution_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let open: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
-        "select provider, account, min(started_at) from runs
-         where execution_id=$1 and finished_at is null and provider is not null
-         group by provider, account",
+    let open: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+        "select input_command_id, started_at from runs
+          where execution_id=$1 and finished_at is null and provider is not null
+          order by input_command_id",
     )
     .bind(execution_id)
     .fetch_all(&mut *conn)
     .await?;
-    for (provider, account, since) in &open {
-        lock_provider_runs(conn, provider, account, *since).await?;
+    let ids: Vec<Uuid> = open.iter().map(|row| row.0).collect();
+    let since = open.iter().map(|row| row.1).min();
+    if let Some(since) = since {
+        prelock_overlap(conn, &ids, since).await?;
     }
     let closed: Vec<Uuid> = sqlx::query_scalar("update runs set finished_at=greatest(started_at,now()),duration_ms=(extract(epoch from (greatest(started_at,now())-started_at))*1000)::bigint,exact=false,forced_close=true where execution_id=$1 and finished_at is null returning input_command_id")
         .bind(execution_id)
@@ -379,8 +426,8 @@ pub async fn close_open_in_tx(
         store_working(conn, command).await?;
         crate::test_summary::store_in_tx(conn, command).await?;
     }
-    for (provider, account, since) in &open {
-        refresh_overlap(conn, provider, account, *since).await?;
+    if let Some(since) = since {
+        refresh_overlap(conn, &ids, since).await?;
     }
     Ok(())
 }
@@ -510,29 +557,386 @@ async fn merge_git(
     Ok(())
 }
 
-// Строки провайдера, чей интервал кончается позже `since`, блокируются в одном порядке.
-async fn lock_provider_runs(
+struct OverlapRun {
+    input_command_id: Uuid,
+    provider: String,
+    account: String,
+    started_at: DateTime<Utc>,
+    ended: DateTime<Utc>,
+    pair_keys: HashSet<(String, String)>,
+    has_physical: bool,
+    // Печать одна, но у команды была ещё попытка без печати: канал не доказан.
+    uncertain_pair: bool,
+}
+
+fn overlaps(a: &OverlapRun, b: &OverlapRun) -> bool {
+    if a.started_at >= b.ended || b.started_at >= a.ended {
+        return false;
+    }
+    if !a.pair_keys.is_disjoint(&b.pair_keys) {
+        return true;
+    }
+    // Вне подписки и старые строки без назначения считаются по физическому источнику;
+    // пара подписки с независимым API по одной машине не пересекается.
+    if a.has_physical && b.has_physical && a.provider == b.provider && a.account == b.account {
+        return true;
+    }
+    // Неопределённая атрибуция смешанных попыток может относится к любой паре
+    // той же учётной записи: не подтверждать точность чужого прироста.
+    if a.uncertain_pair && b.pair_keys.iter().any(|(_, account)| account == &a.account) {
+        return true;
+    }
+    if b.uncertain_pair && a.pair_keys.iter().any(|(_, account)| account == &b.account) {
+        return true;
+    }
+    a.uncertain_pair
+        && b.uncertain_pair
+        && a.account == b.account
+        && (a.pair_keys.is_empty() || b.pair_keys.is_empty())
+}
+
+type OverlapRow = (
+    Uuid,
+    Option<String>,
+    String,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+    String,
+);
+
+type AssignmentTarget = (String, Option<String>, Option<String>);
+type AttemptAssignment = (i32, AssignmentTarget);
+type AssignmentRow = (Uuid, i32, String, Option<String>, Option<String>);
+type CommandAttemptRow = (Uuid, i32, i32);
+type EarlyAnchor = (DateTime<Utc>, Option<DateTime<Utc>>);
+
+async fn build_overlap_runs(
     conn: &mut PgConnection,
-    provider: &str,
-    account: &str,
+    rows: Vec<OverlapRow>,
+) -> Result<Vec<OverlapRun>, sqlx::Error> {
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
+    let commands: HashMap<Uuid, (i32, i32)> = sqlx::query_as::<_, CommandAttemptRow>(
+        "select id, dispatch_attempt, proven_unsent_through
+           from commands where id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(id, attempt, proof)| (id, (attempt, proof)))
+    .collect();
+    let mut assignments: HashMap<Uuid, Vec<AttemptAssignment>> = HashMap::new();
+    for (command, attempt, target_kind, subscription, account) in
+        sqlx::query_as::<_, AssignmentRow>(
+            "select command_id, dispatch_attempt, target_kind, subscription, account
+           from quota_dispatch_assignments where command_id = any($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?
+    {
+        assignments
+            .entry(command)
+            .or_default()
+            .push((attempt, (target_kind, subscription, account)));
+    }
+    Ok(rows
+        .into_iter()
+        .map(
+            |(input_command_id, provider, account, started_at, finished_at, model)| {
+                let (attempt, proof) = commands.get(&input_command_id).copied().unwrap_or((1, 0));
+                let entries: Vec<AssignmentTarget> = assignments
+                    .remove(&input_command_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(assignment_attempt, _)| *assignment_attempt > proof)
+                    .map(|(_, target)| target)
+                    .collect();
+                let count = entries.len();
+                let mut pair_keys = HashSet::new();
+                let mut has_outside = false;
+                for (target_kind, subscription, target_account) in entries {
+                    if target_kind == "pair" {
+                        if let (Some(subscription), Some(target_account)) =
+                            (subscription, target_account)
+                        {
+                            pair_keys.insert((subscription, target_account));
+                        }
+                    } else if target_kind == "outside" {
+                        has_outside = true;
+                    }
+                }
+                let unproven = attempt.saturating_sub(proof);
+                // Нет печати (старая строка) с известной моделью или попытка без
+                // печати рядом с печатью: канал не доказан.
+                let uncertain_pair = (count > 0
+                    && unproven > i32::try_from(count).unwrap_or(i32::MAX))
+                    || (count == 0 && !model.is_empty());
+                OverlapRun {
+                    input_command_id,
+                    provider: provider.unwrap_or_default(),
+                    account,
+                    started_at,
+                    ended: finished_at.unwrap_or(DateTime::<Utc>::MAX_UTC),
+                    pair_keys,
+                    has_physical: count == 0 || has_outside || uncertain_pair,
+                    uncertain_pair,
+                }
+            },
+        )
+        .collect())
+}
+
+#[derive(Default)]
+struct OverlapKeys {
+    pair_subs: Vec<String>,
+    pair_accounts: Vec<String>,
+    physical_providers: Vec<String>,
+    physical_accounts: Vec<String>,
+    uncertain_accounts: Vec<String>,
+    pair_target_accounts: Vec<String>,
+}
+
+fn overlap_keys(runs: &[OverlapRun]) -> OverlapKeys {
+    let mut pairs = BTreeSet::new();
+    let mut physical = BTreeSet::new();
+    let mut uncertain = BTreeSet::new();
+    let mut target_accounts = BTreeSet::new();
+    for run in runs {
+        for pair in &run.pair_keys {
+            pairs.insert(pair.clone());
+            target_accounts.insert(pair.1.clone());
+        }
+        if run.has_physical {
+            physical.insert((run.provider.clone(), run.account.clone()));
+        }
+        if run.uncertain_pair {
+            uncertain.insert(run.account.clone());
+        }
+    }
+    let (pair_subs, pair_accounts) = pairs.into_iter().unzip();
+    let (physical_providers, physical_accounts) = physical.into_iter().unzip();
+    OverlapKeys {
+        pair_subs,
+        pair_accounts,
+        physical_providers,
+        physical_accounts,
+        uncertain_accounts: uncertain.into_iter().collect(),
+        pair_target_accounts: target_accounts.into_iter().collect(),
+    }
+}
+
+async fn overlap_rows_by_ids(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+) -> Result<Vec<OverlapRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = ids.to_vec();
+    sqlx::query_as::<_, OverlapRow>(
+        "select r.input_command_id, r.provider, r.account, r.started_at, r.finished_at,
+                c.model
+           from runs r join conversations c on c.id=r.conversation_id
+          where r.input_command_id = any($1)
+          order by r.input_command_id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+async fn overlap_candidate_ids(
+    conn: &mut PgConnection,
+    keys: &OverlapKeys,
+    include_changed: &[Uuid],
+    ended_after: DateTime<Utc>,
+    started_before: Option<DateTime<Utc>>,
+    ended_before: Option<DateTime<Utc>>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let include_changed = include_changed.to_vec();
+    sqlx::query_scalar::<_, Uuid>(
+        "with changed_pairs as (
+           select * from unnest($1::text[], $2::text[]) as t(subscription, account)
+         ),
+         changed_physical as (
+           select * from unnest($3::text[], $4::text[]) as t(provider, account)
+         )
+         select r.input_command_id
+           from runs r
+           join commands cmd on cmd.id = r.input_command_id
+           join conversations conv on conv.id = r.conversation_id
+           cross join lateral (
+             select
+               (select count(*) from quota_dispatch_assignments a
+                 where a.command_id = r.input_command_id
+                   and a.dispatch_attempt > cmd.proven_unsent_through)::int as active_count,
+               exists(select 1 from quota_dispatch_assignments a
+                 where a.command_id = r.input_command_id
+                   and a.dispatch_attempt > cmd.proven_unsent_through
+                   and a.target_kind = 'outside') as has_outside,
+               exists(select 1 from quota_dispatch_assignments a
+                 join changed_pairs cp
+                   on cp.subscription=a.subscription and cp.account=a.account
+                 where a.command_id = r.input_command_id
+                   and a.dispatch_attempt > cmd.proven_unsent_through
+                   and a.target_kind = 'pair') as pair_matches,
+               exists(select 1 from quota_dispatch_assignments a
+                 where a.command_id = r.input_command_id
+                   and a.dispatch_attempt > cmd.proven_unsent_through
+                   and a.target_kind = 'pair'
+                   and a.account = any($5::text[])) as pair_account_in_uncertain
+           ) active
+           cross join lateral (
+             select
+               active.active_count,
+               (active.active_count = 0 or active.has_outside
+                 or (active.active_count > 0
+                     and cmd.dispatch_attempt - cmd.proven_unsent_through > active.active_count))
+                 as has_physical,
+               ((active.active_count > 0
+                   and cmd.dispatch_attempt - cmd.proven_unsent_through > active.active_count)
+                 or (active.active_count = 0 and conv.model <> '')) as uncertain
+           ) k
+          where r.provider is not null
+            and (
+              r.input_command_id = any($7::uuid[])
+              or (
+                coalesce(r.finished_at,'infinity'::timestamptz) > $8
+                and ($9::timestamptz is null or r.started_at < $9::timestamptz)
+                and ($10::timestamptz is null
+                     or coalesce(r.finished_at,'infinity'::timestamptz) <= $10::timestamptz)
+                and (
+                  active.pair_matches
+                  or (k.has_physical and exists (
+                       select 1 from changed_physical ch
+                        where ch.provider = r.provider and ch.account = r.account))
+                  or active.pair_account_in_uncertain
+                  or (k.uncertain and r.account = any($6::text[]))
+                  or (k.uncertain and r.account = any($5::text[]))
+                )
+              )
+            )
+          order by r.input_command_id",
+    )
+    .bind(&keys.pair_subs)
+    .bind(&keys.pair_accounts)
+    .bind(&keys.physical_providers)
+    .bind(&keys.physical_accounts)
+    .bind(&keys.uncertain_accounts)
+    .bind(&keys.pair_target_accounts)
+    .bind(&include_changed)
+    .bind(ended_after)
+    .bind(started_before)
+    .bind(ended_before)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+async fn lock_overlap_ids(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = ids.to_vec();
+    sqlx::query_scalar::<_, Uuid>(
+        "select input_command_id from runs
+          where input_command_id = any($1)
+          order by input_command_id for update",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+async fn overlap_anchor_ids(
+    conn: &mut PgConnection,
+    changed_ids: &[Uuid],
+    since: DateTime<Utc>,
+) -> Result<(OverlapKeys, Vec<Uuid>), sqlx::Error> {
+    let changed_rows = overlap_rows_by_ids(conn, changed_ids).await?;
+    let changed = build_overlap_runs(conn, changed_rows).await?;
+    let keys = overlap_keys(&changed);
+    let ids = overlap_candidate_ids(conn, &keys, changed_ids, since, None, None).await?;
+    Ok((keys, ids))
+}
+
+async fn prelock_overlap(
+    conn: &mut PgConnection,
+    changed_ids: &[Uuid],
     since: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("select input_command_id from runs where provider=$1 and account=$3 and coalesce(finished_at,'infinity')>$2 order by input_command_id for update")
-        .bind(provider).bind(since).bind(account).fetch_all(conn).await?;
+    let (_, ids) = overlap_anchor_ids(conn, changed_ids, since).await?;
+    lock_overlap_ids(conn, &ids).await?;
     Ok(())
 }
 
-// Незавершённый ход считается открытым; затрагиваются только строки, кончающиеся позже `since`.
-// Ходы пересекаются только внутри одной учётной записи: прирост недели у каждой свой.
+// Незавершённый ход считается открытым; затрагиваются только ходы с пересекающимся
+// временем и потенциально общей эффективной, физической или неопределённой парой.
 async fn refresh_overlap(
     conn: &mut PgConnection,
-    provider: &str,
-    account: &str,
+    changed_ids: &[Uuid],
     since: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    lock_provider_runs(conn, provider, account, since).await?;
-    sqlx::query("with calc as (select a.input_command_id id, exists(select 1 from runs b where b.provider=a.provider and b.account=a.account and b.input_command_id<>a.input_command_id and a.started_at<coalesce(b.finished_at,'infinity') and b.started_at<coalesce(a.finished_at,'infinity')) o from runs a where a.provider=$1 and a.account=$3 and coalesce(a.finished_at,'infinity')>$2) update runs r set overlapped=calc.o from calc where r.input_command_id=calc.id and r.overlapped is distinct from calc.o")
-        .bind(provider).bind(since).bind(account).execute(conn).await?;
+    if changed_ids.is_empty() {
+        return Ok(());
+    }
+    let (keys, candidate_ids) = overlap_anchor_ids(conn, changed_ids, since).await?;
+    let anchor_ids = lock_overlap_ids(conn, &candidate_ids).await?;
+    if anchor_ids.is_empty() {
+        return Ok(());
+    }
+    let anchor_rows = overlap_rows_by_ids(conn, &anchor_ids).await?;
+    let anchor_set: HashSet<Uuid> = anchor_ids.iter().copied().collect();
+    let early: Vec<EarlyAnchor> = anchor_rows
+        .iter()
+        .filter(|row| row.3 < since)
+        .map(|row| (row.3, row.4))
+        .collect();
+    let mut all_rows = anchor_rows;
+    if let Some(min_start) = early.iter().map(|(started, _)| *started).min() {
+        let max_end = if early.iter().any(|(_, finished)| finished.is_none()) {
+            None
+        } else {
+            early.iter().filter_map(|(_, finished)| *finished).max()
+        };
+        let older_ids =
+            overlap_candidate_ids(conn, &keys, &[], min_start, max_end, Some(since)).await?;
+        let older_ids: Vec<Uuid> = older_ids
+            .into_iter()
+            .filter(|id| !anchor_set.contains(id))
+            .collect();
+        all_rows.extend(overlap_rows_by_ids(conn, &older_ids).await?);
+    }
+    let runs = build_overlap_runs(conn, all_rows).await?;
+    let flags: Vec<(Uuid, bool)> = runs
+        .iter()
+        .filter(|run| anchor_set.contains(&run.input_command_id))
+        .map(|run| {
+            let overlapped = runs.iter().any(|other| {
+                other.input_command_id != run.input_command_id && overlaps(run, other)
+            });
+            (run.input_command_id, overlapped)
+        })
+        .collect();
+    if flags.is_empty() {
+        return Ok(());
+    }
+    let all_ids: Vec<Uuid> = flags.iter().map(|(id, _)| *id).collect();
+    let true_ids: Vec<Uuid> = flags
+        .iter()
+        .filter(|(_, overlapped)| *overlapped)
+        .map(|(id, _)| *id)
+        .collect();
+    sqlx::query(
+        "update runs
+            set overlapped = (input_command_id = any($2::uuid[]))
+          where input_command_id = any($1::uuid[])
+            and overlapped is distinct from (input_command_id = any($2::uuid[]))",
+    )
+    .bind(&all_ids)
+    .bind(&true_ids)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
