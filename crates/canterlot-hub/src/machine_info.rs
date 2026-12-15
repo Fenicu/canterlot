@@ -161,14 +161,36 @@ pub async fn apply_report(
         .map(|_| ())
 }
 
+/// Харнессы, для которых отчёт меняет не только список моделей: добавление,
+/// исчезновение, смена провайдера или метки. Только для них нужен исторический
+/// поиск существующих ключей; одинаковый отчёт и правка каталога моделей его не делают.
+fn historical_lookup_harnesses(
+    old: &std::collections::BTreeMap<String, (String, String, Vec<String>)>,
+    new: &std::collections::BTreeMap<String, (String, String, Vec<String>)>,
+) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for harness in old.keys().chain(new.keys()) {
+        match (old.get(harness), new.get(harness)) {
+            (Some((old_provider, old_account, _)), Some((new_provider, new_account, _)))
+                if old_provider == new_provider && old_account == new_account => {}
+            _ => {
+                names.insert(harness.clone());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// Ключи харнесса, которые уже существуют в базе или подтверждены разговором:
 /// поколения, ручные привязки, неизменяемые назначения и подтверждённые модели.
-/// Нужны при смене метки/провайдера и исчезновении харнесса, чтобы не пропустить
-/// префикс, которого больше нет в каталоге.
+/// Нужны при смене метки/провайдера и исчезновении/возврате харнесса, чтобы не
+/// пропустить префикс, которого больше нет в каталоге. Поиск ограничен только
+/// затронутыми харнессами и не выполняется на обычном отчёте.
 async fn extant_binding_keys_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     machine_id: Uuid,
+    harnesses: &[String],
 ) -> Result<
     std::collections::BTreeMap<
         String,
@@ -182,16 +204,17 @@ async fn extant_binding_keys_in_tx(
     > = std::collections::BTreeMap::new();
     let stored: Vec<(String, String, String)> = sqlx::query_as(
         "select harness, group_kind, provider_group from quota_binding_generations
-          where owner_id=$1 and machine_id=$2
+          where owner_id=$1 and machine_id=$2 and harness=any($3::text[])
          union
          select harness, group_kind, provider_group from quota_binding_overrides
-          where owner_id=$1 and machine_id=$2
+          where owner_id=$1 and machine_id=$2 and harness=any($3::text[])
          union
          select harness, group_kind, provider_group from quota_dispatch_assignments
-          where owner_id=$1 and machine_id=$2",
+          where owner_id=$1 and machine_id=$2 and harness=any($3::text[])",
     )
     .bind(owner_id)
     .bind(machine_id)
+    .bind(harnesses)
     .fetch_all(&mut *conn)
     .await?;
     for (harness, group_kind, provider_group) in stored {
@@ -204,10 +227,11 @@ async fn extant_binding_keys_in_tx(
     }
     let confirmed: Vec<(String, String)> = sqlx::query_as(
         "select distinct harness, model from conversations
-          where owner_id=$1 and machine_id=$2 and model<>''",
+          where owner_id=$1 and machine_id=$2 and harness=any($3::text[]) and model<>''",
     )
     .bind(owner_id)
     .bind(machine_id)
+    .bind(harnesses)
     .fetch_all(&mut *conn)
     .await?;
     for (harness, model) in confirmed {
@@ -367,7 +391,38 @@ pub async fn apply_report_with_capabilities(
             })
             .unwrap_or_default()
     };
-    let extant_keys = extant_binding_keys_in_tx(&mut *conn, owner_id, machine_id).await?;
+    let old_by_harness: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
+        previous_harnesses
+            .iter()
+            .map(|(harness, provider, account, models)| {
+                (
+                    harness.clone(),
+                    (provider.clone(), account.clone(), model_ids(models)),
+                )
+            })
+            .collect();
+    let new_by_harness: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
+        report
+            .harnesses
+            .iter()
+            .map(|h| {
+                let account = reported_account(&previous_accounts, h);
+                (
+                    h.harness.clone(),
+                    (
+                        h.provider.clone(),
+                        account.to_owned(),
+                        h.models.iter().map(|m| m.id.clone()).collect(),
+                    ),
+                )
+            })
+            .collect();
+    let historical_harnesses = historical_lookup_harnesses(&old_by_harness, &new_by_harness);
+    let extant_keys = if historical_harnesses.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        extant_binding_keys_in_tx(&mut *conn, owner_id, machine_id, &historical_harnesses).await?
+    };
     let listed_keys_for =
         |harness: &str, models: &[String]| -> std::collections::BTreeSet<crate::quota_identity::BindingKey> {
             let mut groups = std::collections::BTreeSet::new();
@@ -452,32 +507,6 @@ pub async fn apply_report_with_capabilities(
             }
         }
     };
-    let old_by_harness: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
-        previous_harnesses
-            .iter()
-            .map(|(harness, provider, account, models)| {
-                (
-                    harness.clone(),
-                    (provider.clone(), account.clone(), model_ids(models)),
-                )
-            })
-            .collect();
-    let new_by_harness: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
-        report
-            .harnesses
-            .iter()
-            .map(|h| {
-                let account = reported_account(&previous_accounts, h);
-                (
-                    h.harness.clone(),
-                    (
-                        h.provider.clone(),
-                        account.to_owned(),
-                        h.models.iter().map(|m| m.id.clone()).collect(),
-                    ),
-                )
-            })
-            .collect();
     let mut harness_names: std::collections::BTreeSet<String> =
         old_by_harness.keys().cloned().collect();
     harness_names.extend(new_by_harness.keys().cloned());
@@ -1208,5 +1237,63 @@ mod tests {
     fn execution_cpu_limit_allows_all_cores_with_jitter() {
         assert_eq!(execution_cpu_limit(0), 1050);
         assert_eq!(execution_cpu_limit(36), 37800);
+    }
+
+    #[test]
+    fn historical_lookup_only_for_catalog_membership_changes() {
+        use std::collections::BTreeMap;
+        let entry = |provider: &str, account: &str, models: &[&str]| {
+            (
+                provider.to_owned(),
+                account.to_owned(),
+                models.iter().map(|model| (*model).to_owned()).collect(),
+            )
+        };
+        let old = BTreeMap::from([
+            ("pi".to_owned(), entry("pi", "work", &["openai-codex/a"])),
+            ("codex".to_owned(), entry("codex", "work", &["gpt"])),
+        ]);
+        assert!(historical_lookup_harnesses(&old, &old.clone()).is_empty());
+        let list_only = BTreeMap::from([
+            (
+                "pi".to_owned(),
+                entry("pi", "work", &["openai-codex/a", "kimi-coding/k3"]),
+            ),
+            ("codex".to_owned(), entry("codex", "work", &["gpt"])),
+        ]);
+        assert!(historical_lookup_harnesses(&old, &list_only).is_empty());
+        let account = BTreeMap::from([
+            ("pi".to_owned(), entry("pi", "other", &["openai-codex/a"])),
+            ("codex".to_owned(), entry("codex", "work", &["gpt"])),
+        ]);
+        assert_eq!(
+            historical_lookup_harnesses(&old, &account),
+            vec!["pi".to_owned()]
+        );
+        let provider = BTreeMap::from([
+            ("pi".to_owned(), entry("pi", "work", &["openai-codex/a"])),
+            ("codex".to_owned(), entry("claude", "work", &["gpt"])),
+        ]);
+        assert_eq!(
+            historical_lookup_harnesses(&old, &provider),
+            vec!["codex".to_owned()]
+        );
+        let removed = BTreeMap::from([("codex".to_owned(), entry("codex", "work", &["gpt"]))]);
+        assert_eq!(
+            historical_lookup_harnesses(&old, &removed),
+            vec!["pi".to_owned()]
+        );
+        let added = BTreeMap::from([
+            ("pi".to_owned(), entry("pi", "work", &["openai-codex/a"])),
+            ("codex".to_owned(), entry("codex", "work", &["gpt"])),
+            (
+                "opencode".to_owned(),
+                entry("opencode", "work", &["opencode-go/x"]),
+            ),
+        ]);
+        assert_eq!(
+            historical_lookup_harnesses(&old, &added),
+            vec!["opencode".to_owned()]
+        );
     }
 }
