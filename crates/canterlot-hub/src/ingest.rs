@@ -95,6 +95,14 @@ impl IngestError {
 
 impl From<sqlx::Error> for IngestError {
     fn from(error: sqlx::Error) -> Self {
+        if let sqlx::Error::Protocol(message) = &error
+            && matches!(
+                message.as_str(),
+                crate::crunch::MODEL_PAIR_BUSY | crate::crunch::MODEL_SNAPSHOT_BUSY
+            )
+        {
+            return Self::Busy;
+        }
         if crate::dberr::describe(&error).is_rejected_value() {
             Self::RejectedValue
         } else {

@@ -2312,6 +2312,116 @@ impl From<idempotency::IdempotencyConflict> for SettingsError {
     }
 }
 
+/// Пара эффективной подписки для модели без загрузки всего снимка владельца:
+/// явное правило ключа точнее автоопределения, отсутствующая строка пары не создаётся.
+/// Точную перепроверку с текущим снимком под очередью делает неблокирующий guard.
+async fn model_pair_for_prelock_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    harness: &str,
+    model: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    let Some(provider) = canterlot_proto::harness::provider_of(harness) else {
+        return Ok(None);
+    };
+    if let Ok(group) = crate::quota_identity::binding_group_for_model(harness, model) {
+        let target: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "select target_kind, target_subscription, target_account
+               from quota_binding_overrides
+              where owner_id=$1 and machine_id=$2 and harness=$3
+                and group_kind=$4 and provider_group=$5",
+        )
+        .bind(owner_id)
+        .bind(machine_id)
+        .bind(harness)
+        .bind(group.kind())
+        .bind(group.value())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((kind, subscription, account)) = target {
+            if kind != "pair" {
+                return Ok(None);
+            }
+            return Ok(subscription
+                .zip(account)
+                .and_then(|(subscription, account)| {
+                    crate::quota_identity::QuotaPair::new(subscription, account)
+                        .ok()
+                        .map(|pair| (pair.subscription, pair.account))
+                }));
+        }
+    }
+    match crate::quota_identity::auto_subscription(harness, model) {
+        crate::quota_identity::AutoSubscription::Subscription(subscription) => {
+            let account = crate::limits::harness_account(&mut *conn, machine_id, harness).await?;
+            Ok(crate::quota_identity::QuotaPair::new(subscription, account)
+                .ok()
+                .map(|pair| (pair.subscription, pair.account)))
+        }
+        crate::quota_identity::AutoSubscription::Outside => Ok(None),
+        crate::quota_identity::AutoSubscription::Legacy(_) => {
+            let account = crate::limits::harness_account(&mut *conn, machine_id, harness).await?;
+            Ok(crate::quota_identity::QuotaPair::new(provider, account)
+                .ok()
+                .map(|pair| (pair.subscription, pair.account)))
+        }
+    }
+}
+
+/// Делит строки эффективных пар до очереди по текущей и новой модели: правило
+/// недельного резерва тоже берёт строку пары раньше очередей, поэтому смена
+/// модели не проскакивает до очереди. Полный снимок не грузится: достаточно
+/// адресной пары, а сменившуюся под очередью пару защитит неблокирующий guard.
+async fn prelock_settings_model_pairs_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    id: Uuid,
+    new_model: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let row: Option<(Uuid, String, String, Option<Value>)> = sqlx::query_as(
+        "select machine_id, harness, model, pending_settings
+           from conversations where id=$1 and owner_id=$2",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((machine_id, harness, current, pending)) = row else {
+        return Ok(());
+    };
+    let pending_model = pending
+        .as_ref()
+        .and_then(|value| value.get("model"))
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty());
+    let mut models = vec![current.as_str()];
+    if let Some(model) = pending_model {
+        models.push(model);
+    }
+    if let Some(model) = new_model {
+        models.push(model);
+    }
+    let mut pairs = BTreeSet::new();
+    for model in models {
+        if let Some(pair) =
+            model_pair_for_prelock_in_tx(&mut *conn, owner_id, machine_id, &harness, model).await?
+        {
+            pairs.insert(pair);
+        }
+    }
+    for (provider, account) in pairs {
+        sqlx::query(
+            "select provider from provider_limits where provider=$1 and account=$2 for share",
+        )
+        .bind(&provider)
+        .bind(&account)
+        .fetch_optional(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn change_settings(
     pool: &PgPool,
     owner_id: Uuid,
@@ -2331,7 +2441,9 @@ pub async fn change_settings(
         return Err(SettingsError::NotFound);
     }
     let request = json!({"id": id, "settings": patch});
+    let requested_model = request["settings"]["model"].as_str().map(str::to_owned);
     Ok(idempotency::run_in_tx(pool, owner_id, key, "change_settings", &request, Some(id), move |conn| Box::pin(async move {
+         prelock_settings_model_pairs_in_tx(&mut *conn, owner_id, id, requested_model.as_deref()).await?;
         sqlx::query("select q.conversation_id from queue_state q join conversations c on c.id=q.conversation_id where c.id=$1 and c.owner_id=$2 for update of q").bind(id).bind(owner_id).fetch_optional(&mut *conn).await?.ok_or(SettingsError::NotFound)?;
                 let row = sqlx::query("select c.*, m.capabilities, h.models, h.permission_modes, h.sandbox_unavailable, h.settings_midsession, h.settings_midsession_effort from conversations c join machines m on m.id=c.machine_id left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness where c.id=$1 and c.owner_id=$2 for no key update of c").bind(id).bind(owner_id).fetch_optional(&mut *conn).await?.ok_or(SettingsError::NotFound)?;
                 if !row.try_get::<Vec<String>, _>("capabilities")?.iter().any(|v| v == "pilot_v1") { return Err(SettingsError::CapabilityMissing); }

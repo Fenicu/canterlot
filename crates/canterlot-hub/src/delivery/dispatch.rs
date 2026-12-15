@@ -97,19 +97,17 @@ pub(crate) async fn derived_reserve(
             {
                 return Ok(None);
             }
-            let reserve: Option<Option<chrono::DateTime<chrono::Utc>>> = sqlx::query_scalar(
-                "select coalesce(weekly_reserve_resets_at, weekly_resets_at) from provider_limits
-                 where provider = $1 and account = $2 and weekly_reserve_active",
-            )
-            .bind(&pair.subscription)
-            .bind(&pair.account)
-            .fetch_optional(conn)
-            .await?;
-            Ok(reserve.map(|resets_at| HoldReason::WeeklyReserve {
-                provider: pair.subscription.clone(),
-                account: pair.account.clone(),
-                resets_at,
-            }))
+            let (active, resets_at) =
+                crate::crunch::reserve_active_reset_in_tx(&mut *conn, pair).await?;
+            if active {
+                Ok(Some(HoldReason::WeeklyReserve {
+                    provider: pair.subscription.clone(),
+                    account: pair.account.clone(),
+                    resets_at,
+                }))
+            } else {
+                Ok(None)
+            }
         }
         crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
             let Some(provider) = canterlot_proto::harness::provider_of(&delivery.harness) else {
@@ -131,19 +129,22 @@ pub(crate) async fn derived_reserve(
                 return Ok(None);
             }
             let account = &delivery.account;
-            let reserve: Option<Option<chrono::DateTime<chrono::Utc>>> = sqlx::query_scalar(
-                "select coalesce(weekly_reserve_resets_at, weekly_resets_at) from provider_limits
-                 where provider = $1 and account = $2 and weekly_reserve_active",
-            )
-            .bind(provider)
-            .bind(account)
-            .fetch_optional(conn)
-            .await?;
-            Ok(reserve.map(|resets_at| HoldReason::WeeklyReserve {
-                provider: provider.into(),
-                account: account.clone(),
-                resets_at,
-            }))
+            let (active, resets_at) =
+                match crate::quota_identity::QuotaPair::new(provider, account.clone()) {
+                    Ok(pair) => {
+                        crate::crunch::reserve_active_reset_in_tx(&mut *conn, &pair).await?
+                    }
+                    Err(_) => (false, None),
+                };
+            if active {
+                Ok(Some(HoldReason::WeeklyReserve {
+                    provider: provider.into(),
+                    account: account.clone(),
+                    resets_at,
+                }))
+            } else {
+                Ok(None)
+            }
         }
         _ => Ok(None),
     }
