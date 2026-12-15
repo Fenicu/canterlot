@@ -432,7 +432,7 @@ async fn worker_update_rolls_back_on_plain_data_and_clears_marker() {
     assert_eq!(rec.phase, "done");
     assert!(rec.history.iter().any(|(_, phase)| phase == "rollback"));
     let calls = runner.calls();
-    assert!(calls.iter().any(|c| is_restart(c)));
+    assert!(calls.iter().any(is_restart));
     assert!(!calls.iter().any(|c| {
         c.program == "systemctl" && c.args.iter().any(|arg| arg == "stop" || arg == "disable")
     }));
@@ -591,8 +591,9 @@ async fn worker_update_rolls_back_floor_aware_previous_with_floor_present() {
 
 #[tokio::test]
 async fn worker_update_refuses_rollback_on_ambiguous_metadata() {
+    type FloorCase = (&'static str, Option<Vec<u8>>, Option<Vec<u8>>);
     let plain = format!("restore_generation = \"{FLOOR_GENERATION}\"\n").into_bytes();
-    let cases: Vec<(&str, Option<Vec<u8>>, Option<Vec<u8>>)> = vec![
+    let cases: Vec<FloorCase> = vec![
         (
             "malformed hub",
             Some(b"not valid metadata\n".to_vec()),

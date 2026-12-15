@@ -1106,7 +1106,9 @@ fn instruction_queue_does_not_displace_a_waiting_request() {
 
 #[test]
 fn versioned_reader_floor_preserves_generation_mismatch_and_rewrites() {
+    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let first = Uuid::now_v7();
     let other = Uuid::now_v7();
     let mut store = WorkerStore::open(root.path()).unwrap();
