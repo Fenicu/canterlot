@@ -1682,7 +1682,7 @@ async fn threshold_hysteresis_and_exit_reentry_rotate_proof(pool: PgPool) -> Tes
         .await?
         .expect("proof before exit");
     drop(conn);
-    sqlx::query("update provider_limits set weekly_used_permille=100 where provider='claude' and account='owner'")
+    sqlx::query("update provider_limits set weekly_used_permille=100, weekly_low_count=2 where provider='claude' and account='owner'")
         .execute(&pool)
         .await?;
     let mut tx = pool.begin().await?;
