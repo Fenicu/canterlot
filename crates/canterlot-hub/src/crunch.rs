@@ -653,6 +653,7 @@ async fn append(
 
 /// Ставит или переносит ожидающее пробуждение. Задание, захваченное планировщиком, пропускается:
 /// обработчик перечитает удержание под блокировкой очереди.
+#[allow(clippy::too_many_arguments)]
 async fn schedule_wake(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -4684,19 +4685,6 @@ async fn spend_in_tx(
             return Err(CrunchError::InvalidState);
         }
     }
-    let Some(episode) = episode else {
-        return Err(CrunchError::InvalidState);
-    };
-    if let Some(expected) = expected_episode_id
-        && episode.id != expected
-    {
-        return Err(CrunchError::InvalidState);
-    }
-    if let Some(expected) = expected_proof
-        && expected.episode_id != episode.id
-    {
-        return Err(CrunchError::InvalidState);
-    }
     let (crunch, resume_pending): (bool, bool) = sqlx::query_as(
         "select crunch_enabled,resume_pending from conversations where id=$1 for no key update",
     )
@@ -4739,6 +4727,19 @@ async fn spend_in_tx(
         } else {
             SpendOutcome::NotHeld
         });
+    }
+    let Some(episode) = episode else {
+        return Err(CrunchError::InvalidState);
+    };
+    if let Some(expected) = expected_episode_id
+        && episode.id != expected
+    {
+        return Err(CrunchError::InvalidState);
+    }
+    if let Some(expected) = expected_proof
+        && expected.episode_id != episode.id
+    {
+        return Err(CrunchError::InvalidState);
     }
     if let Some(i) = stored {
         queue.hold_reasons.0.remove(i);

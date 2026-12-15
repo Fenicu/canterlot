@@ -312,14 +312,14 @@ pub async fn apply_report_with_capabilities(
         if crate::quota_identity::is_multi_provider_harness(harness) {
             let mut groups = std::collections::BTreeSet::new();
             for model in models {
-                if let Some((prefix, _)) = crate::quota_identity::split_model_prefix(model) {
-                    if let Ok(key) = crate::quota_identity::BindingKey::new(
+                if let Some((prefix, _)) = crate::quota_identity::split_model_prefix(model)
+                    && let Ok(key) = crate::quota_identity::BindingKey::new(
                         machine_id,
                         harness,
                         crate::quota_identity::ProviderGroup::Prefix(prefix.to_owned()),
-                    ) {
-                        groups.insert(key);
-                    }
+                    )
+                {
+                    groups.insert(key);
                 }
             }
             groups.into_iter().collect()
