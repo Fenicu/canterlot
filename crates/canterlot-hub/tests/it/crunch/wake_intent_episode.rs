@@ -1183,13 +1183,21 @@ async fn verified_weekly_wake_with_operational_hold_notifies_parent_without_live
         panic!("verified wake must reach no-live handling, got {outcome:?}");
     };
     assert_eq!(result["skipped"], json!("no_live_execution"));
-    let parent_inputs: i64 =
-        sqlx::query_scalar("select count(*) from inputs where conversation_id=$1")
-            .bind(parent)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(parent_inputs, 1, "parent receives the no-live note");
+    let notes: Vec<Value> = sqlx::query_scalar(
+        "select payload from scheduled_jobs
+          where conversation_id=$1 and kind='session_task' and state='pending'
+            and payload->>'action'='note'",
+    )
+    .bind(parent)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(notes.len(), 1, "parent receives the no-live note");
+    assert_eq!(notes[0]["origin"]["from"], json!(conversation));
+    assert_eq!(
+        notes[0]["origin"]["event"]["reason"],
+        json!("no_live_execution")
+    );
     assert_eq!(inputs(&pool, conversation).await, 0);
     assert!(wake_texts(&pool, conversation).await.is_empty());
     assert!(resume_pending(&pool, conversation).await);

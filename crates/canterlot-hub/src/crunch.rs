@@ -5382,7 +5382,7 @@ async fn resume_at_reset_in_tx(
     } else {
         None
     };
-    let mut resets_at = match active_timed {
+    let resets_at = match active_timed {
         // Текущий активный эпизод — единственный источник срока общего окна:
         // сохранённая в паузе дата не является новым общим показанием и не
         // откатывает и не удлиняет уже исправленное окно.
