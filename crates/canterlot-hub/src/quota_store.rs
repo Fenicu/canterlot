@@ -1558,7 +1558,7 @@ pub async fn grant_reserve_in_tx(
             binding_provider_group, binding_physical_account, binding_generation,
             override_revision, config_generation, conversation_generation,
             hold_generation, granted_at, expires_at)
-         values($1,$2,$3,$4,$5,'weekly',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+         values($1,$2,$3,$4,$5,'weekly',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
     )
     .bind(id)
     .bind(owner_id)
