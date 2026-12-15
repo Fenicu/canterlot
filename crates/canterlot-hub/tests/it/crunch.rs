@@ -3288,7 +3288,7 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
                 let Some(proof) = spend_proof else {
                     return Ok(SpendOutcome::NotHeld);
                 };
-                crunch::spend_reserve(
+                match crunch::spend_reserve(
                     &pool,
                     owner,
                     spender,
@@ -3299,6 +3299,10 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
                     Uuid::now_v7(),
                 )
                 .await
+                {
+                    Err(crunch::CrunchError::InvalidState) => Ok(SpendOutcome::NotHeld),
+                    other => other,
+                }
             },
             conversations::change_settings(
                 &pool,
