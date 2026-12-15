@@ -2865,17 +2865,7 @@ async fn lock_owner_reserve_existing_in_tx(
                 locked.insert((provider.clone(), account.clone()));
             }
         }
-        for (provider, account) in &providers {
-            sqlx::query(
-                "select pg_advisory_xact_lock(hashtextextended(
-                    'canterlot:limit-pair:' || $1::text || ':' || $2 || ':' || $3, 0))",
-            )
-            .bind(owner_id)
-            .bind(provider)
-            .bind(account)
-            .execute(&mut *savepoint)
-            .await?;
-        }
+        limits::lock_limit_pair_advisories_in_tx(&mut savepoint, owner_id, &providers).await?;
         let after = owner_reserve_pairs_in_tx(&mut savepoint, owner_id).await?;
         let mut stable = after == providers;
         if stable {
@@ -2936,16 +2926,9 @@ pub async fn reapply_reserve_in_tx(
     let locked = if prelocked {
         let providers = owner_reserve_pairs_in_tx(&mut *conn, owner_id).await?;
         for (provider, account) in &providers {
-            let held: bool = sqlx::query_scalar(
-                "select pg_try_advisory_xact_lock(hashtextextended(
-                    'canterlot:limit-pair:' || $1::text || ':' || $2 || ':' || $3, 0))",
-            )
-            .bind(owner_id)
-            .bind(provider)
-            .bind(account)
-            .fetch_one(&mut *conn)
-            .await?;
-            if !held {
+            if !limits::try_lock_limit_pair_advisory_in_tx(&mut *conn, owner_id, provider, account)
+                .await?
+            {
                 return Err(sqlx::Error::Protocol(
                     crate::limit_settings::RESERVE_LOCK_BUSY.to_owned(),
                 ));

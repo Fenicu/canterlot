@@ -850,6 +850,7 @@ impl Ingest {
         let mut failure = None;
         let mut gap = None;
         let mut changed_limits = BTreeSet::new();
+        let mut weekly_pairs: BTreeSet<(String, String)> = BTreeSet::new();
         let mut touched = BTreeSet::new();
         let mut diagnostics: Vec<(&'static str, serde_json::Value)> = Vec::new();
         // Одна запись сразу за курсором не требует точки сохранения: её отказ откатывает
@@ -918,6 +919,20 @@ impl Ingest {
                     {
                         providers.insert((provider.clone(), account.clone()));
                         fact_account = Some(account);
+                    }
+                    if let Some(Body::LimitObserved(f)) = body
+                        && matches!(
+                            crate::limits::Window::from_proto(f.window),
+                            Ok(crate::limits::Window::Weekly)
+                        )
+                        && crate::limits::has_readings(provider)
+                        && let Some(account) = crate::limits::fact_account_quiet(
+                            &mut *conn, machine_id, provider, stamped,
+                        )
+                        .await?
+                        && canterlot_proto::limits::valid_account(&account)
+                    {
+                        weekly_pairs.insert((provider.clone(), account));
                     }
                     if let Some(Body::LimitReached(f)) = body
                         && !f.input_command_id.is_empty()
@@ -995,6 +1010,12 @@ impl Ingest {
                 for (provider, account) in &providers {
                     crate::limits::lock_provider(&mut *conn, provider, account).await?;
                 }
+                crate::limits::lock_limit_pair_advisories_in_tx(
+                    &mut *conn,
+                    owner_id,
+                    &weekly_pairs,
+                )
+                .await?;
                 // Эпизоды берутся после строк пар и до очередей; повторный вызов
                 // в обработчике факта под очередью только переиспользует тот же id.
                 assigned_limits.sort_by(|a, b| {
@@ -1123,7 +1144,7 @@ impl Ingest {
                 {
                     Some(ignored) => Ok((ignored, None, false)),
                     None => {
-                        Self::apply_pilot_body(&mut *conn, &registry, PilotConfig { limits: &limits_cfg, prices: &prices }, machine_id, body, correlation_id, execution_id)
+                        Self::apply_pilot_body(&mut *conn, &registry, PilotConfig { limits: &limits_cfg, prices: &prices }, machine_id, body, correlation_id, execution_id, &weekly_pairs)
                             .await
                     }
                 }
@@ -1323,6 +1344,7 @@ impl Ingest {
         body: &Body,
         correlation: Uuid,
         execution: Option<Uuid>,
+        weekly_pairs: &BTreeSet<(String, String)>,
     ) -> Result<(bool, Option<(String, String, crate::limits::Window)>, bool), IngestError> {
         use crate::limits::{self, DataConfidence, Observation, ObservationSource, Window};
         let PilotConfig { limits, prices } = config;
@@ -1422,7 +1444,16 @@ impl Ingest {
                         machine_id: machine,
                         execution_id: Some(run.execution_id),
                     };
-                    let result = limits::record_in_tx(
+                    if at.is_some()
+                        && observation.window == Window::Weekly
+                        && !weekly_pairs
+                            .contains(&(observation.provider.clone(), observation.account.clone()))
+                    {
+                        // Сопоставление пары изменилось после предварительного захвата:
+                        // не берём новый advisory под очередью, повторяем пакет.
+                        return Err(IngestError::Busy);
+                    }
+                    let result = limits::record_in_tx_prelocked(
                         conn,
                         owner,
                         &observation,
@@ -1598,6 +1629,11 @@ impl Ingest {
 }
 fn pilot_error(error: sqlx::Error) -> IngestError {
     match error {
+        sqlx::Error::Protocol(message)
+            if message.as_str() == crate::limits::WEEKLY_ADVISORY_BUSY =>
+        {
+            IngestError::Busy
+        }
         sqlx::Error::InvalidArgument(_) => IngestError::InvalidRecord,
         error => error.into(),
     }
@@ -3718,6 +3754,11 @@ impl crate::grpc::Ingest for Ingest {
                     stamped.push((o, mapped));
                 }
                 let observations = stamped;
+                let weekly_pairs: BTreeSet<(String, String)> = observations
+                    .iter()
+                    .filter(|(o, _)| o.window == limits::Window::Weekly)
+                    .map(|(o, _)| (o.provider.clone(), o.account.clone()))
+                    .collect();
                 let mut stamped_absences = Vec::with_capacity(absences.len());
                 for (provider, account, at) in absences {
                     if !accepts(&provider)
@@ -3791,10 +3832,11 @@ impl crate::grpc::Ingest for Ingest {
                 for (provider, account) in providers {
                     limits::lock_provider(&mut *conn, provider, account).await?;
                 }
+                limits::lock_limit_pair_advisories_in_tx(&mut *conn, owner, &weekly_pairs).await?;
                 let mut changed = BTreeSet::new();
                 let mut unmapped = 0_u64;
                 for (o, mapped) in observations {
-                    let recorded = limits::record_in_tx(
+                    let recorded = limits::record_in_tx_prelocked(
                         &mut *conn,
                         owner,
                         &o,
