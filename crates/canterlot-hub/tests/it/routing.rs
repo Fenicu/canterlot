@@ -7,12 +7,18 @@ use canterlot_hub::{
     config::SessionToolsConfig,
     dispatcher::Dispatcher,
     http,
+    limits::{
+        DataConfidence, Observation, ObservationSource, Window, record_observation_in_tx,
+    },
+    quota_identity::{BindingKey, BindingTarget, ProviderGroup, QuotaPair},
+    quota_store::set_override_in_tx,
     session::Registry,
     session_tools::{
         self, Caller, TOOLS, ToolContext, ToolErrorCode as Code, settle::SettleConfig,
     },
     testkit::{self, FakeSession, TestClient},
 };
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -1370,4 +1376,424 @@ async fn disabled_routing_refuses_a_routed_root_session() {
         assert_eq!(body["error"]["code"], "invalid_request");
         assert_eq!(body["error"]["details"]["field"], "route");
     }
+}
+
+async fn catalog_account(
+    pool: &PgPool,
+    machine: Uuid,
+    harness: &str,
+    provider: &str,
+    account: &str,
+    models: Value,
+) {
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,account,images,
+                                       settings_midsession,permission_modes,models,
+                                       settings_midsession_effort)
+         values($1,$2,$3,$2,$4,true,true,'[\"owner\",\"ask\",\"bypass\",\"read_only\"]',$5,true)
+         on conflict(machine_id,harness) do update set
+           provider=excluded.provider,account=excluded.account,models=excluded.models",
+    )
+    .bind(machine)
+    .bind(harness)
+    .bind(provider)
+    .bind(account)
+    .bind(models)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn second_machine(pool: &PgPool, owner: Uuid, name: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query("insert into machines(id,owner_id,name) values($1,$2,$3)")
+        .bind(id)
+        .bind(owner)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn observe_account(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    provider: &str,
+    account: &str,
+    window: Window,
+    used: u16,
+    resets_at: DateTime<Utc>,
+    observed_at: DateTime<Utc>,
+) {
+    let mut tx = pool.begin().await.unwrap();
+    record_observation_in_tx(
+        &mut tx,
+        owner,
+        &Observation {
+            provider: provider.into(),
+            account: account.into(),
+            window,
+            used_permille: used,
+            resets_at: Some(resets_at),
+            observed_at,
+            source: ObservationSource::Session,
+            data_confidence: DataConfidence::Exact,
+            machine_id: machine,
+            execution_id: None,
+        },
+        Utc::now(),
+        &Default::default(),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn set_routing(
+    pool: &PgPool,
+    owner: Uuid,
+    policy: Value,
+    whitelist: Value,
+) {
+    sqlx::query("update owners set routing_policy=$2, spawn_whitelist=$3 where id=$1")
+        .bind(owner)
+        .bind(policy)
+        .bind(whitelist)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pi_openai_codex_uses_codex_pair_by_account_and_manual_binding_wins() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    sqlx::query("update machine_harnesses set account='work' where machine_id=$1 and harness='codex'")
+        .bind(f.machine)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    catalog_account(
+        &f.pool,
+        f.machine,
+        "pi",
+        "pi",
+        "work",
+        json!([
+            model("openai-codex/gpt-6.1", &["high"]),
+            model("openai/gpt-6.1", &["high"]),
+        ]),
+    )
+    .await;
+    let other = second_machine(&f.pool, f.owner, "other").await;
+    catalog_account(
+        &f.pool,
+        other,
+        "codex",
+        "codex",
+        "owner",
+        json!([model("gpt-6.1", &["high"])]),
+    )
+    .await;
+    let now = Utc::now();
+    let reset = now + TimeDelta::days(7);
+    let seen = now - TimeDelta::minutes(1);
+    observe_account(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "codex",
+        "work",
+        Window::Weekly,
+        700,
+        reset,
+        seen,
+    )
+    .await;
+    observe_account(
+        &f.pool,
+        f.owner,
+        other,
+        "codex",
+        "owner",
+        Window::Weekly,
+        100,
+        reset,
+        seen,
+    )
+    .await;
+    set_routing(
+        &f.pool,
+        f.owner,
+        json!({
+            "task_types": {"cross": {"title": "Cross", "candidates": [
+                {"harness": "pi", "model": "openai-codex/gpt-6.1", "effort": "high"},
+                {"harness": "pi", "model": "openai/gpt-6.1", "effort": "high"}
+            ]}},
+            "providers": {"codex": {"max_weekly_percent": 70, "max_five_hour_percent": 70}},
+            "unknown_limits": "skip"
+        }),
+        json!([
+            {"harness": "pi", "model": "openai-codex/gpt-6.1"},
+            {"harness": "pi", "model": "openai/gpt-6.1"}
+        ]),
+    )
+    .await;
+    // Ровно 70% ещё проходит: порог строгий.
+    let preview = f
+        .call("routing.preview", json!({"task_type": "cross"}))
+        .await
+        .unwrap();
+    assert_eq!(preview["decision"]["harness"], "pi", "{preview}");
+    assert_eq!(
+        preview["decision"]["model"], "openai-codex/gpt-6.1",
+        "{preview}"
+    );
+    // 70.1% блокирует Pi openai-codex и называет учётную запись общей подписки.
+    observe_account(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "codex",
+        "work",
+        Window::Weekly,
+        701,
+        reset,
+        seen + TimeDelta::seconds(1),
+    )
+    .await;
+    let preview = f
+        .call("routing.preview", json!({"task_type": "cross"}))
+        .await
+        .unwrap();
+    assert_eq!(preview["decision"]["model"], "openai/gpt-6.1", "{preview}");
+    let skipped = &preview["decision"]["considered"][0];
+    assert_eq!(skipped["verdict"], "limits_over", "{skipped}");
+    assert!(
+        skipped["reason"].as_str().unwrap().contains("codex@work"),
+        "{skipped}"
+    );
+    // Явная привязка Pi openai-codex к low-аккаунту codex@owner разрешает запуск.
+    let key = BindingKey::new(
+        f.machine,
+        "pi",
+        ProviderGroup::Prefix("openai-codex".into()),
+    )
+    .unwrap();
+    let target = BindingTarget::Pair(QuotaPair::new("codex", "owner").unwrap());
+    let mut tx = f.pool.begin().await.unwrap();
+    set_override_in_tx(&mut tx, f.owner, &key, &target, 0)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let preview = f
+        .call("routing.preview", json!({"task_type": "cross"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        preview["decision"]["model"], "openai-codex/gpt-6.1",
+        "{preview}"
+    );
+    let answer = f
+        .call(
+            "sessions.spawn",
+            json!({"route": {"task_type": "cross"}, "brief": "b"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["status"], "started", "{answer}");
+    assert_eq!(
+        answer["routing"]["model"], "openai-codex/gpt-6.1",
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn pi_opencode_go_and_api_openai_do_not_cross_quotas_and_kimi_stays_native() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    catalog_account(
+        &f.pool,
+        f.machine,
+        "pi",
+        "pi",
+        "owner",
+        json!([
+            model("opencode-go/deepseek-v4.1-flash", &["high"]),
+            model("openai/gpt-6.1", &["high"]),
+            model("kimi-coding/k3", &["high"]),
+        ]),
+    )
+    .await;
+    let now = Utc::now();
+    let reset = now + TimeDelta::days(7);
+    let seen = now - TimeDelta::minutes(1);
+    observe_account(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "opencode",
+        "owner",
+        Window::Weekly,
+        960,
+        reset,
+        seen,
+    )
+    .await;
+    observe_account(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "kimi",
+        "owner",
+        Window::Monthly,
+        500,
+        now + TimeDelta::days(30),
+        seen,
+    )
+    .await;
+    set_routing(
+        &f.pool,
+        f.owner,
+        json!({
+            "task_types": {
+                "go": {"title": "Go", "candidates": [
+                    {"harness": "pi", "model": "opencode-go/deepseek-v4.1-flash", "effort": "high"}
+                ]},
+                "api": {"title": "API", "candidates": [
+                    {"harness": "pi", "model": "openai/gpt-6.1", "effort": "high"}
+                ]},
+                "kimi": {"title": "Kimi", "candidates": [
+                    {"harness": "pi", "model": "kimi-coding/k3", "effort": "high"}
+                ]}
+            },
+            "unknown_limits": "skip"
+        }),
+        json!([
+            {"harness": "pi", "model": "opencode-go/deepseek-v4.1-flash"},
+            {"harness": "pi", "model": "openai/gpt-6.1"},
+            {"harness": "pi", "model": "kimi-coding/k3"}
+        ]),
+    )
+    .await;
+    // Pi opencode-go тратит ту же подписку Go, что и OpenCode.
+    let error = f
+        .call("routing.preview", json!({"task_type": "go"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Code::NoExecutorAvailable, "{}", error.message);
+    assert!(error.message.contains("opencode"), "{}", error.message);
+    // API-ключ openai/* не тратит ChatGPT/OpenCode и проходит при красной неделе Go.
+    let api = f
+        .call("routing.preview", json!({"task_type": "api"}))
+        .await
+        .unwrap();
+    assert_eq!(api["decision"]["model"], "openai/gpt-6.1", "{api}");
+    // Kimi в Pi читает месячное окно Kimi, без выдуманной недели.
+    let kimi = f
+        .call("routing.preview", json!({"task_type": "kimi"}))
+        .await
+        .unwrap();
+    assert_eq!(kimi["decision"]["model"], "kimi-coding/k3", "{kimi}");
+    observe_account(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "kimi",
+        "owner",
+        Window::Monthly,
+        960,
+        now + TimeDelta::days(30),
+        seen + TimeDelta::seconds(1),
+    )
+    .await;
+    let error = f
+        .call("routing.preview", json!({"task_type": "kimi"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Code::NoExecutorAvailable, "{}", error.message);
+    assert!(error.message.contains("monthly"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn remote_pi_only_uses_exact_remote_account_and_conflict_is_not_retried_as_outside() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    sqlx::query("update machine_harnesses set account='work' where machine_id=$1 and harness='codex'")
+        .bind(f.machine)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let remote = second_machine(&f.pool, f.owner, "pi-only").await;
+    catalog_account(
+        &f.pool,
+        remote,
+        "pi",
+        "pi",
+        "work",
+        json!([model("openai-codex/gpt-6.1", &["high"])]),
+    )
+    .await;
+    let now = Utc::now();
+    let reset = now + TimeDelta::days(7);
+    let seen = now - TimeDelta::minutes(1);
+    observe_account(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "codex",
+        "work",
+        Window::Weekly,
+        701,
+        reset,
+        seen,
+    )
+    .await;
+    set_routing(
+        &f.pool,
+        f.owner,
+        json!({
+            "task_types": {"remote": {"title": "Remote", "candidates": [
+                {"harness": "pi", "model": "openai-codex/gpt-6.1", "effort": "high"}
+            ]}},
+            "providers": {"codex": {"max_weekly_percent": 70, "max_five_hour_percent": 70}},
+            "unknown_limits": "skip"
+        }),
+        json!([{"harness": "pi", "model": "openai-codex/gpt-6.1"}]),
+    )
+    .await;
+    let error = f
+        .call(
+            "routing.preview",
+            json!({"task_type": "remote", "machine": "pi-only", "workdir": "/tmp/remote"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Code::NoExecutorAvailable, "{}", error.message);
+    assert!(error.message.contains("codex@work"), "{}", error.message);
+
+    // Две метки на одной целевой машине: без выбора привязка не угадывается.
+    catalog_account(
+        &f.pool,
+        f.machine,
+        "pi",
+        "pi",
+        "owner",
+        json!([model("openai-codex/gpt-6.1", &["high"])]),
+    )
+    .await;
+    let error = f
+        .call("routing.preview", json!({"task_type": "remote"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Code::NoExecutorAvailable, "{}", error.message);
+    assert!(
+        error.message.contains("quota binding conflict"),
+        "{}",
+        error.message
+    );
 }

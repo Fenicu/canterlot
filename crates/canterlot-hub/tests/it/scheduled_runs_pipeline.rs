@@ -6,6 +6,12 @@ use canterlot_hub::{
     limits::{
         self, DataConfidence, Observation, ObservationSource, Window, record_observation_in_tx,
     },
+    quota_identity::{ModelEvidence, QuotaIdentity, QuotaPair, ResolveQuery},
+    quota_snapshot::snapshot,
+    quota_store::{
+        EpisodeKind, ReserveGrantRequest, ensure_active_episode_in_tx, grant_reserve_in_tx,
+    },
+    session::{CAPABILITY_RUN_OUTCOME_V1, CAPABILITY_SIDE_CHAT_V1},
     testkit::{self, FakeSession},
 };
 use canterlot_proto::worker::v1::{PrecheckResult, control_down, precheck_result};
@@ -3393,4 +3399,370 @@ async fn a_codex_read_only_new_session_run_names_the_missing_sandbox() {
     let rid = run_id(&pool, &id).await;
     let detail = wait_state(&pool, rid, "failed").await;
     assert_eq!(detail["reason"], "codex_sandbox_unavailable", "{detail}");
+}
+
+async fn observe_on(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    provider: &str,
+    account: &str,
+    window: Window,
+    used: u16,
+    resets_at: chrono::DateTime<Utc>,
+    observed_at: chrono::DateTime<Utc>,
+) {
+    let mut tx = pool.begin().await.unwrap();
+    record_observation_in_tx(
+        &mut tx,
+        owner,
+        &Observation {
+            provider: provider.into(),
+            account: account.into(),
+            window,
+            used_permille: used,
+            resets_at: Some(resets_at),
+            observed_at,
+            source: ObservationSource::Session,
+            data_confidence: DataConfidence::Exact,
+            machine_id: machine,
+            execution_id: None,
+        },
+        Utc::now(),
+        &Default::default(),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn add_harness(
+    pool: &PgPool,
+    machine: Uuid,
+    harness: &str,
+    provider: &str,
+    account: &str,
+    models: Value,
+) {
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,account,models,
+                                       permission_modes,settings_midsession)
+         values($1,$2,$3,$2,$4,$5,'[\"bypass\",\"owner\"]'::jsonb,true)
+         on conflict(machine_id,harness) do update set
+           provider=excluded.provider,account=excluded.account,models=excluded.models,
+           permission_modes=excluded.permission_modes",
+    )
+    .bind(machine)
+    .bind(harness)
+    .bind(provider)
+    .bind(account)
+    .bind(models)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn valid_weekly_grant(
+    pool: &PgPool,
+    owner: Uuid,
+    conversation: Uuid,
+    machine: Uuid,
+    harness: &str,
+    model: &str,
+    now: chrono::DateTime<Utc>,
+) {
+    let snap = snapshot(pool, owner).await.unwrap();
+    let identity = canterlot_hub::quota_identity::resolve(
+        &snap,
+        &ResolveQuery {
+            owner_id: owner,
+            machine_id: machine,
+            harness,
+            model,
+            evidence: ModelEvidence::Confirmed,
+        },
+    );
+    let QuotaIdentity::Subscription {
+        pair, identity, ..
+    } = identity
+    else {
+        panic!("expected a subscription for {harness}/{model}");
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let resets_at = now + TimeDelta::days(2);
+    let episode = ensure_active_episode_in_tx(
+        &mut *tx,
+        owner,
+        &pair,
+        EpisodeKind::WeeklyReserve,
+        Window::Weekly,
+        Some(resets_at),
+        now,
+    )
+    .await
+    .unwrap();
+    grant_reserve_in_tx(
+        &mut *tx,
+        owner,
+        &ReserveGrantRequest {
+            conversation_id: conversation,
+            pair: &pair,
+            episode_id: episode.id,
+            binding: &identity,
+            expires_at: Some(resets_at),
+            now,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn pi_openai_codex_schedule_uses_codex_quota_and_api_model_stays_outside() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = testkit::fake_session(&f.state.registry, f.seed.machine_id, &caps(), true);
+    sqlx::query("update machines set availability='available' where id=$1")
+        .bind(f.seed.machine_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    add_harness(
+        &pool,
+        f.seed.machine_id,
+        "codex",
+        "codex",
+        "work",
+        json!([{"id": "gpt-6.1", "title": "G", "efforts": ["high"]}]),
+    )
+    .await;
+    add_harness(
+        &pool,
+        f.seed.machine_id,
+        "pi",
+        "pi",
+        "work",
+        json!([
+            {"id": "openai-codex/gpt-6.1", "title": "G", "efforts": ["high"]},
+            {"id": "openai/gpt-6.1", "title": "API", "efforts": ["high"]}
+        ]),
+    )
+    .await;
+    let now = Utc::now();
+    let reset = now + TimeDelta::days(7);
+    observe_on(
+        &pool,
+        f.seed.owner_id,
+        f.seed.machine_id,
+        "codex",
+        "work",
+        Window::Weekly,
+        990,
+        reset,
+        now - TimeDelta::minutes(1),
+    )
+    .await;
+    let pi_metered = testkit::seed_conversation(&pool, f.seed.owner_id, f.seed.machine_id).await;
+    sqlx::query(
+        "update conversations set harness='pi',model='openai-codex/gpt-6.1',effort='high',
+                permission_mode='bypass' where id=$1",
+    )
+    .bind(pi_metered)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let id = create(
+        &f,
+        json!({"kind": "existing_session", "conversation_id": pi_metered}),
+        "0 9 * * *",
+    )
+    .await;
+    due(&pool, &id, now - TimeDelta::seconds(30)).await;
+    scheduler(&f).tick(now).await.unwrap();
+    let rid = run_id(&pool, &id).await;
+    let detail = wait_state(&pool, rid, "skipped_limits").await;
+    assert_eq!(detail["window"], "weekly", "{detail}");
+    // Тот же Pi на API-ключе openai/* не тратит ChatGPT и запускается при красном Codex.
+    let pi_outside = testkit::seed_conversation(&pool, f.seed.owner_id, f.seed.machine_id).await;
+    sqlx::query(
+        "update conversations set harness='pi',model='openai/gpt-6.1',effort='high',
+                permission_mode='bypass' where id=$1",
+    )
+    .bind(pi_outside)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let id2 = create(
+        &f,
+        json!({"kind": "existing_session", "conversation_id": pi_outside}),
+        "0 9 * * *",
+    )
+    .await;
+    due(&pool, &id2, now + TimeDelta::seconds(30)).await;
+    scheduler(&f)
+        .tick(now + TimeDelta::seconds(60))
+        .await
+        .unwrap();
+    let rid2 = run_id(&pool, &id2).await;
+    wait_state(&pool, rid2, "started").await;
+
+    // Новый сеанс по маршруту на Pi openai-codex тоже пропускается при красном Codex.
+    sqlx::query("update owners set routing_policy=$2, spawn_whitelist=$3 where id=$1")
+        .bind(f.seed.owner_id)
+        .bind(json!({
+            "task_types": {"cross": {"title": "Cross", "candidates": [
+                {"harness": "pi", "model": "openai-codex/gpt-6.1", "effort": "high"}
+            ]}},
+            "providers": {"codex": {"max_weekly_percent": 95, "max_five_hour_percent": 95}}
+        }))
+        .bind(json!([{"harness": "pi", "model": "openai-codex/gpt-6.1"}]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let id3 = create(
+        &f,
+        json!({
+            "kind": "new_session",
+            "machine_id": f.seed.machine_id,
+            "workdir": "/tmp/scheduled-pi-codex",
+            "route": {"task_type": "cross"}
+        }),
+        "0 9 * * *",
+    )
+    .await;
+    due(&pool, &id3, now + TimeDelta::seconds(90)).await;
+    scheduler(&f)
+        .tick(now + TimeDelta::seconds(120))
+        .await
+        .unwrap();
+    let rid3 = run_id(&pool, &id3).await;
+    let detail3 = wait_state(&pool, rid3, "skipped_limits").await;
+    assert_eq!(detail3["reason"], "no_executor", "{detail3}");
+}
+
+#[tokio::test]
+async fn schedule_rejects_bare_reserve_timestamp_but_honors_a_valid_grant() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = testkit::fake_session(&f.state.registry, f.seed.machine_id, &caps(), true);
+    let now = Utc::now();
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                weekly_observed_at,weekly_reserve_active,weekly_reserve_resets_at)
+         values('claude','owner',800,$1,$2,true,$1)
+         on conflict(provider,account) do update set
+           weekly_used_permille=800,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1",
+    )
+    .bind(now + TimeDelta::days(2))
+    .bind(now - TimeDelta::minutes(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Старая вкладка оставила голый срок: это не разрешение.
+    sqlx::query("update conversations set reserve_override_until=$2 where id=$1")
+        .bind(f.seed.conversation_id)
+        .bind(now + TimeDelta::days(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let id = create(&f, existing(&f), "0 9 * * *").await;
+    due(&pool, &id, now - TimeDelta::seconds(30)).await;
+    scheduler(&f).tick(now).await.unwrap();
+    let rid = run_id(&pool, &id).await;
+    let detail = wait_state(&pool, rid, "skipped_limits").await;
+    assert!(
+        detail["reason"] == "queue_hold" || detail["reason"] == "initial_hold",
+        "{detail}"
+    );
+    // Действующее разрешение на этот разговор, пару и текущий эпизод снимает только
+    // недельное удержание, а не полную квоту.
+    valid_weekly_grant(
+        &pool,
+        f.seed.owner_id,
+        f.seed.conversation_id,
+        f.seed.machine_id,
+        "synthetic",
+        "synthetic-small",
+        now,
+    )
+    .await;
+    let id2 = create(&f, existing(&f), "0 9 * * *").await;
+    due(&pool, &id2, now + TimeDelta::seconds(30)).await;
+    scheduler(&f)
+        .tick(now + TimeDelta::seconds(60))
+        .await
+        .unwrap();
+    let rid2 = run_id(&pool, &id2).await;
+    wait_state(&pool, rid2, "started").await;
+}
+
+#[tokio::test]
+async fn report_copy_does_not_inherit_the_parent_reserve_grant() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let custom_caps = [
+        "pilot_v1",
+        "instructions_v1",
+        "session_tools_v1",
+        "schedule_precheck_v1",
+        CAPABILITY_SIDE_CHAT_V1,
+        CAPABILITY_RUN_OUTCOME_V1,
+    ];
+    let _session = testkit::fake_session(&f.state.registry, f.seed.machine_id, &custom_caps, true);
+    let now = Utc::now();
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                weekly_observed_at,weekly_reserve_active,weekly_reserve_resets_at)
+         values('claude','owner',800,$1,$2,true,$1)
+         on conflict(provider,account) do update set
+           weekly_used_permille=800,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1",
+    )
+    .bind(now + TimeDelta::days(2))
+    .bind(now - TimeDelta::minutes(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+    valid_weekly_grant(
+        &pool,
+        f.seed.owner_id,
+        f.seed.conversation_id,
+        f.seed.machine_id,
+        "synthetic",
+        "synthetic-small",
+        now,
+    )
+    .await;
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state,native_conversation_id)
+         values($1,$2,1,'stopped','parent-native')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(f.seed.conversation_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    testkit::seed_recorded_turn(&pool, f.seed.conversation_id).await;
+    let id = create(
+        &f,
+        json!({"kind": "session_report", "conversation_id": f.seed.conversation_id}),
+        "0 9 * * *",
+    )
+    .await;
+    due(&pool, &id, now - TimeDelta::seconds(30)).await;
+    scheduler(&f).tick(now).await.unwrap();
+    let rid = run_id(&pool, &id).await;
+    let detail = wait_state(&pool, rid, "skipped_limits").await;
+    assert_eq!(detail["reason"], "initial_hold", "{detail}");
+    let copies: i64 = sqlx::query_scalar(
+        "select count(*) from conversations where side_of=$1 and side_kind='report'",
+    )
+    .bind(f.seed.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(copies, 0);
 }

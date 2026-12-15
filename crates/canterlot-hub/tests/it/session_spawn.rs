@@ -2160,3 +2160,66 @@ async fn attachments_preset_and_plan_cases() {
         a_parent_without_a_domain_cannot_spawn_but_a_personal_one_can,
     );
 }
+
+#[tokio::test]
+async fn routed_approval_rechecks_exact_target_while_explicit_manual_ignores_quota() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    sqlx::query("update conversations set permission_mode='ask' where id=$1")
+        .bind(f.parent)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update owners set routing_policy=$2 where id=$1")
+        .bind(f.owner)
+        .bind(json!({
+            "task_types": {"audit": {"title": "Аудит", "candidates": [
+                {"harness": "codex", "model": "gpt-first", "effort": "medium"}
+            ]}},
+            "providers": {
+                "codex": {"max_weekly_percent": 80, "max_five_hour_percent": 80},
+                "claude": {"max_weekly_percent": 80, "max_five_hour_percent": 80}
+            },
+            "unknown_limits": "skip"
+        }))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let request = f
+        .pending(json!({
+            "route": {"task_type": "audit"},
+            "permission_mode": "ask",
+            "brief": "Проверь"
+        }))
+        .await;
+    let now = Utc::now();
+    for provider in ["codex", "claude"] {
+        sqlx::query(
+            "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                    weekly_observed_at)
+             values($1,'owner',990,$2,$3)
+             on conflict(provider,account) do update set
+               weekly_used_permille=990,weekly_resets_at=$2,weekly_observed_at=$3",
+        )
+        .bind(provider)
+        .bind(now + chrono::TimeDelta::days(7))
+        .bind(now - chrono::TimeDelta::minutes(1))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+    f.decide(request, PermissionBehavior::Allow).await;
+    f.tick().await;
+    assert!(f.child().await.is_none());
+    assert_eq!(f.request_state(request).await, "decision_not_applied");
+    assert_eq!(
+        f.closed_reason(request).await.as_deref(),
+        Some("no_executor_available")
+    );
+    // Явный ручной запуск вне списка не подменяется маршрутом и не режется квотой.
+    let manual = f.pending(outside()).await;
+    f.decide(manual, PermissionBehavior::Allow).await;
+    f.tick().await;
+    assert!(f.child().await.is_some());
+    assert_eq!(f.request_state(manual).await, "decision_applied");
+}
