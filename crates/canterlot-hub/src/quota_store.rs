@@ -306,7 +306,7 @@ pub(crate) fn next_conversation_generation(
 ) -> (i64, bool) {
     match stored {
         None => (0, false),
-        Some((key, generation)) if key.is_empty() => (generation, false),
+        Some(("", generation)) => (generation, false),
         Some((key, generation)) if key == effective_key => (generation, false),
         Some((_, generation)) => (generation.saturating_add(1), true),
     }

@@ -6738,7 +6738,8 @@ mod tests {
         assert!(reserve_window_expired(Some(reset), late));
         assert!(!reserve_window_expired(
             Some(reset),
-            late - TimeDelta::microseconds(1)
+            reset - TimeDelta::microseconds(1)
         ));
+        assert!(reserve_window_expired(Some(reset), reset));
     }
 }
