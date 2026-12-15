@@ -947,7 +947,7 @@ struct UnclaimedAttemptRow {
     dispatch_attempt: i32,
     execution_id: Option<Uuid>,
     execution_generation: Option<i64>,
-    payload: Option<serde_json::Value>,
+    settings_model: Option<String>,
     input_state: String,
     delivery_state: String,
 }
@@ -958,16 +958,8 @@ fn resolve_attempt_delivery(
     row: &ConversationWaitRow,
     attempt: &UnclaimedAttemptRow,
 ) -> (crate::limits_exemption::ResolvedDelivery, String, bool) {
-    let settings_model = attempt
-        .payload
-        .as_ref()
-        .and_then(|value| value.get("settings"))
-        .and_then(|settings| settings.get("model"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|model| !model.is_empty())
-        .map(str::to_owned);
-    let pending = settings_model.is_some();
-    let sent_model = settings_model.as_deref().unwrap_or(&row.model);
+    let pending = attempt.settings_model.is_some();
+    let sent_model = attempt.settings_model.as_deref().unwrap_or(&row.model);
     let delivery = crate::limits_exemption::resolve_command_from_snapshot(
         snapshot,
         owner_id,
@@ -980,7 +972,16 @@ fn resolve_attempt_delivery(
 }
 
 fn attempt_wait_line(count: i64) -> String {
-    format!("Ожидает первую выдачу сообщений: {count}")
+    format!("Ждут передачи воркеру: {count}")
+}
+
+fn attempt_claim_eligible(
+    attempt: &crate::limits_exemption::ResolvedDelivery,
+    current: &crate::limits_exemption::ResolvedDelivery,
+) -> bool {
+    crunch::delivery_signature(attempt) == crunch::delivery_signature(current)
+        && !(matches!(attempt.evidence(), ModelEvidence::PendingUnlisted)
+            && matches!(attempt.identity, QuotaIdentity::LegacyUnknown { .. }))
 }
 
 struct PendingWake {
@@ -1144,7 +1145,8 @@ async fn build_impacts(
     } else {
         sqlx::query_as(
             "select q.conversation_id, i.id as input_id, i.command_id,
-                    c.dispatch_attempt, c.execution_id, c.execution_generation, c.payload,
+                    c.dispatch_attempt, c.execution_id, c.execution_generation,
+                    nullif(c.payload->'settings'->>'model','') as settings_model,
                     i.state as input_state, c.delivery_state
                from queue_state q
                join inputs i on i.id=q.run_slot_input_id and i.conversation_id=q.conversation_id
@@ -1314,10 +1316,17 @@ async fn build_impacts(
         let proposed_delivery = resolve_row_delivery(proposed_snapshot, owner_id, &row);
         let group =
             quota_identity::binding_group_for_model(&row.harness, &current_delivery.model).ok();
-        let row_in_group = group.as_ref() == Some(&key.group);
+        if group.as_ref() != Some(&key.group) {
+            continue;
+        }
+        let current_resolution = resolution_view(&current_delivery.identity);
+        let proposed_resolution = resolution_view(&proposed_delivery.identity);
+        let current_canonical = canonical_target(&current_delivery.identity);
+        let proposed_canonical = canonical_target(&proposed_delivery.identity);
         let raw_attempts = attempts_by_conversation.remove(&row.id).unwrap_or_default();
         let mut attempt_materials = Vec::new();
         let mut relevant_attempts = 0_i64;
+        let mut requeue_attempts = 0_i64;
         let mut attempt_target_changed = false;
         let mut attempt_conflict_now = false;
         let mut attempt_conflict_next = false;
@@ -1326,21 +1335,27 @@ async fn build_impacts(
                 resolve_attempt_delivery(snapshot, owner_id, &row, &attempt);
             let (attempt_proposed, _, _) =
                 resolve_attempt_delivery(proposed_snapshot, owner_id, &row, &attempt);
-            let attempt_group =
-                quota_identity::binding_group_for_model(&row.harness, &attempt_current.model).ok();
-            if !row_in_group && attempt_group.as_ref() != Some(&key.group) {
-                continue;
-            }
+            let claim_eligible = attempt_claim_eligible(&attempt_current, &current_delivery);
             relevant_attempts += 1;
-            let attempt_current_canonical = canonical_target(&attempt_current.identity);
-            let attempt_proposed_canonical = canonical_target(&attempt_proposed.identity);
-            if attempt_current_canonical != attempt_proposed_canonical {
+            let (target_current, target_proposed) = if claim_eligible {
+                (
+                    canonical_target(&attempt_current.identity),
+                    canonical_target(&attempt_proposed.identity),
+                )
+            } else {
+                requeue_attempts += 1;
+                (current_canonical.clone(), proposed_canonical.clone())
+            };
+            if target_current != target_proposed {
                 attempt_target_changed = true;
             }
-            attempt_conflict_now |=
-                matches!(attempt_current.identity, QuotaIdentity::Conflict { .. });
-            attempt_conflict_next |=
-                matches!(attempt_proposed.identity, QuotaIdentity::Conflict { .. });
+            if claim_eligible {
+                attempt_conflict_now |=
+                    matches!(attempt_current.identity, QuotaIdentity::Conflict { .. });
+                attempt_conflict_next |=
+                    matches!(attempt_proposed.identity, QuotaIdentity::Conflict { .. });
+            }
+            let frozen_target = canonical_target(&attempt_current.identity);
             attempt_materials.push(serde_json::json!({
                 "input_id": attempt.input_id,
                 "command_id": attempt.command_id,
@@ -1354,15 +1369,18 @@ async fn build_impacts(
                     "input_id": attempt.input_id,
                     "attempt": attempt.dispatch_attempt,
                 },
-                "claim_state": "unclaimed",
-                "model": sent_model,
+                "claim_state": if claim_eligible { "unclaimed" } else { "requeue" },
+                "claim_eligible": claim_eligible,
+                "requeue": !claim_eligible,
+                "model": sent_model.clone(),
+                "frozen_model": sent_model,
+                "effective_model": current_delivery.model.clone(),
                 "pending": pending,
-                "current": attempt_current_canonical,
-                "proposed": attempt_proposed_canonical,
+                "effective_pending": current_delivery.pending,
+                "frozen_target": frozen_target,
+                "current": target_current,
+                "proposed": target_proposed,
             }));
-        }
-        if !row_in_group && attempt_materials.is_empty() {
-            continue;
         }
         let queued_ids = queued_by_conversation
             .get(&row.id)
@@ -1424,10 +1442,6 @@ async fn build_impacts(
             || override_present;
         let (mut current_waiting, current_other) =
             quota_wait_lines(&row.hold_reasons.0, &row.pause_reasons.0);
-        let current_resolution = resolution_view(&current_delivery.identity);
-        let proposed_resolution = resolution_view(&proposed_delivery.identity);
-        let current_canonical = canonical_target(&current_delivery.identity);
-        let proposed_canonical = canonical_target(&proposed_delivery.identity);
         let mut queue_changed = false;
         let (proposed_holds, proposed_pauses, reattached, wakes_cancelled) = if apply_changes {
             let (proposed_holds, proposed_pauses) = simulate_binding_holds(
@@ -1575,8 +1589,11 @@ async fn build_impacts(
             reason_parts.push(format!("В очереди ждёт сообщений: {queued_only}."));
         }
         if relevant_attempts > 0 {
+            reason_parts.push(format!("{}.", attempt_wait_line(relevant_attempts)));
+        }
+        if requeue_attempts > 0 {
             reason_parts.push(format!(
-                "Ожидает первую выдачу сообщений: {relevant_attempts}."
+                "Будут возвращены в очередь и выданы заново из-за смены модели: {requeue_attempts}."
             ));
         }
         if apply_changes {

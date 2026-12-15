@@ -2781,6 +2781,15 @@ struct AttemptState {
     slot_attempt: Option<i32>,
 }
 
+#[derive(sqlx::FromRow)]
+struct RejectedAttemptState {
+    delivery_state: String,
+    result: Option<Value>,
+    claimed_at: Option<DateTime<Utc>>,
+    input_state: String,
+    slot: String,
+}
+
 #[tokio::test]
 async fn preview_binds_unclaimed_dispatch_attempt_until_claim_and_release() {
     let pool = canterlot_hub::testkit::db().await;
@@ -2887,8 +2896,14 @@ async fn preview_binds_unclaimed_dispatch_attempt_until_claim_and_release() {
     assert_eq!(impacts[0]["queued_inputs"], 1);
     assert_eq!(impacts[0]["effect"], "target_changed");
     let reason = impacts[0]["reason"].as_str().unwrap();
-    assert!(reason.contains("первую выдачу"), "{reason}");
-    assert!(reason.contains("1"), "{reason}");
+    assert!(reason.contains("Ждут передачи воркеру: 1"), "{reason}");
+    assert!(
+        impacts[0]["current"]["waiting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line == "Ждут передачи воркеру: 1")
+    );
     assert!(
         impacts[0]["current"]["target"]
             .as_str()
@@ -3739,5 +3754,242 @@ async fn outside_settings_edit_revalidates_join_and_installs_required_hold() {
     assert!(
         queue_has_weekly(&pool, conv, "codex", "work").await,
         "settings edit joining a just-bound active reserve pair must install its hold"
+    );
+}
+
+#[tokio::test]
+async fn preview_scopes_pending_attempt_by_claim_eligibility_after_model_change() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let owner = f.seed.owner_id;
+    let machine = f.seed.machine_id;
+    let model_a = "openai-codex/gpt-6.1-sol";
+    let model_b = "opencode-go/glm";
+    let mut harnesses = standard_harnesses();
+    harnesses[1] = harness("pi", "pi", "work", &[model_a, model_b]);
+    report(&pool, owner, machine, harnesses).await;
+    enable_pi_midsession(&pool, machine).await;
+    let conv = f.seed.conversation_id;
+    set_pi_conversation_model(&pool, conv, model_a).await;
+    clear_queue_reasons(&pool, conv).await;
+    let anchor = persisted_anchor(&pool, conv).await;
+    let _execution = start_running_execution(&pool, owner, conv).await;
+    let _reset = add_active_weekly_reserve(&pool, "opencode", "work", anchor).await;
+
+    let input_id = submit_anchored_input(&pool, owner, conv, "eligibility-input", anchor).await;
+    let DispatchOutcome::Dispatched {
+        command_id,
+        attempt,
+        ..
+    } = dispatch_next(&pool, conv, assigned_gate(), Uuid::now_v7())
+        .await
+        .unwrap()
+    else {
+        panic!("frozen A input must dispatch");
+    };
+    assert_eq!(attempt, 1);
+    conversations::change_settings(
+        &pool,
+        owner,
+        conv,
+        "eligibility-select-b",
+        SettingsPatch {
+            model: Some(model_b.into()),
+            ..Default::default()
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        queue_has_weekly(&pool, conv, "opencode", "work").await,
+        "effective model B must receive its active-reserve hold"
+    );
+
+    let key_a = key_body(machine, "pi", Some("openai-codex"));
+    let action_a = json!({"kind": "outside"});
+    let (status, preview_a) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 0, "key": key_a, "action": action_a})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        preview_a["impacts"].as_array().unwrap().is_empty(),
+        "frozen A is not claimable and must not pull unlocked B work into A preview: {preview_a}"
+    );
+    let (status, saved_a) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("eligibility-save-a"),
+        Some(json!({
+            "revision": 0,
+            "preview_id": preview_a["preview_id"],
+            "key": key_a,
+            "action": action_a,
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved_a["revision"], 1);
+    assert!(
+        queue_has_weekly(&pool, conv, "opencode", "work").await,
+        "A binding save must not touch B hold"
+    );
+    let assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(assignments, 0);
+
+    let key_b = key_body(machine, "pi", Some("opencode-go"));
+    let action_b = pair_action("codex", "work");
+    let (status, preview_b) = send_json(
+        &f,
+        Method::POST,
+        "/api/v1/limit-sources/preview",
+        None,
+        Some(json!({"revision": 1, "key": key_b, "action": action_b})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let impacts_b = preview_b["impacts"].as_array().unwrap();
+    assert_eq!(impacts_b.len(), 1);
+    assert_eq!(impacts_b[0]["conversation_id"], conv.to_string());
+    assert_eq!(impacts_b[0]["queued_inputs"], 1);
+    assert_eq!(impacts_b[0]["effect"], "holds_removed");
+    let waiting_b = impacts_b[0]["current"]["waiting"].as_array().unwrap();
+    assert!(
+        waiting_b
+            .iter()
+            .any(|line| line == "Ждут передачи воркеру: 1"),
+        "{waiting_b:?}"
+    );
+    assert!(
+        waiting_b
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("OpenCode Go@work")),
+        "{waiting_b:?}"
+    );
+    let reason_b = impacts_b[0]["reason"].as_str().unwrap();
+    assert!(reason_b.contains("Снимутся ожидания"), "{reason_b}");
+    assert!(
+        reason_b.contains("Будут возвращены в очередь и выданы заново"),
+        "{reason_b}"
+    );
+    assert!(
+        impacts_b[0]["current"]["target"]
+            .as_str()
+            .unwrap()
+            .contains("OpenCode Go@work"),
+        "{preview_b}"
+    );
+    assert!(
+        impacts_b[0]["proposed"]["target"]
+            .as_str()
+            .unwrap()
+            .contains("ChatGPT@work"),
+        "{preview_b}"
+    );
+    let (status, saved_b) = send_json(
+        &f,
+        Method::PUT,
+        "/api/v1/limit-sources",
+        Some("eligibility-save-b"),
+        Some(json!({
+            "revision": 1,
+            "preview_id": preview_b["preview_id"],
+            "key": key_b,
+            "action": action_b,
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved_b["revision"], 2);
+    assert!(
+        !queue_has_weekly(&pool, conv, "opencode", "work").await,
+        "saved B binding must remove the predicted B reserve hold"
+    );
+    let queued: i64 =
+        sqlx::query_scalar("select count(*) from inputs where id=$1 and state='dispatched'")
+            .bind(input_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, 1, "saving must keep the unclaimed attempt intact");
+
+    let stale_claim = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await
+        .unwrap();
+    assert!(
+        stale_claim.is_none(),
+        "frozen A must be rejected as delivery_changed before stamping"
+    );
+    let rejected: RejectedAttemptState = sqlx::query_as(
+        "select c.delivery_state, c.result, c.dispatch_claimed_at as claimed_at,
+                i.state as input_state, q.run_slot as slot
+           from commands c join inputs i on i.command_id=c.id
+           join queue_state q on q.conversation_id=i.conversation_id
+          where c.id=$1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rejected.delivery_state, "held");
+    assert_eq!(rejected.result.unwrap()["reason"], "delivery_changed");
+    assert!(rejected.claimed_at.is_none());
+    assert_eq!(rejected.input_state, "queued");
+    assert_eq!(rejected.slot, "free");
+    let assignments: i64 =
+        sqlx::query_scalar("select count(*) from quota_dispatch_assignments where command_id=$1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(assignments, 0);
+
+    let DispatchOutcome::Dispatched {
+        command_id: next_command,
+        input_id: next_input,
+        attempt: next_attempt,
+        ..
+    } = dispatch_next(&pool, conv, assigned_gate(), Uuid::now_v7())
+        .await
+        .unwrap()
+    else {
+        panic!("requeued input must dispatch B as a new attempt");
+    };
+    assert_eq!(next_command, command_id);
+    assert_eq!(next_input, input_id);
+    assert_eq!(next_attempt, 2);
+    let payload: Value = sqlx::query_scalar("select payload from commands where id=$1")
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(payload["settings"]["model"], model_b);
+    let claim = outbox::claim_for_send(&pool, &command_row(&pool, command_id).await)
+        .await
+        .unwrap()
+        .expect("new B attempt must claim");
+    assert!(claim.newly_claimed);
+    let assignment: (i32, String, String, String) = sqlx::query_as(
+        "select dispatch_attempt, sent_model, subscription, account
+           from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        assignment,
+        (2, model_b.to_owned(), "codex".to_owned(), "work".to_owned())
     );
 }
