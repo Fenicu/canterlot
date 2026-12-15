@@ -1987,7 +1987,7 @@ fn whole_percent(value: f64) -> i64 {
 }
 
 /// Проверка лимитов: пороги, резерв и пауза. Возвращает вердикт и причину пропуска.
-fn is_fable_model(model: &str) -> bool {
+pub(crate) fn is_fable_model(model: &str) -> bool {
     model.to_lowercase().contains("fable")
 }
 
