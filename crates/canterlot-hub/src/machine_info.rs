@@ -294,7 +294,9 @@ pub async fn apply_report_with_capabilities(
     // Пуши могли быть выключены при открытии эпизода: при следующем отчёте попробуем снова.
     crate::opencode_login::push_pending_episodes_in_tx(&mut *conn, machine_id).await?;
     let mut relabelled = Vec::new();
-    let mut affected = std::collections::BTreeSet::new();
+    let mut bump_keys = std::collections::BTreeSet::new();
+    let mut scope_keys = std::collections::BTreeSet::new();
+    let mut affected_pairs = std::collections::BTreeSet::new();
     let model_ids = |models: &serde_json::Value| -> Vec<String> {
         models
             .as_array()
@@ -308,18 +310,19 @@ pub async fn apply_report_with_capabilities(
     };
     let keys_for = |harness: &str, models: &[String]| -> Vec<crate::quota_identity::BindingKey> {
         if crate::quota_identity::is_multi_provider_harness(harness) {
-            models
-                .iter()
-                .filter_map(|model| {
-                    let (prefix, _) = crate::quota_identity::split_model_prefix(model)?;
-                    crate::quota_identity::BindingKey::new(
+            let mut groups = std::collections::BTreeSet::new();
+            for model in models {
+                if let Some((prefix, _)) = crate::quota_identity::split_model_prefix(model) {
+                    if let Ok(key) = crate::quota_identity::BindingKey::new(
                         machine_id,
                         harness,
                         crate::quota_identity::ProviderGroup::Prefix(prefix.to_owned()),
-                    )
-                    .ok()
-                })
-                .collect()
+                    ) {
+                        groups.insert(key);
+                    }
+                }
+            }
+            groups.into_iter().collect()
         } else {
             crate::quota_identity::BindingKey::new(
                 machine_id,
@@ -329,6 +332,59 @@ pub async fn apply_report_with_capabilities(
             .ok()
             .into_iter()
             .collect()
+        }
+    };
+    let grouped_models =
+        |harness: &str, models: &[String]| -> std::collections::BTreeMap<
+            crate::quota_identity::ProviderGroup,
+            Vec<String>,
+        > {
+            let mut groups = std::collections::BTreeMap::new();
+            if crate::quota_identity::is_multi_provider_harness(harness) {
+                for model in models {
+                    if let Some((prefix, _)) = crate::quota_identity::split_model_prefix(model) {
+                        groups
+                            .entry(crate::quota_identity::ProviderGroup::Prefix(
+                                prefix.to_owned(),
+                            ))
+                            .or_insert_with(Vec::new)
+                            .push(model.clone());
+                    }
+                }
+            } else {
+                groups.insert(
+                    crate::quota_identity::ProviderGroup::Native,
+                    models.to_vec(),
+                );
+            }
+            groups
+        };
+    let add_pairs = |harness: &str,
+                     provider: &str,
+                     account: &str,
+                     models: &[String],
+                     out: &mut std::collections::BTreeSet<
+                         crate::quota_identity::QuotaPair,
+                     >| {
+        if !canterlot_proto::limits::valid_account(account) {
+            return;
+        }
+        if crate::subscription_registry::by_id(provider).is_some()
+            && let Ok(pair) = crate::quota_identity::QuotaPair::new(provider, account)
+        {
+            out.insert(pair);
+        }
+        for model in models {
+            let subscription = match crate::quota_identity::auto_subscription(harness, model) {
+                crate::quota_identity::AutoSubscription::Subscription(id) => Some(id),
+                _ => crate::subscription_registry::subscription_of(harness, model)
+                    .map(|subscription| subscription.id),
+            };
+            if let Some(id) = subscription
+                && let Ok(pair) = crate::quota_identity::QuotaPair::new(id, account)
+            {
+                out.insert(pair);
+            }
         }
     };
     let old_by_harness: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
@@ -363,36 +419,101 @@ pub async fn apply_report_with_capabilities(
     for harness in harness_names {
         let old = old_by_harness.get(&harness);
         let new = new_by_harness.get(&harness);
-        let old_keys = old
-            .map(|(_, _, models)| keys_for(&harness, models))
-            .unwrap_or_default();
-        let new_keys = new
-            .map(|(_, _, models)| keys_for(&harness, models))
-            .unwrap_or_default();
-        let changed = match (old, new) {
+        match (old, new) {
             (Some((old_provider, old_account, old_models)), Some((new_provider, new_account, new_models))) => {
-                let mut old_sorted = old_models.to_vec();
-                let mut new_sorted = new_models.to_vec();
-                old_sorted.sort();
-                new_sorted.sort();
-                old_provider != new_provider
-                    || old_account != new_account
-                    || old_sorted != new_sorted
+                if old_account != new_account {
+                    relabelled.push((
+                        harness.clone(),
+                        old_account.clone(),
+                        new_account.clone(),
+                    ));
+                }
+                if old_provider != new_provider || old_account != new_account {
+                    let keys = keys_for(&harness, old_models)
+                        .into_iter()
+                        .chain(keys_for(&harness, new_models))
+                        .collect::<Vec<_>>();
+                    bump_keys.extend(keys.iter().cloned());
+                    scope_keys.extend(keys);
+                    add_pairs(
+                        &harness,
+                        old_provider,
+                        old_account,
+                        old_models,
+                        &mut affected_pairs,
+                    );
+                    add_pairs(
+                        &harness,
+                        new_provider,
+                        new_account,
+                        new_models,
+                        &mut affected_pairs,
+                    );
+                } else {
+                    let old_groups = grouped_models(&harness, old_models);
+                    let new_groups = grouped_models(&harness, new_models);
+                    let groups: std::collections::BTreeSet<_> =
+                        old_groups.keys().chain(new_groups.keys()).cloned().collect();
+                    for group in groups {
+                        let mut old_list = old_groups.get(&group).cloned().unwrap_or_default();
+                        let mut new_list = new_groups.get(&group).cloned().unwrap_or_default();
+                        old_list.sort();
+                        new_list.sort();
+                        if old_list == new_list {
+                            continue;
+                        }
+                        if let Ok(key) = crate::quota_identity::BindingKey::new(
+                            machine_id,
+                            &harness,
+                            group,
+                        ) {
+                            bump_keys.insert(key.clone());
+                            scope_keys.insert(key);
+                        }
+                        add_pairs(
+                            &harness,
+                            old_provider,
+                            old_account,
+                            &old_list,
+                            &mut affected_pairs,
+                        );
+                        add_pairs(
+                            &harness,
+                            new_provider,
+                            new_account,
+                            &new_list,
+                            &mut affected_pairs,
+                        );
+                    }
+                }
             }
-            _ => true,
-        };
-        if old.is_some() && changed {
-            affected.extend(old_keys);
-            affected.extend(new_keys);
-        }
-        if let (Some((_, old_account, _)), Some((_, new_account, _))) = (old, new)
-            && old_account != new_account
-        {
-            relabelled.push((harness, old_account.to_string(), new_account.to_string()));
+            (Some((old_provider, old_account, old_models)), None) => {
+                let keys = keys_for(&harness, old_models);
+                bump_keys.extend(keys.iter().cloned());
+                scope_keys.extend(keys);
+                add_pairs(
+                    &harness,
+                    old_provider,
+                    old_account,
+                    old_models,
+                    &mut affected_pairs,
+                );
+            }
+            (None, Some((new_provider, new_account, new_models))) => {
+                scope_keys.extend(keys_for(&harness, new_models));
+                add_pairs(
+                    &harness,
+                    new_provider,
+                    new_account,
+                    new_models,
+                    &mut affected_pairs,
+                );
+            }
+            (None, None) => {}
         }
     }
-    if !affected.is_empty() {
-        let keys: Vec<_> = affected.into_iter().collect();
+    if !bump_keys.is_empty() {
+        let keys: Vec<_> = bump_keys.into_iter().collect();
         crate::quota_store::bump_binding_generations_in_tx(&mut *conn, owner_id, &keys)
             .await
             .map_err(|error| match error {
@@ -400,9 +521,14 @@ pub async fn apply_report_with_capabilities(
                 other => sqlx::Error::Protocol(other.to_string()),
             })?;
     }
-    let released = crate::crunch::reconcile_after_report_in_tx(
+    let scope_keys: Vec<_> = scope_keys.into_iter().collect();
+    let affected_pairs: Vec<_> = affected_pairs.into_iter().collect();
+    let released = crate::crunch::reconcile_machine_catalog_in_tx(
         &mut *conn,
         owner_id,
+        machine_id,
+        &scope_keys,
+        &affected_pairs,
         &relabelled,
         now,
         correlation_id,

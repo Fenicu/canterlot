@@ -29,9 +29,11 @@ use crate::{
     quota_identity::{BindingIdentity, BindingTarget, QuotaIdentity, QuotaPair, QuotaSnapshot},
     quota_store::{
         DispatchAssignment, EpisodeKind, GrantValidation, ReserveGrantRequest, WakeCheck,
-        WakeRecheckRequest, close_active_episode_in_tx, ensure_active_episode_in_tx,
-        grant_reserve_in_tx, record_wake_recheck_in_tx, revoke_reserve_grants_in_tx,
-        validate_reserve_grant_in_tx, validate_wake_recheck_in_tx, wake_recheck_in_tx,
+        WakeEpochCheck, WakeRecheckRequest, bump_hold_epoch_in_tx, ensure_active_episode_in_tx,
+        grant_reserve_in_tx, record_wake_epoch_in_tx, record_wake_recheck_in_tx,
+        revoke_reserve_grants_in_tx, sync_conversation_generation_in_tx,
+        validate_reserve_grant_in_tx, validate_wake_recheck_in_tx,
+        wake_epoch_matches_current_in_tx, wake_recheck_in_tx,
     },
     scheduler::ClaimedJob,
     session::{Availability, CAPABILITY_PILOT_V1, Registry},
@@ -152,11 +154,7 @@ pub(crate) fn quota_key(provider: &str, account: &str, window: &str) -> String {
     }
 }
 pub(crate) fn weekly_key(provider: &str, account: &str) -> String {
-    if account == canterlot_proto::limits::OWNER_ACCOUNT {
-        format!("weekly:{provider}")
-    } else {
-        format!("weekly:{provider}@{account}")
-    }
+    crate::quota_store::weekly_reason_key(provider, account)
 }
 /// Нагрузка заданий `limit_check` и `limit_rule`: у `owner` без ключа `account`, как раньше.
 fn provider_payload(provider: &str, account: &str) -> Value {
@@ -247,29 +245,7 @@ pub(crate) async fn reserve_override_active_in_tx(
         .await?
     {
         GrantValidation::Active(_) => Ok(true),
-        GrantValidation::Stale { .. } => Ok(false),
-        GrantValidation::Missing => {
-            let history: bool = sqlx::query_scalar(
-                "select exists(select 1 from quota_reserve_grants
-                  where owner_id=$1 and conversation_id=$2)",
-            )
-            .bind(owner_id)
-            .bind(conversation_id)
-            .fetch_one(&mut *conn)
-            .await?;
-            if history {
-                return Ok(false);
-            }
-            let until: Option<DateTime<Utc>> = sqlx::query_scalar(
-                "select reserve_override_until from conversations where id=$1 and owner_id=$2",
-            )
-            .bind(conversation_id)
-            .bind(owner_id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .flatten();
-            Ok(until.is_some_and(|until| until > now))
-        }
+        GrantValidation::Stale { .. } | GrantValidation::Missing => Ok(false),
     }
 }
 
@@ -685,24 +661,87 @@ async fn schedule_wake(
     run_at: DateTime<Utc>,
     payload: &Value,
     reschedule: bool,
+    now: DateTime<Utc>,
 ) -> Result<Uuid, sqlx::Error> {
-    let pending: Option<Uuid> = sqlx::query_scalar("select id from scheduled_jobs where conversation_id=$1 and kind='wake' and state='pending' and payload->>'hold_key'=$2 for update skip locked")
-        .bind(conversation_id).bind(hold_key).fetch_optional(&mut *conn).await?;
+    let pending: Option<Uuid> = sqlx::query_scalar(
+        "select id from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'
+            and payload->>'hold_key'=$2
+          order by created_at desc, id desc limit 1
+          for update skip locked",
+    )
+    .bind(conversation_id)
+    .bind(hold_key)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let current = crate::quota_store::current_hold_generation_in_tx(
+        &mut *conn,
+        owner_id,
+        conversation_id,
+        hold_key,
+    )
+    .await?;
+    let mut reuse = None;
     if let Some(id) = pending {
-        if reschedule {
-            sqlx::query("update scheduled_jobs set run_at=$2,attempts=0,failures=0,payload=$3,updated_at=clock_timestamp() where id=$1")
-                .bind(id).bind(run_at).bind(payload).execute(&mut *conn).await?;
+        let same = match wake_epoch_matches_current_in_tx(
+            &mut *conn,
+            owner_id,
+            conversation_id,
+            id,
+            hold_key,
+        )
+        .await?
+        {
+            WakeEpochCheck::Current => true,
+            WakeEpochCheck::NotRecorded => current.1 == 0,
+            WakeEpochCheck::Stale => false,
+        };
+        if same {
+            reuse = Some(id);
+        } else {
+            sqlx::query(
+                "update scheduled_jobs
+                    set state='cancelled', result='{\"reason\":\"stale_epoch\"}'::jsonb,
+                        updated_at=clock_timestamp()
+                  where id=$1 and state='pending'",
+            )
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
         }
-        return Ok(id);
     }
-    let inserted: Option<Uuid> = sqlx::query_scalar("insert into scheduled_jobs(id,kind,owner_id,conversation_id,run_at,payload) select $1,'wake',$2,$3,$4,$5 where not exists(select 1 from scheduled_jobs where conversation_id=$3 and kind='wake' and state='pending' and payload->>'hold_key'=$6) on conflict do nothing returning id")
-        .bind(Uuid::now_v7()).bind(owner_id).bind(conversation_id).bind(run_at).bind(payload).bind(hold_key)
-        .fetch_optional(&mut *conn).await?;
-    match inserted {
-        Some(id) => Ok(id),
-        None => sqlx::query_scalar("select id from scheduled_jobs where conversation_id=$1 and kind='wake' and state='pending' and payload->>'hold_key'=$2")
-            .bind(conversation_id).bind(hold_key).fetch_one(&mut *conn).await,
-    }
+    let job_id = if let Some(id) = reuse {
+        if reschedule {
+            sqlx::query(
+                "update scheduled_jobs
+                    set run_at=$2, attempts=0, failures=0, payload=$3,
+                        updated_at=clock_timestamp()
+                  where id=$1",
+            )
+            .bind(id)
+            .bind(run_at)
+            .bind(payload)
+            .execute(&mut *conn)
+            .await?;
+        }
+        id
+    } else {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "insert into scheduled_jobs(id,kind,owner_id,conversation_id,run_at,payload)
+             values($1,'wake',$2,$3,$4,$5)",
+        )
+        .bind(id)
+        .bind(owner_id)
+        .bind(conversation_id)
+        .bind(run_at)
+        .bind(payload)
+        .execute(&mut *conn)
+        .await?;
+        id
+    };
+    record_wake_epoch_in_tx(conn, owner_id, conversation_id, job_id, hold_key, now).await?;
+    Ok(job_id)
 }
 
 /// Привязка нового удержания/пробуждения к паре и эпизоду. Старые факты без
@@ -732,6 +771,7 @@ async fn schedule_quota_wake(
         "select id from scheduled_jobs
           where conversation_id=$1 and kind='wake' and state='pending'
             and payload->>'hold_key'=$2
+          order by created_at desc, id desc limit 1
           for update skip locked",
     )
     .bind(conversation_id)
@@ -740,14 +780,19 @@ async fn schedule_quota_wake(
     .await?;
     if let Some(id) = existing {
         let recheck = wake_recheck_in_tx(&mut *conn, id).await?;
-        let same = recheck.as_ref().is_some_and(|recheck| {
+        let same_recheck = recheck.as_ref().is_some_and(|recheck| {
             recheck.pair == context.pair
                 && recheck.episode_id == context.episode_id
                 && recheck.binding == context.binding
                 && recheck.episode_kind == context.episode_kind
                 && recheck.window == context.window
         });
-        if same {
+        let same_epoch = matches!(
+            wake_epoch_matches_current_in_tx(&mut *conn, owner_id, conversation_id, id, hold_key)
+                .await?,
+            WakeEpochCheck::Current | WakeEpochCheck::NotRecorded
+        );
+        if same_recheck && same_epoch {
             if reschedule {
                 sqlx::query(
                     "update scheduled_jobs
@@ -761,9 +806,10 @@ async fn schedule_quota_wake(
                 .execute(&mut *conn)
                 .await?;
             }
+            record_wake_epoch_in_tx(conn, owner_id, conversation_id, id, hold_key, now).await?;
             return Ok(id);
         }
-        // Прежнее пробуждение относилось к другому эпизоду/привязке: его нельзя
+        // Прежнее пробуждение относилось к другому эпизоду/привязке/эпохе: его нельзя
         // переписать, не воскресив старую работу. Гасим и заводим новое.
         sqlx::query(
             "update scheduled_jobs
@@ -783,6 +829,7 @@ async fn schedule_quota_wake(
         run_at,
         payload,
         true,
+        now,
     )
     .await?;
     let request = WakeRecheckRequest {
@@ -1134,6 +1181,9 @@ async fn hold_quota_core_in_tx(
             .await?
     };
     let hold_key = quota_key(provider, account, window.as_str());
+    if moved {
+        bump_hold_epoch_in_tx(conn, owner_id, conversation_id, &hold_key, now).await?;
+    }
     let mut payload = json!({"provider":provider,"window":window,"hold_key":hold_key,"resets_at":resolved.map(wire)});
     // Нагрузка `owner` прежняя, без ключа `account`.
     if account != canterlot_proto::limits::OWNER_ACCOUNT {
@@ -1169,6 +1219,7 @@ async fn hold_quota_core_in_tx(
                 wake_at + delta(config.reset_grace)?,
                 &payload,
                 moved,
+                now,
             )
             .await?
         }
@@ -1327,20 +1378,34 @@ fn remove_hold_for_wake_payload(holds: &mut Vec<HoldReason>, payload: &Value) {
         .get("window")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    holds.retain(|hold| match hold {
-        HoldReason::QuotaExhausted {
-            provider: p,
-            account: a,
-            window: w,
-            ..
-        } => !(p == provider && a == account && w == window),
-        HoldReason::WeeklyReserve {
-            provider: p,
-            account: a,
-            ..
-        } if window == "weekly" => !(p == provider && a == account),
-        _ => true,
-    });
+    let reserve_wake = payload
+        .get("verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || payload
+            .get("hold_key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| key.starts_with("weekly:"));
+    if reserve_wake {
+        holds.retain(|hold| match hold {
+            HoldReason::WeeklyReserve {
+                provider: p,
+                account: a,
+                ..
+            } => !(p == provider && a == account),
+            _ => true,
+        });
+    } else {
+        holds.retain(|hold| match hold {
+            HoldReason::QuotaExhausted {
+                provider: p,
+                account: a,
+                window: w,
+                ..
+            } => !(p == provider && a == account && w == window),
+            _ => true,
+        });
+    }
 }
 
 fn legacy_pair_matches_delivery(
@@ -1353,6 +1418,127 @@ fn legacy_pair_matches_delivery(
             == Some(pair.subscription.as_str())
 }
 
+/// Смена метки в отчёте конкретной машины: чужие машины с той же парой не трогаются.
+#[derive(Clone, Debug)]
+struct RelabelChange {
+    machine_id: Option<Uuid>,
+    harness: String,
+    old_account: String,
+    new_account: String,
+}
+
+fn binding_signature(binding: &BindingIdentity) -> String {
+    format!(
+        "{}:{}:{}:{:?}:{}:{}:{:?}",
+        binding.owner_id,
+        binding.machine_id,
+        binding.harness,
+        binding.group,
+        binding.physical_account,
+        binding.generation,
+        binding.override_revision
+    )
+}
+
+fn reservation_origin(origin: crate::quota_identity::ResolutionOrigin) -> String {
+    match origin {
+        crate::quota_identity::ResolutionOrigin::Auto => "auto".to_owned(),
+        crate::quota_identity::ResolutionOrigin::Manual { revision } => {
+            format!("manual:{revision}")
+        }
+    }
+}
+
+/// Устойчивая эффективная идентичность разговора: модель, цель, привязка и её
+/// поколения. Ожидание не входит, поэтому подтверждение той же ожидающей модели
+/// не меняет поколение; любая настоящая смена модели, цели или привязки меняет.
+fn delivery_signature(delivery: &crate::limits_exemption::ResolvedDelivery) -> String {
+    let base = format!(
+        "{}|{}|{}",
+        delivery.harness, delivery.model, delivery.account
+    );
+    match &delivery.identity {
+        QuotaIdentity::Subscription {
+            pair,
+            origin,
+            identity,
+            ..
+        } => format!(
+            "subscription:{}:{}|{}|{}|{}",
+            pair.subscription,
+            pair.account,
+            reservation_origin(*origin),
+            binding_signature(identity),
+            base
+        ),
+        QuotaIdentity::Outside {
+            origin, identity, ..
+        } => format!(
+            "outside|{}|{}|{}",
+            reservation_origin(*origin),
+            binding_signature(identity),
+            base
+        ),
+        QuotaIdentity::LegacyUnknown { reason, .. } => {
+            format!("legacy:{reason:?}|{base}")
+        }
+        QuotaIdentity::Conflict {
+            reason, identity, ..
+        } => format!(
+            "conflict:{reason:?}|{:?}|{base}",
+            identity.as_ref().map(binding_signature)
+        ),
+    }
+}
+
+async fn sync_delivery_generation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    delivery: &crate::limits_exemption::ResolvedDelivery,
+    now: DateTime<Utc>,
+) -> Result<(i64, bool), sqlx::Error> {
+    sync_conversation_generation_in_tx(
+        &mut *conn,
+        owner_id,
+        conversation_id,
+        &delivery_signature(delivery),
+        now,
+    )
+    .await
+}
+
+fn wake_reason_key_from_payload(payload: &Value) -> String {
+    if let Some(key) = payload
+        .get("hold_key")
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+    {
+        return key.to_owned();
+    }
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let account = payload
+        .get("account")
+        .and_then(Value::as_str)
+        .unwrap_or(canterlot_proto::limits::OWNER_ACCOUNT);
+    let window = payload
+        .get("window")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let verified = payload
+        .get("verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if verified {
+        weekly_key(provider, account)
+    } else {
+        quota_key(provider, account, window)
+    }
+}
+
 /// Сверка удержаний, пауз, пробуждений и разрешений резерва с эффективной парой.
 /// Выполняется под уже взятой очередью и без ожидания чужих заданий; возвращает
 /// `true`, если очередь изменилась и её нужно сохранить/разбудить.
@@ -1361,33 +1547,36 @@ async fn reconcile_queue_with_snapshot_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     conversation_id: Uuid,
+    machine_id: Uuid,
     queue: &mut LockedQueue,
     delivery: &crate::limits_exemption::ResolvedDelivery,
     now: DateTime<Utc>,
     force_clear: bool,
-    relabelled: &[(String, String, String)],
+    relabelled: &[RelabelChange],
 ) -> Result<bool, sqlx::Error> {
     let harness = delivery.harness.as_str();
     let harness_provider = canterlot_proto::harness::provider_of(harness);
     let pair = delivery.pair();
     let conflict = delivery.conflict();
     let relabelled_old = |account: &str| {
-        relabelled.iter().any(|(h, old, new)| {
-            h.as_str() == harness && old.as_str() == account && new.as_str() != account
+        relabelled.iter().any(|change| {
+            change
+                .machine_id
+                .is_none_or(|machine| machine == machine_id)
+                && change.harness == harness
+                && change.old_account == account
+                && change.new_account != account
         })
     };
-    let mut changed = false;
-    let mut effective_changed = force_clear || delivery.pending;
+    let (_conversation_generation, conversation_changed) =
+        sync_delivery_generation_in_tx(&mut *conn, owner_id, conversation_id, delivery, now)
+            .await?;
+    let mut changed = conversation_changed;
+    let mut effective_changed = force_clear || conversation_changed;
     let holds_before = queue.hold_reasons.0.len();
     let pauses_before = queue.pause_reasons.0.len();
     if !conflict || force_clear {
         queue.hold_reasons.0.retain(|hold| {
-            if force_clear {
-                return !matches!(
-                    hold,
-                    HoldReason::QuotaExhausted { .. } | HoldReason::WeeklyReserve { .. }
-                );
-            }
             match &delivery.identity {
                 QuotaIdentity::Outside { .. } => match hold {
                     // Вне подписки остаётся только своя пауза модели, не подписки;
@@ -1435,9 +1624,6 @@ async fn reconcile_queue_with_snapshot_in_tx(
             }
         });
         queue.pause_reasons.0.retain(|pause| {
-            if force_clear {
-                return !matches!(pause, PauseReason::LimitReached { .. });
-            }
             let PauseReason::LimitReached {
                 provider,
                 account,
@@ -1487,12 +1673,23 @@ async fn reconcile_queue_with_snapshot_in_tx(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let relabel_reason = relabelled_old(account);
+        let reason_key = wake_reason_key_from_payload(&payload);
+        let epoch_check = wake_epoch_matches_current_in_tx(
+            &mut *conn,
+            owner_id,
+            conversation_id,
+            job_id,
+            &reason_key,
+        )
+        .await?;
         let mut cancel: Option<&str> = None;
         let mut stale_hold = false;
         let recheck = wake_recheck_in_tx(&mut *conn, job_id).await?;
         if force_clear {
             cancel = Some("binding_changed");
-            stale_hold = true;
+            stale_hold = epoch_check != WakeEpochCheck::Stale;
+        } else if epoch_check == WakeEpochCheck::Stale {
+            cancel = Some("stale_epoch");
         } else if conflict {
             cancel = None;
         } else if let Some(recheck) = recheck {
@@ -1518,6 +1715,7 @@ async fn reconcile_queue_with_snapshot_in_tx(
                                     cancel = Some(match reason {
                                         "episode" => "stale_episode",
                                         "config" => "config_changed",
+                                        "epoch" => "stale_epoch",
                                         _ if relabel_reason => "account_changed",
                                         _ => "binding_changed",
                                     });
@@ -1597,7 +1795,8 @@ async fn reconcile_queue_with_snapshot_in_tx(
             .execute(&mut *conn)
             .await?;
             changed = true;
-            if stale_hold || force_clear || relabel_reason {
+            if (stale_hold || force_clear || relabel_reason) && epoch_check != WakeEpochCheck::Stale
+            {
                 let before = queue.hold_reasons.0.len();
                 remove_hold_for_wake_payload(&mut queue.hold_reasons.0, &payload);
                 if queue.hold_reasons.0.len() != before {
@@ -1609,7 +1808,7 @@ async fn reconcile_queue_with_snapshot_in_tx(
     // Активные разрешения резерва: чужой эпизод, привязка или правило не дают
     // тратить резерв после смены модели/аккаунта. Старый голый срок без истории
     // grants не переносится на другую пару.
-    if force_clear || (!conflict && !delivery.legacy_unknown()) {
+    if force_clear || conversation_changed || conflict || !delivery.legacy_unknown() {
         let active_pairs: Vec<(String, String)> = sqlx::query_as(
             "select distinct subscription, account from quota_reserve_grants
               where owner_id=$1 and conversation_id=$2 and revoked_at is null
@@ -1624,7 +1823,7 @@ async fn reconcile_queue_with_snapshot_in_tx(
             let Ok(grant_pair) = QuotaPair::new(subscription.clone(), account.clone()) else {
                 continue;
             };
-            let keep = if force_clear || delivery.exempt() || delivery.pending {
+            let keep = if force_clear || conversation_changed || conflict || delivery.exempt() {
                 false
             } else {
                 match (pair, expected_binding) {
@@ -1664,7 +1863,7 @@ async fn reconcile_queue_with_snapshot_in_tx(
             }
         }
     }
-    if effective_changed && !conflict {
+    if effective_changed {
         let cleared = sqlx::query(
             "update conversations set reserve_override_until=null
               where id=$1 and owner_id=$2 and reserve_override_until is not null",
@@ -1732,10 +1931,26 @@ async fn reconcile_queue_with_snapshot_in_tx(
                     Some(index) if queue.hold_reasons.0[index] == desired => {}
                     Some(index) => {
                         queue.hold_reasons.0[index] = desired;
+                        bump_hold_epoch_in_tx(
+                            &mut *conn,
+                            owner_id,
+                            conversation_id,
+                            &weekly_key(&pair.subscription, &pair.account),
+                            now,
+                        )
+                        .await?;
                         changed = true;
                     }
                     None => {
                         queue.hold_reasons.0.push(desired);
+                        bump_hold_epoch_in_tx(
+                            &mut *conn,
+                            owner_id,
+                            conversation_id,
+                            &weekly_key(&pair.subscription, &pair.account),
+                            now,
+                        )
+                        .await?;
                         changed = true;
                     }
                 }
@@ -1748,6 +1963,14 @@ async fn reconcile_queue_with_snapshot_in_tx(
                     _ => true,
                 });
                 if queue.hold_reasons.0.len() != before {
+                    bump_hold_epoch_in_tx(
+                        &mut *conn,
+                        owner_id,
+                        conversation_id,
+                        &weekly_key(&pair.subscription, &pair.account),
+                        now,
+                    )
+                    .await?;
                     changed = true;
                 }
             }
@@ -1758,17 +1981,40 @@ async fn reconcile_queue_with_snapshot_in_tx(
 
 /// Сверка лимитных удержаний с моделью следующей доставки под уже взятой очередью.
 /// `true` — очередь изменилась и выдаче нужен толчок.
+/// Запомнить текущую эффективную идентичность разговора перед изменением модели:
+/// последующий пересчёт сравнит с ней и поднимет поколение только при настоящей смене.
+pub(crate) async fn remember_conversation_effective_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let snapshot = load_owner_snapshot_guarded(&mut *conn, owner_id).await?;
+    let Some(delivery) = crate::limits_exemption::resolve_next_for_snapshot_in_tx(
+        &mut *conn,
+        &snapshot,
+        conversation_id,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    sync_delivery_generation_in_tx(&mut *conn, owner_id, conversation_id, &delivery, now).await?;
+    Ok(())
+}
+
 pub(crate) async fn reconcile_exemption_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     queue: &mut LockedQueue,
     correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    let owner: Option<Uuid> = sqlx::query_scalar("select owner_id from conversations where id=$1")
-        .bind(conversation_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    let Some(owner_id) = owner else {
+    let owner: Option<(Uuid, Uuid)> =
+        sqlx::query_as("select owner_id, machine_id from conversations where id=$1")
+            .bind(conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((owner_id, machine_id)) = owner else {
         return Ok(false);
     };
     let snapshot =
@@ -1792,6 +2038,7 @@ pub(crate) async fn reconcile_exemption_in_tx(
         &mut *conn,
         owner_id,
         conversation_id,
+        machine_id,
         queue,
         &delivery,
         now,
@@ -1831,32 +2078,79 @@ fn resolved_next_from_row(
     )
 }
 
-/// Общая сверка владельца после изменения каталога, метки или привязки. Все старые и
-/// новые физические и эффективные пары берутся до очередей, очереди — по id.
+async fn load_owner_snapshot_guarded(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<QuotaSnapshot, sqlx::Error> {
+    for _ in 0..4 {
+        if let Some(snapshot) =
+            crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await?
+        {
+            return Ok(snapshot);
+        }
+    }
+    Err(sqlx::Error::Protocol(
+        "quota snapshot changed while reconciling owner".into(),
+    ))
+}
+
+async fn owner_queue_pairs_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<Vec<(Uuid, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "select c.id, h->>'provider', coalesce(h->>'account','owner')
+           from conversations c
+           join queue_state q on q.conversation_id=c.id
+           cross join lateral jsonb_array_elements(q.hold_reasons) h
+          where c.owner_id=$1 and h->>'reason' in ('quota_exhausted','weekly_reserve')
+         union
+         select c.id, h->>'provider', coalesce(h->>'account','owner')
+           from conversations c
+           join queue_state q on q.conversation_id=c.id
+           cross join lateral jsonb_array_elements(q.pause_reasons) h
+          where c.owner_id=$1 and h->>'reason'='limit_reached'
+            and coalesce(h->>'provider','') <> ''
+         union
+         select j.conversation_id, j.payload->>'provider',
+                coalesce(j.payload->>'account','owner')
+           from scheduled_jobs j
+          where j.owner_id=$1 and j.kind='wake' and j.state='pending'
+            and j.conversation_id is not null
+            and coalesce(j.payload->>'provider','') <> ''
+         union
+         select conversation_id, subscription, account
+           from quota_reserve_grants
+          where owner_id=$1 and revoked_at is null",
+    )
+    .bind(owner_id)
+    .fetch_all(&mut *conn)
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn reconcile_owner_with_in_tx(
+async fn reconcile_scoped_with_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     now: DateTime<Utc>,
     correlation_id: Uuid,
-    relabelled: &[(String, String, String)],
+    machine_id: Option<Uuid>,
+    scope_keys: &[crate::quota_identity::BindingKey],
+    affected_pairs: &[QuotaPair],
+    relabelled: &[RelabelChange],
     changed_key: Option<&crate::quota_identity::BindingKey>,
-    force_changed_model: bool,
+    all_owner: bool,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    let snapshot = {
-        let mut found = None;
-        for _ in 0..4 {
-            if let Some(snapshot) =
-                crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await?
-            {
-                found = Some(snapshot);
-                break;
-            }
-        }
-        found.ok_or_else(|| {
-            sqlx::Error::Protocol("quota snapshot changed while reconciling owner".into())
-        })?
-    };
+    if !all_owner
+        && machine_id.is_none()
+        && scope_keys.is_empty()
+        && affected_pairs.is_empty()
+        && relabelled.is_empty()
+        && changed_key.is_none()
+    {
+        return Ok(Vec::new());
+    }
+    let snapshot = load_owner_snapshot_guarded(&mut *conn, owner_id).await?;
     let conversations: Vec<(Uuid, Uuid, String, String, Option<Value>)> = sqlx::query_as(
         "select c.id, c.machine_id, c.harness, c.model, c.pending_settings
            from conversations c where c.owner_id=$1 order by c.id",
@@ -1864,181 +2158,166 @@ async fn reconcile_owner_with_in_tx(
     .bind(owner_id)
     .fetch_all(&mut *conn)
     .await?;
-    let mut deliveries = crate::limits_exemption::resolve_owner_conversations_with_snapshot(
+    let deliveries = crate::limits_exemption::resolve_owner_conversations_with_snapshot(
         &mut *conn, owner_id, &snapshot,
     )
     .await?;
-    let mut providers = std::collections::BTreeSet::new();
-    for (id, machine_id, harness, _, _) in &conversations {
-        let delivery = &deliveries[id];
-        match &delivery.identity {
-            QuotaIdentity::Subscription { pair, .. } => {
-                providers.insert((pair.subscription.clone(), pair.account.clone()));
-            }
-            QuotaIdentity::LegacyUnknown { .. } => {
-                if let Some(provider) = canterlot_proto::harness::provider_of(harness) {
-                    providers.insert((provider.to_owned(), delivery.account.clone()));
-                }
-            }
-            _ => {}
-        }
-        if let Some(provider) = canterlot_proto::harness::provider_of(harness) {
-            let account = crate::limits::harness_account(&mut *conn, *machine_id, harness).await?;
-            providers.insert((provider.to_owned(), account));
-        }
-    }
-    // Старые удержания, паузы, пробуждения и grants тоже называют пары, которые
-    // нужно взять до очередей.
-    let old_pairs: Vec<(String, String)> = sqlx::query_as(
-        "select distinct provider, coalesce(account,'owner') from (
-            select h->>'provider' as provider, coalesce(h->>'account','owner') as account
-              from conversations c
-              join queue_state q on q.conversation_id=c.id
-              cross join lateral jsonb_array_elements(q.hold_reasons) h
-             where c.owner_id=$1 and h->>'reason' in ('quota_exhausted','weekly_reserve')
-            union all
-            select h->>'provider', coalesce(h->>'account','owner')
-              from conversations c
-              join queue_state q on q.conversation_id=c.id
-              cross join lateral jsonb_array_elements(q.pause_reasons) h
-             where c.owner_id=$1 and h->>'reason'='limit_reached'
-               and coalesce(h->>'provider','') <> ''
-            union all
-            select payload->>'provider', coalesce(payload->>'account','owner')
-              from scheduled_jobs j
-             where j.owner_id=$1 and j.kind='wake' and j.state='pending'
-               and coalesce(j.payload->>'provider','') <> ''
-            union all
-            select subscription, account from quota_reserve_grants
-             where owner_id=$1 and revoked_at is null
-         ) old where provider is not null and provider <> ''",
+    let states: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, i64, String)>(
+        "select conversation_id, hold_generation, effective_key
+           from quota_conversation_state where owner_id=$1",
     )
     .bind(owner_id)
     .fetch_all(&mut *conn)
-    .await?;
-    for pair in old_pairs {
-        providers.insert(pair);
+    .await?
+    .into_iter()
+    .map(|(id, _, key)| (id, key))
+    .collect();
+    let affected_set: BTreeSet<QuotaPair> = affected_pairs.iter().cloned().collect();
+    let refs = owner_queue_pairs_in_tx(&mut *conn, owner_id).await?;
+    let mut refs_by_conversation: HashMap<Uuid, Vec<(String, String)>> = HashMap::new();
+    for (id, provider, account) in &refs {
+        refs_by_conversation
+            .entry(*id)
+            .or_default()
+            .push((provider.clone(), account.clone()));
+    }
+    let mut candidates = BTreeSet::new();
+    for (id, conv_machine, harness, current, pending) in &conversations {
+        let delivery = &deliveries[id];
+        let signature = delivery_signature(delivery);
+        let stored_changed = states
+            .get(id)
+            .is_some_and(|stored| !stored.is_empty() && stored != &signature);
+        let group = crate::quota_identity::binding_group_for_model(harness, &delivery.model);
+        let scope_match = scope_keys.iter().any(|key| {
+            key.machine_id == *conv_machine
+                && key.harness == *harness
+                && group.as_ref().ok() == Some(&key.group)
+        });
+        let key_match = changed_key.is_some_and(|key| {
+            key.machine_id == *conv_machine
+                && key.harness == *harness
+                && group.as_ref().ok() == Some(&key.group)
+        });
+        let relabel_match = relabelled.iter().any(|change| {
+            change
+                .machine_id
+                .is_none_or(|machine| machine == *conv_machine)
+                && change.harness == *harness
+                && (change.old_account == delivery.account
+                    || change.new_account == delivery.account)
+        });
+        let pair_match = delivery
+            .pair()
+            .is_some_and(|pair| affected_set.contains(pair));
+        let override_match = group.as_ref().ok().is_some_and(|group| {
+            crate::quota_identity::BindingKey::new(*conv_machine, harness, group.clone())
+                .ok()
+                .and_then(|key| snapshot.overrides.get(&key))
+                .and_then(|rule| rule.target.pair())
+                .is_some_and(|pair| affected_set.contains(pair))
+        });
+        let reference_match = refs_by_conversation.get(id).is_some_and(|pairs| {
+            pairs.iter().any(|(provider, account)| {
+                QuotaPair::new(provider.clone(), account.clone())
+                    .ok()
+                    .is_some_and(|pair| affected_set.contains(&pair))
+            })
+        });
+        let _ = (current, pending);
+        if all_owner
+            || stored_changed
+            || scope_match
+            || key_match
+            || relabel_match
+            || pair_match
+            || override_match
+            || reference_match
+        {
+            candidates.insert(*id);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut providers: BTreeSet<(String, String)> = affected_set
+        .iter()
+        .map(|pair| (pair.subscription.clone(), pair.account.clone()))
+        .collect();
+    for (id, conv_machine, harness, _, _) in &conversations {
+        if !candidates.contains(id) {
+            continue;
+        }
+        if let Some(pair) = deliveries[id].pair() {
+            providers.insert((pair.subscription.clone(), pair.account.clone()));
+        } else if let Some(provider) = canterlot_proto::harness::provider_of(harness) {
+            providers.insert((provider.to_owned(), deliveries[id].account.clone()));
+        }
+        if let Some(provider) = canterlot_proto::harness::provider_of(harness) {
+            let account =
+                crate::limits::harness_account(&mut *conn, *conv_machine, harness).await?;
+            providers.insert((provider.to_owned(), account));
+        }
+        if let Some(pairs) = refs_by_conversation.get(id) {
+            for (provider, account) in pairs {
+                if !provider.is_empty() {
+                    providers.insert((provider.clone(), account.clone()));
+                }
+            }
+        }
     }
     for (provider, account) in &providers {
         limits::lock_provider_existing(&mut *conn, provider, account).await?;
     }
-    if let Some(key) = changed_key {
-        let mut affected_pairs = BTreeSet::new();
-        for (id, machine_id, harness, _, _) in &conversations {
-            let delivery = &deliveries[id];
-            let matches = key.machine_id == *machine_id
-                && key.harness == *harness
-                && crate::quota_identity::binding_group_for_model(harness, &delivery.model)
-                    .ok()
-                    .as_ref()
-                    == Some(&key.group);
-            if !matches {
-                continue;
-            }
-            let grants: Vec<(String, String)> = sqlx::query_as(
-                "select distinct subscription, account from quota_reserve_grants
-                  where owner_id=$1 and conversation_id=$2 and revoked_at is null",
-            )
-            .bind(owner_id)
-            .bind(*id)
-            .fetch_all(&mut *conn)
-            .await?;
-            for (subscription, account) in grants {
-                if let Ok(pair) = QuotaPair::new(subscription, account) {
-                    affected_pairs.insert(pair);
-                }
-            }
-            let held: Vec<(String, String)> = sqlx::query_as(
-                "select distinct h->>'provider', coalesce(h->>'account','owner')
-                   from queue_state q
-                   cross join lateral jsonb_array_elements(q.hold_reasons) h
-                  where q.conversation_id=$1 and h->>'reason' in ('quota_exhausted','weekly_reserve')
-                 union
-                 select distinct h->>'provider', coalesce(h->>'account','owner')
-                   from queue_state q
-                   cross join lateral jsonb_array_elements(q.pause_reasons) h
-                  where q.conversation_id=$1 and h->>'reason'='limit_reached'
-                    and coalesce(h->>'provider','') <> ''
-                 union
-                 select distinct r.subscription, r.account
-                   from quota_wake_rechecks r
-                  where r.conversation_id=$1",
-            )
-            .bind(*id)
-            .fetch_all(&mut *conn)
-            .await?;
-            for (provider, account) in held {
-                if let Ok(pair) = QuotaPair::new(provider, account) {
-                    affected_pairs.insert(pair);
-                }
-            }
-        }
-        for pair in affected_pairs {
-            if let Some(subscription) = subscription_registry::by_id(&pair.subscription) {
-                for window in subscription.windows {
-                    close_active_episode_in_tx(
-                        &mut *conn,
-                        owner_id,
-                        &pair,
-                        EpisodeKind::Quota,
-                        *window,
-                        now,
-                    )
-                    .await?;
-                }
-                if subscription.windows.contains(&Window::Weekly) {
-                    close_active_episode_in_tx(
-                        &mut *conn,
-                        owner_id,
-                        &pair,
-                        EpisodeKind::WeeklyReserve,
-                        Window::Weekly,
-                        now,
-                    )
-                    .await?;
-                }
-            }
-        }
-    }
-    let ids: Vec<Uuid> = conversations.iter().map(|(id, ..)| *id).collect();
+    let ids: Vec<Uuid> = candidates.iter().copied().collect();
     let mut queues = lock_queues(&mut *conn, &ids).await?;
     let mut queue_by_id: HashMap<Uuid, LockedQueue> = queues
         .drain(..)
         .map(|queue| (queue.conversation_id, queue))
         .collect();
-    if !crate::quota_snapshot::snapshot_still_current_in_tx(&mut *conn, &snapshot).await? {
+    let fresh_snapshot = load_owner_snapshot_guarded(&mut *conn, owner_id).await?;
+    if fresh_snapshot.guard() != snapshot.guard() {
         return Err(sqlx::Error::Protocol(
             "quota snapshot changed while reconciling owner".into(),
         ));
     }
+    let mut fresh_deliveries = crate::limits_exemption::resolve_owner_conversations_with_snapshot(
+        &mut *conn,
+        owner_id,
+        &fresh_snapshot,
+    )
+    .await?;
     let mut changed_ids = Vec::new();
-    for (id, machine_id, harness, current, pending) in conversations {
+    for (id, conv_machine, harness, current, pending) in conversations {
+        if !candidates.contains(&id) {
+            continue;
+        }
         let Some(mut queue) = queue_by_id.remove(&id) else {
             continue;
         };
-        let delivery = deliveries.remove(&id).unwrap_or_else(|| {
+        let delivery = fresh_deliveries.remove(&id).unwrap_or_else(|| {
             resolved_next_from_row(
-                &snapshot,
+                &fresh_snapshot,
                 owner_id,
-                machine_id,
+                conv_machine,
                 &harness,
                 &current,
                 pending.as_ref(),
             )
         });
-        let force_clear = force_changed_model
-            && changed_key.is_some_and(|key| {
-                key.machine_id == machine_id
-                    && key.harness == harness
-                    && crate::quota_identity::binding_group_for_model(&harness, &delivery.model)
-                        .ok()
-                        .as_ref()
-                        == Some(&key.group)
-            });
+        let force_clear = changed_key.is_some_and(|key| {
+            key.machine_id == conv_machine
+                && key.harness == harness
+                && crate::quota_identity::binding_group_for_model(&harness, &delivery.model)
+                    .ok()
+                    .as_ref()
+                    == Some(&key.group)
+        });
         let changed = reconcile_queue_with_snapshot_in_tx(
             &mut *conn,
             owner_id,
             id,
+            conv_machine,
             &mut queue,
             &delivery,
             now,
@@ -2058,9 +2337,8 @@ async fn reconcile_owner_with_in_tx(
     Ok(changed_ids)
 }
 
-/// Сверка после отчёта машины: смена метки сохраняет причину `account_changed`,
-/// добавление/удаление/переименование харнесса и модели пересчитывает только
-/// затронутые эффективные пары.
+/// Сверка после отчёта машины без указания машины: совместимый вход прежних
+/// вызовов, пересчитывает очереди владельца целиком.
 pub async fn reconcile_after_report_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -2068,12 +2346,75 @@ pub async fn reconcile_after_report_in_tx(
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    reconcile_owner_with_in_tx(conn, owner_id, now, correlation_id, relabelled, None, false).await
+    let changes: Vec<RelabelChange> = relabelled
+        .iter()
+        .map(|(harness, old, new)| RelabelChange {
+            machine_id: None,
+            harness: harness.clone(),
+            old_account: old.clone(),
+            new_account: new.clone(),
+        })
+        .collect();
+    reconcile_scoped_with_in_tx(
+        conn,
+        owner_id,
+        now,
+        correlation_id,
+        None,
+        &[],
+        &[],
+        &changes,
+        None,
+        true,
+    )
+    .await
+}
+
+/// Сверка после отчёта конкретной машины: только затронутые ключи этой машины и
+/// пары, чья доступность изменилась (включая зависимые ручные цели). Пустой набор
+/// изменений не берёт ни строк пар, ни очередей.
+#[allow(clippy::too_many_arguments)]
+pub async fn reconcile_machine_catalog_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+    scope_keys: &[crate::quota_identity::BindingKey],
+    affected_pairs: &[QuotaPair],
+    relabelled: &[(String, String, String)],
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    if scope_keys.is_empty() && affected_pairs.is_empty() && relabelled.is_empty() {
+        return Ok(Vec::new());
+    }
+    let changes: Vec<RelabelChange> = relabelled
+        .iter()
+        .map(|(harness, old, new)| RelabelChange {
+            machine_id: Some(machine_id),
+            harness: harness.clone(),
+            old_account: old.clone(),
+            new_account: new.clone(),
+        })
+        .collect();
+    reconcile_scoped_with_in_tx(
+        conn,
+        owner_id,
+        now,
+        correlation_id,
+        Some(machine_id),
+        scope_keys,
+        affected_pairs,
+        &changes,
+        None,
+        false,
+    )
+    .await
 }
 
 /// Точка входа будущего API привязки: вызывается в той же транзакции после
 /// `set_override_in_tx`/`reset_override_in_tx` (владелец уже под `lock_owner`).
-/// Старая работа ключа снимается, активный резерв новой пары возвращается в очередь.
+/// Меняется только авторизация разговоров этого ключа; общие эпизоды пары и
+/// соседние разговоры на той же паре остаются нетронутыми.
 pub async fn reconcile_binding_change_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -2081,7 +2422,19 @@ pub async fn reconcile_binding_change_in_tx(
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    reconcile_owner_with_in_tx(conn, owner_id, now, correlation_id, &[], Some(key), true).await
+    reconcile_scoped_with_in_tx(
+        conn,
+        owner_id,
+        now,
+        correlation_id,
+        Some(key.machine_id),
+        &[],
+        &[],
+        &[],
+        Some(key),
+        false,
+    )
+    .await
 }
 
 async fn schedule_limit_check(
@@ -2294,6 +2647,9 @@ async fn leave_pair_in_tx(
         let on_pair = deliveries.get(&id).is_some_and(|delivery| {
             delivery.pair() == Some(pair) || legacy_pair_matches_delivery(delivery, pair)
         });
+        if had || revoked > 0 || on_pair {
+            bump_hold_epoch_in_tx(conn, owner_id, id, &hold_key, now).await?;
+        }
         if (on_pair || revoked > 0) && row.reserve_override_until.is_some() {
             sqlx::query("update conversations set reserve_override_until=null where id=$1")
                 .bind(id)
@@ -2339,7 +2695,7 @@ async fn leave_pair_in_tx(
                 )
                 .await?;
             } else {
-                schedule_wake(conn, owner_id, id, &hold_key, now, &payload, false).await?;
+                schedule_wake(conn, owner_id, id, &hold_key, now, &payload, false, now).await?;
             }
             effect.woken.push(id);
         }
@@ -2472,6 +2828,14 @@ async fn apply_weekly_rule_pair_in_tx(
                 _ => true,
             });
             if queue.hold_reasons.0.len() != before {
+                bump_hold_epoch_in_tx(
+                    &mut *conn,
+                    owner_id,
+                    id,
+                    &weekly_key(&pair.subscription, &pair.account),
+                    now,
+                )
+                .await?;
                 let slot = queue.slot()?;
                 queue.save(conn, &slot, None, correlation_id).await?;
                 release_held_notifications_in_tx(conn, id, now).await?;
@@ -2506,16 +2870,7 @@ async fn apply_weekly_rule_pair_in_tx(
                 effect.left.push(id);
             }
         } else {
-            let overridden = if delivery.legacy_unknown() {
-                sqlx::query_scalar(
-                    "select coalesce(reserve_override_until > $2, false)
-                       from conversations where id=$1",
-                )
-                .bind(id)
-                .bind(now)
-                .fetch_one(&mut *conn)
-                .await?
-            } else if let Some(binding) = delivery.binding() {
+            let overridden = if let Some(binding) = delivery.binding() {
                 reserve_override_active_in_tx(conn, owner_id, id, pair, binding, now).await?
             } else {
                 false
@@ -2524,12 +2879,25 @@ async fn apply_weekly_rule_pair_in_tx(
                 continue;
             }
         }
-        let entered = match queue.hold_reasons.0.iter().position(|hold| match hold {
+        let existing = queue.hold_reasons.0.iter().position(|hold| match hold {
             HoldReason::WeeklyReserve {
                 provider, account, ..
             } => weekly_hold_matches_pair(provider, account, pair),
             _ => false,
-        }) {
+        });
+        if invalidate_overrides && existing.is_some_and(|index| queue.hold_reasons.0[index] == hold)
+        {
+            bump_hold_epoch_in_tx(
+                &mut *conn,
+                owner_id,
+                id,
+                &weekly_key(&pair.subscription, &pair.account),
+                now,
+            )
+            .await?;
+            continue;
+        }
+        let entered = match existing {
             Some(index) if queue.hold_reasons.0[index] == hold => continue,
             Some(index) => {
                 queue.hold_reasons.0[index] = hold.clone();
@@ -2540,6 +2908,14 @@ async fn apply_weekly_rule_pair_in_tx(
                 true
             }
         };
+        bump_hold_epoch_in_tx(
+            &mut *conn,
+            owner_id,
+            id,
+            &weekly_key(&pair.subscription, &pair.account),
+            now,
+        )
+        .await?;
         let slot = queue.slot()?;
         if entered {
             effect.entered.push(id);
@@ -2669,13 +3045,7 @@ pub async fn apply_weekly_rule_in_tx(
             .await?;
     let queues = lock_queues(conn, &ids).await?;
     let deliveries = crate::limits_exemption::next_deliveries_in_tx(conn, &ids).await?;
-    let overridden: Vec<Uuid> = sqlx::query_scalar(
-        "select id from conversations where id=any($1) and reserve_override_until > $2 order by id",
-    )
-    .bind(&ids)
-    .bind(now)
-    .fetch_all(&mut *conn)
-    .await?;
+    let overridden: Vec<Uuid> = Vec::new();
     let hold = HoldReason::WeeklyReserve {
         provider: provider.into(),
         account: account.into(),
@@ -2692,6 +3062,14 @@ pub async fn apply_weekly_rule_in_tx(
                 .0
                 .retain(|h| !is_weekly(h, provider, account));
             if queue.hold_reasons.0.len() != before {
+                bump_hold_epoch_in_tx(
+                    &mut *conn,
+                    owner_id,
+                    id,
+                    &weekly_key(provider, account),
+                    now,
+                )
+                .await?;
                 let slot = queue.slot()?;
                 queue.save(conn, &slot, None, correlation_id).await?;
                 release_held_notifications_in_tx(conn, id, now).await?;
@@ -2714,6 +3092,14 @@ pub async fn apply_weekly_rule_in_tx(
                 true
             }
         };
+        bump_hold_epoch_in_tx(
+            &mut *conn,
+            owner_id,
+            id,
+            &weekly_key(provider, account),
+            now,
+        )
+        .await?;
         let slot = queue.slot()?;
         if entered {
             effect.entered.push(id);
@@ -2944,30 +3330,28 @@ pub async fn reapply_reserve_in_tx(
                 .bind(&account)
                 .execute(&mut *conn)
                 .await?;
-            if used >= threshold {
-                if let Some(pair) = &pair {
-                    apply_weekly_rule_pair_in_tx(
-                        conn,
-                        owner_id,
-                        pair,
-                        config,
-                        now,
-                        correlation_id,
-                        true,
-                    )
-                    .await?;
-                } else {
-                    apply_weekly_rule_in_tx(
-                        conn,
-                        owner_id,
-                        &provider,
-                        &account,
-                        config,
-                        now,
-                        correlation_id,
-                    )
-                    .await?;
-                }
+            if let Some(pair) = &pair {
+                apply_weekly_rule_pair_in_tx(
+                    conn,
+                    owner_id,
+                    pair,
+                    config,
+                    now,
+                    correlation_id,
+                    true,
+                )
+                .await?;
+            } else {
+                apply_weekly_rule_in_tx(
+                    conn,
+                    owner_id,
+                    &provider,
+                    &account,
+                    config,
+                    now,
+                    correlation_id,
+                )
+                .await?;
             }
             continue;
         }
@@ -3069,6 +3453,7 @@ async fn leave(
     for (mut queue, row) in queues.into_iter().zip(rows) {
         let id = queue.conversation_id;
         debug_assert_eq!(id, row.id);
+        bump_hold_epoch_in_tx(conn, owner_id, id, &hold_key, now).await?;
         let before = queue.hold_reasons.0.len();
         queue
             .hold_reasons
@@ -3100,7 +3485,7 @@ async fn leave(
         }
         // Будятся только сессии в «кранче», которые остановил лимит.
         if row.crunch_enabled && row.resume_pending && !queue.closed {
-            schedule_wake(conn, row.owner_id, id, &hold_key, now, &payload, false).await?;
+            schedule_wake(conn, row.owner_id, id, &hold_key, now, &payload, false, now).await?;
             effect.woken.push(id);
         }
     }
@@ -3251,25 +3636,34 @@ async fn cancel_stale_wake_in_tx(
     reason: &str,
     correlation_id: Uuid,
 ) -> Result<JobOutcome, sqlx::Error> {
-    let before = queue.hold_reasons.0.len();
-    remove_hold_for_wake_payload(&mut queue.hold_reasons.0, &job.payload);
-    let removed = queue.hold_reasons.0.len() != before;
-    if removed {
-        let still_quota = queue
-            .hold_reasons
-            .0
-            .iter()
-            .any(|hold| matches!(hold, HoldReason::QuotaExhausted { .. }));
-        if !still_quota {
-            clear_resume_in_tx(conn, id, None, correlation_id).await?;
+    let reason_key = wake_reason_key_from_payload(&job.payload);
+    let epoch_current =
+        wake_epoch_matches_current_in_tx(conn, job.owner_id, id, job.id, &reason_key).await?
+            != WakeEpochCheck::Stale;
+    if epoch_current {
+        let before = queue.hold_reasons.0.len();
+        remove_hold_for_wake_payload(&mut queue.hold_reasons.0, &job.payload);
+        let removed = queue.hold_reasons.0.len() != before;
+        if removed {
+            bump_hold_epoch_in_tx(conn, job.owner_id, id, &reason_key, chrono::Utc::now()).await?;
+            let still_constrained = !queue.hold_reasons.0.is_empty()
+                || queue
+                    .pause_reasons
+                    .0
+                    .iter()
+                    .any(|pause| matches!(pause, PauseReason::LimitReached { .. }));
+            if !still_constrained {
+                clear_resume_in_tx(conn, id, None, correlation_id).await?;
+            }
+            let slot = queue.slot()?;
+            queue.save(conn, &slot, None, correlation_id).await?;
+            release_held_notifications_in_tx(conn, id, chrono::Utc::now()).await?;
         }
-        let slot = queue.slot()?;
-        queue.save(conn, &slot, None, correlation_id).await?;
-        release_held_notifications_in_tx(conn, id, chrono::Utc::now()).await?;
     }
     Ok(JobOutcome::Cancelled(match reason {
         "episode" => "stale_episode",
         "config" => "stale_config",
+        "epoch" | "binding" if !epoch_current => "stale_epoch",
         _ => "stale_binding",
     }))
 }
@@ -3310,8 +3704,15 @@ pub async fn handle_wake_in_tx(
             Some(queue) => queue,
             None => return Ok(JobOutcome::Cancelled("conversation_not_found")),
         };
+    let reason_key = wake_reason_key_from_payload(&job.payload);
+    if wake_epoch_matches_current_in_tx(&mut *conn, job.owner_id, id, job.id, &reason_key).await?
+        == WakeEpochCheck::Stale
+    {
+        // Устаревшее задание не трогает более новое удержание и намерение разговора.
+        return Ok(JobOutcome::Cancelled("stale_epoch"));
+    }
     let recheck = wake_recheck_in_tx(&mut *conn, job.id).await?;
-    let current_delivery = if recheck.is_some() {
+    let current_delivery = if recheck.is_some() || payload.verified {
         let (_, deliveries) = match owner_deliveries_with_snapshot(&mut *conn, job.owner_id).await {
             Ok(value) => value,
             Err(sqlx::Error::Protocol(_)) => {
@@ -3325,49 +3726,68 @@ pub async fn handle_wake_in_tx(
         let Some(delivery) = deliveries.get(&id).cloned() else {
             return Ok(JobOutcome::Cancelled("conversation_not_found"));
         };
-        let Some(recheck) = recheck.as_ref() else {
-            unreachable!();
-        };
-        let expected_ok =
-            delivery.pair() == Some(&recheck.pair) && delivery.binding() == Some(&recheck.binding);
-        if !expected_ok {
-            return cancel_stale_wake_in_tx(
-                &mut *conn,
-                id,
-                &mut queue,
-                job,
-                "binding",
-                correlation_id,
-            )
-            .await;
-        }
-        let Some(expected_binding) = delivery.binding().cloned() else {
-            return cancel_stale_wake_in_tx(
-                &mut *conn,
-                id,
-                &mut queue,
-                job,
-                "binding",
-                correlation_id,
-            )
-            .await;
-        };
-        match validate_wake_recheck_in_tx(&mut *conn, job.owner_id, job.id, &expected_binding)
-            .await?
-        {
-            WakeCheck::Current(_) => {}
-            WakeCheck::Stale { reason, .. } => {
+        if let Some(recheck) = recheck.as_ref() {
+            let expected_ok = delivery.pair() == Some(&recheck.pair)
+                && delivery.binding() == Some(&recheck.binding);
+            if !expected_ok {
                 return cancel_stale_wake_in_tx(
                     &mut *conn,
                     id,
                     &mut queue,
                     job,
-                    reason,
+                    "binding",
                     correlation_id,
                 )
                 .await;
             }
-            WakeCheck::Missing => {
+            let Some(expected_binding) = delivery.binding().cloned() else {
+                return cancel_stale_wake_in_tx(
+                    &mut *conn,
+                    id,
+                    &mut queue,
+                    job,
+                    "binding",
+                    correlation_id,
+                )
+                .await;
+            };
+            match validate_wake_recheck_in_tx(&mut *conn, job.owner_id, job.id, &expected_binding)
+                .await?
+            {
+                WakeCheck::Current(_) => {}
+                WakeCheck::Stale { reason, .. } => {
+                    return cancel_stale_wake_in_tx(
+                        &mut *conn,
+                        id,
+                        &mut queue,
+                        job,
+                        reason,
+                        correlation_id,
+                    )
+                    .await;
+                }
+                WakeCheck::Missing => {
+                    return cancel_stale_wake_in_tx(
+                        &mut *conn,
+                        id,
+                        &mut queue,
+                        job,
+                        "binding",
+                        correlation_id,
+                    )
+                    .await;
+                }
+            }
+        } else {
+            // Старое проверенное недельное задание без строки перепроверки всё равно
+            // обязано совпасть с текущей парой и доказанной привязкой.
+            let expected_pair = QuotaPair {
+                subscription: provider.to_owned(),
+                account: account.to_owned(),
+            };
+            let pair_ok = delivery.pair() == Some(&expected_pair)
+                || legacy_pair_matches_delivery(&delivery, &expected_pair);
+            if !pair_ok || delivery.binding().is_none() {
                 return cancel_stale_wake_in_tx(
                     &mut *conn,
                     id,
@@ -3481,6 +3901,7 @@ pub async fn handle_wake_in_tx(
             return Ok(JobOutcome::Cancelled("hold_gone"));
         };
         queue.hold_reasons.0.remove(i);
+        bump_hold_epoch_in_tx(&mut *conn, job.owner_id, id, &reason_key, now).await?;
     }
     let live = matches!(
         executions::live(conn, id).await?,
@@ -3883,6 +4304,7 @@ pub async fn spend_reserve(
                 owner_id,
                 conversation_id,
                 None,
+                None,
                 now,
                 correlation_id,
             ))
@@ -3895,69 +4317,137 @@ pub async fn spend_reserve(
     Ok(outcome.value)
 }
 
-/// Точка входа будущего API резерва фазы C: разрешение выдаётся только для
-/// предъявленного эпизода текущей пары и привязки. Старый голый срок не
-/// принимается; несовпадение эпизода отклоняется как устаревшая карточка.
-pub async fn spend_reserve_for_episode_in_tx(
+/// Идентичность показанного владельцу удержания резерва для действия фазы C:
+/// общий эпизод окна дополнен поколениями разговора и конкретной причины ожидания.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReserveHoldProof {
+    pub conversation_id: Uuid,
+    pub subscription: String,
+    pub account: String,
+    pub episode_id: Uuid,
+    pub conversation_generation: i64,
+    pub hold_generation: i64,
+    pub effective_model: String,
+    /// Информационно для карточки; подтверждение той же модели не меняет доказательство.
+    pub pending: bool,
+}
+
+/// Прочитать текущую идентичность резерва для разговора без записи и блокировок.
+/// `None`, когда недельное удержание резерва этой пары сейчас не показано.
+pub async fn reserve_hold_proof_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     conversation_id: Uuid,
-    expected_episode_id: Uuid,
-    now: DateTime<Utc>,
-    correlation_id: Uuid,
-) -> Result<SpendOutcome, CrunchError> {
-    spend_in_tx(
-        conn,
-        owner_id,
-        conversation_id,
-        Some(expected_episode_id),
-        now,
-        correlation_id,
-    )
-    .await
-}
-
-async fn spend_in_tx(
-    conn: &mut PgConnection,
-    owner_id: Uuid,
-    id: Uuid,
-    expected_episode_id: Option<Uuid>,
-    now: DateTime<Utc>,
-    correlation_id: Uuid,
-) -> Result<SpendOutcome, CrunchError> {
+) -> Result<Option<ReserveHoldProof>, CrunchError> {
     let found: Option<Uuid> =
         sqlx::query_scalar("select id from conversations where id=$1 and owner_id=$2")
-            .bind(id)
+            .bind(conversation_id)
             .bind(owner_id)
             .fetch_optional(&mut *conn)
             .await?;
     if found.is_none() {
-        return Ok(SpendOutcome::NotHeld);
+        return Err(CrunchError::NotFound);
     }
-    let (snapshot, deliveries) = owner_deliveries_with_snapshot(&mut *conn, owner_id)
+    let snapshot = load_owner_snapshot_guarded(&mut *conn, owner_id)
         .await
         .map_err(CrunchError::Db)?;
-    let Some(delivery) = deliveries.get(&id) else {
-        return Ok(SpendOutcome::NotHeld);
+    let Some(delivery) = crate::limits_exemption::resolve_next_for_snapshot_in_tx(
+        &mut *conn,
+        &snapshot,
+        conversation_id,
+    )
+    .await?
+    else {
+        return Ok(None);
     };
-    let (pair, binding) = match (&delivery.identity, delivery.binding()) {
+    let Some((pair, _)) = spend_target_for_delivery_in_tx(
+        &mut *conn,
+        owner_id,
+        conversation_id,
+        &snapshot,
+        &delivery,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let Some(subscription) = subscription_registry::by_id(&pair.subscription) else {
+        return Ok(None);
+    };
+    if !subscription.windows.contains(&Window::Weekly) {
+        return Ok(None);
+    }
+    let holds: Option<Json<Vec<HoldReason>>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if !holds.is_some_and(|holds| {
+        holds
+            .0
+            .iter()
+            .any(|hold| is_weekly(hold, &pair.subscription, &pair.account))
+    }) {
+        return Ok(None);
+    }
+    let episode_id: Option<Uuid> = sqlx::query_scalar(
+        "select id from quota_episodes
+          where owner_id=$1 and subscription=$2 and account=$3
+            and kind='weekly_reserve' and window_kind='weekly' and state='active'
+          order by opened_at desc, id desc limit 1",
+    )
+    .bind(owner_id)
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(episode_id) = episode_id else {
+        return Ok(None);
+    };
+    let (conversation_generation, hold_generation) =
+        crate::quota_store::current_hold_generation_in_tx(
+            &mut *conn,
+            owner_id,
+            conversation_id,
+            &weekly_key(&pair.subscription, &pair.account),
+        )
+        .await?;
+    Ok(Some(ReserveHoldProof {
+        conversation_id,
+        subscription: pair.subscription,
+        account: pair.account,
+        episode_id,
+        conversation_generation,
+        hold_generation,
+        effective_model: delivery.model.clone(),
+        pending: delivery.pending,
+    }))
+}
+
+async fn spend_target_for_delivery_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    id: Uuid,
+    snapshot: &QuotaSnapshot,
+    delivery: &crate::limits_exemption::ResolvedDelivery,
+) -> Result<Option<(QuotaPair, BindingIdentity)>, sqlx::Error> {
+    match (&delivery.identity, delivery.binding()) {
         (QuotaIdentity::Subscription { pair, .. }, Some(binding)) => {
-            ((*pair).clone(), (*binding).clone())
+            Ok(Some(((*pair).clone(), binding.clone())))
         }
         (QuotaIdentity::LegacyUnknown { .. }, None) => {
-            // Старый разговор без доказанной модели и однопровайдерный харнесс:
-            // сохраняем прежнее правило резерва, но выдаём уже типизированный грант.
+            // Старый однопровайдерный разговор без доказанной модели: прежнее
+            // правило резерва сохраняется, но разрешение всё равно типизировано.
             let Some(provider) = canterlot_proto::harness::provider_of(&delivery.harness) else {
-                return Ok(SpendOutcome::NotHeld);
+                return Ok(None);
             };
-            if crate::quota_identity::is_multi_provider_harness(&delivery.harness) {
-                return Ok(SpendOutcome::NotHeld);
-            }
-            if subscription_registry::by_id(provider).is_none() {
-                return Ok(SpendOutcome::NotHeld);
+            if crate::quota_identity::is_multi_provider_harness(&delivery.harness)
+                || subscription_registry::by_id(provider).is_none()
+            {
+                return Ok(None);
             }
             let Ok(pair) = QuotaPair::new(provider, delivery.account.clone()) else {
-                return Ok(SpendOutcome::NotHeld);
+                return Ok(None);
             };
             let machine_id: Uuid = sqlx::query_scalar(
                 "select machine_id from conversations where id=$1 and owner_id=$2",
@@ -3971,11 +4461,11 @@ async fn spend_in_tx(
                 &delivery.harness,
                 crate::quota_identity::ProviderGroup::Native,
             ) else {
-                return Ok(SpendOutcome::NotHeld);
+                return Ok(None);
             };
             let generation = snapshot.generations.get(&key).copied().unwrap_or(0);
             let override_revision = snapshot.overrides.get(&key).map(|rule| rule.revision);
-            let binding = crate::quota_identity::BindingIdentity {
+            let binding = BindingIdentity {
                 owner_id,
                 machine_id,
                 harness: delivery.harness.clone(),
@@ -3984,23 +4474,108 @@ async fn spend_in_tx(
                 generation,
                 override_revision,
             };
-            (pair, binding)
+            Ok(Some((pair, binding)))
         }
-        _ => return Ok(SpendOutcome::NotHeld),
+        _ => Ok(None),
+    }
+}
+
+/// Точка входа фазы C с предъявленным доказательством показанного удержания:
+/// проверяет эпизод, пару, модель, поколения разговора и причины под очередью.
+pub async fn spend_reserve_for_hold_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    expected: &ReserveHoldProof,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<SpendOutcome, CrunchError> {
+    spend_in_tx(
+        conn,
+        owner_id,
+        conversation_id,
+        None,
+        Some(expected),
+        now,
+        correlation_id,
+    )
+    .await
+}
+
+/// Точка входа будущего API резерва фазы C по одному UUID эпизода (совместимость
+/// прежних вызовов). Для защиты от смены модели/порога и повторного входа нужна
+/// полная `ReserveHoldProof`; этот вход проверяет только текущий эпизод.
+pub async fn spend_reserve_for_episode_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    expected_episode_id: Uuid,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<SpendOutcome, CrunchError> {
+    spend_in_tx(
+        conn,
+        owner_id,
+        conversation_id,
+        Some(expected_episode_id),
+        None,
+        now,
+        correlation_id,
+    )
+    .await
+}
+
+async fn spend_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    id: Uuid,
+    expected_episode_id: Option<Uuid>,
+    expected_proof: Option<&ReserveHoldProof>,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<SpendOutcome, CrunchError> {
+    let found: Option<Uuid> =
+        sqlx::query_scalar("select id from conversations where id=$1 and owner_id=$2")
+            .bind(id)
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if found.is_none() {
+        return Ok(SpendOutcome::NotHeld);
+    }
+    if let Some(expected) = expected_proof
+        && (expected.conversation_id != id
+            || expected.subscription.is_empty()
+            || expected.account.is_empty())
+    {
+        return Err(CrunchError::InvalidState);
+    }
+    let snapshot = load_owner_snapshot_guarded(&mut *conn, owner_id)
+        .await
+        .map_err(CrunchError::Db)?;
+    let Some(pre_delivery) =
+        crate::limits_exemption::resolve_next_for_snapshot_in_tx(&mut *conn, &snapshot, id).await?
+    else {
+        return Ok(SpendOutcome::NotHeld);
     };
-    let Some(subscription) = subscription_registry::by_id(&pair.subscription) else {
+    let Some((pre_pair, _)) =
+        spend_target_for_delivery_in_tx(&mut *conn, owner_id, id, &snapshot, &pre_delivery).await?
+    else {
+        return Ok(SpendOutcome::NotHeld);
+    };
+    let Some(subscription) = subscription_registry::by_id(&pre_pair.subscription) else {
         return Ok(SpendOutcome::NotHeld);
     };
     if !subscription.windows.contains(&Window::Weekly) {
         return Ok(SpendOutcome::NotHeld);
     }
-    limits::share_provider(conn, &pair.subscription, &pair.account).await?;
+    limits::share_provider(conn, &pre_pair.subscription, &pre_pair.account).await?;
     let reserve_state: Option<(bool, Option<DateTime<Utc>>)> = sqlx::query_as(
         "select weekly_reserve_active,weekly_resets_at from provider_limits
           where provider=$1 and account=$2",
     )
-    .bind(&pair.subscription)
-    .bind(&pair.account)
+    .bind(&pre_pair.subscription)
+    .bind(&pre_pair.account)
     .fetch_optional(&mut *conn)
     .await?;
     let (active, weekly_resets) = reserve_state.unwrap_or((false, None));
@@ -4012,15 +4587,15 @@ async fn spend_in_tx(
                 and coalesce(h->>'account','owner')=$3))",
     )
     .bind(id)
-    .bind(&pair.subscription)
-    .bind(&pair.account)
+    .bind(&pre_pair.subscription)
+    .bind(&pre_pair.account)
     .fetch_one(&mut *conn)
     .await?;
     let episode = if active || stored_pre {
         let episode = ensure_active_episode_in_tx(
             &mut *conn,
             owner_id,
-            &pair,
+            &pre_pair,
             EpisodeKind::WeeklyReserve,
             Window::Weekly,
             weekly_resets,
@@ -4046,8 +4621,8 @@ async fn spend_in_tx(
                     and state='active'",
             )
             .bind(owner_id)
-            .bind(&pair.subscription)
-            .bind(&pair.account)
+            .bind(&pre_pair.subscription)
+            .bind(&pre_pair.account)
             .fetch_optional(&mut *conn)
             .await?;
             if current != Some(expected) {
@@ -4056,16 +4631,80 @@ async fn spend_in_tx(
         }
         None
     };
-    let mut queue: LockedQueue = sqlx::query_as("select q.* from queue_state q join conversations c on c.id=q.conversation_id where c.id=$1 and c.owner_id=$2 for update of q")
-        .bind(id).bind(owner_id).fetch_optional(&mut *conn).await?.ok_or(CrunchError::NotFound)?;
-    let (crunch, resume_pending, until): (bool, bool, Option<DateTime<Utc>>) = sqlx::query_as("select crunch_enabled,resume_pending,reserve_override_until from conversations where id=$1 for no key update")
-        .bind(id).fetch_one(&mut *conn).await?;
-    if !crate::quota_snapshot::snapshot_still_current_in_tx(&mut *conn, &snapshot)
+    let mut queue: LockedQueue =
+        sqlx::query_as("select q.* from queue_state q join conversations c on c.id=q.conversation_id where c.id=$1 and c.owner_id=$2 for update of q")
+        .bind(id)
+        .bind(owner_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(CrunchError::NotFound)?;
+    let fresh_snapshot = load_owner_snapshot_guarded(&mut *conn, owner_id)
         .await
-        .map_err(CrunchError::Db)?
+        .map_err(CrunchError::Db)?;
+    if fresh_snapshot.guard() != snapshot.guard() {
+        return Err(CrunchError::InvalidState);
+    }
+    let Some(delivery) =
+        crate::limits_exemption::resolve_next_for_snapshot_in_tx(&mut *conn, &fresh_snapshot, id)
+            .await?
+    else {
+        return Ok(SpendOutcome::NotHeld);
+    };
+    let Some((pair, binding)) =
+        spend_target_for_delivery_in_tx(&mut *conn, owner_id, id, &fresh_snapshot, &delivery)
+            .await?
+    else {
+        return Ok(SpendOutcome::NotHeld);
+    };
+    if pair != pre_pair {
+        return Err(CrunchError::InvalidState);
+    }
+    let (conversation_generation, conversation_changed) =
+        sync_delivery_generation_in_tx(&mut *conn, owner_id, id, &delivery, now).await?;
+    if let Some(expected) = expected_proof {
+        if expected.subscription != pair.subscription
+            || expected.account != pair.account
+            || expected.effective_model != delivery.model
+            || expected.conversation_generation != conversation_generation
+        {
+            return Err(CrunchError::InvalidState);
+        }
+        let (current_conversation, current_hold) =
+            crate::quota_store::current_hold_generation_in_tx(
+                &mut *conn,
+                owner_id,
+                id,
+                &weekly_key(&pair.subscription, &pair.account),
+            )
+            .await?;
+        if expected.conversation_generation != current_conversation
+            || expected.hold_generation != current_hold
+            || conversation_changed
+        {
+            return Err(CrunchError::InvalidState);
+        }
+    }
+    let Some(episode) = episode else {
+        return Err(CrunchError::InvalidState);
+    };
+    if let Some(expected) = expected_episode_id
+        && episode.id != expected
     {
         return Err(CrunchError::InvalidState);
     }
+    if let Some(expected) = expected_proof
+        && expected.episode_id != episode.id
+    {
+        return Err(CrunchError::InvalidState);
+    }
+    let (crunch, resume_pending): (bool, bool) = sqlx::query_as(
+        "select crunch_enabled,resume_pending from conversations where id=$1 for no key update",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
+    // Проверка снимка после блокировки очереди: модель/каталог не могли смениться
+    // под замком, а старое доказательство отклоняется без нового разрешения.
     let validation = validate_reserve_grant_in_tx(&mut *conn, owner_id, id, &pair, &binding, now)
         .await
         .map_err(CrunchError::Db)?;
@@ -4076,24 +4715,14 @@ async fn spend_in_tx(
             {
                 return Err(CrunchError::InvalidState);
             }
+            if let Some(expected) = expected_proof
+                && grant.episode_id != expected.episode_id
+            {
+                return Err(CrunchError::InvalidState);
+            }
             true
         }
-        GrantValidation::Stale { .. } => false,
-        GrantValidation::Missing => {
-            let history: bool = sqlx::query_scalar(
-                "select exists(select 1 from quota_reserve_grants
-                  where owner_id=$1 and conversation_id=$2)",
-            )
-            .bind(owner_id)
-            .bind(id)
-            .fetch_one(&mut *conn)
-            .await?;
-            if history {
-                false
-            } else {
-                until.is_some_and(|until| until > now)
-            }
-        }
+        GrantValidation::Stale { .. } | GrantValidation::Missing => false,
     };
     let stored = queue.hold_reasons.0.iter().position(|hold| match hold {
         HoldReason::WeeklyReserve {
@@ -4101,6 +4730,9 @@ async fn spend_in_tx(
         } => weekly_hold_matches_pair(provider, account, &pair),
         _ => false,
     });
+    if expected_proof.is_some() && stored.is_none() {
+        return Err(CrunchError::InvalidState);
+    }
     if stored.is_none() && !(active && !overridden) {
         return Ok(if overridden {
             SpendOutcome::AlreadyContinued
@@ -4108,16 +4740,16 @@ async fn spend_in_tx(
             SpendOutcome::NotHeld
         });
     }
-    let Some(episode) = episode else {
-        return Err(CrunchError::InvalidState);
-    };
-    if let Some(expected) = expected_episode_id
-        && episode.id != expected
-    {
-        return Err(CrunchError::InvalidState);
-    }
     if let Some(i) = stored {
         queue.hold_reasons.0.remove(i);
+        bump_hold_epoch_in_tx(
+            &mut *conn,
+            owner_id,
+            id,
+            &weekly_key(&pair.subscription, &pair.account),
+            now,
+        )
+        .await?;
     }
     let until = weekly_resets
         .filter(|at| *at > now)

@@ -2271,6 +2271,7 @@ pub async fn change_settings(
         if live && !row.try_get::<Option<bool>, _>("settings_midsession")?.unwrap_or(false) { return Err(SettingsError::MidsessionUnsupported); }
         // Глубину размышлений часть харнессов меняет только перезапуском (старые воркеры Claude Code).
         if live && effort_patched && effort != row.try_get::<String, _>("effort")? && !row.try_get::<Option<bool>, _>("settings_midsession_effort")?.unwrap_or(true) { return Err(SettingsError::MidsessionUnsupported); }
+        crate::crunch::remember_conversation_effective_in_tx(&mut *conn, owner_id, id, chrono::Utc::now()).await?;
         sqlx::query("update conversations set pending_settings=$2,settings_rev=settings_rev+1 where id=$1").bind(id).bind(&pending).execute(&mut *conn).await?;
         // Ожидающая смена уже определяет следующую доставку: переход на модель без
         // подписки снимает лимитные удержания пары харнесса, и ввод со сменой уходит.
@@ -2393,6 +2394,8 @@ async fn apply_sent_settings(
                 .remove("instruction_profile");
         }
     }
+    crate::crunch::remember_conversation_effective_in_tx(&mut *conn, owner, id, chrono::Utc::now())
+        .await?;
     sqlx::query("update conversations set model=$2,effort=$3,permission_mode=$4,instruction_profile=$6,instruction_preset_revision=$7,pending_settings=$5 where id=$1").bind(id).bind(model).bind(effort).bind(permission).bind(pending).bind(profile).bind(revision).execute(&mut *conn).await?;
     // Подтверждённая смена модели: переход на модель без подписки снимает лимитные
     // удержания пары харнесса под очередью, доставка получает сигнал.
