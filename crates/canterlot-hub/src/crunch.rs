@@ -2836,11 +2836,11 @@ async fn owner_reserve_pairs_in_tx(
     .fetch_all(&mut *conn)
     .await?;
     // Чужие и не относящиеся к разговорам владельца строки не трогаем.
-    providers.extend(
-        weekly_rows
-            .into_iter()
-            .filter(|pair| providers.contains(pair)),
-    );
+    let own_weekly_rows: Vec<(String, String)> = weekly_rows
+        .into_iter()
+        .filter(|pair| providers.contains(pair))
+        .collect();
+    providers.extend(own_weekly_rows);
     providers.retain(|(provider, _)| {
         limits::known_provider(provider)
             || subscription_registry::by_id(provider)
@@ -4301,7 +4301,7 @@ async fn resume_at_reset_in_tx(
             .ok_or(CrunchError::NotFound)?;
     let Some(position) = queue.pause_reasons.0.iter().position(|reason| {
         matches!(reason, PauseReason::LimitReached { provider: Some(p), account: a, window: Some(w), .. }
-            if p == &provider && a == &account && w == &window)
+            if p == &provider && a == &account && w == window.as_str())
     }) else {
         return Err(CrunchError::InvalidState);
     };
