@@ -161,6 +161,64 @@ pub async fn apply_report(
         .map(|_| ())
 }
 
+/// Ключи харнесса, которые уже существуют в базе или подтверждены разговором:
+/// поколения, ручные привязки, неизменяемые назначения и подтверждённые модели.
+/// Нужны при смене метки/провайдера и исчезновении харнесса, чтобы не пропустить
+/// префикс, которого больше нет в каталоге.
+async fn extant_binding_keys_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+) -> Result<
+    std::collections::BTreeMap<String, std::collections::BTreeSet<crate::quota_identity::BindingKey>>,
+    sqlx::Error,
+> {
+    let mut keys: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<crate::quota_identity::BindingKey>,
+    > = std::collections::BTreeMap::new();
+    let stored: Vec<(String, String, String)> = sqlx::query_as(
+        "select harness, group_kind, provider_group from quota_binding_generations
+          where owner_id=$1 and machine_id=$2
+         union
+         select harness, group_kind, provider_group from quota_binding_overrides
+          where owner_id=$1 and machine_id=$2
+         union
+         select harness, group_kind, provider_group from quota_dispatch_assignments
+          where owner_id=$1 and machine_id=$2",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (harness, group_kind, provider_group) in stored {
+        if let Some(group) =
+            crate::quota_identity::ProviderGroup::parse(&group_kind, &provider_group)
+            && let Ok(key) =
+                crate::quota_identity::BindingKey::new(machine_id, &harness, group)
+        {
+            keys.entry(harness).or_default().insert(key);
+        }
+    }
+    let confirmed: Vec<(String, String)> = sqlx::query_as(
+        "select distinct harness, model from conversations
+          where owner_id=$1 and machine_id=$2 and model<>''",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (harness, model) in confirmed {
+        if let Ok(group) = crate::quota_identity::binding_group_for_model(&harness, &model)
+            && let Ok(key) =
+                crate::quota_identity::BindingKey::new(machine_id, &harness, group)
+        {
+            keys.entry(harness).or_default().insert(key);
+        }
+    }
+    Ok(keys)
+}
+
 /// `negotiated` — необязательные возможности живого соединения: PWA читает их из строки машины.
 /// Возвращает разговоры, у которых смена метки харнесса сняла удержания: их очередь надо разбудить.
 pub async fn apply_report_with_capabilities(
@@ -308,9 +366,13 @@ pub async fn apply_report_with_capabilities(
             })
             .unwrap_or_default()
     };
+    let extant_keys = extant_binding_keys_in_tx(&mut *conn, owner_id, machine_id).await?;
     let keys_for = |harness: &str, models: &[String]| -> Vec<crate::quota_identity::BindingKey> {
+        let mut groups = std::collections::BTreeSet::new();
+        if let Some(extant) = extant_keys.get(harness) {
+            groups.extend(extant.iter().cloned());
+        }
         if crate::quota_identity::is_multi_provider_harness(harness) {
-            let mut groups = std::collections::BTreeSet::new();
             for model in models {
                 if let Some((prefix, _)) = crate::quota_identity::split_model_prefix(model)
                     && let Ok(key) = crate::quota_identity::BindingKey::new(
@@ -322,17 +384,14 @@ pub async fn apply_report_with_capabilities(
                     groups.insert(key);
                 }
             }
-            groups.into_iter().collect()
-        } else {
-            crate::quota_identity::BindingKey::new(
-                machine_id,
-                harness,
-                crate::quota_identity::ProviderGroup::Native,
-            )
-            .ok()
-            .into_iter()
-            .collect()
+        } else if let Ok(key) = crate::quota_identity::BindingKey::new(
+            machine_id,
+            harness,
+            crate::quota_identity::ProviderGroup::Native,
+        ) {
+            groups.insert(key);
         }
+        groups.into_iter().collect()
     };
     let grouped_models =
         |harness: &str, models: &[String]| -> std::collections::BTreeMap<
@@ -501,6 +560,9 @@ pub async fn apply_report_with_capabilities(
             }
             (None, Some((new_provider, new_account, new_models))) => {
                 scope_keys.extend(keys_for(&harness, new_models));
+                if let Some(extant) = extant_keys.get(&harness) {
+                    bump_keys.extend(extant.iter().cloned());
+                }
                 add_pairs(
                     &harness,
                     new_provider,
