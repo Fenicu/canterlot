@@ -947,9 +947,9 @@ async fn cancelled_update_after_link_switch_keeps_rollback_intent() {
     };
     let src = release_server(&[FLOOR_RELEASE]).await;
     let args = update_to(FLOOR_RELEASE);
-    let host = host();
+    let update_host = host();
     {
-        let update = update_worker(&args, &m.layout, &runner, &src, &host);
+        let update = update_worker(&args, &m.layout, &runner, &src, &update_host);
         tokio::pin!(update);
         tokio::select! {
             reached = receiver => assert!(reached.is_ok()),
@@ -980,7 +980,14 @@ async fn cancelled_update_after_link_switch_keeps_rollback_intent() {
 
     // An interrupted operation blocks a new update until the operator preserves
     // the unfinished record and moves it out of the active ops directory.
-    let blocked = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host()).await;
+    let blocked = update_worker(
+        &update_to(FLOOR_RELEASE),
+        &m.layout,
+        &runner,
+        &src,
+        &update_host,
+    )
+    .await;
     assert!(
         matches!(blocked, Err(CtlError::Unfinished(_))),
         "{blocked:?}"
@@ -1005,7 +1012,7 @@ async fn cancelled_update_after_link_switch_keeps_rollback_intent() {
         &m.layout,
         &healthy,
         &src,
-        &host(),
+        &update_host,
     )
     .await
     .unwrap();
@@ -1226,7 +1233,7 @@ async fn worker_update_rollback_rejects_wrong_reported_version_but_keeps_marker(
         if !is_status(cmd) {
             return None;
         }
-        let running = restarts.load(Ordering::SeqCst);
+        let running = counter.load(Ordering::SeqCst);
         let body = if running == 0 {
             status_json(PRE_FLOOR, true, true)
         } else if running == 1 {
@@ -1284,7 +1291,7 @@ async fn worker_update_compatible_rollback_does_not_verify_disappeared_execution
         if !is_status(cmd) {
             return None;
         }
-        let running = restarts.load(Ordering::SeqCst);
+        let running = counter.load(Ordering::SeqCst);
         if running >= 2 && dir.join(FLOOR_ROLLBACK).exists() {
             seen.store(true, Ordering::SeqCst);
         }
@@ -1348,7 +1355,7 @@ async fn worker_update_compatible_rollback_writes_no_intent_before_first_poll() 
         if !is_status(cmd) {
             return None;
         }
-        if restarts.load(Ordering::SeqCst) >= 2 && dir.join(FLOOR_ROLLBACK).exists() {
+        if counter.load(Ordering::SeqCst) >= 2 && dir.join(FLOOR_ROLLBACK).exists() {
             seen.store(true, Ordering::SeqCst);
         }
         let version = std::fs::read_link(&current)

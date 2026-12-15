@@ -523,8 +523,10 @@ async fn retained_join_refuses_floor_and_plain_keeps_compatibility() {
     let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
     let runner = connected_runner();
     let src = release_server(&[VERSION]).await;
-    let args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
-    let report = join(&args, &layout, &runner, &src, &host()).await.unwrap();
+    let plain_args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    let report = join(&plain_args, &layout, &runner, &src, &host())
+        .await
+        .unwrap();
     assert_eq!(report.version.as_str(), VERSION);
     assert!(!stub.joined());
     assert_eq!(
@@ -576,7 +578,7 @@ async fn join_preserves_interrupted_update_record() {
     assert_eq!(still.result, None);
     assert_eq!(
         state::classify_worker(&layout).unwrap(),
-        WorkerClass::Partial(rec.id)
+        WorkerClass::Partial(rec.id.clone())
     );
 
     let mut replace = args(stub.addr.to_string(), pin_of(&ca.cert_der));
