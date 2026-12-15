@@ -1336,6 +1336,7 @@ struct PilotConfig<'a> {
 }
 
 impl Ingest {
+    #[allow(clippy::too_many_arguments)]
     async fn apply_pilot_body(
         conn: &mut PgConnection,
         registry: &Option<crate::session::Registry>,
