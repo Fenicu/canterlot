@@ -2550,7 +2550,7 @@ async fn run_delayed_first_scenario(include_echo: bool) {
     }
     lines.push(turn_end("thread-mc", "turn-1", "completed"));
     write_lines(&root, "evidence.jsonl", &lines);
-    rewrite_mc_thread_path(&root, "evidence.jsonl", "thread-mc", &rollout_str);
+    rewrite_mc_thread_path(root.path(), "evidence.jsonl", "thread-mc", &rollout_str);
     let mut first = adapter(conversation);
     let started = tokio::time::timeout(WAIT, first.start(&spec(None), &group))
         .await
