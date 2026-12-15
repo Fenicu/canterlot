@@ -307,6 +307,19 @@ async fn finish_run(
     Ok(())
 }
 
+async fn run_samples(
+    pool: &PgPool,
+    command: Uuid,
+) -> Result<(Option<i32>, Option<i32>, bool, bool), sqlx::Error> {
+    sqlx::query_as(
+        "select weekly_before_permille,weekly_after_permille,overlapped,exact
+           from runs where input_command_id=$1",
+    )
+    .bind(command)
+    .fetch_one(pool)
+    .await
+}
+
 async fn set_weekly_reading(
     pool: &PgPool,
     provider: &str,
@@ -4640,7 +4653,7 @@ async fn filtered_pi_prefix_aba_rejects_late_stamped_fact(pool: PgPool) -> TestR
     .bind(conversation)
     .fetch_one(&pool)
     .await?;
-    let before_limits: Option<Option<i32>> = sqlx::query_scalar(
+    let before_limits: Option<i32> = sqlx::query_scalar(
         "select five_hour_used_permille from provider_limits where provider='codex' and account='work'",
     )
     .fetch_optional(&pool)
@@ -4737,7 +4750,7 @@ async fn filtered_pi_prefix_aba_rejects_late_stamped_fact(pool: PgPool) -> TestR
         .fetch_one(&pool)
         .await?;
     assert_eq!(free, 0, "stale fact must not record a free-tier stop");
-    let after_limits: Option<Option<i32>> = sqlx::query_scalar(
+    let after_limits: Option<i32> = sqlx::query_scalar(
         "select five_hour_used_permille from provider_limits where provider='codex' and account='work'",
     )
     .fetch_optional(&pool)
@@ -4859,6 +4872,538 @@ async fn filtered_pi_prefix_aba_rejects_late_stamped_fact(pool: PgPool) -> TestR
     Ok(())
 }
 
+async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
+    pool: PgPool,
+) -> TestResult {
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    let api_model = "openai/gpt-api";
+
+    // Старый нативный Codex/work без модели и печати пересекается и с нативным
+    // Codex/work, и с Pi→Codex/work; старт раньше, финиш позже.
+    let owner = new_owner(&pool).await;
+    let machine = new_machine(&pool, owner, "runs-legacy-a").await;
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![
+            harness("pi", "pi", "work", &[codex_model, api_model]),
+            harness("codex", "codex", "work", &["gpt-6.1"]),
+            harness("synthetic", "claude", "owner", &["synthetic-small"]),
+        ],
+    )
+    .await;
+    let (legacy_conv, legacy_exec, legacy_cmd) =
+        live_claimed_command(&pool, owner, machine, "codex", "").await;
+    let legacy_assignments: i64 = sqlx::query_scalar(
+        "select count(*) from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(legacy_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(legacy_assignments, 0, "model-less legacy run has no stamp");
+    let (native_conv, native_exec, native_cmd) =
+        live_claimed_command(&pool, owner, machine, "codex", "gpt-6.1").await;
+    let (pi_conv, pi_exec, pi_cmd) =
+        live_claimed_command(&pool, owner, machine, "pi", codex_model).await;
+    let (outside_conv, outside_exec, outside_cmd) =
+        live_claimed_command(&pool, owner, machine, "pi", api_model).await;
+    let (claude_conv, claude_exec, claude_cmd) =
+        live_claimed_command(&pool, owner, machine, "synthetic", "synthetic-small").await;
+    let base =
+        DateTime::from_timestamp_millis((now() - Duration::hours(3)).timestamp_millis()).unwrap();
+    let reset = base + Duration::days(3);
+    set_weekly_reading(&pool, "codex", "work", 701, reset, base).await;
+    start_run(&pool, legacy_cmd, legacy_exec, legacy_conv, machine, base).await?;
+    start_run(
+        &pool,
+        native_cmd,
+        native_exec,
+        native_conv,
+        machine,
+        base + Duration::seconds(1),
+    )
+    .await?;
+    start_run(
+        &pool,
+        pi_cmd,
+        pi_exec,
+        pi_conv,
+        machine,
+        base + Duration::seconds(2),
+    )
+    .await?;
+    start_run(
+        &pool,
+        outside_cmd,
+        outside_exec,
+        outside_conv,
+        machine,
+        base + Duration::seconds(3),
+    )
+    .await?;
+    start_run(
+        &pool,
+        claude_cmd,
+        claude_exec,
+        claude_conv,
+        machine,
+        base + Duration::seconds(4),
+    )
+    .await?;
+    set_weekly_reading(
+        &pool,
+        "codex",
+        "work",
+        703,
+        reset,
+        base + Duration::seconds(5),
+    )
+    .await;
+
+    // Завершение старого хода блокирует пересекающиеся Codex-ходы, но не чужой
+    // API/Claude и не вне подписки.
+    let mut tx = pool.begin().await?;
+    let legacy_finish = RunFinished {
+        execution_id: legacy_exec.execution_id.to_string(),
+        input_command_id: legacy_cmd.to_string(),
+        duration_ms: 9000,
+        ..Default::default()
+    };
+    runs::finish_in_tx(
+        &mut tx,
+        &legacy_finish,
+        &execution_ref(legacy_exec.execution_id, legacy_conv, machine),
+        base + Duration::seconds(9),
+        base + Duration::seconds(9),
+        &canterlot_hub::pricing::PriceBook::default(),
+    )
+    .await?;
+    let mut observer = pool.acquire().await?;
+    for (command, label) in [
+        (native_cmd, "stamped native Codex run must be locked"),
+        (pi_cmd, "Pi→Codex run must be locked"),
+    ] {
+        let locked = sqlx::query_scalar::<_, Uuid>(
+            "select input_command_id from runs where input_command_id=$1 for update nowait",
+        )
+        .bind(command)
+        .fetch_optional(&mut *observer)
+        .await;
+        match locked {
+            Err(sqlx::Error::Database(db)) => {
+                assert_eq!(db.code().as_deref(), Some("55P03"), "{label}");
+            }
+            other => panic!("{label}: got {other:?}"),
+        }
+    }
+    for command in [outside_cmd, claude_cmd] {
+        let free: Option<Uuid> = sqlx::query_scalar(
+            "select input_command_id from runs where input_command_id=$1 for update nowait",
+        )
+        .bind(command)
+        .fetch_optional(&mut *observer)
+        .await?;
+        assert_eq!(free, Some(command), "unrelated run must stay unlocked");
+    }
+    drop(observer);
+    tx.rollback().await?;
+
+    finish_run(
+        &pool,
+        pi_cmd,
+        execution_ref(pi_exec, pi_conv, machine),
+        base + Duration::seconds(6),
+        4000,
+        codex_model,
+    )
+    .await?;
+    finish_run(
+        &pool,
+        native_cmd,
+        execution_ref(native_exec, native_conv, machine),
+        base + Duration::seconds(7),
+        6000,
+        "gpt-6.1",
+    )
+    .await?;
+    finish_run(
+        &pool,
+        outside_cmd,
+        execution_ref(outside_exec, outside_conv, machine),
+        base + Duration::seconds(8),
+        5000,
+        api_model,
+    )
+    .await?;
+    finish_run(
+        &pool,
+        legacy_cmd,
+        execution_ref(legacy_exec, legacy_conv, machine),
+        base + Duration::seconds(9),
+        9000,
+        "gpt-6.1",
+    )
+    .await?;
+    finish_run(
+        &pool,
+        claude_cmd,
+        execution_ref(claude_exec, claude_conv, machine),
+        base + Duration::seconds(10),
+        6000,
+        "synthetic-small",
+    )
+    .await?;
+    assert_eq!(
+        run_samples(&pool, legacy_cmd).await?,
+        (Some(701), Some(703), true, true),
+        "model-less native run still samples but is marked overlapped"
+    );
+    assert_eq!(
+        run_samples(&pool, native_cmd).await?,
+        (Some(701), Some(703), true, true)
+    );
+    assert_eq!(
+        run_samples(&pool, pi_cmd).await?,
+        (None, None, true, true),
+        "Pi run overlaps through its effective pair without physical samples"
+    );
+    assert_eq!(
+        run_samples(&pool, outside_cmd).await?,
+        (None, None, false, true),
+        "outside API run stays independent"
+    );
+    assert_eq!(run_samples(&pool, claude_cmd).await?, (None, None, false, true));
+    let mut conn = pool.acquire().await?;
+    for (conversation, command) in [
+        (legacy_conv, legacy_cmd),
+        (native_conv, native_cmd),
+    ] {
+        let costs = history::run_costs(&mut conn, conversation, &[command]).await?;
+        let limit = costs[0].limit.as_ref().expect("Codex weekly limit");
+        assert_eq!(limit.weekly_delta_permille, 2);
+        assert!(
+            !limit.exact,
+            "shared delta must not stay exact for {conversation}"
+        );
+    }
+    let pi_costs = history::run_costs(&mut conn, pi_conv, &[pi_cmd]).await?;
+    assert!(pi_costs[0].limit.is_none());
+    let outside_costs = history::run_costs(&mut conn, outside_conv, &[outside_cmd]).await?;
+    assert!(outside_costs[0].limit.is_none());
+    let rows = limits::usage_by_day(
+        &pool,
+        owner,
+        None,
+        base - Duration::minutes(1),
+        base + Duration::minutes(1),
+        "UTC",
+    )
+    .await?;
+    assert_eq!(rows.len(), 5);
+    for (conversation, provider, account, model) in [
+        (legacy_conv, "codex", "work", "gpt-6.1"),
+        (native_conv, "codex", "work", "gpt-6.1"),
+        (pi_conv, "pi", "work", codex_model),
+        (outside_conv, "pi", "work", api_model),
+        (claude_conv, "claude", "owner", "synthetic-small"),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row.conversation_id == conversation)
+            .expect("usage row");
+        assert_eq!(row.provider, provider);
+        assert_eq!(row.account, account);
+        assert_eq!(row.model, model);
+        assert_eq!((row.input_tokens, row.output_tokens), (10, 20));
+        assert_eq!(row.weekly_delta_permille, 0);
+    }
+    assert_eq!(rows.iter().map(|row| row.input_tokens).sum::<i64>(), 50);
+    assert_eq!(rows.iter().map(|row| row.output_tokens).sum::<i64>(), 100);
+
+    // Обратный порядок старта/финиша: печать начинает ход, старый ход заканчивается
+    // первым, а позднее завершение печати пересчитывает пересечение с закрытым старым.
+    let owner_b = new_owner(&pool).await;
+    let machine_b = new_machine(&pool, owner_b, "runs-legacy-b").await;
+    report(
+        &pool,
+        owner_b,
+        machine_b,
+        vec![
+            harness("pi", "pi", "workb", &[codex_model]),
+            harness("codex", "codex", "workb", &["gpt-6.1"]),
+        ],
+    )
+    .await;
+    let (legacy_conv_b, legacy_exec_b, legacy_cmd_b) =
+        live_claimed_command(&pool, owner_b, machine_b, "codex", "").await;
+    let (native_conv_b, native_exec_b, native_cmd_b) =
+        live_claimed_command(&pool, owner_b, machine_b, "codex", "gpt-6.1").await;
+    let (pi_conv_b, pi_exec_b, pi_cmd_b) =
+        live_claimed_command(&pool, owner_b, machine_b, "pi", codex_model).await;
+    let base_b =
+        DateTime::from_timestamp_millis((now() - Duration::hours(2)).timestamp_millis()).unwrap();
+    let reset_b = base_b + Duration::days(3);
+    set_weekly_reading(&pool, "codex", "workb", 701, reset_b, base_b).await;
+    start_run(&pool, native_cmd_b, native_exec_b, native_conv_b, machine_b, base_b).await?;
+    start_run(
+        &pool,
+        pi_cmd_b,
+        pi_exec_b,
+        pi_conv_b,
+        machine_b,
+        base_b + Duration::seconds(1),
+    )
+    .await?;
+    start_run(
+        &pool,
+        legacy_cmd_b,
+        legacy_exec_b,
+        legacy_conv_b,
+        machine_b,
+        base_b + Duration::seconds(2),
+    )
+    .await?;
+    set_weekly_reading(
+        &pool,
+        "codex",
+        "workb",
+        703,
+        reset_b,
+        base_b + Duration::seconds(3),
+    )
+    .await;
+    finish_run(
+        &pool,
+        legacy_cmd_b,
+        execution_ref(legacy_exec_b, legacy_conv_b, machine_b),
+        base_b + Duration::seconds(4),
+        2000,
+        "gpt-6.1",
+    )
+    .await?;
+    finish_run(
+        &pool,
+        native_cmd_b,
+        execution_ref(native_exec_b, native_conv_b, machine_b),
+        base_b + Duration::seconds(5),
+        5000,
+        "gpt-6.1",
+    )
+    .await?;
+    finish_run(
+        &pool,
+        pi_cmd_b,
+        execution_ref(pi_exec_b, pi_conv_b, machine_b),
+        base_b + Duration::seconds(6),
+        5000,
+        codex_model,
+    )
+    .await?;
+    assert_eq!(
+        run_samples(&pool, legacy_cmd_b).await?,
+        (Some(701), Some(703), true, true)
+    );
+    assert_eq!(
+        run_samples(&pool, native_cmd_b).await?,
+        (Some(701), Some(703), true, true),
+        "late stamped finish keeps recalculation"
+    );
+    assert_eq!(run_samples(&pool, pi_cmd_b).await?, (None, None, true, true));
+    let mut conn = pool.acquire().await?;
+    for (conversation, command) in [
+        (legacy_conv_b, legacy_cmd_b),
+        (native_conv_b, native_cmd_b),
+    ] {
+        let costs = history::run_costs(&mut conn, conversation, &[command]).await?;
+        let limit = costs[0].limit.as_ref().expect("Codex weekly limit");
+        assert_eq!(limit.weekly_delta_permille, 2);
+        assert!(!limit.exact);
+    }
+
+    // Другая учётная запись того же провайдера не пересекается и сохраняет точность.
+    let owner_c = new_owner(&pool).await;
+    let machine_work = new_machine(&pool, owner_c, "runs-sep-work").await;
+    let machine_other = new_machine(&pool, owner_c, "runs-sep-other").await;
+    report(
+        &pool,
+        owner_c,
+        machine_work,
+        vec![harness("codex", "codex", "work", &["gpt-6.1"])],
+    )
+    .await;
+    report(
+        &pool,
+        owner_c,
+        machine_other,
+        vec![harness("codex", "codex", "other", &["gpt-6.1"])],
+    )
+    .await;
+    let (stamped_conv, stamped_exec, stamped_cmd) =
+        live_claimed_command(&pool, owner_c, machine_work, "codex", "gpt-6.1").await;
+    let (other_conv, other_exec, other_cmd) =
+        live_claimed_command(&pool, owner_c, machine_other, "codex", "").await;
+    let base_c =
+        DateTime::from_timestamp_millis((now() - Duration::hours(1)).timestamp_millis()).unwrap();
+    let reset_c = base_c + Duration::days(3);
+    set_weekly_reading(&pool, "codex", "work", 701, reset_c, base_c).await;
+    set_weekly_reading(&pool, "codex", "other", 701, reset_c, base_c).await;
+    start_run(&pool, stamped_cmd, stamped_exec, stamped_conv, machine_work, base_c).await?;
+    start_run(
+        &pool,
+        other_cmd,
+        other_exec,
+        other_conv,
+        machine_other,
+        base_c + Duration::seconds(1),
+    )
+    .await?;
+    set_weekly_reading(
+        &pool,
+        "codex",
+        "work",
+        703,
+        reset_c,
+        base_c + Duration::seconds(2),
+    )
+    .await;
+    set_weekly_reading(
+        &pool,
+        "codex",
+        "other",
+        703,
+        reset_c,
+        base_c + Duration::seconds(2),
+    )
+    .await;
+    finish_run(
+        &pool,
+        other_cmd,
+        execution_ref(other_exec, other_conv, machine_other),
+        base_c + Duration::seconds(3),
+        2000,
+        "gpt-6.1",
+    )
+    .await?;
+    finish_run(
+        &pool,
+        stamped_cmd,
+        execution_ref(stamped_exec, stamped_conv, machine_work),
+        base_c + Duration::seconds(4),
+        4000,
+        "gpt-6.1",
+    )
+    .await?;
+    assert_eq!(
+        run_samples(&pool, other_cmd).await?,
+        (Some(701), Some(703), false, true),
+        "separate account must not overlap"
+    );
+    assert_eq!(
+        run_samples(&pool, stamped_cmd).await?,
+        (Some(701), Some(703), false, true)
+    );
+    let mut conn = pool.acquire().await?;
+    for (conversation, command) in [
+        (other_conv, other_cmd),
+        (stamped_conv, stamped_cmd),
+    ] {
+        let costs = history::run_costs(&mut conn, conversation, &[command]).await?;
+        let limit = costs[0].limit.as_ref().expect("Codex weekly limit");
+        assert_eq!(limit.weekly_delta_permille, 2);
+        assert!(limit.exact);
+    }
+
+    // Ручная привязка Pi к codex/manual остаётся действительной и связывается со
+    // старым model-less Codex на удалённой машине той же пары.
+    let owner_d = new_owner(&pool).await;
+    let machine_pi = new_machine(&pool, owner_d, "runs-manual-pi").await;
+    let machine_codex = new_machine(&pool, owner_d, "runs-manual-codex").await;
+    report(
+        &pool,
+        owner_d,
+        machine_pi,
+        vec![harness("pi", "pi", "work", &[codex_model])],
+    )
+    .await;
+    report(
+        &pool,
+        owner_d,
+        machine_codex,
+        vec![harness("codex", "codex", "manual", &["gpt-6.1"])],
+    )
+    .await;
+    let manual_key = BindingKey::new(machine_pi, "pi", ProviderGroup::Prefix("openai-codex".into()))?;
+    let manual_target = BindingTarget::Pair(QuotaPair::new("codex", "manual")?);
+    let mut tx = pool.begin().await?;
+    set_override_in_tx(&mut tx, owner_d, &manual_key, &manual_target, 0).await?;
+    tx.commit().await?;
+    let (manual_conv, manual_exec, manual_cmd) =
+        live_claimed_command(&pool, owner_d, machine_pi, "pi", codex_model).await;
+    let manual_assignment: (String, String) = sqlx::query_as(
+        "select target_kind,account from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(manual_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(manual_assignment, ("pair".into(), "manual".into()));
+    let (remote_conv, remote_exec, remote_cmd) =
+        live_claimed_command(&pool, owner_d, machine_codex, "codex", "").await;
+    let base_d =
+        DateTime::from_timestamp_millis((now() - Duration::minutes(30)).timestamp_millis()).unwrap();
+    let reset_d = base_d + Duration::days(3);
+    set_weekly_reading(&pool, "codex", "manual", 701, reset_d, base_d).await;
+    start_run(&pool, manual_cmd, manual_exec, manual_conv, machine_pi, base_d).await?;
+    start_run(
+        &pool,
+        remote_cmd,
+        remote_exec,
+        remote_conv,
+        machine_codex,
+        base_d + Duration::seconds(1),
+    )
+    .await?;
+    set_weekly_reading(
+        &pool,
+        "codex",
+        "manual",
+        703,
+        reset_d,
+        base_d + Duration::seconds(2),
+    )
+    .await;
+    finish_run(
+        &pool,
+        manual_cmd,
+        execution_ref(manual_exec, manual_conv, machine_pi),
+        base_d + Duration::seconds(3),
+        3000,
+        codex_model,
+    )
+    .await?;
+    finish_run(
+        &pool,
+        remote_cmd,
+        execution_ref(remote_exec, remote_conv, machine_codex),
+        base_d + Duration::seconds(4),
+        3000,
+        "gpt-6.1",
+    )
+    .await?;
+    assert_eq!(run_samples(&pool, manual_cmd).await?, (None, None, true, true));
+    assert_eq!(
+        run_samples(&pool, remote_cmd).await?,
+        (Some(701), Some(703), true, true),
+        "manual target pair overlaps legacy native run"
+    );
+    let mut conn = pool.acquire().await?;
+    let remote_costs = history::run_costs(&mut conn, remote_conv, &[remote_cmd]).await?;
+    let remote_limit = remote_costs[0].limit.as_ref().expect("Codex weekly limit");
+    assert_eq!(remote_limit.weekly_delta_permille, 2);
+    assert!(!remote_limit.exact);
+    Ok(())
+}
+
 /// Настоящие случаи на шаблоне базы хаба с откатом снимка перед каждым.
 #[tokio::test]
 async fn quota_foundation_cases() {
@@ -4886,5 +5431,6 @@ async fn quota_foundation_cases() {
         overlap_locks_only_relevant_runs,
         opencode_go_and_outside_attribute_weekly_samples_by_assignment,
         filtered_pi_prefix_aba_rejects_late_stamped_fact,
+        legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens,
     );
 }
