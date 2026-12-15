@@ -675,43 +675,7 @@ async fn schedule_wake(
     .bind(hold_key)
     .fetch_optional(&mut *conn)
     .await?;
-    let current = crate::quota_store::current_hold_generation_in_tx(
-        &mut *conn,
-        owner_id,
-        conversation_id,
-        hold_key,
-    )
-    .await?;
-    let mut reuse = None;
-    if let Some(id) = pending {
-        let same = match wake_epoch_matches_current_in_tx(
-            &mut *conn,
-            owner_id,
-            conversation_id,
-            id,
-            hold_key,
-        )
-        .await?
-        {
-            WakeEpochCheck::Current => true,
-            WakeEpochCheck::NotRecorded => current.1 == 0,
-            WakeEpochCheck::Stale => false,
-        };
-        if same {
-            reuse = Some(id);
-        } else {
-            sqlx::query(
-                "update scheduled_jobs
-                    set state='cancelled', result='{\"reason\":\"stale_epoch\"}'::jsonb,
-                        updated_at=clock_timestamp()
-                  where id=$1 and state='pending'",
-            )
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
-        }
-    }
-    let job_id = if let Some(id) = reuse {
+    let job_id = if let Some(id) = pending {
         if reschedule {
             sqlx::query(
                 "update scheduled_jobs
