@@ -2407,3 +2407,91 @@ async fn routed_approval_uses_configured_staleness_without_substitution() {
     assert_eq!(model, "gpt-first");
     assert_eq!(f.request_state(valid_request).await, "decision_applied");
 }
+
+/// Прямой запуск ждёт строку пары до очереди родителя: иначе встреча с SJ,
+/// который держит пару и идёт в ту же очередь, даёт взаимоблокировку.
+#[tokio::test]
+async fn direct_spawn_waits_for_pair_before_parent_queue_and_starts_once() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    sqlx::query(
+        "insert into provider_limits(provider,account) values('claude','owner') on conflict do nothing",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "select provider from provider_limits where provider='claude' and account='owner' for update",
+    )
+    .fetch_one(&mut *holder)
+    .await
+    .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let context = f.context.clone();
+    let caller = f.caller();
+    let spawn = tokio::spawn(async move {
+        session_tools::call(&context, &caller, "sessions.spawn", inside()).await
+    });
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    // Очередь родителя ещё свободна, пока запуск ждёт пару.
+    assert_free(
+        &mut holder,
+        "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+        f.parent,
+    )
+    .await;
+    holder.commit().await.unwrap();
+    let answer = spawn.await.unwrap().unwrap();
+    assert_eq!(answer["status"], "started", "{answer}");
+    let children: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(children, 1, "one child only");
+}
+
+/// Одобренный запуск тоже ждёт пару до очереди родителя и не теряет решение.
+#[tokio::test]
+async fn approved_spawn_waits_for_pair_before_parent_queue_and_keeps_decision() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let request = f.pending(outside()).await;
+    f.decide(request, PermissionBehavior::Allow).await;
+    sqlx::query(
+        "insert into provider_limits(provider,account) values('claude','owner') on conflict do nothing",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "select provider from provider_limits where provider='claude' and account='owner' for update",
+    )
+    .fetch_one(&mut *holder)
+    .await
+    .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let scheduler = f.scheduler.clone();
+    let tick = tokio::spawn(async move { scheduler.tick(Utc::now()).await.unwrap() });
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    assert_free(
+        &mut holder,
+        "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+        f.parent,
+    )
+    .await;
+    assert_eq!(f.request_state(request).await, "decision_saved");
+    holder.commit().await.unwrap();
+    tick.await.unwrap();
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let children: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(children, 1, "one child only");
+}

@@ -3035,3 +3035,177 @@ async fn dequeue_rechecks_shared_pi_codex_conflict_and_spares_independent_api() 
     .unwrap();
     assert_eq!(still_queued, 0, "no retry loop remains");
 }
+
+/// Задание очереди ждёт пару до очереди родителя и после освобождения запускает
+/// элемент ровно один раз.
+#[tokio::test]
+async fn queued_spawn_waits_for_pair_before_parent_queue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    sqlx::query(
+        "insert into provider_limits(provider,account) values('opencode','owner') on conflict do nothing",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let queue_id = Uuid::now_v7();
+    sqlx::query(
+        "insert into spawn_queue(id,owner_id,parent_id,call_id,spec,reason,not_before)
+         values($1,$2,$3,$4,$5,'resources',now()-interval '1 second')",
+    )
+    .bind(queue_id)
+    .bind(f.owner)
+    .bind(f.parent)
+    .bind(Uuid::now_v7())
+    .bind(json!({"chain_depth":0,"args":{"harness":"opencode","model":"opencode-go/beam-free","brief":"b"}}))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "select provider from provider_limits where provider='opencode' and account='owner' for update",
+    )
+    .fetch_one(&mut *holder)
+    .await
+    .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let pool2 = f.pool.clone();
+    let context = f.context.clone();
+    let owner = f.owner;
+    let parent = f.parent;
+    let task = tokio::spawn(async move {
+        let job = ClaimedJob {
+            id: Uuid::now_v7(),
+            kind: JobKind::SessionTask,
+            owner_id: owner,
+            conversation_id: Some(parent),
+            run_at: Utc::now(),
+            payload: json!({"action":"spawn_dequeue","queue_id":queue_id}),
+            attempts: 0,
+        };
+        let runtime = spawn_queue::Runtime {
+            registry: Some(&context.registry),
+            session_tools: &context.config,
+            spawn_queue: &context.spawn_queue,
+            guards: &context.guards,
+            routing_enabled: context.routing_enabled,
+            routing_stale: context.routing_stale,
+            routing_queue_horizon: context.routing_queue_horizon,
+        };
+        let thresholds = Thresholds::from(&ActivityConfig::default());
+        let mut tx = pool2.begin().await.unwrap();
+        let outcome = jobs::run_in_tx(
+            &mut tx,
+            &job,
+            Utc::now(),
+            Uuid::now_v7(),
+            Some(&context.registry),
+            &context.settle,
+            &thresholds,
+            Some(&runtime),
+            None,
+            &LimitsConfig::default(),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        outcome
+    });
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    assert_free(
+        &mut holder,
+        "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+        f.parent,
+    )
+    .await;
+    holder.commit().await.unwrap();
+    let outcome = task.await.unwrap();
+    assert!(matches!(outcome, JobOutcome::Done(_)), "{outcome:?}");
+    let (state, _reason, _detail, child, _not_before) = queue_row(&f.pool, queue_id).await;
+    assert_eq!(state, "started");
+    assert!(child.is_some());
+    let children: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(children, 1, "one child only");
+}
+
+/// Ручной запуск из очереди берёт пару до очереди родителя.
+#[tokio::test]
+async fn start_now_waits_for_pair_before_parent_queue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    sqlx::query(
+        "insert into provider_limits(provider,account) values('opencode','owner') on conflict do nothing",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let queue_id = Uuid::now_v7();
+    sqlx::query(
+        "insert into spawn_queue(id,owner_id,parent_id,call_id,spec,reason,not_before)
+         values($1,$2,$3,$4,$5,'resources',now()-interval '1 second')",
+    )
+    .bind(queue_id)
+    .bind(f.owner)
+    .bind(f.parent)
+    .bind(Uuid::now_v7())
+    .bind(json!({"chain_depth":0,"args":{"harness":"opencode","model":"opencode-go/beam-free","brief":"b"}}))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "select provider from provider_limits where provider='opencode' and account='owner' for update",
+    )
+    .fetch_one(&mut *holder)
+    .await
+    .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let pool2 = f.pool.clone();
+    let context = f.context.clone();
+    let owner = f.owner;
+    let parent = f.parent;
+    let task = tokio::spawn(async move {
+        let runtime = spawn_queue::Runtime {
+            registry: Some(&context.registry),
+            session_tools: &context.config,
+            spawn_queue: &context.spawn_queue,
+            guards: &context.guards,
+            routing_enabled: context.routing_enabled,
+            routing_stale: context.routing_stale,
+            routing_queue_horizon: context.routing_queue_horizon,
+        };
+        let mut tx = pool2.begin().await.unwrap();
+        let result = spawn_queue::start_now_in_tx(
+            &mut tx,
+            &runtime,
+            owner,
+            parent,
+            queue_id,
+            Uuid::now_v7(),
+            Utc::now(),
+        )
+        .await;
+        tx.commit().await.unwrap();
+        result
+    });
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    assert_free(
+        &mut holder,
+        "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+        f.parent,
+    )
+    .await;
+    holder.commit().await.unwrap();
+    let outcome = task.await.unwrap().unwrap();
+    assert_eq!(outcome.status, "started");
+    assert!(outcome.session_id.is_some());
+    let (state, _reason, _detail, child, _not_before) = queue_row(&f.pool, queue_id).await;
+    assert_eq!(state, "started");
+    assert!(child.is_some());
+}
