@@ -728,7 +728,7 @@ pub async fn join(
     let _guard = ops::lock_operation(&ops_dir)?;
     let context = join_context(&addr, &args.pin);
     let mut rec = match ops::unfinished(&ops_dir)? {
-        Some(stale) => {
+        Some(mut stale) => {
             // Прерванное обновление не переквалифицируется join в отказ до изменений:
             // его свидетельство и возможное намерение остаются для разбора вперёд.
             if stale.kind == OpKind::Update {
