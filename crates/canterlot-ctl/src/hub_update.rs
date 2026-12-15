@@ -80,10 +80,19 @@ impl fmt::Display for UpdateReport {
                 write!(f, "{output}")?;
                 write!(f, "{errors}")?;
                 if *status != 0 {
-                    writeln!(
-                        f,
-                        "The worker update as {user} exited with {status}; run `canterlot update` as {user} to retry."
-                    )?;
+                    let needs_owner =
+                        output.contains("needs owner") || errors.contains("needs owner");
+                    if needs_owner {
+                        writeln!(
+                            f,
+                            "The worker update as {user} stopped and needs the manual steps above; do not blindly retry."
+                        )?;
+                    } else {
+                        writeln!(
+                            f,
+                            "The worker update as {user} exited with {status}; run `canterlot update` as {user} to retry."
+                        )?;
+                    }
                 }
                 return Ok(());
             }

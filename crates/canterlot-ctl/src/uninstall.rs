@@ -175,7 +175,7 @@ pub async fn uninstall_worker(
         }
     }
     let ops_dir = layout.worker_ops_dir();
-    let _lock = ops::lock(&ops_dir)?;
+    let _guard = ops::lock_operation(&ops_dir)?;
     let mut rec = ops::begin(&ops_dir, OpRecord::new(OpKind::Uninstall, None))?;
     let id = machine_id(layout);
     // При удалении всего хоста хаба отзывать машину некому: хаб только что снят.

@@ -169,6 +169,70 @@ pub fn replace_symlink(target: &Path, link: &Path) -> Result<(), CtlError> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub enum LinkSwitchError {
+    BeforeRename(CtlError),
+    AfterRenameSync(CtlError),
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static FAIL_NEXT_LINK_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Тестовый шов: следующая синхронизация каталога после переименования ссылки падает.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_symlink_parent_sync() {
+    FAIL_NEXT_LINK_SYNC.with(|flag| flag.set(true));
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_link_sync() -> bool {
+    FAIL_NEXT_LINK_SYNC.with(|flag| flag.replace(false))
+}
+
+#[cfg(not(debug_assertions))]
+fn take_fail_link_sync() -> bool {
+    false
+}
+
+fn sync_dir_after_link(parent: &Path) -> Result<(), CtlError> {
+    if take_fail_link_sync() {
+        return Err(CtlError::Other(
+            "injected symlink parent sync failure".into(),
+        ));
+    }
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(CtlError::from)
+}
+
+/// Синхронизирует родительский каталог ссылки без её изменения: нужно, чтобы
+/// подтвердить долговечность уже выбранной ссылки перед снятием намерения.
+pub fn sync_link_parent(link: &Path) -> Result<(), CtlError> {
+    let parent = link.parent().unwrap_or_else(|| Path::new("."));
+    sync_dir_after_link(parent)
+}
+
+/// Атомарная замена ссылки с синхронизацией родительского каталога до возврата:
+/// без неё после сбоя питания старая ссылка может пережить новые данные. Ошибка
+/// различает отказ до переименования и отказ синхронизации уже подменённой ссылки.
+pub fn replace_symlink_synced(target: &Path, link: &Path) -> Result<(), LinkSwitchError> {
+    let parent = link.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".link.{}.tmp", Uuid::now_v7()));
+    std::os::unix::fs::symlink(target, &tmp)
+        .map_err(|err| LinkSwitchError::BeforeRename(CtlError::from(err)))?;
+    if let Err(err) = fs::rename(&tmp, link) {
+        let _ = fs::remove_file(&tmp);
+        return Err(LinkSwitchError::BeforeRename(CtlError::from(err)));
+    }
+    if let Err(err) = sync_dir_after_link(parent) {
+        return Err(LinkSwitchError::AfterRenameSync(err));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

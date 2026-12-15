@@ -6,6 +6,7 @@ use std::{
     fmt,
     io::{BufRead, BufReader, Write as _},
     net::{IpAddr, SocketAddr},
+    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -29,6 +30,7 @@ use crate::{
     state::{self, Components, HostClass, InstallState, WorkerClass},
     tls,
     worker::{self, MachineIds},
+    worker_floor::{self, PreFloorSwitch},
 };
 
 /// uid пользователя postgres в официальном образе на Debian.
@@ -928,6 +930,158 @@ async fn machine_active(runner: &dyn Runner, layout: &Layout, id: Uuid) -> Resul
     Ok(stdout(&out) != "0")
 }
 
+fn preflight_worker_floor(layout: &Layout, home: &Path, version: &Version) -> Result<(), CtlError> {
+    if worker_floor::floor_aware(version.as_str()) {
+        return Ok(());
+    }
+    let wl = Layout::new(layout.root.clone(), Some(home.to_path_buf()));
+    let mut data_dirs = Vec::new();
+    if wl.worker_config_dir().join("worker.toml").is_file() {
+        let existing = worker_floor::configured_data_dir(&wl).map_err(|detail| {
+            CtlError::Other(format!(
+                "worker_reader_floor_data_dir: {detail}; refusing host worker switch with unsafe retained worker configuration"
+            ))
+        })?;
+        worker_floor::data_dir_under_home_is_safe(home, &existing).map_err(|detail| {
+            CtlError::Other(format!(
+                "worker_reader_floor_data_dir: {detail}; refusing host worker switch with unsafe retained worker data_dir"
+            ))
+        })?;
+        data_dirs.push(existing);
+    } else {
+        let effective = wl.worker_data_dir();
+        if std::fs::symlink_metadata(&effective).is_ok() {
+            data_dirs.push(effective);
+        }
+    }
+    for data_dir in data_dirs {
+        match std::fs::symlink_metadata(&data_dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CtlError::Other(
+                    "worker_reader_floor_ambiguous: worker data directory is a symbolic link; refusing a pre-floor target".into(),
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(CtlError::Other(
+                    "worker_reader_floor_ambiguous: worker data directory is not a directory; refusing a pre-floor target".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(CtlError::Other(
+                    "worker_reader_floor_ambiguous: worker data directory cannot be inspected; refusing a pre-floor target".into(),
+                ));
+            }
+        }
+        match worker_floor::inspect_reader_floor(&data_dir) {
+            worker_floor::ReaderFloorState::Absent => {}
+            worker_floor::ReaderFloorState::Present => {
+                return Err(CtlError::Other(
+                    "worker_reader_floor_requires_floor_aware_target: the worker data store already has a reader floor; install version 1.76.0 or newer".into(),
+                ));
+            }
+            worker_floor::ReaderFloorState::Ambiguous(detail) => {
+                return Err(CtlError::Other(format!(
+                    "worker_reader_floor_ambiguous: {detail}; refusing a pre-floor target"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remember_worker_owned(
+    layout: &Layout,
+    rec: &mut OpRecord,
+    paths: Vec<PathBuf>,
+) -> Result<(), CtlError> {
+    let mut changed = false;
+    for path in paths {
+        if !rec.details.worker_owned_paths.contains(&path) {
+            rec.details.worker_owned_paths.push(path);
+            changed = true;
+        }
+    }
+    if changed {
+        ops::checkpoint(&layout.ops_dir(), rec)?;
+    }
+    Ok(())
+}
+
+fn ensure_worker_dir(
+    home: &Path,
+    path: &Path,
+    mode: u32,
+    layout: &Layout,
+    rec: &mut OpRecord,
+) -> Result<Vec<PathBuf>, CtlError> {
+    let created = fsx::ensure_dir(home, path, mode)?;
+    if !created.is_empty() {
+        remember_worker_owned(layout, rec, created.clone())?;
+    }
+    Ok(created)
+}
+
+fn worker_path_in_home(home: &Path, path: &Path) -> bool {
+    path.strip_prefix(home).is_ok_and(|rel| {
+        !rel.as_os_str().is_empty()
+            && rel
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+    })
+}
+
+async fn chown_worker_exact(
+    runner: &dyn Runner,
+    user: &str,
+    home: &Path,
+    paths: &[PathBuf],
+) -> Result<(), CtlError> {
+    let mut selected: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        if !worker_path_in_home(home, path) {
+            continue;
+        }
+        if std::fs::symlink_metadata(path).is_err() {
+            continue;
+        }
+        if !selected.contains(path) {
+            selected.push(path.clone());
+        }
+    }
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["-h".to_owned(), format!("{user}:"), "--".to_owned()];
+    args.extend(selected.iter().map(|path| path.display().to_string()));
+    let mut command = cmd("chown", &[]);
+    command.args = args;
+    run_ok(runner, "chown", command).await?;
+    Ok(())
+}
+
+fn collect_tree_paths(root: &Path) -> Result<Vec<PathBuf>, CtlError> {
+    fn walk(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), CtlError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                out.push(path.to_path_buf());
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    for entry in std::fs::read_dir(path)? {
+                        walk(&entry?.path(), out)?;
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out)?;
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn install_worker(
     runner: &dyn Runner,
@@ -940,31 +1094,149 @@ async fn install_worker(
     ca_pem: &str,
     ctl_link: Option<&Path>,
     host: &Host,
+    operation: &str,
+    rec: &mut OpRecord,
 ) -> Result<WorkerPart, CtlError> {
     let wl = Layout::new(layout.root.clone(), Some(home.to_path_buf()));
     let assets = release::asset_names(version);
-    let class = state::classify_worker(&wl)?;
-    let mut owned: Vec<PathBuf> = Vec::new();
-
-    let releases = wl.worker_release(version).parent().map(Path::to_path_buf);
-    if let Some(releases) = &releases {
-        owned.extend(fsx::ensure_dir(home, releases, 0o755)?);
+    let ops_dir = wl.worker_ops_dir();
+    let state_dir = wl.worker_ctl_state_dir();
+    let created_state = ensure_worker_dir(home, &state_dir, 0o700, layout, rec)?;
+    let created_ops = ensure_worker_dir(home, &ops_dir, 0o700, layout, rec)?;
+    let guard_path = ops_dir.join(ops::OPERATION_GUARD_FILE);
+    let guard_existed = std::fs::symlink_metadata(&guard_path).is_ok();
+    if !guard_existed {
+        remember_worker_owned(layout, rec, vec![guard_path.clone()])?;
     }
-    extract_once(
-        staged_file(staged, &assets.worker)?,
-        &wl.worker_release(version).join("bin"),
-    )?;
-    fsx::replace_symlink(
+    let guard_file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&guard_path)?;
+    let _guard = ops::lock_guard_file(guard_file, &ops_dir)?;
+    let mut immediate: Vec<PathBuf> = Vec::new();
+    immediate.extend(created_state);
+    immediate.extend(created_ops);
+    if !guard_existed {
+        immediate.push(guard_path.clone());
+    }
+    if !immediate.is_empty() {
+        chown_worker_exact(runner, user, home, &immediate).await?;
+    }
+    // Worker-часть install не должна принимать прерванную пользовательскую операцию
+    // за свежий воркер или переключать ссылку у него за спиной; отказ до изменения дерева воркера.
+    if let Some(stale) = ops::unfinished(&ops_dir)? {
+        return Err(CtlError::Unfinished(stale));
+    }
+    let _class = match state::classify_worker(&wl)? {
+        WorkerClass::Partial(_) => {
+            let stale = ops::unfinished(&ops_dir)?
+                .ok_or_else(|| CtlError::Other("worker_operation_record_vanished".into()))?;
+            return Err(CtlError::Unfinished(stale));
+        }
+        other => other,
+    };
+
+    let kept_active = match kept_machine_id(&wl) {
+        Some(id) if machine_active(runner, layout, id).await? => Some(id),
+        _ => None,
+    };
+    let existing_data_dir = if wl.worker_config_dir().join("worker.toml").is_file() {
+        let existing = worker_floor::configured_data_dir(&wl).map_err(|detail| {
+            CtlError::Other(format!(
+                "worker_reader_floor_data_dir: {detail}; refusing host worker switch with unsafe retained worker configuration"
+            ))
+        })?;
+        worker_floor::data_dir_under_home_is_safe(home, &existing).map_err(|detail| {
+            CtlError::Other(format!(
+                "worker_reader_floor_data_dir: {detail}; refusing host worker switch with unsafe retained worker data_dir"
+            ))
+        })?;
+        Some(existing)
+    } else {
+        None
+    };
+    let mut floor_gates: Vec<PreFloorSwitch> = Vec::new();
+    if !worker_floor::floor_aware(version.as_str()) {
+        let mut data_dirs = Vec::new();
+        if let Some(existing) = &existing_data_dir {
+            data_dirs.push(existing.clone());
+        }
+        if kept_active.is_none() {
+            let effective = wl.worker_data_dir();
+            if !data_dirs.contains(&effective) {
+                data_dirs.push(effective);
+            }
+        }
+        for data_dir in data_dirs {
+            worker_floor::data_dir_under_home_is_safe(home, &data_dir).map_err(|detail| {
+                CtlError::Other(format!(
+                    "worker_reader_floor_data_dir: {detail}; refusing host worker switch with unsafe retained worker data_dir"
+                ))
+            })?;
+            // Записать и создать приватный каталог данных до записи намерения, чтобы
+            // сбой до смены владельца можно было восстановить повтором.
+            let _ = ensure_worker_dir(home, &data_dir, 0o700, layout, rec)?;
+            match worker_floor::open_root_pre_floor_switch(home, &data_dir, operation) {
+                Ok(gate) => {
+                    remember_worker_owned(layout, rec, gate.created_dirs.clone())?;
+                    let marker = data_dir.join(worker_floor::FLOOR_ROLLBACK_FILE);
+                    if std::fs::symlink_metadata(&marker).is_ok() {
+                        remember_worker_owned(layout, rec, vec![marker])?;
+                    }
+                    floor_gates.push(gate);
+                }
+                Err(detail) => {
+                    let _ = cleanup_install_floor_gates(&floor_gates, operation);
+                    return Err(CtlError::Other(detail));
+                }
+            }
+        }
+    }
+
+    if let Some(releases) = wl.worker_release(version).parent() {
+        let _ = ensure_worker_dir(home, releases, 0o755, layout, rec)?;
+    }
+    let version_dir = wl.worker_release(version);
+    let _ = ensure_worker_dir(home, &version_dir, 0o755, layout, rec)?;
+    let release_bin = version_dir.join("bin");
+    let release_bin_new = !release_bin.exists();
+    extract_once(staged_file(staged, &assets.worker)?, &release_bin)?;
+    if release_bin_new {
+        let tree = collect_tree_paths(&version_dir)?;
+        remember_worker_owned(layout, rec, tree)?;
+    }
+    remember_worker_owned(layout, rec, vec![wl.worker_current()])?;
+    match fsx::replace_symlink_synced(
         &Path::new("releases").join(version.as_str()),
         &wl.worker_current(),
-    )?;
-    owned.push(home.join(".local/opt/canterlot"));
+    ) {
+        Ok(()) => {}
+        Err(fsx::LinkSwitchError::BeforeRename(error)) => {
+            let _ = cleanup_install_floor_gates(&floor_gates, operation);
+            return Err(error);
+        }
+        Err(fsx::LinkSwitchError::AfterRenameSync(error)) => {
+            let mut message = format!(
+                "install_current_link_sync_failed: current was replaced to {version}, but its parent directory sync failed: {error}"
+            );
+            if !floor_gates.is_empty() {
+                message.push_str("; the rollback marker remains in the worker data directory");
+            }
+            message.push_str(
+                "; the worker unit was NOT enabled or restarted and reboot may revert current; recover forward with a compatible floor-aware release and do not start an older release manually",
+            );
+            return Err(CtlError::Other(message));
+        }
+    }
 
     // Свою машину и токен не меняем, если тождество сохранилось и машина не отозвана:
     // иначе повторная установка оставляла бы в базе старую строку «unavailable».
-    let machine_id = match kept_machine_id(&wl) {
-        Some(id) if machine_active(runner, layout, id).await? => id,
-        _ => {
+    let machine_id = match kept_active {
+        Some(id) => id,
+        None => {
             let out = run_ok(
                 runner,
                 "canterlot-hub machine add",
@@ -975,31 +1247,45 @@ async fn install_worker(
                 worker::parse_machine_add(&String::from_utf8_lossy(&out.stdout))?;
             let agents = worker::detect_agents(runner, Some(user)).await;
             let hub_url = format!("https://localhost:{}", render::grpc_port(state));
+            let config_dir = wl.worker_config_dir();
+            let _ = ensure_worker_dir(home, &config_dir, 0o700, layout, rec)?;
+            remember_worker_owned(
+                layout,
+                rec,
+                vec![
+                    config_dir.join("token"),
+                    config_dir.join("ca.pem"),
+                    config_dir.join("worker.toml"),
+                ],
+            )?;
             let written = worker::write_identity(&wl, &ids, ca_pem, &token, &hub_url, &agents)?;
-            owned.extend(written.created_dirs);
-            owned.extend(written.files);
+            remember_worker_owned(layout, rec, written.created_dirs)?;
+            remember_worker_owned(layout, rec, written.files)?;
             ids.machine_id
         }
     };
-    owned.push(wl.worker_config_dir());
 
     let unit = wl.worker_unit();
     if let Some(dir) = unit.parent() {
-        owned.extend(fsx::ensure_dir(home, dir, 0o755)?);
+        let _ = ensure_worker_dir(home, dir, 0o755, layout, rec)?;
     }
+    remember_worker_owned(layout, rec, vec![unit.clone()])?;
     fsx::write_atomic_mode(&unit, render::render_worker_unit().as_bytes(), 0o644)?;
-    owned.push(unit);
     if let Some(link) = ctl_link {
         let bin = home.join(".local/bin");
-        owned.extend(fsx::ensure_dir(home, &bin, 0o755)?);
-        fsx::replace_symlink(link, &bin.join("canterlot"))?;
-        owned.push(bin.join("canterlot"));
+        let _ = ensure_worker_dir(home, &bin, 0o755, layout, rec)?;
+        let bin_link = bin.join("canterlot");
+        remember_worker_owned(layout, rec, vec![bin_link.clone()])?;
+        fsx::replace_symlink(link, &bin_link)?;
     }
-    let mut args = vec!["-hR".to_owned(), format!("{user}:"), "--".to_owned()];
-    args.extend(owned.iter().map(|p| p.display().to_string()));
-    let mut chown = cmd("chown", &[]);
-    chown.args = args;
-    run_ok(runner, "chown", chown).await?;
+
+    // Владелец восстанавливается точно по путям, созданным или записанным этой
+    // операцией, без рекурсивного захвата сохранённых каталогов и данных.
+    let mut owned_paths = rec.details.worker_owned_paths.clone();
+    if std::fs::symlink_metadata(&guard_path).is_ok() {
+        owned_paths.push(guard_path.clone());
+    }
+    chown_worker_exact(runner, user, home, &owned_paths).await?;
 
     let user_cmd = |args: &[&str]| {
         let mut c = cmd("systemctl", args);
@@ -1018,14 +1304,14 @@ async fn install_worker(
         user_cmd(&["--user", "enable", "--now", "canterlot-worker"]),
     )
     .await?;
-    if class == WorkerClass::Installed {
-        run_ok(
-            runner,
-            "systemctl --user restart",
-            user_cmd(&["--user", "restart", "canterlot-worker"]),
-        )
-        .await?;
-    }
+    // `enable --now` ничего не меняет для уже активного юнита; перезапуск нужен,
+    // чтобы старый воркер не остался живым за новой ссылкой.
+    run_ok(
+        runner,
+        "systemctl --user restart",
+        user_cmd(&["--user", "restart", "canterlot-worker"]),
+    )
+    .await?;
 
     let sql = format!("select availability from machines where id = '{machine_id}';\n");
     retry(host, || async {
@@ -1041,7 +1327,127 @@ async fn install_worker(
     })
     .await
     .map_err(CtlError::NotReady)?;
+    retry(host, || async {
+        let mut status_cmd = worker::status_cmd(&wl);
+        status_cmd.as_user = Some(user.to_owned());
+        let out = runner
+            .run(status_cmd)
+            .await
+            .map_err(|err| err.to_string())?;
+        if out.status != 0 {
+            return Err(format!(
+                "canterlot-worker status exited with {}",
+                out.status
+            ));
+        }
+        let status: worker::WorkerStatus = serde_json::from_slice(&out.stdout)
+            .map_err(|_| "canterlot-worker status output is unreadable".to_owned())?;
+        if status.connected && status.version == version.as_str() {
+            Ok(())
+        } else {
+            Err(format!(
+                "worker machine {machine_id} reports version {} (connected={}, expected {version})",
+                status.version, status.connected
+            ))
+        }
+    })
+    .await
+    .map_err(CtlError::NotReady)?;
+    if let Err(detail) = cleanup_install_floor_gates(&floor_gates, operation) {
+        return Err(CtlError::Other(format!(
+            "{detail}; worker machine {machine_id} is connected at {version} but the first-use API may stay blocked until the marker is resolved"
+        )));
+    }
+    let marker_data_dir = if kept_active.is_some() {
+        existing_data_dir.clone().ok_or_else(|| {
+            CtlError::Other(
+                "install_marker_unresolved: kept identity has no configured data_dir".into(),
+            )
+        })?
+    } else {
+        wl.worker_data_dir()
+    };
+    match worker_floor::lock_root_existing_private_data_dir(home, &marker_data_dir) {
+        Ok(Some(_lock)) => {
+            if let Err(detail) =
+                worker_floor::settle_marker_under_lock(&marker_data_dir, &wl.worker_ops_dir(), None)
+            {
+                return Err(CtlError::Other(format!(
+                    "install_marker_unresolved: {detail}; worker machine {machine_id} is connected at {version} but a rollback marker remains unresolved"
+                )));
+            }
+        }
+        Ok(None) => {}
+        Err(detail) => {
+            return Err(CtlError::Other(format!(
+                "install_marker_unresolved: {detail}; worker machine {machine_id} is connected at {version} but the worker data marker state cannot be verified safely"
+            )));
+        }
+    }
     Ok(WorkerPart { machine_id })
+}
+
+fn cleanup_install_floor_gates(gates: &[PreFloorSwitch], operation: &str) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for gate in gates {
+        if let Err(detail) = worker_floor::remove_owned_intent(&gate.data_dir, operation) {
+            errors.push(detail);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "install_marker_cleanup_failed: {}",
+            errors.join("; ")
+        ))
+    }
+}
+
+fn settle_worker_floor_late_refusal(
+    layout: &Layout,
+    ops_dir: &Path,
+    rec: &mut OpRecord,
+    version: &Version,
+    worker_home: Option<&Path>,
+    error_text: String,
+) -> Result<(), CtlError> {
+    let phases: Vec<&str> = rec
+        .history
+        .iter()
+        .map(|(_, phase)| phase.as_str())
+        .collect();
+    let worker_phase = rec.history.iter().any(|(_, phase)| phase == "worker");
+    let mut steps = vec![
+        error_text,
+        if worker_phase {
+            format!(
+                "this install already recorded worker and earlier durable phases ({}); the worker link, unit, identity or rollback marker may have been changed by this or an earlier attempt, so inspect them instead of assuming the worker is unchanged",
+                phases.join(", ")
+            )
+        } else {
+            format!(
+                "this install already recorded earlier durable phases ({}); host or worker state may already have changed, so inspect the current link, unit and markers instead of assuming they are unchanged",
+                phases.join(", ")
+            )
+        },
+        format!(
+            "a pre-floor target {version} cannot be used with the worker's reader floor; continue forward with a compatible floor-aware release (1.76.0 or newer), for example `canterlot install --version 1.76.0` or a newer --from-dir bundle; do not delete or rewrite the worker data floor or witness"
+        ),
+    ];
+    if let Some(home) = worker_home {
+        let wl = Layout::new(layout.root.clone(), Some(home.to_path_buf()));
+        steps.push(format!(
+            "worker operation records and any unfinished worker operation are in {}; inspect them before the forward install",
+            wl.worker_ops_dir().display()
+        ));
+    }
+    steps.push(format!(
+        "this system install record is {}; do not blindly retry the pre-floor target or move the record",
+        ops_dir.join(format!("{}.json", rec.id)).display()
+    ));
+    rec.details.worker_floor_late_refusal = true;
+    ops::finish(ops_dir, rec, OpResult::NeedsOwner { steps })
 }
 
 pub async fn install(
@@ -1134,8 +1540,19 @@ pub async fn install(
         .ok_or_else(|| CtlError::Other("install record without target".into()))?;
 
     let mut warnings = Vec::new();
-    ops::advance(&ops_dir, &mut rec, "preflight")?;
-    preflight(runner, layout, worker_user.is_some(), &mut warnings).await?;
+    let prior_mutating = rec.history.iter().any(|(_, phase)| {
+        matches!(
+            phase.as_str(),
+            "configs"
+                | "postgres"
+                | "init"
+                | "initialized"
+                | "stack"
+                | "probe"
+                | "worker"
+                | "geoip"
+        )
+    });
     let worker_home = match &worker_user {
         Some(user) => {
             let entry = passwd(runner, user).await?;
@@ -1143,6 +1560,32 @@ pub async fn install(
         }
         None => None,
     };
+    if let Some(home) = &worker_home
+        && let Err(err) = preflight_worker_floor(layout, home, &version)
+    {
+        if prior_mutating {
+            settle_worker_floor_late_refusal(
+                layout,
+                &ops_dir,
+                &mut rec,
+                &version,
+                worker_home.as_deref(),
+                err.to_string(),
+            )?;
+        } else {
+            let reason = err.to_string();
+            ops::finish(
+                &ops_dir,
+                &mut rec,
+                OpResult::FailedBeforeChange {
+                    reason: reason.clone(),
+                },
+            )?;
+        }
+        return Err(err);
+    }
+    ops::advance(&ops_dir, &mut rec, "preflight")?;
+    preflight(runner, layout, worker_user.is_some(), &mut warnings).await?;
     if let Some(user) = &worker_user {
         // Без linger пользовательский менеджер воркера живёт только пока открыт сеанс.
         run_ok(
@@ -1219,13 +1662,26 @@ pub async fn install(
         &staged,
         &version,
         worker_user,
-        worker_home,
+        worker_home.clone(),
         warnings,
     )
     .await;
     if fetched {
         // Каталог загрузки создан этим запуском; удаляем его по точному пути.
         let _ = std::fs::remove_dir_all(&staged.dir);
+    }
+    if let Err(error) = &result {
+        let text = error.to_string();
+        if rec.result.is_none() && rec.phase == "worker" && text.contains("worker_reader_floor_") {
+            settle_worker_floor_late_refusal(
+                layout,
+                &ops_dir,
+                &mut rec,
+                &version,
+                worker_home.as_deref(),
+                text,
+            )?;
+        }
     }
     result
 }
@@ -1348,6 +1804,7 @@ async fn run(
     let mut worker_machine = None;
     if let (Some(user), Some(home)) = (&worker_user, &worker_home) {
         ops::advance(&ops_dir, rec, "worker")?;
+        let operation = rec.id.0.clone();
         let part = install_worker(
             runner,
             layout,
@@ -1359,6 +1816,8 @@ async fn run(
             &files.ca_pem,
             ctl_link.as_deref(),
             host,
+            &operation,
+            rec,
         )
         .await?;
         worker_machine = Some(part.machine_id);

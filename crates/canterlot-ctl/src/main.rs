@@ -267,4 +267,26 @@ mod tests {
         assert!(!message.contains("FailedBeforeChange"), "{message}");
         assert!(!message.contains("reason:"), "{message}");
     }
+
+    #[test]
+    fn inner_process_prints_needs_owner_steps_once() {
+        let result = OpResult::NeedsOwner {
+            steps: vec!["first action".into(), "second action".into()],
+        };
+        assert_eq!(worker_update_failure(false, &result), None);
+        let message = worker_update_failure(true, &result).unwrap();
+        assert_eq!(message.matches("first action").count(), 1, "{message}");
+        assert_eq!(message.matches("second action").count(), 1, "{message}");
+        assert!(message.contains("needs owner:"), "{message}");
+        let report = canterlot_ctl::hub_update::UpdateReport::Worker {
+            user: "worker".into(),
+            status: 1,
+            output: String::new(),
+            errors: format!("error: worker update: {result}\n"),
+        };
+        let text = report.to_string();
+        assert_eq!(text.matches("first action").count(), 1, "{text}");
+        assert!(!text.contains("to retry"), "{text}");
+        assert!(text.contains("do not blindly retry"), "{text}");
+    }
 }

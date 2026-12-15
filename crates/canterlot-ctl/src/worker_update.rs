@@ -21,6 +21,7 @@ use crate::{
     runner::Runner,
     stack::{cmd, run_ok},
     worker::{self, IN_UNIT_ENV, WorkerHost, WorkerStatus, version_key},
+    worker_floor::{self, PreFloorSwitch, ReaderFloorState, RollbackIntent},
 };
 
 /// Имя каталога релиза, на который указывает ссылка (любое: старые выкладки называли по sha).
@@ -85,7 +86,6 @@ async fn fetch_assets(
     Ok((release::fetch(src, v, &names, &staging).await?, true))
 }
 
-/// Снаружи юнита: утилита целевой версии и запуск её внутри `systemd-run --user`.
 async fn launch_in_unit(
     args: &UpdateArgs,
     layout: &Layout,
@@ -95,10 +95,28 @@ async fn launch_in_unit(
     target: &Version,
 ) -> Result<OpResult, CtlError> {
     let own = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    let target_pre_floor = !worker_floor::floor_aware(target.as_str());
     let ctl = if *target == own {
         match &host.self_exe {
             Some(exe) => worker::install_ctl(layout, exe, target)?,
             None => layout.worker_ctl(target),
+        }
+    } else if target_pre_floor {
+        // Решение о до-барьерном релизе остаётся у этой осведомлённой утилиты под её
+        // собственным номером: старый ctl целевого выпуска не умеет проверять барьер.
+        match &host.self_exe {
+            Some(exe) => worker::install_ctl(layout, exe, &own)?,
+            None => {
+                let installed = layout.worker_ctl(&own);
+                if installed.is_file() {
+                    worker::install_ctl(layout, &installed, &own)?;
+                    installed
+                } else {
+                    return Err(CtlError::Other(format!(
+                        "aware_controller_unavailable: an aware controller ({own}) is required to switch to pre-floor target {target}"
+                    )));
+                }
+            }
         }
     } else {
         let assets = release::asset_names(target);
@@ -168,7 +186,7 @@ pub async fn update_worker(
         return launch_in_unit(args, layout, runner, src, host, &target).await;
     }
     let ops_dir = layout.worker_ops_dir();
-    let _lock = ops::lock(&ops_dir)?;
+    let _guard = ops::lock_operation(&ops_dir)?;
     let mut rec = ops::begin(
         &ops_dir,
         OpRecord::new(OpKind::Update, Some(target.clone())),
@@ -314,25 +332,61 @@ async fn restart(runner: &dyn Runner) -> Result<(), CtlError> {
 }
 
 /// Ждёт сборку `version` на связи с хабом, и чтобы каждое из `alive` снова было подхвачено.
-async fn wait_reattached(
+#[derive(Clone, Copy)]
+enum ExpectedReader<'a> {
+    Exact(&'a str),
+    OtherThan(&'a str),
+}
+
+fn reader_matches(status: &WorkerStatus, expected: ExpectedReader<'_>) -> Result<(), String> {
+    if !status.connected {
+        return Err(format!("worker {} is not connected", status.version));
+    }
+    match expected {
+        ExpectedReader::Exact(want) if status.version == want => Ok(()),
+        ExpectedReader::Exact(want) => Err(format!(
+            "worker reports version {} (expected {want})",
+            status.version
+        )),
+        ExpectedReader::OtherThan(target)
+            if !status.version.is_empty() && status.version != target =>
+        {
+            Ok(())
+        }
+        ExpectedReader::OtherThan(target) => Err(format!(
+            "worker reports version {} (expected a previous release other than {target})",
+            status.version
+        )),
+    }
+}
+
+async fn wait_reader_identity(
     runner: &dyn Runner,
     layout: &Layout,
     host: &WorkerHost,
-    version: Option<&str>,
+    expected: ExpectedReader<'_>,
+) -> Result<(), String> {
+    worker::poll(host, || async {
+        let status = worker::worker_status(runner, layout)
+            .await
+            .map_err(|err| err.to_string())?;
+        reader_matches(&status, expected)
+    })
+    .await
+}
+
+async fn wait_executions_attached(
+    runner: &dyn Runner,
+    layout: &Layout,
+    host: &WorkerHost,
+    expected: ExpectedReader<'_>,
     alive: &[String],
 ) -> Result<(), String> {
     worker::poll(host, || async {
         let status = worker::worker_status(runner, layout)
             .await
             .map_err(|err| err.to_string())?;
-        if let Some(version) = version
-            && status.version != version
-        {
-            return Err(format!("worker runs {} (want {version})", status.version));
-        }
-        if !status.connected {
-            return Err(format!("worker {} is not connected", status.version));
-        }
+        reader_matches(&status, expected)?;
         let missing: Vec<&str> = alive
             .iter()
             .filter(|id| {
@@ -350,6 +404,580 @@ async fn wait_reattached(
         }
     })
     .await
+}
+
+async fn verify_target_worker(
+    runner: &dyn Runner,
+    layout: &Layout,
+    host: &WorkerHost,
+    target: &Version,
+    alive: &[String],
+) -> Result<(), String> {
+    let expected = ExpectedReader::Exact(target.as_str());
+    wait_reader_identity(runner, layout, host, expected).await?;
+    wait_executions_attached(runner, layout, host, expected, alive).await
+}
+
+async fn wait_same_version_healthy(
+    runner: &dyn Runner,
+    layout: &Layout,
+    host: &WorkerHost,
+    target: &Version,
+) -> Result<(), String> {
+    let expected = ExpectedReader::Exact(target.as_str());
+    worker::poll(host, || async {
+        let status = worker::worker_status(runner, layout)
+            .await
+            .map_err(|err| err.to_string())?;
+        reader_matches(&status, expected)?;
+        let unattached: Vec<&str> = status
+            .executions
+            .iter()
+            .filter(|exec| !exec.attached)
+            .map(|exec| exec.id.as_str())
+            .collect();
+        if unattached.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "executions not attached: {}",
+                unattached.join(", ")
+            ))
+        }
+    })
+    .await
+}
+
+fn link_observation(layout: &Layout) -> String {
+    match std::fs::read_link(layout.worker_current()) {
+        Ok(target) => format!("current points to {}", target.display()),
+        Err(error) => format!("current link is unreadable ({})", error.kind()),
+    }
+}
+
+fn configured_data_dir_gate(layout: &Layout) -> Result<PathBuf, CtlError> {
+    worker_floor::configured_data_dir(layout)
+        .map_err(|detail| CtlError::Other(format!("worker_reader_floor_data_dir: {detail}")))
+}
+
+fn prepare_pre_floor_switch(layout: &Layout, operation: &str) -> Result<PreFloorSwitch, CtlError> {
+    let data_dir = configured_data_dir_gate(layout)?;
+    worker_floor::open_pre_floor_switch(&data_dir, operation).map_err(CtlError::Other)
+}
+
+fn rollback_refused(
+    layout: &Layout,
+    target: &Version,
+    previous: &Path,
+    reason: &str,
+    detail: String,
+) -> OpResult {
+    OpResult::NeedsOwner {
+        steps: vec![
+            format!("update to {target} failed: {reason}"),
+            format!(
+                "automatic rollback to {} was refused: {detail}",
+                previous.display()
+            ),
+            format!(
+                "{}; no previous release was started and the new worker was left in place",
+                link_observation(layout)
+            ),
+            format!(
+                "recover forward: fix the new worker and install a compatible floor-aware release (1.76.0 or newer) instead of starting {}; do not delete or rewrite the worker data marker or witness and do not restore an older database or data directory",
+                previous.display()
+            ),
+        ],
+    }
+}
+
+fn cleanup_prechange_intent(
+    guard: Option<&PreFloorSwitch>,
+    operation: &str,
+    layout: &Layout,
+    target: &Version,
+    error: CtlError,
+) -> Result<OpResult, CtlError> {
+    if let Some(guard) = guard
+        && let Err(detail) = worker_floor::remove_owned_intent(&guard.data_dir, operation)
+    {
+        return Ok(OpResult::NeedsOwner {
+            steps: vec![
+                format!("update to {target} failed before switching current: {error}"),
+                format!("the owned rollback marker could not be removed: {detail}"),
+                format!(
+                    "{}; the marker remains in the worker data directory and blocks floor-aware first-use operations until resolved; do not start a pre-floor release manually",
+                    link_observation(layout)
+                ),
+            ],
+        });
+    }
+    Err(error)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rollback_failed_update(
+    layout: &Layout,
+    runner: &dyn Runner,
+    host: &WorkerHost,
+    target: &Version,
+    previous: &Path,
+    reason: &str,
+    alive: &[String],
+    operation: &str,
+    pre_floor_intent: Option<&PreFloorSwitch>,
+) -> OpResult {
+    let data_dir = match worker_floor::configured_data_dir(layout) {
+        Ok(path) => path,
+        Err(detail) => {
+            return rollback_refused(
+                layout,
+                target,
+                previous,
+                reason,
+                format!("worker data_dir is unavailable: {detail}"),
+            );
+        }
+    };
+    if let Some(guard) = pre_floor_intent
+        && guard.data_dir != data_dir
+    {
+        return rollback_refused(
+            layout,
+            target,
+            previous,
+            reason,
+            "worker data_dir changed during the update; the rollback marker location is ambiguous"
+                .into(),
+        );
+    }
+    let lock = match worker_floor::lock_data_dir(&data_dir) {
+        Ok(lock) => lock,
+        Err(detail) => return rollback_refused(layout, target, previous, reason, detail),
+    };
+    let floor = worker_floor::inspect_reader_floor(&data_dir);
+    let previous_floor_aware = worker_floor::floor_aware_path(previous);
+    let existing_intent = worker_floor::inspect_rollback_intent(&data_dir);
+    match &floor {
+        ReaderFloorState::Ambiguous(detail) => {
+            return rollback_refused(layout, target, previous, reason, detail.clone());
+        }
+        ReaderFloorState::Present if !previous_floor_aware => {
+            return rollback_refused(
+                layout,
+                target,
+                previous,
+                reason,
+                "the worker data store has a reader floor that the previous release cannot read"
+                    .into(),
+            );
+        }
+        ReaderFloorState::Present | ReaderFloorState::Absent => {}
+    }
+    let mut owned_marker = false;
+    if pre_floor_intent.is_some() {
+        match existing_intent {
+            RollbackIntent::Known {
+                operation: Some(existing),
+            } if existing.as_str() == operation => owned_marker = true,
+            RollbackIntent::Absent => {
+                if let Err(detail) = worker_floor::write_rollback_intent(&data_dir, operation) {
+                    return rollback_refused(layout, target, previous, reason, detail);
+                }
+                owned_marker = true;
+            }
+            RollbackIntent::Known { .. } => {
+                return rollback_refused(
+                    layout,
+                    target,
+                    previous,
+                    reason,
+                    "a rollback marker for another operation already exists and was not overwritten".into(),
+                );
+            }
+            RollbackIntent::Foreign(detail) => {
+                return rollback_refused(layout, target, previous, reason, detail);
+            }
+        }
+    } else if !previous_floor_aware {
+        match existing_intent {
+            RollbackIntent::Absent => {
+                if let Err(detail) = worker_floor::write_rollback_intent(&data_dir, operation) {
+                    return rollback_refused(layout, target, previous, reason, detail);
+                }
+                owned_marker = true;
+            }
+            RollbackIntent::Known { .. } => {
+                return rollback_refused(
+                    layout,
+                    target,
+                    previous,
+                    reason,
+                    "a rollback marker from another operation already exists; it was not overwritten".into(),
+                );
+            }
+            RollbackIntent::Foreign(detail) => {
+                return rollback_refused(layout, target, previous, reason, detail);
+            }
+        }
+    } else {
+        match existing_intent {
+            RollbackIntent::Absent => {}
+            RollbackIntent::Known { .. } => {
+                return rollback_refused(
+                    layout,
+                    target,
+                    previous,
+                    reason,
+                    "a rollback marker from another operation already exists; resolve it before rolling back".into(),
+                );
+            }
+            RollbackIntent::Foreign(detail) => {
+                return rollback_refused(layout, target, previous, reason, detail);
+            }
+        }
+    }
+    // Намерение уже сохранено на диске; блокировку отпускаем до переключения и
+    // перезапуска, чтобы шумный воркер не ждал её дольше короткой проверки.
+    drop(lock);
+
+    match fsx::replace_symlink_synced(previous, &layout.worker_current()) {
+        Ok(()) => {}
+        Err(fsx::LinkSwitchError::BeforeRename(error)) => {
+            let mut detail = format!("could not point current to {}: {error}", previous.display());
+            if owned_marker
+                && let Err(cleanup) = worker_floor::remove_owned_intent(&data_dir, operation)
+            {
+                detail.push_str(&format!("; the rollback marker remains: {cleanup}"));
+            }
+            return rollback_refused(layout, target, previous, reason, detail);
+        }
+        Err(fsx::LinkSwitchError::AfterRenameSync(error)) => {
+            let mut steps = vec![
+                format!("update to {target} failed: {reason}"),
+                format!(
+                    "the current link was renamed back to {}, but the parent directory sync failed: {error}",
+                    previous.display()
+                ),
+                format!(
+                    "{}; the previous worker was NOT started, and the running worker process is uncertain (it may still be the target process until the service is inspected)",
+                    link_observation(layout)
+                ),
+            ];
+            if owned_marker {
+                steps.push(
+                    "the rollback marker remains in the worker data directory; do not delete it or start an older release manually"
+                        .into(),
+                );
+            }
+            steps.push(
+                "fix filesystem durability, then recover forward by installing a compatible floor-aware release (1.76.0 or newer); reboot may revert current to the target release, so do not rely on the link until it is durably confirmed"
+                    .into(),
+            );
+            steps.push(
+                "inspect `systemctl --user status canterlot-worker` and `journalctl --user -u canterlot-worker` before any further switch"
+                    .into(),
+            );
+            return OpResult::NeedsOwner { steps };
+        }
+    }
+
+    if let Err(error) = restart(runner).await {
+        let mut steps = vec![
+            format!("update to {target} failed: {reason}"),
+            format!(
+                "the current link now points to {}, but the restart command failed: {error}",
+                previous.display()
+            ),
+            format!(
+                "{}; the previous worker process is uncertain (it may or may not be running), so rollback is NOT confirmed",
+                link_observation(layout)
+            ),
+        ];
+        if owned_marker {
+            steps.push(
+                "the rollback marker remains in the worker data directory until the previous worker is safely verified; keep it and recover forward if unsure"
+                    .into(),
+            );
+        }
+        steps.push(
+            "inspect `systemctl --user status canterlot-worker`, `journalctl --user -u canterlot-worker`, and `canterlot-worker status --json --config ~/.config/canterlot/worker.toml`"
+                .into(),
+        );
+        steps.push(
+            "if the previous worker cannot be safely verified, recover forward by installing a compatible floor-aware release (1.76.0 or newer); do not manually start an older release or delete the marker blindly"
+                .into(),
+        );
+        return OpResult::NeedsOwner { steps };
+    }
+
+    let previous_name = previous
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let expected = if Version::parse(previous_name).is_ok() {
+        ExpectedReader::Exact(previous_name)
+    } else {
+        ExpectedReader::OtherThan(target.as_str())
+    };
+    if let Err(reader_error) = wait_reader_identity(runner, layout, host, expected).await {
+        let mut steps = vec![
+            format!("update to {target} failed: {reason}"),
+            format!(
+                "the current link points to {}, but the expected previous worker is not proven running: {reader_error}",
+                previous.display()
+            ),
+            format!(
+                "{}; the worker process is uncertain — do not claim rollback or start another incompatible release",
+                link_observation(layout)
+            ),
+        ];
+        if owned_marker {
+            steps.push(
+                "the rollback marker remains in the worker data directory because the safe reader was not verified; keep it and recover forward"
+                    .into(),
+            );
+        }
+        steps.push(
+            "check `canterlot-worker status --json --config ~/.config/canterlot/worker.toml` and journalctl; recover forward with a compatible floor-aware release (1.76.0 or newer)"
+                .into(),
+        );
+        return OpResult::NeedsOwner { steps };
+    }
+    if owned_marker && let Err(detail) = worker_floor::remove_owned_intent(&data_dir, operation) {
+        return OpResult::NeedsOwner {
+            steps: vec![
+                format!("update to {target} failed: {reason}"),
+                format!(
+                    "the previous worker on {} is connected with the expected version, but the owned rollback marker could not be removed: {detail}",
+                    previous.display()
+                ),
+                "the worker's first-use API stays blocked while that marker remains; inspect the marker and recover forward only after confirming it belongs to this update"
+                    .into(),
+            ],
+        };
+    }
+    match wait_executions_attached(runner, layout, host, expected, alive).await {
+        Ok(()) => OpResult::RolledBack {
+            reason: reason.to_owned(),
+        },
+        Err(exec_error) => OpResult::NeedsOwner {
+            steps: vec![
+                format!("update to {target} failed: {reason}"),
+                format!(
+                    "the previous worker on {} is running with the expected version, but the preserved execution set was NOT verified: {exec_error}",
+                    previous.display()
+                ),
+                format!("{}; rollback is not considered complete", link_observation(layout)),
+                "inspect supervisors and worker status; do not report success until the preserved executions are verified, and recover forward with a compatible floor-aware release if needed"
+                    .into(),
+            ],
+        },
+    }
+}
+
+fn finish_success_marker(
+    layout: &Layout,
+    target: &Version,
+    operation: &str,
+    pre_floor_intent: Option<&PreFloorSwitch>,
+) -> Option<OpResult> {
+    if let Some(guard) = pre_floor_intent {
+        if let Err(detail) = worker_floor::remove_owned_intent(&guard.data_dir, operation) {
+            return Some(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "updated to {target} and verified the worker, but the owned rollback marker could not be removed: {detail}"
+                    ),
+                    format!(
+                        "{}; do not report success while the first-use API may be blocked",
+                        link_observation(layout)
+                    ),
+                    "inspect the marker and remove only the marker owned by this operation, or recover forward with a compatible floor-aware release"
+                        .into(),
+                ],
+            });
+        }
+        return None;
+    }
+    let data_dir = match configured_data_dir_gate(layout) {
+        Ok(path) => path,
+        Err(error) => {
+            return Some(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "updated to {target} and verified the worker, but the worker data_dir cannot be checked: {error}"
+                    ),
+                    format!(
+                        "{}; check for a leftover rollback marker before relying on new first-use operations",
+                        link_observation(layout)
+                    ),
+                ],
+            });
+        }
+    };
+    let lock = match worker_floor::lock_data_dir(&data_dir) {
+        Ok(lock) => lock,
+        Err(detail) => {
+            return Some(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "updated to {target} and verified the worker, but the worker data directory cannot be locked for marker verification: {detail}"
+                    ),
+                    format!(
+                        "{}; check for a leftover rollback marker before relying on new first-use operations",
+                        link_observation(layout)
+                    ),
+                ],
+            });
+        }
+    };
+    if let Err(detail) =
+        worker_floor::settle_marker_under_lock(&data_dir, &layout.worker_ops_dir(), None)
+    {
+        return Some(OpResult::NeedsOwner {
+            steps: vec![
+                format!(
+                    "updated to {target} and verified the worker, but an unresolved or unrecognized rollback marker remains: {detail}"
+                ),
+                format!(
+                    "{}; do not report success while the first-use API may be blocked",
+                    link_observation(layout)
+                ),
+                "inspect the marker and the operation record; clear only a marker whose operation is proven settled, or recover forward with a compatible floor-aware release"
+                    .into(),
+            ],
+        });
+    }
+    drop(lock);
+    None
+}
+
+async fn recover_same_version(
+    layout: &Layout,
+    runner: &dyn Runner,
+    host: &WorkerHost,
+    target: &Version,
+) -> Result<OpResult, CtlError> {
+    let data_dir = match configured_data_dir_gate(layout) {
+        Ok(path) => path,
+        Err(error) => {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!("current already points to {target}, but the worker data_dir cannot be checked: {error}"),
+                    format!("{}; link equality alone is not recovery", link_observation(layout)),
+                    "check the worker process and data directory, then recover forward with a verified compatible release".into(),
+                ],
+            });
+        }
+    };
+    let lock = match worker_floor::lock_data_dir(&data_dir) {
+        Ok(lock) => lock,
+        Err(detail) => {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "current already points to {target}, but the worker data directory cannot be locked: {detail}"
+                    ),
+                    format!(
+                        "{}; link equality alone is not recovery",
+                        link_observation(layout)
+                    ),
+                ],
+            });
+        }
+    };
+    let floor = worker_floor::inspect_reader_floor(&data_dir);
+    match &floor {
+        ReaderFloorState::Ambiguous(detail) => {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "current already points to {target}, but the worker data store metadata is ambiguous: {detail}"
+                    ),
+                    format!(
+                        "{}; do not treat link equality as recovery",
+                        link_observation(layout)
+                    ),
+                ],
+            });
+        }
+        ReaderFloorState::Present if !worker_floor::floor_aware(target.as_str()) => {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!("current already points to {target}, but the worker data store has a reader floor that this pre-floor release cannot read"),
+                    "install a compatible floor-aware release (1.76.0 or newer) forward instead of starting the pre-floor worker".into(),
+                ],
+            });
+        }
+        ReaderFloorState::Present | ReaderFloorState::Absent => {}
+    }
+    let intent = worker_floor::inspect_rollback_intent(&data_dir);
+    match &intent {
+        RollbackIntent::Foreign(detail) => {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!("current already points to {target}, but an unrecognized rollback marker remains: {detail}"),
+                    "inspect the marker; it was not cleared blindly and new first-use operations may stay blocked".into(),
+                ],
+            });
+        }
+        RollbackIntent::Known { operation: None } => {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "current already points to {target}, but an ownerless rollback marker remains"
+                    ),
+                    "inspect the marker; it was not cleared without settled operation evidence"
+                        .into(),
+                ],
+            });
+        }
+        RollbackIntent::Absent | RollbackIntent::Known { .. } => {}
+    }
+    drop(lock);
+    if let Err(reason) = wait_same_version_healthy(runner, layout, host, target).await {
+        return Ok(OpResult::NeedsOwner {
+            steps: vec![
+                format!("current already points to {target}, but the running worker is not verified: {reason}"),
+                format!("{}; link equality alone is not recovery", link_observation(layout)),
+                "check `canterlot-worker status --json --config ~/.config/canterlot/worker.toml` and journalctl, then recover forward with a verified compatible release".into(),
+            ],
+        });
+    }
+    if let Err(error) = fsx::sync_link_parent(&layout.worker_current()) {
+        return Ok(OpResult::NeedsOwner {
+            steps: vec![
+                format!("the worker on {target} is verified, but the durability of the current link could not be confirmed: {error}"),
+                format!("{}; any rollback marker was preserved", link_observation(layout)),
+                "fix filesystem durability, then retry the same compatible version or recover forward; do not clear the marker after an unconfirmed link sync".into(),
+            ],
+        });
+    }
+    let lock = match worker_floor::lock_data_dir(&data_dir) {
+        Ok(lock) => lock,
+        Err(detail) => {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!("the worker on {target} is verified, but the marker cannot be rechecked under the data directory lock: {detail}"),
+                    "any rollback marker was preserved; recover forward after locking the worker data directory".into(),
+                ],
+            });
+        }
+    };
+    if let Err(detail) =
+        worker_floor::settle_marker_under_lock(&data_dir, &layout.worker_ops_dir(), Some(&intent))
+    {
+        return Ok(OpResult::NeedsOwner {
+            steps: vec![
+                format!("the worker on {target} is verified, but the rollback marker state changed or is unproven: {detail}"),
+                format!("{}; the marker was preserved", link_observation(layout)),
+                "inspect the marker and the matching operation record; recover forward and do not delete an unrelated or in-flight marker".into(),
+            ],
+        });
+    }
+    drop(lock);
+    Ok(OpResult::Done)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,7 +1003,8 @@ async fn transaction(
                 });
             }
             if want == have {
-                return Ok(OpResult::Done);
+                ops::advance(ops_dir, rec, "recover")?;
+                return recover_same_version(layout, runner, host, target).await;
             }
         }
     }
@@ -395,6 +1024,11 @@ async fn transaction(
     };
     let in_use = releases_in_use(layout, &before)?;
     let alive: Vec<String> = before.executions.iter().map(|e| e.id.clone()).collect();
+    let pre_floor_target = !worker_floor::floor_aware(target.as_str());
+    if pre_floor_target {
+        let data_dir = configured_data_dir_gate(layout)?;
+        worker_floor::check_absent_under_lock(&data_dir).map_err(CtlError::Other)?;
+    }
 
     ops::advance(ops_dir, rec, "stage")?;
     let assets = release::asset_names(target);
@@ -405,44 +1039,177 @@ async fn transaction(
     }
     installed?;
 
-    ops::advance(ops_dir, rec, "switch")?;
     let previous_rel = std::fs::read_link(&current_link).ok();
-    if let Some(prev) = &previous_rel {
-        fsx::replace_symlink(prev, &layout.worker_previous())?;
+    let pre_floor_intent = if pre_floor_target {
+        Some(prepare_pre_floor_switch(layout, &rec.id.0)?)
+    } else {
+        None
+    };
+    if let Err(error) = ops::advance(ops_dir, rec, "switch") {
+        return cleanup_prechange_intent(
+            pre_floor_intent.as_ref(),
+            &rec.id.0,
+            layout,
+            target,
+            error,
+        );
     }
-    fsx::replace_symlink(&Path::new("releases").join(target.as_str()), &current_link)?;
-    restart(runner).await?;
+    if let Some(prev) = &previous_rel
+        && let Err(error) = fsx::replace_symlink(prev, &layout.worker_previous())
+    {
+        return cleanup_prechange_intent(
+            pre_floor_intent.as_ref(),
+            &rec.id.0,
+            layout,
+            target,
+            error,
+        );
+    }
+    match fsx::replace_symlink_synced(&Path::new("releases").join(target.as_str()), &current_link) {
+        Ok(()) => {}
+        Err(fsx::LinkSwitchError::BeforeRename(error)) => {
+            return cleanup_prechange_intent(
+                pre_floor_intent.as_ref(),
+                &rec.id.0,
+                layout,
+                target,
+                error,
+            );
+        }
+        Err(fsx::LinkSwitchError::AfterRenameSync(error)) => {
+            let mut steps = vec![
+                format!("update to {target} failed before restarting the new worker: {error}"),
+                format!(
+                    "{}; the current-link parent directory was not synced, so after a crash or reboot it may point back to the previous release",
+                    link_observation(layout)
+                ),
+                "the worker was NOT restarted; the running process is uncertain and may still be the previous release until inspected"
+                    .into(),
+            ];
+            if pre_floor_intent.is_some() {
+                steps.push(
+                    "the rollback marker remains in the worker data directory; do not start an older release or delete it manually"
+                        .into(),
+                );
+            }
+            steps.push(
+                "fix filesystem durability and recover forward by installing a compatible floor-aware release (1.76.0 or newer); do not rely on link equality or start a worker on an unconfirmed link"
+                    .into(),
+            );
+            return Ok(OpResult::NeedsOwner { steps });
+        }
+    }
 
-    ops::advance(ops_dir, rec, "verify")?;
-    let failure = wait_reattached(runner, layout, host, Some(target.as_str()), &alive)
+    if let Err(error) = restart(runner).await {
+        let mut steps = vec![
+            format!("update to {target} switched current, but restart failed: {error}"),
+            format!(
+                "{}; the current link is not proof that the new worker process started",
+                link_observation(layout)
+            ),
+        ];
+        if pre_floor_intent.is_some() {
+            steps.push(
+                "the rollback marker remains in the worker data directory and blocks a floor-aware worker from writing until the switch is resolved"
+                    .into(),
+            );
+        }
+        steps.push(
+            "inspect `systemctl --user status canterlot-worker` and journalctl; recover forward with a compatible floor-aware release instead of starting an incompatible release"
+                .into(),
+        );
+        return Ok(OpResult::NeedsOwner { steps });
+    }
+
+    if let Err(error) = ops::advance(ops_dir, rec, "verify") {
+        return Ok(OpResult::NeedsOwner {
+            steps: vec![
+                format!(
+                    "update to {target} switched current and restarted, but the operation record could not be advanced: {error}"
+                ),
+                format!(
+                    "{}; the worker process is uncertain, recover forward and check the worker before relying on it",
+                    link_observation(layout)
+                ),
+            ],
+        });
+    }
+    let failure = verify_target_worker(runner, layout, host, target, &alive)
         .await
         .err();
     let Some(reason) = failure else {
+        if let Some(result) =
+            finish_success_marker(layout, target, &rec.id.0, pre_floor_intent.as_ref())
+        {
+            return Ok(result);
+        }
         let mut keep = in_use;
         keep.insert(target.to_string());
         keep.extend(previous_name);
-        retain(layout, &keep)?;
+        if let Err(error) = retain(layout, &keep) {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "updated to {target} and verified the worker, but release cleanup failed: {error}"
+                    ),
+                    format!(
+                        "current points to {target}; check the worker and clean old releases separately"
+                    ),
+                ],
+            });
+        }
         return Ok(OpResult::Done);
     };
 
-    ops::advance(ops_dir, rec, "rollback")?;
-    let Some(prev) = previous_rel else {
+    if let Err(error) = ops::advance(ops_dir, rec, "rollback") {
         return Ok(OpResult::NeedsOwner {
-            steps: vec![format!(
-                "the new worker did not come up ({reason}) and there is no previous release to return to"
-            )],
-        });
-    };
-    fsx::replace_symlink(&prev, &current_link)?;
-    restart(runner).await?;
-    match wait_reattached(runner, layout, host, None, &alive).await {
-        Ok(()) => Ok(OpResult::RolledBack { reason }),
-        Err(again) => Ok(OpResult::NeedsOwner {
             steps: vec![
                 format!("update to {target} failed: {reason}"),
-                format!("after returning to {}: {again}", PathBuf::from(&prev).display()),
-                "check `journalctl --user -u canterlot-worker` and `canterlot-worker status --json --config ~/.config/canterlot/worker.toml`".into(),
+                format!("could not record the rollback phase: {error}"),
+                format!(
+                    "{}; the worker process is uncertain, recover forward instead of starting an incompatible previous release",
+                    link_observation(layout)
+                ),
             ],
-        }),
+        });
     }
+    let Some(prev) = previous_rel else {
+        if let Some(guard) = pre_floor_intent.as_ref()
+            && let Err(detail) = worker_floor::remove_owned_intent(&guard.data_dir, &rec.id.0)
+        {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "the new worker did not come up ({reason}) and there is no previous release to return to"
+                    ),
+                    format!(
+                        "the owned rollback marker could not be removed: {detail}; {}",
+                        link_observation(layout)
+                    ),
+                ],
+            });
+        }
+        return Ok(OpResult::NeedsOwner {
+            steps: vec![
+                format!(
+                    "the new worker did not come up ({reason}) and there is no previous release to return to"
+                ),
+                format!("{}; no worker was restarted", link_observation(layout)),
+                "recover forward with a compatible floor-aware release after inspecting the worker"
+                    .into(),
+            ],
+        });
+    };
+    Ok(rollback_failed_update(
+        layout,
+        runner,
+        host,
+        target,
+        &prev,
+        &reason,
+        &alive,
+        &rec.id.0,
+        pre_floor_intent.as_ref(),
+    )
+    .await)
 }

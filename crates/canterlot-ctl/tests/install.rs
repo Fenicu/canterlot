@@ -154,6 +154,8 @@ struct Fixture {
     runner: FakeRunner,
     probe_ready: Arc<AtomicBool>,
     identity: Arc<Mutex<String>>,
+    status_version: Arc<Mutex<Option<String>>>,
+    probe_version: Arc<Mutex<String>>,
 }
 
 fn args() -> InstallArgs {
@@ -212,14 +214,37 @@ fn fixture_at(version: &str) -> Fixture {
     let runner = FakeRunner::new();
     let probe_ready = Arc::new(AtomicBool::new(true));
     let identity = Arc::new(Mutex::new(identity_line(IDS[1])));
+    let status_version = Arc::new(Mutex::new(None));
+    let probe_version = Arc::new(Mutex::new(version.to_owned()));
     let manifest = layout.manifest_dir().join("installation.toml");
     let home_text = home.display().to_string();
     let hub_version = version.to_owned();
+    let current_link = layout.worker_current();
     {
         let probe_ready = probe_ready.clone();
         let identity = identity.clone();
+        let status_version = status_version.clone();
+        let probe_version = probe_version.clone();
+        let current_link = current_link.clone();
         runner.respond(move |cmd| {
             let input = stdin(cmd);
+            if cmd.args.first().map(String::as_str) == Some("status") {
+                let reported = status_version.lock().unwrap().clone().unwrap_or_else(|| {
+                    std::fs::read_link(&current_link)
+                        .ok()
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| hub_version.clone())
+                });
+                return Some(Output::ok(
+                    json!({
+                        "version": reported,
+                        "connected": true,
+                        "hub_version": hub_version.clone(),
+                        "executions": [],
+                    })
+                    .to_string(),
+                ));
+            }
             match cmd.program.as_str() {
                 "getent" => Some(Output::ok(format!(
                     "worker:x:1000:1000::{home_text}:/bin/bash\n"
@@ -247,15 +272,16 @@ fn fixture_at(version: &str) -> Fixture {
                     Some(Output::ok(""))
                 }
                 "docker" if has(cmd, &["probe"]) => {
+                    let probed_version = probe_version.lock().unwrap().clone();
                     if probe_ready.load(Ordering::SeqCst) {
                         Some(Output::ok(format!(
-                            "{{\"ready\":true,\"version\":\"{hub_version}\",\"status\":{{}}}}\n"
+                            "{{\"ready\":true,\"version\":\"{probed_version}\",\"status\":{{}}}}\n"
                         )))
                     } else {
                         Some(Output {
                             status: 1,
                             stdout: format!(
-                                "{{\"ready\":false,\"version\":\"{hub_version}\",\"status\":{{}}}}\n"
+                                "{{\"ready\":false,\"version\":\"{probed_version}\",\"status\":{{}}}}\n"
                             )
                             .into_bytes(),
                             stderr: Vec::new(),
@@ -286,6 +312,8 @@ fn fixture_at(version: &str) -> Fixture {
         runner,
         probe_ready,
         identity,
+        status_version,
+        probe_version,
     }
 }
 
@@ -711,8 +739,10 @@ fn kept_identity(fx: &Fixture, id: &str) {
     std::fs::write(
         config.join("worker.toml"),
         format!(
-            "machine_id = \"{id}\"\nhub_url = \"https://localhost:7443\"\ninstallation_id = \"{}\"\nrestore_generation = \"{}\"\n",
-            IDS[1], IDS[2]
+            "machine_id = \"{id}\"\nhub_url = \"https://localhost:7443\"\ninstallation_id = \"{}\"\nrestore_generation = \"{}\"\ndata_dir = \"{}\"\n",
+            IDS[1],
+            IDS[2],
+            fx.layout.worker_data_dir().display()
         ),
     )
     .unwrap();
@@ -792,6 +822,74 @@ fn release_dir_with_bad_hub(dir: &Path, version: &str) {
         b"not a gzip",
     )
     .unwrap();
+}
+
+fn release_dir_with_bad_worker(dir: &Path, version: &str) {
+    release_dir(dir, version);
+    let mut sums = String::new();
+    for (name, body) in release_files(version) {
+        let body = if name.starts_with("canterlot-worker-") {
+            b"not a gzip".to_vec()
+        } else {
+            body
+        };
+        let _ = writeln!(sums, "{}  {name}", hex(&Sha256::digest(&body)));
+        if name.starts_with("canterlot-worker-") {
+            std::fs::write(dir.join(&name), b"not a gzip").unwrap();
+        }
+    }
+    std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+}
+
+fn attach_ownership_ledger(fx: &Fixture, data_dir_required: bool) -> Arc<Mutex<Vec<PathBuf>>> {
+    let owned = Arc::new(Mutex::new(Vec::new()));
+    let ledger = owned.clone();
+    let data_dir = fx.layout.worker_data_dir();
+    let unit = fx.layout.worker_unit();
+    fx.runner.respond(move |cmd| {
+        if cmd.program == "chown" {
+            if cmd.args.iter().any(|a| a == "-R" || a == "-hR") {
+                return Some(Output::failed(
+                    1,
+                    "recursive chown refused by ownership ledger",
+                ));
+            }
+            if let Some(pos) = cmd.args.iter().position(|a| a == "--")
+                && cmd
+                    .args
+                    .get(1)
+                    .is_some_and(|owner| owner.starts_with("worker"))
+            {
+                let mut list = ledger.lock().unwrap();
+                for path in &cmd.args[pos + 1..] {
+                    list.push(PathBuf::from(path));
+                }
+            }
+            return Some(Output::ok(""));
+        }
+        if cmd.program == "systemctl"
+            && cmd.as_user.as_deref() == Some("worker")
+            && cmd.args.iter().any(|a| a == "enable" || a == "restart")
+        {
+            let owned = ledger.lock().unwrap();
+            let unit_owned = owned.iter().any(|path| path == &unit);
+            let data_owned = !data_dir_required || owned.iter().any(|path| path == &data_dir);
+            if !unit_owned || !data_owned {
+                return Some(Output::failed(1, "worker cannot access its store or unit"));
+            }
+            return Some(Output::ok(""));
+        }
+        None
+    });
+    owned
+}
+
+fn active_worker_state(fx: &Fixture, unit_contents: &str) {
+    kept_identity(fx, MACHINE);
+    let unit = fx.layout.worker_unit();
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, unit_contents).unwrap();
+    answer_machine_credentials(fx, Arc::new(AtomicBool::new(true)));
 }
 
 fn relative_created(fx: &Fixture) -> Vec<PathBuf> {
@@ -1094,5 +1192,788 @@ async fn secrets_have_expected_modes() {
     let db_url = std::fs::read_to_string(l.hub_etc().join("db.url")).unwrap();
     assert!(db_url.starts_with("postgres://canterlot:"));
     assert!(db_url.contains("@postgres:5432/canterlot"));
+    server.abort();
+}
+
+fn private_worker_data_dir(home: &Path) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let layout = Layout::new(PathBuf::from("/"), Some(home.to_path_buf()));
+    let dir = layout.worker_data_dir();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    dir
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+const INSTALL_WITNESS: &str = ".bound-reader-floor.toml";
+const INSTALL_ROLLBACK: &str = ".bound-reader-rollback.toml";
+
+#[tokio::test]
+async fn install_refuses_pre_floor_host_switch_on_retained_floor() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    write_private_file(
+        &data_dir.join("hub.toml"),
+        format!(
+            "restore_generation = {{ version = 2, uuid = \"{}\" }}\n",
+            IDS[2]
+        )
+        .as_bytes(),
+    );
+    write_private_file(&data_dir.join(INSTALL_WITNESS), b"version = 2\n");
+    let config_before =
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap();
+    let token_before = std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap();
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("worker_reader_floor_requires_floor_aware_target"),
+        "{err}"
+    );
+    assert!(!fx.layout.worker_current().exists());
+    assert!(!fx.layout.worker_unit().exists());
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap(),
+        config_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap(),
+        token_before
+    );
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    let calls = fx.runner.calls();
+    assert!(!calls.iter().any(|c| {
+        c.as_user.as_deref() == Some("worker")
+            && c.program == "systemctl"
+            && c.args.iter().any(|a| a == "enable" || a == "restart")
+    }));
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_retained_plain_worker_leg_succeeds() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    write_private_file(
+        &data_dir.join("hub.toml"),
+        format!("restore_generation = \"{}\"\n", IDS[2]).as_bytes(),
+    );
+    install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(VERSION)
+    );
+    assert!(fx.layout.worker_unit().is_file());
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("hub.toml")).unwrap(),
+        format!("restore_generation = \"{}\"\n", IDS[2])
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_post_rename_sync_failure_keeps_marker_without_enabling_worker() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    canterlot_ctl::fsx::fail_next_symlink_parent_sync();
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("install_current_link_sync_failed"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(VERSION)
+    );
+    assert!(!fx.layout.worker_unit().exists());
+    assert!(!fx.runner.calls().iter().any(|c| {
+        c.as_user.as_deref() == Some("worker")
+            && c.program == "systemctl"
+            && c.args.iter().any(|a| a == "enable" || a == "restart")
+    }));
+    let unfinished = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(unfinished.kind, OpKind::Install);
+    assert_eq!(unfinished.result, None);
+    let marker = fx.layout.worker_data_dir().join(INSTALL_ROLLBACK);
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        format!("version = 1\noperation = \"{}\"\n", unfinished.id)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_refuses_retained_data_dir_outside_worker_home_as_root() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_data = outside.path().join("custom-worker-data");
+    let config = fx.home.join(".config/canterlot");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("worker.toml"),
+        format!(
+            "machine_id = \"{MACHINE}\"\nhub_url = \"https://localhost:7443\"\ninstallation_id = \"{}\"\nrestore_generation = \"{}\"\ndata_dir = {:?}\n",
+            IDS[1],
+            IDS[2],
+            outside_data.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::write(config.join("token"), "kept-token").unwrap();
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("outside the worker home")
+            || err
+                .to_string()
+                .contains("unsafe path components under the worker home"),
+        "{err}"
+    );
+    assert!(!outside_data.exists());
+    assert!(!fx.layout.worker_current().exists());
+    assert!(!fx.layout.worker_unit().exists());
+    assert_eq!(
+        std::fs::read_to_string(config.join("token")).unwrap(),
+        "kept-token"
+    );
+    server.abort();
+}
+
+fn install_marker_bytes(operation: &str) -> Vec<u8> {
+    format!("version = 1\noperation = \"{operation}\"\n").into_bytes()
+}
+
+#[tokio::test]
+async fn install_floor_aware_forward_preserves_unproven_marker_and_refuses_success() {
+    let floor = "1.76.0";
+    let fx = fixture_at(floor);
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    let marker = install_marker_bytes("00000000-0000-7000-8000-000000000098");
+    write_private_file(&data_dir.join(INSTALL_ROLLBACK), &marker);
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), floor);
+    let mut args = args();
+    args.from_dir = Some(release.path().to_path_buf());
+    let err = install(args, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("install_marker_unresolved"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(INSTALL_ROLLBACK)).unwrap(),
+        marker
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap(),
+        "kept-token"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(floor)
+    );
+    let unfinished = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(unfinished.result, None);
+}
+
+#[tokio::test]
+async fn install_floor_aware_forward_clears_settled_stale_marker() {
+    let floor = "1.76.0";
+    let fx = fixture_at(floor);
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    let wl = Layout::new(fx.layout.root.clone(), Some(fx.home.clone()));
+    let mut stale = OpRecord::new(OpKind::Update, Some(Version::parse(floor).unwrap()));
+    let stale_id = stale.id.0.clone();
+    ops::begin(&wl.worker_ops_dir(), stale.clone()).unwrap();
+    ops::finish(
+        &wl.worker_ops_dir(),
+        &mut stale,
+        OpResult::FailedBeforeChange {
+            reason: "old settled update".into(),
+        },
+    )
+    .unwrap();
+    write_private_file(
+        &data_dir.join(INSTALL_ROLLBACK),
+        &install_marker_bytes(&stale_id),
+    );
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), floor);
+    let mut args = args();
+    args.from_dir = Some(release.path().to_path_buf());
+    install(args, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap();
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(floor)
+    );
+    let done = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(done.result, Some(OpResult::Done));
+}
+
+#[tokio::test]
+async fn install_post_rename_sync_failure_retry_restores_created_store_ownership() {
+    let release = tempfile::tempdir().unwrap();
+    release_dir(release.path(), VERSION);
+    let fx = fixture();
+    let owned = attach_ownership_ledger(&fx, true);
+    canterlot_ctl::fsx::fail_next_symlink_parent_sync();
+    let mut first = args();
+    first.from_dir = Some(release.path().to_path_buf());
+    let err = install(first, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("install_current_link_sync_failed"),
+        "{err}"
+    );
+    let unfinished = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(unfinished.result, None);
+    let data_dir = fx.layout.worker_data_dir();
+    assert!(data_dir.is_dir());
+    assert!(
+        !owned.lock().unwrap().iter().any(|path| path == &data_dir),
+        "ownership restored before the injected failure point"
+    );
+    assert!(!fx.runner.calls().iter().any(|c| {
+        c.program == "systemctl"
+            && c.as_user.as_deref() == Some("worker")
+            && c.args.iter().any(|a| a == "enable" || a == "restart")
+    }));
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join(INSTALL_ROLLBACK)).unwrap(),
+        format!("version = 1\noperation = \"{}\"\n", unfinished.id)
+    );
+
+    let mut retry = args();
+    retry.from_dir = Some(release.path().to_path_buf());
+    install(retry, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap();
+    let done = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(done.id, unfinished.id);
+    assert_eq!(done.result, Some(OpResult::Done));
+    let owned = owned.lock().unwrap().clone();
+    assert!(owned.iter().any(|path| path == &data_dir), "{owned:#?}");
+    assert!(
+        owned
+            .iter()
+            .any(|path| path == &fx.home.join(".local/state")),
+        "{owned:#?}"
+    );
+    assert!(
+        owned.iter().any(|path| path == &fx.layout.worker_unit()),
+        "{owned:#?}"
+    );
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    assert!(
+        fx.layout
+            .worker_current()
+            .join("bin/canterlot-worker")
+            .is_file()
+    );
+}
+
+#[tokio::test]
+async fn install_extract_failure_before_chown_retry_restores_created_store_ownership() {
+    let bad = tempfile::tempdir().unwrap();
+    release_dir_with_bad_worker(bad.path(), VERSION);
+    let good = tempfile::tempdir().unwrap();
+    release_dir(good.path(), VERSION);
+    let fx = fixture();
+    let owned = attach_ownership_ledger(&fx, true);
+    let mut first = args();
+    first.from_dir = Some(bad.path().to_path_buf());
+    let err = install(first, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(
+        !text.contains("install_current_link_sync_failed"),
+        "expected extraction failure, got {text}"
+    );
+    assert!(!fx.layout.worker_current().exists());
+    let unfinished = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    let data_dir = fx.layout.worker_data_dir();
+    assert!(data_dir.is_dir());
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join(INSTALL_ROLLBACK)).unwrap(),
+        format!("version = 1\noperation = \"{}\"\n", unfinished.id)
+    );
+    assert!(
+        !owned.lock().unwrap().iter().any(|path| path == &data_dir),
+        "ownership restored before the injected extraction failure"
+    );
+    assert!(!fx.runner.calls().iter().any(|c| {
+        c.program == "systemctl"
+            && c.as_user.as_deref() == Some("worker")
+            && c.args.iter().any(|a| a == "enable" || a == "restart")
+    }));
+
+    let mut retry = args();
+    retry.from_dir = Some(good.path().to_path_buf());
+    install(retry, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap();
+    let done = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(done.id, unfinished.id);
+    assert_eq!(done.result, Some(OpResult::Done));
+    let owned = owned.lock().unwrap().clone();
+    assert!(owned.iter().any(|path| path == &data_dir), "{owned:#?}");
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+}
+
+#[tokio::test]
+async fn install_retained_plain_worker_chown_is_exact_not_recursive() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    write_private_file(
+        &data_dir.join("hub.toml"),
+        format!("restore_generation = \"{}\"\n", IDS[2]).as_bytes(),
+    );
+    install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap();
+    let hub_file = data_dir.join("hub.toml");
+    for call in fx.runner.calls() {
+        if call.program == "chown" {
+            assert!(
+                !call.args.iter().any(|a| a == "-R" || a == "-hR"),
+                "recursive chown: {call:?}"
+            );
+            assert!(
+                !call.args.iter().any(|arg| Path::new(arg) == hub_file),
+                "retained data was chowned: {call:?}"
+            );
+            assert!(
+                !call.args.iter().any(|arg| Path::new(arg) == data_dir),
+                "retained data directory was chowned: {call:?}"
+            );
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_rejects_live_worker_version_mismatch_and_preserves_marker() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    active_worker_state(&fx, &render::render_worker_unit());
+    *fx.status_version.lock().unwrap() = Some("1.75.1".into());
+    let unit_before = std::fs::read(fx.layout.worker_unit()).unwrap();
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not_ready"), "{err}");
+    let calls = fx.runner.calls();
+    assert!(calls.iter().any(|c| stdin(c).contains("availability")));
+    let status_call = calls
+        .iter()
+        .find(|c| c.args.first().map(String::as_str) == Some("status"))
+        .expect("local worker status was queried");
+    assert_eq!(status_call.as_user.as_deref(), Some("worker"));
+    assert!(
+        calls.iter().any(|c| {
+            c.program == "systemctl"
+                && c.as_user.as_deref() == Some("worker")
+                && c.args.iter().any(|a| a == "enable" || a == "restart")
+        }),
+        "{calls:#?}"
+    );
+    let unfinished = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    let marker = fx.layout.worker_data_dir().join(INSTALL_ROLLBACK);
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        format!("version = 1\noperation = \"{}\"\n", unfinished.id)
+    );
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(VERSION)
+    );
+    assert_eq!(
+        std::fs::read(fx.layout.worker_unit()).unwrap(),
+        unit_before,
+        "the unit already existed and is rewritten with the same content"
+    );
+    let done = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(done.result, None, "mismatch must not be reported Done");
+
+    // Matching live version on retry verifies both SQL and local connected
+    // version before removing the marker and reporting Done.
+    *fx.status_version.lock().unwrap() = None;
+    install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap();
+    let done = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(done.id, unfinished.id);
+    assert_eq!(done.result, Some(OpResult::Done));
+    assert!(!marker.exists());
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_refuses_unfinished_worker_operation_before_switching() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    active_worker_state(&fx, "old-unit");
+    let wl = Layout::new(fx.layout.root.clone(), Some(fx.home.clone()));
+    let stalled = OpRecord::new(OpKind::Update, Some(Version::parse("1.75.1").unwrap()));
+    let stalled = ops::begin(&wl.worker_ops_dir(), stalled).unwrap();
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CtlError::Unfinished(_)), "{err:?}");
+    assert!(!fx.layout.worker_current().exists());
+    assert_eq!(
+        std::fs::read(fx.layout.worker_unit()).unwrap(),
+        b"old-unit".to_vec()
+    );
+    assert!(!fx.runner.calls().iter().any(|c| {
+        c.program == "systemctl"
+            && c.as_user.as_deref() == Some("worker")
+            && c.args.iter().any(|a| a == "enable" || a == "restart")
+    }));
+    let still = ops::unfinished(&wl.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(still.id, stalled.id);
+    assert_eq!(still.result, None);
+    assert!(!wl.worker_data_dir().join(INSTALL_ROLLBACK).exists());
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_refuses_pre_floor_retained_floor_early_and_continues_forward() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    write_private_file(
+        &data_dir.join("hub.toml"),
+        format!(
+            "restore_generation = {{ version = 2, uuid = \"{}\" }}\n",
+            IDS[2]
+        )
+        .as_bytes(),
+    );
+    write_private_file(&data_dir.join(INSTALL_WITNESS), b"version = 2\n");
+    let hub_before = std::fs::read(data_dir.join("hub.toml")).unwrap();
+    let witness_before = std::fs::read(data_dir.join(INSTALL_WITNESS)).unwrap();
+    let config_before =
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap();
+    let token_before = std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap();
+
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("worker_reader_floor_requires_floor_aware_target"),
+        "{err}"
+    );
+    let refused = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(refused.target.as_ref().map(Version::as_str), Some(VERSION));
+    assert!(matches!(
+        refused.result,
+        Some(OpResult::FailedBeforeChange { .. })
+    ));
+    assert!(ops::unfinished(&fx.layout.ops_dir()).unwrap().is_none());
+    assert!(!fx.layout.install_toml().exists());
+    assert!(!fx.layout.compose_dir().join("compose.yaml").exists());
+    assert!(!fx.layout.hub_current().exists());
+    let refused_bytes =
+        std::fs::read(fx.layout.ops_dir().join(format!("{}.json", refused.id))).unwrap();
+    let calls = fx.runner.calls();
+    assert!(!calls.iter().any(|c| {
+        has(c, &["hub-init"])
+            || has(c, &["up", "-d"])
+            || (c.program == "systemctl"
+                && c.as_user.as_deref() == Some("worker")
+                && c.args.iter().any(|a| a == "enable" || a == "restart"))
+    }));
+
+    let release = tempfile::tempdir().unwrap();
+    let floor = "1.76.0";
+    release_dir(release.path(), floor);
+    *fx.probe_version.lock().unwrap() = floor.to_owned();
+    let mut forward = args();
+    forward.from_dir = Some(release.path().to_path_buf());
+    install(forward, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap();
+    let done = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_ne!(done.id, refused.id);
+    assert_eq!(done.target.as_ref().map(Version::as_str), Some(floor));
+    assert_eq!(done.result, Some(OpResult::Done));
+    assert_eq!(
+        std::fs::read(fx.layout.ops_dir().join(format!("{}.json", refused.id))).unwrap(),
+        refused_bytes,
+        "the refused system record was moved or rewritten"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(floor)
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join("hub.toml")).unwrap(),
+        hub_before
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(INSTALL_WITNESS)).unwrap(),
+        witness_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap(),
+        config_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap(),
+        token_before
+    );
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_blocks_while_real_worker_operation_guard_is_held() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    active_worker_state(&fx, "old-unit");
+    let wl = Layout::new(fx.layout.root.clone(), Some(fx.home.clone()));
+    let ops_dir = wl.worker_ops_dir();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = ops::lock_operation(&ops_dir).expect("worker operation guard");
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CtlError::Busy(_) | CtlError::Unfinished(_)),
+        "{err:?}"
+    );
+    assert!(!fx.layout.worker_current().exists());
+    assert_eq!(
+        std::fs::read(fx.layout.worker_unit()).unwrap(),
+        b"old-unit".to_vec()
+    );
+    assert!(!fx.runner.calls().iter().any(|c| {
+        c.program == "systemctl"
+            && c.as_user.as_deref() == Some("worker")
+            && c.args.iter().any(|a| a == "enable" || a == "restart")
+    }));
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_late_floor_refusal_records_needs_owner_with_worker_record_location() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    write_private_file(
+        &data_dir.join("hub.toml"),
+        format!("restore_generation = \"{}\"\n", IDS[2]).as_bytes(),
+    );
+    let hub_bytes = format!(
+        "restore_generation = {{ version = 2, uuid = \"{}\" }}\n",
+        IDS[2]
+    )
+    .into_bytes();
+    let witness = b"version = 2\n".to_vec();
+    let path = data_dir.clone();
+    let hub_bytes_hook = hub_bytes.clone();
+    let witness_hook = witness.clone();
+    canterlot_ctl::worker_floor::set_before_data_dir_lock_hook(move || {
+        write_private_file(&path.join("hub.toml"), &hub_bytes_hook);
+        write_private_file(&path.join(INSTALL_WITNESS), &witness_hook);
+    });
+    let config_before =
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap();
+    let token_before = std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap();
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("worker_reader_floor_requires_floor_aware_target"),
+        "{err}"
+    );
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    match &rec.result {
+        Some(OpResult::NeedsOwner { steps }) => {
+            let text = steps.join("\n");
+            assert!(text.contains("worker_reader_floor"), "{text}");
+            assert!(
+                text.contains(&fx.layout.worker_data_dir().display().to_string())
+                    || text.contains("canterlot-ctl/ops"),
+                "worker record location missing: {text}"
+            );
+            assert!(
+                text.contains("canterlot install --version 1.76.0"),
+                "{text}"
+            );
+            assert!(!text.contains("left unchanged"), "{text}");
+        }
+        other => panic!("expected NeedsOwner, got {other:?}"),
+    }
+    assert!(ops::unfinished(&fx.layout.ops_dir()).unwrap().is_none());
+    assert!(!fx.layout.worker_current().exists());
+    assert!(!fx.layout.worker_unit().exists());
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    assert_eq!(std::fs::read(data_dir.join("hub.toml")).unwrap(), hub_bytes);
+    assert_eq!(
+        std::fs::read(data_dir.join(INSTALL_WITNESS)).unwrap(),
+        witness
+    );
+    let refused_id = rec.id.clone();
+    let refused_bytes =
+        std::fs::read(fx.layout.ops_dir().join(format!("{}.json", refused_id))).unwrap();
+
+    let release = tempfile::tempdir().unwrap();
+    let floor = "1.76.0";
+    release_dir(release.path(), floor);
+    *fx.probe_version.lock().unwrap() = floor.to_owned();
+    let mut forward = args();
+    forward.from_dir = Some(release.path().to_path_buf());
+    install(forward, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap();
+    let done = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_ne!(done.id, refused_id);
+    assert_eq!(done.target.as_ref().map(Version::as_str), Some(floor));
+    assert_eq!(done.result, Some(OpResult::Done));
+    assert_eq!(
+        std::fs::read(fx.layout.ops_dir().join(format!("{}.json", refused_id))).unwrap(),
+        refused_bytes,
+        "the refusal record changed during the forward install"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(floor)
+    );
+    assert_eq!(std::fs::read(data_dir.join("hub.toml")).unwrap(), hub_bytes);
+    assert_eq!(
+        std::fs::read(data_dir.join(INSTALL_WITNESS)).unwrap(),
+        witness
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap(),
+        config_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap(),
+        token_before
+    );
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_retry_after_mutating_partial_and_promoted_floor_uses_late_recovery() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    active_worker_state(&fx, "old-unit");
+    let wl = Layout::new(fx.layout.root.clone(), Some(fx.home.clone()));
+    let stalled = OpRecord::new(OpKind::Update, Some(Version::parse("1.75.1").unwrap()));
+    let stalled = ops::begin(&wl.worker_ops_dir(), stalled).unwrap();
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CtlError::Unfinished(_)), "{err:?}");
+    let partial = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(partial.kind, OpKind::Install);
+    assert!(partial.history.iter().any(|(_, phase)| phase == "stack"));
+    assert!(partial.history.iter().any(|(_, phase)| phase == "worker"));
+    assert!(!fx.layout.worker_current().exists());
+    assert_eq!(
+        std::fs::read(fx.layout.worker_unit()).unwrap(),
+        b"old-unit".to_vec()
+    );
+    assert!(!fx.layout.worker_data_dir().join(INSTALL_ROLLBACK).exists());
+
+    let data_dir = private_worker_data_dir(&fx.home);
+    write_private_file(
+        &data_dir.join("hub.toml"),
+        format!(
+            "restore_generation = {{ version = 2, uuid = \"{}\" }}\n",
+            IDS[2]
+        )
+        .as_bytes(),
+    );
+    write_private_file(&data_dir.join(INSTALL_WITNESS), b"version = 2\n");
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("worker_reader_floor_requires_floor_aware_target"),
+        "{err}"
+    );
+    let after = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(after.id, partial.id);
+    match &after.result {
+        Some(OpResult::NeedsOwner { steps }) => {
+            let text = steps.join("\n");
+            assert!(!text.contains("left unchanged"), "{text}");
+            assert!(text.contains("stack"), "{text}");
+            assert!(text.contains("worker"), "{text}");
+            assert!(
+                text.contains("canterlot install --version 1.76.0"),
+                "{text}"
+            );
+        }
+        other => panic!("expected NeedsOwner, got {other:?}"),
+    }
+    assert!(ops::unfinished(&fx.layout.ops_dir()).unwrap().is_none());
+    assert!(!fx.layout.worker_current().exists());
+    assert_eq!(
+        std::fs::read(fx.layout.worker_unit()).unwrap(),
+        b"old-unit".to_vec()
+    );
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    let still = ops::unfinished(&wl.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(still.id, stalled.id);
+    assert_eq!(still.result, None);
     server.abort();
 }

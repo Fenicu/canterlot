@@ -1,6 +1,7 @@
 use std::{
     fmt, fs, io,
     io::Write as _,
+    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -64,7 +65,14 @@ impl fmt::Display for OpResult {
             Self::FailedBeforeChange { reason } => write!(f, "failed before change: {reason}"),
             Self::RolledBack { reason } => write!(f, "rolled back: {reason}"),
             Self::Aborted { reason } => write!(f, "aborted: {reason}"),
-            Self::NeedsOwner { .. } => f.write_str("needs owner"),
+            Self::NeedsOwner { steps } if steps.is_empty() => f.write_str("needs owner"),
+            Self::NeedsOwner { steps } => {
+                write!(f, "needs owner:")?;
+                for (n, step) in steps.iter().enumerate() {
+                    write!(f, "\n  {}. {step}", n + 1)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -236,6 +244,33 @@ pub struct OpDetails {
     /// знал, что можно удалить `--purge`.
     #[serde(default)]
     pub created_paths: Vec<PathBuf>,
+    /// Новые пути в домашнем каталоге воркера, созданные этой операцией установки:
+    /// повтор восстанавливает их владельца до запуска воркера, не трогая прежние данные.
+    #[serde(default)]
+    pub worker_owned_paths: Vec<PathBuf>,
+    /// Отпечаток контекста привязки join (адрес хаба и закреплённый УЦ), без кода и токена.
+    #[serde(default)]
+    pub join_context: Option<String>,
+    /// Режим --replace и признак возобновления по сохранённому тождеству для join.
+    #[serde(default)]
+    pub join_replace: Option<bool>,
+    #[serde(default)]
+    pub join_resume: Option<bool>,
+    /// Каталоги данных, для которых join уже записал собственное намерение:
+    /// повтор после смены конфигурации принимает и снимает только эти маркеры.
+    #[serde(default)]
+    pub join_gate_dirs: Vec<PathBuf>,
+    /// Обмен кода join начат, но завершённое тождество не подтверждено записью:
+    /// повтор не имеет права отправлять код ещё раз без явной новой привязки.
+    #[serde(default)]
+    pub join_exchange_uncertain: bool,
+    /// Неконфиденциальное подтверждённое тождество завершённого обмена join.
+    #[serde(default)]
+    pub join_machine_id: Option<Uuid>,
+    #[serde(default)]
+    pub join_installation_id: Option<Uuid>,
+    #[serde(default)]
+    pub join_hub_endpoint: Option<String>,
     /// Отпечаток сгенерированного `compose.yaml`: доказательство, что файл написал
     /// установщик, а не оператор после него.
     #[serde(default)]
@@ -243,6 +278,11 @@ pub struct OpDetails {
     /// Перенос нативной установки: источник, перенесённая база, маркер восстановления.
     #[serde(default)]
     pub adopt: AdoptDetails,
+    /// Установка отказала поздно из-за барьера читателя воркера уже после
+    /// успешной сверки/инициализации базы: тождество базы известно и годится
+    /// для безопасного продолжения вперёд совместимым релизом.
+    #[serde(default)]
+    pub worker_floor_late_refusal: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -292,6 +332,51 @@ impl Drop for HostLock {
     fn drop(&mut self) {
         let _ = flock(&self._file, FlockOperation::Unlock);
     }
+}
+
+/// Долговечный замок управляемой операции воркера: держится всё время работы
+/// (сеть, скачивание, переключение ссылки и перезапуск) и не зависит от короткой
+/// блокировки `.lock` каталога записей. Файл создаёт владелец-пользователь воркера
+/// (root в worker-части install создаёт его и сразу передаёт пользователю).
+pub const OPERATION_GUARD_FILE: &str = ".operation.lock";
+
+#[derive(Debug)]
+pub struct OperationGuard {
+    _file: fs::File,
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        let _ = flock(&self._file, FlockOperation::Unlock);
+    }
+}
+
+pub(crate) fn lock_guard_file(file: fs::File, dir: &Path) -> Result<OperationGuard, CtlError> {
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(OperationGuard { _file: file }),
+        Err(err) => {
+            let err: io::Error = err.into();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                Err(CtlError::Busy(unfinished(dir)?))
+            } else {
+                Err(err.into())
+            }
+        }
+    }
+}
+
+/// Замок долговечной операции пользователя воркера. Занятость означает, что уже идёт
+/// другая управляемая операция (в том числе из worker-части install хоста).
+pub fn lock_operation(dir: &Path) -> Result<OperationGuard, CtlError> {
+    fs::create_dir_all(dir)?;
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(OPERATION_GUARD_FILE))?;
+    lock_guard_file(file, dir)
 }
 
 /// Одна блокировка на хост. Занятость означает, что уже идёт операция: отдаём её запись.
@@ -397,7 +482,8 @@ pub fn last_identity(dir: &Path) -> Result<Option<DbIdentity>, CtlError> {
                         | OpResult::Aborted { .. }
                         | OpResult::FailedBeforeChange { .. }
                 )
-            )
+            ) || (matches!(rec.result, Some(OpResult::NeedsOwner { .. }))
+                && rec.details.worker_floor_late_refusal)
         })
         .find_map(|rec| rec.db_identity))
 }
