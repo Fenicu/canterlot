@@ -2271,8 +2271,8 @@ async fn allow(
     } else {
         None
     };
-    if let Some((policy, expected_minutes, remote)) = &routed_recheck {
-        if let Err(reason) = super::routing::recheck_exact_target(
+    if let Some((policy, expected_minutes, remote)) = &routed_recheck
+        && let Err(reason) = super::routing::recheck_exact_target(
             conn,
             launch.owner,
             launch.machine,
@@ -2285,9 +2285,8 @@ async fn allow(
             *remote,
         )
         .await
-        {
-            return Err(ToolError::with_message(ToolErrorCode::NoExecutorAvailable, reason).into());
-        }
+    {
+        return Err(ToolError::with_message(ToolErrorCode::NoExecutorAvailable, reason).into());
     }
     // Строка пары одобренного запуска берётся до любых записей и не под очередью.
     let prelocked = prelock_launch_pairs_in_tx(
@@ -2302,8 +2301,8 @@ async fn allow(
     .await?;
     // Чтение квоты для точной цели должно быть после захвата строки пары:
     // иначе ожидание строки пропустит изменившийся расход.
-    if let Some((policy, expected_minutes, remote)) = &routed_recheck {
-        if let Err(reason) = super::routing::recheck_exact_target(
+    if let Some((policy, expected_minutes, remote)) = &routed_recheck
+        && let Err(reason) = super::routing::recheck_exact_target(
             conn,
             launch.owner,
             launch.machine,
@@ -2316,9 +2315,8 @@ async fn allow(
             *remote,
         )
         .await
-        {
-            return Err(ToolError::with_message(ToolErrorCode::NoExecutorAvailable, reason).into());
-        }
+    {
+        return Err(ToolError::with_message(ToolErrorCode::NoExecutorAvailable, reason).into());
     }
     // Вложенная точка сохранения на уже открытой транзакции, не новое соединение.
     let mut attempt = conn.begin().await?; // db::begin: savepoint
