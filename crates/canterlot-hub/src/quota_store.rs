@@ -429,6 +429,7 @@ pub struct WakeEpoch {
     pub reason_key: String,
     pub conversation_generation: i64,
     pub hold_generation: i64,
+    pub intent_generation: i64,
 }
 
 fn wake_epoch_from_row(row: &sqlx::postgres::PgRow) -> Result<WakeEpoch, sqlx::Error> {
@@ -439,6 +440,7 @@ fn wake_epoch_from_row(row: &sqlx::postgres::PgRow) -> Result<WakeEpoch, sqlx::E
         reason_key: row.try_get("reason_key")?,
         conversation_generation: row.try_get("conversation_generation")?,
         hold_generation: row.try_get("hold_generation")?,
+        intent_generation: row.try_get("intent_generation")?,
     })
 }
 
@@ -465,6 +467,11 @@ pub async fn record_wake_epoch_in_tx(
 ) -> Result<WakeEpoch, sqlx::Error> {
     let (conversation_generation, hold_generation) =
         current_hold_generation_in_tx(&mut *conn, owner_id, conversation_id, reason_key).await?;
+    let intent_generation: i64 =
+        sqlx::query_scalar("select resume_intent_generation from conversations where id=$1")
+            .bind(conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
     let epoch = WakeEpoch {
         job_id,
         owner_id,
@@ -472,18 +479,20 @@ pub async fn record_wake_epoch_in_tx(
         reason_key: reason_key.to_owned(),
         conversation_generation,
         hold_generation,
+        intent_generation,
     };
     sqlx::query(
         "insert into quota_wake_epochs
            (job_id, owner_id, conversation_id, reason_key,
-            conversation_generation, hold_generation, created_at)
-         values($1,$2,$3,$4,$5,$6,$7)
+            conversation_generation, hold_generation, intent_generation, created_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8)
          on conflict (job_id) do update set
            owner_id=excluded.owner_id,
            conversation_id=excluded.conversation_id,
            reason_key=excluded.reason_key,
            conversation_generation=excluded.conversation_generation,
            hold_generation=excluded.hold_generation,
+           intent_generation=excluded.intent_generation,
            created_at=excluded.created_at",
     )
     .bind(epoch.job_id)
@@ -492,6 +501,7 @@ pub async fn record_wake_epoch_in_tx(
     .bind(&epoch.reason_key)
     .bind(epoch.conversation_generation)
     .bind(epoch.hold_generation)
+    .bind(epoch.intent_generation)
     .bind(micros(now))
     .execute(&mut *conn)
     .await?;
@@ -537,13 +547,21 @@ pub async fn wake_epoch_matches_current_in_tx(
     job_id: Uuid,
     reason_key: &str,
 ) -> Result<WakeEpochCheck, sqlx::Error> {
+    let intent_generation: i64 =
+        sqlx::query_scalar("select resume_intent_generation from conversations where id=$1")
+            .bind(conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
     let Some(epoch) = wake_epoch_in_tx(&mut *conn, job_id).await? else {
         let (conversation_generation, hold_generation) =
             current_hold_generation_in_tx(&mut *conn, owner_id, conversation_id, reason_key)
                 .await?;
-        if reason_key.starts_with("weekly:") && conversation_generation != 0 {
+        if reason_key.starts_with("weekly:")
+            && (conversation_generation != 0 || intent_generation != 0)
+        {
             // Старое проверенное задание без эпохи не может потратить новый
-            // намеренный resume после реальной смены модели/цели и возврата.
+            // намеренный resume после реальной смены модели/цели и возврата,
+            // а также после отзыва или замены намерения продолжить.
             return Ok(WakeEpochCheck::Stale);
         }
         if hold_generation == 0 {
@@ -577,6 +595,7 @@ pub async fn wake_epoch_matches_current_in_tx(
     Ok(
         if epoch.conversation_generation == conversation_generation
             && epoch.hold_generation == hold_generation
+            && (!reason_key.starts_with("weekly:") || epoch.intent_generation == intent_generation)
         {
             WakeEpochCheck::Current
         } else {

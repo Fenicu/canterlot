@@ -1290,7 +1290,7 @@ async fn hold_quota_core_in_tx(
         .unwrap_or(now + TimeDelta::days(7))
         + TimeDelta::days(7);
     let resume_pending: bool = if pending {
-        sqlx::query_scalar("update conversations set resume_pending=true,resume_pending_until=case when $3 or not resume_pending then $2 else coalesce(resume_pending_until,$2) end where id=$1 returning resume_pending")
+        sqlx::query_scalar("update conversations set resume_pending=true,resume_pending_until=case when $3 or not resume_pending then $2 else coalesce(resume_pending_until,$2) end,resume_intent_generation=resume_intent_generation+case when $3 and resume_pending then 1 else 0 end where id=$1 returning resume_pending")
             .bind(conversation_id).bind(expires).bind(moved).fetch_one(&mut *conn).await?
     } else {
         sqlx::query_scalar("select resume_pending from conversations where id=$1")
@@ -4098,27 +4098,6 @@ pub async fn handle_wake_in_tx(
         // Устаревшее задание не трогает более новое удержание и намерение разговора.
         return Ok(JobOutcome::Cancelled("stale_epoch"));
     }
-    let verified_blocked = payload.verified
-        && queue.hold_reasons.0.iter().any(|hold| {
-            !matches!(
-                hold,
-                HoldReason::QuotaExhausted {
-                    provider: held_provider,
-                    account: held_account,
-                    window: held_window,
-                    unmetered: false,
-                    ..
-                } if held_provider == provider
-                    && held_account == account
-                    && held_window == &payload.window
-            )
-        });
-    if verified_blocked {
-        // Проверенное недельное пробуждение относится к выходу из резерва, а не
-        // к активному удержанию другого окна или новому входу в резерв: глобальный
-        // resume_pending мог уже принадлежать новому намерению.
-        return Ok(JobOutcome::Cancelled("not_resumable"));
-    }
     let recheck = wake_recheck_in_tx(&mut *conn, job.id).await?;
     let current_delivery = if recheck.is_some() || payload.verified {
         let (_, deliveries) = match owner_deliveries_with_snapshot(&mut *conn, job.owner_id).await {
@@ -4362,7 +4341,7 @@ pub async fn handle_wake_in_tx(
     let mut input_id = None;
     if skipped.is_none() {
         resume_pending = false;
-        sqlx::query("update conversations set resume_pending=false where id=$1")
+        sqlx::query("update conversations set resume_pending=false,resume_intent_generation=resume_intent_generation+case when resume_pending then 1 else 0 end where id=$1")
             .bind(id)
             .execute(&mut *conn)
             .await?;
@@ -4396,7 +4375,7 @@ pub async fn handle_wake_in_tx(
         }
     } else {
         sqlx::query(
-            "update conversations set resume_pending=$2 where id=$1 and resume_pending<>$2",
+            "update conversations set resume_pending=$2,resume_intent_generation=resume_intent_generation+case when resume_pending and not $2 then 1 else 0 end where id=$1 and resume_pending<>$2",
         )
         .bind(id)
         .bind(resume_pending)
@@ -4667,7 +4646,7 @@ pub(crate) async fn disable_in_tx(
         .bind(conversation_id).fetch_all(&mut *conn).await?;
     sqlx::query("update scheduled_jobs set state='cancelled',result='{\"reason\":\"crunch_disabled\"}',updated_at=clock_timestamp() where id=any($1)")
         .bind(&jobs).execute(&mut *conn).await?;
-    sqlx::query("update conversations set resume_pending=false where id=$1")
+    sqlx::query("update conversations set resume_pending=false,resume_intent_generation=resume_intent_generation+case when resume_pending then 1 else 0 end where id=$1")
         .bind(conversation_id)
         .execute(&mut *conn)
         .await?;
@@ -5403,10 +5382,18 @@ async fn resume_at_reset_in_tx(
     } else {
         None
     };
-    let mut resets_at = pause_resets;
-    let mut expected_binding = None;
+    let mut resets_at = match active_timed {
+        // Текущий активный эпизод — единственный источник срока общего окна:
+        // сохранённая в паузе дата не является новым общим показанием и не
+        // откатывает и не удлиняет уже исправленное окно.
+        Some(active) => Some(active),
+        // Без активного эпизода одноразовое продолжение опирается на срок паузы.
+        None => pause_resets,
+    };
+    let mut expected_subscription = None;
+    let mut expected_legacy_model = None;
+    let mut expected_outside_model = None;
     let mut episode_binding = None;
-    let mut legacy_or_outside = false;
     if let Some(pair) = &pair {
         let (_, deliveries) = owner_deliveries_with_snapshot(&mut *conn, owner_id)
             .await
@@ -5423,11 +5410,6 @@ async fn resume_at_reset_in_tx(
                     .binding()
                     .cloned()
                     .ok_or(CrunchError::InvalidState)?;
-                resets_at = match (active_timed, pause_resets) {
-                    (Some(active), Some(pause)) => Some(active.max(pause)),
-                    (Some(active), None) => Some(active),
-                    (None, pause) => pause,
-                };
                 let episode = ensure_active_episode_in_tx(
                     &mut *conn,
                     owner_id,
@@ -5442,7 +5424,7 @@ async fn resume_at_reset_in_tx(
                     crate::quota_store::QuotaStoreError::Db(error) => CrunchError::Db(error),
                     _ => CrunchError::InvalidState,
                 })?;
-                expected_binding = Some(binding.clone());
+                expected_subscription = Some((binding.clone(), delivery.model.clone()));
                 episode_binding = Some(QuotaEpisodeBinding {
                     pair: pair.clone(),
                     binding,
@@ -5452,10 +5434,10 @@ async fn resume_at_reset_in_tx(
                 });
             }
             crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
-                legacy_or_outside = true;
+                expected_legacy_model = Some(delivery.model.clone());
             }
             crate::quota_identity::QuotaIdentity::Outside { .. } if unmetered => {
-                legacy_or_outside = true;
+                expected_outside_model = Some(delivery.model.clone());
             }
             _ => return Err(CrunchError::InvalidState),
         }
@@ -5476,26 +5458,42 @@ async fn resume_at_reset_in_tx(
     else {
         return Err(CrunchError::InvalidState);
     };
-    if expected_binding.is_some() || legacy_or_outside {
+    if expected_subscription.is_some()
+        || expected_legacy_model.is_some()
+        || expected_outside_model.is_some()
+    {
         let (_, deliveries) = owner_deliveries_with_snapshot(&mut *conn, owner_id)
             .await
             .map_err(CrunchError::Db)?;
         let Some(delivery) = deliveries.get(&id) else {
             return Err(CrunchError::NotFound);
         };
-        let same = match (&expected_binding, &delivery.identity) {
-            (
-                Some(expected),
+        let same = if let Some((expected_binding, expected_model)) = &expected_subscription {
+            match &delivery.identity {
                 crate::quota_identity::QuotaIdentity::Subscription {
                     pair: resolved_pair,
                     ..
-                },
-            ) => pair.as_ref() == Some(resolved_pair) && delivery.binding() == Some(expected),
-            (None, crate::quota_identity::QuotaIdentity::LegacyUnknown { .. }) => legacy_or_outside,
-            (None, crate::quota_identity::QuotaIdentity::Outside { .. }) => {
-                legacy_or_outside && unmetered
+                } => {
+                    pair.as_ref() == Some(resolved_pair)
+                        && delivery.binding() == Some(expected_binding)
+                        && &delivery.model == expected_model
+                }
+                _ => false,
             }
-            _ => false,
+        } else if let Some(expected_model) = &expected_legacy_model {
+            matches!(
+                &delivery.identity,
+                crate::quota_identity::QuotaIdentity::LegacyUnknown { .. }
+            ) && &delivery.model == expected_model
+        } else if let Some(expected_model) = &expected_outside_model {
+            unmetered
+                && matches!(
+                    &delivery.identity,
+                    crate::quota_identity::QuotaIdentity::Outside { .. }
+                )
+                && &delivery.model == expected_model
+        } else {
+            true
         };
         if !same {
             return Err(CrunchError::InvalidState);
@@ -5639,7 +5637,7 @@ async fn cancel_resume_at_reset_in_tx(
     if !queue.pause_reasons.0.contains(&pause) {
         queue.pause_reasons.0.push(pause);
     }
-    sqlx::query("update conversations set resume_pending=false,resume_pending_until=null,updated_at=clock_timestamp() where id=$1")
+    sqlx::query("update conversations set resume_pending=false,resume_pending_until=null,resume_intent_generation=resume_intent_generation+case when resume_pending then 1 else 0 end,updated_at=clock_timestamp() where id=$1")
         .bind(id)
         .execute(&mut *conn)
         .await?;
@@ -5733,7 +5731,7 @@ pub(crate) async fn clear_resume_in_tx(
     expired_at: Option<DateTime<Utc>>,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let changed: Option<(bool, Option<DateTime<Utc>>)> = sqlx::query_as("update conversations set resume_pending=false,resume_pending_until=null where id=$1 and resume_pending and ($2::timestamptz is null or resume_pending_until <= $2) returning crunch_enabled,reserve_override_until")
+    let changed: Option<(bool, Option<DateTime<Utc>>)> = sqlx::query_as("update conversations set resume_pending=false,resume_pending_until=null,resume_intent_generation=resume_intent_generation+1 where id=$1 and resume_pending and ($2::timestamptz is null or resume_pending_until <= $2) returning crunch_enabled,reserve_override_until")
         .bind(id).bind(expired_at).fetch_optional(&mut *conn).await?;
     if let Some((enabled, until)) = changed {
         append(conn,id,"crunch_changed",None,json!({"enabled":enabled,"resume_pending":false,"reserve_override_until":until.map(wire)}),correlation_id).await?;
