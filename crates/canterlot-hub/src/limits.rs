@@ -239,6 +239,23 @@ pub(crate) async fn lock_provider(
         .await?;
     Ok(())
 }
+/// Блокирует уже существующую строку пары, не создавая пустую строку показаний.
+/// Нужна сверке очередей и каталога: она не должна добавлять провайдеров в отчёт.
+pub(crate) async fn lock_provider_existing(
+    conn: &mut PgConnection,
+    provider: &str,
+    account: &str,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<String> = sqlx::query_scalar(
+        "select provider from provider_limits where provider=$1 and account=$2 for update",
+    )
+    .bind(provider)
+    .bind(account)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.is_some())
+}
+
 /// Разделяемая блокировка строки пары: создание и возобновление сессии против правила резерва.
 pub(crate) async fn share_provider(
     conn: &mut PgConnection,
@@ -482,6 +499,12 @@ async fn weekly_stage(
     now: DateTime<Utc>,
     config: &LimitsConfig,
 ) -> Result<(), sqlx::Error> {
+    if let Some(subscription) = subscription_registry::by_id(&o.provider)
+        && !subscription.windows.contains(&Window::Weekly)
+    {
+        // Kimi не получает вымышленное недельное окно или резерв.
+        return Ok(());
+    }
     let settings = crate::limit_settings::effective(conn, owner_id, config).await?;
     let Some(threshold) = settings.reserve_threshold_permille() else {
         // Резерв выключен: действующий флаг снимет задание правила, новых не ставим.
@@ -687,6 +710,287 @@ async fn account_is_current(
     .await?;
     Ok(current.is_none_or(|current| current == account))
 }
+async fn stable_limit_snapshot(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<crate::quota_identity::QuotaSnapshot, sqlx::Error> {
+    for _ in 0..6 {
+        if let Some(snapshot) =
+            crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await?
+        {
+            return Ok(snapshot);
+        }
+    }
+    Err(sqlx::Error::Protocol(
+        "quota snapshot changed while reading limit fact".into(),
+    ))
+}
+
+fn quota_store_error(error: crate::quota_store::QuotaStoreError) -> sqlx::Error {
+    match error {
+        crate::quota_store::QuotaStoreError::Db(error) => error,
+        other => sqlx::Error::Protocol(format!("quota store: {other}")),
+    }
+}
+
+/// Факт `LimitReached` для команды с неизменяемым назначением: решение принимается
+/// по замороженной паре и привязке, а не по текущей проекции или последней попытке.
+#[allow(clippy::too_many_arguments)]
+async fn on_assigned_limit_reached_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    run: &ExecutionRef,
+    fact: &LimitReached,
+    assignment: &crate::quota_store::DispatchAssignment,
+    window: Window,
+    config: &LimitsConfig,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<LimitReachedEffect, sqlx::Error> {
+    let fact_account = canterlot_proto::limits::account_or_owner(&fact.account);
+    if assignment.owner_id != owner_id
+        || assignment.conversation_id != run.conversation_id
+        || assignment.machine_id != run.machine_id
+        || assignment.execution_id != run.execution_id
+    {
+        tracing::info!(
+            kind = "limit_reached_stale_assignment",
+            "limit fact execution no longer matches its immutable dispatch assignment"
+        );
+        return Ok(LimitReachedEffect::Stale);
+    }
+    if assignment.physical_account.as_str() != fact_account {
+        tracing::info!(
+            kind = "limit_reached_stale_account",
+            provider = fact.provider.as_str(),
+            "limit fact physical account does not match its dispatch assignment"
+        );
+        return Ok(LimitReachedEffect::Stale);
+    }
+    if canterlot_proto::harness::provider_of(&assignment.harness) != Some(fact.provider.as_str()) {
+        tracing::info!(
+            kind = "limit_reached_stale_provider",
+            provider = fact.provider.as_str(),
+            "limit fact provider does not match its dispatch assignment"
+        );
+        return Ok(LimitReachedEffect::Stale);
+    }
+    let mut providers = std::collections::BTreeSet::new();
+    providers.insert((fact.provider.clone(), fact_account.to_owned()));
+    if let Some(pair) = assignment.target.pair() {
+        providers.insert((pair.subscription.clone(), pair.account.clone()));
+    }
+    for (provider, account) in &providers {
+        lock_provider(&mut *conn, provider, account).await?;
+    }
+    let snapshot = stable_limit_snapshot(&mut *conn, owner_id).await?;
+    let resolved = crate::limits_exemption::resolve_command_from_snapshot(
+        &snapshot,
+        assignment.owner_id,
+        assignment.machine_id,
+        &assignment.harness,
+        &assignment.sent_model,
+        matches!(
+            assignment.model_evidence,
+            crate::quota_identity::ModelEvidence::PendingListed
+        ),
+    );
+    let same_binding = resolved
+        .binding()
+        .is_some_and(|binding| binding == &assignment.binding);
+    let same_target = match (&resolved.identity, &assignment.target) {
+        (
+            crate::quota_identity::QuotaIdentity::Subscription { pair, .. },
+            crate::quota_identity::BindingTarget::Pair(target),
+        ) => pair == target,
+        (
+            crate::quota_identity::QuotaIdentity::Outside { .. },
+            crate::quota_identity::BindingTarget::Outside,
+        ) => true,
+        _ => false,
+    };
+    if !same_binding || !same_target {
+        tracing::info!(
+            kind = "limit_reached_stale_binding",
+            provider = fact.provider.as_str(),
+            "late limit fact no longer matches the current binding"
+        );
+        return Ok(LimitReachedEffect::Stale);
+    }
+    if !crate::quota_snapshot::snapshot_still_current_in_tx(&mut *conn, &snapshot).await? {
+        tracing::info!(
+            kind = "limit_reached_stale_snapshot",
+            provider = fact.provider.as_str(),
+            "snapshot changed while judging a late limit fact"
+        );
+        return Ok(LimitReachedEffect::Stale);
+    }
+    let fact_resets = timestamp(fact.resets_at_ms)?;
+    let model = Some(fact.model.as_str()).filter(|model| !model.is_empty());
+    let (crunch, harness): (bool, String) =
+        sqlx::query_as("select crunch_enabled,harness from conversations where id=$1")
+            .bind(run.conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if let Some(model) = model {
+        crate::free_tier::record_in_tx(conn, run.machine_id, &harness, model, fact_resets, now)
+            .await?;
+    }
+    let input_command = Uuid::parse_str(&fact.input_command_id).ok();
+    let owner_stopped: bool = sqlx::query_scalar("select owner_stop_requested or (owner_stop_input_seq is not null and ($2::uuid is null or coalesce((select input_seq from inputs where command_id=$2 and conversation_id=$3),0)<=owner_stop_input_seq)) from executions where id=$1")
+        .bind(run.execution_id).bind(input_command).bind(run.conversation_id).fetch_one(&mut *conn).await?;
+    match &assignment.target {
+        crate::quota_identity::BindingTarget::Outside => {
+            let unmetered = true;
+            if crunch {
+                return crate::crunch::hold_quota_in_tx(
+                    conn,
+                    owner_id,
+                    run,
+                    fact,
+                    unmetered,
+                    config,
+                    now,
+                    correlation_id,
+                )
+                .await;
+            }
+            let mut queue: LockedQueue = sqlx::query_as("select q.* from queue_state q join conversations c on c.id=q.conversation_id join executions e on e.conversation_id=c.id where e.id=$1 and c.id=$2 and c.machine_id=$3 for update of q")
+                .bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_one(&mut *conn).await?;
+            let pending = !owner_stopped && !queue.pause_reasons.0.contains(&PauseReason::UserStop);
+            if pending && queue.pause_reasons.0.iter().any(|reason| {
+                matches!(reason, PauseReason::LimitReached { provider, account: stored_account, window: stored, model: stored_model, .. }
+                    if provider.as_deref() == Some(fact.provider.as_str()) && stored_account.as_str() == fact_account && stored.as_deref() == Some(window.as_str())
+                        && stored_model.as_deref() == model)
+            }) {
+                return Ok(LimitReachedEffect::Paused);
+            }
+            queue.pause_reasons.0.push(PauseReason::LimitReached {
+                provider: Some(fact.provider.clone()),
+                account: fact_account.to_owned(),
+                window: Some(window.as_str().into()),
+                resets_at: fact_resets,
+                unmetered,
+                model: model.map(str::to_owned),
+            });
+            let slot = queue.slot()?;
+            queue
+                .save(conn, &slot, Some(run.execution_id), correlation_id)
+                .await?;
+            limit_reached_event(
+                conn,
+                run,
+                &fact.provider,
+                window,
+                fact_resets,
+                model,
+                correlation_id,
+            )
+            .await?;
+            Ok(LimitReachedEffect::Paused)
+        }
+        crate::quota_identity::BindingTarget::Pair(pair) => {
+            let resets_at =
+                crate::crunch::pair_reset_in_tx(&mut *conn, pair, window, fact_resets, now).await?;
+            let episode = crate::quota_store::ensure_active_episode_in_tx(
+                &mut *conn,
+                owner_id,
+                pair,
+                crate::quota_store::EpisodeKind::Quota,
+                window,
+                resets_at,
+                now,
+            )
+            .await
+            .map_err(quota_store_error)?;
+            if crunch {
+                let context = crate::crunch::QuotaEpisodeBinding {
+                    pair: (*pair).clone(),
+                    binding: assignment.binding.clone(),
+                    episode_id: episode.id,
+                    episode_kind: crate::quota_store::EpisodeKind::Quota,
+                    window,
+                };
+                let effect = crate::crunch::hold_quota_assigned_in_tx(
+                    conn,
+                    owner_id,
+                    run,
+                    &pair.subscription,
+                    &pair.account,
+                    window,
+                    resets_at,
+                    owner_stopped,
+                    false,
+                    config,
+                    now,
+                    correlation_id,
+                    context,
+                )
+                .await?;
+                limit_reached_event(
+                    conn,
+                    run,
+                    &pair.subscription,
+                    window,
+                    resets_at,
+                    model,
+                    correlation_id,
+                )
+                .await?;
+                return Ok(effect);
+            }
+            let mut queue: LockedQueue = sqlx::query_as("select q.* from queue_state q join conversations c on c.id=q.conversation_id join executions e on e.conversation_id=c.id where e.id=$1 and c.id=$2 and c.machine_id=$3 for update of q")
+                .bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_one(&mut *conn).await?;
+            let _ = owner_stopped;
+            let one_shot_pending: bool = sqlx::query_scalar(
+                "select exists(select 1 from scheduled_jobs where conversation_id=$1 and kind='wake'
+                   and state='pending' and payload->>'one_shot'='true'
+                   and payload->>'provider'=$2 and payload->>'window'=$3
+                   and coalesce(payload->>'account','owner')=$4)",
+            )
+            .bind(run.conversation_id)
+            .bind(&pair.subscription)
+            .bind(window.as_str())
+            .bind(&pair.account)
+            .fetch_one(&mut *conn)
+            .await?;
+            if one_shot_pending {
+                return Ok(LimitReachedEffect::Paused);
+            }
+            if queue.pause_reasons.0.iter().any(|reason| {
+                matches!(reason, PauseReason::LimitReached { provider, account: stored_account, window: stored, model: stored_model, .. }
+                    if provider.as_deref() == Some(pair.subscription.as_str()) && stored_account == &pair.account && stored.as_deref() == Some(window.as_str())
+                        && stored_model.as_deref() == model)
+            }) {
+                return Ok(LimitReachedEffect::Paused);
+            }
+            queue.pause_reasons.0.push(PauseReason::LimitReached {
+                provider: Some(pair.subscription.clone()),
+                account: pair.account.clone(),
+                window: Some(window.as_str().into()),
+                resets_at,
+                unmetered: false,
+                model: model.map(str::to_owned),
+            });
+            let slot = queue.slot()?;
+            queue
+                .save(conn, &slot, Some(run.execution_id), correlation_id)
+                .await?;
+            limit_reached_event(
+                conn,
+                run,
+                &pair.subscription,
+                window,
+                resets_at,
+                model,
+                correlation_id,
+            )
+            .await?;
+            Ok(LimitReachedEffect::Paused)
+        }
+    }
+}
+
 pub async fn on_limit_reached_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -707,6 +1011,37 @@ pub async fn on_limit_reached_in_tx(
     let account = canterlot_proto::limits::account_or_owner(&fact.account);
     if !canterlot_proto::limits::valid_account(account) {
         return Err(sqlx::Error::InvalidArgument("invalid limit account".into()));
+    }
+    if !fact.input_command_id.is_empty() {
+        let command_id = Uuid::parse_str(&fact.input_command_id)
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        match crate::quota_store::dispatch_assignment_for_command_in_tx(&mut *conn, command_id)
+            .await?
+        {
+            crate::quota_store::CommandAssignment::Unique(assignment) => {
+                return on_assigned_limit_reached_in_tx(
+                    conn,
+                    owner_id,
+                    run,
+                    fact,
+                    &assignment,
+                    window,
+                    config,
+                    now,
+                    correlation_id,
+                )
+                .await;
+            }
+            crate::quota_store::CommandAssignment::Ambiguous => {
+                tracing::info!(
+                    kind = "limit_reached_ambiguous_attempt",
+                    command_id = %command_id,
+                    "limit fact without attempt is not attributed to any dispatch"
+                );
+                return Ok(LimitReachedEffect::Stale);
+            }
+            crate::quota_store::CommandAssignment::Missing => {}
+        }
     }
     // Строка пары раньше очереди: общий порядок блокировок хаба.
     lock_provider(conn, &fact.provider, account).await?;

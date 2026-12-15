@@ -902,25 +902,129 @@ impl Ingest {
                 // Строки пар (провайдер, учётная запись) берутся в отсортированном порядке.
                 // Факт без метки получает учётную запись так же, как при применении ниже.
                 let mut providers: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut assigned_limits = Vec::new();
                 for (record, _) in &pending {
-                    let (provider, stamped) =
-                        match record.body.as_ref().and_then(|b| b.body.as_ref()) {
-                            Some(Body::LimitObserved(f)) => (&f.provider, &f.account),
-                            Some(Body::LimitReached(f)) => (&f.provider, &f.account),
-                            _ => continue,
-                        };
-                    if !crate::limits::known_provider(provider) {
-                        continue;
-                    }
-                    if let Some(account) =
-                        crate::limits::fact_account_quiet(&mut *conn, machine_id, provider, stamped)
-                            .await?
+                    let body = record.body.as_ref().and_then(|b| b.body.as_ref());
+                    let (provider, stamped) = match body {
+                        Some(Body::LimitObserved(f)) => (&f.provider, &f.account),
+                        Some(Body::LimitReached(f)) => (&f.provider, &f.account),
+                        _ => continue,
+                    };
+                    let mut fact_account = None;
+                    if crate::limits::known_provider(provider)
+                        && let Some(account) =
+                            crate::limits::fact_account_quiet(&mut *conn, machine_id, provider, stamped)
+                                .await?
                     {
-                        providers.insert((provider.clone(), account));
+                        providers.insert((provider.clone(), account.clone()));
+                        fact_account = Some(account);
+                    }
+                    if let Some(Body::LimitReached(f)) = body
+                        && !f.input_command_id.is_empty()
+                        && let Ok(command_id) = Uuid::parse_str(&f.input_command_id)
+                        && let crate::quota_store::CommandAssignment::Unique(assignment) =
+                            crate::quota_store::dispatch_assignment_for_command_in_tx(
+                                &mut *conn,
+                                command_id,
+                            )
+                            .await?
+                        && fact_account.as_deref() == Some(assignment.physical_account.as_str())
+                        && let Some(pair) = assignment.target.pair()
+                    {
+                        // Строку пары обработчик возьмёт под очередью в любом случае:
+                        // её нужно взять заранее. Эпизод заводится только для назначения,
+                        // всё ещё совпадающего с текущей привязкой и целью; устаревший
+                        // факт не должен оставлять активный эпизод.
+                        providers.insert((pair.subscription.clone(), pair.account.clone()));
+                        let mut snapshot = None;
+                        for _ in 0..4 {
+                            if let Some(found) =
+                                crate::quota_snapshot::load_snapshot_guarded_in_tx(
+                                    &mut *conn,
+                                    owner_id,
+                                )
+                                .await?
+                            {
+                                snapshot = Some(found);
+                                break;
+                            }
+                        }
+                        let Some(snapshot) = snapshot else {
+                            return Err(IngestError::Busy);
+                        };
+                        let resolved = crate::quota_identity::resolve(
+                            &snapshot,
+                            &crate::quota_identity::ResolveQuery {
+                                owner_id,
+                                machine_id: assignment.machine_id,
+                                harness: &assignment.harness,
+                                model: &assignment.sent_model,
+                                evidence: assignment.model_evidence,
+                            },
+                        );
+                        let same_binding = resolved.binding_identity()
+                            == Some(&assignment.binding);
+                        let same_target = match (&resolved, &assignment.target) {
+                            (
+                                crate::quota_identity::QuotaIdentity::Subscription {
+                                    pair: resolved_pair,
+                                    ..
+                                },
+                                crate::quota_identity::BindingTarget::Pair(target),
+                            ) => resolved_pair == target,
+                            (
+                                crate::quota_identity::QuotaIdentity::Outside { .. },
+                                crate::quota_identity::BindingTarget::Outside,
+                            ) => true,
+                            _ => false,
+                        };
+                        if assignment.owner_id == owner_id
+                            && assignment.machine_id == machine_id
+                            && same_binding
+                            && same_target
+                            && let Some(window) = crate::limits::Window::from_proto(f.window).ok()
+                        {
+                            assigned_limits.push((
+                                pair.clone(),
+                                window,
+                                crate::limits::timestamp(f.resets_at_ms).ok().flatten(),
+                            ));
+                        }
                     }
                 }
                 for (provider, account) in &providers {
                     crate::limits::lock_provider(&mut *conn, provider, account).await?;
+                }
+                // Эпизоды берутся после строк пар и до очередей; повторный вызов
+                // в обработчике факта под очередью только переиспользует тот же id.
+                assigned_limits.sort_by(|a, b| {
+                    (&a.0, a.1.as_str()).cmp(&(&b.0, b.1.as_str()))
+                });
+                for (pair, window, fact_resets) in assigned_limits {
+                    let resets_at = crate::crunch::pair_reset_in_tx(
+                        &mut *conn,
+                        &pair,
+                        window,
+                        fact_resets,
+                        chrono::Utc::now(),
+                    )
+                    .await?;
+                    if let Err(error) = crate::quota_store::ensure_active_episode_in_tx(
+                        &mut *conn,
+                        owner_id,
+                        &pair,
+                        crate::quota_store::EpisodeKind::Quota,
+                        window,
+                        resets_at,
+                        chrono::Utc::now(),
+                    )
+                    .await
+                    {
+                        return Err(match error {
+                            crate::quota_store::QuotaStoreError::Db(error) => error.into(),
+                            _ => IngestError::Database,
+                        });
+                    }
                 }
                 if pending.iter().any(|(record, _)| {
                     matches!(

@@ -1820,16 +1820,35 @@ pub(crate) async fn create_in_tx(
         None => crate::memory::root_scope(conn, req.machine_id, &req.workdir).await?,
     };
     // Строка провайдера `for share` раньше очереди: правило резерва видит новый разговор или наоборот.
-    let mut holds = vec![HoldReason::NoLiveExecution];
-    if let Some(provider) = canterlot_proto::harness::provider_of(&req.harness) {
-        let account = crate::limits::harness_account(conn, req.machine_id, &req.harness).await?;
-        crate::limits::share_provider(conn, provider, &account).await?;
-        // Модель проверена по каталогу выше: точный id без подписки не держится чужим резервом.
-        if !crate::limits_exemption::exempt(&req.harness, &req.model, true) {
-            holds.extend(crate::crunch::initial_holds_in_tx(conn, provider, &account).await?);
+    let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, req.owner_id).await?;
+    let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+        &snapshot,
+        req.owner_id,
+        req.machine_id,
+        &req.harness,
+        &req.model,
+        true,
+    );
+    match &delivery.identity {
+        crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
+            crate::limits::share_provider(conn, &pair.subscription, &pair.account).await?;
         }
+        crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+            if let Some(provider) = canterlot_proto::harness::provider_of(&req.harness) {
+                crate::limits::share_provider(conn, provider, &delivery.account).await?;
+            }
+        }
+        _ => {}
     }
     let id = Uuid::now_v7();
+    let mut holds = vec![HoldReason::NoLiveExecution];
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
+    holds.extend(
+        crate::crunch::initial_holds_for_delivery_in_tx(conn, req.owner_id, id, &delivery, now)
+            .await?,
+    );
     let isolated = req
         .worktree_source
         .as_ref()

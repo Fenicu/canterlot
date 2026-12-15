@@ -656,7 +656,17 @@ async fn resume_job_in_tx(
     let (Some(run_id), Some(finish)) = (payload.trigger_run_id, payload.finish.as_deref()) else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     };
-    // Порядок: строка задания (взял планировщик) → очередь → строка настройки.
+    // Порядок: строка задания (взял планировщик) → строки провайдера → очередь →
+    // строка настройки. Строки старой и новой пар берутся до очереди.
+    let owner: Option<Uuid> = sqlx::query_scalar("select owner_id from conversations where id=$1")
+        .bind(target)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(owner) = owner {
+        crate::executions::share_provider_in_tx(conn, owner, target)
+            .await
+            .map_err(SubmitError::Db)?;
+    }
     send::lock_queue(conn, target).await?;
     let facts: Option<FireFacts> = sqlx::query_as(
         "select c.owner_id,c.machine_id,
@@ -847,24 +857,6 @@ async fn resume_job_in_tx(
     // ручное «Продолжить»: сначала старт, затем ввод продолжения.
     if restarting {
         use crate::executions::ExecutionError;
-        // Строка пары провайдера могла не понадобиться прежнему исполнению: ручной
-        // «Продолжить» создаёт её до очереди, а здесь очередь уже занята. Создаём её без
-        // замка, чтобы старт взял свободную строку, а занятую отложил на повтор.
-        let harness: String = sqlx::query_scalar("select harness from conversations where id=$1")
-            .bind(target)
-            .fetch_one(&mut *conn)
-            .await?;
-        if let Some(provider) = canterlot_proto::harness::provider_of(&harness) {
-            let account = crate::limits::harness_account(conn, facts.machine_id, &harness).await?;
-            sqlx::query(
-                "insert into provider_limits(provider,account) values($1,$2)
-                 on conflict do nothing",
-            )
-            .bind(provider)
-            .bind(&account)
-            .execute(&mut *conn)
-            .await?;
-        }
         match crate::executions::start_held_for_login_in_tx(
             conn,
             facts.owner_id,

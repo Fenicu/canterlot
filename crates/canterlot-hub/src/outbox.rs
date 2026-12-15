@@ -958,6 +958,20 @@ pub async fn claim_for_send_with_capabilities(
     claim_for_send_inner(pool, row, Some(capabilities)).await
 }
 
+async fn stable_claim_snapshot(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<Option<crate::quota_identity::QuotaSnapshot>, sqlx::Error> {
+    for _ in 0..4 {
+        if let Some(snapshot) =
+            crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await?
+        {
+            return Ok(Some(snapshot));
+        }
+    }
+    Ok(None)
+}
+
 async fn claim_for_send_inner(
     pool: &PgPool,
     row: &CommandRow,
@@ -984,6 +998,7 @@ async fn claim_for_send_inner(
                 exec_conversation: Option<Uuid>,
                 exec_generation: Option<i64>,
                 exec_machine: Option<Uuid>,
+                claimed_at: Option<chrono::DateTime<chrono::Utc>>,
                 guarded_cmd: bool,
                 guarded_exec: bool,
             }
@@ -1001,7 +1016,7 @@ async fn claim_for_send_inner(
                 let row = if lock {
                     sqlx::query(
                         "select c.kind,c.machine_id,c.conversation_id,c.execution_id,\
-                         c.execution_generation,c.payload,e.conversation_id exec_conversation,\
+                         c.execution_generation,c.dispatch_claimed_at,c.payload,e.conversation_id exec_conversation,\
                          e.generation exec_generation,ec.machine_id exec_machine,\
                          g1.child_conversation_id is not null guarded_cmd,\
                          g2.child_conversation_id is not null guarded_exec \
@@ -1057,6 +1072,11 @@ async fn claim_for_send_inner(
                         } else {
                             None
                         },
+                        claimed_at: if lock {
+                            row.try_get("dispatch_claimed_at")?
+                        } else {
+                            None
+                        },
                         guarded_cmd: lock && row.try_get::<bool, _>("guarded_cmd")?,
                         guarded_exec: lock && row.try_get::<bool, _>("guarded_exec")?,
                     })),
@@ -1066,15 +1086,66 @@ async fn claim_for_send_inner(
             let Some(current) = fresh_command(&mut *conn, id, attempt, false).await? else {
                 return Ok(None);
             };
+            // Пары выдачи берутся до очереди: резерв и порог успевают проснуться,
+            // пока команда ждёт, а под очередью чужие строки провайдера не ждутся.
+            if current.kind == "deliver_input" {
+                let prep: Option<(Uuid, Uuid, String, String, Option<String>)> = sqlx::query_as(
+                    "select conv.owner_id, c.machine_id, conv.harness, conv.model,
+                            nullif(c.payload->'settings'->>'model','')
+                       from commands c join conversations conv on conv.id=c.conversation_id
+                      where c.id=$1",
+                )
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let Some((owner_id, machine_id, harness, model, settings_model)) = prep else {
+                    return Ok(None);
+                };
+                let pending = settings_model.is_some();
+                let sent_model = settings_model.unwrap_or(model);
+                let Some(snapshot) = stable_claim_snapshot(&mut *conn, owner_id).await? else {
+                    return Ok(None);
+                };
+                let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+                    &snapshot,
+                    owner_id,
+                    machine_id,
+                    &harness,
+                    &sent_model,
+                    pending,
+                );
+                match &delivery.identity {
+                    crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
+                        crate::limits::share_provider(
+                            &mut *conn,
+                            &pair.subscription,
+                            &pair.account,
+                        )
+                        .await?;
+                    }
+                    crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+                        if let Some(provider) = canterlot_proto::harness::provider_of(&harness) {
+                            crate::limits::share_provider(
+                                &mut *conn,
+                                provider,
+                                &delivery.account,
+                            )
+                            .await?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let lock_queue = current.kind == "deliver_input"
                 || model_work(&current.kind)
                 || current.kind == "start_execution";
+            let mut admission_queue: Option<crate::delivery::LockedQueue> = None;
             if lock_queue && let Some(cid) = current.conversation_id {
-                sqlx::query(
-                    "select conversation_id from queue_state where conversation_id = $1 for update",
+                admission_queue = sqlx::query_as(
+                    "select * from queue_state where conversation_id = $1 for update",
                 )
                 .bind(cid)
-                .execute(&mut *conn)
+                .fetch_optional(&mut *conn)
                 .await?;
             }
             let Some(locked) = fresh_command(&mut *conn, id, attempt, true).await? else {
@@ -1251,7 +1322,132 @@ async fn claim_for_send_inner(
                 withhold(conn, id, &kind, attempt).await?;
                 return Ok(None);
             }
-            sqlx::query_as::<_, Claim>(
+            let mut stamped_assignment = false;
+            if kind == "deliver_input" && locked.claimed_at.is_none() {
+                let Some(conversation_id) = conversation_id else {
+                    return Ok(None);
+                };
+                let conv: Option<(Uuid, Uuid, String, String)> = sqlx::query_as(
+                    "select owner_id, machine_id, harness, model
+                       from conversations where id=$1",
+                )
+                .bind(conversation_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let Some((owner_id, conv_machine, harness, current_model)) = conv else {
+                    return Ok(None);
+                };
+                if conv_machine != machine_id {
+                    return Ok(None);
+                }
+                let settings_model = payload
+                    .as_ref()
+                    .and_then(|value| value.get("settings"))
+                    .and_then(|settings| settings.get("model"))
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_owned);
+                let pending = settings_model.is_some();
+                let sent_model = settings_model.unwrap_or(current_model);
+                let Some(snapshot) = stable_claim_snapshot(&mut *conn, owner_id).await? else {
+                    return Ok(None);
+                };
+                let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+                    &snapshot,
+                    owner_id,
+                    machine_id,
+                    &harness,
+                    &sent_model,
+                    pending,
+                );
+                match &delivery.identity {
+                    crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
+                        if !crate::executions::try_share_provider(
+                            &mut *conn,
+                            &pair.subscription,
+                            &pair.account,
+                        )
+                        .await?
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+                        if let Some(provider) = canterlot_proto::harness::provider_of(&harness)
+                            && !crate::executions::try_share_provider(
+                                &mut *conn,
+                                provider,
+                                &delivery.account,
+                            )
+                            .await?
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    _ => {}
+                }
+                let Some(queue) = admission_queue.as_ref() else {
+                    return Ok(None);
+                };
+                let requires_assignment = matches!(
+                    &delivery.identity,
+                    crate::quota_identity::QuotaIdentity::Subscription { .. }
+                        | crate::quota_identity::QuotaIdentity::Outside { .. }
+                );
+                if requires_assignment && (execution_id.is_none() || execution_generation.is_none())
+                {
+                    return Ok(None);
+                }
+                let now: chrono::DateTime<chrono::Utc> =
+                    sqlx::query_scalar("select clock_timestamp()")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                let context = crate::crunch::ClaimQuotaContext {
+                    owner_id,
+                    conversation_id,
+                    command_id: id,
+                    dispatch_attempt: attempt,
+                    machine_id,
+                    execution_id: execution_id.unwrap_or_default(),
+                    execution_generation: execution_generation.unwrap_or_default(),
+                    harness: &harness,
+                    sent_model: &sent_model,
+                    pending,
+                    queue,
+                    snapshot: &snapshot,
+                    now,
+                };
+                match crate::crunch::decide_claim_in_tx(&mut *conn, &context).await? {
+                    crate::crunch::ClaimQuotaDecision::Allow {
+                        assignment: Some(assignment),
+                    } => match crate::quota_store::record_dispatch_assignment_in_tx(
+                        &mut *conn,
+                        assignment.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(_) => stamped_assignment = true,
+                        Err(crate::quota_store::QuotaStoreError::Db(error)) => return Err(error),
+                        Err(_) => return Ok(None),
+                    },
+                    crate::crunch::ClaimQuotaDecision::Allow { assignment: None } => {}
+                    crate::crunch::ClaimQuotaDecision::Blocked { reason, hold } => {
+                        apply_input_receipt_in_tx(
+                            &mut *conn,
+                            id,
+                            attempt,
+                            InputReceipt::DispatchBlocked {
+                                reason: reason.to_owned(),
+                                hold,
+                            },
+                            Uuid::now_v7(),
+                        )
+                        .await?;
+                        return Ok(None);
+                    }
+                }
+            }
+            let claimed = sqlx::query_as::<_, Claim>(
                 "with prev as (
                      select id, dispatch_claimed_at from commands
                      where id = $1 and dispatch_attempt = $2 and delivery_state = 'pending'
@@ -1266,7 +1462,13 @@ async fn claim_for_send_inner(
             .bind(id)
             .bind(attempt)
             .fetch_optional(&mut *conn)
-            .await
+            .await?;
+            if stamped_assignment && claimed.is_none() {
+                return Err(sqlx::Error::Protocol(
+                    "dispatch assignment lost its first claim".into(),
+                ));
+            }
+            Ok(claimed)
         })
     })
     .await

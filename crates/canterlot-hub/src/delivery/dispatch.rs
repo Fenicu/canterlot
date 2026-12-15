@@ -38,6 +38,9 @@ pub enum BlockReason {
     },
     /// Защищённая копия: обычная выдача запрещена, включая приставку родителя.
     GuardedCopy,
+    /// Конфликт или потерянная цель ручной привязки: автоматический запуск ждёт,
+    /// пока владелец исправит привязку; неизвестность не считается разрешением.
+    BindingConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,44 +57,89 @@ pub enum DispatchOutcome {
     Empty,
 }
 
-/// Флаг резерва читается без блокировки: между commit наблюдения и правилом ход не начнётся.
+/// Резерв читается по эффективной паре резолвера без блокировки: окончательное
+/// решение всё равно перепроверяется под замком пары на первом захвате outbox.
 pub(crate) async fn derived_reserve(
     conn: &mut sqlx::PgConnection,
     conversation_id: Uuid,
 ) -> Result<Option<HoldReason>, sqlx::Error> {
-    let (harness, machine_id, overridden): (String, Uuid, bool) = sqlx::query_as(
-        "select harness, machine_id, coalesce(reserve_override_until > clock_timestamp(), false) from conversations where id = $1",
-    )
-    .bind(conversation_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    let Some(provider) = canterlot_proto::harness::provider_of(&harness).filter(|_| !overridden)
+    let Some(delivery) =
+        crate::limits_exemption::next_resolved_in_tx(&mut *conn, conversation_id).await?
     else {
         return Ok(None);
     };
-    // Следующая доставка на модель без подписки резерв харнесса не тратит.
-    if crate::limits_exemption::next_delivery_in_tx(&mut *conn, conversation_id)
-        .await?
-        .is_some_and(|delivery| delivery.exempt)
-    {
-        return Ok(None);
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
+    match &delivery.identity {
+        crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
+            if !crate::subscription_registry::by_id(&pair.subscription).is_some_and(
+                |subscription| {
+                    subscription
+                        .windows
+                        .contains(&crate::limits::Window::Weekly)
+                },
+            ) {
+                return Ok(None);
+            }
+            let Some(binding) = delivery.binding() else {
+                return Ok(None);
+            };
+            if crate::crunch::reserve_override_active_in_tx(
+                &mut *conn,
+                binding.owner_id,
+                conversation_id,
+                pair,
+                binding,
+                now,
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+            let reserve: Option<Option<chrono::DateTime<chrono::Utc>>> = sqlx::query_scalar(
+                "select coalesce(weekly_reserve_resets_at, weekly_resets_at) from provider_limits
+                 where provider = $1 and account = $2 and weekly_reserve_active",
+            )
+            .bind(&pair.subscription)
+            .bind(&pair.account)
+            .fetch_optional(conn)
+            .await?;
+            Ok(reserve.map(|resets_at| HoldReason::WeeklyReserve {
+                provider: pair.subscription.clone(),
+                account: pair.account.clone(),
+                resets_at,
+            }))
+        }
+        crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+            let Some(provider) = canterlot_proto::harness::provider_of(&delivery.harness) else {
+                return Ok(None);
+            };
+            let overridden: bool =
+                sqlx::query_scalar("select coalesce(reserve_override_until > clock_timestamp(), false) from conversations where id = $1")
+                    .bind(conversation_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            if overridden {
+                return Ok(None);
+            }
+            let account = &delivery.account;
+            let reserve: Option<Option<chrono::DateTime<chrono::Utc>>> = sqlx::query_scalar(
+                "select coalesce(weekly_reserve_resets_at, weekly_resets_at) from provider_limits
+                 where provider = $1 and account = $2 and weekly_reserve_active",
+            )
+            .bind(provider)
+            .bind(account)
+            .fetch_optional(conn)
+            .await?;
+            Ok(reserve.map(|resets_at| HoldReason::WeeklyReserve {
+                provider: provider.into(),
+                account: account.clone(),
+                resets_at,
+            }))
+        }
+        _ => Ok(None),
     }
-    // Резерв считается по учётной записи харнесса на машине разговора: чужая подписка
-    // этот разговор не держит.
-    let account = crate::limits::harness_account(&mut *conn, machine_id, &harness).await?;
-    let reserve: Option<Option<chrono::DateTime<chrono::Utc>>> = sqlx::query_scalar(
-        "select coalesce(weekly_reserve_resets_at, weekly_resets_at) from provider_limits
-         where provider = $1 and account = $2 and weekly_reserve_active",
-    )
-    .bind(provider)
-    .bind(&account)
-    .fetch_optional(conn)
-    .await?;
-    Ok(reserve.map(|resets_at| HoldReason::WeeklyReserve {
-        provider: provider.into(),
-        account,
-        resets_at,
-    }))
 }
 
 pub async fn dispatch_next(
@@ -124,6 +172,12 @@ pub async fn dispatch_next(
     crate::crunch::reconcile_exemption_in_tx(&mut *conn, conversation_id, &mut queue, correlation_id)
         .await?;
     let mut reasons = Vec::new();
+    if crate::limits_exemption::next_resolved_in_tx(&mut *conn, conversation_id)
+        .await?
+        .is_some_and(|delivery| delivery.conflict())
+    {
+        reasons.push(BlockReason::BindingConflict);
+    }
     // Забор отката: отгороженному исполнению ввод не уходит, пока оно не кончится.
     let retiring = crate::rewinds::live_fenced(&mut *conn, conversation_id).await?;
     if retiring != queue.hold_reasons.0.contains(&HoldReason::RewindRetiring) {

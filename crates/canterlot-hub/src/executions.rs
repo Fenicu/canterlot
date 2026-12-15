@@ -323,24 +323,82 @@ pub(crate) async fn share_provider_in_tx(
     owner_id: Uuid,
     conversation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let found: Option<(String, Uuid)> =
-        sqlx::query_as("select harness, machine_id from conversations where id=$1 and owner_id=$2")
-            .bind(conversation_id)
-            .bind(owner_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if let Some((harness, machine_id)) = found
-        && let Some(provider) = canterlot_proto::harness::provider_of(&harness)
-    {
+    let found: Option<(Uuid, String, String, Option<serde_json::Value>)> = sqlx::query_as(
+        "select machine_id, harness, model, pending_settings from conversations
+          where id=$1 and owner_id=$2",
+    )
+    .bind(conversation_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((machine_id, harness, current, pending)) = found else {
+        return Ok(());
+    };
+    let mut pairs = std::collections::BTreeSet::new();
+    let snapshot = {
+        let mut value = None;
+        for _ in 0..4 {
+            if let Some(snapshot) =
+                crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await?
+            {
+                value = Some(snapshot);
+                break;
+            }
+        }
+        value
+    };
+    if let Some(snapshot) = snapshot {
+        let pending_model = pending
+            .as_ref()
+            .and_then(|value| value.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|model| !model.is_empty());
+        for (model, pending) in [
+            (current.as_str(), false),
+            (pending_model.unwrap_or(&current), pending_model.is_some()),
+        ] {
+            let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+                &snapshot, owner_id, machine_id, &harness, model, pending,
+            );
+            match &delivery.identity {
+                crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
+                    pairs.insert((pair.subscription.clone(), pair.account.clone()));
+                }
+                crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+                    if let Some(provider) = canterlot_proto::harness::provider_of(&harness) {
+                        pairs.insert((provider.to_owned(), delivery.account.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if let Some(provider) = canterlot_proto::harness::provider_of(&harness) {
         let account = crate::limits::harness_account(conn, machine_id, &harness).await?;
-        crate::limits::share_provider(conn, provider, &account).await?;
+        pairs.insert((provider.to_owned(), account));
+    }
+    for (provider, account) in pairs {
+        crate::limits::share_provider(conn, &provider, &account).await?;
     }
     Ok(())
 }
 
 /// Строка пары без ожидания: уже взятая своей транзакцией или свободная. `false` — она занята
 /// либо её ещё нет: своя вставка ждала бы ту, что заводит строку прямо сейчас.
-async fn try_share_provider(
+async fn stable_execution_snapshot(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<Option<crate::quota_identity::QuotaSnapshot>, sqlx::Error> {
+    for _ in 0..4 {
+        if let Some(snapshot) =
+            crate::quota_snapshot::load_snapshot_guarded_in_tx(&mut *conn, owner_id).await?
+        {
+            return Ok(Some(snapshot));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) async fn try_share_provider(
     conn: &mut PgConnection,
     provider: &str,
     account: &str,
@@ -443,27 +501,36 @@ async fn start_in_tx_with_native_impl(
     {
         return Err(ExecutionError::MachineIsRunner);
     }
-    // Строка пары раньше очереди: возобновление и вход в резерв сериализуются.
-    let provider = found
-        .as_ref()
-        .and_then(|(harness, _, _)| canterlot_proto::harness::provider_of(harness));
-    let account = match &found {
-        Some((harness, machine_id, _)) => {
-            crate::limits::harness_account(conn, *machine_id, harness).await?
+    // Строки старых и новых эффективных пар берутся до очереди и без ожидания:
+    // возобновление и вход в резерв сериализуются с правилом резерва.
+    if found.is_some() {
+        let mut candidates = std::collections::BTreeSet::new();
+        let deliveries = [
+            crate::limits_exemption::confirmed_resolved_in_tx(&mut *conn, conversation_id)
+                .await
+                .map_err(ExecutionError::Db)?,
+            crate::limits_exemption::next_resolved_in_tx(&mut *conn, conversation_id)
+                .await
+                .map_err(ExecutionError::Db)?,
+        ];
+        for delivery in deliveries.into_iter().flatten() {
+            match &delivery.identity {
+                crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
+                    candidates.insert((pair.subscription.clone(), pair.account.clone()));
+                }
+                crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+                    if let Some(provider) = canterlot_proto::harness::provider_of(&delivery.harness)
+                    {
+                        candidates.insert((provider.to_owned(), delivery.account.clone()));
+                    }
+                }
+                _ => {}
+            }
         }
-        None => crate::model::owner_account(),
-    };
-    if let Some(provider) = provider {
-        if !try_share_provider(conn, provider, &account).await? {
-            return Err(ExecutionError::ProviderBusy);
-        }
-        // Отчёт машины мог сменить запись, пока строка не была взята: харнесс, которого в
-        // отчётах не было (запасная `owner`), появляется под другой записью без всяких замков
-        // строк. Удержание по записи, из которой разговор ушёл, писать нельзя.
-        if let Some((harness, machine_id, _)) = &found
-            && crate::limits::harness_account(conn, *machine_id, harness).await? != account
-        {
-            return Err(ExecutionError::ProviderBusy);
+        for (provider, account) in candidates {
+            if !try_share_provider(conn, &provider, &account).await? {
+                return Err(ExecutionError::ProviderBusy);
+            }
         }
     }
     let mut queue: LockedQueue = sqlx::query_as(
@@ -603,12 +670,33 @@ async fn start_in_tx_with_native_impl(
             .fetch_one(&mut *conn)
             .await?;
     // Запуск несёт действующие настройки, включая только что подтверждённую смену модели.
-    // Модель без подписки снимает лимитные удержания пары харнесса под очередью; обратный
-    // переход оставляет их обычному допуску. Подтверждённый id доказан каталогом при выборе:
-    // его пропажа из карточки машины запуск не отменяет.
-    let launch = crate::limits_exemption::confirmed_delivery_in_tx(conn, conversation_id)
-        .await?
-        .is_some_and(|delivery| delivery.exempt);
+    // Подтверждённый id доказан каталогом при выборе: его пропажа из карточки машины
+    // запуск не отменяет, а решение об удержаниях читает один снимок владельца.
+    let harness: String = row.try_get("harness")?;
+    let Some(snapshot) = stable_execution_snapshot(&mut *conn, owner_id)
+        .await
+        .map_err(ExecutionError::Db)?
+    else {
+        return Err(ExecutionError::ProviderBusy);
+    };
+    let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+        &snapshot, owner_id, machine_id, &harness, &model, false,
+    );
+    match &delivery.identity {
+        crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
+            if !try_share_provider(conn, &pair.subscription, &pair.account).await? {
+                return Err(ExecutionError::ProviderBusy);
+            }
+        }
+        crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+            if let Some(provider) = canterlot_proto::harness::provider_of(&harness)
+                && !try_share_provider(conn, provider, &delivery.account).await?
+            {
+                return Err(ExecutionError::ProviderBusy);
+            }
+        }
+        _ => {}
+    }
     crate::crunch::reconcile_exemption_in_tx(conn, conversation_id, &mut queue, correlation_id)
         .await?;
     // Сессии до выбора режима в форме хранят пустоту: воркер принимает только явный режим.
@@ -795,14 +883,26 @@ async fn start_in_tx_with_native_impl(
         .0
         .retain(|r| *r != HoldReason::NoLiveExecution);
     add_once(&mut queue.hold_reasons.0, HoldReason::ExecutionStarting);
-    let overridden = row
-        .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("reserve_override_until")?
-        .is_some_and(|until| until > chrono::Utc::now());
-    if let Some(provider) = provider.filter(|_| !overridden && !launch) {
-        for hold in crate::crunch::initial_holds_in_tx(conn, provider, &account).await? {
-            if !queue.hold_reasons.0.iter().any(|h| h.same_reserve(&hold)) {
-                queue.hold_reasons.0.push(hold);
-            }
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !crate::quota_snapshot::snapshot_still_current_in_tx(&mut *conn, &snapshot)
+        .await
+        .map_err(ExecutionError::Db)?
+    {
+        return Err(ExecutionError::ProviderBusy);
+    }
+    for hold in crate::crunch::initial_holds_for_delivery_in_tx(
+        conn,
+        owner_id,
+        conversation_id,
+        &delivery,
+        now,
+    )
+    .await?
+    {
+        if !queue.hold_reasons.0.iter().any(|h| h.same_reserve(&hold)) {
+            queue.hold_reasons.0.push(hold);
         }
     }
     queue
