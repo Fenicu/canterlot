@@ -568,24 +568,19 @@ async fn weekly_reserve_end_to_end() {
     assert_eq!(b_detail["activity"]["state"], "quota_paused");
     assert_eq!(b_detail["activity"]["evidence"]["reason"], "weekly_reserve");
 
-    let spent = p
-        .post(
-            &format!("/api/v1/conversations/{b}/spend-reserve"),
-            None,
-            200,
-        )
-        .await;
+    let reserve_path = format!("/api/v1/conversations/{b}/spend-reserve");
+    let legacy = p.call(Method::POST, &reserve_path, None).await;
+    assert_eq!(legacy.status, 400, "old bodyless client is rejected");
+    let view = p.get(&reserve_path).await;
+    assert_eq!(view["state"], "ready");
+    let proof = view["proof"].clone();
+    let spent = p.post(&reserve_path, Some(proof), 200).await;
     assert_eq!(spent, json!("continued"));
     p.answered(b, uuid(&waiting["command_id"]), "ждёт резерва")
         .await;
-    let again = p
-        .post(
-            &format!("/api/v1/conversations/{b}/spend-reserve"),
-            None,
-            200,
-        )
-        .await;
-    assert_eq!(again, json!("already_continued"));
+    let after = p.get(&reserve_path).await;
+    assert_eq!(after["state"], "not_held");
+    assert!(after["proof"].is_null());
     assert!(p.detail(b).await["crunch"]["reserve_override_until"].is_string());
     let a_holds = holds(a).await;
     assert!(

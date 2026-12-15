@@ -5,6 +5,7 @@ import {
   inputExcerpt,
   pauseHoldCards,
   continueOnRun,
+  reserveConfirmation,
   runLabel,
   type Card,
   type CardAction,
@@ -472,6 +473,7 @@ describe("chat/pauseCards", () => {
         crunch: false,
         resumeText: null,
         liveExecution: false,
+        reserveRemainingPct: 5,
         now: NOW,
       });
       if (tc.expectedOmitted) {
@@ -513,10 +515,11 @@ describe("chat/pauseCards", () => {
       resumePending: true,
       resumeText: null,
       liveExecution: false,
+      reserveRemainingPct: 5,
       now: NOW,
     });
     expect(cards.length).toBe(1);
-    expect(cards[0]!.title).toContain(
+    expect(cards[0]!.title).toBe(
       "Пауза: недельный лимит Claude 95% · резерв владельца",
     );
     expect(cards[0]!.body.some((b) => b.includes(RESET_AT_FMT))).toBe(true);
@@ -538,6 +541,71 @@ describe("chat/pauseCards", () => {
     expect(
       otherCards.some((c) => c.actions.some((a) => a.id === "spend_reserve")),
     ).toBe(false);
+  });
+
+  it("weekly_reserve_title_uses_current_settings_not_a_hardcoded_threshold", () => {
+    const q: QueueView = {
+      pause_reasons: [],
+      hold_reasons: [
+        { reason: "weekly_reserve", provider: "claude", resets_at: RESET_AT_ISO },
+      ],
+      queued: 0,
+    };
+    const [ten] = pauseHoldCards(q, {
+      provider: "claude",
+      crunch: false,
+      resumeText: null,
+      liveExecution: false,
+      reserveRemainingPct: 10,
+      now: NOW,
+    });
+    expect(ten!.title).toBe("Пауза: недельный лимит Claude 90% · резерв владельца");
+    const [unknown] = pauseHoldCards(q, {
+      provider: "claude",
+      crunch: false,
+      resumeText: null,
+      liveExecution: false,
+      now: NOW,
+    });
+    expect(unknown!.title).toBe("Пауза: недельный лимит Claude · резерв владельца");
+  });
+
+  it("reserve_confirmation_shows_server_account_model_remainder_reset_and_threshold", () => {
+    const details = {
+      subscription: "codex",
+      subscription_label: "ChatGPT",
+      account: "work",
+      effective_model: "gpt-6.1-sol",
+      pending: true,
+      reserve_remaining_pct: 10,
+      reserve_used_pct: 90,
+      weekly_remaining_pct: 4.5,
+      weekly_used_permille: 955,
+      weekly_resets_at: RESET_AT_ISO,
+      weekly_observed_at: "2026-10-29T11:00:00.000Z",
+    };
+    const info = reserveConfirmation(details, NOW);
+    expect(info.subscription).toBe("ChatGPT · work");
+    expect(info.model).toBe("gpt-6.1-sol (ожидающая смена)");
+    expect(info.remaining).toBe("Остаток недели: 4,5%");
+    expect(info.reset).toContain(RESET_AT_FMT);
+    expect(info.reset).toContain("через");
+    expect(info.threshold).toBe("Резерв владельца: 10% (порог расхода 90%)");
+    expect(info.note).toContain("не меняет оплату");
+    const empty = reserveConfirmation(
+      {
+        ...details,
+        pending: false,
+        weekly_remaining_pct: null,
+        weekly_used_permille: null,
+        weekly_resets_at: null,
+        weekly_observed_at: null,
+      },
+      NOW,
+    );
+    expect(empty.model).toBe("gpt-6.1-sol");
+    expect(empty.remaining).toBe("Остаток недели: данных пока нет");
+    expect(empty.reset).toBe("Сброс недели: время пока неизвестно");
   });
 
   it("weekly_card_promises_automatic_continuation_only_for_resume_pending_crunch_sessions", () => {

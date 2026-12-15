@@ -91,6 +91,18 @@ export class FakeScheduleConflict extends Error {
 	}
 }
 
+/** Отказ действия резерва в форме ответа хаба. */
+export class FakeReserveError extends Error {
+	constructor(
+		readonly status: number,
+		readonly code: string,
+		message: string
+	) {
+		super(message);
+		this.name = 'FakeReserveError';
+	}
+}
+
 /** Отказ настроек показа лимитов в форме ответа хаба: статус, код и необязательное поле. */
 export class FakeLimitDisplayError extends Error {
 	constructor(
@@ -432,6 +444,16 @@ export class FakeHubApi {
 	hibernateIdleMinutes: number | null = 60;
 	readonly promptSuggestions = new Map<string, components['schemas']['PromptSuggestionView']>();
 	readonly limitSettingsKeys: string[] = [];
+	/** Вызовы резерва в порядке прихода: вид, разговор, ключ и показанное доказательство. */
+	readonly reserveCalls: { kind: 'get' | 'prepare' | 'spend'; conversation: string; key?: string; proof?: components['schemas']['ReserveHoldProof'] }[] = [];
+	readonly reservePrepareKeys = new Map<string, components['schemas']['ReserveHoldView']>();
+	readonly reserveSpendKeys = new Map<string, { proofKey: string; outcome: components['schemas']['SpendOutcome'] }>();
+	readonly reserveEpisodes = new Map<string, string>();
+	readonly reserveDeferredEmits = new Set<string>();
+	/** Первый ответ на трату резерва теряется после применения: повтор тем же ключом возвращает исход. */
+	reserveDropSpendResponseOnce = false;
+	/** Сколько раз действие резерва реально применилось: повтор ключа не увеличивает счётчик. */
+	reserveSpendApplied = 0;
 	/** Запросы выключателя удалённой работы: машина, значение и ключ идемпотентности. */
 	readonly remoteWorkCalls: { machine: string; accepts: boolean; key: string }[] = [];
 	/** Код отказа выключателя; `null` — запрос проходит. */
@@ -986,6 +1008,235 @@ export class FakeHubApi {
 			names: renamed ?? this.limitDisplay.names
 		});
 		return this.limitDisplay;
+	}
+
+	private reserveWeeklyHold(id: string): Record<string, unknown> | undefined {
+		const detail = this.details.get(id) as
+			| (Record<string, unknown> & { queue?: { hold_reasons?: unknown[] } })
+			| undefined;
+		const holds = (detail?.queue?.hold_reasons ?? this.list.get(id)?.queue.hold_reasons ?? []) as {
+			reason?: string;
+			provider?: string;
+			account?: string;
+			resets_at?: string | null;
+		}[];
+		return holds.find((hold) => hold?.reason === 'weekly_reserve') as Record<string, unknown> | undefined;
+	}
+
+	private reserveProofKey(proof: components['schemas']['ReserveHoldProof']): string {
+		return [
+			proof.conversation_id,
+			proof.subscription,
+			proof.account,
+			proof.episode_id,
+			proof.conversation_generation,
+			proof.hold_generation,
+			proof.effective_model
+		].join('|');
+	}
+
+	private reserveEpisodeId(id: string): string {
+		let episode = this.reserveEpisodes.get(id);
+		if (!episode) {
+			episode = crypto.randomUUID();
+			this.reserveEpisodes.set(id, episode);
+		}
+		return episode;
+	}
+
+	/** Ответ GET и prepare: текущее удержание и данные подтверждения, без записи в настоящем хабе. */
+	reserveHoldView(id: string, record = true): components['schemas']['ReserveHoldView'] {
+		if (record) this.reserveCalls.push({ kind: 'get', conversation: id });
+		const detail = this.details.get(id) as
+			| (Record<string, unknown> & {
+					_reservePrepareRequired?: boolean;
+					_reserveEpisodeId?: string;
+					_reserveConversationGeneration?: number;
+					_reserveHoldGeneration?: number;
+					queue?: { hold_reasons?: unknown[]; pause_reasons?: unknown[]; run_slot?: string };
+					settings?: {
+						effective?: { model?: string };
+						pending?: { model?: string | null };
+					};
+					model?: string;
+			  })
+			| undefined;
+		if (!detail) throw new FakeReserveError(404, 'not_found', 'Не найдено');
+		const hold = this.reserveWeeklyHold(id);
+		if (!hold) {
+			return { conversation_id: id, state: 'not_held', proof: null, details: null };
+		}
+		const provider = String(hold.provider ?? 'claude');
+		const account = String(hold.account ?? 'owner');
+		const subscription = this.subscriptions.find((item) => item.id === provider);
+		const settings = this.limitSettings ?? this.defaultLimitSettings;
+		const model = String(
+			detail.settings?.effective?.model ?? detail.model ?? this.list.get(id)?.model ?? 'opus'
+		);
+		const pending = Boolean(detail.settings?.pending?.model);
+		const limit = this.limits.find(
+			(item) => item.provider === provider && (item.account ?? 'owner') === account
+		);
+		const weekly = limit?.weekly ?? null;
+		const used = typeof weekly?.used_permille === 'number' ? weekly.used_permille : null;
+		const resetsAt =
+			weekly?.resets_at ?? (typeof hold.resets_at === 'string' ? hold.resets_at : null);
+		const details: components['schemas']['ReserveHoldDetails'] = {
+			subscription: provider,
+			subscription_label: subscription?.label ?? provider,
+			account,
+			effective_model: model,
+			pending,
+			reserve_remaining_pct: settings.reserve_remaining_pct,
+			reserve_used_pct: 100 - settings.reserve_remaining_pct,
+			weekly_remaining_pct: used === null ? null : (1000 - used) / 10,
+			weekly_used_permille: used,
+			weekly_resets_at: resetsAt,
+			weekly_observed_at: weekly?.observed_at ?? null
+		};
+		if (detail._reservePrepareRequired) {
+			return { conversation_id: id, state: 'prepare_required', proof: null, details };
+		}
+		const episodeId = String(
+			detail._reserveEpisodeId ?? this.reserveEpisodes.get(id) ?? this.reserveEpisodeId(id)
+		);
+		const proof: components['schemas']['ReserveHoldProof'] = {
+			conversation_id: id,
+			subscription: provider,
+			account,
+			episode_id: episodeId,
+			conversation_generation: Number(detail._reserveConversationGeneration ?? 1),
+			hold_generation: Number(detail._reserveHoldGeneration ?? 1),
+			effective_model: model,
+			pending
+		};
+		return { conversation_id: id, state: 'ready', proof, details };
+	}
+
+	/** Явная не-расходная подготовка старого резерва; повтор ключа возвращает прежний вид. */
+	prepareReserve(id: string, key: string): components['schemas']['ReserveHoldView'] {
+		this.reserveCalls.push({ kind: 'prepare', conversation: id, key });
+		const stored = this.reservePrepareKeys.get(key);
+		if (stored) return structuredClone(stored);
+		const detail = this.details.get(id) as
+			| (Record<string, unknown> & { _reservePrepareRequired?: boolean; _reserveEpisodeId?: string })
+			| undefined;
+		if (!detail) throw new FakeReserveError(404, 'not_found', 'Не найдено');
+		if (!this.reserveWeeklyHold(id)) {
+			throw new FakeReserveError(409, 'invalid_state', 'Резерв уже не ждёт подтверждения');
+		}
+		if (detail._reservePrepareRequired) {
+			detail._reservePrepareRequired = false;
+			if (!detail._reserveEpisodeId && !this.reserveEpisodes.has(id)) this.reserveEpisodeId(id);
+		}
+		const view = this.reserveHoldView(id, false);
+		if (view.state !== 'ready') {
+			throw new FakeReserveError(409, 'invalid_state', 'Резерв уже не ждёт подтверждения');
+		}
+		this.reservePrepareKeys.set(key, structuredClone(view));
+		return structuredClone(view);
+	}
+
+	private removeReserveHold(id: string, provider: string, account: string): void {
+		const detail = this.details.get(id) as
+			| (Record<string, unknown> & {
+					queue?: { hold_reasons?: unknown[]; pause_reasons?: unknown[]; run_slot?: string };
+			  })
+			| undefined;
+		const row = this.list.get(id);
+		const filter = (holds: unknown[] | undefined) =>
+			(holds ?? []).filter((item) => {
+				const hold = item as { reason?: string; provider?: string; account?: string };
+				if (hold?.reason !== 'weekly_reserve') return true;
+				return !(
+					String(hold.provider ?? '') === provider &&
+					String(hold.account ?? 'owner') === account
+				);
+			});
+		if (detail?.queue) detail.queue.hold_reasons = filter(detail.queue.hold_reasons);
+		if (row?.queue) row.queue.hold_reasons = filter(row.queue.hold_reasons);
+	}
+
+	private emitReserveQueueChange(id: string): void {
+		const detail = this.details.get(id) as
+			| (Record<string, unknown> & {
+					queue?: { hold_reasons?: unknown[]; pause_reasons?: unknown[]; run_slot?: string };
+			  })
+			| undefined;
+		const queue = detail?.queue ?? {};
+		this.hub.append(`conversation:${id}`, {
+			kind: 'queue_state_changed',
+			conversation_id: id,
+			payload: {
+				pause_reasons: queue.pause_reasons ?? [],
+				hold_reasons: queue.hold_reasons ?? [],
+				run_slot: queue.run_slot ?? 'free'
+			}
+		});
+		this.hub.flush();
+	}
+
+	/** Трата резерва по точному показанному доказательству; ключ повтора хранит исход. */
+	spendReserve(
+		id: string,
+		proof: components['schemas']['ReserveHoldProof'],
+		key: string
+	): { outcome: components['schemas']['SpendOutcome']; dropResponse: boolean } {
+		this.reserveCalls.push({
+			kind: 'spend',
+			conversation: id,
+			key,
+			proof: structuredClone(proof)
+		});
+		const proofKey = this.reserveProofKey(proof);
+		const stored = this.reserveSpendKeys.get(key);
+		if (stored) {
+			if (stored.proofKey !== proofKey) {
+				throw new FakeReserveError(
+					409,
+					'idempotency_conflict',
+					'Ключ идемпотентности уже использован с другим запросом'
+				);
+			}
+			if (this.reserveDeferredEmits.delete(id)) this.emitReserveQueueChange(id);
+			return { outcome: stored.outcome, dropResponse: false };
+		}
+		const detail = this.details.get(id) as
+			| (Record<string, unknown> & {
+					_reservePrepareRequired?: boolean;
+					_spendOutcome?: components['schemas']['SpendOutcome'];
+			  })
+			| undefined;
+		if (!detail) throw new FakeReserveError(404, 'not_found', 'Не найдено');
+		const current = this.reserveHoldView(id, false);
+		if (current.state !== 'ready' || !current.proof) {
+			throw new FakeReserveError(
+				409,
+				'invalid_state',
+				'Действие недопустимо в текущем состоянии'
+			);
+		}
+		if (this.reserveProofKey(current.proof) !== proofKey) {
+			throw new FakeReserveError(
+				409,
+				'invalid_state',
+				'Действие недопустимо в текущем состоянии'
+			);
+		}
+		const outcome: components['schemas']['SpendOutcome'] = detail._spendOutcome ?? 'continued';
+		if (!['continued', 'already_continued', 'not_held'].includes(outcome)) {
+			throw new FakeReserveError(409, 'invalid_state', 'Действие недопустимо в текущем состоянии');
+		}
+		const dropResponse = this.reserveDropSpendResponseOnce;
+		this.reserveDropSpendResponseOnce = false;
+		if (outcome === 'continued') {
+			this.reserveSpendApplied += 1;
+			this.removeReserveHold(id, proof.subscription, proof.account);
+			if (dropResponse) this.reserveDeferredEmits.add(id);
+			else this.emitReserveQueueChange(id);
+		}
+		this.reserveSpendKeys.set(key, { proofKey, outcome });
+		return { outcome, dropResponse };
 	}
 
 	limitSettingsView(): components['schemas']['LimitSettingsView'] {

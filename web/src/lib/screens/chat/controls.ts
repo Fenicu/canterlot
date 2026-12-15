@@ -74,12 +74,53 @@ export async function compactSessionContext(
   );
 }
 
-export async function spendSessionReserve(
+export type ReserveHoldView = components["schemas"]["ReserveHoldView"];
+export type ReserveHoldProof = components["schemas"]["ReserveHoldProof"];
+
+export async function loadReserveHold(
+  conversationId: string,
+): Promise<ReserveHoldView> {
+  const res = await client.getReserveHold(conversationId);
+  return res.data;
+}
+
+/** Явная подготовка старого резерва без расхода: повтор идёт тем же ключом. */
+export async function prepareReserveHold(
   conversationId: string,
   key?: string,
+): Promise<ReserveHoldView> {
+  const res = await once(`reserve-prepare:${conversationId}`, key, (used) =>
+    client.prepareReserveHold(conversationId, used),
+  );
+  return res.data;
+}
+
+function reserveProofScope(
+  conversationId: string,
+  proof: ReserveHoldProof,
+): string {
+  return [
+    "spend",
+    conversationId,
+    proof.conversation_id,
+    proof.subscription,
+    proof.account,
+    proof.episode_id,
+    proof.conversation_generation,
+    proof.hold_generation,
+    proof.effective_model,
+  ].join(":");
+}
+
+export async function spendSessionReserve(
+  conversationId: string,
+  proof: ReserveHoldProof,
+  key?: string,
 ): Promise<{ outcome: SpendOutcome; message?: string }> {
-  const res = await once(`spend:${conversationId}`, key, (used) =>
-    client.spendReserve(conversationId, used),
+  const res = await once(
+    reserveProofScope(conversationId, proof),
+    key,
+    (used) => client.spendReserve(conversationId, proof, used),
   );
   const outcome = res.data;
   let message: string | undefined;

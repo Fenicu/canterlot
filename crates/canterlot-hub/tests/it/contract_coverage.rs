@@ -327,6 +327,8 @@ fn exempt(method: &str, path: &str) -> bool {
         // Ручное обновление справочных данных: ключа нет, а частоту и квоту стережёт сам хаб.
         || (method == "POST" && path == "/api/v1/model-benchmarks/refresh")
         || (method == "POST" && path == "/api/v1/routing-policy/preview")
+        // Предпросмотр привязки источников лимитов ничего не меняет: ключ не нужен.
+        || (method == "POST" && path == "/api/v1/limit-sources/preview")
         || (method == "POST" && path == "/api/v1/search")
         || (method == "POST" && path == "/api/v1/schedules/preview")
         // Отметка присутствия — идемпотентный образец: ключ повтора ничего не добавит.
@@ -910,6 +912,98 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         Some(json!({"input_id":rewindable[1].1,"expected_head_seq":"0"})),
     )
     .await;
+    // Резерв: готовый разговор с эпизодом для траты и сосед с тем же удержанием для подготовки.
+    let spend_ready = testkit::seed_conversation(&pool, owner, machine).await;
+    let prepare_ready = testkit::seed_conversation(&pool, owner, machine).await;
+    let reserve_reset = chrono::Utc::now() + chrono::TimeDelta::days(2);
+    for conversation in [spend_ready, prepare_ready] {
+        sqlx::query(
+            "update conversations set harness='synthetic', model='synthetic-small', effort='high' where id=$1",
+        )
+        .bind(conversation)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("update queue_state set hold_reasons=$2 where conversation_id=$1")
+            .bind(conversation)
+            .bind(json!([{
+                "reason": "weekly_reserve",
+                "provider": "claude",
+                "account": "owner",
+                "resets_at": reserve_reset.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            }]))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                                     weekly_observed_at,weekly_reserve_active,
+                                     weekly_reserve_resets_at,updated_at)
+         values('claude','owner',500,$1,$2,true,$1,clock_timestamp())
+         on conflict(provider,account) do update set
+           weekly_used_permille=500,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,
+           updated_at=clock_timestamp()",
+    )
+    .bind(reserve_reset)
+    .bind(chrono::Utc::now())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into quota_episodes(id,owner_id,subscription,account,kind,window_kind,resets_at,
+                                    config_generation,state,opened_at)
+         values($1,$2,'claude','owner','weekly_reserve','weekly',$3,0,'active',clock_timestamp())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(owner)
+    .bind(reserve_reset)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let reserve_response = client
+        .send(
+            Method::GET,
+            &format!("/api/v1/conversations/{spend_ready}/spend-reserve"),
+            None,
+            None,
+        )
+        .await;
+    assert!(reserve_response.status.is_success());
+    let reserve_proof: Value = reserve_response.json::<Value>()["proof"].clone();
+    let mut changed_proof = reserve_proof.clone();
+    changed_proof["episode_id"] = json!(Uuid::now_v7());
+    let limit_sources_key = json!({
+        "machine_id": machine,
+        "harness": "synthetic",
+        "group": {"kind": "native"},
+    });
+    let limit_sources_action =
+        json!({"kind": "pair", "subscription": "claude", "account": "owner"});
+    let limit_sources_preview = setup(
+        Method::POST,
+        "/api/v1/limit-sources/preview".into(),
+        "setup_limit_sources_preview",
+        Some(json!({
+            "revision": 0,
+            "key": limit_sources_key,
+            "action": limit_sources_action,
+        })),
+    )
+    .await;
+    let limit_sources_put = json!({
+        "revision": 0,
+        "preview_id": limit_sources_preview["preview_id"],
+        "key": limit_sources_key,
+        "action": limit_sources_action,
+    });
+    let limit_sources_changed = json!({
+        "revision": 0,
+        "preview_id": limit_sources_preview["preview_id"],
+        "key": limit_sources_key,
+        "action": {"kind": "auto"},
+    });
     let cases = vec![
         case(
             Method::POST,
@@ -1028,6 +1122,27 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
             Some(
                 json!({"policy":{"task_types":{"smoke":{"title":"Проверка","candidates":[{"harness":"opencode","model":"m"}]}}},"revision":0}),
             ),
+        ),
+        case(
+            Method::POST,
+            "/api/v1/conversations/{id}/spend-reserve",
+            format!("/api/v1/conversations/{spend_ready}/spend-reserve"),
+            Some(reserve_proof),
+            Some(changed_proof),
+        ),
+        case(
+            Method::POST,
+            "/api/v1/conversations/{id}/spend-reserve/prepare",
+            format!("/api/v1/conversations/{prepare_ready}/spend-reserve/prepare"),
+            None,
+            None,
+        ),
+        case(
+            Method::PUT,
+            "/api/v1/limit-sources",
+            "/api/v1/limit-sources".into(),
+            Some(limit_sources_put),
+            Some(limit_sources_changed),
         ),
         case(
             Method::PUT,
@@ -1330,13 +1445,6 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
             Method::POST,
             "/api/v1/conversations/{id}/executions",
             format!("/api/v1/conversations/{id}/executions"),
-            None,
-            None,
-        ),
-        case(
-            Method::POST,
-            "/api/v1/conversations/{id}/spend-reserve",
-            format!("/api/v1/conversations/{id}/spend-reserve"),
             None,
             None,
         ),

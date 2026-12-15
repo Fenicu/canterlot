@@ -394,6 +394,14 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "none",
     message: "Некорректные пороги лимитов",
   },
+  limit_sources_invalid: {
+    action: "none",
+    message: "Некорректная привязка источников лимитов",
+  },
+  limit_sources_conflict: {
+    action: "reload",
+    message: "Источники лимитов изменились, обновите данные",
+  },
   provider_billing_invalid: {
     action: "none",
     message: "Некорректный день оплаты",

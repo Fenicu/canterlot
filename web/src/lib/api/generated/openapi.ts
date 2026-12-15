@@ -1582,10 +1582,35 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * Текущее удержание резерва и данные для подтверждения. Чтение без записи:
+         *     старый резерв без эпизода требует явной подготовки.
+         */
+        get: operations["get__api_v1_conversations__id__spend_reserve"];
+        put?: never;
+        /**
+         * Ручное продолжение одной сессии за счёт недельного резерва до сброса недели.
+         *     Тело — показанное владельцу доказательство удержания; без него действие не
+         *     принимается и старый путь без защиты не остаётся.
+         */
+        post: operations["post__api_v1_conversations__id__spend_reserve"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/conversations/{id}/spend-reserve/prepare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
         get?: never;
         put?: never;
-        /** Ручное продолжение одной сессии за счёт недельного резерва до сброса недели. */
-        post: operations["post__api_v1_conversations__id__spend_reserve"];
+        /** Явная не-расходная подготовка старого активного резерва без эпизода. */
+        post: operations["post__api_v1_conversations__id__spend_reserve_prepare"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1926,6 +1951,38 @@ export interface paths {
         get: operations["get__api_v1_limit_settings"];
         put: operations["put__api_v1_limit_settings"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/limit-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_limit_sources"];
+        put: operations["put__api_v1_limit_sources"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/limit-sources/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_limit_sources_preview"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4091,7 +4148,7 @@ export interface components {
             scope: components["schemas"]["ErrorScope"];
         };
         /** @enum {string} */
-        ErrorCode: "unauthenticated" | "invalid_credentials" | "too_many_attempts" | "session_revoked" | "session_expired" | "reauth_required" | "wrong_password" | "qr_expired" | "qr_approvals_exhausted" | "passkey_rejected" | "no_passkeys" | "passkeys_unavailable" | "origin_rejected" | "invalid_request" | "invalid_offset" | "not_found" | "method_not_allowed" | "idempotency_conflict" | "draft_revision_conflict" | "stale_revision" | "decision_conflict" | "request_not_open" | "decision_invalid" | "cloud_hours_out_of_range" | "resource_limit" | "not_implemented" | "too_many_requests" | "db_unavailable" | "internal" | "queue_full" | "conversation_closed" | "execution_already_live" | "invalid_state" | "not_pending" | "schedule_time_out_of_range" | "too_many_scheduled" | "schedule_invalid" | "schedule_revision_conflict" | "machine_not_found" | "machine_unavailable" | "machine_is_runner" | "machine_not_pending" | "ca_unavailable" | "enroll_endpoint_missing" | "system_conversation" | "machine_offline" | "changed_on_disk" | "too_large" | "invalid_encoding" | "symlink" | "not_regular" | "outside_root" | "parent_missing" | "create_not_allowed" | "session_not_running" | "not_open" | "not_delivered" | "limit" | "capability_missing" | "limits_mismatch" | "harness_unknown" | "harness_auth_required" | "model_unknown" | "model_not_in_catalog" | "effort_not_allowed" | "permission_mode_unknown" | "codex_sandbox_unavailable" | "settings_midsession_unsupported" | "profile_unknown" | "workdir_not_allowed" | "resume_harness_unsupported" | "group_not_found" | "group_name_taken" | "archive_active" | "conversation_deleted" | "conversation_live" | "attachment_not_ready" | "attachment_not_uploadable" | "attachment_unsupported" | "attachment_unavailable" | "offset_mismatch" | "upload_in_progress" | "checksum_mismatch" | "attachment_conflict" | "preset_not_found" | "preset_builtin" | "preset_revision_conflict" | "preset_title_taken" | "preset_limit_reached" | "preset_invalid" | "message_snippet_not_found" | "message_snippet_revision_conflict" | "message_snippet_title_taken" | "message_snippet_limit_reached" | "message_snippet_invalid" | "spawn_whitelist_invalid" | "limit_settings_invalid" | "provider_billing_invalid" | "routing_policy_invalid" | "routing_policy_conflict" | "task_type_unknown" | "no_executor_available" | "machine_busy" | "not_delegated" | "worktree_removed" | "worktree_not_removed" | "too_many_terms" | "term_empty" | "term_too_long" | "duplicate_term" | "version_conflict" | "looks_like_secret" | "subject_exists" | "domain_full" | "bad_level" | "not_latest" | "not_enabled" | "unavailable" | "running" | "half_updated" | "downgrade_refused" | "unknown_release" | "no_restore" | "environment_mismatch" | "low_disk" | "verify_failed" | "file_dropped" | "prepare_timeout" | "updater_rejected" | "benchmarks_refresh_too_soon" | "benchmarks_budget_low" | "benchmarks_disabled";
+        ErrorCode: "unauthenticated" | "invalid_credentials" | "too_many_attempts" | "session_revoked" | "session_expired" | "reauth_required" | "wrong_password" | "qr_expired" | "qr_approvals_exhausted" | "passkey_rejected" | "no_passkeys" | "passkeys_unavailable" | "origin_rejected" | "invalid_request" | "invalid_offset" | "not_found" | "method_not_allowed" | "idempotency_conflict" | "draft_revision_conflict" | "stale_revision" | "decision_conflict" | "request_not_open" | "decision_invalid" | "cloud_hours_out_of_range" | "resource_limit" | "not_implemented" | "too_many_requests" | "db_unavailable" | "internal" | "queue_full" | "conversation_closed" | "execution_already_live" | "invalid_state" | "not_pending" | "schedule_time_out_of_range" | "too_many_scheduled" | "schedule_invalid" | "schedule_revision_conflict" | "machine_not_found" | "machine_unavailable" | "machine_is_runner" | "machine_not_pending" | "ca_unavailable" | "enroll_endpoint_missing" | "system_conversation" | "machine_offline" | "changed_on_disk" | "too_large" | "invalid_encoding" | "symlink" | "not_regular" | "outside_root" | "parent_missing" | "create_not_allowed" | "session_not_running" | "not_open" | "not_delivered" | "limit" | "capability_missing" | "limits_mismatch" | "harness_unknown" | "harness_auth_required" | "model_unknown" | "model_not_in_catalog" | "effort_not_allowed" | "permission_mode_unknown" | "codex_sandbox_unavailable" | "settings_midsession_unsupported" | "profile_unknown" | "workdir_not_allowed" | "resume_harness_unsupported" | "group_not_found" | "group_name_taken" | "archive_active" | "conversation_deleted" | "conversation_live" | "attachment_not_ready" | "attachment_not_uploadable" | "attachment_unsupported" | "attachment_unavailable" | "offset_mismatch" | "upload_in_progress" | "checksum_mismatch" | "attachment_conflict" | "preset_not_found" | "preset_builtin" | "preset_revision_conflict" | "preset_title_taken" | "preset_limit_reached" | "preset_invalid" | "message_snippet_not_found" | "message_snippet_revision_conflict" | "message_snippet_title_taken" | "message_snippet_limit_reached" | "message_snippet_invalid" | "spawn_whitelist_invalid" | "limit_settings_invalid" | "limit_sources_invalid" | "limit_sources_conflict" | "provider_billing_invalid" | "routing_policy_invalid" | "routing_policy_conflict" | "task_type_unknown" | "no_executor_available" | "machine_busy" | "not_delegated" | "worktree_removed" | "worktree_not_removed" | "too_many_terms" | "term_empty" | "term_too_long" | "duplicate_term" | "version_conflict" | "looks_like_secret" | "subject_exists" | "domain_full" | "bad_level" | "not_latest" | "not_enabled" | "unavailable" | "running" | "half_updated" | "downgrade_refused" | "unknown_release" | "no_restore" | "environment_mismatch" | "low_disk" | "verify_failed" | "file_dropped" | "prepare_timeout" | "updater_rejected" | "benchmarks_refresh_too_soon" | "benchmarks_budget_low" | "benchmarks_disabled";
         /** @description Детали ответа владельцу; содержимое решения не должно попадать в журналы ошибок. */
         ErrorDetails: {
             /** @description Разбор кандидатов маршрута (`no_executor_available`): не текст в `reason`. */
@@ -5027,6 +5084,16 @@ export interface components {
             position: number;
             since: string;
         };
+        /** @enum {string} */
+        LimitBindingAvailabilityView: "available" | "orphaned_key" | "orphaned_target" | "invalid_native_target";
+        /** @enum {string} */
+        LimitConflictCode: "foreign_owner" | "unknown_target_machine" | "conflicting_local_labels" | "local_source_label_mismatch" | "manual_target_unavailable" | "invalid_native_override" | "invalid_stored_rule";
+        LimitConflictView: {
+            accounts?: string[];
+            code: components["schemas"]["LimitConflictCode"];
+            target?: components["schemas"]["LimitSourceTargetView"] | null;
+            text: string;
+        };
         /** @description Пометка, которая появляется за `days` дней до события. */
         LimitDaysNote: {
             /** Format: int32 */
@@ -5069,6 +5136,74 @@ export interface components {
             order: string[];
             view: components["schemas"]["LimitDisplayMode"];
         };
+        /** @enum {string} */
+        LimitEvidenceView: "confirmed" | "pending_listed" | "pending_unlisted" | "legacy";
+        /** @enum {string} */
+        LimitImpactEffect: "holds_removed" | "hold_added" | "conflict" | "target_changed" | "authorization_reset" | "unchanged";
+        /** @enum {string} */
+        LimitLegacyCode: "unknown_harness" | "missing_model" | "legacy_model_id" | "unconfirmed_model";
+        LimitLegacyModelView: {
+            harness: string;
+            /** Format: uuid */
+            machine_id: string;
+            machine_name: string;
+            model: string;
+            resolution: components["schemas"]["LimitResolutionView"];
+        };
+        LimitLegacyView: {
+            code: components["schemas"]["LimitLegacyCode"];
+            text: string;
+        };
+        LimitMachineView: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        LimitOriginView: {
+            /** @enum {string} */
+            kind: "auto";
+        } | {
+            /** @enum {string} */
+            kind: "manual";
+            /** Format: int64 */
+            revision: number;
+        };
+        LimitPhysicalView: {
+            /** @description Проверенная метка учётной записи; негодная читается как `owner`. */
+            account: string;
+            /** @description Провайдер, от имени которого харнесс сообщает показания. */
+            provider: string;
+        };
+        /** @enum {string} */
+        LimitReadingView: "observed" | "missing";
+        LimitResolutionView: {
+            account: string;
+            evidence: components["schemas"]["LimitEvidenceView"];
+            /** @enum {string} */
+            kind: "subscription";
+            origin: components["schemas"]["LimitOriginView"];
+            readings: components["schemas"]["LimitReadingView"];
+            subscription: string;
+            subscription_label: string;
+            summary: string;
+        } | {
+            evidence: components["schemas"]["LimitEvidenceView"];
+            /** @enum {string} */
+            kind: "outside";
+            origin: components["schemas"]["LimitOriginView"];
+            summary: string;
+        } | {
+            evidence: components["schemas"]["LimitEvidenceView"];
+            /** @enum {string} */
+            kind: "conflict";
+            reason: components["schemas"]["LimitConflictView"];
+            summary: string;
+        } | {
+            /** @enum {string} */
+            kind: "legacy";
+            reason: components["schemas"]["LimitLegacyView"];
+            summary: string;
+        };
         LimitSettings: {
             /**
              * Format: int32
@@ -5093,6 +5228,126 @@ export interface components {
             default_settings: components["schemas"]["LimitSettings"];
             is_default: boolean;
             settings: components["schemas"]["LimitSettings"];
+        };
+        LimitSourceAction: {
+            /** @enum {string} */
+            kind: "auto";
+        } | {
+            account: string;
+            /** @enum {string} */
+            kind: "pair";
+            subscription: string;
+        } | {
+            /** @enum {string} */
+            kind: "outside";
+        };
+        LimitSourceConsumerView: {
+            allows_outside: boolean;
+            group: components["schemas"]["ProviderGroupView"];
+            harness: string;
+            /** Format: uuid */
+            machine_id: string;
+            machine_name: string;
+            models: components["schemas"]["LimitSourceModelView"][];
+            options: components["schemas"]["LimitSourceTargetView"][];
+            physical: components["schemas"]["LimitPhysicalView"];
+            /** Format: int64 */
+            rule_revision?: number | null;
+        };
+        LimitSourceKeyView: {
+            group: components["schemas"]["ProviderGroupView"];
+            harness: string;
+            /** Format: uuid */
+            machine_id: string;
+        };
+        LimitSourceModelView: {
+            model: string;
+            resolution: components["schemas"]["LimitResolutionView"];
+        };
+        LimitSourcePairView: {
+            account: string;
+            machines: components["schemas"]["LimitMachineView"][];
+            readings: components["schemas"]["LimitReadingView"];
+            short_label: string;
+            subscription: string;
+            subscription_label: string;
+            summary: string;
+        };
+        LimitSourceRuleBriefView: {
+            /** Format: int64 */
+            revision?: number | null;
+            saved: boolean;
+            target: components["schemas"]["LimitSourceTargetView"];
+        };
+        LimitSourceRuleView: {
+            availability: components["schemas"]["LimitBindingAvailabilityView"];
+            group: components["schemas"]["ProviderGroupView"];
+            harness: string;
+            /** Format: uuid */
+            machine_id: string;
+            machine_name?: string | null;
+            orphaned: boolean;
+            reset_allowed: boolean;
+            /** Format: int64 */
+            revision: number;
+            summary: string;
+            target: components["schemas"]["LimitSourceTargetView"];
+        };
+        LimitSourceTargetView: {
+            account: string;
+            /** @enum {string} */
+            kind: "pair";
+            short_label: string;
+            subscription: string;
+            subscription_label: string;
+        } | {
+            /** @enum {string} */
+            kind: "outside";
+        };
+        LimitSourcesKeyStateView: {
+            models: components["schemas"]["LimitSourceModelView"][];
+            rule?: components["schemas"]["LimitSourceRuleBriefView"] | null;
+            summary: string;
+        };
+        LimitSourcesPreviewBody: {
+            action: components["schemas"]["LimitSourceAction"];
+            key: components["schemas"]["LimitSourceKeyView"];
+            /** Format: int64 */
+            revision: number;
+        };
+        LimitSourcesPreviewView: {
+            action: components["schemas"]["LimitSourceAction"];
+            changed: boolean;
+            current: components["schemas"]["LimitSourcesKeyStateView"];
+            group: components["schemas"]["ProviderGroupView"];
+            harness: string;
+            impacts: components["schemas"]["LimitWaitingImpactView"][];
+            /** Format: uuid */
+            machine_id: string;
+            machine_name?: string | null;
+            notice: string;
+            preview_id: string;
+            proposed: components["schemas"]["LimitSourcesKeyStateView"];
+            reason: string;
+            /** Format: int64 */
+            revision: number;
+        };
+        LimitSourcesPutBody: {
+            action: components["schemas"]["LimitSourceAction"];
+            key: components["schemas"]["LimitSourceKeyView"];
+            preview_id: string;
+            /** Format: int64 */
+            revision: number;
+        };
+        LimitSourcesView: {
+            consumers: components["schemas"]["LimitSourceConsumerView"][];
+            legacy: components["schemas"]["LimitLegacyModelView"][];
+            machines: components["schemas"]["LimitMachineView"][];
+            notice: string;
+            /** Format: int64 */
+            revision: number;
+            rules: components["schemas"]["LimitSourceRuleView"][];
+            sources: components["schemas"]["LimitSourcePairView"][];
         };
         LimitThresholdsView: {
             /**
@@ -5122,6 +5377,25 @@ export interface components {
         };
         LimitToggleNote: {
             enabled: boolean;
+        };
+        LimitWaitingImpactView: {
+            /** Format: uuid */
+            conversation_id: string;
+            current: components["schemas"]["LimitWaitingStateView"];
+            effect: components["schemas"]["LimitImpactEffect"];
+            proposed: components["schemas"]["LimitWaitingStateView"];
+            /** Format: int64 */
+            queued_inputs: number;
+            reason: string;
+            reserve_revoked: boolean;
+            title: string;
+            /** Format: int64 */
+            wakes_cancelled: number;
+        };
+        LimitWaitingStateView: {
+            other_waiting: boolean;
+            target: string;
+            waiting: string[];
         };
         /** @enum {string} */
         LimitWindowKind: "five_hour" | "weekly" | "monthly" | "weekly_fable";
@@ -6428,6 +6702,14 @@ export interface components {
              */
             today: string;
         };
+        ProviderGroupView: {
+            /** @enum {string} */
+            kind: "native";
+        } | {
+            /** @enum {string} */
+            kind: "prefix";
+            prefix: string;
+        };
         /** @description Незакрытый инцидент страницы статуса. */
         ProviderIncident: {
             name: string;
@@ -6721,6 +7003,59 @@ export interface components {
         RequestedAccount: {
             account: string;
             provider: string;
+        };
+        /**
+         * @description Данные для показа владельцу перед подтверждением резерва: что именно тратится
+         *     и какой остаток и срок сброса известны сейчас.
+         */
+        ReserveHoldDetails: {
+            account: string;
+            effective_model: string;
+            pending: boolean;
+            /** Format: int32 */
+            reserve_remaining_pct: number;
+            /** Format: int32 */
+            reserve_used_pct: number;
+            subscription: string;
+            subscription_label: string;
+            weekly_observed_at?: string | null;
+            /** Format: double */
+            weekly_remaining_pct?: number | null;
+            weekly_resets_at?: string | null;
+            /** Format: int32 */
+            weekly_used_permille?: number | null;
+        };
+        /**
+         * @description Идентичность показанного владельцу удержания резерва для действия фазы C:
+         *     общий эпизод окна дополнен поколениями разговора и конкретной причины ожидания.
+         */
+        ReserveHoldProof: {
+            account: string;
+            /** Format: int64 */
+            conversation_generation: number;
+            /** Format: uuid */
+            conversation_id: string;
+            effective_model: string;
+            /** Format: uuid */
+            episode_id: string;
+            /** Format: int64 */
+            hold_generation: number;
+            /** @description Информационно для карточки; подтверждение той же модели не меняет доказательство. */
+            pending: boolean;
+            subscription: string;
+        };
+        /**
+         * @description Состояние действия резерва для разговора.
+         * @enum {string}
+         */
+        ReserveHoldState: "ready" | "prepare_required" | "not_held";
+        /** @description Ответ чтения и явной подготовки резерва; GET не пишет и не заводит эпизод. */
+        ReserveHoldView: {
+            /** Format: uuid */
+            conversation_id: string;
+            details?: components["schemas"]["ReserveHoldDetails"] | null;
+            proof?: components["schemas"]["ReserveHoldProof"] | null;
+            state: components["schemas"]["ReserveHoldState"];
         };
         /** @description Сброс лимитов, подаренный провайдером (сбросы Codex): когда сгорит. */
         ResetView: {
@@ -13603,7 +13938,116 @@ export interface operations {
             };
         };
     };
+    get__api_v1_conversations__id__spend_reserve: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Текущее предложение потратить резерв */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReserveHoldView"];
+                };
+            };
+            /** @description Разговор не найден */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     post__api_v1_conversations__id__spend_reserve: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReserveHoldProof"];
+            };
+        };
+        responses: {
+            /** @description Решение о продолжении за счёт резерва */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpendOutcome"];
+                };
+            };
+            /** @description Разговор не найден */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Доказательство устарело или конфликт ключа */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_conversations__id__spend_reserve_prepare: {
         parameters: {
             query?: never;
             header: {
@@ -13616,7 +14060,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Решение о продолжении за счёт резерва */
+            /** @description Эпизод резерва подготовлен без выдачи разрешения */
             200: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */
@@ -13624,7 +14068,29 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SpendOutcome"];
+                    "application/json": components["schemas"]["ReserveHoldView"];
+                };
+            };
+            /** @description Разговор не найден */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Резерв уже не ждёт подтверждения */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
@@ -14760,6 +15226,159 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LimitSettingsView"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_limit_sources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Источники лимитов и ручные привязки владельца */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitSourcesView"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_limit_sources: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LimitSourcesPutBody"];
+            };
+        };
+        responses: {
+            /** @description Привязка сохранена и ожидающие ходы пересчитаны */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitSourcesView"];
+                };
+            };
+            /** @description Ревизия или предпросмотр устарели */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Негодная привязка */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_limit_sources_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LimitSourcesPreviewBody"];
+            };
+        };
+        responses: {
+            /** @description Предпросмотр привязки без изменений */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitSourcesPreviewView"];
+                };
+            };
+            /** @description Ревизия изменилась */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Негодная привязка */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */

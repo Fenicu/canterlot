@@ -1,0 +1,1652 @@
+//! Источники лимитов: чтение снимка владельца, предпросмотр ручной привязки и
+//! сохранение правила «машина + харнесс + группа» без побочных эффектов при чтении.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, PgPool};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::{
+    conversations::lock_owner,
+    crunch, db,
+    limits::Window,
+    model::{HoldReason, PauseReason},
+    quota_identity::{
+        self, BindingAvailability, BindingKey, BindingOverride, BindingTarget,
+        BindingValidationError, ConflictReason, LegacyReason, ModelEvidence, ProviderGroup,
+        QuotaIdentity, QuotaPair, QuotaSnapshot, ReadingState, ResolutionOrigin, binding_views,
+        resolve, validate_key, validate_target,
+    },
+    quota_snapshot::load_snapshot_in_tx,
+    quota_store::{self, QuotaStoreError},
+    subscription_registry,
+};
+
+const OWNER_NOTICE: &str = "Настройка описывает расход уже подключённого источника и не меняет способ оплаты, входа, модель, соединение, ключи, аккаунты CLI или числовые пороги. Она не разрешает запуск платной модели и не гарантирует остановку идущего запроса или остаток при параллельной работе.";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProviderGroupView {
+    Native,
+    Prefix { prefix: String },
+}
+
+impl ProviderGroupView {
+    fn from_group(group: &ProviderGroup) -> Self {
+        match group {
+            ProviderGroup::Native => Self::Native,
+            ProviderGroup::Prefix(prefix) => Self::Prefix {
+                prefix: prefix.clone(),
+            },
+        }
+    }
+
+    fn to_group(&self) -> ProviderGroup {
+        match self {
+            Self::Native => ProviderGroup::Native,
+            Self::Prefix { prefix } => ProviderGroup::Prefix(prefix.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LimitSourceKeyView {
+    pub machine_id: Uuid,
+    pub harness: String,
+    pub group: ProviderGroupView,
+}
+
+impl LimitSourceKeyView {
+    fn to_key(&self) -> Result<BindingKey, LimitSourcesError> {
+        BindingKey::new(self.machine_id, &self.harness, self.group.to_group())
+            .map_err(|_| LimitSourcesError::InvalidKey)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LimitSourceAction {
+    Auto,
+    Pair {
+        subscription: String,
+        account: String,
+    },
+    Outside,
+}
+
+impl LimitSourceAction {
+    fn target(&self) -> Result<Option<BindingTarget>, LimitSourcesError> {
+        match self {
+            Self::Auto => Ok(None),
+            Self::Outside => Ok(Some(BindingTarget::Outside)),
+            Self::Pair {
+                subscription,
+                account,
+            } => QuotaPair::new(subscription.clone(), account.clone())
+                .map(|pair| Some(BindingTarget::Pair(pair)))
+                .map_err(|_| {
+                    LimitSourcesError::InvalidBinding(BindingValidationError::InvalidTarget)
+                }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LimitSourceTargetView {
+    Pair {
+        subscription: String,
+        subscription_label: String,
+        short_label: String,
+        account: String,
+    },
+    Outside,
+}
+
+fn target_view(target: &BindingTarget) -> LimitSourceTargetView {
+    match target {
+        BindingTarget::Pair(pair) => {
+            let subscription = subscription_registry::by_id(&pair.subscription);
+            LimitSourceTargetView::Pair {
+                subscription: pair.subscription.clone(),
+                subscription_label: subscription
+                    .map(|s| s.label.to_owned())
+                    .unwrap_or_else(|| pair.subscription.clone()),
+                short_label: subscription
+                    .map(|s| s.short_label.to_owned())
+                    .unwrap_or_else(|| pair.subscription.clone()),
+                account: pair.account.clone(),
+            }
+        }
+        BindingTarget::Outside => LimitSourceTargetView::Outside,
+    }
+}
+
+fn target_wire(target: &BindingTarget) -> serde_json::Value {
+    match target {
+        BindingTarget::Pair(pair) => serde_json::json!({
+            "kind": "pair",
+            "subscription": pair.subscription,
+            "account": pair.account,
+        }),
+        BindingTarget::Outside => serde_json::json!({"kind": "outside"}),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitReadingView {
+    Observed,
+    Missing,
+}
+
+impl From<ReadingState> for LimitReadingView {
+    fn from(value: ReadingState) -> Self {
+        match value {
+            ReadingState::Observed => Self::Observed,
+            ReadingState::Missing => Self::Missing,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitEvidenceView {
+    Confirmed,
+    PendingListed,
+    PendingUnlisted,
+    Legacy,
+}
+
+impl From<ModelEvidence> for LimitEvidenceView {
+    fn from(value: ModelEvidence) -> Self {
+        match value {
+            ModelEvidence::Confirmed => Self::Confirmed,
+            ModelEvidence::PendingListed => Self::PendingListed,
+            ModelEvidence::PendingUnlisted => Self::PendingUnlisted,
+            ModelEvidence::Legacy => Self::Legacy,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LimitOriginView {
+    Auto,
+    Manual { revision: i64 },
+}
+
+impl From<ResolutionOrigin> for LimitOriginView {
+    fn from(value: ResolutionOrigin) -> Self {
+        match value {
+            ResolutionOrigin::Auto => Self::Auto,
+            ResolutionOrigin::Manual { revision } => Self::Manual { revision },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitConflictCode {
+    ForeignOwner,
+    UnknownTargetMachine,
+    ConflictingLocalLabels,
+    LocalSourceLabelMismatch,
+    ManualTargetUnavailable,
+    InvalidNativeOverride,
+    InvalidStoredRule,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitConflictView {
+    pub code: LimitConflictCode,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<LimitSourceTargetView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitLegacyCode {
+    UnknownHarness,
+    MissingModel,
+    LegacyModelId,
+    UnconfirmedModel,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitLegacyView {
+    pub code: LimitLegacyCode,
+    pub text: String,
+}
+
+fn pair_display(subscription: &str, account: &str) -> String {
+    let label = subscription_registry::by_id(subscription)
+        .map(|item| item.label)
+        .unwrap_or(subscription);
+    format!("{label}@{account}")
+}
+
+fn origin_text(origin: ResolutionOrigin) -> String {
+    match origin {
+        ResolutionOrigin::Auto => "авто".to_owned(),
+        ResolutionOrigin::Manual { revision } => format!("вручную, ревизия {revision}"),
+    }
+}
+
+fn conflict_view(reason: &ConflictReason) -> LimitConflictView {
+    match reason {
+        ConflictReason::ForeignOwner => LimitConflictView {
+            code: LimitConflictCode::ForeignOwner,
+            text: "Владелец снимка не совпадает".to_owned(),
+            accounts: Vec::new(),
+            target: None,
+        },
+        ConflictReason::UnknownTargetMachine => LimitConflictView {
+            code: LimitConflictCode::UnknownTargetMachine,
+            text: "Машина не найдена у владельца".to_owned(),
+            accounts: Vec::new(),
+            target: None,
+        },
+        ConflictReason::ConflictingLocalLabels { accounts } => LimitConflictView {
+            code: LimitConflictCode::ConflictingLocalLabels,
+            text: format!(
+                "На машине несколько локальных меток одной подписки: {}",
+                accounts.join(", ")
+            ),
+            accounts: accounts.clone(),
+            target: None,
+        },
+        ConflictReason::LocalSourceLabelMismatch { auto, local } => LimitConflictView {
+            code: LimitConflictCode::LocalSourceLabelMismatch,
+            text: format!(
+                "Локальный источник сообщает другую метку ({}); авто правило выбрало бы {auto}; нужна явная привязка",
+                local.join(", ")
+            ),
+            accounts: local.clone(),
+            target: None,
+        },
+        ConflictReason::ManualTargetUnavailable { pair } => LimitConflictView {
+            code: LimitConflictCode::ManualTargetUnavailable,
+            text: format!(
+                "Выбранная пара {} больше не предлагается машинами владельца",
+                pair_display(&pair.subscription, &pair.account)
+            ),
+            accounts: Vec::new(),
+            target: Some(target_view(&BindingTarget::Pair(pair.clone()))),
+        },
+        ConflictReason::InvalidNativeOverride { target, .. } => LimitConflictView {
+            code: LimitConflictCode::InvalidNativeOverride,
+            text: "Нативный источник нельзя отвязать или перенаправить".to_owned(),
+            accounts: Vec::new(),
+            target: Some(target_view(target)),
+        },
+        ConflictReason::InvalidStoredRule => LimitConflictView {
+            code: LimitConflictCode::InvalidStoredRule,
+            text: "Сохранённое правило имеет недопустимый вид; сбросьте его".to_owned(),
+            accounts: Vec::new(),
+            target: None,
+        },
+    }
+}
+
+fn legacy_view(reason: LegacyReason) -> LimitLegacyView {
+    let (code, text) = match reason {
+        LegacyReason::UnknownHarness => (LimitLegacyCode::UnknownHarness, "Харнесс неизвестен"),
+        LegacyReason::MissingModel => (LimitLegacyCode::MissingModel, "Модель не выбрана"),
+        LegacyReason::LegacyModelId => (
+            LimitLegacyCode::LegacyModelId,
+            "Идентификатор модели без провайдера не доказывает подписку или освобождение",
+        ),
+        LegacyReason::UnconfirmedModel => (
+            LimitLegacyCode::UnconfirmedModel,
+            "Модель не подтверждена каталогом машины",
+        ),
+    };
+    LimitLegacyView {
+        code,
+        text: text.to_owned(),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LimitResolutionView {
+    Subscription {
+        subscription: String,
+        subscription_label: String,
+        account: String,
+        origin: LimitOriginView,
+        readings: LimitReadingView,
+        evidence: LimitEvidenceView,
+        summary: String,
+    },
+    Outside {
+        origin: LimitOriginView,
+        evidence: LimitEvidenceView,
+        summary: String,
+    },
+    Conflict {
+        reason: LimitConflictView,
+        evidence: LimitEvidenceView,
+        summary: String,
+    },
+    Legacy {
+        reason: LimitLegacyView,
+        summary: String,
+    },
+}
+
+fn resolution_view(identity: &QuotaIdentity) -> LimitResolutionView {
+    match identity {
+        QuotaIdentity::Subscription {
+            pair,
+            origin,
+            readings,
+            evidence,
+            ..
+        } => {
+            let subscription = subscription_registry::by_id(&pair.subscription);
+            let label = subscription
+                .map(|item| item.label.to_owned())
+                .unwrap_or_else(|| pair.subscription.clone());
+            let readings_view: LimitReadingView = (*readings).into();
+            let mut summary = format!(
+                "Расход подписки: {} ({})",
+                pair_display(&pair.subscription, &pair.account),
+                origin_text(*origin)
+            );
+            if *readings == ReadingState::Missing {
+                summary.push_str("; показаний пока нет");
+            }
+            LimitResolutionView::Subscription {
+                subscription: pair.subscription.clone(),
+                subscription_label: label,
+                account: pair.account.clone(),
+                origin: (*origin).into(),
+                readings: readings_view,
+                evidence: (*evidence).into(),
+                summary,
+            }
+        }
+        QuotaIdentity::Outside {
+            origin, evidence, ..
+        } => LimitResolutionView::Outside {
+            origin: (*origin).into(),
+            evidence: (*evidence).into(),
+            summary: format!("Вне подписки ({})", origin_text(*origin)),
+        },
+        QuotaIdentity::Conflict {
+            reason, evidence, ..
+        } => {
+            let view = conflict_view(reason);
+            let summary = format!("Конфликт привязки: {}", view.text);
+            LimitResolutionView::Conflict {
+                reason: view,
+                evidence: (*evidence).into(),
+                summary,
+            }
+        }
+        QuotaIdentity::LegacyUnknown { reason, .. } => {
+            let view = legacy_view(*reason);
+            LimitResolutionView::Legacy {
+                summary: format!("Неопределённость: {}", view.text),
+                reason: view,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitMachineView {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitPhysicalView {
+    /// Провайдер, от имени которого харнесс сообщает показания.
+    pub provider: String,
+    /// Проверенная метка учётной записи; негодная читается как `owner`.
+    pub account: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitSourceModelView {
+    pub model: String,
+    pub resolution: LimitResolutionView,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitSourceConsumerView {
+    pub machine_id: Uuid,
+    pub machine_name: String,
+    pub harness: String,
+    pub group: ProviderGroupView,
+    pub physical: LimitPhysicalView,
+    pub models: Vec<LimitSourceModelView>,
+    pub options: Vec<LimitSourceTargetView>,
+    pub allows_outside: bool,
+    pub rule_revision: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitSourcePairView {
+    pub subscription: String,
+    pub subscription_label: String,
+    pub short_label: String,
+    pub account: String,
+    pub machines: Vec<LimitMachineView>,
+    pub readings: LimitReadingView,
+    pub summary: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitBindingAvailabilityView {
+    Available,
+    OrphanedKey,
+    OrphanedTarget,
+    InvalidNativeTarget,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitSourceRuleView {
+    pub machine_id: Uuid,
+    pub machine_name: Option<String>,
+    pub harness: String,
+    pub group: ProviderGroupView,
+    pub target: LimitSourceTargetView,
+    pub revision: i64,
+    pub availability: LimitBindingAvailabilityView,
+    pub orphaned: bool,
+    pub reset_allowed: bool,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitLegacyModelView {
+    pub machine_id: Uuid,
+    pub machine_name: String,
+    pub harness: String,
+    pub model: String,
+    pub resolution: LimitResolutionView,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitSourcesView {
+    pub revision: i64,
+    pub machines: Vec<LimitMachineView>,
+    pub sources: Vec<LimitSourcePairView>,
+    pub consumers: Vec<LimitSourceConsumerView>,
+    pub legacy: Vec<LimitLegacyModelView>,
+    pub rules: Vec<LimitSourceRuleView>,
+    pub notice: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LimitSourcesPreviewBody {
+    pub revision: i64,
+    pub key: LimitSourceKeyView,
+    pub action: LimitSourceAction,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LimitSourcesPutBody {
+    pub revision: i64,
+    pub preview_id: String,
+    pub key: LimitSourceKeyView,
+    pub action: LimitSourceAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LimitSourceRuleBriefView {
+    pub target: LimitSourceTargetView,
+    pub revision: Option<i64>,
+    pub saved: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitSourcesKeyStateView {
+    pub rule: Option<LimitSourceRuleBriefView>,
+    pub models: Vec<LimitSourceModelView>,
+    pub summary: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitImpactEffect {
+    HoldsRemoved,
+    HoldAdded,
+    Conflict,
+    TargetChanged,
+    AuthorizationReset,
+    Unchanged,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitWaitingStateView {
+    pub target: String,
+    pub waiting: Vec<String>,
+    pub other_waiting: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitWaitingImpactView {
+    pub conversation_id: Uuid,
+    pub title: String,
+    pub queued_inputs: i64,
+    pub current: LimitWaitingStateView,
+    pub proposed: LimitWaitingStateView,
+    pub effect: LimitImpactEffect,
+    pub reserve_revoked: bool,
+    pub wakes_cancelled: i64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct LimitSourcesPreviewView {
+    pub preview_id: String,
+    pub revision: i64,
+    pub machine_id: Uuid,
+    pub machine_name: Option<String>,
+    pub harness: String,
+    pub group: ProviderGroupView,
+    pub action: LimitSourceAction,
+    pub changed: bool,
+    pub current: LimitSourcesKeyStateView,
+    pub proposed: LimitSourcesKeyStateView,
+    pub reason: String,
+    pub notice: String,
+    pub impacts: Vec<LimitWaitingImpactView>,
+}
+
+#[derive(Debug)]
+pub enum LimitSourcesError {
+    Conflict { current_revision: i64 },
+    InvalidBinding(BindingValidationError),
+    InvalidKey,
+    NoManualRule,
+    InvalidAction(&'static str),
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for LimitSourcesError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Db(error)
+    }
+}
+
+impl From<QuotaStoreError> for LimitSourcesError {
+    fn from(error: QuotaStoreError) -> Self {
+        match error {
+            QuotaStoreError::StaleRevision { current } => Self::Conflict {
+                current_revision: current,
+            },
+            QuotaStoreError::InvalidBinding(error) => Self::InvalidBinding(error),
+            QuotaStoreError::NotFound => {
+                Self::InvalidBinding(BindingValidationError::ForeignMachine)
+            }
+            QuotaStoreError::Db(error) => Self::Db(error),
+            _ => Self::InvalidAction("store_rejected_binding"),
+        }
+    }
+}
+
+fn subscription_order(id: &str) -> usize {
+    subscription_registry::SUBSCRIPTIONS
+        .iter()
+        .position(|item| item.id == id)
+        .unwrap_or(usize::MAX)
+}
+
+fn key_state(
+    snapshot: &QuotaSnapshot,
+    owner_id: Uuid,
+    key: &BindingKey,
+) -> LimitSourcesKeyStateView {
+    let rule = snapshot
+        .overrides
+        .get(key)
+        .map(|rule| LimitSourceRuleBriefView {
+            target: target_view(&rule.target),
+            revision: Some(rule.revision),
+            saved: true,
+        });
+    let mut models = Vec::new();
+    if let Some(harness) = snapshot.harness(key.machine_id, &key.harness) {
+        let mut listed: Vec<String> = harness
+            .models
+            .iter()
+            .filter(|model| {
+                quota_identity::binding_group_for_model(&key.harness, model)
+                    .ok()
+                    .is_some_and(|group| group == key.group)
+            })
+            .cloned()
+            .collect();
+        listed.sort();
+        for model in listed {
+            let identity = resolve(
+                snapshot,
+                &quota_identity::ResolveQuery {
+                    owner_id,
+                    machine_id: key.machine_id,
+                    harness: &key.harness,
+                    model: &model,
+                    evidence: ModelEvidence::Confirmed,
+                },
+            );
+            models.push(LimitSourceModelView {
+                model,
+                resolution: resolution_view(&identity),
+            });
+        }
+    }
+    let summary = if models.is_empty() {
+        if !quota_identity::key_present(snapshot, key) {
+            match rule {
+                Some(_) => "Ключ отсутствует в каталоге машины; сохранённое правило видно и может быть сброшено.".to_owned(),
+                None => "Ключ отсутствует в каталоге машины.".to_owned(),
+            }
+        } else {
+            "В группе нет моделей в каталоге машины.".to_owned()
+        }
+    } else {
+        let unique: BTreeSet<String> = models
+            .iter()
+            .map(|item| resolution_summary(&item.resolution).to_owned())
+            .collect();
+        unique.into_iter().collect::<Vec<_>>().join("; ")
+    };
+    LimitSourcesKeyStateView {
+        rule,
+        models,
+        summary,
+    }
+}
+
+fn resolution_summary(resolution: &LimitResolutionView) -> &str {
+    match resolution {
+        LimitResolutionView::Subscription { summary, .. }
+        | LimitResolutionView::Outside { summary, .. }
+        | LimitResolutionView::Conflict { summary, .. }
+        | LimitResolutionView::Legacy { summary, .. } => summary,
+    }
+}
+
+fn preview_hash(snapshot: &QuotaSnapshot, key: &BindingKey, action: &LimitSourceAction) -> String {
+    let snapshot_value = serde_json::json!({
+        "owner_id": snapshot.owner_id,
+        "binding_revision": snapshot.binding_revision,
+        "config_generation": snapshot.config_generation,
+        "machines": snapshot.machines.values().map(|machine| serde_json::json!({
+            "id": machine.id,
+            "name": machine.name,
+        })).collect::<Vec<_>>(),
+        "harnesses": snapshot.harnesses.values().map(|harness| serde_json::json!({
+            "machine_id": harness.machine_id,
+            "harness": harness.harness,
+            "provider": harness.provider,
+            "account": harness.account,
+            "models": harness.models,
+        })).collect::<Vec<_>>(),
+        "sources": snapshot.sources.values().map(|source| serde_json::json!({
+            "subscription": source.pair.subscription,
+            "account": source.pair.account,
+            "machines": source.machines.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "overrides": snapshot.overrides.values().map(|rule| serde_json::json!({
+            "machine_id": rule.key.machine_id,
+            "harness": rule.key.harness,
+            "group_kind": rule.key.group.kind(),
+            "provider_group": rule.key.group.value(),
+            "target": target_wire(&rule.target),
+            "revision": rule.revision,
+        })).collect::<Vec<_>>(),
+        "generations": snapshot.generations.iter().map(|(key, generation)| serde_json::json!({
+            "machine_id": key.machine_id,
+            "harness": key.harness,
+            "group_kind": key.group.kind(),
+            "provider_group": key.group.value(),
+            "generation": generation,
+        })).collect::<Vec<_>>(),
+        "key": {
+            "machine_id": key.machine_id,
+            "harness": key.harness,
+            "group_kind": key.group.kind(),
+            "provider_group": key.group.value(),
+        },
+        "action": action,
+    });
+    let encoded = serde_json::to_vec(&snapshot_value).expect("preview snapshot serialises");
+    let mut hasher = Sha256::new();
+    hasher.update(b"canterlot:limit-sources-preview:v1:");
+    hasher.update(encoded);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+async fn owned_machine_check(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let owner: Option<Uuid> = sqlx::query_scalar("select owner_id from machines where id=$1")
+        .bind(machine_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(owner.is_none_or(|owner| owner == owner_id))
+}
+
+fn subscription_windows(subscription: &str) -> Vec<Window> {
+    subscription_registry::by_id(subscription)
+        .map(|item| item.windows.to_vec())
+        .unwrap_or_default()
+}
+
+fn window_label(window: &str) -> &str {
+    match window {
+        "five_hour" => "окно 5 часов",
+        "weekly" => "неделя",
+        "monthly" => "месяц",
+        "weekly_fable" => "неделя Fable",
+        other => other,
+    }
+}
+
+fn quota_wait_lines(holds: &[HoldReason], pauses: &[PauseReason]) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let mut other = false;
+    for hold in holds {
+        match hold {
+            HoldReason::WeeklyReserve {
+                provider, account, ..
+            } => lines.push(format!(
+                "Удержание недельного резерва: {}",
+                pair_display(provider, account)
+            )),
+            HoldReason::QuotaExhausted {
+                provider,
+                account,
+                window,
+                ..
+            } => lines.push(format!(
+                "Удержание лимита {} ({})",
+                pair_display(provider, account),
+                window_label(window)
+            )),
+            _ => other = true,
+        }
+    }
+    for pause in pauses {
+        match pause {
+            PauseReason::LimitReached {
+                provider, account, ..
+            } => {
+                let label = provider
+                    .as_deref()
+                    .map(|provider| pair_display(provider, account))
+                    .unwrap_or_else(|| format!("метка {account}"));
+                lines.push(format!("Пауза лимита {label}"));
+            }
+            _ => other = true,
+        }
+    }
+    lines.sort();
+    lines.dedup();
+    (lines, other)
+}
+
+fn hold_matches_pair(provider: &str, account: &str, pair: &QuotaPair, harness: &str) -> bool {
+    if account != pair.account {
+        return false;
+    }
+    provider == pair.subscription
+        || (pair.subscription == "kimi"
+            && provider == "pi"
+            && canterlot_proto::harness::provider_of(harness) == Some("pi"))
+}
+
+fn pause_matches_pair(
+    provider: Option<&str>,
+    account: &str,
+    pair: &QuotaPair,
+    harness: &str,
+    unmetered: bool,
+) -> bool {
+    if unmetered {
+        return false;
+    }
+    let Some(provider) = provider else {
+        return false;
+    };
+    if provider == pair.subscription && account == pair.account {
+        return true;
+    }
+    pair.subscription == "kimi"
+        && provider == "pi"
+        && canterlot_proto::harness::provider_of(harness) == Some("pi")
+        && account == pair.account
+}
+
+fn simulate_holds(
+    delivery: &crate::limits_exemption::ResolvedDelivery,
+    holds: &[HoldReason],
+    pauses: &[PauseReason],
+    reserve_active: &BTreeMap<(String, String), bool>,
+) -> (Vec<HoldReason>, Vec<PauseReason>) {
+    let harness = delivery.harness.as_str();
+    let mut next_holds = holds.to_vec();
+    let mut next_pauses = pauses.to_vec();
+    match &delivery.identity {
+        QuotaIdentity::Conflict { .. } => {}
+        QuotaIdentity::Outside { .. } => {
+            next_holds.retain(|hold| match hold {
+                HoldReason::QuotaExhausted { unmetered, .. } => *unmetered,
+                HoldReason::WeeklyReserve { .. } => false,
+                _ => true,
+            });
+            next_pauses.retain(|pause| match pause {
+                PauseReason::LimitReached { unmetered, .. } => *unmetered,
+                _ => true,
+            });
+        }
+        QuotaIdentity::LegacyUnknown { .. } => {
+            next_holds.retain(|hold| match hold {
+                HoldReason::QuotaExhausted { unmetered, .. } => !*unmetered,
+                HoldReason::WeeklyReserve { .. } => true,
+                _ => true,
+            });
+            next_pauses.retain(|pause| match pause {
+                PauseReason::LimitReached { unmetered, .. } => !*unmetered,
+                _ => true,
+            });
+        }
+        QuotaIdentity::Subscription { pair, .. } => {
+            next_holds.retain(|hold| match hold {
+                HoldReason::QuotaExhausted {
+                    provider,
+                    account,
+                    unmetered: false,
+                    ..
+                } => hold_matches_pair(provider, account, pair, harness),
+                HoldReason::QuotaExhausted {
+                    unmetered: true, ..
+                } => false,
+                HoldReason::WeeklyReserve {
+                    provider, account, ..
+                } => provider == &pair.subscription && account == &pair.account,
+                _ => true,
+            });
+            next_pauses.retain(|pause| match pause {
+                PauseReason::LimitReached {
+                    provider,
+                    account,
+                    unmetered,
+                    ..
+                } => pause_matches_pair(provider.as_deref(), account, pair, harness, *unmetered),
+                _ => true,
+            });
+            let weekly = subscription_windows(&pair.subscription).contains(&Window::Weekly);
+            if weekly {
+                let active = reserve_active
+                    .get(&(pair.subscription.clone(), pair.account.clone()))
+                    .copied()
+                    .unwrap_or(false);
+                if active {
+                    if !next_holds.iter().any(|hold| {
+                        matches!(
+                            hold,
+                            HoldReason::WeeklyReserve { provider, account, .. }
+                                if provider == &pair.subscription && account == &pair.account
+                        )
+                    }) {
+                        next_holds.push(HoldReason::WeeklyReserve {
+                            provider: pair.subscription.clone(),
+                            account: pair.account.clone(),
+                            resets_at: None,
+                        });
+                    }
+                } else {
+                    next_holds.retain(|hold| {
+                        !matches!(
+                            hold,
+                            HoldReason::WeeklyReserve { provider, account, .. }
+                                if provider == &pair.subscription && account == &pair.account
+                        )
+                    });
+                }
+            }
+        }
+    }
+    (next_holds, next_pauses)
+}
+
+#[derive(sqlx::FromRow)]
+struct ConversationWaitRow {
+    id: Uuid,
+    title: String,
+    machine_id: Uuid,
+    harness: String,
+    model: String,
+    pending_settings: Option<serde_json::Value>,
+    hold_reasons: sqlx::types::Json<Vec<HoldReason>>,
+    pause_reasons: sqlx::types::Json<Vec<PauseReason>>,
+    reserve_override_until: Option<chrono::DateTime<Utc>>,
+    queued_inputs: i64,
+    wake_jobs: i64,
+}
+
+fn resolve_row_delivery(
+    snapshot: &QuotaSnapshot,
+    owner_id: Uuid,
+    row: &ConversationWaitRow,
+) -> crate::limits_exemption::ResolvedDelivery {
+    let pending = row
+        .pending_settings
+        .as_ref()
+        .and_then(|value| value.get("model"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|model| !model.is_empty());
+    let model = crate::limits_exemption::next_model(&row.model, row.pending_settings.as_ref());
+    crate::limits_exemption::resolve_command_from_snapshot(
+        snapshot,
+        owner_id,
+        row.machine_id,
+        &row.harness,
+        model,
+        pending,
+    )
+}
+
+async fn build_impacts(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    snapshot: &QuotaSnapshot,
+    proposed_snapshot: &QuotaSnapshot,
+    key: &BindingKey,
+) -> Result<Vec<LimitWaitingImpactView>, sqlx::Error> {
+    let rows: Vec<ConversationWaitRow> = sqlx::query_as(
+        "select c.id,c.title,c.machine_id,c.harness,c.model,c.pending_settings,
+                q.hold_reasons,q.pause_reasons,c.reserve_override_until,
+                (select count(*) from inputs i where i.conversation_id=c.id and i.state='queued') as queued_inputs,
+                (select count(*) from scheduled_jobs j where j.conversation_id=c.id and j.kind='wake' and j.state='pending') as wake_jobs
+           from conversations c join queue_state q on q.conversation_id=c.id
+          where c.owner_id=$1 and c.machine_id=$2 and c.harness=$3
+          order by c.id",
+    )
+    .bind(owner_id)
+    .bind(key.machine_id)
+    .bind(&key.harness)
+    .fetch_all(&mut *conn)
+    .await?;
+    let grants: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "select conversation_id, subscription, account from quota_reserve_grants
+          where owner_id=$1 and revoked_at is null
+          order by conversation_id, subscription, account",
+    )
+    .bind(owner_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut grant_map: BTreeMap<Uuid, Vec<(String, String)>> = BTreeMap::new();
+    for (id, subscription, account) in grants {
+        grant_map
+            .entry(id)
+            .or_default()
+            .push((subscription, account));
+    }
+    let reserve_rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "select provider, account, weekly_reserve_active from provider_limits
+          order by provider, account",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut reserve_active = BTreeMap::new();
+    for (provider, account, active) in reserve_rows {
+        if let Ok(pair) = QuotaPair::new(provider, account)
+            && snapshot.sources.contains_key(&pair)
+        {
+            reserve_active.insert((pair.subscription, pair.account), active);
+        }
+    }
+    let mut impacts = Vec::new();
+    for row in rows {
+        let current_delivery = resolve_row_delivery(snapshot, owner_id, &row);
+        let proposed_delivery = resolve_row_delivery(proposed_snapshot, owner_id, &row);
+        let group =
+            quota_identity::binding_group_for_model(&row.harness, &current_delivery.model).ok();
+        if group.as_ref() != Some(&key.group) {
+            continue;
+        }
+        let has_grant = grant_map.contains_key(&row.id);
+        let has_waiting = !row.hold_reasons.0.is_empty()
+            || !row.pause_reasons.0.is_empty()
+            || row.queued_inputs > 0
+            || row.wake_jobs > 0
+            || has_grant
+            || row.reserve_override_until.is_some();
+        if !has_waiting {
+            continue;
+        }
+        let (current_waiting, current_other) =
+            quota_wait_lines(&row.hold_reasons.0, &row.pause_reasons.0);
+        let current_resolution = resolution_view(&current_delivery.identity);
+        let proposed_resolution = resolution_view(&proposed_delivery.identity);
+        let (proposed_holds, proposed_pauses) = simulate_holds(
+            &proposed_delivery,
+            &row.hold_reasons.0,
+            &row.pause_reasons.0,
+            &reserve_active,
+        );
+        let (proposed_waiting, proposed_other) =
+            quota_wait_lines(&proposed_holds, &proposed_pauses);
+        let reserve_revoked = has_grant || row.reserve_override_until.is_some();
+        let wakes_cancelled = row.wake_jobs;
+        let current_target = resolution_summary(&current_resolution).to_owned();
+        let proposed_target = resolution_summary(&proposed_resolution).to_owned();
+        let removed: Vec<String> = current_waiting
+            .iter()
+            .filter(|line| !proposed_waiting.contains(line))
+            .cloned()
+            .collect();
+        let added: Vec<String> = proposed_waiting
+            .iter()
+            .filter(|line| !current_waiting.contains(line))
+            .cloned()
+            .collect();
+        let conflict_now = matches!(current_delivery.identity, QuotaIdentity::Conflict { .. });
+        let conflict_next = matches!(proposed_delivery.identity, QuotaIdentity::Conflict { .. });
+        let effect = if conflict_next && !conflict_now {
+            LimitImpactEffect::Conflict
+        } else if !removed.is_empty() {
+            LimitImpactEffect::HoldsRemoved
+        } else if !added.is_empty() {
+            LimitImpactEffect::HoldAdded
+        } else if current_target != proposed_target {
+            LimitImpactEffect::TargetChanged
+        } else if reserve_revoked || wakes_cancelled > 0 {
+            LimitImpactEffect::AuthorizationReset
+        } else {
+            LimitImpactEffect::Unchanged
+        };
+        let mut reason_parts = Vec::new();
+        if current_target == proposed_target {
+            reason_parts.push(format!("Цель не изменится: {proposed_target}."));
+        } else {
+            reason_parts.push(format!(
+                "Цель изменится: {current_target} → {proposed_target}."
+            ));
+        }
+        if !removed.is_empty() {
+            reason_parts.push(format!("Снимутся ожидания: {}.", removed.join("; ")));
+        }
+        if !added.is_empty() {
+            reason_parts.push(format!("Появятся ожидания: {}.", added.join("; ")));
+        }
+        if reserve_revoked {
+            reason_parts.push(
+                "Разрешение тратить резерв будет отозвано; подтверждение резерва потребуется заново."
+                    .to_owned(),
+            );
+        }
+        if wakes_cancelled > 0 {
+            reason_parts.push(format!(
+                "Запланированные пробуждения будут отменены: {wakes_cancelled}."
+            ));
+        }
+        if conflict_next && let LimitResolutionView::Conflict { reason, .. } = &proposed_resolution
+        {
+            reason_parts.push(format!(
+                "Автоматический запуск остановится из-за конфликта: {}.",
+                reason.text
+            ));
+        }
+        if proposed_other {
+            reason_parts.push("Другие паузы и удержания очереди сохранятся.".to_owned());
+        }
+        if row.queued_inputs > 0 {
+            reason_parts.push(format!("В очереди ждёт сообщений: {}.", row.queued_inputs));
+        }
+        impacts.push(LimitWaitingImpactView {
+            conversation_id: row.id,
+            title: row.title,
+            queued_inputs: row.queued_inputs,
+            current: LimitWaitingStateView {
+                target: current_target,
+                waiting: current_waiting,
+                other_waiting: current_other,
+            },
+            proposed: LimitWaitingStateView {
+                target: proposed_target,
+                waiting: proposed_waiting,
+                other_waiting: proposed_other,
+            },
+            effect,
+            reserve_revoked,
+            wakes_cancelled,
+            reason: reason_parts.join(" "),
+        });
+    }
+    Ok(impacts)
+}
+
+async fn preview_with_snapshot(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    snapshot: &QuotaSnapshot,
+    revision: i64,
+    key_view: &LimitSourceKeyView,
+    action: &LimitSourceAction,
+) -> Result<LimitSourcesPreviewView, LimitSourcesError> {
+    if revision != snapshot.binding_revision {
+        return Err(LimitSourcesError::Conflict {
+            current_revision: snapshot.binding_revision,
+        });
+    }
+    let key = key_view.to_key()?;
+    let target = action.target()?;
+    match action {
+        LimitSourceAction::Auto => {
+            if !owned_machine_check(conn, owner_id, key.machine_id).await? {
+                return Err(LimitSourcesError::InvalidBinding(
+                    BindingValidationError::ForeignMachine,
+                ));
+            }
+            if !snapshot.overrides.contains_key(&key) {
+                return Err(LimitSourcesError::NoManualRule);
+            }
+        }
+        LimitSourceAction::Pair { .. } | LimitSourceAction::Outside => {
+            validate_key(snapshot, &key).map_err(LimitSourcesError::InvalidBinding)?;
+            if let Some(target) = &target {
+                validate_target(snapshot, &key, target)
+                    .map_err(LimitSourcesError::InvalidBinding)?;
+            }
+        }
+    }
+    let mut proposed_snapshot = snapshot.clone();
+    match action {
+        LimitSourceAction::Auto => {
+            proposed_snapshot.overrides.remove(&key);
+        }
+        _ => {
+            if let Some(target) = target {
+                proposed_snapshot.overrides.insert(
+                    key.clone(),
+                    BindingOverride {
+                        key: key.clone(),
+                        target,
+                        revision: snapshot.binding_revision.saturating_add(1),
+                    },
+                );
+            }
+        }
+    }
+    let current = key_state(snapshot, owner_id, &key);
+    let mut proposed = key_state(&proposed_snapshot, owner_id, &key);
+    if !matches!(action, LimitSourceAction::Auto) {
+        proposed.rule = proposed.rule.map(|mut rule| {
+            rule.saved = false;
+            rule.revision = None;
+            rule
+        });
+    }
+    let machine_name = snapshot
+        .machines
+        .get(&key.machine_id)
+        .map(|machine| machine.name.clone());
+    let impacts = build_impacts(conn, owner_id, snapshot, &proposed_snapshot, &key).await?;
+    let changed = current.rule != proposed.rule
+        || current.summary != proposed.summary
+        || current.models.len() != proposed.models.len()
+        || current.models.iter().zip(&proposed.models).any(|(a, b)| {
+            a.model != b.model
+                || resolution_summary(&a.resolution) != resolution_summary(&b.resolution)
+        })
+        || !impacts.is_empty();
+    let orphan = !quota_identity::key_present(snapshot, &key);
+    let reason = match action {
+        LimitSourceAction::Auto => {
+            if orphan {
+                "Сброс к авто: осиротевшее правило будет удалено, ключ отсутствует в каталоге машины.".to_owned()
+            } else {
+                "Сброс к авто: ключ снова будет определяться по правилам харнесса и модели.".to_owned()
+            }
+        }
+        LimitSourceAction::Outside => {
+            "Явное «Вне подписки»: модели этой группы не будут расходовать квоту подписки. Это не меняет оплату, вход, модель или доступ к платной модели.".to_owned()
+        }
+        LimitSourceAction::Pair {
+            subscription,
+            account,
+        } => format!(
+            "Ручная привязка к {}: модели этой группы будут расходовать выбранную квоту. Это не меняет оплату, вход, модель, соединение, ключи или доступ к модели.",
+            pair_display(subscription, account)
+        ),
+    };
+    Ok(LimitSourcesPreviewView {
+        preview_id: preview_hash(snapshot, &key, action),
+        revision: snapshot.binding_revision,
+        machine_id: key.machine_id,
+        machine_name,
+        harness: key.harness.clone(),
+        group: ProviderGroupView::from_group(&key.group),
+        action: action.clone(),
+        changed,
+        current,
+        proposed,
+        reason,
+        notice: OWNER_NOTICE.to_owned(),
+        impacts,
+    })
+}
+
+pub async fn preview_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    body: &LimitSourcesPreviewBody,
+) -> Result<LimitSourcesPreviewView, LimitSourcesError> {
+    let snapshot = load_snapshot_in_tx(&mut *conn, owner_id).await?;
+    preview_with_snapshot(
+        conn,
+        owner_id,
+        &snapshot,
+        body.revision,
+        &body.key,
+        &body.action,
+    )
+    .await
+}
+
+async fn view_with_snapshot(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    snapshot: &QuotaSnapshot,
+) -> Result<LimitSourcesView, sqlx::Error> {
+    let mut machines: Vec<LimitMachineView> = snapshot
+        .machines
+        .values()
+        .map(|machine| LimitMachineView {
+            id: machine.id,
+            name: machine.name.clone(),
+        })
+        .collect();
+    machines.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+
+    let mut sources: Vec<LimitSourcePairView> = snapshot
+        .sources
+        .values()
+        .map(|source| {
+            let subscription = subscription_registry::by_id(&source.pair.subscription);
+            let reading = snapshot
+                .readings
+                .get(&source.pair)
+                .copied()
+                .unwrap_or(ReadingState::Missing);
+            let mut source_machines: Vec<LimitMachineView> = source
+                .machines
+                .iter()
+                .filter_map(|machine_id| snapshot.machines.get(machine_id))
+                .map(|machine| LimitMachineView {
+                    id: machine.id,
+                    name: machine.name.clone(),
+                })
+                .collect();
+            source_machines.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+            let label = subscription
+                .map(|item| item.label.to_owned())
+                .unwrap_or_else(|| source.pair.subscription.clone());
+            let short = subscription
+                .map(|item| item.short_label.to_owned())
+                .unwrap_or_else(|| source.pair.subscription.clone());
+            let summary = match reading {
+                ReadingState::Observed => format!(
+                    "{}: показания есть",
+                    pair_display(&source.pair.subscription, &source.pair.account)
+                ),
+                ReadingState::Missing => format!(
+                    "{}: показаний пока нет",
+                    pair_display(&source.pair.subscription, &source.pair.account)
+                ),
+            };
+            LimitSourcePairView {
+                subscription: source.pair.subscription.clone(),
+                subscription_label: label,
+                short_label: short,
+                account: source.pair.account.clone(),
+                machines: source_machines,
+                readings: reading.into(),
+                summary,
+            }
+        })
+        .collect();
+    sources.sort_by(|a, b| {
+        subscription_order(&a.subscription)
+            .cmp(&subscription_order(&b.subscription))
+            .then(a.subscription.cmp(&b.subscription))
+            .then(a.account.cmp(&b.account))
+    });
+
+    let mut ordered_harnesses: Vec<_> = snapshot.harnesses.values().collect();
+    ordered_harnesses.sort_by(|a, b| {
+        let ma = snapshot.machines.get(&a.machine_id);
+        let mb = snapshot.machines.get(&b.machine_id);
+        let ma_name = ma.map(|m| m.name.as_str()).unwrap_or("");
+        let mb_name = mb.map(|m| m.name.as_str()).unwrap_or("");
+        ma_name
+            .cmp(mb_name)
+            .then(a.machine_id.cmp(&b.machine_id))
+            .then(a.harness.cmp(&b.harness))
+    });
+    let mut consumers = Vec::new();
+    let mut legacy = Vec::new();
+    for harness in ordered_harnesses {
+        let machine = snapshot.machines.get(&harness.machine_id);
+        let Some(machine) = machine else {
+            continue;
+        };
+        let mut grouped: BTreeMap<ProviderGroup, Vec<String>> = BTreeMap::new();
+        let mut sorted_models = harness.models.clone();
+        sorted_models.sort();
+        for model in &sorted_models {
+            match quota_identity::binding_group_for_model(&harness.harness, model) {
+                Ok(group) => grouped.entry(group).or_default().push(model.clone()),
+                Err(_) => {
+                    let identity = resolve(
+                        snapshot,
+                        &quota_identity::ResolveQuery {
+                            owner_id,
+                            machine_id: harness.machine_id,
+                            harness: &harness.harness,
+                            model,
+                            evidence: ModelEvidence::Confirmed,
+                        },
+                    );
+                    legacy.push(LimitLegacyModelView {
+                        machine_id: harness.machine_id,
+                        machine_name: machine.name.clone(),
+                        harness: harness.harness.clone(),
+                        model: model.clone(),
+                        resolution: resolution_view(&identity),
+                    });
+                }
+            }
+        }
+        if !quota_identity::is_multi_provider_harness(&harness.harness) {
+            grouped.entry(ProviderGroup::Native).or_default();
+        }
+        let account = if canterlot_proto::limits::valid_account(&harness.account) {
+            harness.account.clone()
+        } else {
+            canterlot_proto::limits::OWNER_ACCOUNT.to_owned()
+        };
+        for (group, mut models) in grouped {
+            models.sort();
+            models.dedup();
+            let Ok(key) = BindingKey::new(harness.machine_id, &harness.harness, group.clone())
+            else {
+                continue;
+            };
+            let model_views: Vec<LimitSourceModelView> = models
+                .iter()
+                .map(|model| {
+                    let identity = resolve(
+                        snapshot,
+                        &quota_identity::ResolveQuery {
+                            owner_id,
+                            machine_id: harness.machine_id,
+                            harness: &harness.harness,
+                            model,
+                            evidence: ModelEvidence::Confirmed,
+                        },
+                    );
+                    LimitSourceModelView {
+                        model: model.clone(),
+                        resolution: resolution_view(&identity),
+                    }
+                })
+                .collect();
+            let mut offered_pairs: Vec<QuotaPair> = snapshot.offered_pairs();
+            offered_pairs.sort_by(|a, b| {
+                subscription_order(&a.subscription)
+                    .cmp(&subscription_order(&b.subscription))
+                    .then(a.subscription.cmp(&b.subscription))
+                    .then(a.account.cmp(&b.account))
+            });
+            let mut options = Vec::new();
+            for pair in offered_pairs {
+                let target = BindingTarget::Pair(pair);
+                if validate_target(snapshot, &key, &target).is_ok() {
+                    options.push(target_view(&target));
+                }
+            }
+            let outside = BindingTarget::Outside;
+            let allows_outside = validate_target(snapshot, &key, &outside).is_ok();
+            if allows_outside {
+                options.push(target_view(&outside));
+            }
+            consumers.push(LimitSourceConsumerView {
+                machine_id: harness.machine_id,
+                machine_name: machine.name.clone(),
+                harness: harness.harness.clone(),
+                group: ProviderGroupView::from_group(&group),
+                physical: LimitPhysicalView {
+                    provider: harness.provider.clone(),
+                    account: account.clone(),
+                },
+                models: model_views,
+                options,
+                allows_outside,
+                rule_revision: snapshot.overrides.get(&key).map(|rule| rule.revision),
+            });
+        }
+    }
+    legacy.sort_by(|a, b| {
+        a.machine_name
+            .cmp(&b.machine_name)
+            .then(a.machine_id.cmp(&b.machine_id))
+            .then(a.harness.cmp(&b.harness))
+            .then(a.model.cmp(&b.model))
+    });
+
+    let views = binding_views(snapshot);
+    let missing_machines: Vec<Uuid> = views
+        .iter()
+        .map(|view| view.key.machine_id)
+        .filter(|machine_id| !snapshot.machines.contains_key(machine_id))
+        .collect();
+    let machine_owners: BTreeMap<Uuid, Uuid> = if missing_machines.is_empty() {
+        BTreeMap::new()
+    } else {
+        sqlx::query_as::<_, (Uuid, Uuid)>("select id, owner_id from machines where id = any($1)")
+            .bind(&missing_machines)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect()
+    };
+    let mut rules = Vec::new();
+    for view in views {
+        let machine_name = snapshot
+            .machines
+            .get(&view.key.machine_id)
+            .map(|machine| machine.name.clone());
+        let availability = match view.availability {
+            BindingAvailability::Available => LimitBindingAvailabilityView::Available,
+            BindingAvailability::OrphanedKey => LimitBindingAvailabilityView::OrphanedKey,
+            BindingAvailability::OrphanedTarget => LimitBindingAvailabilityView::OrphanedTarget,
+            BindingAvailability::InvalidNativeTarget => {
+                LimitBindingAvailabilityView::InvalidNativeTarget
+            }
+        };
+        let orphaned = view.availability != BindingAvailability::Available;
+        let reset_allowed = machine_name.is_some()
+            || machine_owners
+                .get(&view.key.machine_id)
+                .is_none_or(|owner| *owner == owner_id);
+        let target = target_view(&view.target);
+        let summary = match availability {
+            LimitBindingAvailabilityView::Available => match &target {
+                LimitSourceTargetView::Pair {
+                    subscription_label,
+                    account,
+                    ..
+                } => format!(
+                    "Ручная привязка ведёт на {subscription_label}@{account} (ревизия {})",
+                    view.revision
+                ),
+                LimitSourceTargetView::Outside => format!(
+                    "Ручная привязка выводит вне подписки (ревизия {})",
+                    view.revision
+                ),
+            },
+            LimitBindingAvailabilityView::OrphanedKey => {
+                "Ключ больше нет в каталоге машины: правило сохранено и может быть сброшено"
+                    .to_owned()
+            }
+            LimitBindingAvailabilityView::OrphanedTarget => {
+                "Цель правила больше не предлагается: правило сохранено и может быть сброшено"
+                    .to_owned()
+            }
+            LimitBindingAvailabilityView::InvalidNativeTarget => {
+                "Правило пытается отвязать или перенаправить нативный источник; сбросьте его"
+                    .to_owned()
+            }
+        };
+        rules.push(LimitSourceRuleView {
+            machine_id: view.key.machine_id,
+            machine_name,
+            harness: view.key.harness.clone(),
+            group: ProviderGroupView::from_group(&view.key.group),
+            target,
+            revision: view.revision,
+            availability,
+            orphaned,
+            reset_allowed,
+            summary,
+        });
+    }
+    rules.sort_by(|a, b| {
+        a.machine_name
+            .cmp(&b.machine_name)
+            .then(a.machine_id.cmp(&b.machine_id))
+            .then(a.harness.cmp(&b.harness))
+            .then(a.group_key().cmp(&b.group_key()))
+    });
+    Ok(LimitSourcesView {
+        revision: snapshot.binding_revision,
+        machines,
+        sources,
+        consumers,
+        legacy,
+        rules,
+        notice: OWNER_NOTICE.to_owned(),
+    })
+}
+
+impl LimitSourceRuleView {
+    fn group_key(&self) -> (u8, &str) {
+        match &self.group {
+            ProviderGroupView::Native => (0, ""),
+            ProviderGroupView::Prefix { prefix } => (1, prefix.as_str()),
+        }
+    }
+}
+
+pub async fn view_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<LimitSourcesView, sqlx::Error> {
+    let snapshot = load_snapshot_in_tx(&mut *conn, owner_id).await?;
+    view_with_snapshot(conn, owner_id, &snapshot).await
+}
+
+pub async fn view(pool: &PgPool, owner_id: Uuid) -> Result<LimitSourcesView, sqlx::Error> {
+    let mut tx = db::begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+    let view = view_in_tx(&mut tx, owner_id).await?;
+    tx.commit().await?;
+    Ok(view)
+}
+
+pub async fn preview(
+    pool: &PgPool,
+    owner_id: Uuid,
+    body: &LimitSourcesPreviewBody,
+) -> Result<LimitSourcesPreviewView, LimitSourcesError> {
+    let mut tx = db::begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+    let view = preview_in_tx(&mut tx, owner_id, body).await?;
+    tx.commit().await?;
+    Ok(view)
+}
+
+pub async fn apply_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    body: &LimitSourcesPutBody,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<(LimitSourcesView, Vec<Uuid>), LimitSourcesError> {
+    let key = body.key.to_key()?;
+    lock_owner(&mut *conn, owner_id).await?;
+    let snapshot = load_snapshot_in_tx(&mut *conn, owner_id).await?;
+    if body.revision != snapshot.binding_revision {
+        return Err(LimitSourcesError::Conflict {
+            current_revision: snapshot.binding_revision,
+        });
+    }
+    if preview_hash(&snapshot, &key, &body.action) != body.preview_id {
+        return Err(LimitSourcesError::Conflict {
+            current_revision: snapshot.binding_revision,
+        });
+    }
+    preview_with_snapshot(
+        conn,
+        owner_id,
+        &snapshot,
+        body.revision,
+        &body.key,
+        &body.action,
+    )
+    .await?;
+    match &body.action {
+        LimitSourceAction::Auto => {
+            quota_store::reset_override_in_tx(&mut *conn, owner_id, &key, body.revision).await?;
+        }
+        LimitSourceAction::Pair { .. } | LimitSourceAction::Outside => {
+            let target = body
+                .action
+                .target()?
+                .ok_or(LimitSourcesError::InvalidAction("missing_target"))?;
+            quota_store::set_override_in_tx(&mut *conn, owner_id, &key, &target, body.revision)
+                .await?;
+        }
+    }
+    let affected =
+        crunch::reconcile_binding_change_in_tx(&mut *conn, owner_id, &key, now, correlation_id)
+            .await?;
+    let view = view_in_tx(&mut *conn, owner_id).await?;
+    Ok((view, affected))
+}
+
+/// Проверка принадлежности машины нужна и тестам/предпросмотру; держим её рядом с сервисом.
+pub async fn machine_owned_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    machine_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    owned_machine_check(conn, owner_id, machine_id).await
+}

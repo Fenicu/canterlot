@@ -54,6 +54,7 @@ pub mod jobs;
 pub mod layers;
 pub mod limit_display;
 pub mod limit_settings;
+pub mod limit_sources;
 pub mod limits;
 pub mod machines;
 pub mod media;
@@ -321,6 +322,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(spawn_queue::routes())
         .merge(suggestion_consent::routes())
         .merge(limit_settings::routes())
+        .merge(limit_sources::routes())
         .merge(limit_display::routes())
         .merge(provider_billing::routes())
         .merge(prompt_suggestions::routes())

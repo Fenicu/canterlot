@@ -1,6 +1,6 @@
 import type { Page, Route } from '@playwright/test';
 import type { FakeHub } from './hub';
-import { FakeDraftConflict, FakeInlineSuggestionError, FakeLimitDisplayError, FakeMemoryError, NUDGE_BUILTIN_TEXT, type FakeHubApi } from './api';
+import { FakeDraftConflict, FakeInlineSuggestionError, FakeLimitDisplayError, FakeMemoryError, FakeReserveError, NUDGE_BUILTIN_TEXT, type FakeHubApi } from './api';
 import { APP_VERSION } from '../version';
 import { answerRange } from './range';
 import { installAuthRoutes } from './auth';
@@ -1164,31 +1164,77 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     await route.fulfill({ status: 200, headers: headers(), json: detail });
   });
 
-  await page.route('**/api/v1/conversations/*/spend-reserve', async (route) => {
-    if (route.request().method() !== 'POST') return route.fallback();
-    const id = new URL(route.request().url()).pathname.split('/').at(-2) ?? '';
-    const detail = api.details.get(id) as (Record<string, unknown> & { _spendOutcome?: string; queue?: { hold_reasons?: { reason?: string }[] } }) | undefined;
-    const outcome = detail?._spendOutcome ?? 'continued';
-
-    if (outcome === 'continued') {
-      if (detail?.queue?.hold_reasons) {
-        detail.queue.hold_reasons = detail.queue.hold_reasons.filter(
-          (h) => h.reason !== 'weekly_reserve'
-        );
-      }
-      hub.append(`conversation:${id}`, {
-        kind: 'queue_state_changed',
-        conversation_id: id,
-        payload: {
-          pause_reasons: [],
-          hold_reasons: [],
-          run_slot: 'free'
-        }
+  await page.route(/\/api\/v1\/conversations\/[^/]+\/spend-reserve(?:\/prepare)?$/, async (route) => {
+    const url = new URL(route.request().url());
+    const parts = url.pathname.split('/');
+    const id = parts[4] ?? '';
+    const prepare = parts[6] === 'prepare';
+    const method = route.request().method();
+    const fail = async (error: unknown) => {
+      if (!(error instanceof FakeReserveError)) throw error;
+      await route.fulfill({
+        status: error.status,
+        headers: headers(),
+        json: errorBody(error.code, error.message)
       });
-      hub.flush();
+    };
+    if (!prepare && method === 'GET') {
+      try {
+        await route.fulfill({ headers: headers(), json: api.reserveHoldView(id) });
+      } catch (error) {
+        await fail(error);
+      }
+      return;
     }
-
-    await route.fulfill({ status: 200, headers: headers(), json: outcome });
+    const key = route.request().headers()['idempotency-key'];
+    if (!key) {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Нужен Idempotency-Key') });
+      return;
+    }
+    if (prepare) {
+      if (method !== 'POST') return route.fallback();
+      try {
+        await route.fulfill({ headers: headers(), json: api.prepareReserve(id, key) });
+      } catch (error) {
+        await fail(error);
+      }
+      return;
+    }
+    if (method !== 'POST') return route.fallback();
+    let body: unknown;
+    try {
+      body = route.request().postDataJSON();
+    } catch {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Некорректный запрос') });
+      return;
+    }
+    const proofKeys = ['conversation_id', 'subscription', 'account', 'episode_id', 'conversation_generation', 'hold_generation', 'effective_model', 'pending'];
+    if (
+      typeof body !== 'object' || body === null || Array.isArray(body) ||
+      Object.keys(body).length !== proofKeys.length ||
+      !proofKeys.every((name) => Object.hasOwn(body as object, name)) ||
+      typeof (body as Record<string, unknown>).conversation_id !== 'string' ||
+      typeof (body as Record<string, unknown>).subscription !== 'string' ||
+      typeof (body as Record<string, unknown>).account !== 'string' ||
+      typeof (body as Record<string, unknown>).episode_id !== 'string' ||
+      typeof (body as Record<string, unknown>).conversation_generation !== 'number' ||
+      typeof (body as Record<string, unknown>).hold_generation !== 'number' ||
+      typeof (body as Record<string, unknown>).effective_model !== 'string' ||
+      typeof (body as Record<string, unknown>).pending !== 'boolean'
+    ) {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Некорректный запрос') });
+      return;
+    }
+    try {
+      const result = api.spendReserve(id, body as Parameters<FakeHubApi['spendReserve']>[1], key);
+      if (result.dropResponse) {
+        await route.abort('failed');
+        return;
+      }
+      await route.fulfill({ headers: headers(), json: result.outcome });
+    } catch (error) {
+      await fail(error);
+    }
   });
 
   await page.route('**/api/v1/conversations/*/stop', async (route) => {

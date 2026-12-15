@@ -4722,12 +4722,27 @@ pub(crate) async fn disable_in_tx(
     release_held_notifications_in_tx(conn, conversation_id, now).await
 }
 
-/// Ручное продолжение одной сессии за счёт резерва; другие сессии сохраняют удержание.
+#[derive(Serialize)]
+struct SpendReserveRequest<'a> {
+    conversation_id: Uuid,
+    proof_conversation_id: Uuid,
+    subscription: &'a str,
+    account: &'a str,
+    episode_id: Uuid,
+    conversation_generation: i64,
+    hold_generation: i64,
+    effective_model: &'a str,
+}
+
+/// Ручное продолжение одной сессии за счёт резерва по предъявленному доказательству
+/// показанного удержания. Голый срок или запрос без доказательства не принимается.
+#[allow(clippy::too_many_arguments)]
 pub async fn spend_reserve(
     pool: &PgPool,
     owner_id: Uuid,
     conversation_id: Uuid,
     key: &str,
+    expected: &ReserveHoldProof,
     now: DateTime<Utc>,
     dispatcher: &Dispatcher,
     correlation_id: Uuid,
@@ -4741,7 +4756,17 @@ pub async fn spend_reserve(
     if found.is_none() {
         return Err(CrunchError::NotFound);
     }
-    let request = json!({"conversation_id": conversation_id});
+    let request = SpendReserveRequest {
+        conversation_id,
+        proof_conversation_id: expected.conversation_id,
+        subscription: &expected.subscription,
+        account: &expected.account,
+        episode_id: expected.episode_id,
+        conversation_generation: expected.conversation_generation,
+        hold_generation: expected.hold_generation,
+        effective_model: &expected.effective_model,
+    };
+    let expected = expected.clone();
     let outcome = idempotency::run_in_tx(
         pool,
         owner_id,
@@ -4750,15 +4775,19 @@ pub async fn spend_reserve(
         &request,
         Some(conversation_id),
         move |conn| {
-            Box::pin(spend_in_tx(
-                conn,
-                owner_id,
-                conversation_id,
-                None,
-                None,
-                now,
-                correlation_id,
-            ))
+            let expected = expected.clone();
+            Box::pin(async move {
+                spend_in_tx(
+                    conn,
+                    owner_id,
+                    conversation_id,
+                    None,
+                    Some(&expected),
+                    now,
+                    correlation_id,
+                )
+                .await
+            })
         },
     )
     .await?;
@@ -4770,7 +4799,8 @@ pub async fn spend_reserve(
 
 /// Идентичность показанного владельцу удержания резерва для действия фазы C:
 /// общий эпизод окна дополнен поколениями разговора и конкретной причины ожидания.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReserveHoldProof {
     pub conversation_id: Uuid,
     pub subscription: String,
@@ -4781,6 +4811,294 @@ pub struct ReserveHoldProof {
     pub effective_model: String,
     /// Информационно для карточки; подтверждение той же модели не меняет доказательство.
     pub pending: bool,
+}
+
+/// Состояние действия резерва для разговора.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReserveHoldState {
+    Ready,
+    PrepareRequired,
+    NotHeld,
+}
+
+/// Данные для показа владельцу перед подтверждением резерва: что именно тратится
+/// и какой остаток и срок сброса известны сейчас.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ReserveHoldDetails {
+    pub subscription: String,
+    pub subscription_label: String,
+    pub account: String,
+    pub effective_model: String,
+    pub pending: bool,
+    pub reserve_remaining_pct: u16,
+    pub reserve_used_pct: u16,
+    pub weekly_remaining_pct: Option<f64>,
+    pub weekly_used_permille: Option<u16>,
+    pub weekly_resets_at: Option<String>,
+    pub weekly_observed_at: Option<String>,
+}
+
+/// Ответ чтения и явной подготовки резерва; GET не пишет и не заводит эпизод.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ReserveHoldView {
+    pub conversation_id: Uuid,
+    pub state: ReserveHoldState,
+    pub proof: Option<ReserveHoldProof>,
+    pub details: Option<ReserveHoldDetails>,
+}
+
+type ReserveLimitRow = (
+    Option<i32>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    bool,
+    Option<DateTime<Utc>>,
+);
+
+async fn reserve_hold_details_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    config: &LimitsConfig,
+    pair: &QuotaPair,
+    delivery: &crate::limits_exemption::ResolvedDelivery,
+) -> Result<ReserveHoldDetails, sqlx::Error> {
+    let settings = crate::limit_settings::effective(&mut *conn, owner_id, config).await?;
+    let row: Option<ReserveLimitRow> = sqlx::query_as(
+        "select weekly_used_permille, weekly_resets_at, weekly_observed_at,
+                weekly_reserve_active, weekly_reserve_resets_at
+           from provider_limits where provider=$1 and account=$2",
+    )
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (used, resets_at, observed_at) = match row {
+        Some((used, current, observed, active, reserve)) => {
+            let reset = if active {
+                let new_window = matches!(
+                    (current, reserve),
+                    (Some(current), Some(stored)) if current > stored + TimeDelta::hours(1)
+                );
+                if new_window {
+                    current.or(reserve)
+                } else {
+                    reserve.or(current)
+                }
+            } else {
+                current
+            };
+            (used, reset, observed)
+        }
+        None => (None, None, None),
+    };
+    let subscription = subscription_registry::by_id(&pair.subscription);
+    Ok(ReserveHoldDetails {
+        subscription: pair.subscription.clone(),
+        subscription_label: subscription
+            .map(|item| item.label.to_owned())
+            .unwrap_or_else(|| pair.subscription.clone()),
+        account: pair.account.clone(),
+        effective_model: delivery.model.clone(),
+        pending: delivery.pending,
+        reserve_remaining_pct: settings.reserve_remaining_pct,
+        reserve_used_pct: settings.reserve_used_pct(),
+        weekly_remaining_pct: used.map(|used| {
+            let remaining_permille = 1000 - used.clamp(0, 1000);
+            f64::from(remaining_permille) / 10.0
+        }),
+        weekly_used_permille: used.map(|used| used.clamp(0, 1000) as u16),
+        weekly_resets_at: resets_at.map(crate::conversations::time),
+        weekly_observed_at: observed_at.map(crate::conversations::time),
+    })
+}
+
+/// Прочитать текущее удержание резерва и данные подтверждения без записи.
+pub async fn reserve_hold_view_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    config: &LimitsConfig,
+) -> Result<ReserveHoldView, CrunchError> {
+    let found: Option<Uuid> =
+        sqlx::query_scalar("select id from conversations where id=$1 and owner_id=$2")
+            .bind(conversation_id)
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if found.is_none() {
+        return Err(CrunchError::NotFound);
+    }
+    let snapshot = load_owner_snapshot_guarded(&mut *conn, owner_id)
+        .await
+        .map_err(CrunchError::Db)?;
+    let Some(delivery) = crate::limits_exemption::resolve_next_for_snapshot_in_tx(
+        &mut *conn,
+        &snapshot,
+        conversation_id,
+    )
+    .await?
+    else {
+        return Ok(ReserveHoldView {
+            conversation_id,
+            state: ReserveHoldState::NotHeld,
+            proof: None,
+            details: None,
+        });
+    };
+    let Some((pair, _)) = spend_target_for_delivery_in_tx(
+        &mut *conn,
+        owner_id,
+        conversation_id,
+        &snapshot,
+        &delivery,
+    )
+    .await?
+    else {
+        return Ok(ReserveHoldView {
+            conversation_id,
+            state: ReserveHoldState::NotHeld,
+            proof: None,
+            details: None,
+        });
+    };
+    let Some(subscription) = subscription_registry::by_id(&pair.subscription) else {
+        return Ok(ReserveHoldView {
+            conversation_id,
+            state: ReserveHoldState::NotHeld,
+            proof: None,
+            details: None,
+        });
+    };
+    if !subscription.windows.contains(&Window::Weekly) {
+        return Ok(ReserveHoldView {
+            conversation_id,
+            state: ReserveHoldState::NotHeld,
+            proof: None,
+            details: None,
+        });
+    }
+    let holds: Option<Json<Vec<HoldReason>>> =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if !holds.is_some_and(|holds| {
+        holds
+            .0
+            .iter()
+            .any(|hold| is_weekly(hold, &pair.subscription, &pair.account))
+    }) {
+        return Ok(ReserveHoldView {
+            conversation_id,
+            state: ReserveHoldState::NotHeld,
+            proof: None,
+            details: None,
+        });
+    }
+    let details =
+        Some(reserve_hold_details_in_tx(&mut *conn, owner_id, config, &pair, &delivery).await?);
+    let episode_id: Option<Uuid> = sqlx::query_scalar(
+        "select id from quota_episodes
+          where owner_id=$1 and subscription=$2 and account=$3
+            and kind='weekly_reserve' and window_kind='weekly' and state='active'
+          order by opened_at desc, id desc limit 1",
+    )
+    .bind(owner_id)
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(episode_id) = episode_id else {
+        return Ok(ReserveHoldView {
+            conversation_id,
+            state: ReserveHoldState::PrepareRequired,
+            proof: None,
+            details,
+        });
+    };
+    let (conversation_generation, hold_generation) =
+        crate::quota_store::current_hold_generation_in_tx(
+            &mut *conn,
+            owner_id,
+            conversation_id,
+            &weekly_key(&pair.subscription, &pair.account),
+        )
+        .await?;
+    Ok(ReserveHoldView {
+        conversation_id,
+        state: ReserveHoldState::Ready,
+        proof: Some(ReserveHoldProof {
+            conversation_id,
+            subscription: pair.subscription,
+            account: pair.account,
+            episode_id,
+            conversation_generation,
+            hold_generation,
+            effective_model: delivery.model,
+            pending: delivery.pending,
+        }),
+        details,
+    })
+}
+
+/// Согласованное чтение без блокировок и записи.
+pub async fn reserve_hold_view(
+    pool: &PgPool,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    config: &LimitsConfig,
+) -> Result<ReserveHoldView, CrunchError> {
+    let mut tx =
+        crate::db::begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+    let view = reserve_hold_view_in_tx(&mut tx, owner_id, conversation_id, config).await?;
+    tx.commit().await?;
+    Ok(view)
+}
+
+/// Явная подготовка старого активного удержания без расхода: идемпотентный
+/// аутентифицированный POST не выдаёт разрешение и не запускает ход.
+pub async fn prepare_reserve(
+    pool: &PgPool,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    key: &str,
+    config: &LimitsConfig,
+    now: DateTime<Utc>,
+    _correlation_id: Uuid,
+) -> Result<ReserveHoldView, CrunchError> {
+    let found: Option<Uuid> =
+        sqlx::query_scalar("select id from conversations where id=$1 and owner_id=$2")
+            .bind(conversation_id)
+            .bind(owner_id)
+            .fetch_optional(pool)
+            .await?;
+    if found.is_none() {
+        return Err(CrunchError::NotFound);
+    }
+    let request = json!({"conversation_id": conversation_id});
+    let config = config.clone();
+    let outcome = idempotency::run_in_tx(
+        pool,
+        owner_id,
+        key,
+        "prepare_reserve",
+        &request,
+        Some(conversation_id),
+        move |conn| {
+            let config = config.clone();
+            Box::pin(async move {
+                let prepared =
+                    initialize_reserve_episode_in_tx(conn, owner_id, conversation_id, now).await?;
+                if prepared.is_none() {
+                    return Err(CrunchError::InvalidState);
+                }
+                reserve_hold_view_in_tx(conn, owner_id, conversation_id, &config).await
+            })
+        },
+    )
+    .await?;
+    Ok(outcome.value)
 }
 
 /// Прочитать текущую идентичность резерва для разговора без записи и блокировок.
@@ -4944,56 +5262,120 @@ pub async fn initialize_reserve_episode_in_tx(
     if resets_at.is_some_and(|at| at <= now) {
         return Ok(None);
     }
-    limits::share_provider(conn, &pair.subscription, &pair.account).await?;
+    if !limits::lock_provider_existing(&mut *conn, &pair.subscription, &pair.account).await? {
+        return Ok(None);
+    }
+    // Перечитываем авторитетный срок уже под замком пары: между первым чтением
+    // и замком окно могло смениться или резерв выключиться.
+    let (active_locked, resets_locked) = reserve_active_reset_in_tx(&mut *conn, &pair).await?;
+    if !active_locked || resets_locked.is_some_and(|at| at <= now) {
+        return Ok(None);
+    }
+    if resets_locked != resets_at {
+        return Err(CrunchError::InvalidState);
+    }
     if !crate::quota_snapshot::snapshot_still_current_in_tx(&mut *conn, &snapshot).await? {
         return Err(CrunchError::InvalidState);
     }
-    let episode = ensure_active_episode_in_tx(
-        &mut *conn,
-        owner_id,
-        &pair,
-        EpisodeKind::WeeklyReserve,
-        Window::Weekly,
-        resets_at,
-        now,
-    )
-    .await
-    .map_err(|error| match error {
-        crate::quota_store::QuotaStoreError::Db(error) => CrunchError::Db(error),
-        _ => CrunchError::InvalidState,
-    })?;
-    let locked_holds: Option<Json<Vec<HoldReason>>> = sqlx::query_scalar(
-        "select hold_reasons from queue_state where conversation_id=$1 for update",
-    )
-    .bind(conversation_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if !locked_holds.is_some_and(|holds| {
-        holds
-            .0
-            .iter()
-            .any(|hold| is_weekly(hold, &pair.subscription, &pair.account))
-    }) {
-        return Ok(None);
-    }
-    let (conversation_generation, hold_generation) =
-        crate::quota_store::current_hold_generation_in_tx(
-            &mut *conn,
+    let mut savepoint = conn.begin().await?; // db::begin: savepoint
+    let outcome: Result<Option<ReserveHoldProof>, CrunchError> = async {
+        let episode = ensure_active_episode_in_tx(
+            &mut savepoint,
+            owner_id,
+            &pair,
+            EpisodeKind::WeeklyReserve,
+            Window::Weekly,
+            resets_at,
+            now,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::quota_store::QuotaStoreError::Db(error) => CrunchError::Db(error),
+            _ => CrunchError::InvalidState,
+        })?;
+        let locked_holds: Option<Json<Vec<HoldReason>>> = sqlx::query_scalar(
+            "select hold_reasons from queue_state where conversation_id=$1 for update",
+        )
+        .bind(conversation_id)
+        .fetch_optional(&mut *savepoint)
+        .await?;
+        if !locked_holds.is_some_and(|holds| {
+            holds
+                .0
+                .iter()
+                .any(|hold| is_weekly(hold, &pair.subscription, &pair.account))
+        }) {
+            return Ok(None);
+        }
+        let fresh_snapshot = load_owner_snapshot_guarded(&mut savepoint, owner_id)
+            .await
+            .map_err(CrunchError::Db)?;
+        if fresh_snapshot.guard() != snapshot.guard() {
+            return Err(CrunchError::InvalidState);
+        }
+        let Some(fresh_delivery) = crate::limits_exemption::resolve_next_for_snapshot_in_tx(
+            &mut savepoint,
+            &fresh_snapshot,
+            conversation_id,
+        )
+        .await?
+        else {
+            return Err(CrunchError::InvalidState);
+        };
+        let Some((fresh_pair, _)) = spend_target_for_delivery_in_tx(
+            &mut savepoint,
             owner_id,
             conversation_id,
-            &weekly_key(&pair.subscription, &pair.account),
+            &fresh_snapshot,
+            &fresh_delivery,
         )
-        .await?;
-    Ok(Some(ReserveHoldProof {
-        conversation_id,
-        subscription: pair.subscription,
-        account: pair.account,
-        episode_id: episode.id,
-        conversation_generation,
-        hold_generation,
-        effective_model: delivery.model.clone(),
-        pending: delivery.pending,
-    }))
+        .await?
+        else {
+            return Err(CrunchError::InvalidState);
+        };
+        if fresh_pair != pair
+            || delivery_signature(&fresh_delivery) != delivery_signature(&delivery)
+        {
+            return Err(CrunchError::InvalidState);
+        }
+        let (still_active, still_reset) = reserve_active_reset_in_tx(&mut savepoint, &pair).await?;
+        if !still_active || still_reset.is_some_and(|at| at <= now) || still_reset != resets_at {
+            return Err(CrunchError::InvalidState);
+        }
+        let (conversation_generation, hold_generation) =
+            crate::quota_store::current_hold_generation_in_tx(
+                &mut savepoint,
+                owner_id,
+                conversation_id,
+                &weekly_key(&pair.subscription, &pair.account),
+            )
+            .await?;
+        Ok(Some(ReserveHoldProof {
+            conversation_id,
+            subscription: pair.subscription.clone(),
+            account: pair.account.clone(),
+            episode_id: episode.id,
+            conversation_generation,
+            hold_generation,
+            effective_model: delivery.model.clone(),
+            pending: delivery.pending,
+        }))
+    }
+    .await;
+    match outcome {
+        Ok(Some(proof)) => {
+            savepoint.commit().await?;
+            Ok(Some(proof))
+        }
+        Ok(None) => {
+            savepoint.rollback().await?;
+            Ok(None)
+        }
+        Err(error) => {
+            let _ = savepoint.rollback().await;
+            Err(error)
+        }
+    }
 }
 
 async fn spend_target_for_delivery_in_tx(
@@ -5061,6 +5443,58 @@ pub async fn spend_reserve_for_episode_in_tx(
     .await
 }
 
+type QuotaWindowUsageRow = (
+    Option<i32>,
+    Option<DateTime<Utc>>,
+    Option<i32>,
+    Option<DateTime<Utc>>,
+    Option<i32>,
+    Option<DateTime<Utc>>,
+    Option<i32>,
+    Option<DateTime<Utc>>,
+);
+
+async fn pair_full_quota_in_tx(
+    conn: &mut PgConnection,
+    pair: &QuotaPair,
+    windows: &[Window],
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<QuotaWindowUsageRow> = sqlx::query_as(
+        "select five_hour_used_permille, five_hour_resets_at,
+                weekly_used_permille, weekly_resets_at,
+                monthly_used_permille, monthly_resets_at,
+                weekly_fable_used_permille, weekly_fable_resets_at
+           from provider_limits where provider=$1 and account=$2",
+    )
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((
+        five_hour_used,
+        five_hour_reset,
+        weekly_used,
+        weekly_reset,
+        monthly_used,
+        monthly_reset,
+        fable_used,
+        fable_reset,
+    )) = row
+    else {
+        return Ok(false);
+    };
+    let checks = [
+        (Window::FiveHour, five_hour_used, five_hour_reset),
+        (Window::Weekly, weekly_used, weekly_reset),
+        (Window::Monthly, monthly_used, monthly_reset),
+        (Window::WeeklyFable, fable_used, fable_reset),
+    ];
+    Ok(checks.into_iter().any(|(window, used, reset)| {
+        windows.contains(&window) && used.unwrap_or(0) >= 1000 && reset.is_none_or(|at| at > now)
+    }))
+}
+
 async fn spend_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -5077,7 +5511,11 @@ async fn spend_in_tx(
             .fetch_optional(&mut *conn)
             .await?;
     if found.is_none() {
-        return Ok(SpendOutcome::NotHeld);
+        return if expected_proof.is_some() {
+            Err(CrunchError::NotFound)
+        } else {
+            Ok(SpendOutcome::NotHeld)
+        };
     }
     if let Some(expected) = expected_proof
         && (expected.conversation_id != id
@@ -5092,21 +5530,47 @@ async fn spend_in_tx(
     let Some(pre_delivery) =
         crate::limits_exemption::resolve_next_for_snapshot_in_tx(&mut *conn, &snapshot, id).await?
     else {
-        return Ok(SpendOutcome::NotHeld);
+        return if expected_proof.is_some() {
+            Err(CrunchError::InvalidState)
+        } else {
+            Ok(SpendOutcome::NotHeld)
+        };
     };
     let Some((pre_pair, _)) =
         spend_target_for_delivery_in_tx(&mut *conn, owner_id, id, &snapshot, &pre_delivery).await?
     else {
-        return Ok(SpendOutcome::NotHeld);
+        return if expected_proof.is_some() {
+            Err(CrunchError::InvalidState)
+        } else {
+            Ok(SpendOutcome::NotHeld)
+        };
     };
     let Some(subscription) = subscription_registry::by_id(&pre_pair.subscription) else {
-        return Ok(SpendOutcome::NotHeld);
+        return if expected_proof.is_some() {
+            Err(CrunchError::InvalidState)
+        } else {
+            Ok(SpendOutcome::NotHeld)
+        };
     };
     if !subscription.windows.contains(&Window::Weekly) {
-        return Ok(SpendOutcome::NotHeld);
+        return if expected_proof.is_some() {
+            Err(CrunchError::InvalidState)
+        } else {
+            Ok(SpendOutcome::NotHeld)
+        };
     }
     limits::share_provider(conn, &pre_pair.subscription, &pre_pair.account).await?;
     let (active, weekly_resets) = reserve_active_reset_in_tx(&mut *conn, &pre_pair).await?;
+    if expected_proof.is_some() && !active {
+        return Err(CrunchError::InvalidState);
+    }
+    if pair_full_quota_in_tx(&mut *conn, &pre_pair, subscription.windows, now).await? {
+        return if expected_proof.is_some() {
+            Err(CrunchError::InvalidState)
+        } else {
+            Ok(SpendOutcome::NotHeld)
+        };
+    }
     let stored_pre: bool = sqlx::query_scalar(
         "select exists(select 1 from queue_state q
           where q.conversation_id=$1
@@ -5176,27 +5640,26 @@ async fn spend_in_tx(
         crate::limits_exemption::resolve_next_for_snapshot_in_tx(&mut *conn, &fresh_snapshot, id)
             .await?
     else {
-        return Ok(SpendOutcome::NotHeld);
+        return if expected_proof.is_some() {
+            Err(CrunchError::InvalidState)
+        } else {
+            Ok(SpendOutcome::NotHeld)
+        };
     };
     let Some((pair, binding)) =
         spend_target_for_delivery_in_tx(&mut *conn, owner_id, id, &fresh_snapshot, &delivery)
             .await?
     else {
-        return Ok(SpendOutcome::NotHeld);
+        return if expected_proof.is_some() {
+            Err(CrunchError::InvalidState)
+        } else {
+            Ok(SpendOutcome::NotHeld)
+        };
     };
     if pair != pre_pair {
         return Err(CrunchError::InvalidState);
     }
-    let (conversation_generation, conversation_changed) =
-        sync_delivery_generation_in_tx(&mut *conn, owner_id, id, &delivery, now).await?;
     if let Some(expected) = expected_proof {
-        if expected.subscription != pair.subscription
-            || expected.account != pair.account
-            || expected.effective_model != delivery.model
-            || expected.conversation_generation != conversation_generation
-        {
-            return Err(CrunchError::InvalidState);
-        }
         let (current_conversation, current_hold) =
             crate::quota_store::current_hold_generation_in_tx(
                 &mut *conn,
@@ -5205,12 +5668,25 @@ async fn spend_in_tx(
                 &weekly_key(&pair.subscription, &pair.account),
             )
             .await?;
-        if expected.conversation_generation != current_conversation
+        let state = crate::quota_store::conversation_state_in_tx(&mut *conn, owner_id, id).await?;
+        let signature = delivery_signature(&delivery);
+        let model_changed = !state.effective_key.is_empty() && state.effective_key != signature;
+        if expected.subscription != pair.subscription
+            || expected.account != pair.account
+            || expected.effective_model != delivery.model
+            || expected.conversation_generation != current_conversation
             || expected.hold_generation != current_hold
-            || conversation_changed
+            || model_changed
         {
             return Err(CrunchError::InvalidState);
         }
+    }
+    let (conversation_generation, conversation_changed) =
+        sync_delivery_generation_in_tx(&mut *conn, owner_id, id, &delivery, now).await?;
+    if let Some(expected) = expected_proof
+        && (expected.conversation_generation != conversation_generation || conversation_changed)
+    {
+        return Err(CrunchError::InvalidState);
     }
     let (crunch, resume_pending): (bool, bool) = sqlx::query_as(
         "select crunch_enabled,resume_pending from conversations where id=$1 for no key update",

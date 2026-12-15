@@ -398,18 +398,37 @@ impl Env {
         }
         ids
     }
-    async fn spend(&self, conversation: Uuid, key: &str, now: DateTime<Utc>) -> SpendOutcome {
+    async fn proof(&self, conversation: Uuid) -> crunch::ReserveHoldProof {
+        let mut conn = self.pool.acquire().await.unwrap();
+        crunch::reserve_hold_proof_in_tx(&mut conn, self.owner, conversation)
+            .await
+            .unwrap()
+            .expect("reserve hold proof")
+    }
+    async fn spend_with_proof(
+        &self,
+        conversation: Uuid,
+        key: &str,
+        proof: &crunch::ReserveHoldProof,
+        now: DateTime<Utc>,
+    ) -> Result<SpendOutcome, crunch::CrunchError> {
         crunch::spend_reserve(
             &self.pool,
             self.owner,
             conversation,
             key,
+            proof,
             now,
             &self.dispatcher,
             Uuid::now_v7(),
         )
         .await
-        .unwrap()
+    }
+    async fn spend(&self, conversation: Uuid, key: &str, now: DateTime<Utc>) -> SpendOutcome {
+        let proof = self.proof(conversation).await;
+        self.spend_with_proof(conversation, key, &proof, now)
+            .await
+            .unwrap()
     }
     async fn submit(&self, conversation: Uuid, key: &str) -> Uuid {
         submit_input(
@@ -2347,8 +2366,11 @@ async fn reserve_override_continues_one_session_only() {
         .await;
     env.tick(now).await;
     env.triggered();
+    let proof = env.proof(first).await;
     assert_eq!(
-        env.spend(first, "spend-1", now + secs(10)).await,
+        env.spend_with_proof(first, "spend-1", &proof, now + secs(10))
+            .await
+            .unwrap(),
         SpendOutcome::Continued
     );
     assert!(env.triggered().contains(&first));
@@ -2357,17 +2379,24 @@ async fn reserve_override_continues_one_session_only() {
     assert!(has_weekly(&holds(&pool, second).await, "claude"));
     assert_eq!(override_until(&pool, second).await, None);
     assert_eq!(
-        env.spend(first, "spend-1", now + secs(11)).await,
+        env.spend_with_proof(first, "spend-1", &proof, now + secs(11))
+            .await
+            .unwrap(),
         SpendOutcome::Continued,
-        "same key replays"
+        "same key replays even after the hold is gone"
     );
-    assert_eq!(
-        env.spend(first, "spend-2", now + secs(12)).await,
-        SpendOutcome::AlreadyContinued
-    );
-    assert_eq!(
-        env.spend(codex, "spend-codex", now + secs(13)).await,
-        SpendOutcome::NotHeld
+    assert!(matches!(
+        env.spend_with_proof(first, "spend-2", &proof, now + secs(12))
+            .await,
+        Err(crunch::CrunchError::InvalidState)
+    ));
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        crunch::reserve_hold_proof_in_tx(&mut conn, env.owner, codex)
+            .await
+            .unwrap()
+            .is_none(),
+        "a conversation without a shown hold has no proof to present"
     );
     for id in [first, second] {
         env.submit(id, &format!("turn-{id}")).await;
@@ -3218,6 +3247,12 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
             format!("settings-{round}"),
             format!("stop-{round}"),
         );
+        let spend_proof = {
+            let mut conn = pool.acquire().await.unwrap();
+            crunch::reserve_hold_proof_in_tx(&mut conn, owner, spender)
+                .await
+                .unwrap()
+        };
         let (ingested, submitted, crunch_off, ticked, spent, changed, refreshed, stopped) = tokio::join!(
             async {
                 run.send(batch).await;
@@ -3249,15 +3284,26 @@ async fn lock_order_has_no_deadlocks_across_ingest_dispatch_scheduler_and_http()
                 Uuid::now_v7(),
             ),
             scheduler.tick(now),
-            crunch::spend_reserve(
-                &pool,
-                owner,
-                spender,
-                &spend_key,
-                now,
-                &env.dispatcher,
-                Uuid::now_v7(),
-            ),
+            async {
+                let Some(proof) = spend_proof else {
+                    return Ok(SpendOutcome::NotHeld);
+                };
+                match crunch::spend_reserve(
+                    &pool,
+                    owner,
+                    spender,
+                    &spend_key,
+                    &proof,
+                    now,
+                    &env.dispatcher,
+                    Uuid::now_v7(),
+                )
+                .await
+                {
+                    Err(crunch::CrunchError::InvalidState) => Ok(SpendOutcome::NotHeld),
+                    other => other,
+                }
+            },
             conversations::change_settings(
                 &pool,
                 owner,
