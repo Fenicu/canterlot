@@ -40,3 +40,11 @@ alter table quota_reserve_grants
     check (conversation_generation >= 0),
   add column hold_generation bigint not null default 0
     check (hold_generation >= 0);
+
+-- Конкурентное новое удержание может создавать новое пробуждение, пока прежнее
+-- задание ещё захвачено планировщиком: уникальность ожидающего задания по ключу
+-- удержания заменяется обычным индексом, а устаревшее задание гасится по эпохе.
+drop index if exists scheduled_jobs_wake_once;
+create index scheduled_jobs_wake_pending
+  on scheduled_jobs (conversation_id, (payload->>'hold_key'))
+  where kind='wake' and state='pending';
