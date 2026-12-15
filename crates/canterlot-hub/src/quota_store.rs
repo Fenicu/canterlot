@@ -265,6 +265,282 @@ async fn current_override_revision_in_tx(
     .await
 }
 
+/// Сохранённое поколение разговора и его последняя эффективная идентичность.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationState {
+    pub hold_generation: i64,
+    pub effective_key: String,
+}
+
+pub async fn conversation_state_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+) -> Result<ConversationState, sqlx::Error> {
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "select hold_generation,effective_key from quota_conversation_state
+          where conversation_id=$1 and owner_id=$2",
+    )
+    .bind(conversation_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match row {
+        Some((hold_generation, effective_key)) => ConversationState {
+            hold_generation,
+            effective_key,
+        },
+        None => ConversationState {
+            hold_generation: 0,
+            effective_key: String::new(),
+        },
+    })
+}
+
+/// Запомнить эффективную идентичность разговора и поднять поколение при реальной
+/// смене модели/цели/привязки. Первое заполнение и подтверждение той же ожидающей
+/// модели поколение не меняют. Вызывающий держит очередь разговора.
+pub async fn sync_conversation_generation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    effective_key: &str,
+    now: DateTime<Utc>,
+) -> Result<(i64, bool), sqlx::Error> {
+    let now = micros(now);
+    sqlx::query(
+        "insert into quota_conversation_state
+           (conversation_id, owner_id, hold_generation, effective_key, updated_at)
+         values($1,$2,0,$3,$4)
+         on conflict (conversation_id) do nothing",
+    )
+    .bind(conversation_id)
+    .bind(owner_id)
+    .bind(effective_key)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    let (generation, stored): (i64, String) = sqlx::query_as(
+        "select hold_generation,effective_key from quota_conversation_state
+          where conversation_id=$1 and owner_id=$2 for update",
+    )
+    .bind(conversation_id)
+    .bind(owner_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if stored.is_empty() {
+        sqlx::query(
+            "update quota_conversation_state
+                set effective_key=$3, updated_at=$4
+              where conversation_id=$1 and owner_id=$2",
+        )
+        .bind(conversation_id)
+        .bind(owner_id)
+        .bind(effective_key)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+        return Ok((generation, false));
+    }
+    if stored != effective_key {
+        let next: i64 = sqlx::query_scalar(
+            "update quota_conversation_state
+                set hold_generation=hold_generation+1, effective_key=$3, updated_at=$4
+              where conversation_id=$1 and owner_id=$2
+              returning hold_generation",
+        )
+        .bind(conversation_id)
+        .bind(owner_id)
+        .bind(effective_key)
+        .bind(now)
+        .fetch_one(&mut *conn)
+        .await?;
+        return Ok((next, true));
+    }
+    Ok((generation, false))
+}
+
+/// Ключ причины недельного резерва: тот же, что в нагрузке задания пробуждения.
+pub fn weekly_reason_key(provider: &str, account: &str) -> String {
+    if account == canterlot_proto::limits::OWNER_ACCOUNT {
+        format!("weekly:{provider}")
+    } else {
+        format!("weekly:{provider}@{account}")
+    }
+}
+
+/// Текущие поколения разговора и его причины ожидания; отсутствие строки равно нулю.
+pub async fn current_hold_generation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    reason_key: &str,
+) -> Result<(i64, i64), sqlx::Error> {
+    let conversation: i64 = sqlx::query_scalar(
+        "select coalesce((select hold_generation from quota_conversation_state
+                           where conversation_id=$1 and owner_id=$2), 0)",
+    )
+    .bind(conversation_id)
+    .bind(owner_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let hold: i64 = sqlx::query_scalar(
+        "select coalesce((select generation from quota_hold_epochs
+                           where conversation_id=$1 and owner_id=$2 and reason_key=$3), 0)",
+    )
+    .bind(conversation_id)
+    .bind(owner_id)
+    .bind(reason_key)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((conversation, hold))
+}
+
+/// Новое поколение конкретной причины ожидания разговора.
+pub async fn bump_hold_epoch_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    reason_key: &str,
+    now: DateTime<Utc>,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "insert into quota_hold_epochs
+           (owner_id, conversation_id, reason_key, generation, updated_at)
+         values($1,$2,$3,1,$4)
+         on conflict (conversation_id, reason_key)
+         do update set generation=quota_hold_epochs.generation+1,
+                       updated_at=excluded.updated_at
+         returning generation",
+    )
+    .bind(owner_id)
+    .bind(conversation_id)
+    .bind(reason_key)
+    .bind(micros(now))
+    .fetch_one(&mut *conn)
+    .await
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeEpoch {
+    pub job_id: Uuid,
+    pub owner_id: Uuid,
+    pub conversation_id: Uuid,
+    pub reason_key: String,
+    pub conversation_generation: i64,
+    pub hold_generation: i64,
+}
+
+fn wake_epoch_from_row(row: &sqlx::postgres::PgRow) -> Result<WakeEpoch, sqlx::Error> {
+    Ok(WakeEpoch {
+        job_id: row.try_get("job_id")?,
+        owner_id: row.try_get("owner_id")?,
+        conversation_id: row.try_get("conversation_id")?,
+        reason_key: row.try_get("reason_key")?,
+        conversation_generation: row.try_get("conversation_generation")?,
+        hold_generation: row.try_get("hold_generation")?,
+    })
+}
+
+pub async fn wake_epoch_in_tx(
+    conn: &mut PgConnection,
+    job_id: Uuid,
+) -> Result<Option<WakeEpoch>, sqlx::Error> {
+    let row: Option<sqlx::postgres::PgRow> =
+        sqlx::query("select * from quota_wake_epochs where job_id=$1")
+            .bind(job_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    row.as_ref().map(wake_epoch_from_row).transpose()
+}
+
+/// Записать (или обновить) доказательство поколения для задания пробуждения.
+pub async fn record_wake_epoch_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    job_id: Uuid,
+    reason_key: &str,
+    now: DateTime<Utc>,
+) -> Result<WakeEpoch, sqlx::Error> {
+    let (conversation_generation, hold_generation) =
+        current_hold_generation_in_tx(&mut *conn, owner_id, conversation_id, reason_key).await?;
+    let epoch = WakeEpoch {
+        job_id,
+        owner_id,
+        conversation_id,
+        reason_key: reason_key.to_owned(),
+        conversation_generation,
+        hold_generation,
+    };
+    sqlx::query(
+        "insert into quota_wake_epochs
+           (job_id, owner_id, conversation_id, reason_key,
+            conversation_generation, hold_generation, created_at)
+         values($1,$2,$3,$4,$5,$6,$7)
+         on conflict (job_id) do update set
+           owner_id=excluded.owner_id,
+           conversation_id=excluded.conversation_id,
+           reason_key=excluded.reason_key,
+           conversation_generation=excluded.conversation_generation,
+           hold_generation=excluded.hold_generation,
+           created_at=excluded.created_at",
+    )
+    .bind(epoch.job_id)
+    .bind(owner_id)
+    .bind(conversation_id)
+    .bind(&epoch.reason_key)
+    .bind(epoch.conversation_generation)
+    .bind(epoch.hold_generation)
+    .bind(micros(now))
+    .execute(&mut *conn)
+    .await?;
+    Ok(epoch)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeEpochCheck {
+    Current,
+    Stale,
+    NotRecorded,
+}
+
+pub async fn wake_epoch_matches_current_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    job_id: Uuid,
+    reason_key: &str,
+) -> Result<WakeEpochCheck, sqlx::Error> {
+    let Some(epoch) = wake_epoch_in_tx(&mut *conn, job_id).await? else {
+        let (conversation_generation, hold_generation) =
+            current_hold_generation_in_tx(&mut *conn, owner_id, conversation_id, reason_key)
+                .await?;
+        return Ok(if conversation_generation == 0 && hold_generation == 0 {
+            WakeEpochCheck::NotRecorded
+        } else {
+            WakeEpochCheck::Stale
+        });
+    };
+    if epoch.owner_id != owner_id
+        || epoch.conversation_id != conversation_id
+        || epoch.reason_key != reason_key
+    {
+        return Ok(WakeEpochCheck::Stale);
+    }
+    let (conversation_generation, hold_generation) =
+        current_hold_generation_in_tx(&mut *conn, owner_id, conversation_id, reason_key).await?;
+    Ok(
+        if epoch.conversation_generation == conversation_generation
+            && epoch.hold_generation == hold_generation
+        {
+            WakeEpochCheck::Current
+        } else {
+            WakeEpochCheck::Stale
+        },
+    )
+}
+
 fn check_binding_shape(owner_id: Uuid, binding: &BindingIdentity) -> Result<(), QuotaStoreError> {
     if binding.owner_id != owner_id {
         return Err(QuotaStoreError::StaleBinding);
@@ -1168,6 +1444,8 @@ pub struct ReserveGrant {
     pub episode_id: Uuid,
     pub binding: BindingIdentity,
     pub config_generation: i64,
+    pub conversation_generation: i64,
+    pub hold_generation: i64,
     pub granted_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -1211,6 +1489,8 @@ fn reserve_grant_from_row(row: &sqlx::postgres::PgRow) -> Result<ReserveGrant, s
             override_revision: row.try_get("override_revision")?,
         },
         config_generation: row.try_get("config_generation")?,
+        conversation_generation: row.try_get("conversation_generation")?,
+        hold_generation: row.try_get("hold_generation")?,
         granted_at: row.try_get("granted_at")?,
         expires_at: row.try_get("expires_at")?,
         revoked_at: row.try_get("revoked_at")?,
@@ -1264,13 +1544,21 @@ pub async fn grant_reserve_in_tx(
     .execute(&mut *conn)
     .await?;
     let id = Uuid::now_v7();
+    let (conversation_generation, hold_generation) = current_hold_generation_in_tx(
+        &mut *conn,
+        owner_id,
+        request.conversation_id,
+        &weekly_reason_key(&request.pair.subscription, &request.pair.account),
+    )
+    .await?;
     sqlx::query(
         "insert into quota_reserve_grants
            (id, owner_id, conversation_id, subscription, account, window_kind,
             episode_id, binding_machine_id, binding_harness, binding_group_kind,
             binding_provider_group, binding_physical_account, binding_generation,
-            override_revision, config_generation, granted_at, expires_at)
-         values($1,$2,$3,$4,$5,'weekly',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+            override_revision, config_generation, conversation_generation,
+            hold_generation, granted_at, expires_at)
+         values($1,$2,$3,$4,$5,'weekly',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
     )
     .bind(id)
     .bind(owner_id)
@@ -1286,6 +1574,8 @@ pub async fn grant_reserve_in_tx(
     .bind(request.binding.generation)
     .bind(request.binding.override_revision)
     .bind(episode.config_generation)
+    .bind(conversation_generation)
+    .bind(hold_generation)
     .bind(now)
     .bind(request.expires_at.map(micros))
     .execute(&mut *conn)
@@ -1299,6 +1589,8 @@ pub async fn grant_reserve_in_tx(
         episode_id: request.episode_id,
         binding: request.binding.clone(),
         config_generation: episode.config_generation,
+        conversation_generation,
+        hold_generation,
         granted_at: now,
         expires_at: request.expires_at.map(micros),
         revoked_at: None,
@@ -1391,6 +1683,25 @@ pub async fn validate_reserve_grant_in_tx(
         return Ok(GrantValidation::Stale {
             grant: Some(grant),
             reason: "config",
+        });
+    }
+    let (conversation_generation, hold_generation) = current_hold_generation_in_tx(
+        &mut *conn,
+        owner_id,
+        conversation_id,
+        &weekly_reason_key(&pair.subscription, &pair.account),
+    )
+    .await?;
+    if grant.conversation_generation != conversation_generation {
+        return Ok(GrantValidation::Stale {
+            grant: Some(grant),
+            reason: "conversation",
+        });
+    }
+    if grant.hold_generation != hold_generation {
+        return Ok(GrantValidation::Stale {
+            grant: Some(grant),
+            reason: "hold",
         });
     }
     match validate_spendable_episode_in_tx(
@@ -1607,6 +1918,22 @@ pub async fn validate_wake_recheck_in_tx(
     };
     if recheck.owner_id != owner_id {
         return Ok(WakeCheck::Missing);
+    }
+    if let Some(epoch) = wake_epoch_in_tx(&mut *conn, job_id).await? {
+        let current = wake_epoch_matches_current_in_tx(
+            &mut *conn,
+            owner_id,
+            recheck.conversation_id,
+            job_id,
+            &epoch.reason_key,
+        )
+        .await?;
+        if current != WakeEpochCheck::Current {
+            return Ok(WakeCheck::Stale {
+                recheck: Some(recheck),
+                reason: "epoch",
+            });
+        }
     }
     if &recheck.binding != expected_binding {
         return Ok(WakeCheck::Stale {
