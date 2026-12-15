@@ -239,6 +239,23 @@ pub(crate) async fn lock_provider(
         .await?;
     Ok(())
 }
+/// Блокирует уже существующую строку пары, не создавая пустую строку показаний.
+/// Нужна сверке очередей и каталога: она не должна добавлять провайдеров в отчёт.
+pub(crate) async fn lock_provider_existing(
+    conn: &mut PgConnection,
+    provider: &str,
+    account: &str,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<String> = sqlx::query_scalar(
+        "select provider from provider_limits where provider=$1 and account=$2 for update",
+    )
+    .bind(provider)
+    .bind(account)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.is_some())
+}
+
 /// Разделяемая блокировка строки пары: создание и возобновление сессии против правила резерва.
 pub(crate) async fn share_provider(
     conn: &mut PgConnection,

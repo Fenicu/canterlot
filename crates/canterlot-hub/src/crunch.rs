@@ -1920,7 +1920,7 @@ async fn reconcile_owner_with_in_tx(
         providers.insert(pair);
     }
     for (provider, account) in &providers {
-        limits::lock_provider(&mut *conn, provider, account).await?;
+        limits::lock_provider_existing(&mut *conn, provider, account).await?;
     }
     if let Some(key) = changed_key {
         let mut affected_pairs = BTreeSet::new();
@@ -2857,7 +2857,7 @@ pub(crate) async fn prelock_owner_reserve_providers_in_tx(
 ) -> Result<(), sqlx::Error> {
     let providers = owner_reserve_pairs_in_tx(conn, owner_id).await?;
     for (provider, account) in &providers {
-        limits::lock_provider(conn, provider, account).await?;
+        limits::lock_provider_existing(conn, provider, account).await?;
     }
     Ok(())
 }
@@ -2873,7 +2873,7 @@ pub async fn reapply_reserve_in_tx(
     let threshold = settings.reserve_threshold_permille();
     let providers = owner_reserve_pairs_in_tx(conn, owner_id).await?;
     for (provider, account) in &providers {
-        limits::lock_provider(conn, provider, account).await?;
+        limits::lock_provider_existing(conn, provider, account).await?;
     }
 
     for (provider, account) in providers {
