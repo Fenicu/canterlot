@@ -2876,7 +2876,7 @@ pub(crate) async fn prelock_owner_reserve_providers_in_tx(
                 )
                 .bind(provider)
                 .bind(account)
-                .fetch_one(&mut savepoint)
+                .fetch_one(&mut *savepoint)
                 .await?;
                 if exists && !locked.contains(&(provider.clone(), account.clone())) {
                     stable = false;
@@ -2986,7 +2986,7 @@ pub async fn reapply_reserve_in_tx(
                     )
                     .bind(provider)
                     .bind(account)
-                    .fetch_one(&mut savepoint)
+                    .fetch_one(&mut *savepoint)
                     .await?;
                     if exists && !locked.contains(&(provider.clone(), account.clone())) {
                         stable = false;

@@ -929,7 +929,7 @@ pub async fn start_now_in_tx(
         .bind(queue_id)
         .bind(parent)
         .bind(owner_id)
-        .fetch_optional(&mut savepoint)
+        .fetch_optional(&mut *savepoint)
         .await?;
         if let Some(row) = pre_row
             && row.state == STATE_QUEUED
