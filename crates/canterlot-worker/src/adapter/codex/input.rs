@@ -657,7 +657,7 @@ mod tests {
         let mut outbox = Outbox::new();
         outbox.adopt("turn-a", command);
         assert_eq!(outbox.take_adopted_checked("turn-b"), AdoptedTurn::Mismatch);
-        assert!(outbox.active().is_none());
+        assert_eq!(outbox.active().unwrap().turn_id, "turn-a");
         let mut outbox = Outbox::new();
         outbox.adopt("turn-a", command);
         assert_eq!(outbox.take_adopted_checked("turn-a"), AdoptedTurn::Match);
