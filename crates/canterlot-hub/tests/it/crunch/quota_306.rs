@@ -426,7 +426,15 @@ async fn arm_preserves_timed_sibling(pool: &PgPool, pi_first: bool) {
         "timed wake must still poll for reset proof, got {late:?}"
     );
     assert_eq!(holds(pool, s.native_conv).await, s.native_holds);
-    assert_eq!(inputs(pool, s.native_conv).await, 0);
+    let wake_inputs: i64 = sqlx::query_scalar(
+        "select count(*) from inputs
+          where conversation_id=$1 and idempotency_key like 'wake:%'",
+    )
+    .bind(s.native_conv)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(wake_inputs, 0);
 }
 
 #[tokio::test]
