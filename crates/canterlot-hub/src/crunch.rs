@@ -5363,83 +5363,93 @@ async fn resume_at_reset_in_tx(
     } else {
         None
     };
-    // Активный эпизод читается под замком пары до очереди: только его срок
-    // авторитетен для общего окна, а более старое действие не откатывает его назад.
-    let active_timed = if let Some(pair) = &pair {
-        let active: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
-            "select resets_at from quota_episodes
-              where owner_id=$1 and subscription=$2 and account=$3
-                and kind='quota' and window_kind=$4 and state='active'
-              for no key update",
-        )
-        .bind(owner_id)
-        .bind(&pair.subscription)
-        .bind(&pair.account)
-        .bind(window.as_str())
-        .fetch_optional(&mut *conn)
-        .await?;
-        active.flatten()
-    } else {
-        None
-    };
-    let resets_at = match active_timed {
-        // Текущий активный эпизод — единственный источник срока общего окна:
-        // сохранённая в паузе дата не является новым общим показанием и не
-        // откатывает и не удлиняет уже исправленное окно.
-        Some(active) => Some(active),
-        // Без активного эпизода одноразовое продолжение опирается на срок паузы.
-        None => pause_resets,
-    };
+    let mut resets_at = pause_resets;
     let mut expected_subscription = None;
     let mut expected_legacy_model = None;
     let mut expected_outside_model = None;
     let mut episode_binding = None;
-    if let Some(pair) = &pair {
+    // Срок общего эпизода — авторитет только для сопоставленной платной цели
+    // подписки. Локальную паузу Outside (в том числе через физический провайдер)
+    // и старый путь без доказанной модели не переводим на чужой общий эпизод.
+    if pair.is_some() || unmetered {
         let (_, deliveries) = owner_deliveries_with_snapshot(&mut *conn, owner_id)
             .await
             .map_err(CrunchError::Db)?;
         let Some(delivery) = deliveries.get(&id) else {
             return Err(CrunchError::NotFound);
         };
-        match &delivery.identity {
-            crate::quota_identity::QuotaIdentity::Subscription {
-                pair: resolved_pair,
-                ..
-            } if resolved_pair == pair => {
-                let binding = delivery
-                    .binding()
-                    .cloned()
-                    .ok_or(CrunchError::InvalidState)?;
-                let episode = ensure_active_episode_in_tx(
-                    &mut *conn,
-                    owner_id,
-                    pair,
-                    EpisodeKind::Quota,
-                    window,
-                    resets_at,
-                    now,
-                )
-                .await
-                .map_err(|error| match error {
-                    crate::quota_store::QuotaStoreError::Db(error) => CrunchError::Db(error),
-                    _ => CrunchError::InvalidState,
-                })?;
-                expected_subscription = Some((binding.clone(), delivery.model.clone()));
-                episode_binding = Some(QuotaEpisodeBinding {
-                    pair: pair.clone(),
-                    binding,
-                    episode_id: episode.id,
-                    episode_kind: EpisodeKind::Quota,
-                    window,
-                });
+        if unmetered {
+            if !matches!(
+                &delivery.identity,
+                crate::quota_identity::QuotaIdentity::Outside { .. }
+            ) {
+                // Локальная пауза Outside не становится доказательством подписки
+                // после смены модели или привязки.
+                return Err(CrunchError::InvalidState);
             }
-            crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
-                expected_legacy_model = Some(delivery.model.clone());
+            expected_outside_model = Some(delivery.model.clone());
+        } else if let Some(pair) = &pair {
+            match &delivery.identity {
+                crate::quota_identity::QuotaIdentity::Subscription {
+                    pair: resolved_pair,
+                    ..
+                } if resolved_pair == pair => {
+                    let binding = delivery
+                        .binding()
+                        .cloned()
+                        .ok_or(CrunchError::InvalidState)?;
+                    // Активный эпизод читается под замком пары до очереди: только
+                    // его срок авторитетен для общего окна, а более старое действие
+                    // не откатывает и не удлиняет уже исправленное окно.
+                    let active: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
+                        "select resets_at from quota_episodes
+                          where owner_id=$1 and subscription=$2 and account=$3
+                            and kind='quota' and window_kind=$4 and state='active'
+                          for no key update",
+                    )
+                    .bind(owner_id)
+                    .bind(&pair.subscription)
+                    .bind(&pair.account)
+                    .bind(window.as_str())
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                    resets_at = match active.flatten() {
+                        // Текущий активный эпизод — единственный источник срока
+                        // общего окна: сохранённая в паузе дата не является новым
+                        // общим показанием.
+                        Some(active) => Some(active),
+                        // Без активного эпизода одноразовое продолжение опирается
+                        // на срок паузы.
+                        None => pause_resets,
+                    };
+                    let episode = ensure_active_episode_in_tx(
+                        &mut *conn,
+                        owner_id,
+                        pair,
+                        EpisodeKind::Quota,
+                        window,
+                        resets_at,
+                        now,
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        crate::quota_store::QuotaStoreError::Db(error) => CrunchError::Db(error),
+                        _ => CrunchError::InvalidState,
+                    })?;
+                    expected_subscription = Some((binding.clone(), delivery.model.clone()));
+                    episode_binding = Some(QuotaEpisodeBinding {
+                        pair: pair.clone(),
+                        binding,
+                        episode_id: episode.id,
+                        episode_kind: EpisodeKind::Quota,
+                        window,
+                    });
+                }
+                crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+                    expected_legacy_model = Some(delivery.model.clone());
+                }
+                _ => return Err(CrunchError::InvalidState),
             }
-            crate::quota_identity::QuotaIdentity::Outside { .. } if unmetered => {
-                expected_outside_model = Some(delivery.model.clone());
-            }
-            _ => return Err(CrunchError::InvalidState),
         }
     }
     let mut queue: LockedQueue =

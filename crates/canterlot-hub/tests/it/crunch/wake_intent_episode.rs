@@ -16,6 +16,8 @@ use canterlot_proto::worker::v1::{
 const CODEX_MODEL: &str = "openai-codex/gpt-6.1-sol";
 const CODEX_MODEL_ALT: &str = "openai-codex/gpt-6.2-sol";
 const OUTSIDE_MODEL: &str = "openai/gpt";
+const OPENCODE_GO_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
+const OPENCODE_API_MODEL: &str = "openai/gpt-6.1-sol";
 
 // Детерминированное время сценариев вместо чтения системных часов.
 fn fixed_now() -> DateTime<Utc> {
@@ -1625,4 +1627,453 @@ async fn sj_holds_episode_before_queue_and_fk_key_share_still_succeeds() {
     queue_holder.rollback().await.unwrap();
     let outcome = sj.await.unwrap().unwrap();
     assert_eq!(outcome, IngestOutcome::Committed { up_to_seq: 2 });
+}
+
+struct OpenCodeOutsideSetup {
+    owner: Uuid,
+    api_conv: Uuid,
+    go_wake_id: Uuid,
+    go_wake_run_at: DateTime<Utc>,
+    go_wake_payload: Value,
+    episode_id: Uuid,
+    go_reset: DateTime<Utc>,
+    total_episodes: i64,
+}
+
+async fn setup_opencode_outside_with_go_sibling(
+    pool: &PgPool,
+    local_reset: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> OpenCodeOutsideSetup {
+    let seed = testkit::seed(pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    report_harnesses(
+        pool,
+        owner,
+        machine,
+        vec![harness_info(
+            "opencode",
+            "opencode",
+            "work",
+            &[OPENCODE_GO_MODEL, OPENCODE_API_MODEL],
+        )],
+    )
+    .await;
+    let go_reset = now + TimeDelta::hours(4);
+    let (go_conv, go_exec) =
+        live_conversation(pool, owner, machine, "opencode", OPENCODE_GO_MODEL, true).await;
+    let go_command = submit_and_claim(pool, owner, go_conv).await;
+    let (api_conv, api_exec) =
+        live_conversation(pool, owner, machine, "opencode", OPENCODE_API_MODEL, false).await;
+    let api_command = submit_and_claim(pool, owner, api_conv).await;
+    let go_target: String = sqlx::query_scalar(
+        "select target_kind from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(go_command)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(go_target, "pair");
+    let api_target: String = sqlx::query_scalar(
+        "select target_kind from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(api_command)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(api_target, "outside");
+    send_limit_fact(
+        pool,
+        &seed,
+        &go_exec,
+        "opencode",
+        "work",
+        go_command,
+        Some(go_reset),
+    )
+    .await;
+    send_limit_fact(
+        pool,
+        &seed,
+        &api_exec,
+        "opencode",
+        "work",
+        api_command,
+        local_reset,
+    )
+    .await;
+    let active: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "select id,resets_at from quota_episodes
+          where owner_id=$1 and subscription='opencode' and account='work'
+            and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(owner)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].1, Some(go_reset));
+    let episode_id = active[0].0;
+    let total_episodes: i64 =
+        sqlx::query_scalar("select count(*) from quota_episodes where owner_id=$1")
+            .bind(owner)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let (go_wake_id, go_wake_run_at, go_wake_payload): (Uuid, DateTime<Utc>, Value) =
+        sqlx::query_as(
+            "select id,run_at,payload from scheduled_jobs
+              where conversation_id=$1 and kind='wake' and state='pending'
+                and payload->>'hold_key'='quota:opencode@work:five_hour'",
+        )
+        .bind(go_conv)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let go_recheck: Uuid =
+        sqlx::query_scalar("select episode_id from quota_wake_rechecks where job_id=$1")
+            .bind(go_wake_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(go_recheck, episode_id);
+    let api_pauses: sqlx::types::Json<Vec<PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(api_conv)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        api_pauses.0.iter().any(|reason| matches!(
+            reason,
+            PauseReason::LimitReached {
+                provider: Some(provider),
+                account,
+                window: Some(window),
+                resets_at,
+                unmetered: true,
+                ..
+            } if provider == "opencode"
+                && account == "work"
+                && window == "five_hour"
+                && *resets_at == local_reset
+        )),
+        "API pause must be local unmetered Outside: {:?}",
+        api_pauses.0
+    );
+    OpenCodeOutsideSetup {
+        owner,
+        api_conv,
+        go_wake_id,
+        go_wake_run_at,
+        go_wake_payload,
+        episode_id,
+        go_reset,
+        total_episodes,
+    }
+}
+
+async fn assert_go_episode_and_wake_unchanged(pool: &PgPool, s: &OpenCodeOutsideSetup) {
+    let active: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "select id,resets_at from quota_episodes
+          where owner_id=$1 and subscription='opencode' and account='work'
+            and kind='quota' and window_kind='five_hour' and state='active'",
+    )
+    .bind(s.owner)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(active, vec![(s.episode_id, Some(s.go_reset))]);
+    let total: i64 = sqlx::query_scalar("select count(*) from quota_episodes where owner_id=$1")
+        .bind(s.owner)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(total, s.total_episodes);
+    let go_wake: (String, DateTime<Utc>, Value) =
+        sqlx::query_as("select state,run_at,payload from scheduled_jobs where id=$1")
+            .bind(s.go_wake_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(go_wake.0, "pending");
+    assert_eq!(go_wake.1, s.go_wake_run_at);
+    assert_eq!(go_wake.2, s.go_wake_payload);
+    let go_recheck: Uuid =
+        sqlx::query_scalar("select episode_id from quota_wake_rechecks where job_id=$1")
+            .bind(s.go_wake_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(go_recheck, s.episode_id);
+}
+
+async fn opencode_outside_arm_uses_own_local_reset(
+    pool: &PgPool,
+    local_reset: Option<DateTime<Utc>>,
+) {
+    let now = fixed_now();
+    let s = setup_opencode_outside_with_go_sibling(pool, local_reset, now).await;
+    let arm_now = now + TimeDelta::seconds(10);
+    let config = LimitsConfig::default();
+    let outcome = crunch::resume_at_reset(
+        pool,
+        s.owner,
+        s.api_conv,
+        if local_reset.is_some() {
+            "api-outside-explicit"
+        } else {
+            "api-outside-unknown"
+        },
+        &config,
+        arm_now,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, crunch::ResumeAtResetOutcome::Armed);
+    let expected_wake_at =
+        local_reset.unwrap_or(arm_now + TimeDelta::from_std(config.unknown_reset_retry).unwrap());
+    let held = holds(pool, s.api_conv).await;
+    assert!(
+        held.iter().any(|hold| matches!(
+            hold,
+            HoldReason::QuotaExhausted {
+                provider,
+                account,
+                window,
+                wake_at,
+                unmetered: true,
+            } if provider == "opencode"
+                && account == "work"
+                && window == "five_hour"
+                && *wake_at == expected_wake_at
+        )),
+        "API one-shot must use its own local reset: {held:?}"
+    );
+    let (api_wake_id, api_run_at, api_payload): (Uuid, DateTime<Utc>, Value) = sqlx::query_as(
+        "select id,run_at,payload from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'
+            and payload->>'hold_key'='quota:opencode@work:five_hour'",
+    )
+    .bind(s.api_conv)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        api_run_at,
+        expected_wake_at + TimeDelta::from_std(config.reset_grace).unwrap()
+    );
+    assert_eq!(api_payload["unmetered"], json!(true));
+    assert_eq!(api_payload["one_shot"], json!(true));
+    match local_reset {
+        Some(at) => assert_eq!(
+            api_payload["resets_at"],
+            json!(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        ),
+        None => assert!(api_payload["resets_at"].is_null()),
+    }
+    let linked: i64 =
+        sqlx::query_scalar("select count(*) from quota_wake_rechecks where job_id=$1")
+            .bind(api_wake_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(linked, 0, "Outside API wake has no linked shared episode");
+    let api_rechecks: i64 =
+        sqlx::query_scalar("select count(*) from quota_wake_rechecks where conversation_id=$1")
+            .bind(s.api_conv)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(api_rechecks, 0);
+    let api_pauses: sqlx::types::Json<Vec<PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(s.api_conv)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        !api_pauses
+            .0
+            .iter()
+            .any(|reason| matches!(reason, PauseReason::LimitReached { .. }))
+    );
+    assert!(resume_pending(pool, s.api_conv).await);
+    assert_go_episode_and_wake_unchanged(pool, &s).await;
+}
+
+#[tokio::test]
+async fn opencode_outside_pause_keeps_own_reset_not_go_sibling_episode() {
+    let pool = canterlot_hub::testkit::db().await;
+    let base = fixed_now();
+    opencode_outside_arm_uses_own_local_reset(&pool, Some(base + TimeDelta::minutes(45))).await;
+    opencode_outside_arm_uses_own_local_reset(&pool, None).await;
+}
+
+#[tokio::test]
+async fn unmetered_outside_pause_drift_to_subscription_is_rejected() {
+    let pool = canterlot_hub::testkit::db().await;
+    let now = fixed_now();
+    let local_reset = now + TimeDelta::minutes(45);
+    let s = setup_opencode_outside_with_go_sibling(&pool, Some(local_reset), now).await;
+    let mut queue_holder = pool.begin().await.unwrap();
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(s.api_conv)
+        .fetch_one(&mut *queue_holder)
+        .await
+        .unwrap();
+    let holder = pid(&mut queue_holder).await;
+    let pool_resume = pool.clone();
+    let owner = s.owner;
+    let api_conv = s.api_conv;
+    let arm_now = now + TimeDelta::seconds(10);
+    let task = tokio::spawn(async move {
+        crunch::resume_at_reset(
+            &pool_resume,
+            owner,
+            api_conv,
+            "api-outside-drift",
+            &LimitsConfig::default(),
+            arm_now,
+            Uuid::now_v7(),
+        )
+        .await
+    });
+    waiting_behind(&pool, holder, 1).await;
+    sqlx::query("update conversations set pending_settings=$2::jsonb where id=$1")
+        .bind(s.api_conv)
+        .bind(json!({"model": OPENCODE_GO_MODEL}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    queue_holder.rollback().await.unwrap();
+    let result = task.await.unwrap();
+    assert!(
+        matches!(result, Err(crunch::CrunchError::InvalidState)),
+        "unmetered Outside pause must not become subscription evidence, got {result:?}"
+    );
+    assert!(holds(&pool, s.api_conv).await.is_empty());
+    assert!(!resume_pending(&pool, s.api_conv).await);
+    let api_wakes: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'",
+    )
+    .bind(s.api_conv)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(api_wakes, 0);
+    let api_pauses: sqlx::types::Json<Vec<PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(s.api_conv)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(api_pauses.0.iter().any(|reason| matches!(
+        reason,
+        PauseReason::LimitReached {
+            provider: Some(provider),
+            unmetered: true,
+            ..
+        } if provider == "opencode"
+    )));
+    assert_go_episode_and_wake_unchanged(&pool, &s).await;
+}
+
+#[tokio::test]
+async fn pi_unmetered_outside_pause_revalidation_rejects_model_drift() {
+    let pool = canterlot_hub::testkit::db().await;
+    let env = Env::new(&pool).await;
+    let id = env.conversation(false, true).await;
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,account,models)
+         values($1,'pi','pi','Pi','owner',$2)
+         on conflict (machine_id,harness) do update set models=excluded.models",
+    )
+    .bind(env.claude)
+    .bind(json!([
+        {"id": "kimi-coding/k3", "title": "Kimi"},
+        {"id": "home-gemma/27b", "title": "Gemma"}
+    ]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update conversations set harness='pi', model='home-gemma/27b' where id=$1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let now = fixed_now();
+    let reset = now + TimeDelta::hours(2);
+    let effect = env
+        .limit_reached(id, "pi", Window::FiveHour, Some(reset), now)
+        .await;
+    assert_eq!(effect, LimitReachedEffect::Paused);
+    let mut queue_holder = pool.begin().await.unwrap();
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(id)
+        .fetch_one(&mut *queue_holder)
+        .await
+        .unwrap();
+    let holder = pid(&mut queue_holder).await;
+    let pool_resume = pool.clone();
+    let owner = env.owner;
+    let task = tokio::spawn(async move {
+        crunch::resume_at_reset(
+            &pool_resume,
+            owner,
+            id,
+            "pi-outside-drift",
+            &LimitsConfig::default(),
+            now + TimeDelta::seconds(10),
+            Uuid::now_v7(),
+        )
+        .await
+    });
+    waiting_behind(&pool, holder, 1).await;
+    sqlx::query("update conversations set pending_settings=$2::jsonb where id=$1")
+        .bind(id)
+        .bind(json!({"model": "kimi-coding/k3"}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    queue_holder.rollback().await.unwrap();
+    let result = task.await.unwrap();
+    assert!(
+        matches!(result, Err(crunch::CrunchError::InvalidState)),
+        "Pi unmetered Outside pause must reject drift to subscription, got {result:?}"
+    );
+    assert!(holds(&pool, id).await.is_empty());
+    assert!(!resume_pending(&pool, id).await);
+    let wakes: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs
+          where conversation_id=$1 and kind='wake' and state='pending'",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(wakes, 0);
+    let episodes: i64 = sqlx::query_scalar("select count(*) from quota_episodes where owner_id=$1")
+        .bind(env.owner)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(episodes, 0);
+    let pauses: sqlx::types::Json<Vec<PauseReason>> =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(pauses.0.iter().any(|reason| matches!(
+        reason,
+        PauseReason::LimitReached {
+            provider: Some(provider),
+            unmetered: true,
+            ..
+        } if provider == "pi"
+    )));
 }
