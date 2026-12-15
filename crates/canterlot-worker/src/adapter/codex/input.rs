@@ -450,6 +450,13 @@ pub struct ActiveTurn {
     pub command_id: Uuid,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdoptedTurn {
+    None,
+    Match,
+    Mismatch,
+}
+
 pub struct Outbox {
     active: Option<ActiveTurn>,
     // Ходы из ответов turn/start: повтор такого id и есть слияние.
@@ -553,13 +560,23 @@ impl Outbox {
         self.adopted.is_some() && self.active.is_none()
     }
 
-    // Ответ подтвердил принятый ход (он мог уже и закончиться).
-    pub fn take_adopted(&mut self, turn_id: &str) -> bool {
-        let adopted = self.adopted.take().is_some_and(|id| id == turn_id);
-        if adopted {
-            self.known_turns.insert(turn_id.to_owned());
+    // Ответ подтвердил принятый ход (он мог уже и закончиться). Отдельно отличаем
+    // противоречивый ответ на другой id от обычного отсутствия принятого хода.
+    pub fn take_adopted_checked(&mut self, turn_id: &str) -> AdoptedTurn {
+        let Some(adopted) = self.adopted.take() else {
+            return AdoptedTurn::None;
+        };
+        if adopted != turn_id {
+            return AdoptedTurn::Mismatch;
         }
-        adopted
+        if !self.known_turns.insert(turn_id.to_owned()) {
+            return AdoptedTurn::Mismatch;
+        }
+        AdoptedTurn::Match
+    }
+
+    pub fn announced_or_known(&self, turn_id: &str) -> bool {
+        self.knows(turn_id)
     }
 
     // Привязка к живому ходу после проверки истории: без диагностики слияния.
@@ -627,4 +644,31 @@ pub fn terminals_to_terminate(list: &Value, turn_items: &HashSet<String>) -> Vec
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn adopted_turn_mismatch_and_reused_ids_are_not_accepted() {
+        let command = Uuid::now_v7();
+        let mut outbox = Outbox::new();
+        outbox.adopt("turn-a", command);
+        assert_eq!(outbox.take_adopted_checked("turn-b"), AdoptedTurn::Mismatch);
+        assert!(outbox.active().is_none());
+        let mut outbox = Outbox::new();
+        outbox.adopt("turn-a", command);
+        assert_eq!(outbox.take_adopted_checked("turn-a"), AdoptedTurn::Match);
+        assert_eq!(outbox.active().unwrap().turn_id, "turn-a");
+        assert_eq!(outbox.take_adopted_checked("turn-a"), AdoptedTurn::None);
+        // Повтор уже известного id хода не принимается даже через adopted.
+        let mut outbox = Outbox::new();
+        assert!(outbox.on_turn_response(command, "turn-a").is_none());
+        outbox.adopt("turn-a", Uuid::now_v7());
+        assert_eq!(outbox.take_adopted_checked("turn-a"), AdoptedTurn::Mismatch);
+        assert!(outbox.announced_or_known("turn-a"));
+        assert!(outbox.on_turn_response(Uuid::now_v7(), "turn-a").is_some());
+    }
 }

@@ -429,6 +429,10 @@ impl Fake {
         Self::build(evidence, WAIT, None, true)
     }
 
+    fn with_home_deadline(evidence: Vec<String>, transmit_deadline: Duration) -> Self {
+        Self::build(evidence, transmit_deadline, None, true)
+    }
+
     /// Короткая шкала рукопожатия: иначе проверка переноса sqlite ждала бы 30 секунд.
     fn with_timing(
         evidence: Vec<String>,
@@ -1183,26 +1187,41 @@ async fn replay_question_end_to_end() {
     fake.close().await;
 }
 
-fn mc_thread_result(thread: &str, model: &str) -> Value {
+fn mc_thread_result(thread: &str, model: &str, rollout: Option<&str>) -> Value {
+    let mut thread =
+        json!({"id": thread, "model": model, "cliVersion": "0.177.4", "forkedFromId": null});
+    if let Some(rollout) = rollout {
+        thread["path"] = json!(rollout);
+    }
     json!({
         "approvalPolicy": "on-request",
         "model": model,
         "sandbox": {"networkAccess": false, "type": "readOnly"},
         "instructionSources": [],
-        "thread": {"id": thread, "model": model, "cliVersion": "0.177.4"},
+        "thread": thread,
+    })
+}
+
+fn mc_initialize_result() -> Value {
+    json!({
+        "codexHome": "/h",
+        "platformFamily": "unix",
+        "platformOs": "linux",
+        "userAgent": "canterlot/0.177.4 (synthetic)",
     })
 }
 
 fn mc_handshake(thread: &str) -> Vec<String> {
     let mut lines = handshake(thread);
-    lines[8] = w_out(json!({"id": 3, "result": mc_thread_result(thread, "gpt-6-luna")}));
+    lines[1] = w_out(json!({"id": 0, "result": mc_initialize_result()}));
+    lines[8] = w_out(json!({"id": 3, "result": mc_thread_result(thread, "gpt-6-luna", None)}));
     lines
 }
 
-fn mc_resume_handshake(thread: &str) -> Vec<String> {
+fn mc_resume_handshake(thread: &str, rollout: &str) -> Vec<String> {
     vec![
         w_in(0, "initialize", json!({"clientInfo": {"name": "t"}})),
-        w_out(json!({"id": 0, "result": {"codexHome": "/h"}})),
+        w_out(json!({"id": 0, "result": mc_initialize_result()})),
         w_in_notification("initialized"),
         w_in(1, "account/read", json!({"refreshToken": false})),
         w_out(
@@ -1211,8 +1230,58 @@ fn mc_resume_handshake(thread: &str) -> Vec<String> {
         w_in(2, "config/read", json!({})),
         w_out(json!({"id": 2, "result": "<omitted: test>"})),
         w_in(3, "thread/resume", json!({})),
-        w_out(json!({"id": 3, "result": mc_thread_result(thread, "gpt-6-luna")})),
+        w_out(json!({"id": 3, "result": mc_thread_result(thread, "gpt-6-luna", Some(rollout))})),
     ]
+}
+
+fn create_mc_rollout(root: &Path, thread: &str) -> String {
+    let sessions = root.join("owner-home/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let rollout = sessions.join(format!("rollout-{thread}.jsonl"));
+    std::fs::write(&rollout, b"{}").unwrap();
+    rollout.to_string_lossy().into_owned()
+}
+
+fn rewrite_mc_thread_path(root: &Path, name: &str, thread: &str, rollout: &str) {
+    let evidence = root.join(name);
+    let text = std::fs::read_to_string(&evidence).unwrap_or_default();
+    let lines: Vec<String> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .map(|mut wrapper| {
+            if wrapper["dir"] == "out"
+                && wrapper["data"]["id"] == 3
+                && wrapper["data"]["result"]["thread"]["id"] == thread
+            {
+                wrapper["data"]["result"]["thread"]["path"] = json!(rollout);
+            }
+            wrapper.to_string()
+        })
+        .collect();
+    std::fs::write(&evidence, lines.join("\n") + "\n").unwrap();
+}
+
+fn with_mc_rollout(fake: Fake, thread: &str) -> Fake {
+    let rollout = create_mc_rollout(fake.dir.path(), thread);
+    rewrite_mc_thread_path(fake.dir.path(), "evidence.jsonl", thread, &rollout);
+    fake
+}
+
+fn patch_mc_initialize_version(fake: &Fake, version: &str) {
+    let evidence = fake.dir.path().join("evidence.jsonl");
+    let text = std::fs::read_to_string(&evidence).unwrap_or_default();
+    let lines: Vec<String> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .map(|mut wrapper| {
+            if wrapper["dir"] == "out" && wrapper["data"]["id"] == 0 {
+                wrapper["data"]["result"]["userAgent"] =
+                    json!(format!("canterlot/{version} (synthetic)"));
+            }
+            wrapper.to_string()
+        })
+        .collect();
+    write_lines(&fake.dir, "evidence.jsonl", &lines);
 }
 
 fn mc_version(dir: &TempDir) {
@@ -1336,7 +1405,7 @@ async fn codex_multiple_choice_fresh_root_answer_has_completion_proof() {
         true,
     ));
     lines.push(turn_end("thread-mc", "turn-1", "completed"));
-    let mut fake = Fake::with_home(lines);
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
     mc_version(&fake.dir);
     let conversation = Uuid::now_v7();
     fake.adapter.set_multiple_choice_scope(conversation, true);
@@ -1372,8 +1441,20 @@ async fn codex_multiple_choice_fresh_root_answer_has_completion_proof() {
     assert_eq!(payload["questions"][0]["multi_select"], true);
     assert_eq!(payload["questions"][0]["allow_custom"], false);
     assert_eq!(
-        payload["questions"][0]["notice"],
+        payload["questions"][0]["header"],
         "Ответ сохранится в истории и может попасть в ветку. Не передавайте секреты"
+    );
+    assert!(payload["questions"][0].get("notice").is_none());
+    let opening_phase = fake.event().await;
+    assert!(
+        matches!(
+            opening_phase,
+            AdapterEvent::Phase {
+                phase: Phase::AwaitingAnswer,
+                ..
+            }
+        ),
+        "dynamic card opens with its wait phase: {opening_phase:?}"
     );
     let outcome = tokio::time::timeout(
         WAIT,
@@ -1392,6 +1473,16 @@ async fn codex_multiple_choice_fresh_root_answer_has_completion_proof() {
         }
         other => panic!("decision: {other:?}"),
     }
+    let phase = fake.event().await;
+    assert!(
+        matches!(
+            phase,
+            AdapterEvent::Phase { phase, .. }
+                if !matches!(phase, Phase::AwaitingAnswer | Phase::AwaitingPermission)
+        ),
+        "successful dynamic completion must publish a non-wait phase before the next notification: {phase:?}"
+    );
+    events.push(phase);
     events.extend(fake.finish(id).await);
     assert!(
         !events.iter().any(|event| matches!(
@@ -1416,10 +1507,973 @@ async fn codex_multiple_choice_fresh_root_answer_has_completion_proof() {
 }
 
 #[tokio::test]
+async fn codex_multiple_choice_live_initialize_version_blocks_extension_despite_launcher_probe() {
+    let lines = mc_handshake("thread-mc");
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    patch_mc_initialize_version(&fake, "0.177.3");
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let entries = stdin_entries(&fake.dir);
+    let start = entries
+        .iter()
+        .find(|entry| entry["method"] == "thread/start")
+        .expect("thread/start");
+    assert!(
+        start["params"].get("dynamicTools").is_none(),
+        "cached launcher 0.177.4 must not override live process 0.177.3"
+    );
+    assert!(
+        !fake
+            .dir
+            .path()
+            .join("codex-home-multiple-choice/thread-mc.json")
+            .exists()
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_fresh_without_rollout_evidence_keeps_ordinary_start() {
+    let lines = mc_handshake("thread-mc");
+    let mut fake = Fake::with_home(lines);
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    assert!(
+        !fake
+            .dir
+            .path()
+            .join("codex-home-multiple-choice/thread-mc.json")
+            .exists(),
+        "missing returned rollout path must fail closed before writing a marker"
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_conflict_after_answer_write_is_undetermined() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
+    })));
+    lines.push(w_out(json!({
+        "id": 0,
+        "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread-mc", "turnId": "turn-1", "itemId": "exec-conflict",
+            "command": "ls", "cwd": "/tmp"},
+    })));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "{\"selected\":[\"alpha\"]}",
+        "completed",
+        true,
+    ));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("question never opened"),
+            _ => {}
+        }
+    };
+    match tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .deliver_decision(&request_id, &mc_question(&["Alpha"])),
+    )
+    .await
+    .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Undetermined => {}
+        other => panic!("conflict after answer write must be undetermined: {other:?}"),
+    }
+    let _ = fake.finish(id).await;
+    let log = fake.stdin_log();
+    assert_eq!(
+        replies_with_id(&log, &json!(0)).len(),
+        1,
+        "no duplicate reply on conflicting id: {log}"
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_attempt_two_fresh_turn_is_eligible_on_timely_reply() {
+    let command = Uuid::now_v7();
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.push(w_in(10, "thread/turns/list", json!({})));
+    lines.push(w_out(
+        json!({"id": 10, "result": {"data": [], "nextCursor": null}}),
+    ));
+    lines.extend(turn_exchange(11, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
+    })));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "{\"selected\":[\"alpha\"]}",
+        "completed",
+        true,
+    ));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let retry = Transmission {
+        command_id: command,
+        attempt: 2,
+        text: "ask".into(),
+        files: vec![],
+        settings: None,
+    };
+    fake.adapter.set_direct_owner_input(command, true);
+    assert!(matches!(
+        tokio::time::timeout(WAIT, fake.adapter.transmit(&retry, &fake.group))
+            .await
+            .unwrap(),
+        TransmitOutcome::Accepted(_)
+    ));
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("attempt-2 fresh turn never opened card"),
+            _ => {}
+        }
+    };
+    match tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .deliver_decision(&request_id, &mc_question(&["Alpha"])),
+    )
+    .await
+    .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Applied(proof) => {
+            assert_eq!(proof.proof_kind, "codex_dynamic_tool_completed")
+        }
+        other => panic!("attempt-2 timely decision: {other:?}"),
+    }
+    let _ = fake.finish(command).await;
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_attempt_two_fresh_turn_is_eligible_on_late_reply() {
+    let command = Uuid::now_v7();
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.push(w_in(10, "thread/turns/list", json!({})));
+    lines.push(w_out(
+        json!({"id": 10, "result": {"data": [], "nextCursor": null}}),
+    ));
+    lines.push(w_in(11, "turn/start", json!({})));
+    lines.push(w("sleep", json!(350)));
+    lines.push(w_out(
+        json!({"id": 11, "result": {"turn": {"id": "turn-1", "status": "inProgress"}}}),
+    ));
+    lines.push(turn_started("thread-mc", "turn-1"));
+    lines.push(note(
+        "item/started",
+        json!({"threadId": "thread-mc", "turnId": "turn-1",
+            "item": {"id": "u-a", "type": "userMessage", "clientId": "x", "content": []}}),
+    ));
+    lines.push(note(
+        "item/completed",
+        json!({"threadId": "thread-mc", "turnId": "turn-1", "completedAtMs": 1,
+            "item": {"id": "u-a", "type": "userMessage", "clientId": "x", "content": []}}),
+    ));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
+    })));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "{\"selected\":[\"alpha\"]}",
+        "completed",
+        true,
+    ));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(
+        Fake::with_home_deadline(lines, Duration::from_millis(150)),
+        "thread-mc",
+    );
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let retry = Transmission {
+        command_id: command,
+        attempt: 2,
+        text: "ask".into(),
+        files: vec![],
+        settings: None,
+    };
+    fake.adapter.set_direct_owner_input(command, true);
+    let outcome = tokio::time::timeout(WAIT, fake.adapter.transmit(&retry, &fake.group))
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, TransmitOutcome::Undetermined),
+        "late reply is observed after the transmit deadline: {outcome:?}"
+    );
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("late attempt-2 turn never opened card"),
+            _ => {}
+        }
+    };
+    match tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .deliver_decision(&request_id, &mc_question(&["Alpha"])),
+    )
+    .await
+    .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Applied(proof) => {
+            assert_eq!(proof.proof_kind, "codex_dynamic_tool_completed")
+        }
+        other => panic!("attempt-2 late decision: {other:?}"),
+    }
+    let _ = fake.finish(command).await;
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_malformed_matching_call_is_tombstoned() {
+    let args = mc_args();
+    let mut malformed = mc_request("thread-mc", "turn-1", "call_1", &args);
+    malformed["params"]["supportedResultFormat"] = json!("contentItems");
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(malformed));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
+    })));
+    let mut corrected = mc_request("thread-mc", "turn-1", "call_1", &args);
+    corrected["id"] = json!(1);
+    lines.push(w_out(corrected));
+    lines.push(w_await(json!({
+        "id": 1,
+        "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
+    })));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let events = fake.finish(id).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. })),
+        "malformed start pair must not resurrect on corrected RPC: {events:?}"
+    );
+    let log = fake.stdin_log();
+    assert_eq!(replies_with_id(&log, &json!(0)).len(), 1);
+    assert_eq!(replies_with_id(&log, &json!(1)).len(), 1);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_terminal_before_rpc_tombstones_pair() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "cancelled",
+        "failed",
+        false,
+    ));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
+    })));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let events = fake.finish(id).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. }))
+    );
+    let log = fake.stdin_log();
+    let replies = replies_with_id(&log, &json!(0));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["result"]["success"], false);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_foreign_child_item_does_not_remove_root_live() {
+    let args = mc_args();
+    let mut foreign = mc_request("thread-child", "turn-child", "call_1", &args);
+    foreign["id"] = json!(5);
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(mc_started("thread-child", "turn-child", "call_1", &args));
+    lines.push(w_out(foreign));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
+    })));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "{\"selected\":[\"alpha\"]}",
+        "completed",
+        true,
+    ));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("foreign child removed root live"),
+            _ => {}
+        }
+    };
+    match tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .deliver_decision(&request_id, &mc_question(&["Alpha"])),
+    )
+    .await
+    .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Applied(proof) => {
+            assert_eq!(proof.proof_kind, "codex_dynamic_tool_completed")
+        }
+        other => panic!("root decision: {other:?}"),
+    }
+    let _ = fake.finish(id).await;
+    let log = fake.stdin_log();
+    assert_eq!(replies_with_id(&log, &json!(5)).len(), 1);
+    assert_eq!(replies_with_id(&log, &json!(0)).len(), 1);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_missing_namespace_completion_is_not_proof() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
+    })));
+    let mut completed: Value = serde_json::from_str(&mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "{\"selected\":[\"alpha\"]}",
+        "completed",
+        true,
+    ))
+    .unwrap();
+    completed["data"]["params"]["item"]
+        .as_object_mut()
+        .unwrap()
+        .remove("namespace");
+    lines.push(completed.to_string());
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("question never opened"),
+            _ => {}
+        }
+    };
+    match tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .deliver_decision(&request_id, &mc_question(&["Alpha"])),
+    )
+    .await
+    .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Undetermined => {}
+        other => panic!("missing namespace must not prove completion: {other:?}"),
+    }
+    let _ = fake.finish(id).await;
+    let log = fake.stdin_log();
+    assert_eq!(replies_with_id(&log, &json!(0)).len(), 1);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_foreign_dynamic_tool_frame_never_reaches_generic_blocks() {
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(note(
+        "item/started",
+        json!({
+            "threadId": "thread-mc",
+            "turnId": "turn-1",
+            "item": {"type": "dynamicToolCall", "id": "foreign-1", "namespace": null,
+                "tool": "other_tool", "arguments": {"x": 1}, "status": "inProgress",
+                "contentItems": null, "success": null},
+        }),
+    ));
+    lines.push(note(
+        "item/completed",
+        json!({
+            "threadId": "thread-mc",
+            "turnId": "turn-1",
+            "item": {"type": "dynamicToolCall", "id": "foreign-1", "namespace": null,
+                "tool": "other_tool", "arguments": {"x": 1}, "status": "completed",
+                "success": true, "contentItems": [{"type": "inputText", "text": "{\"selected\":[\"alpha\"]}"}]},
+        }),
+    ));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = Fake::with_home(lines);
+    mc_version(&fake.dir);
+    fake.start().await;
+    let (_, events) = fake.send("go").await;
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::ToolCall,
+                ..
+            }
+        )),
+        "dynamicToolCall frame leaked into generic tool card: {events:?}"
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_contradictory_adopted_turn_is_undetermined() {
+    let mut lines = mc_handshake("thread-mc");
+    lines.push(w_in(10, "turn/start", json!({})));
+    lines.push(note(
+        "turn/started",
+        json!({"threadId": "thread-mc", "turn": {"id": "turn-A", "status": "inProgress", "items": []}}),
+    ));
+    lines.push(note(
+        "item/started",
+        json!({"threadId": "thread-mc", "turnId": "turn-A",
+            "item": {"id": "u-a", "type": "userMessage", "clientId": "x", "content": []}}),
+    ));
+    lines.push(note(
+        "item/completed",
+        json!({"threadId": "thread-mc", "turnId": "turn-A", "completedAtMs": 1,
+            "item": {"id": "u-a", "type": "userMessage", "clientId": "x", "content": []}}),
+    ));
+    lines.push(w_out(
+        json!({"id": 10, "result": {"turn": {"id": "turn-B", "status": "inProgress"}}}),
+    ));
+    lines.push(turn_end("thread-mc", "turn-A", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(
+        matches!(outcome, TransmitOutcome::Undetermined),
+        "adopted A answered with B must withhold: {outcome:?}"
+    );
+    let events = fake.finish(id).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. }))
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_success_keeps_concurrent_native_permission_wait() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_out(json!({
+        "id": 1,
+        "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread-mc", "turnId": "turn-1", "itemId": "exec-1",
+            "command": "ls", "cwd": "/tmp"},
+    })));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
+    })));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "{\"selected\":[\"alpha\"]}",
+        "completed",
+        true,
+    ));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let mut question = None;
+    let mut permission = None;
+    while question.is_none() || permission.is_none() {
+        match fake.event().await {
+            AdapterEvent::RequestOpened {
+                request_id, kind, ..
+            } => {
+                if kind == "question" {
+                    question = Some(request_id);
+                } else if kind == "permission" {
+                    permission = Some(request_id);
+                }
+            }
+            AdapterEvent::RunFinished { .. } => panic!("cards never opened"),
+            _ => {}
+        }
+    }
+    let question_id = question.unwrap();
+    let permission_id = permission.unwrap();
+    let open_phase = fake.event().await;
+    assert!(
+        matches!(
+            open_phase,
+            AdapterEvent::Phase {
+                phase: Phase::AwaitingPermission,
+                ..
+            }
+        ),
+        "native permission card must own the wait before the dynamic answer: {open_phase:?}"
+    );
+    match tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .deliver_decision(&question_id, &mc_question(&["Alpha"])),
+    )
+    .await
+    .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Applied(_) => {}
+        other => panic!("dynamic decision: {other:?}"),
+    }
+    let phase = fake.event().await;
+    assert!(
+        matches!(
+            phase,
+            AdapterEvent::Phase {
+                phase: Phase::AwaitingPermission,
+                ..
+            }
+        ),
+        "remaining native permission wait must survive dynamic success: {phase:?}"
+    );
+    let _ = permission_id;
+    let _ = fake.finish(id).await;
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_preanswer_refusal_publishes_exit_phase() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": false, "errorMessage": "Multiple-choice question was closed."},
+    })));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "cancelled",
+        "failed",
+        false,
+    ));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("question never opened"),
+            _ => {}
+        }
+    };
+    let opening_phase = fake.event().await;
+    assert!(matches!(
+        opening_phase,
+        AdapterEvent::Phase {
+            phase: Phase::AwaitingAnswer,
+            ..
+        }
+    ));
+    tokio::time::timeout(WAIT, fake.adapter.refuse_request(&request_id, "withdrawn"))
+        .await
+        .unwrap();
+    let phase = fake.event().await;
+    assert!(
+        matches!(
+            phase,
+            AdapterEvent::Phase { phase, .. }
+                if !matches!(phase, Phase::AwaitingAnswer | Phase::AwaitingPermission)
+        ),
+        "refusal must publish a non-wait phase before the next notification: {phase:?}"
+    );
+    let _ = fake.finish(id).await;
+    let log = fake.stdin_log();
+    let replies = replies_with_id(&log, &json!(0));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["result"]["success"], false);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_matching_early_adoption_confirms_the_turn() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.push(w_in(10, "turn/start", json!({})));
+    lines.push(turn_started("thread-mc", "turn-A"));
+    lines.extend(user_message("thread-mc", "turn-A"));
+    lines.push(w_out(
+        json!({"id": 10, "result": {"turn": {"id": "turn-A", "status": "inProgress"}}}),
+    ));
+    lines.push(mc_started("thread-mc", "turn-A", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-A", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
+    })));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-A",
+        "call_1",
+        &args,
+        "{\"selected\":[\"alpha\"]}",
+        "completed",
+        true,
+    ));
+    lines.push(turn_end("thread-mc", "turn-A", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(
+        matches!(outcome, TransmitOutcome::Accepted(_)),
+        "matching early adoption must prove the direct turn: {outcome:?}"
+    );
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("question never opened"),
+            _ => {}
+        }
+    };
+    match tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .deliver_decision(&request_id, &mc_question(&["Alpha"])),
+    )
+    .await
+    .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Applied(proof) => {
+            assert_eq!(proof.proof_kind, "codex_dynamic_tool_completed")
+        }
+        other => panic!("matching adoption decision: {other:?}"),
+    }
+    let _ = fake.finish(id).await;
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_adopted_only_turn_never_confirms_direct_input() {
+    let mut lines = mc_handshake("thread-mc");
+    lines.push(w_in(10, "turn/start", json!({})));
+    lines.push(turn_started("thread-mc", "turn-A"));
+    lines.push(turn_end("thread-mc", "turn-A", "completed"));
+    lines.push(w_out(
+        json!({"id": 10, "result": {"turn": {"id": "turn-A", "status": "inProgress"}}}),
+    ));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(
+        matches!(outcome, TransmitOutcome::Undetermined),
+        "a turn that only existed by early adoption and already ended cannot confirm: {outcome:?}"
+    );
+    let events = fake.finish(id).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. }))
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_autonomous_continuation_does_not_inherit_direct_turn() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    lines.push(turn_started("thread-mc", "turn-2"));
+    lines.push(mc_started("thread-mc", "turn-2", "call_2", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-2", "call_2", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
+    })));
+    lines.push(turn_end("thread-mc", "turn-2", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let mut events = Vec::new();
+    loop {
+        events.push(fake.event().await);
+        let runs = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == id
+                )
+            })
+            .count();
+        if runs >= 2 {
+            break;
+        }
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. })),
+        "autonomous turn must not reuse the direct turn confirmation: {events:?}"
+    );
+    let log = fake.stdin_log();
+    let replies = replies_with_id(&log, &json!(0));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["result"]["success"], false);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_same_path_store_replacement_blocks_use() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
+    })));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    assert!(
+        fake.dir
+            .path()
+            .join("codex-home-multiple-choice/thread-mc.json")
+            .is_file()
+    );
+    let owner = fake.dir.path().join("owner-home");
+    let sessions = owner.join("sessions");
+    let old = owner.join("sessions-old");
+    std::fs::rename(&sessions, &old).unwrap();
+    std::fs::create_dir(&sessions).unwrap();
+    std::fs::write(sessions.join("rollout-thread-mc.jsonl"), b"{}").unwrap();
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let events = fake.finish(id).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. }))
+    );
+    let log = fake.stdin_log();
+    let replies = replies_with_id(&log, &json!(0));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["result"]["success"], false);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_symlink_retarget_blocks_use() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
+    })));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let owner = fake.dir.path().join("owner-home");
+    let sessions = owner.join("sessions");
+    let old = owner.join("sessions-old");
+    let alt = owner.join("sessions-alt");
+    std::fs::rename(&sessions, &old).unwrap();
+    std::fs::create_dir(&alt).unwrap();
+    std::fs::write(alt.join("rollout-thread-mc.jsonl"), b"{}").unwrap();
+    std::os::unix::fs::symlink(&alt, &sessions).unwrap();
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let events = fake.finish(id).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. }))
+    );
+    let log = fake.stdin_log();
+    let replies = replies_with_id(&log, &json!(0));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["result"]["success"], false);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn codex_multiple_choice_late_replay_after_terminal_gets_no_second_reply() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
+    })));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "{\"selected\":[\"alpha\"]}",
+        "completed",
+        true,
+    ));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("question never opened"),
+            _ => {}
+        }
+    };
+    match tokio::time::timeout(
+        WAIT,
+        fake.adapter
+            .deliver_decision(&request_id, &mc_question(&["Alpha"])),
+    )
+    .await
+    .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Applied(_) => {}
+        other => panic!("late replay decision: {other:?}"),
+    }
+    let _ = fake.finish(id).await;
+    let log = fake.stdin_log();
+    assert_eq!(
+        replies_with_id(&log, &json!(0)).len(),
+        1,
+        "late identical call after terminal must not get a second reply: {log}"
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
 async fn codex_multiple_choice_requires_verified_version_and_root_scope() {
     for (version, scope) in [("codex-cli 0.177.3", true), ("codex-cli 0.177.4", false)] {
         let lines = mc_handshake("thread-mc");
-        let mut fake = Fake::with_home(lines);
+        let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
         std::fs::write(fake.dir.path().join("version"), version).unwrap();
         fake.adapter
             .set_multiple_choice_scope(Uuid::now_v7(), scope);
@@ -1457,7 +2511,7 @@ async fn codex_multiple_choice_denies_and_never_registers_a_copied_thread() {
         "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
     })));
     lines.push(turn_end("thread-fork", "turn-1", "completed"));
-    let mut fake = Fake::with_home(lines);
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
     mc_version(&fake.dir);
     fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
     fake.spec.native_conversation_id = None;
@@ -1553,6 +2607,8 @@ async fn codex_multiple_choice_resume_requires_our_stored_registration() {
     };
     // Сначала настоящий новый корень: регистрация сохраняется.
     write_lines(&root, "evidence.jsonl", &mc_handshake("thread-mc"));
+    let rollout = create_mc_rollout(root.path(), "thread-mc");
+    rewrite_mc_thread_path(root.path(), "evidence.jsonl", "thread-mc", &rollout);
     let mut first = adapter(conversation);
     let started = tokio::time::timeout(WAIT, first.start(&spec(None), &group))
         .await
@@ -1568,9 +2624,81 @@ async fn codex_multiple_choice_resume_requires_our_stored_registration() {
             .join("codex-home-multiple-choice/thread-mc.json")
             .is_file()
     );
+    // Подмена каталога рулонов по тому же пути до возобновления: запись
+    // остаётся, но привязка к физическому хранилищу не совпадает.
+    let sessions = owner.join("sessions");
+    let old_sessions = root.path().join("owner-sessions-before-replacement");
+    std::fs::rename(&sessions, &old_sessions).unwrap();
+    std::fs::create_dir(&sessions).unwrap();
+    std::fs::write(sessions.join("rollout-thread-mc.jsonl"), b"{}").unwrap();
+    let refusal_args = mc_args();
+    let mut replaced_lines = mc_resume_handshake("thread-mc", &rollout);
+    replaced_lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    replaced_lines.push(mc_started("thread-mc", "turn-1", "call_1", &refusal_args));
+    replaced_lines.push(w_out(mc_request(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &refusal_args,
+    )));
+    replaced_lines.push(w_await(json!({
+        "id": 0,
+        "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
+    })));
+    replaced_lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    write_lines(&root, "evidence.jsonl", &replaced_lines);
+    let _ = std::fs::remove_file(root.path().join("stdin.log"));
+    let mut replaced: Box<dyn Adapter> = Box::new(adapter(conversation));
+    let started = tokio::time::timeout(WAIT, replaced.start(&spec(Some("thread-mc")), &group))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.native_conversation_id, "thread-mc");
+    let retry = Transmission {
+        command_id: Uuid::now_v7(),
+        attempt: 1,
+        text: "ask".into(),
+        files: vec![],
+        settings: None,
+    };
+    replaced.set_direct_owner_input(retry.command_id, true);
+    match tokio::time::timeout(WAIT, replaced.transmit(&retry, &group))
+        .await
+        .unwrap()
+    {
+        TransmitOutcome::Accepted(_) => {}
+        other => panic!("replaced-store delivery: {other:?}"),
+    }
+    let mut saw_replaced_card = false;
+    loop {
+        match tokio::time::timeout(WAIT, replaced.next_event())
+            .await
+            .unwrap()
+        {
+            AdapterEvent::RequestOpened { .. } => saw_replaced_card = true,
+            AdapterEvent::RunFinished { .. } => break,
+            AdapterEvent::Phase {
+                phase: Phase::AwaitingInput,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        !saw_replaced_card,
+        "resume through a replaced store path must fail closed"
+    );
+    let replaced_log = std::fs::read_to_string(root.path().join("stdin.log")).unwrap_or_default();
+    assert!(replaced_log.contains("Multiple-choice questions are not available in this session."));
+    tokio::time::timeout(WAIT, replaced.close(CloseMode::Graceful, &group))
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_dir_all(&sessions).unwrap();
+    std::fs::rename(&old_sessions, &sessions).unwrap();
     // Возобновление с той же записью открывает карточку и подтверждает ответ.
     let args = mc_args();
-    let mut lines = mc_resume_handshake("thread-mc");
+    let mut lines = mc_resume_handshake("thread-mc", &rollout);
     lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
     lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
     lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
@@ -1645,7 +2773,7 @@ async fn codex_multiple_choice_resume_requires_our_stored_registration() {
             .join("codex-home-multiple-choice/thread-mc.json"),
     )
     .unwrap();
-    let mut lines = mc_resume_handshake("thread-mc");
+    let mut lines = mc_resume_handshake("thread-mc", &rollout);
     lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
     lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
     lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
@@ -1700,6 +2828,65 @@ async fn codex_multiple_choice_resume_requires_our_stored_registration() {
 }
 
 #[tokio::test]
+async fn codex_multiple_choice_preanswer_cancel_clears_wait_phase() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request("thread-mc", "turn-1", "call_1", &args)));
+    lines.push(mc_completed(
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+        "cancelled",
+        "failed",
+        false,
+    ));
+    lines.push(turn_end("thread-mc", "turn-1", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let events = fake.finish(id).await;
+    let opened = events
+        .iter()
+        .position(
+            |event| matches!(event, AdapterEvent::RequestOpened { kind, .. } if kind == "question"),
+        )
+        .expect("dynamic question opened");
+    let closed = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                AdapterEvent::RequestClosed { reason, .. } if reason == "cli_cancelled"
+            )
+        })
+        .expect("pre-answer cancel closed the card");
+    let nonwait = events[closed + 1..].iter().position(|event| {
+        matches!(
+            event,
+            AdapterEvent::Phase { phase, .. }
+                if !matches!(phase, Phase::AwaitingAnswer | Phase::AwaitingPermission)
+        )
+    });
+    assert!(opened < closed);
+    assert!(
+        nonwait.is_some(),
+        "cancel must publish the remaining/non-wait phase before turn end: {events:?}"
+    );
+    let log = fake.stdin_log();
+    assert!(
+        replies_with_id(&log, &json!(0)).is_empty(),
+        "cancel before the owner's answer needs no reply"
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
 async fn codex_multiple_choice_requires_direct_owner_input_for_the_turn() {
     let args = mc_args();
     let mut lines = mc_handshake("thread-mc");
@@ -1711,7 +2898,7 @@ async fn codex_multiple_choice_requires_direct_owner_input_for_the_turn() {
         "result": {"success": false, "errorMessage": "Multiple-choice questions are not available in this session."},
     })));
     lines.push(turn_end("thread-mc", "turn-1", "completed"));
-    let mut fake = Fake::with_home(lines);
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
     mc_version(&fake.dir);
     fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
     fake.start().await;
@@ -1745,12 +2932,11 @@ async fn codex_multiple_choice_missing_completion_is_undetermined_without_retry(
         "id": 0,
         "result": {"success": true, "structuredContent": {"selected": ["alpha"]}},
     })));
-    lines.push(turn_end("thread-mc", "turn-1", "completed"));
-    let mut fake = Fake::with_home(lines);
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
     mc_version(&fake.dir);
     fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
     fake.start().await;
-    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    let (_id, outcome) = transmit_direct(&mut fake, "ask", true).await;
     assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
     let request_id = loop {
         match fake.event().await {
@@ -1759,6 +2945,14 @@ async fn codex_multiple_choice_missing_completion_is_undetermined_without_retry(
             _ => {}
         }
     };
+    let opening_phase = fake.event().await;
+    assert!(matches!(
+        opening_phase,
+        AdapterEvent::Phase {
+            phase: Phase::AwaitingAnswer,
+            ..
+        }
+    ));
     match tokio::time::timeout(
         WAIT,
         fake.adapter
@@ -1770,7 +2964,15 @@ async fn codex_multiple_choice_missing_completion_is_undetermined_without_retry(
         canterlot_worker::adapter::DecisionOutcome::Undetermined => {}
         other => panic!("missing completion must be undetermined: {other:?}"),
     }
-    let _ = fake.finish(id).await;
+    let phase = fake.event().await;
+    assert!(
+        matches!(
+            phase,
+            AdapterEvent::Phase { phase, .. }
+                if !matches!(phase, Phase::AwaitingAnswer | Phase::AwaitingPermission)
+        ),
+        "timeout must publish a non-wait phase before the next notification: {phase:?}"
+    );
     let log = fake.stdin_log();
     assert_eq!(
         replies_with_id(&log, &json!(0)).len(),
@@ -1801,7 +3003,7 @@ async fn codex_multiple_choice_malformed_completion_is_undetermined_without_retr
         true,
     ));
     lines.push(turn_end("thread-mc", "turn-1", "completed"));
-    let mut fake = Fake::with_home(lines);
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
     mc_version(&fake.dir);
     fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
     fake.start().await;

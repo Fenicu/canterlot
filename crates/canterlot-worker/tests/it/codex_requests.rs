@@ -1399,7 +1399,7 @@ fn dynamic_question_opens_typed_card_and_returns_only_selected_ids() {
     assert_eq!(payload["questions"][0]["multi_select"], true);
     assert_eq!(payload["questions"][0]["allow_custom"], false);
     assert_eq!(
-        payload["questions"][0]["notice"],
+        payload["questions"][0]["header"],
         "Ответ сохранится в истории и может попасть в ветку. Не передавайте секреты"
     );
     assert!(requests.has_dynamic_pending());
@@ -1510,6 +1510,93 @@ fn dynamic_and_native_requests_share_rpc_id_reservation_in_both_orders() {
 }
 
 #[test]
+fn dynamic_reservation_survives_terminal_and_stray_resolved_until_new_process() {
+    let mut requests = Requests::new();
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let (request_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &card_id);
+    let line = requests
+        .answer(&request_id, &multiple_labels(&["ALPHA"]))
+        .unwrap();
+    assert_eq!(
+        line["result"]["structuredContent"]["selected"],
+        json!(["alpha"])
+    );
+    assert!(requests.retire_dynamic(&request_id));
+    // Чужой resolved не снимает надгробие уже завершённого динамического id.
+    assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
+    let params = dynamic_call_params("call-1", &["alpha", "beta"]);
+    // Точный поздний повтор того же кадра не получает второго ответа.
+    assert!(matches!(
+        requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &params),
+        Intake::Dropped {
+            conflict: false,
+            ..
+        }
+    ));
+    // Конфликтующее переиспользование того же id тоже отбрасывается.
+    let other = dynamic_call_params("call-2", &["alpha", "beta"]);
+    assert!(matches!(
+        requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &other),
+        Intake::Dropped { conflict: true, .. }
+    ));
+    // Строковый "0" — отдельный адресат и не занят числовым 0.
+    match requests.refuse_dynamic_call(RpcId::Str("0".into()), "item/tool/call", &params) {
+        Intake::Reply(reply) => assert_eq!(reply["id"], json!("0")),
+        other => panic!("string id must be independent: {other:?}"),
+    }
+    // Реальная замена процесса начинает нумерацию заново.
+    requests.next_generation();
+    let fresh_card = format!("dyn-{}", Uuid::now_v7());
+    let (fresh_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &fresh_card);
+    assert_eq!(fresh_id, fresh_card);
+}
+
+#[test]
+fn dynamic_end_of_turn_keeps_native_reservations_with_dyn_like_request_ids() {
+    let mut requests = Requests::new();
+    let native = open_cmd(&mut requests, RpcId::Int(0), "dyn-source", "ls");
+    assert_eq!(native, "dyn-source/0");
+    requests.end_dynamic_turn();
+    assert!(requests.is_pending(&native));
+    assert_eq!(
+        requests.answer(&native, &allow()).unwrap()["result"]["decision"],
+        "accept"
+    );
+}
+
+#[test]
+fn conflict_after_dynamic_answer_is_ambiguous_through_proof_wait() {
+    let mut requests = Requests::new();
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let (request_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &card_id);
+    requests
+        .answer(&request_id, &multiple_labels(&["ALPHA"]))
+        .unwrap();
+    assert!(!requests.is_ambiguous(&request_id));
+    let params = json!({
+        "threadId": "thread-main",
+        "turnId": "turn-main",
+        "itemId": "exec-conflict",
+        "command": "ls",
+        "cwd": "/tmp",
+    });
+    assert!(matches!(
+        requests.on_server_request(
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &params,
+            &RouteCtx {
+                agent: "orchestrator",
+                item: None
+            },
+        ),
+        Intake::Dropped { conflict: true, .. }
+    ));
+    assert!(requests.is_ambiguous(&request_id));
+    assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
+}
+
+#[test]
 fn dynamic_refusal_is_fixed_and_bounded_without_raw_arguments() {
     let mut requests = Requests::new();
     let params = json!({
@@ -1532,6 +1619,8 @@ fn dynamic_refusal_is_fixed_and_bounded_without_raw_arguments() {
         other => panic!("expected fixed refusal, got {other:?}"),
     }
     assert!(requests.drain_diagnostics().is_empty());
+    // Чужой resolved не снимает бронирование немедленного динамического отказа.
+    assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
     // Повтор того же кадра не отвечает второй раз.
     assert!(matches!(
         requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &params),

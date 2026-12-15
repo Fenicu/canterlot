@@ -2,7 +2,7 @@
 //! вопросы, elicitation MCP и остальные методы. Согласие строится только из явного
 //! решения владельца: авто-allow нет, запрос без карточки получает отказ.
 use super::super::frame_names::object_field_names;
-use super::super::{AdapterEvent, valid_decision};
+use super::super::{AdapterEvent, Phase, valid_decision};
 use super::rpc::{RpcClient, RpcId};
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
 use serde_json::Value;
@@ -96,12 +96,27 @@ pub struct DynamicExpectation {
 // Бронирование типизированного id. Надгробие после отказа или немедленного
 // ответа ссылается на поколение и отпечаток, а не только на ключ карточки:
 // ключ после отказа может переиспользовать запрос с другим типизированным id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OccupantKind {
+    Native,
+    NativeImmediate,
+    Dynamic,
+    DynamicImmediate,
+}
+
+impl OccupantKind {
+    fn is_dynamic(self) -> bool {
+        matches!(self, Self::Dynamic | Self::DynamicImmediate)
+    }
+}
+
 #[derive(Clone)]
 struct Occupant {
     request_id: String,
     generation: u64,
     fingerprint: [u8; 32],
     ambiguous: bool,
+    kind: OccupantKind,
 }
 
 impl fmt::Debug for Pending {
@@ -414,6 +429,11 @@ impl Requests {
         let rpc_id = pending.rpc_id.clone();
         let generation = pending.generation;
         let fingerprint = pending.fingerprint;
+        let kind = if pending.dynamic.is_some() {
+            OccupantKind::Dynamic
+        } else {
+            OccupantKind::Native
+        };
         self.pending.insert(request_id.clone(), pending);
         self.rpc_index.insert(
             rpc_id,
@@ -422,6 +442,7 @@ impl Requests {
                 generation,
                 fingerprint,
                 ambiguous: false,
+                kind,
             },
         );
     }
@@ -429,10 +450,21 @@ impl Requests {
     // Немедленный ответ (ошибка, отказ elicitation) тоже бронирует id до resolved:
     // до него сервер второй запрос на тот же id законно прислать не может.
     fn reserve_immediate(&mut self, id: &RpcId, fingerprint: [u8; 32]) {
-        self.reserve_immediate_as(id, fingerprint, String::new());
+        self.reserve_immediate_as(
+            id,
+            fingerprint,
+            String::new(),
+            OccupantKind::NativeImmediate,
+        );
     }
 
-    fn reserve_immediate_as(&mut self, id: &RpcId, fingerprint: [u8; 32], request_id: String) {
+    fn reserve_immediate_as(
+        &mut self,
+        id: &RpcId,
+        fingerprint: [u8; 32],
+        request_id: String,
+        kind: OccupantKind,
+    ) {
         self.rpc_index.insert(
             id.clone(),
             Occupant {
@@ -440,6 +472,7 @@ impl Requests {
                 generation: self.generation,
                 fingerprint,
                 ambiguous: false,
+                kind,
             },
         );
     }
@@ -497,6 +530,16 @@ impl Requests {
                 faulted = true;
             }
             if self.rpc_index.len() < MAX_RESERVATIONS {
+                let kind = candidate
+                    .as_ref()
+                    .and_then(|candidate| self.pending.get(candidate))
+                    .map_or(OccupantKind::Native, |pending| {
+                        if pending.dynamic.is_some() {
+                            OccupantKind::Dynamic
+                        } else {
+                            OccupantKind::Native
+                        }
+                    });
                 self.rpc_index.insert(
                     id.clone(),
                     Occupant {
@@ -504,6 +547,7 @@ impl Requests {
                         generation: self.generation,
                         fingerprint,
                         ambiguous: faulted,
+                        kind,
                     },
                 );
             } else {
@@ -816,7 +860,12 @@ impl Requests {
         });
         // Надгробие помечено как динамическое и снимается вместе с концом хода;
         // повтор кадра до конца хода всё равно не получит второго ответа.
-        self.reserve_immediate_as(&id, fingerprint, "dyn-refused".into());
+        self.reserve_immediate_as(
+            &id,
+            fingerprint,
+            String::new(),
+            OccupantKind::DynamicImmediate,
+        );
         Intake::Reply(RpcClient::result(&id, result))
     }
 
@@ -838,12 +887,45 @@ impl Requests {
             .any(|pending| pending.dynamic.is_some())
     }
 
-    pub fn dynamic_request_id_for_call(&self, call_id: &str) -> Option<String> {
+    /// Реальное оставшееся ожидание владельца среди обычных запросов.
+    /// Динамический вопрос учитывается отдельно его карточкой.
+    pub fn native_wait_phase(&self) -> Option<Phase> {
+        let mut permission = false;
+        let mut question = false;
+        for pending in self.pending.values() {
+            if pending.dynamic.is_some() {
+                continue;
+            }
+            if pending.perm.is_some() {
+                permission = true;
+            } else if pending.kind == "question" {
+                question = true;
+            }
+        }
+        if permission {
+            Some(Phase::AwaitingPermission)
+        } else if question {
+            Some(Phase::AwaitingAnswer)
+        } else {
+            None
+        }
+    }
+
+    pub fn dynamic_request_id_for_item(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        call_id: &str,
+    ) -> Option<String> {
         self.pending.iter().find_map(|(request_id, pending)| {
             pending
                 .dynamic
                 .as_ref()
-                .is_some_and(|dynamic| dynamic.call_id == call_id)
+                .is_some_and(|dynamic| {
+                    dynamic.call_id == call_id
+                        && dynamic.thread_id == thread_id
+                        && dynamic.turn_id == turn_id
+                })
                 .then(|| request_id.clone())
         })
     }
@@ -857,12 +939,18 @@ impl Requests {
             && self.pending.remove(request_id).is_some()
     }
 
-    /// Середина хода сменилась: динамические ожидания и их бронирования прошлого
-    /// хода больше не нужны. Обычные запросы не затрагиваются.
+    /// Середина хода сменилась: открытые динамические ожидания прошлого хода
+    /// снимаются, но типизированные бронирования id остаются до замены процесса,
+    /// чтобы поздний повтор кадра не получил второго ответа.
     pub fn end_dynamic_turn(&mut self) {
         self.pending.retain(|_, pending| pending.dynamic.is_none());
-        self.rpc_index
-            .retain(|_, occupant| !occupant.request_id.starts_with("dyn-") || occupant.ambiguous);
+    }
+
+    /// Типизированный id этого запроса стал неоднозначным из-за конфликта.
+    pub fn is_ambiguous(&self, request_id: &str) -> bool {
+        self.pending
+            .get(request_id)
+            .is_some_and(|pending| pending.ambiguous)
     }
 
     // Строка ответа для записи в app-server; ожидание `resolved` — в задаче 7.
@@ -910,13 +998,10 @@ impl Requests {
 
     pub fn on_resolved(&mut self, rpc_id: &RpcId) -> Option<Resolved> {
         if let Some(occupant) = self.rpc_index.get(rpc_id)
-            && self
-                .pending
-                .get(&occupant.request_id)
-                .is_some_and(|pending| pending.dynamic.is_some())
+            && occupant.kind.is_dynamic()
         {
             // У динамического вызова нет serverRequest/resolved; чужой resolved
-            // не закрывает ожидание и не заменяет доказательство завершения.
+            // не закрывает ожидание, не снимает надгробие и не доказывает завершение.
             return None;
         }
         let occupant = self.rpc_index.remove(rpc_id)?;
@@ -998,9 +1083,10 @@ impl Requests {
     }
 
     // Прерывание: хозяин уже закрыл запросы, главные сервер снимает сам.
+    // Бронирования id остаются до реальной замены процесса: тот же процесс может
+    // прислать поздний ответ/повтор на прежде занятый номер.
     pub fn drop_all(&mut self) {
         self.pending.clear();
-        self.rpc_index.clear();
     }
 
     pub fn drain_diagnostics(&mut self) -> Vec<AdapterEvent> {

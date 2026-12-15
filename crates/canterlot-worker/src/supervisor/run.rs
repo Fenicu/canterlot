@@ -9099,6 +9099,66 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn dynamic_close_phase_unblocks_steer_before_the_next_cli_event() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().steer_accept = true;
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestOpened {
+                request_id: "dyn-1".into(),
+                kind: "question".into(),
+                payload: serde_json::json!({"questions": [{"id": "q0", "text": "?", "options": [{"label": "A"}, {"label": "B"}], "multi_select": true, "allow_custom": false}]}),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingAnswer,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor.last_phase.as_ref().unwrap().phase,
+            "awaiting_answer"
+        );
+        // Адаптер закрывает динамическую карточку и сразу публикует реальную
+        // не-ожидающую фазу: без неё один только прежний awaiting_answer держал бы
+        // «Отправить сейчас» до следующего события CLI.
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestClosed {
+                request_id: "dyn-1".into(),
+                reason: "cli_cancelled".into(),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::Generating,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(supervisor.last_phase.as_ref().unwrap().phase, "generating");
+        assert!(!supervisor.sj.has_open_requests());
+        let deliver = steer_deliver(&supervisor, first.0, "now");
+        let key = steer_key(&deliver);
+        supervisor.on_steer(deliver).await.unwrap();
+        assert!(
+            supervisor.inputs[&key].accepted,
+            "stale wait must not block steer once the dynamic card is gone"
+        );
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(!bodies.iter().any(|body| matches!(
+            body,
+            Body::DispatchDeferred(deferred) if deferred.reason == "steer_request_open"
+        )));
+    }
+
+    #[tokio::test]
     async fn retry_event_becomes_a_generating_phase_with_the_typed_payload() {
         let (_dir, mut supervisor, _state) = test_supervisor();
         queue_owner(&mut supervisor);
