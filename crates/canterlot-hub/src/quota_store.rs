@@ -611,36 +611,6 @@ pub(crate) fn wake_epoch_verdict(
     intent_generation: i64,
     active_hold: bool,
 ) -> WakeEpochCheck {
-    wake_epoch_verdict_with_legacy(
-        epoch,
-        owner_id,
-        conversation_id,
-        job_id,
-        reason_key,
-        conversation_generation,
-        hold_generation,
-        intent_generation,
-        active_hold,
-        false,
-    )
-}
-
-/// То же правило с признаком проверенного старого удержания Pi/Kimi: такое
-/// задание без эпохи принадлежит прежней личности разговора и после её смены
-/// устаревает, но удержание остаётся и получает новый проверяющий таймер.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn wake_epoch_verdict_with_legacy(
-    epoch: Option<&WakeEpoch>,
-    owner_id: Uuid,
-    conversation_id: Uuid,
-    job_id: Uuid,
-    reason_key: &str,
-    conversation_generation: i64,
-    hold_generation: i64,
-    intent_generation: i64,
-    active_hold: bool,
-    legacy_preserved: bool,
-) -> WakeEpochCheck {
     if let Some(epoch) = epoch {
         if epoch.owner_id != owner_id
             || epoch.conversation_id != conversation_id
@@ -665,9 +635,6 @@ pub(crate) fn wake_epoch_verdict_with_legacy(
         // а также после отзыва или замены намерения продолжить.
         return WakeEpochCheck::Stale;
     }
-    if legacy_preserved && conversation_generation != 0 {
-        return WakeEpochCheck::Stale;
-    }
     if hold_generation == 0 {
         return WakeEpochCheck::NotRecorded;
     }
@@ -676,6 +643,42 @@ pub(crate) fn wake_epoch_verdict_with_legacy(
     } else {
         WakeEpochCheck::NotRecorded
     }
+}
+
+/// То же правило с признаком проверенного старого удержания Pi/Kimi: такое
+/// задание без эпохи принадлежит прежней личности разговора и после её смены
+/// устаревает, но удержание остаётся и получает новый проверяющий таймер.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wake_epoch_verdict_with_legacy(
+    epoch: Option<&WakeEpoch>,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    job_id: Uuid,
+    reason_key: &str,
+    conversation_generation: i64,
+    hold_generation: i64,
+    intent_generation: i64,
+    active_hold: bool,
+    legacy_preserved: bool,
+) -> WakeEpochCheck {
+    if legacy_preserved
+        && epoch.is_none()
+        && !reason_key.starts_with("weekly:")
+        && conversation_generation != 0
+    {
+        return WakeEpochCheck::Stale;
+    }
+    wake_epoch_verdict(
+        epoch,
+        owner_id,
+        conversation_id,
+        job_id,
+        reason_key,
+        conversation_generation,
+        hold_generation,
+        intent_generation,
+        active_hold,
+    )
 }
 
 pub async fn wake_epoch_matches_current_in_tx(

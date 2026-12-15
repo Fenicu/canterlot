@@ -2488,8 +2488,14 @@ async fn reconcile_queue_with_snapshot_in_tx(
         }
     }
     // Действующий недельный резерв эффективной пары возвращается в очередь, даже
-    // если прежняя пара удержания не имела. Kimi недели не получает.
-    if !conflict && let Some(pair) = effective_pair.as_ref() {
+    // если прежняя пара удержания не имела; для старого нативного хода это часть
+    // смены привязки, а не побочный эффект любого пересчёта. Kimi недели не получает.
+    let weekly_pair = match pair {
+        Some(pair) => Some(pair.clone()),
+        None if force_clear => effective_pair.clone(),
+        None => None,
+    };
+    if !conflict && let Some(pair) = weekly_pair.as_ref() {
         let weekly = subscription_registry::by_id(&pair.subscription)
             .is_some_and(|subscription| subscription.windows.contains(&Window::Weekly));
         if weekly {

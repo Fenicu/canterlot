@@ -950,6 +950,18 @@ type ProviderReserveRow = (
     Option<DateTime<Utc>>,
 );
 
+#[derive(sqlx::FromRow)]
+struct ActiveGrantRow {
+    conversation_id: Uuid,
+    subscription: String,
+    account: String,
+    episode_id: Uuid,
+    binding_machine_id: Uuid,
+    binding_harness: String,
+    binding_group_kind: String,
+    binding_provider_group: String,
+}
+
 fn simulate_binding_holds(
     delivery: &crate::limits_exemption::ResolvedDelivery,
     holds: &[HoldReason],
@@ -1185,7 +1197,7 @@ async fn build_impacts(
         .map(|(id, key, generation): (Uuid, String, i64)| ((id, key), generation))
         .collect()
     };
-    let grants: Vec<(Uuid, String, String, Uuid, Uuid, String, String, String)> = sqlx::query_as(
+    let grants: Vec<ActiveGrantRow> = sqlx::query_as(
         "select conversation_id, subscription, account, episode_id,
                 binding_machine_id, binding_harness,
                 binding_group_kind, binding_provider_group
@@ -1198,28 +1210,23 @@ async fn build_impacts(
     .await?;
     let mut grant_map: BTreeMap<Uuid, Vec<serde_json::Value>> = BTreeMap::new();
     let mut relevant_grant_conversations: BTreeSet<Uuid> = BTreeSet::new();
-    for (
-        id,
-        subscription,
-        account,
-        episode_id,
-        binding_machine,
-        binding_harness,
-        group_kind,
-        group_value,
-    ) in grants
-    {
-        if binding_machine == key.machine_id
-            && binding_harness == key.harness
-            && ProviderGroup::parse(&group_kind, &group_value).as_ref() == Some(&key.group)
+    for grant in grants {
+        if grant.binding_machine_id == key.machine_id
+            && grant.binding_harness == key.harness
+            && ProviderGroup::parse(&grant.binding_group_kind, &grant.binding_provider_group)
+                .as_ref()
+                == Some(&key.group)
         {
-            relevant_grant_conversations.insert(id);
+            relevant_grant_conversations.insert(grant.conversation_id);
         }
-        grant_map.entry(id).or_default().push(serde_json::json!({
-            "subscription": subscription,
-            "account": account,
-            "episode_id": episode_id,
-        }));
+        grant_map
+            .entry(grant.conversation_id)
+            .or_default()
+            .push(serde_json::json!({
+                "subscription": grant.subscription,
+                "account": grant.account,
+                "episode_id": grant.episode_id,
+            }));
     }
     let reserve_rows: Vec<ProviderReserveRow> = sqlx::query_as(
         "select provider, account, weekly_reserve_active,
