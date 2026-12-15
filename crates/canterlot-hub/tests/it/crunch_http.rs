@@ -1173,3 +1173,78 @@ async fn reserve_view_rejects_inactive_expired_and_mismatched_episode_and_prepar
     assert_eq!(stale.status, 409);
     assert_eq!(stale.json::<Value>()["error"]["code"], "invalid_state");
 }
+
+#[tokio::test]
+async fn fable_full_window_does_not_hide_other_model_reserve_proof() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let fable = testkit::seed_conversation(&pool, f.seed.owner_id, f.seed.machine_id).await;
+    sqlx::query("update conversations set model='claude-opus-4-8' where id=$1")
+        .bind(f.seed.conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update conversations set model='claude-fable-5' where id=$1")
+        .bind(fable)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let now = fixture_anchor(&f).await;
+    let reset = now + TimeDelta::days(2);
+    enter_reserve(&f, reset, now).await;
+
+    let fable_path = format!("/api/v1/conversations/{fable}/spend-reserve");
+    let fable_view = f.get(&fable_path).await;
+    assert_eq!(fable_view["state"], "ready");
+    let fable_proof = fable_view["proof"].clone();
+    let opus_view = reserve_view(&f).await;
+    assert_eq!(opus_view["state"], "ready");
+    let opus_proof = opus_view["proof"].clone();
+
+    // Полно только окно Fable: оно не относится к Opus на той же паре.
+    sqlx::query(
+        "update provider_limits
+            set weekly_fable_used_permille=1000, weekly_fable_resets_at=$1,
+                weekly_fable_observed_at=$2
+          where provider='claude' and account='owner'",
+    )
+    .bind(reset)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let opus_view = reserve_view(&f).await;
+    assert_eq!(opus_view["state"], "ready");
+    assert_eq!(opus_view["proof"], opus_proof);
+    let spent = spend_with(
+        &f,
+        &f.path("/spend-reserve"),
+        Some("spend-opus-while-fable-full"),
+        Some(opus_proof),
+    )
+    .await;
+    assert_eq!(spent.0, 200);
+    assert_eq!(spent.1, serde_json::json!("continued"));
+
+    let fable_view = f.get(&fable_path).await;
+    assert_eq!(fable_view["state"], "not_held");
+    assert!(fable_view["proof"].is_null());
+    let refused = spend_with(
+        &f,
+        &fable_path,
+        Some("spend-fable-while-full"),
+        Some(fable_proof),
+    )
+    .await;
+    assert_eq!(refused.0, 409);
+    assert_eq!(refused.1["error"]["code"], "invalid_state");
+    let grants: i64 = sqlx::query_scalar(
+        "select count(*) from quota_reserve_grants where conversation_id=$1 and revoked_at is null",
+    )
+    .bind(fable)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grants, 0);
+}

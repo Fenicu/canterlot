@@ -917,8 +917,13 @@ async fn limits_skip(
         let has_quota_hold = holds.0.iter().any(|hold| {
             matches!(
                 hold,
-                HoldReason::QuotaExhausted { provider, account, .. }
-                    if provider == &pair.subscription && account == &pair.account
+                HoldReason::QuotaExhausted { provider, account, window, .. }
+                    if provider == &pair.subscription
+                        && account == &pair.account
+                        && crate::crunch::window_text_applies_to_model(
+                            window,
+                            &effective_model,
+                        )
             )
         });
         let has_weekly_hold = holds.0.iter().any(|hold| {
@@ -950,6 +955,30 @@ async fn limits_skip(
                     return Err(Skip::new(RunState::Failed, "database_unavailable"));
                 }
             }
+        }
+        // Разрешение резерва снимает недельное удержание, но не полное окно
+        // фактически расходующей модели; обычный строгий/устаревший порог
+        // расписания остаётся прежним, когда разрешения нет.
+        if grant_active
+            && let Some(subscription) = crate::subscription_registry::by_id(&pair.subscription)
+            && crate::crunch::pair_full_quota_in_tx(
+                &mut *conn,
+                &pair,
+                subscription.windows,
+                &effective_model,
+                now,
+            )
+            .await
+            .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?
+        {
+            return Ok((
+                Some(json!({
+                    "reason": "queue_hold",
+                    "provider": pair.subscription,
+                    "account": pair.account
+                })),
+                probe,
+            ));
         }
         if has_quota_hold || (weekly_blocked && !grant_active) {
             return Ok((

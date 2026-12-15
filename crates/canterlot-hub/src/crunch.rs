@@ -184,6 +184,20 @@ fn window_from_wire(value: &str) -> Option<Window> {
         _ => None,
     }
 }
+/// Окно относится к фактически расходующей модели: отдельное окно Fable не
+/// блокирует Opus/Sonnet на той же паре. Неизвестное окно и неизвестная модель
+/// считаются применимыми.
+pub(crate) fn window_applies_to_model(window: Window, model: &str) -> bool {
+    window != Window::WeeklyFable
+        || model.is_empty()
+        || crate::session_tools::routing::is_fable_model(model)
+}
+
+/// Строковая форма того же правила для удержаний и пауз из очереди.
+pub(crate) fn window_text_applies_to_model(window: &str, model: &str) -> bool {
+    window_from_wire(window).is_none_or(|window| window_applies_to_model(window, model))
+}
+
 fn is_quota(hold: &HoldReason, provider: &str, account: &str, window: &str) -> bool {
     matches!(hold, HoldReason::QuotaExhausted { provider: p, account: a, window: w, .. } if p == provider && a == account && w == window)
 }
@@ -675,9 +689,13 @@ pub(crate) async fn decide_claim_in_tx(
                 HoldReason::QuotaExhausted {
                     provider,
                     account,
+                    window,
                     unmetered: false,
                     ..
-                } => quota_hold_matches_pair(provider, account, pair, context.harness),
+                } => {
+                    quota_hold_matches_pair(provider, account, pair, context.harness)
+                        && window_text_applies_to_model(window, &delivery.model)
+                }
                 HoldReason::WeeklyReserve {
                     provider, account, ..
                 } => weekly_hold_matches_pair(provider, account, pair),
@@ -694,12 +712,13 @@ pub(crate) async fn decide_claim_in_tx(
                     hold: None,
                 });
             };
-            let weekly_allowed = subscription_registry::by_id(&pair.subscription)
+            let subscription = subscription_registry::by_id(&pair.subscription);
+            let weekly_allowed = subscription
                 .is_some_and(|subscription| subscription.windows.contains(&Window::Weekly));
             if weekly_allowed {
                 let (active, resets_at) = reserve_active_reset_in_tx(&mut *conn, pair).await?;
-                if active
-                    && !reserve_override_active_in_tx(
+                if active {
+                    let overridden = reserve_override_active_in_tx(
                         &mut *conn,
                         context.owner_id,
                         context.conversation_id,
@@ -707,16 +726,35 @@ pub(crate) async fn decide_claim_in_tx(
                         &binding,
                         context.now,
                     )
-                    .await?
-                {
-                    return Ok(ClaimQuotaDecision::Blocked {
-                        reason: "quota_hold",
-                        hold: Some(HoldReason::WeeklyReserve {
-                            provider: pair.subscription.clone(),
-                            account: pair.account.clone(),
-                            resets_at,
-                        }),
-                    });
+                    .await?;
+                    if !overridden {
+                        return Ok(ClaimQuotaDecision::Blocked {
+                            reason: "quota_hold",
+                            hold: Some(HoldReason::WeeklyReserve {
+                                provider: pair.subscription.clone(),
+                                account: pair.account.clone(),
+                                resets_at,
+                            }),
+                        });
+                    }
+                    // Разрешение резерва не обходит полное окно фактически
+                    // отправляемой модели; без разрешения действует обычное
+                    // недельное удержание, а не новый численный стоп.
+                    if let Some(subscription) = subscription
+                        && pair_full_quota_in_tx(
+                            &mut *conn,
+                            pair,
+                            subscription.windows,
+                            &delivery.model,
+                            context.now,
+                        )
+                        .await?
+                    {
+                        return Ok(ClaimQuotaDecision::Blocked {
+                            reason: "quota_hold",
+                            hold: None,
+                        });
+                    }
                 }
             }
             Ok(ClaimQuotaDecision::Allow {
@@ -749,9 +787,14 @@ pub(crate) async fn decide_claim_in_tx(
                 HoldReason::QuotaExhausted {
                     provider: p,
                     account: a,
+                    window,
                     unmetered: false,
                     ..
-                } => p == provider && a == account,
+                } => {
+                    p == provider
+                        && a == account
+                        && window_text_applies_to_model(window, &delivery.model)
+                }
                 HoldReason::WeeklyReserve {
                     provider: p,
                     account: a,
@@ -781,19 +824,38 @@ pub(crate) async fn decide_claim_in_tx(
                     }
                     _ => false,
                 };
-            let (active, resets_at) = match QuotaPair::new(provider, account.clone()) {
-                Ok(pair) => reserve_active_reset_in_tx(&mut *conn, &pair).await?,
-                Err(_) => (false, None),
+            let pair = QuotaPair::new(provider, account.clone()).ok();
+            let (active, resets_at) = match &pair {
+                Some(pair) => reserve_active_reset_in_tx(&mut *conn, pair).await?,
+                None => (false, None),
             };
-            if active && !overridden {
-                return Ok(ClaimQuotaDecision::Blocked {
-                    reason: "quota_hold",
-                    hold: Some(HoldReason::WeeklyReserve {
-                        provider: provider.to_owned(),
-                        account: account.clone(),
-                        resets_at,
-                    }),
-                });
+            if active {
+                if !overridden {
+                    return Ok(ClaimQuotaDecision::Blocked {
+                        reason: "quota_hold",
+                        hold: Some(HoldReason::WeeklyReserve {
+                            provider: provider.to_owned(),
+                            account: account.clone(),
+                            resets_at,
+                        }),
+                    });
+                }
+                if let Some(pair) = &pair
+                    && let Some(subscription) = subscription_registry::by_id(&pair.subscription)
+                    && pair_full_quota_in_tx(
+                        &mut *conn,
+                        pair,
+                        subscription.windows,
+                        &delivery.model,
+                        context.now,
+                    )
+                    .await?
+                {
+                    return Ok(ClaimQuotaDecision::Blocked {
+                        reason: "quota_hold",
+                        hold: None,
+                    });
+                }
             }
             Ok(ClaimQuotaDecision::Allow { assignment: None })
         }
@@ -1973,9 +2035,13 @@ async fn reconcile_queue_with_snapshot_in_tx(
                     HoldReason::QuotaExhausted {
                         provider,
                         account,
+                        window,
                         unmetered: false,
                         ..
-                    } => quota_hold_matches_pair(provider, account, pair, harness),
+                    } => {
+                        quota_hold_matches_pair(provider, account, pair, harness)
+                            && window_text_applies_to_model(window, &delivery.model)
+                    }
                     HoldReason::QuotaExhausted {
                         unmetered: true, ..
                     } => false,
@@ -2009,6 +2075,7 @@ async fn reconcile_queue_with_snapshot_in_tx(
             let PauseReason::LimitReached {
                 provider,
                 account,
+                window,
                 unmetered,
                 ..
             } = pause
@@ -2019,6 +2086,9 @@ async fn reconcile_queue_with_snapshot_in_tx(
                 QuotaIdentity::Outside { .. } => *unmetered && !relabelled_old(account),
                 QuotaIdentity::Subscription { pair, .. } => {
                     matches!(pause_matches_pair(pause, pair, harness), Some(true))
+                        && window.as_deref().is_none_or(|window| {
+                            window_text_applies_to_model(window, &delivery.model)
+                        })
                 }
                 QuotaIdentity::LegacyUnknown { .. } => {
                     !*unmetered
@@ -2070,6 +2140,10 @@ async fn reconcile_queue_with_snapshot_in_tx(
         let mut cancel: Option<&str> = None;
         let mut stale_hold = false;
         let recheck = wake_recheck_in_tx(&mut *conn, job_id).await?;
+        let window_inapplicable = payload
+            .get("window")
+            .and_then(Value::as_str)
+            .is_some_and(|window| !window_text_applies_to_model(window, &delivery.model));
         if force_clear {
             cancel = Some("binding_changed");
             stale_hold = epoch_check != WakeEpochCheck::Stale;
@@ -2077,6 +2151,10 @@ async fn reconcile_queue_with_snapshot_in_tx(
             cancel = Some("stale_epoch");
         } else if conflict {
             cancel = None;
+        } else if window_inapplicable {
+            // Окно Fable у Opus/Sonnet больше не ограничивает эту очередь.
+            cancel = Some("model_window");
+            stale_hold = true;
         } else if let Some(recheck) = recheck {
             // Новые назначенные пробуждения проверяются по свежей привязке и
             // действующему эпизоду; старая метка получает причину смены записи.
@@ -5509,21 +5587,25 @@ fn queue_has_active_full_quota(
     pair: &QuotaPair,
     harness: &str,
     windows: &[Window],
+    model: &str,
     now: DateTime<Utc>,
 ) -> bool {
     let now = now.timestamp_micros();
+    // Удержание остаётся в очереди до проверки сброса или штатного снятия; срок
+    // повтора (`wake_at`) сам по себе не доказывает, что причина исчезла.
     let active_hold = holds.iter().any(|hold| match hold {
         HoldReason::QuotaExhausted {
             provider,
             account,
             window,
-            wake_at,
             unmetered,
+            ..
         } => {
             !*unmetered
                 && quota_hold_matches_pair(provider, account, pair, harness)
-                && wake_at.timestamp_micros() > now
-                && window_from_wire(window).is_none_or(|window| windows.contains(&window))
+                && window_from_wire(window).is_none_or(|window| {
+                    windows.contains(&window) && window_applies_to_model(window, model)
+                })
         }
         _ => false,
     });
@@ -5544,7 +5626,9 @@ fn queue_has_active_full_quota(
                 && window
                     .as_deref()
                     .and_then(window_from_wire)
-                    .is_none_or(|window| windows.contains(&window))
+                    .is_none_or(|window| {
+                        windows.contains(&window) && window_applies_to_model(window, model)
+                    })
         }
         _ => false,
     })
@@ -5647,13 +5731,21 @@ pub async fn reserve_hold_view_in_tx(
     {
         return Ok(not_held());
     }
-    if pair_full_quota_in_tx(&mut *conn, &pair, subscription.windows, now).await?
+    if pair_full_quota_in_tx(
+        &mut *conn,
+        &pair,
+        subscription.windows,
+        &delivery.model,
+        now,
+    )
+    .await?
         || queue_has_active_full_quota(
             &holds.0,
             &pauses.0,
             &pair,
             &delivery.harness,
             subscription.windows,
+            &delivery.model,
             now,
         )
     {
@@ -5798,8 +5890,12 @@ pub async fn prepare_reserve(
                 if prepared.is_none() {
                     return Err(CrunchError::InvalidState);
                 }
+                // Итоговый Ready строится по фактическим часам после замков, а не
+                // по времени начала запроса.
+                let view_now = fresh_now_in_tx(conn, now).await?;
                 let view =
-                    reserve_hold_view_in_tx(conn, owner_id, conversation_id, &config, now).await?;
+                    reserve_hold_view_in_tx(conn, owner_id, conversation_id, &config, view_now)
+                        .await?;
                 if view.state != ReserveHoldState::Ready {
                     return Err(CrunchError::InvalidState);
                 }
@@ -6049,7 +6145,13 @@ pub async fn initialize_reserve_episode_in_tx(
             return Err(CrunchError::InvalidState);
         }
         let (still_active, still_reset) = reserve_active_reset_in_tx(&mut savepoint, &pair).await?;
-        if !still_active || still_reset.is_some_and(|at| at <= now) || still_reset != resets_at {
+        // Ожидание замков могло пересечь срок сброса: время запроса до срока не
+        // доказывает, что окно ещё открыто. Перечитываем фактические часы БД.
+        let final_now = fresh_now_in_tx(&mut savepoint, now).await?;
+        if !still_active
+            || still_reset.is_some_and(|at| at <= final_now)
+            || still_reset != resets_at
+        {
             return Err(CrunchError::InvalidState);
         }
         let (conversation_generation, hold_generation) =
@@ -6164,12 +6266,15 @@ type QuotaWindowUsageRow = (
     Option<DateTime<Utc>>,
 );
 
-async fn pair_full_quota_in_tx(
+/// Полное применимое окно пары: точное окно и его срок сброса. `None` — полного
+/// окна нет. Срок `None` означает исчерпание без известного сброса.
+pub(crate) async fn pair_full_quota_window_in_tx(
     conn: &mut PgConnection,
     pair: &QuotaPair,
     windows: &[Window],
+    model: &str,
     now: DateTime<Utc>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Option<(Window, Option<DateTime<Utc>>)>, sqlx::Error> {
     let row: Option<QuotaWindowUsageRow> = sqlx::query_as(
         "select five_hour_used_permille, five_hour_resets_at,
                 weekly_used_permille, weekly_resets_at,
@@ -6192,7 +6297,7 @@ async fn pair_full_quota_in_tx(
         fable_reset,
     )) = row
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let checks = [
         (Window::FiveHour, five_hour_used, five_hour_reset),
@@ -6200,9 +6305,27 @@ async fn pair_full_quota_in_tx(
         (Window::Monthly, monthly_used, monthly_reset),
         (Window::WeeklyFable, fable_used, fable_reset),
     ];
-    Ok(checks.into_iter().any(|(window, used, reset)| {
-        windows.contains(&window) && used.unwrap_or(0) >= 1000 && reset.is_none_or(|at| at > now)
+    Ok(checks.into_iter().find_map(|(window, used, reset)| {
+        (windows.contains(&window)
+            && window_applies_to_model(window, model)
+            && used.unwrap_or(0) >= 1000
+            && reset.is_none_or(|at| at > now))
+        .then_some((window, reset))
     }))
+}
+
+pub(crate) async fn pair_full_quota_in_tx(
+    conn: &mut PgConnection,
+    pair: &QuotaPair,
+    windows: &[Window],
+    model: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    Ok(
+        pair_full_quota_window_in_tx(conn, pair, windows, model, now)
+            .await?
+            .is_some(),
+    )
 }
 
 async fn spend_in_tx(
@@ -6282,7 +6405,15 @@ async fn spend_in_tx(
             Ok(SpendOutcome::NotHeld)
         };
     }
-    if pair_full_quota_in_tx(&mut *conn, &pre_pair, subscription.windows, effective_now).await? {
+    if pair_full_quota_in_tx(
+        &mut *conn,
+        &pre_pair,
+        subscription.windows,
+        &pre_delivery.model,
+        effective_now,
+    )
+    .await?
+    {
         return if expected_proof.is_some() {
             Err(CrunchError::InvalidState)
         } else {
@@ -6302,6 +6433,7 @@ async fn spend_in_tx(
             &pre_pair,
             &pre_delivery.harness,
             subscription.windows,
+            &pre_delivery.model,
             effective_now,
         )
     {
@@ -6383,7 +6515,15 @@ async fn spend_in_tx(
             Ok(SpendOutcome::NotHeld)
         };
     }
-    if pair_full_quota_in_tx(&mut *conn, &pre_pair, subscription.windows, effective_now).await? {
+    if pair_full_quota_in_tx(
+        &mut *conn,
+        &pre_pair,
+        subscription.windows,
+        &pre_delivery.model,
+        effective_now,
+    )
+    .await?
+    {
         return if expected_proof.is_some() {
             Err(CrunchError::InvalidState)
         } else {
@@ -6425,6 +6565,7 @@ async fn spend_in_tx(
         &pair,
         &delivery.harness,
         subscription.windows,
+        &delivery.model,
         effective_now,
     ) {
         return if expected_proof.is_some() {
@@ -6483,13 +6624,21 @@ async fn spend_in_tx(
     // авторитетно: ожидание могло пересечь срок резерва или исчерпание окна.
     let final_now = fresh_now_in_tx(&mut *conn, now).await?;
     if reserve_window_expired(weekly_resets, final_now)
-        || pair_full_quota_in_tx(&mut *conn, &pair, subscription.windows, final_now).await?
+        || pair_full_quota_in_tx(
+            &mut *conn,
+            &pair,
+            subscription.windows,
+            &delivery.model,
+            final_now,
+        )
+        .await?
         || queue_has_active_full_quota(
             &queue.hold_reasons.0,
             &queue.pause_reasons.0,
             &pair,
             &delivery.harness,
             subscription.windows,
+            &delivery.model,
             final_now,
         )
     {
