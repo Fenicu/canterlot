@@ -1748,7 +1748,7 @@ fn invalid_or_contradictory_reader_floor_metadata_fails_before_reconcile() {
 }
 
 #[test]
-fn reader_floor_write_failure_poisons_and_retries_after_clean_reopen() {
+fn reader_floor_failure_poisons_and_retries_after_clean_reopen() {
     let dir = private_dir();
     let generation = Uuid::now_v7();
     let mut store = WorkerStore::open(dir.path()).unwrap();
@@ -1764,9 +1764,10 @@ fn reader_floor_write_failure_poisons_and_retries_after_clean_reopen() {
         store.ensure_bound_reader_floor(),
         Err(StoreError::NeedsReopen)
     ));
-    let hub = fs::read_to_string(dir.path().join("hub.toml")).unwrap();
-    assert_eq!(hub, versioned_hub_text(generation));
-    assert!(toml::from_str::<OldHubState>(&hub).is_err());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("hub.toml")).unwrap(),
+        format!("restore_generation = \"{generation}\"\n")
+    );
     drop(store);
 
     fs::remove_dir(&witness_path).unwrap();
@@ -1775,6 +1776,10 @@ fn reader_floor_write_failure_poisons_and_retries_after_clean_reopen() {
     reopened.ensure_bound_reader_floor().unwrap();
     assert_eq!(fs::read(&witness_path).unwrap(), b"version = 2\n");
     assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("hub.toml")).unwrap(),
+        versioned_hub_text(generation)
+    );
 }
 
 #[test]
@@ -1803,7 +1808,7 @@ fn reader_floor_transition_contends_on_data_dir_and_honors_rollback_intent() {
         Err(std::sync::mpsc::TryRecvError::Empty)
     ));
     drop(lock_file);
-    let (mut store, result) = rx.recv().unwrap();
+    let (store, result) = rx.recv().unwrap();
     assert!(matches!(&result, Err(StoreError::ReaderFloor(_))));
     assert!(matches!(store.cj_cursor(), Err(StoreError::NeedsReopen)));
     assert_eq!(fs::read(dir.path().join("hub.toml")).unwrap(), plain);

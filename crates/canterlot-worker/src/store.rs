@@ -164,6 +164,8 @@ pub struct WorkerStore {
     fail_after: Option<tests::AppendPoint>,
     #[cfg(test)]
     fail_disk_full: bool,
+    #[cfg(test)]
+    fail_floor_witness: bool,
     data_dir: PathBuf,
     cj: Journal,
     /// Конец `CJ` при открытии, до восстановления: по нему первый рукопожатие ловит
@@ -290,6 +292,8 @@ impl WorkerStore {
             fail_after: None,
             #[cfg(test)]
             fail_disk_full: false,
+            #[cfg(test)]
+            fail_floor_witness: false,
             data_dir: data_dir.to_path_buf(),
             cj,
             cj_open_last_seq,
@@ -1354,6 +1358,10 @@ impl WorkerStore {
     }
 
     fn write_reader_floor_witness(&self) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if self.fail_floor_witness {
+            return Err(StoreError::ReaderFloor("injected witness write failure"));
+        }
         let bytes = format!("version = {READER_FLOOR_VERSION}\n");
         self.write_atomic_metadata(
             "floor",
