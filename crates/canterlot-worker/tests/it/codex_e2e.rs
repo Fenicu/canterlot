@@ -1477,7 +1477,7 @@ async fn codex_multiple_choice_fresh_root_answer_has_completion_proof() {
     assert!(
         matches!(
             phase,
-            AdapterEvent::Phase { phase, .. }
+            AdapterEvent::Phase { ref phase, .. }
                 if !matches!(phase, Phase::AwaitingAnswer | Phase::AwaitingPermission)
         ),
         "successful dynamic completion must publish a non-wait phase before the next notification: {phase:?}"
@@ -2183,7 +2183,7 @@ async fn codex_multiple_choice_preanswer_refusal_publishes_exit_phase() {
     assert!(
         matches!(
             phase,
-            AdapterEvent::Phase { phase, .. }
+            AdapterEvent::Phase { ref phase, .. }
                 if !matches!(phase, Phase::AwaitingAnswer | Phase::AwaitingPermission)
         ),
         "refusal must publish a non-wait phase before the next notification: {phase:?}"
@@ -2566,7 +2566,7 @@ async fn codex_multiple_choice_resume_requires_our_stored_registration() {
     let codex = CodexConfig {
         executable: exe.clone(),
         home_dir: Some(root.path().join("codex-home")),
-        owner_home: Some(owner),
+        owner_home: Some(owner.clone()),
         home_policy: TempDirPolicy::Allow,
         ..Default::default()
     };
@@ -2869,7 +2869,7 @@ async fn codex_multiple_choice_preanswer_cancel_clears_wait_phase() {
     let nonwait = events[closed + 1..].iter().position(|event| {
         matches!(
             event,
-            AdapterEvent::Phase { phase, .. }
+            AdapterEvent::Phase { ref phase, .. }
                 if !matches!(phase, Phase::AwaitingAnswer | Phase::AwaitingPermission)
         )
     });
@@ -2968,7 +2968,7 @@ async fn codex_multiple_choice_missing_completion_is_undetermined_without_retry(
     assert!(
         matches!(
             phase,
-            AdapterEvent::Phase { phase, .. }
+            AdapterEvent::Phase { ref phase, .. }
                 if !matches!(phase, Phase::AwaitingAnswer | Phase::AwaitingPermission)
         ),
         "timeout must publish a non-wait phase before the next notification: {phase:?}"
