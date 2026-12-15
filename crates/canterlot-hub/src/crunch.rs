@@ -355,6 +355,54 @@ pub(crate) async fn reserve_active_reset_in_tx(
     })
 }
 
+/// Маркер занятой пары при сверке модели под очередью. Ожидание строки пары под
+/// очередью запрещено (правило держит её раньше очередей), поэтому вызывающий
+/// получает временный отказ и повторяет транзакцию целиком.
+pub(crate) const MODEL_PAIR_BUSY: &str = "model fallback pair is busy";
+
+/// Немедленный замок пары для смены/отката модели под уже взятой очередью:
+/// существующая строка берётся `for share nowait`, отсутствующая не создаётся, но
+/// сериализует первое наблюдение через тот же per-pair advisory. Занятость — маркер
+/// временного повтора без обратного ожидания.
+pub(crate) async fn guard_model_fallback_pair_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    delivery: &crate::limits_exemption::ResolvedDelivery,
+) -> Result<(), sqlx::Error> {
+    let Some(pair) = delivery.pair() else {
+        return Ok(());
+    };
+    let locked = sqlx::query_scalar::<_, String>(
+        "select provider from provider_limits
+          where provider=$1 and account=$2 for share nowait",
+    )
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .fetch_optional(&mut *conn)
+    .await;
+    match locked {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => {
+            if crate::limits::try_lock_limit_pair_advisory_in_tx(
+                &mut *conn,
+                owner_id,
+                &pair.subscription,
+                &pair.account,
+            )
+            .await?
+            {
+                Ok(())
+            } else {
+                Err(sqlx::Error::Protocol(MODEL_PAIR_BUSY.to_owned()))
+            }
+        }
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+            Err(sqlx::Error::Protocol(MODEL_PAIR_BUSY.to_owned()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Удержания резерва для ещё не начатого/возобновляемого разговора по его
 /// эффективной паре. Устаревшая пара не возвращает резерв разговору вне подписки.
 pub(crate) async fn initial_holds_for_delivery_in_tx(
@@ -2301,6 +2349,7 @@ pub(crate) async fn reconcile_exemption_in_tx(
     else {
         return Ok(false);
     };
+    guard_model_fallback_pair_in_tx(&mut *conn, owner_id, &delivery).await?;
     let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(&mut *conn)
         .await?;
