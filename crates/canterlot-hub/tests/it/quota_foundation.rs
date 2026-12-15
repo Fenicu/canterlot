@@ -48,6 +48,7 @@ use uuid::Uuid;
 use crate::support::cases::{Snapshot, restore, run_cases};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type DeferredStateRow = (String, Option<Value>, Option<DateTime<Utc>>, String, String);
 
 fn now() -> DateTime<Utc> {
     DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap()
@@ -89,6 +90,7 @@ fn harness(name: &str, provider: &str, account: &str, models: &[&str]) -> Harnes
             .iter()
             .map(|id| ModelInfo {
                 id: (*id).into(),
+                efforts: vec!["low".into(), "high".into()],
                 ..Default::default()
             })
             .collect(),
@@ -236,15 +238,13 @@ async fn start_run(
 async fn finish_run(
     pool: &PgPool,
     command: Uuid,
-    execution: Uuid,
-    conversation: Uuid,
-    machine: Uuid,
+    run: ExecutionRef,
     at: DateTime<Utc>,
     duration_ms: u64,
     model: &str,
 ) -> TestResult {
     let fact = RunFinished {
-        execution_id: execution.to_string(),
+        execution_id: run.execution_id.to_string(),
         input_command_id: command.to_string(),
         duration_ms,
         usage: vec![ModelUsage {
@@ -260,7 +260,7 @@ async fn finish_run(
     runs::finish_in_tx(
         &mut tx,
         &fact,
-        &execution_ref(execution, conversation, machine),
+        &run,
         at,
         at,
         &canterlot_hub::pricing::PriceBook::default(),
@@ -2205,13 +2205,7 @@ async fn claim_revalidates_unlisted_pending_model_and_preserves_legacy(pool: PgP
         claimed.is_none(),
         "an unlisted pending model must wait for revalidation instead of using the legacy path"
     );
-    let (delivery, result, claimed_at, input_state, slot): (
-        String,
-        Option<Value>,
-        Option<DateTime<Utc>>,
-        String,
-        String,
-    ) = sqlx::query_as(
+    let (delivery, result, claimed_at, input_state, slot): DeferredStateRow = sqlx::query_as(
         "select c.delivery_state, c.result, c.dispatch_claimed_at, i.state, q.run_slot
            from commands c join inputs i on i.command_id=c.id
            join queue_state q on q.conversation_id=c.conversation_id
@@ -2409,13 +2403,7 @@ async fn released_proven_unsent_assignment_conflict_requeues_new_attempt(
         conflicted.is_none(),
         "a changed target for a proven-unsent attempt is requeued, not skipped forever"
     );
-    let (delivery, result, claimed_at, input_state, slot): (
-        String,
-        Option<Value>,
-        Option<DateTime<Utc>>,
-        String,
-        String,
-    ) = sqlx::query_as(
+    let (delivery, result, claimed_at, input_state, slot): DeferredStateRow = sqlx::query_as(
         "select c.delivery_state, c.result, c.dispatch_claimed_at, i.state, q.run_slot
            from commands c join inputs i on i.command_id=c.id
            join queue_state q on q.conversation_id=c.conversation_id
@@ -3118,9 +3106,7 @@ async fn shared_assignment_overlap_suppresses_exact_weekly_delta_without_changin
     finish_run(
         &pool,
         pi_cmd,
-        pi_exec,
-        pi_conv,
-        machine,
+        execution_ref(pi_exec, pi_conv, machine),
         base + Duration::seconds(4),
         3000,
         codex_model,
@@ -3129,9 +3115,7 @@ async fn shared_assignment_overlap_suppresses_exact_weekly_delta_without_changin
     finish_run(
         &pool,
         native_cmd,
-        native_exec,
-        native_conv,
-        machine,
+        execution_ref(native_exec, native_conv, machine),
         base + Duration::seconds(5),
         5000,
         "gpt-6.1",
@@ -3253,9 +3237,7 @@ async fn shared_assignment_overlap_suppresses_exact_weekly_delta_without_changin
     finish_run(
         &pool,
         mixed_cmd_u,
-        mixed_exec_u,
-        mixed_conv_u,
-        machine_u,
+        execution_ref(mixed_exec_u, mixed_conv_u, machine_u),
         base_u + Duration::seconds(4),
         3000,
         "legacy-model",
@@ -3264,9 +3246,7 @@ async fn shared_assignment_overlap_suppresses_exact_weekly_delta_without_changin
     finish_run(
         &pool,
         codex_cmd_u,
-        codex_exec_u,
-        codex_conv_u,
-        machine_u,
+        execution_ref(codex_exec_u, codex_conv_u, machine_u),
         base_u + Duration::seconds(5),
         5000,
         "gpt-6.1",
@@ -3369,9 +3349,7 @@ async fn shared_assignment_overlap_suppresses_exact_weekly_delta_without_changin
     finish_run(
         &pool,
         api_cmd,
-        api_exec,
-        api_conv,
-        machine_i,
+        execution_ref(api_exec, api_conv, machine_i),
         base_i + Duration::seconds(3),
         2000,
         api_model,
@@ -3380,9 +3358,7 @@ async fn shared_assignment_overlap_suppresses_exact_weekly_delta_without_changin
     finish_run(
         &pool,
         work_cmd,
-        work_exec,
-        work_conv,
-        machine_i,
+        execution_ref(work_exec, work_conv, machine_i),
         base_i + Duration::seconds(4),
         4000,
         "gpt-6.1",
@@ -3391,9 +3367,7 @@ async fn shared_assignment_overlap_suppresses_exact_weekly_delta_without_changin
     finish_run(
         &pool,
         other_cmd,
-        other_exec,
-        other_conv,
-        machine_other,
+        execution_ref(other_exec, other_conv, machine_other),
         base_i + Duration::seconds(4),
         3000,
         "gpt-6.1",

@@ -579,6 +579,8 @@ type OverlapRow = (
     String,
 );
 
+type AssignmentTarget = (String, Option<String>, Option<String>);
+
 async fn build_overlap_runs(
     conn: &mut PgConnection,
     rows: Vec<OverlapRow>,
@@ -592,8 +594,7 @@ async fn build_overlap_runs(
     .await?
     .into_iter()
     .collect();
-    let mut assignments: HashMap<Uuid, Vec<(String, Option<String>, Option<String>)>> =
-        HashMap::new();
+    let mut assignments: HashMap<Uuid, Vec<AssignmentTarget>> = HashMap::new();
     for (command, target_kind, subscription, account) in
         sqlx::query_as::<_, (Uuid, String, Option<String>, Option<String>)>(
             "select command_id, target_kind, subscription, account

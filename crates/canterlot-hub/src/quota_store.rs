@@ -913,6 +913,14 @@ pub async fn dispatch_assignment_for_attempt_in_tx(
     load_attempt_in_tx(conn, command_id, attempt).await
 }
 
+type CommandClaimState = (
+    i32,
+    String,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    Option<String>,
+);
+
 /// Поздний факт `LimitReached` несёт команду, но не попытку: единственная строка
 /// возвращается как есть, отсутствие — `Missing`, а несколько попыток —
 /// `Ambiguous` без выбора последней.
@@ -943,22 +951,7 @@ pub async fn dispatch_assignment_for_command_in_tx(
     // печати (старый неизвестный путь). Смотрим на фактические признаки: текущая
     // неподписанная попытка ещё не захвачена — факт мог прийти только от печати;
     // отправленная или промежуточная неподписанная попытка делает выбор неоднозначным.
-    let command: Option<(
-        i32,
-        String,
-        Option<DateTime<Utc>>,
-        Option<DateTime<Utc>>,
-        Option<String>,
-    )> = sqlx::query_as::<
-        _,
-        (
-            i32,
-            String,
-            Option<DateTime<Utc>>,
-            Option<DateTime<Utc>>,
-            Option<String>,
-        ),
-    >(
+    let command: Option<CommandClaimState> = sqlx::query_as::<_, CommandClaimState>(
         "select dispatch_attempt, delivery_state, dispatch_claimed_at, stored_at, last_status
            from commands where id=$1",
     )
