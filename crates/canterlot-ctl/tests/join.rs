@@ -16,9 +16,11 @@ use canterlot_ctl::{
     error::CtlError,
     join::join,
     layout::Layout,
+    ops::{self, OpKind, OpRecord},
     release::ReleaseSource,
     render::render_worker_unit,
     runner::{FakeRunner, Output},
+    state::{self, WorkerClass},
     tls::{new_ca, pin_of},
 };
 use support::{MACHINE, TOKEN, enroll_stub, home_of, host, release_dir, release_server};
@@ -431,4 +433,212 @@ async fn join_reports_refused_code_without_echoing_it() {
     assert!(err.to_string().contains("join_code_invalid"), "{err}");
     assert!(!err.to_string().contains("used-code-value"));
     assert!(!layout.worker_config_dir().join("token").exists());
+}
+
+fn retained_worker(layout: &Layout, data_dir: &std::path::Path) {
+    let config = layout.worker_config_dir();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("worker.toml"),
+        format!(
+            "hub_url = \"https://127.0.0.1:7443\"\nmachine_id = \"00000000-0000-7000-8000-000000000005\"\ninstallation_id = \"00000000-0000-7000-8000-000000000001\"\nrestore_generation = \"00000000-0000-7000-8000-000000000002\"\ndata_dir = {:?}\n",
+            data_dir.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::write(config.join("token"), TOKEN).unwrap();
+}
+
+fn private_data_dir(path: &std::path::Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+fn write_private(path: &std::path::Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+const FLOOR_GEN: &str = "00000000-0000-7000-8000-000000000003";
+const FLOOR_ROLLBACK: &str = ".bound-reader-rollback.toml";
+const FLOOR_WITNESS: &str = ".bound-reader-floor.toml";
+
+#[tokio::test]
+async fn retained_join_refuses_floor_and_plain_keeps_compatibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let data_dir = layout.worker_data_dir();
+    private_data_dir(&data_dir);
+    write_private(
+        &data_dir.join("hub.toml"),
+        format!("restore_generation = {{ version = 2, uuid = \"{FLOOR_GEN}\" }}\n").as_bytes(),
+    );
+    write_private(&data_dir.join(FLOOR_WITNESS), b"version = 2\n");
+    retained_worker(&layout, &data_dir);
+    let config_before =
+        std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).unwrap();
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let runner = connected_runner();
+    let src = release_server(&[VERSION]).await;
+    let args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    let err = join(&args, &layout, &runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("worker_reader_floor_requires_floor_aware_target"),
+        "{err}"
+    );
+    assert!(!stub.joined());
+    assert!(!layout.worker_current().exists());
+    assert!(!layout.worker_unit().exists());
+    assert_eq!(
+        std::fs::read_to_string(layout.worker_config_dir().join("worker.toml")).unwrap(),
+        config_before
+    );
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+    let rec = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+    assert!(matches!(
+        rec.result,
+        Some(canterlot_ctl::ops::OpResult::FailedBeforeChange { .. })
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let data_dir = layout.worker_data_dir();
+    private_data_dir(&data_dir);
+    write_private(
+        &data_dir.join("hub.toml"),
+        format!("restore_generation = \"{FLOOR_GEN}\"\n").as_bytes(),
+    );
+    retained_worker(&layout, &data_dir);
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let runner = connected_runner();
+    let src = release_server(&[VERSION]).await;
+    let args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    let report = join(&args, &layout, &runner, &src, &host()).await.unwrap();
+    assert_eq!(report.version.as_str(), VERSION);
+    assert!(!stub.joined());
+    assert_eq!(
+        std::fs::read_link(layout.worker_current()).unwrap(),
+        std::path::Path::new("releases").join(VERSION)
+    );
+    assert!(layout.worker_unit().is_file());
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("hub.toml")).unwrap(),
+        format!("restore_generation = \"{FLOOR_GEN}\"\n")
+    );
+}
+
+#[tokio::test]
+async fn join_preserves_interrupted_update_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let config = layout.worker_config_dir();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("worker.toml"), "").unwrap();
+    std::fs::write(config.join("token"), TOKEN).unwrap();
+    std::fs::create_dir_all(layout.worker_unit().parent().unwrap()).unwrap();
+    std::fs::write(layout.worker_unit(), "unit").unwrap();
+    let rec = ops::begin(
+        &layout.worker_ops_dir(),
+        OpRecord::new(OpKind::Update, Some(Version::parse("1.76.0").unwrap())),
+    )
+    .unwrap();
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let runner = connected_runner();
+    let src = release_server(&[VERSION]).await;
+    let err = join(
+        &args(stub.addr.to_string(), pin_of(&ca.cert_der)),
+        &layout,
+        &runner,
+        &src,
+        &host(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CtlError::AlreadyJoined), "{err}");
+    assert!(!stub.joined());
+    let still = ops::unfinished(&layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(still.id, rec.id);
+    assert_eq!(still.kind, OpKind::Update);
+    assert_eq!(still.result, None);
+    assert_eq!(
+        state::classify_worker(&layout).unwrap(),
+        WorkerClass::Partial(rec.id)
+    );
+
+    let mut replace = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    replace.replace = true;
+    let err = join(&replace, &layout, &runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CtlError::Unfinished(_)), "{err}");
+    assert!(!stub.joined());
+    let still = ops::unfinished(&layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(still.id, rec.id);
+    assert_eq!(still.result, None);
+}
+
+#[tokio::test]
+async fn join_parent_sync_failure_keeps_marker_and_does_not_enable_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_of(dir.path());
+    let layout = Layout::new(dir.path().into(), Some(home));
+    let ca = new_ca().unwrap();
+    let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
+    let runner = connected_runner();
+    let src = release_server(&[VERSION]).await;
+    canterlot_ctl::fsx::fail_next_symlink_parent_sync();
+    let err = join(
+        &args(stub.addr.to_string(), pin_of(&ca.cert_der)),
+        &layout,
+        &runner,
+        &src,
+        &host(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("join_current_link_sync_failed"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_link(layout.worker_current()).unwrap(),
+        std::path::Path::new("releases").join(VERSION)
+    );
+    assert!(!layout.worker_unit().exists());
+    assert!(!runner.calls().iter().any(|c| {
+        c.program == "systemctl" && c.args.iter().any(|a| a == "enable" || a == "restart")
+    }));
+    let rec = ops::latest(&layout.worker_ops_dir()).unwrap().unwrap();
+    assert!(
+        matches!(
+            rec.result,
+            Some(canterlot_ctl::ops::OpResult::NeedsOwner { .. })
+        ),
+        "{:?}",
+        rec.result
+    );
+    assert!(!matches!(
+        rec.result,
+        Some(canterlot_ctl::ops::OpResult::FailedBeforeChange { .. })
+    ));
+    assert!(layout.worker_data_dir().join(FLOOR_ROLLBACK).is_file());
+    assert_eq!(
+        std::fs::read_to_string(layout.worker_data_dir().join(FLOOR_ROLLBACK)).unwrap(),
+        format!("version = 1\noperation = \"{}\"\n", rec.id)
+    );
+    dir.close().unwrap();
 }

@@ -40,6 +40,7 @@ use crate::{
     state::{self, WorkerClass},
     tls::pin_of,
     worker::{self, MachineIds, WorkerHost},
+    worker_floor::{self, PreFloorSwitch},
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -515,9 +516,16 @@ pub async fn join(
     let addr = HubAddr::parse(&args.hub)?;
     let ops_dir = layout.worker_ops_dir();
     let _lock = ops::lock(&ops_dir)?;
-    // Под блокировкой незавершённая запись — след упавшего процесса: тождество, если оно
-    // успело записаться, берётся из файлов, иначе код ещё не потрачен.
-    if let Some(mut stale) = ops::unfinished(&ops_dir)? {
+    // Прерванное обновление не переквалифицируется join в отказ до изменений:
+    // его свидетельство и возможное намерение остаются для разбора вперёд.
+    if let Some(stale) = ops::unfinished(&ops_dir)? {
+        if stale.kind == OpKind::Update {
+            if worker_files_installed(layout) && !args.replace {
+                return Err(CtlError::AlreadyJoined);
+            }
+            return Err(CtlError::Unfinished(stale));
+        }
+        let mut stale = stale;
         ops::finish(
             &ops_dir,
             &mut stale,
@@ -563,15 +571,81 @@ pub async fn join(
             Ok(report)
         }
         Err(err) => {
-            let _ = ops::finish(
-                &ops_dir,
-                &mut rec,
+            let switched = rec.history.iter().any(|(_, phase)| phase == "switch");
+            let marker_cleanup = err.to_string().contains("join_marker_cleanup_failed");
+            let result = if switched || marker_cleanup {
+                OpResult::NeedsOwner {
+                    steps: vec![
+                        err.to_string(),
+                        "join changed the worker link or marker state before failing; inspect the current link, unit, running process, and rollback marker, then recover forward instead of deleting evidence".into(),
+                    ],
+                }
+            } else {
                 OpResult::FailedBeforeChange {
                     reason: err.to_string(),
-                },
-            );
+                }
+            };
+            let _ = ops::finish(&ops_dir, &mut rec, result);
             Err(err)
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_files_installed(layout: &Layout) -> bool {
+    layout.worker_config_dir().join("worker.toml").is_file()
+        && layout.worker_config_dir().join("token").is_file()
+        && layout.worker_unit().is_file()
+}
+
+fn open_join_floor_gates(
+    layout: &Layout,
+    version: &Version,
+    resume: bool,
+    operation: &str,
+) -> Result<Vec<PreFloorSwitch>, CtlError> {
+    if worker_floor::floor_aware(version.as_str()) {
+        return Ok(Vec::new());
+    }
+    let mut data_dirs = Vec::new();
+    if resume || layout.worker_config_dir().join("worker.toml").is_file() {
+        let existing = worker_floor::configured_data_dir(layout).map_err(|detail| {
+            CtlError::Other(format!(
+                "worker_reader_floor_data_dir: {detail}; refusing pre-floor join on retained or replace state"
+            ))
+        })?;
+        data_dirs.push(existing);
+    }
+    if !resume {
+        let effective = layout.worker_data_dir();
+        if !data_dirs.contains(&effective) {
+            data_dirs.push(effective);
+        }
+    }
+    let mut gates = Vec::new();
+    for data_dir in data_dirs {
+        match worker_floor::open_pre_floor_switch(&data_dir, operation) {
+            Ok(gate) => gates.push(gate),
+            Err(detail) => {
+                let _ = cleanup_owned_join_gates(&gates, operation);
+                return Err(CtlError::Other(detail));
+            }
+        }
+    }
+    Ok(gates)
+}
+
+fn cleanup_owned_join_gates(gates: &[PreFloorSwitch], operation: &str) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for gate in gates {
+        if let Err(detail) = worker_floor::remove_owned_intent(&gate.data_dir, operation) {
+            errors.push(detail);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("join_marker_cleanup_failed: {}", errors.join("; ")))
     }
 }
 
@@ -592,23 +666,20 @@ async fn run(
     // Тождество без юнита — прошлый join упал после обмена: код второй раз не нужен.
     let resume = class != WorkerClass::Installed && identity_present(layout);
     let mut notes = Vec::new();
-    let (machine_id, hub_url) = if resume {
-        (read_machine_id(layout)?, read_hub_url(layout)?)
+    let joined = if resume {
+        None
     } else {
         ops::advance(ops_dir, rec, "exchange")?;
         let joined = exchange(args, addr, host, version).await?;
-        let hub_url = format!("https://{}", joined.hub.authority());
-        let agents = worker::detect_agents(runner, None).await;
-        worker::write_identity(
-            layout,
-            &joined.ids,
-            &joined.ca_pem,
-            &joined.token,
-            &hub_url,
-            &agents,
-        )?;
-        notes.extend(joined.notes);
-        (joined.ids.machine_id, hub_url)
+        notes.extend(joined.notes.iter().cloned());
+        Some(joined)
+    };
+    let (machine_id, hub_url) = match &joined {
+        Some(joined) => (
+            joined.ids.machine_id,
+            format!("https://{}", joined.hub.authority()),
+        ),
+        None => (read_machine_id(layout)?, read_hub_url(layout)?),
     };
 
     ops::advance(ops_dir, rec, "release")?;
@@ -638,10 +709,48 @@ async fn run(
         let _ = std::fs::remove_dir_all(&staged.dir);
     }
     installed?;
-    crate::fsx::replace_symlink(
+
+    let gates = open_join_floor_gates(layout, version, resume, &rec.id.0)?;
+    if let Some(joined) = &joined {
+        let agents = worker::detect_agents(runner, None).await;
+        if let Err(error) = worker::write_identity(
+            layout,
+            &joined.ids,
+            &joined.ca_pem,
+            &joined.token,
+            &hub_url,
+            &agents,
+        ) {
+            let _ = cleanup_owned_join_gates(&gates, &rec.id.0);
+            return Err(error);
+        }
+    }
+    if let Err(error) = ops::advance(ops_dir, rec, "switch") {
+        let _ = cleanup_owned_join_gates(&gates, &rec.id.0);
+        return Err(error);
+    }
+    match crate::fsx::replace_symlink_synced(
         &Path::new("releases").join(version.as_str()),
         &layout.worker_current(),
-    )?;
+    ) {
+        Ok(()) => {}
+        Err(crate::fsx::LinkSwitchError::BeforeRename(error)) => {
+            let _ = cleanup_owned_join_gates(&gates, &rec.id.0);
+            return Err(error);
+        }
+        Err(crate::fsx::LinkSwitchError::AfterRenameSync(error)) => {
+            let mut message = format!(
+                "join_current_link_sync_failed: current was replaced to {version}, but its parent directory sync failed: {error}"
+            );
+            if !gates.is_empty() {
+                message.push_str("; the rollback marker remains in the worker data directory");
+            }
+            message.push_str(
+                "; the worker unit was NOT enabled or restarted and reboot may revert current; recover forward with a compatible floor-aware release and do not start an older release manually",
+            );
+            return Err(CtlError::Other(message));
+        }
+    }
     if let Some(exe) = &host.self_exe {
         worker::install_ctl(layout, exe, version)?;
     }
@@ -690,6 +799,11 @@ async fn run(
     })
     .await
     .map_err(CtlError::NotReady)?;
+    if let Err(detail) = cleanup_owned_join_gates(&gates, &rec.id.0) {
+        return Err(CtlError::Other(format!(
+            "{detail}; the worker {machine_id} connected but the first-use API may stay blocked until the marker is resolved"
+        )));
+    }
     Ok(JoinReport {
         machine_id,
         version: version.clone(),

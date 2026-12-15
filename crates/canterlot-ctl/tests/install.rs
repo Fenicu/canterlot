@@ -711,8 +711,10 @@ fn kept_identity(fx: &Fixture, id: &str) {
     std::fs::write(
         config.join("worker.toml"),
         format!(
-            "machine_id = \"{id}\"\nhub_url = \"https://localhost:7443\"\ninstallation_id = \"{}\"\nrestore_generation = \"{}\"\n",
-            IDS[1], IDS[2]
+            "machine_id = \"{id}\"\nhub_url = \"https://localhost:7443\"\ninstallation_id = \"{}\"\nrestore_generation = \"{}\"\ndata_dir = \"{}\"\n",
+            IDS[1],
+            IDS[2],
+            fx.layout.worker_data_dir().display()
         ),
     )
     .unwrap();
@@ -1094,5 +1096,173 @@ async fn secrets_have_expected_modes() {
     let db_url = std::fs::read_to_string(l.hub_etc().join("db.url")).unwrap();
     assert!(db_url.starts_with("postgres://canterlot:"));
     assert!(db_url.contains("@postgres:5432/canterlot"));
+    server.abort();
+}
+
+fn private_worker_data_dir(home: &Path) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let layout = Layout::new(PathBuf::from("/"), Some(home.to_path_buf()));
+    let dir = layout.worker_data_dir();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    dir
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+const INSTALL_WITNESS: &str = ".bound-reader-floor.toml";
+const INSTALL_ROLLBACK: &str = ".bound-reader-rollback.toml";
+
+#[tokio::test]
+async fn install_refuses_pre_floor_host_switch_on_retained_floor() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    write_private_file(
+        &data_dir.join("hub.toml"),
+        format!(
+            "restore_generation = {{ version = 2, uuid = \"{}\" }}\n",
+            IDS[2]
+        )
+        .as_bytes(),
+    );
+    write_private_file(&data_dir.join(INSTALL_WITNESS), b"version = 2\n");
+    let config_before =
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap();
+    let token_before = std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap();
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("worker_reader_floor_requires_floor_aware_target"),
+        "{err}"
+    );
+    assert!(!fx.layout.worker_current().exists());
+    assert!(!fx.layout.worker_unit().exists());
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap(),
+        config_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap(),
+        token_before
+    );
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    let calls = fx.runner.calls();
+    assert!(!calls.iter().any(|c| {
+        c.as_user.as_deref() == Some("worker")
+            && c.program == "systemctl"
+            && c.args.iter().any(|a| a == "enable" || a == "restart")
+    }));
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_retained_plain_worker_leg_succeeds() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    kept_identity(&fx, MACHINE);
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let data_dir = private_worker_data_dir(&fx.home);
+    write_private_file(
+        &data_dir.join("hub.toml"),
+        format!("restore_generation = \"{}\"\n", IDS[2]).as_bytes(),
+    );
+    install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(VERSION)
+    );
+    assert!(fx.layout.worker_unit().is_file());
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("hub.toml")).unwrap(),
+        format!("restore_generation = \"{}\"\n", IDS[2])
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_post_rename_sync_failure_keeps_marker_without_enabling_worker() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    canterlot_ctl::fsx::fail_next_symlink_parent_sync();
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("install_current_link_sync_failed"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(VERSION)
+    );
+    assert!(!fx.layout.worker_unit().exists());
+    assert!(!fx.runner.calls().iter().any(|c| {
+        c.as_user.as_deref() == Some("worker")
+            && c.program == "systemctl"
+            && c.args.iter().any(|a| a == "enable" || a == "restart")
+    }));
+    let unfinished = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(unfinished.kind, OpKind::Install);
+    assert_eq!(unfinished.result, None);
+    let marker = fx.layout.worker_data_dir().join(INSTALL_ROLLBACK);
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        format!("version = 1\noperation = \"{}\"\n", unfinished.id)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_refuses_retained_data_dir_outside_worker_home_as_root() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_data = outside.path().join("custom-worker-data");
+    let config = fx.home.join(".config/canterlot");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("worker.toml"),
+        format!(
+            "machine_id = \"{MACHINE}\"\nhub_url = \"https://localhost:7443\"\ninstallation_id = \"{}\"\nrestore_generation = \"{}\"\ndata_dir = {:?}\n",
+            IDS[1],
+            IDS[2],
+            outside_data.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::write(config.join("token"), "kept-token").unwrap();
+    answer_machine_credentials(&fx, Arc::new(AtomicBool::new(true)));
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("outside the worker home")
+            || err
+                .to_string()
+                .contains("unsafe path components under the worker home"),
+        "{err}"
+    );
+    assert!(!outside_data.exists());
+    assert!(!fx.layout.worker_current().exists());
+    assert!(!fx.layout.worker_unit().exists());
+    assert_eq!(
+        std::fs::read_to_string(config.join("token")).unwrap(),
+        "kept-token"
+    );
     server.abort();
 }

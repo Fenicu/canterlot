@@ -29,6 +29,7 @@ use crate::{
     state::{self, Components, HostClass, InstallState, WorkerClass},
     tls,
     worker::{self, MachineIds},
+    worker_floor::{self, PreFloorSwitch},
 };
 
 /// uid пользователя postgres в официальном образе на Debian.
@@ -940,11 +941,47 @@ async fn install_worker(
     ca_pem: &str,
     ctl_link: Option<&Path>,
     host: &Host,
+    operation: &str,
 ) -> Result<WorkerPart, CtlError> {
     let wl = Layout::new(layout.root.clone(), Some(home.to_path_buf()));
     let assets = release::asset_names(version);
     let class = state::classify_worker(&wl)?;
     let mut owned: Vec<PathBuf> = Vec::new();
+
+    let kept_active = match kept_machine_id(&wl) {
+        Some(id) if machine_active(runner, layout, id).await? => Some(id),
+        _ => None,
+    };
+    let mut floor_gates: Vec<PreFloorSwitch> = Vec::new();
+    if !worker_floor::floor_aware(version.as_str()) {
+        let mut data_dirs = Vec::new();
+        if wl.worker_config_dir().join("worker.toml").is_file() {
+            let existing = worker_floor::configured_data_dir(&wl).map_err(|detail| {
+                CtlError::Other(format!(
+                    "worker_reader_floor_data_dir: {detail}; refusing pre-floor host install with unsafe retained worker configuration"
+                ))
+            })?;
+            data_dirs.push(existing);
+        }
+        if kept_active.is_none() {
+            let effective = wl.worker_data_dir();
+            if !data_dirs.contains(&effective) {
+                data_dirs.push(effective);
+            }
+        }
+        for data_dir in data_dirs {
+            match worker_floor::open_root_pre_floor_switch(home, &data_dir, operation) {
+                Ok(gate) => {
+                    owned.extend(gate.created_dirs.iter().cloned());
+                    floor_gates.push(gate);
+                }
+                Err(detail) => {
+                    let _ = cleanup_install_floor_gates(&floor_gates, operation);
+                    return Err(CtlError::Other(detail));
+                }
+            }
+        }
+    }
 
     let releases = wl.worker_release(version).parent().map(Path::to_path_buf);
     if let Some(releases) = &releases {
@@ -954,17 +991,35 @@ async fn install_worker(
         staged_file(staged, &assets.worker)?,
         &wl.worker_release(version).join("bin"),
     )?;
-    fsx::replace_symlink(
+    match fsx::replace_symlink_synced(
         &Path::new("releases").join(version.as_str()),
         &wl.worker_current(),
-    )?;
+    ) {
+        Ok(()) => {}
+        Err(fsx::LinkSwitchError::BeforeRename(error)) => {
+            let _ = cleanup_install_floor_gates(&floor_gates, operation);
+            return Err(error);
+        }
+        Err(fsx::LinkSwitchError::AfterRenameSync(error)) => {
+            let mut message = format!(
+                "install_current_link_sync_failed: current was replaced to {version}, but its parent directory sync failed: {error}"
+            );
+            if !floor_gates.is_empty() {
+                message.push_str("; the rollback marker remains in the worker data directory");
+            }
+            message.push_str(
+                "; the worker unit was NOT enabled or restarted and reboot may revert current; recover forward with a compatible floor-aware release and do not start an older release manually",
+            );
+            return Err(CtlError::Other(message));
+        }
+    }
     owned.push(home.join(".local/opt/canterlot"));
 
     // Свою машину и токен не меняем, если тождество сохранилось и машина не отозвана:
     // иначе повторная установка оставляла бы в базе старую строку «unavailable».
-    let machine_id = match kept_machine_id(&wl) {
-        Some(id) if machine_active(runner, layout, id).await? => id,
-        _ => {
+    let machine_id = match kept_active {
+        Some(id) => id,
+        None => {
             let out = run_ok(
                 runner,
                 "canterlot-hub machine add",
@@ -1041,7 +1096,29 @@ async fn install_worker(
     })
     .await
     .map_err(CtlError::NotReady)?;
+    if let Err(detail) = cleanup_install_floor_gates(&floor_gates, operation) {
+        return Err(CtlError::Other(format!(
+            "{detail}; worker machine {machine_id} is available but the first-use API may stay blocked until the marker is resolved"
+        )));
+    }
     Ok(WorkerPart { machine_id })
+}
+
+fn cleanup_install_floor_gates(gates: &[PreFloorSwitch], operation: &str) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for gate in gates {
+        if let Err(detail) = worker_floor::remove_owned_intent(&gate.data_dir, operation) {
+            errors.push(detail);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "install_marker_cleanup_failed: {}",
+            errors.join("; ")
+        ))
+    }
 }
 
 pub async fn install(
@@ -1359,6 +1436,7 @@ async fn run(
             &files.ca_pem,
             ctl_link.as_deref(),
             host,
+            &rec.id.0,
         )
         .await?;
         worker_machine = Some(part.machine_id);

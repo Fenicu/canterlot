@@ -64,7 +64,14 @@ impl fmt::Display for OpResult {
             Self::FailedBeforeChange { reason } => write!(f, "failed before change: {reason}"),
             Self::RolledBack { reason } => write!(f, "rolled back: {reason}"),
             Self::Aborted { reason } => write!(f, "aborted: {reason}"),
-            Self::NeedsOwner { .. } => f.write_str("needs owner"),
+            Self::NeedsOwner { steps } if steps.is_empty() => f.write_str("needs owner"),
+            Self::NeedsOwner { steps } => {
+                write!(f, "needs owner:")?;
+                for (n, step) in steps.iter().enumerate() {
+                    write!(f, "\n  {}. {step}", n + 1)?;
+                }
+                Ok(())
+            }
         }
     }
 }

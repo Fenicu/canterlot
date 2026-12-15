@@ -265,6 +265,12 @@ mod tests {
                 "failed before change: bad csp",
             ),
             (Some(OpResult::NeedsOwner { steps: vec![] }), "needs owner"),
+            (
+                Some(OpResult::NeedsOwner {
+                    steps: vec!["inspect the link".into()],
+                }),
+                "inspect the link",
+            ),
         ] {
             let text = StatusReport {
                 last: Some(summary(result)),
