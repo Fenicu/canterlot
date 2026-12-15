@@ -265,6 +265,46 @@ fn floor_witness_failure_after_hub_write_poisons_and_reopens() {
 }
 
 #[test]
+fn floor_witness_post_rename_failure_requires_sync_confirmation_after_reopen() {
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store.set_restore_generation(generation).unwrap();
+    store.fail_floor_witness_after_rename = true;
+    assert!(store.ensure_bound_reader_floor().is_err());
+    assert!(matches!(store.cj_cursor(), Err(StoreError::NeedsReopen)));
+    let hub = std::fs::read_to_string(dir.path().join("hub.toml")).unwrap();
+    assert_eq!(
+        hub,
+        format!("restore_generation = {{ version = 2, uuid = \"{generation}\" }}\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".bound-reader-floor.toml")).unwrap(),
+        "version = 2\n"
+    );
+    drop(store);
+
+    let mut reopened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    reopened.fail_floor_confirm_sync = true;
+    assert!(reopened.ensure_bound_reader_floor().is_err());
+    assert!(matches!(reopened.cj_cursor(), Err(StoreError::NeedsReopen)));
+    drop(reopened);
+
+    let mut confirmed = WorkerStore::open(dir.path()).unwrap();
+    confirmed.ensure_bound_reader_floor().unwrap();
+    assert_eq!(confirmed.restore_generation().unwrap(), Some(generation));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("hub.toml")).unwrap(),
+        hub
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".bound-reader-floor.toml")).unwrap(),
+        "version = 2\n"
+    );
+}
+
+#[test]
 fn ack_beyond_end_is_not_store_loss_and_generation_errors_poison_the_store() {
     let dir = private_dir();
     let mut store = WorkerStore::open(dir.path()).unwrap();

@@ -1692,6 +1692,11 @@ fn invalid_or_contradictory_reader_floor_metadata_fails_before_reconcile() {
             None,
         ),
         (
+            "positional array",
+            Some(format!("restore_generation = [2, \"{generation}\"]\n")),
+            None,
+        ),
+        (
             "plain plus witness",
             Some(plain.clone()),
             Some("version = 2\n".into()),
@@ -1794,34 +1799,73 @@ fn reader_floor_transition_contends_on_data_dir_and_honors_rollback_intent() {
 
     let lock_file = fs::File::open(dir.path()).unwrap();
     flock(&lock_file, FlockOperation::LockExclusive).unwrap();
-    let probe = fs::File::open(dir.path()).unwrap();
-    assert!(flock(&probe, FlockOperation::NonBlockingLockExclusive).is_err());
-    fs::write(dir.path().join(READER_ROLLBACK_INTENT), b"version = 1\n").unwrap();
 
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (attempted_tx, attempted) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
+        canterlot_worker::store::set_before_reader_floor_lock_hook(move || {
+            let _ = attempted_tx.send(());
+        });
         let result = store.ensure_bound_reader_floor();
-        let _ = tx.send((store, result));
+        let _ = result_tx.send((store, result));
     });
-    assert!(matches!(
-        rx.try_recv(),
-        Err(std::sync::mpsc::TryRecvError::Empty)
-    ));
+    attempted.recv().unwrap();
+    // The transition has reached the real lock acquisition while the installer
+    // side still holds the directory lock; place the intent after contention.
+    fs::write(dir.path().join(READER_ROLLBACK_INTENT), b"version = 1\n").unwrap();
     drop(lock_file);
-    let (store, result) = rx.recv().unwrap();
-    assert!(matches!(&result, Err(StoreError::ReaderFloor(_))));
-    assert!(matches!(store.cj_cursor(), Err(StoreError::NeedsReopen)));
+    let (mut store, result) = result_rx.recv().unwrap();
+    assert!(matches!(&result, Err(StoreError::ReaderFloorBlocked)));
+    assert!(
+        store.cj_cursor().is_ok(),
+        "transient exclusion must not poison"
+    );
     assert_eq!(fs::read(dir.path().join("hub.toml")).unwrap(), plain);
     assert!(!dir.path().join(READER_FLOOR_WITNESS).exists());
-    drop(store);
     handle.join().unwrap();
 
     fs::remove_file(dir.path().join(READER_ROLLBACK_INTENT)).unwrap();
-    let mut reopened = WorkerStore::open(dir.path()).unwrap();
-    reopened.ensure_bound_reader_floor().unwrap();
-    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    store.ensure_bound_reader_floor().unwrap();
+    assert_eq!(store.restore_generation().unwrap(), Some(generation));
     assert!(
         toml::from_str::<OldHubState>(&fs::read_to_string(dir.path().join("hub.toml")).unwrap())
             .is_err()
+    );
+    drop(store);
+    let reopened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+}
+
+#[test]
+fn reader_floor_transition_runs_after_installer_lock_release() {
+    use rustix::fs::{FlockOperation, flock};
+
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store.set_restore_generation(generation).unwrap();
+    let lock_file = fs::File::open(dir.path()).unwrap();
+    flock(&lock_file, FlockOperation::LockExclusive).unwrap();
+
+    let (attempted_tx, attempted) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        canterlot_worker::store::set_before_reader_floor_lock_hook(move || {
+            let _ = attempted_tx.send(());
+        });
+        store.ensure_bound_reader_floor()
+    });
+    attempted.recv().unwrap();
+    drop(lock_file);
+    handle.join().unwrap().unwrap();
+
+    let reopened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("hub.toml")).unwrap(),
+        versioned_hub_text(generation)
+    );
+    assert_eq!(
+        fs::read(dir.path().join(READER_FLOOR_WITNESS)).unwrap(),
+        b"version = 2\n"
     );
 }

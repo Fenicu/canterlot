@@ -700,7 +700,7 @@ impl StoreError {
             Self::Metadata(_) => StoreErrorKind::Metadata,
             Self::EncodeMetadata(_) => StoreErrorKind::EncodeMetadata,
             Self::MetadataUtf8(_) => StoreErrorKind::MetadataUtf8,
-            Self::ReaderFloor(_) => StoreErrorKind::Metadata,
+            Self::ReaderFloor(_) | Self::ReaderFloorBlocked => StoreErrorKind::Metadata,
         }
     }
 }
