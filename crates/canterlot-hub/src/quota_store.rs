@@ -1796,7 +1796,7 @@ pub async fn validate_reserve_grant_in_tx(
             reason: "hold",
         });
     }
-    match validate_spendable_episode_in_tx(
+    let episode = match validate_spendable_episode_in_tx(
         &mut *conn,
         owner_id,
         grant.episode_id,
@@ -1807,13 +1807,36 @@ pub async fn validate_reserve_grant_in_tx(
     )
     .await
     {
-        Ok(_) => Ok(GrantValidation::Active(grant)),
-        Err(QuotaStoreError::Db(error)) => Err(error),
-        Err(_) => Ok(GrantValidation::Stale {
-            grant: Some(grant),
-            reason: "episode",
-        }),
+        Ok(episode) => episode,
+        Err(QuotaStoreError::Db(error)) => return Err(error),
+        Err(_) => {
+            return Ok(GrantValidation::Stale {
+                grant: Some(grant),
+                reason: "episode",
+            });
+        }
+    };
+    // Сверка с авторитетным окном пары без ротации общего эпизода: чтение не
+    // двигает окно, но уже наблюдённый новый сброс не пропускает старую выдачу до
+    // задания правила. Небольшая поправка срока остаётся тем же окном.
+    let row_exists: bool = sqlx::query_scalar(
+        "select exists(select 1 from provider_limits where provider=$1 and account=$2)",
+    )
+    .bind(&grant.pair.subscription)
+    .bind(&grant.pair.account)
+    .fetch_one(&mut *conn)
+    .await?;
+    if row_exists {
+        let (active, authoritative) =
+            crate::crunch::reserve_active_reset_in_tx(&mut *conn, &grant.pair).await?;
+        if !active || authoritative.map(micros) != episode.resets_at {
+            return Ok(GrantValidation::Stale {
+                grant: Some(grant),
+                reason: "episode",
+            });
+        }
     }
+    Ok(GrantValidation::Active(grant))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

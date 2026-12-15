@@ -325,7 +325,7 @@ pub(crate) async fn legacy_native_target_in_tx(
 /// Единый авторитетный срок активного недельного резерва пары с тем же допуском
 /// смены окна, что у правила: небольшая поправка наблюдения не открывает новое
 /// окно, а реальный сдвиг больше часа берёт новый срок сброса.
-async fn reserve_active_reset_in_tx(
+pub(crate) async fn reserve_active_reset_in_tx(
     conn: &mut PgConnection,
     pair: &QuotaPair,
 ) -> Result<(bool, Option<DateTime<Utc>>), sqlx::Error> {
@@ -375,17 +375,10 @@ pub(crate) async fn initial_holds_for_delivery_in_tx(
             let Some(binding) = delivery.binding() else {
                 return Ok(Vec::new());
             };
-            let row: Option<(bool, Time, Time)> = sqlx::query_as(
-                "select weekly_reserve_active,weekly_reserve_resets_at,weekly_resets_at
-                   from provider_limits where provider=$1 and account=$2",
-            )
-            .bind(&pair.subscription)
-            .bind(&pair.account)
-            .fetch_optional(&mut *conn)
-            .await?;
-            let Some((true, reserve, weekly)) = row else {
+            let (active, resets_at) = reserve_active_reset_in_tx(&mut *conn, pair).await?;
+            if !active {
                 return Ok(Vec::new());
-            };
+            }
             if reserve_override_active_in_tx(
                 &mut *conn,
                 owner_id,
@@ -401,7 +394,7 @@ pub(crate) async fn initial_holds_for_delivery_in_tx(
             Ok(vec![HoldReason::WeeklyReserve {
                 provider: pair.subscription.clone(),
                 account: pair.account.clone(),
-                resets_at: reserve.or(weekly),
+                resets_at,
             }])
         }
         QuotaIdentity::LegacyUnknown { .. } => {
@@ -558,15 +551,8 @@ pub(crate) async fn decide_claim_in_tx(
             let weekly_allowed = subscription_registry::by_id(&pair.subscription)
                 .is_some_and(|subscription| subscription.windows.contains(&Window::Weekly));
             if weekly_allowed {
-                let row: Option<(bool, Time, Time)> = sqlx::query_as(
-                    "select weekly_reserve_active,weekly_reserve_resets_at,weekly_resets_at
-                       from provider_limits where provider=$1 and account=$2",
-                )
-                .bind(&pair.subscription)
-                .bind(&pair.account)
-                .fetch_optional(&mut *conn)
-                .await?;
-                if let Some((true, reserve, weekly)) = row
+                let (active, resets_at) = reserve_active_reset_in_tx(&mut *conn, pair).await?;
+                if active
                     && !reserve_override_active_in_tx(
                         &mut *conn,
                         context.owner_id,
@@ -582,7 +568,7 @@ pub(crate) async fn decide_claim_in_tx(
                         hold: Some(HoldReason::WeeklyReserve {
                             provider: pair.subscription.clone(),
                             account: pair.account.clone(),
-                            resets_at: reserve.or(weekly),
+                            resets_at,
                         }),
                     });
                 }
@@ -649,23 +635,17 @@ pub(crate) async fn decide_claim_in_tx(
                     }
                     _ => false,
                 };
-            let row: Option<(bool, Time, Time)> = sqlx::query_as(
-                "select weekly_reserve_active,weekly_reserve_resets_at,weekly_resets_at
-                   from provider_limits where provider=$1 and account=$2",
-            )
-            .bind(provider)
-            .bind(account)
-            .fetch_optional(&mut *conn)
-            .await?;
-            if let Some((true, reserve, weekly)) = row
-                && !overridden
-            {
+            let (active, resets_at) = match QuotaPair::new(provider, account.clone()) {
+                Ok(pair) => reserve_active_reset_in_tx(&mut *conn, &pair).await?,
+                Err(_) => (false, None),
+            };
+            if active && !overridden {
                 return Ok(ClaimQuotaDecision::Blocked {
                     reason: "quota_hold",
                     hold: Some(HoldReason::WeeklyReserve {
                         provider: provider.to_owned(),
                         account: account.clone(),
-                        resets_at: reserve.or(weekly),
+                        resets_at,
                     }),
                 });
             }
@@ -2778,15 +2758,7 @@ async fn leave_pair_in_tx(
     effect: &mut WeeklyEffect,
 ) -> Result<(), sqlx::Error> {
     limits::lock_provider(conn, &pair.subscription, &pair.account).await?;
-    let resets: Option<(Time, Time)> = sqlx::query_as(
-        "select weekly_reserve_resets_at,weekly_resets_at from provider_limits
-          where provider=$1 and account=$2",
-    )
-    .bind(&pair.subscription)
-    .bind(&pair.account)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let resets_at = resets.and_then(|(reserve, weekly)| reserve.or(weekly));
+    let (_, resets_at) = reserve_active_reset_in_tx(&mut *conn, pair).await?;
     let episode = ensure_active_episode_in_tx(
         conn,
         owner_id,
