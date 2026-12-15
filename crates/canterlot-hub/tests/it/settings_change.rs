@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::support::{
     cases::{Snapshot, restore, run_cases},
+    locks::{assert_free, pid, waiting_behind},
     opencode,
 };
 
@@ -2293,5 +2294,385 @@ async fn settings_change_cases() {
         declined_and_expired_opencode_proposals_change_nothing,
         opencode_proposals_are_checked_before_the_card,
         owner_change_closes_the_opencode_card,
+    );
+}
+
+async fn settings_job(
+    pool: PgPool,
+    context: ToolContext,
+    owner: Uuid,
+    conversation: Uuid,
+    job_id: Uuid,
+    payload: Value,
+) -> canterlot_hub::crunch::JobOutcome {
+    let job = ClaimedJob {
+        id: job_id,
+        kind: JobKind::SessionTask,
+        owner_id: owner,
+        conversation_id: Some(conversation),
+        run_at: Utc::now(),
+        payload,
+        attempts: 0,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let outcome = session_tools::jobs::run_in_tx_with_cloud(
+        &mut tx,
+        &job,
+        Utc::now(),
+        Uuid::now_v7(),
+        Some(&context.registry),
+        &context.settle,
+        &Thresholds::from(&canterlot_hub::config::ActivityConfig::default()),
+        None,
+        None,
+        None,
+        &LimitsConfig::default(),
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    outcome
+}
+
+async fn any_waiting(pool: &PgPool, holder: i32) -> bool {
+    sqlx::query_scalar(
+        "select exists(select 1 from pg_stat_activity
+          where datname=current_database() and $1 = any(pg_blocking_pids(pid)))",
+    )
+    .bind(holder)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn observe_weekly(
+    pool: &PgPool,
+    owner: Uuid,
+    machine: Uuid,
+    provider: &str,
+    used: u16,
+    resets_at: chrono::DateTime<Utc>,
+    now: chrono::DateTime<Utc>,
+) {
+    let mut tx = pool.begin().await.unwrap();
+    canterlot_hub::limits::record_observation_in_tx(
+        &mut tx,
+        owner,
+        &canterlot_hub::limits::Observation {
+            provider: provider.into(),
+            account: "owner".into(),
+            window: canterlot_hub::limits::Window::Weekly,
+            used_permille: used,
+            resets_at: Some(resets_at),
+            observed_at: now,
+            source: canterlot_hub::limits::ObservationSource::Session,
+            data_confidence: canterlot_hub::limits::DataConfidence::Exact,
+            machine_id: machine,
+            execution_id: None,
+        },
+        now,
+        &LimitsConfig::default(),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn reserve_approval_fixture(f: &Fx) -> (Uuid, Uuid, Value) {
+    sqlx::query("update conversations set harness='codex',model='gpt-6.1' where id=$1")
+        .bind(f.conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    testkit::offer_provider(&f.pool, f.machine, "codex").await;
+    testkit::offer_provider(&f.pool, f.machine, "claude").await;
+    sqlx::query("delete from provider_limits where provider in ('codex','claude')")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let saved = f
+        .put(
+            "/api/v1/limit-settings",
+            json!({"settings":{"warn_remaining_pct":20,"danger_remaining_pct":5,"reserve_remaining_pct":0}}),
+        )
+        .await;
+    assert_eq!(saved["settings"]["reserve_remaining_pct"], 0);
+    let (request, _, _) = f
+        .propose_now("owner_reserve", json!({"reserve_remaining_pct":10}))
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload): (Uuid, Value) = sqlx::query_as(
+        "select id,payload from scheduled_jobs
+          where kind='session_task' and state='pending'
+            and payload->>'action'='settings_change' order by id limit 1",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    (request, job_id, payload)
+}
+
+/// Первое наблюдение создало новую строку пары после предварительного захвата,
+/// пока правило резерва держит пару и ждёт очередь родителя. Решение о резерве
+/// не ждёт пару под очередью и не теряет одобрение: повтор после освобождения
+/// применяет настройку и свежий расход.
+#[tokio::test]
+async fn reserve_approval_does_not_wait_on_new_pair_under_parent_queue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let (request, job_id, payload) = reserve_approval_fixture(&f).await;
+    let mut hold = f.pool.begin().await.unwrap();
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(f.conversation)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let hold_pid = pid(&mut hold).await;
+    let mut task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload.clone(),
+    ));
+    waiting_behind(&f.pool, hold_pid, 1).await;
+    let now = Utc::now();
+    observe_weekly(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "codex",
+        980,
+        now + chrono::TimeDelta::days(2),
+        now,
+    )
+    .await;
+    let mut pair_holder = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "select provider from provider_limits where provider='codex' and account='owner' for update",
+    )
+    .fetch_one(&mut *pair_holder)
+    .await
+    .unwrap();
+    let pair_pid = pid(&mut pair_holder).await;
+    hold.commit().await.unwrap();
+    let outcome = tokio::select! {
+        joined = &mut task => Some(joined.unwrap()),
+        _ = async {
+            loop {
+                if any_waiting(&f.pool, pair_pid).await {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        } => None,
+    };
+    let outcome = match outcome {
+        Some(outcome) => outcome,
+        None => {
+            assert_free(
+                &mut pair_holder,
+                "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+                f.conversation,
+            )
+            .await;
+            task.abort();
+            panic!("settings approval waited for the new pair under the parent queue");
+        }
+    };
+    assert!(
+        matches!(outcome, canterlot_hub::crunch::JobOutcome::Retry { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(f.request_state(request).await, "decision_saved");
+    assert_eq!(
+        f.get("/api/v1/limit-settings").await["settings"]["reserve_remaining_pct"],
+        0
+    );
+    assert_free(
+        &mut pair_holder,
+        "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+        f.conversation,
+    )
+    .await;
+    pair_holder.rollback().await.unwrap();
+
+    let outcome = settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    )
+    .await;
+    assert!(
+        matches!(outcome, canterlot_hub::crunch::JobOutcome::Done(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    assert_eq!(
+        f.get("/api/v1/limit-settings").await["settings"]["reserve_remaining_pct"],
+        10
+    );
+    let active: bool = sqlx::query_scalar(
+        "select weekly_reserve_active from provider_limits
+          where provider='codex' and account='owner'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(active, "fresh observation was not skipped");
+    let held: bool = sqlx::query_scalar(
+        "select exists(select 1 from queue_state q, jsonb_array_elements(q.hold_reasons) h
+          where q.conversation_id=$1 and h->>'reason'='weekly_reserve'
+            and h->>'provider'='codex')",
+    )
+    .bind(f.conversation)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(held, "the active weekly reserve holds the conversation");
+    let empty: i64 =
+        sqlx::query_scalar("select count(*) from provider_limits where provider='claude'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(empty, 0, "no invented empty provider row");
+}
+
+/// Свежая строка новой пары, появившаяся после предварительного захвата и уже
+/// свободная, обрабатывается тем же пересчётом без пропуска и без пустых строк.
+#[tokio::test]
+async fn reserve_approval_reapplies_to_newly_observed_pair_after_prelock() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let (request, job_id, payload) = reserve_approval_fixture(&f).await;
+    let mut hold = f.pool.begin().await.unwrap();
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(f.conversation)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let hold_pid = pid(&mut hold).await;
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, hold_pid, 1).await;
+    let now = Utc::now();
+    observe_weekly(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "codex",
+        980,
+        now + chrono::TimeDelta::days(2),
+        now,
+    )
+    .await;
+    hold.commit().await.unwrap();
+    let outcome = task.await.unwrap();
+    assert!(
+        matches!(outcome, canterlot_hub::crunch::JobOutcome::Done(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let active: bool = sqlx::query_scalar(
+        "select weekly_reserve_active from provider_limits
+          where provider='codex' and account='owner'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(active, "fresh observation was not skipped");
+    let held: bool = sqlx::query_scalar(
+        "select exists(select 1 from queue_state q, jsonb_array_elements(q.hold_reasons) h
+          where q.conversation_id=$1 and h->>'reason'='weekly_reserve'
+            and h->>'provider'='codex')",
+    )
+    .bind(f.conversation)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(held);
+    let empty: i64 =
+        sqlx::query_scalar("select count(*) from provider_limits where provider='claude'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(empty, 0, "no invented empty provider row");
+}
+
+/// Предварительный захват пересобирает отсортированный набор, если во время
+/// ожидания одной пары появилась строка другой, которая сортируется раньше.
+#[tokio::test]
+async fn reserve_prelock_retries_when_a_new_row_appears_in_sorted_order() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let (_request, job_id, payload) = reserve_approval_fixture(&f).await;
+    let now = Utc::now();
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                weekly_observed_at)
+         values('codex','owner',980,$1,$2)",
+    )
+    .bind(now + chrono::TimeDelta::days(2))
+    .bind(now)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "select provider from provider_limits where provider='codex' and account='owner' for update",
+    )
+    .fetch_one(&mut *holder)
+    .await
+    .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    // Новая строка claude сортируется раньше codex и появилась после чтения набора.
+    observe_weekly(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "claude",
+        980,
+        now + chrono::TimeDelta::days(2),
+        now,
+    )
+    .await;
+    holder.commit().await.unwrap();
+    let outcome = task.await.unwrap();
+    assert!(
+        matches!(outcome, canterlot_hub::crunch::JobOutcome::Done(_)),
+        "{outcome:?}"
+    );
+    let active: Vec<(String, bool)> = sqlx::query_as(
+        "select provider,weekly_reserve_active from provider_limits
+          where provider in ('claude','codex') order by provider",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        active,
+        vec![("claude".to_owned(), true), ("codex".to_owned(), true)],
+        "both sorted pairs were included"
     );
 }

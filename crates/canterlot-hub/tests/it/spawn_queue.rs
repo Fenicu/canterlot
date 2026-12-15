@@ -24,6 +24,8 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::support::locks::{assert_free, pid, waiting_behind};
+
 const CAPABILITIES: [&str; 3] = ["pilot_v1", "instructions_v1", "session_tools_v1"];
 
 struct Fx {

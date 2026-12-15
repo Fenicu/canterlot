@@ -22,7 +22,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::cases::{Snapshot, restore, run_cases};
+use crate::{
+    support::cases::{Snapshot, restore, run_cases},
+    support::locks::{assert_free, pid, waiting_behind},
+};
 
 const OUTSIDE: &str = "opus[1m]";
 const INSIDE: &str = "haiku";
