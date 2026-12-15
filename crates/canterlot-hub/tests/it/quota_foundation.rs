@@ -5098,7 +5098,7 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
     // API/Claude и не вне подписки.
     let mut tx = pool.begin().await?;
     let legacy_finish = RunFinished {
-        execution_id: legacy_exec.execution_id.to_string(),
+        execution_id: legacy_exec.to_string(),
         input_command_id: legacy_cmd.to_string(),
         duration_ms: 9000,
         ..Default::default()
@@ -5106,7 +5106,7 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
     runs::finish_in_tx(
         &mut tx,
         &legacy_finish,
-        &execution_ref(legacy_exec.execution_id, legacy_conv, machine),
+        &execution_ref(legacy_exec, legacy_conv, machine),
         base + Duration::seconds(9),
         base + Duration::seconds(9),
         &canterlot_hub::pricing::PriceBook::default(),
