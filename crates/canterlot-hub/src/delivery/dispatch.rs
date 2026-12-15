@@ -95,6 +95,27 @@ pub(crate) async fn derived_reserve(
             )
             .await?
             {
+                let Some(subscription) = crate::subscription_registry::by_id(&pair.subscription)
+                else {
+                    return Ok(None);
+                };
+                if let Some((window, reset)) = crate::crunch::pair_full_quota_window_in_tx(
+                    &mut *conn,
+                    pair,
+                    subscription.windows,
+                    &delivery.model,
+                    now,
+                )
+                .await?
+                {
+                    return Ok(Some(HoldReason::QuotaExhausted {
+                        provider: pair.subscription.clone(),
+                        account: pair.account.clone(),
+                        window: window.as_str().into(),
+                        wake_at: reset.unwrap_or(now),
+                        unmetered: false,
+                    }));
+                }
                 return Ok(None);
             }
             let (active, resets_at) =
@@ -126,6 +147,24 @@ pub(crate) async fn derived_reserve(
                 )
                 .await?
             {
+                if let Some(subscription) = crate::subscription_registry::by_id(&pair.subscription)
+                    && let Some((window, reset)) = crate::crunch::pair_full_quota_window_in_tx(
+                        &mut *conn,
+                        &pair,
+                        subscription.windows,
+                        &delivery.model,
+                        now,
+                    )
+                    .await?
+                {
+                    return Ok(Some(HoldReason::QuotaExhausted {
+                        provider: pair.subscription.clone(),
+                        account: pair.account.clone(),
+                        window: window.as_str().into(),
+                        wake_at: reset.unwrap_or(now),
+                        unmetered: false,
+                    }));
+                }
                 return Ok(None);
             }
             let account = &delivery.account;
@@ -180,8 +219,14 @@ pub async fn dispatch_next(
     crate::crunch::reconcile_exemption_in_tx(&mut *conn, conversation_id, &mut queue, correlation_id)
         .await?;
     let mut reasons = Vec::new();
-    if crate::limits_exemption::next_resolved_in_tx(&mut *conn, conversation_id)
-        .await?
+    let next_delivery =
+        crate::limits_exemption::next_resolved_in_tx(&mut *conn, conversation_id).await?;
+    let delivery_model = next_delivery
+        .as_ref()
+        .map(|delivery| delivery.model.clone())
+        .unwrap_or_default();
+    if next_delivery
+        .as_ref()
         .is_some_and(|delivery| delivery.conflict())
     {
         reasons.push(BlockReason::BindingConflict);
@@ -276,6 +321,15 @@ pub async fn dispatch_next(
         })
         .cloned()
         .collect();
+    // Окно, которым текущая модель не расходует квоту (Fable у Opus/Sonnet), не
+    // держит очередь; неизвестная модель остаётся консервативной.
+    holds.retain(|hold| {
+        !matches!(
+            hold,
+            HoldReason::QuotaExhausted { window, .. }
+                if !crate::crunch::window_text_applies_to_model(window, &delivery_model)
+        )
+    });
     if let Some(reserve) = derived_reserve(&mut *conn, conversation_id).await?
         && !holds.iter().any(|h| h.same_reserve(&reserve))
     {

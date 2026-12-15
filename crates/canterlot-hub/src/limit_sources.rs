@@ -989,9 +989,13 @@ fn simulate_binding_holds(
                 HoldReason::QuotaExhausted {
                     provider,
                     account,
+                    window,
                     unmetered: false,
                     ..
-                } => crunch::quota_hold_matches_pair(provider, account, pair, harness),
+                } => {
+                    crunch::quota_hold_matches_pair(provider, account, pair, harness)
+                        && crunch::window_text_applies_to_model(window, &delivery.model)
+                }
                 HoldReason::QuotaExhausted {
                     unmetered: true, ..
                 } => false,
@@ -1001,8 +1005,11 @@ fn simulate_binding_holds(
                 _ => true,
             });
             next_pauses.retain(|pause| match pause {
-                PauseReason::LimitReached { .. } => {
+                PauseReason::LimitReached { window, .. } => {
                     matches!(crunch::pause_matches_pair(pause, pair, harness), Some(true))
+                        && window.as_deref().is_none_or(|window| {
+                            crunch::window_text_applies_to_model(window, &delivery.model)
+                        })
                 }
                 _ => true,
             });

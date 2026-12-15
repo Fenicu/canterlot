@@ -902,28 +902,6 @@ async fn limits_skip(
     if verdict.known {
         probe = json!({"limits": "known"});
     }
-    // Полное численное окно эффективной пары закрывает вход независимо от
-    // показанного разрешения резерва; окно Fable считается только для Fable.
-    if let Some(subscription) = crate::subscription_registry::by_id(&pair.subscription)
-        && crate::crunch::pair_full_quota_in_tx(
-            &mut *conn,
-            &pair,
-            subscription.windows,
-            &effective_model,
-            now,
-        )
-        .await
-        .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?
-    {
-        return Ok((
-            Some(json!({
-                "reason": "queue_hold",
-                "provider": pair.subscription,
-                "account": pair.account
-            })),
-            probe,
-        ));
-    }
     // Недельный резерв читается из строки эффективной пары, а не только из
     // проекции удержаний; голый срок разрешения не действует.
     let active_reserve = view.reserve_active;
@@ -942,7 +920,10 @@ async fn limits_skip(
                 HoldReason::QuotaExhausted { provider, account, window, .. }
                     if provider == &pair.subscription
                         && account == &pair.account
-                        && (window.as_str() != "weekly_fable" || fable)
+                        && crate::crunch::window_text_applies_to_model(
+                            window,
+                            &effective_model,
+                        )
             )
         });
         let has_weekly_hold = holds.0.iter().any(|hold| {
@@ -974,6 +955,30 @@ async fn limits_skip(
                     return Err(Skip::new(RunState::Failed, "database_unavailable"));
                 }
             }
+        }
+        // Разрешение резерва снимает недельное удержание, но не полное окно
+        // фактически расходующей модели; обычный строгий/устаревший порог
+        // расписания остаётся прежним, когда разрешения нет.
+        if grant_active
+            && let Some(subscription) = crate::subscription_registry::by_id(&pair.subscription)
+            && crate::crunch::pair_full_quota_in_tx(
+                &mut *conn,
+                &pair,
+                subscription.windows,
+                &effective_model,
+                now,
+            )
+            .await
+            .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?
+        {
+            return Ok((
+                Some(json!({
+                    "reason": "queue_hold",
+                    "provider": pair.subscription,
+                    "account": pair.account
+                })),
+                probe,
+            ));
         }
         if has_quota_hold || (weekly_blocked && !grant_active) {
             return Ok((
