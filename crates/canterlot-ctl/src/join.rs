@@ -947,6 +947,8 @@ fn open_join_floor_gates(
     Ok(gates)
 }
 
+/// Снимает только новые намерения до первой смены ссылки; уже принадлежавшие
+/// возобновлённой операции ворота и барьер после записанного `switch` сохраняются.
 fn fail_prechange(
     gates: &[PreFloorSwitch],
     operation: &str,
