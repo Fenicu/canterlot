@@ -2366,7 +2366,6 @@ async fn binding_put_does_not_create_missing_provider_rows_and_uses_pair_advisor
     )
     .await;
     let conv = f.seed.conversation_id;
-    let anchor = persisted_anchor(&pool, conv).await;
     sqlx::query(
         "update conversations
             set harness='pi', model='openai-codex/gpt-6.1-sol', effort='high'
