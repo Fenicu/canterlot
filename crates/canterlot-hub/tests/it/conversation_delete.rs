@@ -477,6 +477,30 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
     .await;
     exec(
         pool,
+        "insert into quota_conversation_state
+           (conversation_id,owner_id,hold_generation,effective_key)
+         values($1,$2,1,'seed:'||$1::text)",
+        &[conversation, owner],
+    )
+    .await;
+    exec(
+        pool,
+        "insert into quota_hold_epochs
+           (owner_id,conversation_id,reason_key,generation)
+         values($1,$2,'seed:'||$2::text,1)",
+        &[owner, conversation],
+    )
+    .await;
+    exec(
+        pool,
+        "insert into quota_wake_epochs
+           (job_id,owner_id,conversation_id,reason_key,conversation_generation,hold_generation)
+         values($1,$2,$3,'seed:'||$3::text,1,1)",
+        &[job, owner, conversation],
+    )
+    .await;
+    exec(
+        pool,
         "insert into conversation_group_members(group_id,conversation_id) values($1,$2)",
         &[group, conversation],
     )

@@ -541,9 +541,7 @@ pub async fn wake_epoch_matches_current_in_tx(
         let (conversation_generation, hold_generation) =
             current_hold_generation_in_tx(&mut *conn, owner_id, conversation_id, reason_key)
                 .await?;
-        if conversation_generation != 0 {
-            return Ok(WakeEpochCheck::Stale);
-        }
+        let _ = conversation_generation;
         if hold_generation == 0 {
             return Ok(WakeEpochCheck::NotRecorded);
         }
