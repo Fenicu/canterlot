@@ -1941,7 +1941,7 @@ pub async fn apply_in_tx(
     let mut conversation_ids: BTreeSet<Uuid> =
         scope_before.conversation_ids.iter().copied().collect();
     conversation_ids.extend(scope_after.conversation_ids.iter().copied());
-    let ids: Vec<Uuid> = conversation_ids.into_iter().collect();
+    let ids: Vec<Uuid> = conversation_ids.iter().copied().collect();
     if !ids.is_empty() {
         let _queues = crunch::lock_queues(&mut *conn, &ids).await?;
     }
