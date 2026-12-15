@@ -1529,7 +1529,7 @@ async fn pi_openai_codex_uses_codex_pair_by_account_and_manual_binding_wins() {
                 {"harness": "pi", "model": "openai-codex/gpt-6.1", "effort": "high"},
                 {"harness": "pi", "model": "openai/gpt-6.1", "effort": "high"}
             ]}},
-            "providers": {"codex": {"max_weekly_percent": 70, "max_five_hour_percent": 70}},
+            "providers": {"codex": {"max_weekly_percent": 70}},
             "unknown_limits": "skip"
         }),
         json!([
@@ -1666,7 +1666,7 @@ async fn pi_opencode_go_and_api_openai_do_not_cross_quotas_and_kimi_stays_native
                     {"harness": "pi", "model": "kimi-coding/k3", "effort": "high"}
                 ]}
             },
-            "providers": {"opencode": {"max_weekly_percent": 95, "max_five_hour_percent": 95, "max_monthly_percent": 95}},
+            "providers": {"opencode": {"max_weekly_percent": 95}, "kimi": {"max_monthly_percent": 95}},
             "unknown_limits": "skip"
         }),
         json!([
@@ -1763,7 +1763,7 @@ async fn remote_pi_only_uses_exact_remote_account_and_conflict_is_not_retried_as
             "task_types": {"remote": {"title": "Remote", "candidates": [
                 {"harness": "pi", "model": "openai-codex/gpt-6.1", "effort": "high"}
             ]}},
-            "providers": {"codex": {"max_weekly_percent": 70, "max_five_hour_percent": 70}},
+            "providers": {"codex": {"max_weekly_percent": 70}},
             "unknown_limits": "skip"
         }),
         json!([{"harness": "pi", "model": "openai-codex/gpt-6.1"}]),
@@ -1812,7 +1812,7 @@ async fn missing_stale_and_projected_windows_keep_their_separate_policies() {
             "task_types": {"probe": {"title": "Probe", "candidates": [
                 {"harness": "codex", "model": "gpt-6.1-sol", "effort": "high"}
             ]}},
-            "providers": {"codex": {"max_weekly_percent": 80, "max_five_hour_percent": 80}},
+            "providers": {"codex": {"max_weekly_percent": 80}},
             "unknown_limits": "skip"
         }),
         json!([{"harness": "codex", "model": "gpt-6.1-sol"}]),
@@ -1864,7 +1864,7 @@ async fn missing_stale_and_projected_windows_keep_their_separate_policies() {
             "task_types": {"probe": {"title": "Probe", "candidates": [
                 {"harness": "codex", "model": "gpt-6.1-sol", "effort": "high"}
             ]}},
-            "providers": {"codex": {"max_weekly_percent": 50, "max_five_hour_percent": 50}},
+            "providers": {"codex": {"max_weekly_percent": 50}},
             "unknown_limits": "skip"
         }),
         json!([{"harness": "codex", "model": "gpt-6.1-sol"}]),

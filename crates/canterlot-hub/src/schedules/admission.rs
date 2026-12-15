@@ -905,8 +905,9 @@ async fn limits_skip(
     // Недельный резерв читается из строки эффективной пары, а не только из
     // проекции удержаний; голый срок разрешения не действует.
     let active_reserve = view.reserve_active;
-    if existing_conversation.is_some() && !copy_model {
-        let conversation_id = existing_conversation.unwrap();
+    if let Some(conversation_id) = existing_conversation
+        && !copy_model
+    {
         let (holds,): (sqlx::types::Json<Vec<HoldReason>>,) =
             sqlx::query_as("select hold_reasons from queue_state where conversation_id=$1")
                 .bind(conversation_id)
@@ -950,17 +951,7 @@ async fn limits_skip(
                 }
             }
         }
-        if has_quota_hold {
-            return Ok((
-                Some(json!({
-                    "reason": "queue_hold",
-                    "provider": pair.subscription,
-                    "account": pair.account
-                })),
-                probe,
-            ));
-        }
-        if weekly_blocked && !grant_active {
+        if has_quota_hold || (weekly_blocked && !grant_active) {
             return Ok((
                 Some(json!({
                     "reason": "queue_hold",

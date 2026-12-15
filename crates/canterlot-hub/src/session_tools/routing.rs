@@ -1329,7 +1329,7 @@ pub fn schedule_window_verdict(
 enum CandidateQuota {
     Metered {
         subscription: String,
-        view: ProviderView,
+        view: Box<ProviderView>,
         live_key: Option<LiveQuotaKey>,
     },
     Outside {
@@ -1362,7 +1362,7 @@ impl QuotaOracle for LegacyOracle<'_> {
                     .unwrap_or_default();
                 CandidateQuota::Metered {
                     subscription: subscription.id.to_owned(),
-                    view,
+                    view: Box::new(view),
                     live_key: None,
                 }
             }
@@ -1409,7 +1409,7 @@ impl QuotaOracle for SnapshotOracle<'_> {
                 ..
             } => CandidateQuota::Metered {
                 subscription: pair.subscription.clone(),
-                view,
+                view: Box::new(view),
                 live_key: Some(LiveQuotaKey {
                     pair: Some(pair),
                     physical_account: identity.physical_account,
@@ -1417,7 +1417,7 @@ impl QuotaOracle for SnapshotOracle<'_> {
             },
             TargetQuota::Fallback { pair, view, .. } => CandidateQuota::Metered {
                 subscription: pair.subscription.clone(),
-                view,
+                view: Box::new(view),
                 live_key: Some(LiveQuotaKey {
                     pair: Some(pair.clone()),
                     physical_account: pair.account,
@@ -1735,7 +1735,7 @@ fn route_core<O: QuotaOracle>(
             let unlimited = policy.unlimited_models.iter().any(|entry| {
                 entry == &resolved.id || *entry == format!("{}/{}", candidate.harness, resolved.id)
             });
-            let label = provider_label(subscription, Some(view), request.remote);
+            let label = provider_label(subscription, Some(view.as_ref()), request.remote);
             // Правила расписаний (окна приёма) действуют и на `unlimited_models`:
             // исключение — про пороги дочерней политики, а не про красное окно.
             if !bypass_limits
@@ -1744,7 +1744,7 @@ fn route_core<O: QuotaOracle>(
                     policy,
                     subscription,
                     &label,
-                    Some(view),
+                    Some(view.as_ref()),
                     stale,
                     now,
                     task.expected_minutes,
