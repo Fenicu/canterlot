@@ -4614,50 +4614,6 @@ pub(crate) async fn disable_in_tx(
             .bind(conversation_id)
             .fetch_one(&mut *conn)
             .await?;
-    let owner_id: Uuid = sqlx::query_scalar("select owner_id from conversations where id=$1")
-        .bind(conversation_id)
-        .fetch_one(&mut *conn)
-        .await?;
-    let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
-        .fetch_one(&mut *conn)
-        .await?;
-    // Отказ владельца от «кранча» снимает намерение целиком, включая задания,
-    // уже захваченные планировщиком: их эпохи причин растут до их возврата.
-    let mut reason_keys = BTreeSet::new();
-    for hold in &queue.hold_reasons.0 {
-        match hold {
-            HoldReason::QuotaExhausted {
-                provider,
-                account,
-                window,
-                ..
-            } => {
-                reason_keys.insert(quota_key(provider, account, window));
-            }
-            HoldReason::WeeklyReserve {
-                provider, account, ..
-            } => {
-                reason_keys.insert(weekly_key(provider, account));
-            }
-            _ => {}
-        }
-    }
-    let wake_payloads: Vec<Value> = sqlx::query_scalar(
-        "select payload from scheduled_jobs
-          where conversation_id=$1 and kind='wake' and state='pending' order by id",
-    )
-    .bind(conversation_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    for payload in wake_payloads {
-        let key = wake_reason_key_from_payload(&payload);
-        if !key.is_empty() {
-            reason_keys.insert(key);
-        }
-    }
-    for key in &reason_keys {
-        bump_hold_epoch_in_tx(conn, owner_id, conversation_id, key, now).await?;
-    }
     let holds = std::mem::take(&mut queue.hold_reasons.0);
     for hold in holds {
         let HoldReason::QuotaExhausted {
@@ -4702,6 +4658,9 @@ pub(crate) async fn disable_in_tx(
         .await?;
     let slot = queue.slot()?;
     queue.save(conn, &slot, None, correlation_id).await?;
+    let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
     release_held_notifications_in_tx(conn, conversation_id, now).await
 }
 
