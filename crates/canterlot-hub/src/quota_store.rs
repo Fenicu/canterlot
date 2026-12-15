@@ -913,21 +913,52 @@ pub async fn dispatch_assignment_for_attempt_in_tx(
     load_attempt_in_tx(conn, command_id, attempt).await
 }
 
-type CommandClaimState = (
-    i32,
-    String,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    Option<String>,
-);
+/// Доказанный непрерывный префикс попыток команды, которые еще не передавались
+/// воркеру. `None` — команды нет.
+pub async fn proven_unsent_through_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+) -> Result<Option<i32>, sqlx::Error> {
+    sqlx::query_scalar("select proven_unsent_through from commands where id=$1")
+        .bind(command_id)
+        .fetch_optional(&mut *conn)
+        .await
+}
 
-/// Поздний факт `LimitReached` несёт команду, но не попытку: единственная строка
-/// возвращается как есть, отсутствие — `Missing`, а несколько попыток —
-/// `Ambiguous` без выбора последней.
+/// Отметить текущую попытку доказанно неотправленной до захвата: только если она
+/// прямо продолжает уже доказанный префикс и захват не ставился.
+pub async fn record_proven_unsent_attempt_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    attempt: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update commands set proven_unsent_through=$2
+          where id=$1 and dispatch_attempt=$2 and dispatch_claimed_at is null
+            and proven_unsent_through=$2-1",
+    )
+    .bind(command_id)
+    .bind(attempt)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Поздний факт `LimitReached` несёт команду, но не попытку. Учитываются только
+/// попытки после доказанного неотправленного префикса; единственная печать
+/// однозначна лишь для единственной возможной попытки, иначе — `Ambiguous`.
 pub async fn dispatch_assignment_for_command_in_tx(
     conn: &mut PgConnection,
     command_id: Uuid,
 ) -> Result<CommandAssignment, sqlx::Error> {
+    let command: Option<(i32, i32)> =
+        sqlx::query_as("select dispatch_attempt, proven_unsent_through from commands where id=$1")
+            .bind(command_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((current_attempt, proven_unsent_through)) = command else {
+        return Ok(CommandAssignment::Missing);
+    };
     let rows: Vec<sqlx::postgres::PgRow> = sqlx::query(
         "select command_id, dispatch_attempt, owner_id, conversation_id, machine_id,
                 execution_id, execution_generation, harness, group_kind, provider_group,
@@ -935,9 +966,11 @@ pub async fn dispatch_assignment_for_command_in_tx(
                 override_revision, config_generation, target_kind, subscription, account,
                 episode_id
            from quota_dispatch_assignments
-          where command_id=$1 order by dispatch_attempt limit 2",
+          where command_id=$1 and dispatch_attempt>$2
+          order by dispatch_attempt limit 2",
     )
     .bind(command_id)
+    .bind(proven_unsent_through)
     .fetch_all(&mut *conn)
     .await?;
     if rows.is_empty() {
@@ -947,48 +980,13 @@ pub async fn dispatch_assignment_for_command_in_tx(
         return Ok(CommandAssignment::Ambiguous);
     }
     let assignment = assignment_from_row(&rows[0])?;
-    // Одна печать не доказывает попытку, если у команды были и попытки без
-    // печати (старый неизвестный путь). Смотрим на фактические признаки: текущая
-    // неподписанная попытка ещё не захвачена — факт мог прийти только от печати;
-    // отправленная или промежуточная неподписанная попытка делает выбор неоднозначным.
-    let command: Option<CommandClaimState> = sqlx::query_as::<_, CommandClaimState>(
-        "select dispatch_attempt, delivery_state, dispatch_claimed_at, stored_at, last_status
-           from commands where id=$1",
-    )
-    .bind(command_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((current_attempt, delivery_state, claimed_at, stored_at, last_status)) = command
-    else {
-        return Ok(CommandAssignment::Ambiguous);
-    };
-    if current_attempt < assignment.dispatch_attempt {
-        return Ok(CommandAssignment::Ambiguous);
-    }
-    if current_attempt == assignment.dispatch_attempt {
-        return Ok(if current_attempt == 1 {
-            CommandAssignment::Unique(Box::new(assignment))
-        } else {
-            CommandAssignment::Ambiguous
-        });
-    }
-    // Текущая попытка новее единственной печати. Если между ними были ещё
-    // неподписанные попытки, их исход уже не виден по строке команды.
-    if current_attempt != assignment.dispatch_attempt + 1 {
-        return Ok(CommandAssignment::Ambiguous);
-    }
-    let current_unsent = (claimed_at.is_none()
-        && stored_at.is_none()
-        && matches!(delivery_state.as_str(), "pending" | "held"))
-        || matches!(
-            last_status.as_deref(),
-            Some("withdrawn" | "cancel_won" | "rejected_before_transmission")
-        );
-    Ok(if current_unsent {
-        CommandAssignment::Unique(Box::new(assignment))
+    if assignment.dispatch_attempt == current_attempt
+        && current_attempt - proven_unsent_through == 1
+    {
+        Ok(CommandAssignment::Unique(Box::new(assignment)))
     } else {
-        CommandAssignment::Ambiguous
-    })
+        Ok(CommandAssignment::Ambiguous)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

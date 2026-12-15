@@ -1448,9 +1448,32 @@ async fn claim_for_send_inner(
                         }
                         Err(_) => return Ok(None),
                     },
-                    crate::crunch::ClaimQuotaDecision::Allow { assignment: None } => {}
+                    crate::crunch::ClaimQuotaDecision::Allow { assignment: None } => {
+                        let proven = crate::quota_store::proven_unsent_through_in_tx(
+                            &mut *conn, id,
+                        )
+                        .await?
+                        .unwrap_or(0);
+                        if attempt <= proven {
+                            // Попытка уже была доказанно снята после печати; старый путь
+                            // не должен отправлять её повторно под тем же номером, иначе
+                            // старая неизменяемая печать снова станет кандидатом на факт.
+                            apply_input_receipt_in_tx(
+                                &mut *conn,
+                                id,
+                                attempt,
+                                InputReceipt::DispatchBlocked {
+                                    reason: "released_attempt_reused".into(),
+                                    hold: None,
+                                },
+                                Uuid::now_v7(),
+                            )
+                            .await?;
+                            return Ok(None);
+                        }
+                    }
                     crate::crunch::ClaimQuotaDecision::Blocked { reason, hold } => {
-                        apply_input_receipt_in_tx(
+                        let outcome = apply_input_receipt_in_tx(
                             &mut *conn,
                             id,
                             attempt,
@@ -1461,6 +1484,14 @@ async fn claim_for_send_inner(
                             Uuid::now_v7(),
                         )
                         .await?;
+                        if matches!(outcome, ApplyOutcome::Applied { .. }) {
+                            crate::quota_store::record_proven_unsent_attempt_in_tx(
+                                &mut *conn,
+                                id,
+                                attempt,
+                            )
+                            .await?;
+                        }
                         return Ok(None);
                     }
                 }
@@ -1471,7 +1502,13 @@ async fn claim_for_send_inner(
                      where id = $1 and dispatch_attempt = $2 and delivery_state = 'pending'
                      for update
                  )
-                 update commands c set dispatch_claimed_at = coalesce(c.dispatch_claimed_at, now())
+                 update commands c set
+                   dispatch_claimed_at = coalesce(c.dispatch_claimed_at, now()),
+                   proven_unsent_through = case
+                     when $3::bool and c.dispatch_attempt > 0
+                          and c.proven_unsent_through >= c.dispatch_attempt
+                     then c.dispatch_attempt - 1
+                     else c.proven_unsent_through end
                  from prev where c.id = prev.id
                  returning c.id, c.machine_id, c.conversation_id, c.execution_id,
                            c.execution_generation, c.kind, c.payload, c.dispatch_attempt,
@@ -1479,6 +1516,7 @@ async fn claim_for_send_inner(
             )
             .bind(id)
             .bind(attempt)
+            .bind(stamped_assignment)
             .fetch_optional(&mut *conn)
             .await?;
             if stamped_assignment && claimed.is_none() {
@@ -1538,7 +1576,7 @@ async fn withhold(
 
 /// Снимает захват команды, которая точно не попала в транспорт. Замок тот же,
 /// что у выдачи и правки: отмена не увидит команду захваченной.
-pub async fn release_claim(pool: &PgPool, row: &CommandRow) {
+async fn release_claim(pool: &PgPool, row: &CommandRow) {
     let id = row.id;
     let attempt = row.dispatch_attempt;
     let conversation_id = row.conversation_id;
@@ -1554,8 +1592,14 @@ pub async fn release_claim(pool: &PgPool, row: &CommandRow) {
                 .await?;
             }
             sqlx::query(
-                "update commands set dispatch_claimed_at = null
-                 where id = $1 and dispatch_attempt = $2 and delivery_state = 'pending'",
+                "update commands
+                    set dispatch_claimed_at = null,
+                        proven_unsent_through = case
+                          when dispatch_claimed_at is not null
+                           and proven_unsent_through = $2 - 1
+                           and $2 > 0
+                          then $2 else proven_unsent_through end
+                  where id = $1 and dispatch_attempt = $2 and delivery_state = 'pending'",
             )
             .bind(id)
             .bind(attempt)
@@ -1568,6 +1612,11 @@ pub async fn release_claim(pool: &PgPool, row: &CommandRow) {
     if result.is_err() {
         eprintln!("outbox_database_error");
     }
+}
+
+#[cfg(feature = "testkit")]
+pub async fn test_release_claim(pool: &PgPool, row: &CommandRow) {
+    release_claim(pool, row).await;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
