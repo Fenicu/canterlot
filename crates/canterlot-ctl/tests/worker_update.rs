@@ -16,7 +16,7 @@ use canterlot_ctl::{
     error::CtlError,
     layout::Layout,
     ops::{self, OpKind, OpRecord, OpResult},
-    runner::{Cmd, FakeRunner, Output},
+    runner::{Cmd, FakeRunner, Output, Runner},
     worker_update::update_worker,
 };
 use serde_json::json;
@@ -24,6 +24,12 @@ use support::{home_of, host, release_server};
 
 const OLD: &str = "1.2.3";
 const NEW: &str = "1.3.0";
+const PRE_FLOOR: &str = "1.75.1";
+const FLOOR_RELEASE: &str = "1.76.0";
+const LATER_RELEASE: &str = "1.77.0";
+const FLOOR_WITNESS: &str = ".bound-reader-floor.toml";
+const FLOOR_ROLLBACK: &str = ".bound-reader-rollback.toml";
+const FLOOR_GENERATION: &str = "00000000-0000-7000-8000-000000000003";
 
 struct Machine {
     _dir: tempfile::TempDir,
@@ -31,7 +37,20 @@ struct Machine {
     home: PathBuf,
 }
 
-fn machine(releases: &[&str]) -> Machine {
+fn write_worker_config(layout: &Layout, data_dir: &Path) {
+    let dir = layout.worker_config_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let data_dir = data_dir.display().to_string();
+    std::fs::write(
+        dir.join("worker.toml"),
+        format!(
+            "hub_url = \"https://hub.example:8443\"\nca_cert = \"ca.pem\"\ntoken_file = \"missing-token\"\nmachine_id = \"00000000-0000-7000-8000-000000000001\"\ninstallation_id = \"00000000-0000-7000-8000-000000000002\"\nrestore_generation = \"{FLOOR_GENERATION}\"\ndata_dir = {data_dir:?}\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn machine_current(releases: &[&str], current: &str) -> Machine {
     let dir = tempfile::tempdir().unwrap();
     let home = home_of(dir.path());
     let layout = Layout::new(dir.path().into(), Some(home.clone()));
@@ -40,12 +59,55 @@ fn machine(releases: &[&str]) -> Machine {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("canterlot-worker"), format!("worker {name}")).unwrap();
     }
-    std::os::unix::fs::symlink(Path::new("releases").join(OLD), layout.worker_current()).unwrap();
+    write_worker_config(&layout, &layout.worker_data_dir());
+    std::os::unix::fs::symlink(Path::new("releases").join(current), layout.worker_current())
+        .unwrap();
     Machine {
         _dir: dir,
         layout,
         home,
     }
+}
+
+fn machine(releases: &[&str]) -> Machine {
+    machine_current(releases, OLD)
+}
+
+fn prepare_data_dir(path: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn write_plain_hub(data_dir: &Path) {
+    prepare_data_dir(data_dir);
+    write_private(
+        &data_dir.join("hub.toml"),
+        format!("restore_generation = \"{FLOOR_GENERATION}\"\n").as_bytes(),
+    );
+}
+
+fn versioned_hub_bytes() -> Vec<u8> {
+    format!("restore_generation = {{ version = 2, uuid = \"{FLOOR_GENERATION}\" }}\n").into_bytes()
+}
+
+fn write_versioned_floor(data_dir: &Path) {
+    prepare_data_dir(data_dir);
+    write_private(&data_dir.join("hub.toml"), &versioned_hub_bytes());
+    write_private(&data_dir.join(FLOOR_WITNESS), b"version = 2\n");
+}
+
+fn custom_data_dir(m: &Machine, name: &str) -> PathBuf {
+    m.home.join("custom").join(name)
 }
 
 fn is_status(cmd: &Cmd) -> bool {
@@ -340,4 +402,504 @@ async fn standalone_update_does_not_wait_for_the_hub() {
         .unwrap_err();
     assert!(matches!(err, CtlError::HubVersionUnknown), "{err}");
     assert_eq!(statuses.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn worker_update_rolls_back_on_plain_data_and_clears_marker() {
+    let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
+    let data_dir = custom_data_dir(&m, "plain");
+    write_plain_hub(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |v| v == PRE_FLOOR, None);
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    let result = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host())
+        .await
+        .unwrap();
+    assert!(matches!(result, OpResult::RolledBack { .. }), "{result:?}");
+    assert_eq!(restarts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(PRE_FLOOR)
+    );
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+    assert!(!data_dir.join(FLOOR_WITNESS).exists());
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("hub.toml")).unwrap(),
+        format!("restore_generation = \"{FLOOR_GENERATION}\"\n")
+    );
+    let rec = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.result, Some(result));
+    assert_eq!(rec.phase, "done");
+    assert!(rec.history.iter().any(|(_, phase)| phase == "rollback"));
+    let calls = runner.calls();
+    assert!(calls.iter().any(|c| is_restart(c)));
+    assert!(!calls.iter().any(|c| {
+        c.program == "systemctl" && c.args.iter().any(|arg| arg == "stop" || arg == "disable")
+    }));
+}
+
+#[tokio::test]
+async fn worker_update_refuses_pre_floor_rollback_after_floor_exists_before_update() {
+    let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
+    let data_dir = custom_data_dir(&m, "floor");
+    write_versioned_floor(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let hub_before = std::fs::read(data_dir.join("hub.toml")).unwrap();
+    let witness_before = std::fs::read(data_dir.join(FLOOR_WITNESS)).unwrap();
+    let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |v| v == PRE_FLOOR, None);
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    let result = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host())
+        .await
+        .unwrap();
+    let OpResult::NeedsOwner { steps } = &result else {
+        panic!("expected needs owner, got {result:?}");
+    };
+    assert!(
+        steps.iter().any(|step| step.contains("recover forward")),
+        "{steps:?}"
+    );
+    assert_eq!(restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(FLOOR_RELEASE)
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join("hub.toml")).unwrap(),
+        hub_before
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_WITNESS)).unwrap(),
+        witness_before
+    );
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+    let rec = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.result, Some(result));
+    assert_eq!(rec.phase, "done");
+    assert!(rec.history.iter().any(|(_, phase)| phase == "rollback"));
+    assert!(!matches!(
+        rec.result,
+        Some(OpResult::FailedBeforeChange { .. })
+    ));
+    assert!(!runner.calls().iter().any(|c| {
+        c.program == "systemctl" && c.args.iter().any(|arg| arg == "stop" || arg == "disable")
+    }));
+}
+
+#[tokio::test]
+async fn worker_update_refuses_rollback_when_worker_promotes_floor_during_verify() {
+    let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
+    let data_dir = custom_data_dir(&m, "promoted");
+    write_plain_hub(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let runner = FakeRunner::new();
+    let restarts = Arc::new(AtomicUsize::new(0));
+    let counter = restarts.clone();
+    let current = m.layout.worker_current();
+    let promotion_dir = data_dir.clone();
+    let new_status_calls = Arc::new(AtomicUsize::new(0));
+    let verify_calls = new_status_calls.clone();
+    runner.respond(move |cmd| {
+        if is_restart(cmd) {
+            counter.fetch_add(1, Ordering::SeqCst);
+            return Some(Output::ok(""));
+        }
+        if !is_status(cmd) {
+            return None;
+        }
+        let version = std::fs::read_link(&current)
+            .ok()?
+            .file_name()?
+            .to_string_lossy()
+            .into_owned();
+        if version == FLOOR_RELEASE {
+            let call = verify_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 3 {
+                write_versioned_floor(&promotion_dir);
+            }
+        }
+        let attached = version == PRE_FLOOR;
+        Some(Output::ok(
+            json!({
+                "version": version,
+                "connected": true,
+                "connected_since": "2026-11-27T00:00:00Z",
+                "hub_version": FLOOR_RELEASE,
+                "executions": [{
+                    "id": "e1",
+                    "attached": attached,
+                    "supervisor_exe": null,
+                }],
+            })
+            .to_string(),
+        ))
+    });
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    let result = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host())
+        .await
+        .unwrap();
+    assert!(matches!(result, OpResult::NeedsOwner { .. }), "{result:?}");
+    assert_eq!(new_status_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(FLOOR_RELEASE)
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join("hub.toml")).unwrap(),
+        versioned_hub_bytes()
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_WITNESS)).unwrap(),
+        b"version = 2\n"
+    );
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+    let rec = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.result, Some(result));
+    assert_eq!(rec.phase, "done");
+    assert!(rec.history.iter().any(|(_, phase)| phase == "rollback"));
+}
+
+#[tokio::test]
+async fn worker_update_rolls_back_floor_aware_previous_with_floor_present() {
+    let m = machine_current(&[FLOOR_RELEASE, LATER_RELEASE], FLOOR_RELEASE);
+    let data_dir = custom_data_dir(&m, "compatible");
+    write_versioned_floor(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let hub_before = std::fs::read(data_dir.join("hub.toml")).unwrap();
+    let witness_before = std::fs::read(data_dir.join(FLOOR_WITNESS)).unwrap();
+    let (runner, restarts) = fake_worker(&m.layout, LATER_RELEASE, |v| v == FLOOR_RELEASE, None);
+    let src = release_server(&[LATER_RELEASE]).await;
+    let result = update_worker(&update_to(LATER_RELEASE), &m.layout, &runner, &src, &host())
+        .await
+        .unwrap();
+    assert!(matches!(result, OpResult::RolledBack { .. }), "{result:?}");
+    assert_eq!(restarts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(FLOOR_RELEASE)
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join("hub.toml")).unwrap(),
+        hub_before
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_WITNESS)).unwrap(),
+        witness_before
+    );
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+}
+
+#[tokio::test]
+async fn worker_update_refuses_rollback_on_ambiguous_metadata() {
+    let plain = format!("restore_generation = \"{FLOOR_GENERATION}\"\n").into_bytes();
+    let cases: Vec<(&str, Option<Vec<u8>>, Option<Vec<u8>>)> = vec![
+        (
+            "malformed hub",
+            Some(b"not valid metadata\n".to_vec()),
+            None,
+        ),
+        (
+            "unknown version",
+            Some(
+                format!("restore_generation = {{ version = 3, uuid = \"{FLOOR_GENERATION}\" }}\n")
+                    .into_bytes(),
+            ),
+            Some(b"version = 2\n".to_vec()),
+        ),
+        ("witness without hub", None, Some(b"version = 2\n".to_vec())),
+        (
+            "plain plus witness",
+            Some(plain),
+            Some(b"version = 2\n".to_vec()),
+        ),
+        (
+            "bad witness",
+            Some(versioned_hub_bytes()),
+            Some(b"version = 3\n".to_vec()),
+        ),
+    ];
+    for (name, hub, witness) in cases {
+        let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
+        let data_dir = custom_data_dir(&m, "ambiguous");
+        prepare_data_dir(&data_dir);
+        if let Some(bytes) = &hub {
+            write_private(&data_dir.join("hub.toml"), bytes);
+        }
+        if let Some(bytes) = &witness {
+            write_private(&data_dir.join(FLOOR_WITNESS), bytes);
+        }
+        write_worker_config(&m.layout, &data_dir);
+        let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |v| v == PRE_FLOOR, None);
+        let src = release_server(&[FLOOR_RELEASE]).await;
+        let result = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host())
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, OpResult::NeedsOwner { .. }),
+            "{name}: {result:?}"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 1, "{name}");
+        assert_eq!(
+            std::fs::read_link(m.layout.worker_current()).unwrap(),
+            Path::new("releases").join(FLOOR_RELEASE),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(data_dir.join("hub.toml")).ok(), hub, "{name}");
+        assert_eq!(
+            std::fs::read(data_dir.join(FLOOR_WITNESS)).ok(),
+            witness,
+            "{name}"
+        );
+        assert!(!data_dir.join(FLOOR_ROLLBACK).exists(), "{name}");
+        let rec = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
+        assert_eq!(rec.result, Some(result), "{name}");
+        assert_eq!(rec.phase, "done", "{name}");
+        assert!(!matches!(
+            rec.result,
+            Some(OpResult::FailedBeforeChange { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn worker_update_refuses_rollback_to_unknown_previous_version_with_floor() {
+    let unknown = "0123abcd";
+    let m = machine_current(&[unknown, FLOOR_RELEASE], unknown);
+    let data_dir = custom_data_dir(&m, "unknown-prev");
+    write_versioned_floor(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |v| v == unknown, None);
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    let result = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host())
+        .await
+        .unwrap();
+    assert!(matches!(result, OpResult::NeedsOwner { .. }), "{result:?}");
+    assert_eq!(restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(FLOOR_RELEASE)
+    );
+    let rec = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.result, Some(result));
+    assert_eq!(rec.previous, None);
+}
+
+#[tokio::test]
+async fn worker_update_blocks_pre_floor_target_when_worker_has_floor() {
+    let current = "0123abcd";
+    let target = PRE_FLOOR;
+    let m = machine_current(&[current], current);
+    let data_dir = custom_data_dir(&m, "blocked-target");
+    write_versioned_floor(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let hub_before = std::fs::read(data_dir.join("hub.toml")).unwrap();
+    let witness_before = std::fs::read(data_dir.join(FLOOR_WITNESS)).unwrap();
+    let (runner, restarts) = fake_worker(&m.layout, target, |_| true, None);
+    let src = release_server(&[target]).await;
+    let mut args = update_to(target);
+    args.force = true;
+    let err = update_worker(&args, &m.layout, &runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("worker_reader_floor_requires_floor_aware_target"),
+        "{err}"
+    );
+    assert_eq!(restarts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(current)
+    );
+    assert!(!m.layout.worker_releases().join(target).exists());
+    assert_eq!(
+        std::fs::read(data_dir.join("hub.toml")).unwrap(),
+        hub_before
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_WITNESS)).unwrap(),
+        witness_before
+    );
+    assert!(!data_dir.join(FLOOR_ROLLBACK).exists());
+    let rec = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
+    assert!(matches!(
+        rec.result,
+        Some(OpResult::FailedBeforeChange { .. })
+    ));
+}
+
+#[tokio::test]
+async fn worker_update_refuses_rollback_when_config_is_unavailable_or_data_dir_differs() {
+    let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
+    let data_dir = custom_data_dir(&m, "custom-floor");
+    write_versioned_floor(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |v| v == PRE_FLOOR, None);
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    let result = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host())
+        .await
+        .unwrap();
+    assert!(matches!(result, OpResult::NeedsOwner { .. }), "{result:?}");
+    assert_eq!(restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(FLOOR_RELEASE)
+    );
+    assert!(!m.layout.worker_data_dir().exists());
+    assert_eq!(
+        std::fs::read(data_dir.join("hub.toml")).unwrap(),
+        versioned_hub_bytes()
+    );
+
+    for (name, config) in [
+        ("missing", None),
+        ("malformed", Some("hub_url = [\n")),
+        (
+            "no data_dir",
+            Some("hub_url = \"https://hub.example:8443\"\n"),
+        ),
+        ("relative data_dir", Some("data_dir = \"relative/store\"\n")),
+    ] {
+        let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
+        let path = m.layout.worker_config_dir().join("worker.toml");
+        match config {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |v| v == PRE_FLOOR, None);
+        let src = release_server(&[FLOOR_RELEASE]).await;
+        let result = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host())
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, OpResult::NeedsOwner { .. }),
+            "{name}: {result:?}"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 1, "{name}");
+        assert_eq!(
+            std::fs::read_link(m.layout.worker_current()).unwrap(),
+            Path::new("releases").join(FLOOR_RELEASE),
+            "{name}"
+        );
+        let rec = ops::latest(&m.layout.worker_ops_dir()).unwrap().unwrap();
+        assert_eq!(rec.result, Some(result), "{name}");
+        assert!(!matches!(
+            rec.result,
+            Some(OpResult::FailedBeforeChange { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn worker_update_does_not_clobber_existing_rollback_marker() {
+    let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
+    let data_dir = custom_data_dir(&m, "marker");
+    write_plain_hub(&data_dir);
+    let marker = b"version = 1\nforeign = true\n";
+    write_private(&data_dir.join(FLOOR_ROLLBACK), marker);
+    write_worker_config(&m.layout, &data_dir);
+    let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |v| v == PRE_FLOOR, None);
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    let result = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host())
+        .await
+        .unwrap();
+    assert!(matches!(result, OpResult::NeedsOwner { .. }), "{result:?}");
+    assert_eq!(restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(FLOOR_RELEASE)
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        marker
+    );
+}
+
+#[tokio::test]
+async fn force_and_hub_chain_do_not_bypass_floor_rollback_refusal() {
+    let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
+    let data_dir = custom_data_dir(&m, "forced");
+    write_versioned_floor(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |v| v == PRE_FLOOR, None);
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    let mut args = update_to(FLOOR_RELEASE);
+    args.force = true;
+    args.hub_chain = true;
+    let result = update_worker(&args, &m.layout, &runner, &src, &host())
+        .await
+        .unwrap();
+    assert!(matches!(result, OpResult::NeedsOwner { .. }), "{result:?}");
+    assert_eq!(restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(FLOOR_RELEASE)
+    );
+}
+
+struct PauseOnSecondRestart {
+    inner: FakeRunner,
+    restarts: Arc<AtomicUsize>,
+    reached: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[async_trait::async_trait]
+impl Runner for PauseOnSecondRestart {
+    async fn run(&self, cmd: Cmd) -> Result<Output, CtlError> {
+        if is_restart(&cmd) {
+            let call = self.restarts.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 2 {
+                if let Some(sender) = self.reached.lock().unwrap().take() {
+                    let _ = sender.send(());
+                }
+                std::future::pending::<()>().await;
+            }
+        }
+        self.inner.run(cmd).await
+    }
+}
+
+#[tokio::test]
+async fn cancelled_update_after_link_switch_keeps_rollback_intent() {
+    let m = machine_current(&[PRE_FLOOR, FLOOR_RELEASE], PRE_FLOOR);
+    let data_dir = custom_data_dir(&m, "cancelled");
+    write_plain_hub(&data_dir);
+    write_worker_config(&m.layout, &data_dir);
+    let (inner, inner_restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |v| v == PRE_FLOOR, None);
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let runner = PauseOnSecondRestart {
+        inner,
+        restarts: Arc::new(AtomicUsize::new(0)),
+        reached: std::sync::Mutex::new(Some(sender)),
+    };
+    let src = release_server(&[FLOOR_RELEASE]).await;
+    {
+        let update = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host());
+        tokio::pin!(update);
+        tokio::select! {
+            reached = receiver => assert!(reached.is_ok()),
+            result = &mut update => panic!("update finished before the cancelled restart: {result:?}"),
+        }
+    }
+    assert_eq!(runner.restarts.load(Ordering::SeqCst), 2);
+    assert_eq!(inner_restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_link(m.layout.worker_current()).unwrap(),
+        Path::new("releases").join(PRE_FLOOR)
+    );
+    assert_eq!(
+        std::fs::read(data_dir.join(FLOOR_ROLLBACK)).unwrap(),
+        b"version = 1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("hub.toml")).unwrap(),
+        format!("restore_generation = \"{FLOOR_GENERATION}\"\n")
+    );
+    assert!(!data_dir.join(FLOOR_WITNESS).exists());
+    let rec = ops::unfinished(&m.layout.worker_ops_dir())
+        .unwrap()
+        .expect("cancelled operation remains unfinished");
+    assert_eq!(rec.phase, "rollback");
+    assert_eq!(rec.result, None);
+    assert!(rec.history.iter().any(|(_, phase)| phase == "rollback"));
 }

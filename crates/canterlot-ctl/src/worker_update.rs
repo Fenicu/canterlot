@@ -8,6 +8,7 @@
 
 use std::{
     collections::BTreeSet,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -85,7 +86,379 @@ async fn fetch_assets(
     Ok((release::fetch(src, v, &names, &staging).await?, true))
 }
 
-/// Снаружи юнита: утилита целевой версии и запуск её внутри `systemd-run --user`.
+/// Первый выпуск, читающий версионированный барьер чтения в `hub.toml`.
+const READER_FLOOR_MIN_VERSION: (u64, u64, u64) = (1, 76, 0);
+const READER_FLOOR_VERSION: i64 = 2;
+const FLOOR_WITNESS_FILE: &str = ".bound-reader-floor.toml";
+const FLOOR_ROLLBACK_FILE: &str = ".bound-reader-rollback.toml";
+const FLOOR_ROLLBACK_BYTES: &[u8] = b"version = 1\n";
+
+enum ReaderFloorState {
+    Absent,
+    Present,
+    Ambiguous(String),
+}
+
+struct DataDirLock {
+    _file: fs::File,
+}
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self._file, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+fn floor_aware(version: &str) -> bool {
+    version_key(version).is_some_and(|key| key >= READER_FLOOR_MIN_VERSION)
+}
+
+fn floor_aware_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(floor_aware)
+}
+
+/// Фактический `data_dir` берём только из `worker.toml`; токен и остальные поля
+/// не читаем, а содержимое конфигурации не попадает в ошибки.
+fn configured_data_dir(layout: &Layout) -> Result<PathBuf, String> {
+    let path = layout.worker_config_dir().join("worker.toml");
+    let bytes = fsx::read_regular_bounded(&path, 256 * 1024).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            "worker configuration is missing".to_owned()
+        } else {
+            "worker configuration cannot be read safely".to_owned()
+        }
+    })?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| "worker configuration is not UTF-8".to_owned())?;
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|_| "worker configuration cannot be parsed".to_owned())?;
+    let raw = table
+        .get("data_dir")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| "worker configuration has no data_dir".to_owned())?;
+    let data_dir = PathBuf::from(raw);
+    if !data_dir.is_absolute() {
+        return Err("worker data_dir is not absolute".to_owned());
+    }
+    Ok(data_dir)
+}
+
+fn lock_data_dir(data_dir: &Path) -> Result<Option<DataDirLock>, String> {
+    match fs::metadata(data_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("worker data directory cannot be inspected".to_owned()),
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err("worker data directory is not a directory".to_owned()),
+    }
+    let file = fs::File::open(data_dir)
+        .map_err(|_| "worker data directory cannot be opened for locking".to_owned())?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|_| "worker data directory lock failed".to_owned())?;
+    Ok(Some(DataDirLock { _file: file }))
+}
+
+fn read_floor_metadata(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fsx::read_regular_bounded(path, 64 * 1024) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("worker metadata cannot be read safely".to_owned()),
+    }
+}
+
+fn parse_floor_hub(bytes: &[u8]) -> Result<bool, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "hub metadata is not UTF-8".to_owned())?;
+    let table: toml::Table =
+        toml::from_str(text).map_err(|_| "hub metadata is invalid".to_owned())?;
+    match table.get("restore_generation") {
+        None => Ok(false),
+        Some(toml::Value::String(generation)) => {
+            generation
+                .parse::<uuid::Uuid>()
+                .map_err(|_| "plain restore generation is invalid".to_owned())?;
+            Ok(false)
+        }
+        Some(toml::Value::Table(generation)) => {
+            if generation.len() != 2 {
+                return Err("versioned restore generation has unexpected fields".to_owned());
+            }
+            let version = generation
+                .get("version")
+                .and_then(toml::Value::as_integer)
+                .ok_or_else(|| "versioned restore generation has no version".to_owned())?;
+            if version != READER_FLOOR_VERSION {
+                return Err(format!("unsupported restore generation version {version}"));
+            }
+            let uuid = generation
+                .get("uuid")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| "versioned restore generation has no uuid".to_owned())?;
+            uuid.parse::<uuid::Uuid>()
+                .map_err(|_| "versioned restore generation UUID is invalid".to_owned())?;
+            Ok(true)
+        }
+        Some(_) => Err("restore generation has an unsupported type".to_owned()),
+    }
+}
+
+fn parse_floor_witness(bytes: &[u8]) -> Result<(), String> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| "reader floor witness is not UTF-8".to_owned())?;
+    let table: toml::Table =
+        toml::from_str(text).map_err(|_| "reader floor witness is invalid".to_owned())?;
+    if table.len() != 1
+        || table.get("version").and_then(toml::Value::as_integer) != Some(READER_FLOOR_VERSION)
+    {
+        return Err("reader floor witness is invalid".to_owned());
+    }
+    Ok(())
+}
+
+fn inspect_reader_floor(data_dir: &Path) -> ReaderFloorState {
+    let hub = match read_floor_metadata(&data_dir.join("hub.toml")) {
+        Ok(Some(bytes)) => match parse_floor_hub(&bytes) {
+            Ok(floor) => Some(floor),
+            Err(detail) => return ReaderFloorState::Ambiguous(detail),
+        },
+        Ok(None) => None,
+        Err(detail) => return ReaderFloorState::Ambiguous(detail),
+    };
+    let witness = match read_floor_metadata(&data_dir.join(FLOOR_WITNESS_FILE)) {
+        Ok(Some(bytes)) => match parse_floor_witness(&bytes) {
+            Ok(()) => Some(()),
+            Err(detail) => return ReaderFloorState::Ambiguous(detail),
+        },
+        Ok(None) => None,
+        Err(detail) => return ReaderFloorState::Ambiguous(detail),
+    };
+    match (hub, witness) {
+        (Some(true), _) => ReaderFloorState::Present,
+        (Some(false), None) | (None, None) => ReaderFloorState::Absent,
+        (Some(false), Some(())) => ReaderFloorState::Ambiguous(
+            "reader floor witness contradicts plain generation".to_owned(),
+        ),
+        (None, Some(())) => ReaderFloorState::Ambiguous(
+            "reader floor witness exists without hub metadata".to_owned(),
+        ),
+    }
+}
+
+fn intent_exists(data_dir: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(data_dir.join(FLOOR_ROLLBACK_FILE)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("rollback marker cannot be inspected".to_owned()),
+    }
+}
+
+fn write_rollback_intent(data_dir: &Path) -> Result<(), String> {
+    if intent_exists(data_dir)? {
+        return Err("a previous rollback marker already exists".to_owned());
+    }
+    fsx::write_atomic_mode(
+        &data_dir.join(FLOOR_ROLLBACK_FILE),
+        FLOOR_ROLLBACK_BYTES,
+        0o600,
+    )
+    .map_err(|_| "rollback marker cannot be written".to_owned())
+}
+
+fn remove_rollback_intent(data_dir: &Path) -> Result<(), String> {
+    match fs::remove_file(data_dir.join(FLOOR_ROLLBACK_FILE)) {
+        Ok(()) => fs::File::open(data_dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| "rollback marker directory cannot be synced".to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("rollback marker cannot be removed".to_owned()),
+    }
+}
+
+fn check_pre_floor_target(layout: &Layout) -> Result<(), CtlError> {
+    let data_dir = configured_data_dir(layout).map_err(|detail| {
+        CtlError::Other(format!(
+            "worker_reader_floor_data_dir: {detail}; a pre-floor target (before 1.76.0) cannot be switched safely"
+        ))
+    })?;
+    let _lock = lock_data_dir(&data_dir)
+        .map_err(|detail| CtlError::Other(format!("worker_reader_floor_lock: {detail}")))?;
+    match inspect_reader_floor(&data_dir) {
+        ReaderFloorState::Absent => Ok(()),
+        ReaderFloorState::Present => Err(CtlError::Other(
+            "worker_reader_floor_requires_floor_aware_target: the worker data store already has a reader floor; install version 1.76.0 or newer".into(),
+        )),
+        ReaderFloorState::Ambiguous(detail) => Err(CtlError::Other(format!(
+            "worker_reader_floor_ambiguous: {detail}; refusing a pre-floor target"
+        ))),
+    }
+}
+
+/// Перед переключением на до-барьерный релиз оставляет намерение, не дающее
+/// работающему новому воркеру записать первый долговечный переход в гонке.
+fn prepare_pre_floor_switch(layout: &Layout) -> Result<Option<PathBuf>, CtlError> {
+    let data_dir = configured_data_dir(layout).map_err(|detail| {
+        CtlError::Other(format!(
+            "worker_reader_floor_data_dir: {detail}; a pre-floor target (before 1.76.0) cannot be switched safely"
+        ))
+    })?;
+    let lock = lock_data_dir(&data_dir)
+        .map_err(|detail| CtlError::Other(format!("worker_reader_floor_lock: {detail}")))?;
+    match inspect_reader_floor(&data_dir) {
+        ReaderFloorState::Absent => {}
+        ReaderFloorState::Present => {
+            return Err(CtlError::Other(
+                "worker_reader_floor_requires_floor_aware_target: the worker data store already has a reader floor; install version 1.76.0 or newer".into(),
+            ));
+        }
+        ReaderFloorState::Ambiguous(detail) => {
+            return Err(CtlError::Other(format!(
+                "worker_reader_floor_ambiguous: {detail}; refusing a pre-floor target"
+            )));
+        }
+    }
+    if lock.is_none() {
+        return Ok(None);
+    }
+    write_rollback_intent(&data_dir)
+        .map_err(|detail| CtlError::Other(format!("worker_reader_floor_marker: {detail}")))?;
+    Ok(Some(data_dir))
+}
+
+fn rollback_refusal(target: &Version, previous: &Path, reason: &str, detail: String) -> OpResult {
+    OpResult::NeedsOwner {
+        steps: vec![
+            format!("update to {target} failed: {reason}"),
+            format!(
+                "automatic rollback to {} was refused: {detail}",
+                previous.display()
+            ),
+            format!(
+                "{target} remains current; recover forward: fix the new worker and install a compatible floor-aware release (1.76.0 or newer) instead of starting {}",
+                previous.display()
+            ),
+            "do not remove the worker data marker or its witness and do not restore an older database or data directory".into(),
+        ],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rollback_failed_update(
+    layout: &Layout,
+    runner: &dyn Runner,
+    host: &WorkerHost,
+    target: &Version,
+    previous: &Path,
+    reason: &str,
+    alive: &[String],
+    intent_owned: bool,
+) -> OpResult {
+    let data_dir = match configured_data_dir(layout) {
+        Ok(path) => path,
+        Err(detail) => {
+            return rollback_refusal(
+                target,
+                previous,
+                reason,
+                format!("worker data_dir is unavailable: {detail}"),
+            );
+        }
+    };
+    let lock = match lock_data_dir(&data_dir) {
+        Ok(lock) => lock,
+        Err(detail) => return rollback_refusal(target, previous, reason, detail),
+    };
+    match inspect_reader_floor(&data_dir) {
+        ReaderFloorState::Ambiguous(detail) => {
+            return rollback_refusal(target, previous, reason, detail);
+        }
+        ReaderFloorState::Present if !floor_aware_path(previous) => {
+            return rollback_refusal(
+                target,
+                previous,
+                reason,
+                "the worker data store has a reader floor that the previous release cannot read"
+                    .into(),
+            );
+        }
+        ReaderFloorState::Present | ReaderFloorState::Absent => {}
+    }
+    let marker_present = lock.is_some();
+    if marker_present {
+        if intent_owned {
+            match intent_exists(&data_dir) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Err(detail) = write_rollback_intent(&data_dir) {
+                        return rollback_refusal(target, previous, reason, detail);
+                    }
+                }
+                Err(detail) => {
+                    return rollback_refusal(target, previous, reason, detail);
+                }
+            }
+        } else if let Err(detail) = write_rollback_intent(&data_dir) {
+            return rollback_refusal(target, previous, reason, detail);
+        }
+    }
+    // Намерение уже сохранено на диске; блокировку отпускаем до переключения и
+    // перезапуска, чтобы шумный воркер не ждал её дольше короткой проверки.
+    drop(lock);
+    if let Err(error) = fsx::replace_symlink(previous, &layout.worker_current()) {
+        return rollback_refusal(
+            target,
+            previous,
+            reason,
+            format!(
+                "could not point current back to {}: {error}",
+                previous.display()
+            ),
+        );
+    }
+    if let Err(error) = restart(runner).await {
+        return rollback_refusal(
+            target,
+            previous,
+            reason,
+            format!("could not restart onto {}: {error}", previous.display()),
+        );
+    }
+    match wait_reattached(runner, layout, host, None, alive).await {
+        Ok(()) => {
+            if marker_present && let Err(detail) = remove_rollback_intent(&data_dir) {
+                return OpResult::NeedsOwner {
+                    steps: vec![
+                        format!("update to {target} failed: {reason}"),
+                        format!(
+                            "returned to {} and it reattached, but the rollback marker could not be removed: {detail}",
+                            previous.display()
+                        ),
+                        "confirm the old worker is healthy, then remove the rollback marker in the worker data directory; new floor-aware operations stay blocked while it exists".into(),
+                    ],
+                };
+            }
+            OpResult::RolledBack {
+                reason: reason.to_owned(),
+            }
+        }
+        Err(again) => {
+            let mut steps = vec![
+                format!("update to {target} failed: {reason}"),
+                format!(
+                    "after returning to {}: {again}",
+                    PathBuf::from(previous).display()
+                ),
+                "check `journalctl --user -u canterlot-worker` and `canterlot-worker status --json --config ~/.config/canterlot/worker.toml`".into(),
+            ];
+            if marker_present {
+                steps.push(
+                    "the rollback marker remains in the worker data directory until the previous worker is observed healthy; do not delete it or start a floor-aware worker while the old release is unverified"
+                        .into(),
+                );
+            }
+            OpResult::NeedsOwner { steps }
+        }
+    }
+}
 async fn launch_in_unit(
     args: &UpdateArgs,
     layout: &Layout,
@@ -395,6 +768,10 @@ async fn transaction(
     };
     let in_use = releases_in_use(layout, &before)?;
     let alive: Vec<String> = before.executions.iter().map(|e| e.id.clone()).collect();
+    let pre_floor_target = !floor_aware(target.as_str());
+    if pre_floor_target {
+        check_pre_floor_target(layout)?;
+    }
 
     ops::advance(ops_dir, rec, "stage")?;
     let assets = release::asset_names(target);
@@ -405,44 +782,118 @@ async fn transaction(
     }
     installed?;
 
-    ops::advance(ops_dir, rec, "switch")?;
     let previous_rel = std::fs::read_link(&current_link).ok();
-    if let Some(prev) = &previous_rel {
-        fsx::replace_symlink(prev, &layout.worker_previous())?;
+    let pre_floor_intent = if pre_floor_target {
+        prepare_pre_floor_switch(layout)?
+    } else {
+        None
+    };
+    let switched = (|| -> Result<(), CtlError> {
+        ops::advance(ops_dir, rec, "switch")?;
+        if let Some(prev) = &previous_rel {
+            fsx::replace_symlink(prev, &layout.worker_previous())?;
+        }
+        fsx::replace_symlink(&Path::new("releases").join(target.as_str()), &current_link)?;
+        Ok(())
+    })();
+    if let Err(error) = switched {
+        if let Some(data_dir) = pre_floor_intent.as_deref() {
+            let _ = remove_rollback_intent(data_dir);
+        }
+        return Err(error);
     }
-    fsx::replace_symlink(&Path::new("releases").join(target.as_str()), &current_link)?;
-    restart(runner).await?;
+    if let Err(error) = restart(runner).await {
+        let mut steps = vec![
+            format!("update to {target} switched current, but restart failed: {error}"),
+            format!(
+                "current points to {target}; check the worker and recover forward instead of starting an incompatible release"
+            ),
+        ];
+        if pre_floor_intent.is_some() {
+            steps.push(
+                "the rollback marker remains in the worker data directory and blocks a floor-aware worker from writing until the switch is resolved"
+                    .into(),
+            );
+        }
+        return Ok(OpResult::NeedsOwner { steps });
+    }
 
-    ops::advance(ops_dir, rec, "verify")?;
+    if let Err(error) = ops::advance(ops_dir, rec, "verify") {
+        return Ok(OpResult::NeedsOwner {
+            steps: vec![
+                format!(
+                    "update to {target} switched current and restarted, but the operation record could not be advanced: {error}"
+                ),
+                format!("current points to {target}; check the worker and recover forward"),
+            ],
+        });
+    }
     let failure = wait_reattached(runner, layout, host, Some(target.as_str()), &alive)
         .await
         .err();
     let Some(reason) = failure else {
+        if let Some(data_dir) = pre_floor_intent.as_deref()
+            && let Err(detail) = remove_rollback_intent(data_dir)
+        {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "updated to {target} and verified the worker, but the rollback marker could not be removed: {detail}"
+                    ),
+                    format!(
+                        "current points to {target}; confirm the worker is healthy, then remove the rollback marker in the worker data directory so future floor-aware operations can proceed"
+                    ),
+                ],
+            });
+        }
         let mut keep = in_use;
         keep.insert(target.to_string());
         keep.extend(previous_name);
-        retain(layout, &keep)?;
+        if let Err(error) = retain(layout, &keep) {
+            return Ok(OpResult::NeedsOwner {
+                steps: vec![
+                    format!(
+                        "updated to {target} and verified the worker, but release cleanup failed: {error}"
+                    ),
+                    format!(
+                        "current points to {target}; check the worker and clean old releases separately"
+                    ),
+                ],
+            });
+        }
         return Ok(OpResult::Done);
     };
 
-    ops::advance(ops_dir, rec, "rollback")?;
+    if let Err(error) = ops::advance(ops_dir, rec, "rollback") {
+        return Ok(OpResult::NeedsOwner {
+            steps: vec![
+                format!("update to {target} failed: {reason}"),
+                format!("could not record the rollback phase: {error}"),
+                format!(
+                    "{target} remains current; recover forward instead of starting an incompatible previous release"
+                ),
+            ],
+        });
+    }
     let Some(prev) = previous_rel else {
+        if let Some(data_dir) = pre_floor_intent.as_deref() {
+            let _ = remove_rollback_intent(data_dir);
+        }
         return Ok(OpResult::NeedsOwner {
             steps: vec![format!(
                 "the new worker did not come up ({reason}) and there is no previous release to return to"
             )],
         });
     };
-    fsx::replace_symlink(&prev, &current_link)?;
-    restart(runner).await?;
-    match wait_reattached(runner, layout, host, None, &alive).await {
-        Ok(()) => Ok(OpResult::RolledBack { reason }),
-        Err(again) => Ok(OpResult::NeedsOwner {
-            steps: vec![
-                format!("update to {target} failed: {reason}"),
-                format!("after returning to {}: {again}", PathBuf::from(&prev).display()),
-                "check `journalctl --user -u canterlot-worker` and `canterlot-worker status --json --config ~/.config/canterlot/worker.toml`".into(),
-            ],
-        }),
-    }
+    Ok(rollback_failed_update(
+        layout,
+        runner,
+        host,
+        target,
+        &prev,
+        &reason,
+        &alive,
+        pre_floor_intent.is_some(),
+    )
+    .await)
 }

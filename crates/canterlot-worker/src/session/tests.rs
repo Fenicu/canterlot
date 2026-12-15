@@ -1103,3 +1103,24 @@ fn instruction_queue_does_not_displace_a_waiting_request() {
     assert!(!super::push_bounded(&mut queue, 3, 2));
     assert_eq!(queue.into_iter().collect::<Vec<_>>(), vec![1, 2]);
 }
+
+#[test]
+fn versioned_reader_floor_preserves_generation_mismatch_and_rewrites() {
+    let root = tempfile::tempdir().unwrap();
+    let first = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let mut store = WorkerStore::open(root.path()).unwrap();
+    store.set_restore_generation(first).unwrap();
+    store.ensure_bound_reader_floor().unwrap();
+    let before = std::fs::read(root.path().join("hub.toml")).unwrap();
+    assert!(matches!(
+        initialize_generation(&mut store, other),
+        Err(WorkerError::GenerationMismatch)
+    ));
+    assert_eq!(std::fs::read(root.path().join("hub.toml")).unwrap(), before);
+    drop(store);
+    let mut store = WorkerStore::open(root.path()).unwrap();
+    initialize_generation(&mut store, first).unwrap();
+    assert_eq!(std::fs::read(root.path().join("hub.toml")).unwrap(), before);
+    assert_eq!(store.restore_generation().unwrap(), Some(first));
+}

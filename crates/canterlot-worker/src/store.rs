@@ -58,6 +58,8 @@ pub enum StoreError {
     EncodeMetadata(#[from] toml::ser::Error),
     #[error("local metadata is not UTF-8: {0}")]
     MetadataUtf8(#[from] std::str::Utf8Error),
+    #[error("reader floor state is unsafe: {0}")]
+    ReaderFloor(&'static str),
 }
 
 impl StoreError {
@@ -110,9 +112,48 @@ pub enum ReceiptClass {
     Rejected,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// Версия барьера чтения в локальном `hub.toml` и втором свидетельстве.
+const READER_FLOOR_VERSION: u32 = 2;
+/// Основной барьер от старого читателя; второе свидетельство только доказывает,
+/// что при пропавшем или повреждённом `hub.toml` это не чистый первый запуск.
+const READER_FLOOR_WITNESS: &str = ".bound-reader-floor.toml";
+/// Намерение установщика вернуть совместимый релиз; переход обязан его переждать.
+const READER_ROLLBACK_INTENT: &str = ".bound-reader-rollback.toml";
+
+#[derive(Default)]
 struct HubState {
     restore_generation: Option<Uuid>,
+    reader_floor: bool,
+}
+
+#[derive(Deserialize)]
+struct HubFile {
+    restore_generation: Option<RestoreGeneration>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RestoreGeneration {
+    Plain(Uuid),
+    Versioned(VersionedRestoreGeneration),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VersionedRestoreGeneration {
+    version: u32,
+    uuid: Uuid,
+}
+
+#[derive(Serialize)]
+struct PlainHubState {
+    restore_generation: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReaderFloorWitness {
+    version: u32,
 }
 
 pub struct WorkerStore {
@@ -240,11 +281,7 @@ impl WorkerStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => HashSet::new(),
             Err(error) => return Err(error.into()),
         };
-        let hub = match fs::read_to_string(data_dir.join("hub.toml")) {
-            Ok(text) => toml::from_str(&text)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => HubState::default(),
-            Err(error) => return Err(error.into()),
-        };
+        let hub = load_hub_state(data_dir)?;
         let mut store = Self {
             #[cfg(feature = "fault-injection")]
             probe,
@@ -1237,29 +1274,179 @@ impl WorkerStore {
     }
 
     fn write_restore_generation(&mut self, g: Uuid) -> Result<(), StoreError> {
-        let hub = HubState {
+        if self.hub.reader_floor {
+            self.write_versioned_hub(g)?;
+            if !self.data_dir.join(READER_FLOOR_WITNESS).try_exists()? {
+                self.write_reader_floor_witness()?;
+            }
+            self.hub = HubState {
+                restore_generation: Some(g),
+                reader_floor: true,
+            };
+            return Ok(());
+        }
+        let hub = PlainHubState {
             restore_generation: Some(g),
         };
         let bytes = toml::to_string(&hub)?;
-        let temporary = self.data_dir.join(format!(".hub-{}.tmp", Uuid::now_v7()));
+        self.write_atomic_metadata("hub", &self.data_dir.join("hub.toml"), bytes.as_bytes())?;
+        self.hub = HubState {
+            restore_generation: Some(g),
+            reader_floor: false,
+        };
+        Ok(())
+    }
+
+    /// Единая точка первого долговечного перехода: вызывается перед новым
+    /// необратимым действием, но не при обычном запуске и не для старых команд.
+    pub fn ensure_bound_reader_floor(&mut self) -> Result<(), StoreError> {
+        self.ensure_open()?;
+        let result = self.ensure_bound_reader_floor_inner();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn ensure_bound_reader_floor_inner(&mut self) -> Result<(), StoreError> {
+        let dir = File::open(&self.data_dir)?;
+        rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(io::Error::from)?;
+        match fs::symlink_metadata(self.data_dir.join(READER_ROLLBACK_INTENT)) {
+            Ok(_) => return Err(StoreError::ReaderFloor("rollback in progress")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let disk = load_hub_state(&self.data_dir)?;
+        if disk.restore_generation != self.hub.restore_generation {
+            return Err(StoreError::ReaderFloor(
+                "restore generation changed on disk",
+            ));
+        }
+        if disk.reader_floor {
+            if !self.data_dir.join(READER_FLOOR_WITNESS).try_exists()? {
+                self.write_reader_floor_witness()?;
+            }
+            self.hub.reader_floor = true;
+            return Ok(());
+        }
+        if self.hub.reader_floor {
+            return Err(StoreError::ReaderFloor("reader floor metadata disappeared"));
+        }
+        let Some(generation) = self.hub.restore_generation else {
+            return Err(StoreError::ReaderFloor(
+                "restore generation is not established",
+            ));
+        };
+        // Основной барьер пишется первым: даже обрыв до свидетельства оставляет
+        // старый читатель без разбора нового `hub.toml`.
+        self.write_versioned_hub(generation)?;
+        self.write_reader_floor_witness()?;
+        self.hub.reader_floor = true;
+        Ok(())
+    }
+
+    fn write_versioned_hub(&self, generation: Uuid) -> Result<(), StoreError> {
+        let bytes = format!(
+            "restore_generation = {{ version = {READER_FLOOR_VERSION}, uuid = \"{generation}\" }}\n"
+        );
+        self.write_atomic_metadata("hub", &self.data_dir.join("hub.toml"), bytes.as_bytes())
+    }
+
+    fn write_reader_floor_witness(&self) -> Result<(), StoreError> {
+        let bytes = format!("version = {READER_FLOOR_VERSION}\n");
+        self.write_atomic_metadata(
+            "floor",
+            &self.data_dir.join(READER_FLOOR_WITNESS),
+            bytes.as_bytes(),
+        )
+    }
+
+    fn write_atomic_metadata(
+        &self,
+        prefix: &str,
+        target: &Path,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let temporary = self
+            .data_dir
+            .join(format!(".{prefix}-{}.tmp", Uuid::now_v7()));
         let result = (|| -> io::Result<()> {
-            use std::os::unix::fs::OpenOptionsExt;
             let mut file = OpenOptions::new()
                 .mode(0o600)
                 .write(true)
                 .create_new(true)
                 .open(&temporary)?;
-            file.write_all(bytes.as_bytes())?;
+            file.write_all(bytes)?;
             file.sync_all()?;
-            fs::rename(&temporary, self.data_dir.join("hub.toml"))?;
-            File::open(&self.data_dir)?.sync_all()
+            fs::rename(&temporary, target)?;
+            sync_data_dir(&self.data_dir)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
         }
-        result?;
-        self.hub = hub;
-        Ok(())
+        result.map_err(StoreError::from)
+    }
+}
+
+fn load_hub_state(data_dir: &Path) -> Result<HubState, StoreError> {
+    let hub_text = match fs::read_to_string(data_dir.join("hub.toml")) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let witness_text = match fs::read_to_string(data_dir.join(READER_FLOOR_WITNESS)) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let hub = match hub_text.as_deref() {
+        Some(text) => Some(parse_hub_file(text)?),
+        None => None,
+    };
+    let witness = match witness_text.as_deref() {
+        Some(text) => {
+            let witness: ReaderFloorWitness = toml::from_str(text)?;
+            if witness.version != READER_FLOOR_VERSION {
+                return Err(StoreError::ReaderFloor("unsupported reader floor witness"));
+            }
+            Some(())
+        }
+        None => None,
+    };
+    match (hub, witness) {
+        (None, None) => Ok(HubState::default()),
+        (Some((generation, true)), _) => Ok(HubState {
+            restore_generation: generation,
+            reader_floor: true,
+        }),
+        (Some((generation, false)), None) => Ok(HubState {
+            restore_generation: generation,
+            reader_floor: false,
+        }),
+        (Some((_, false)), Some(())) => Err(StoreError::ReaderFloor(
+            "reader floor witness contradicts plain generation",
+        )),
+        (None, Some(())) => Err(StoreError::ReaderFloor(
+            "reader floor witness exists without hub metadata",
+        )),
+    }
+}
+
+fn parse_hub_file(text: &str) -> Result<(Option<Uuid>, bool), StoreError> {
+    let file: HubFile = toml::from_str(text)?;
+    match file.restore_generation {
+        None => Ok((None, false)),
+        Some(RestoreGeneration::Plain(generation)) => Ok((Some(generation), false)),
+        Some(RestoreGeneration::Versioned(generation)) => {
+            if generation.version != READER_FLOOR_VERSION {
+                return Err(StoreError::ReaderFloor(
+                    "unsupported restore generation version",
+                ));
+            }
+            Ok((Some(generation.uuid), true))
+        }
     }
 }
 

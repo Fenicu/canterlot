@@ -1517,3 +1517,306 @@ fn pilot_worker_sections_parse_strictly() {
         assert!(load(&path).is_err());
     }
 }
+
+const READER_FLOOR_WITNESS: &str = ".bound-reader-floor.toml";
+const READER_ROLLBACK_INTENT: &str = ".bound-reader-rollback.toml";
+
+#[derive(serde::Deserialize)]
+struct OldHubState {
+    restore_generation: Option<Uuid>,
+}
+
+fn versioned_hub_text(generation: Uuid) -> String {
+    format!("restore_generation = {{ version = 2, uuid = \"{generation}\" }}\n")
+}
+
+#[test]
+fn reader_floor_transition_matches_versioned_shape_and_survives_old_reader_reopen() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store.set_restore_generation(generation).unwrap();
+    let plain = fs::read_to_string(dir.path().join("hub.toml")).unwrap();
+    let old: OldHubState = toml::from_str(&plain).unwrap();
+    assert_eq!(old.restore_generation, Some(generation));
+
+    store.ensure_bound_reader_floor().unwrap();
+    assert_eq!(store.restore_generation().unwrap(), Some(generation));
+    let hub_path = dir.path().join("hub.toml");
+    let bytes = fs::read(&hub_path).unwrap();
+    assert_eq!(
+        String::from_utf8(bytes.clone()).unwrap(),
+        versioned_hub_text(generation)
+    );
+    assert!(
+        toml::from_str::<OldHubState>(std::str::from_utf8(&bytes).unwrap()).is_err(),
+        "old minimal HubState must reject the versioned table"
+    );
+    let witness_path = dir.path().join(READER_FLOOR_WITNESS);
+    assert_eq!(fs::read(&witness_path).unwrap(), b"version = 2\n");
+    assert_eq!(
+        fs::metadata(&hub_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&witness_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let hub_inode = fs::metadata(&hub_path).unwrap().ino();
+
+    drop(store);
+    let mut reopened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    assert_eq!(fs::read(&hub_path).unwrap(), bytes);
+    reopened.ensure_bound_reader_floor().unwrap();
+    assert_eq!(fs::metadata(&hub_path).unwrap().ino(), hub_inode);
+    assert_eq!(fs::read(&hub_path).unwrap(), bytes);
+    assert_eq!(fs::read(&witness_path).unwrap(), b"version = 2\n");
+
+    let next = Uuid::now_v7();
+    reopened.set_restore_generation(next).unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(next));
+    let rewritten = fs::read_to_string(&hub_path).unwrap();
+    assert_eq!(rewritten, versioned_hub_text(next));
+    assert!(toml::from_str::<OldHubState>(&rewritten).is_err());
+    drop(reopened);
+    let opened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(opened.restore_generation().unwrap(), Some(next));
+}
+
+#[test]
+fn ordinary_store_and_commands_do_not_create_or_rewrite_reader_floor() {
+    let dir = private_dir();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert!(!dir.path().join("hub.toml").exists());
+    assert!(!dir.path().join(READER_FLOOR_WITNESS).exists());
+    let generation = Uuid::now_v7();
+    store.set_restore_generation(generation).unwrap();
+    let cmd = delivery();
+    store.accept_command(&cmd).unwrap();
+    let before = fs::read(dir.path().join("hub.toml")).unwrap();
+    let old: OldHubState = toml::from_str(std::str::from_utf8(&before).unwrap()).unwrap();
+    assert_eq!(old.restore_generation, Some(generation));
+    drop(store);
+
+    let mut reopened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    assert_eq!(reopened.accept_command(&cmd).unwrap(), Accept::Duplicate);
+    assert_eq!(fs::read(dir.path().join("hub.toml")).unwrap(), before);
+    assert!(!dir.path().join(READER_FLOOR_WITNESS).exists());
+    assert!(!dir.path().join(READER_ROLLBACK_INTENT).exists());
+}
+
+#[test]
+fn reader_floor_reads_valid_plain_and_versioned_shapes_without_witness() {
+    let generation = Uuid::now_v7();
+    for (hub, should_floor) in [
+        (format!("restore_generation = \"{generation}\"\n"), false),
+        (versioned_hub_text(generation), true),
+        (
+            format!("[restore_generation]\nversion = 2\nuuid = \"{generation}\"\n"),
+            true,
+        ),
+    ] {
+        let dir = private_dir();
+        fs::write(dir.path().join("hub.toml"), &hub).unwrap();
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        assert_eq!(store.restore_generation().unwrap(), Some(generation));
+        if should_floor {
+            store.ensure_bound_reader_floor().unwrap();
+            assert_eq!(
+                fs::read(dir.path().join("hub.toml")).unwrap(),
+                hub.as_bytes()
+            );
+            assert_eq!(
+                fs::read(dir.path().join(READER_FLOOR_WITNESS)).unwrap(),
+                b"version = 2\n"
+            );
+        } else {
+            assert!(!dir.path().join(READER_FLOOR_WITNESS).exists());
+        }
+    }
+}
+
+#[test]
+fn invalid_or_contradictory_reader_floor_metadata_fails_before_reconcile() {
+    let generation = Uuid::now_v7();
+    let plain = format!("restore_generation = \"{generation}\"\n");
+    let versioned = versioned_hub_text(generation);
+    let cases: Vec<(&str, Option<String>, Option<String>)> = vec![
+        (
+            "unknown version",
+            Some(format!(
+                "restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n"
+            )),
+            None,
+        ),
+        (
+            "missing uuid",
+            Some("restore_generation = { version = 2 }\n".into()),
+            None,
+        ),
+        (
+            "missing version",
+            Some(format!(
+                "restore_generation = {{ uuid = \"{generation}\" }}\n"
+            )),
+            None,
+        ),
+        (
+            "unknown field",
+            Some(format!(
+                "restore_generation = {{ version = 2, uuid = \"{generation}\", extra = 1 }}\n"
+            )),
+            None,
+        ),
+        (
+            "invalid uuid",
+            Some("restore_generation = { version = 2, uuid = 'invalid' }\n".into()),
+            None,
+        ),
+        (
+            "malformed toml",
+            Some("restore_generation = {\n".into()),
+            None,
+        ),
+        (
+            "unsupported type",
+            Some("restore_generation = 2\n".into()),
+            None,
+        ),
+        (
+            "plain plus witness",
+            Some(plain.clone()),
+            Some("version = 2\n".into()),
+        ),
+        (
+            "missing hub plus witness",
+            None,
+            Some("version = 2\n".into()),
+        ),
+        (
+            "unknown witness version",
+            Some(versioned.clone()),
+            Some("version = 3\n".into()),
+        ),
+        (
+            "witness unknown field",
+            Some(versioned),
+            Some("version = 2\nextra = 1\n".into()),
+        ),
+    ];
+    for (name, hub, witness) in cases {
+        let dir = private_dir();
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        store.set_restore_generation(generation).unwrap();
+        drop(store);
+        let cmd = delivery();
+        let (mut inbox, _) =
+            Journal::open(&dir.path().join("inbox"), JournalOptions::default()).unwrap();
+        inbox.append(&cmd.encode_to_vec()).unwrap();
+        drop(inbox);
+        match hub {
+            Some(text) => fs::write(dir.path().join("hub.toml"), text).unwrap(),
+            None => fs::remove_file(dir.path().join("hub.toml")).unwrap(),
+        }
+        if let Some(text) = witness {
+            fs::write(dir.path().join(READER_FLOOR_WITNESS), text).unwrap();
+        } else if dir.path().join(READER_FLOOR_WITNESS).exists() {
+            fs::remove_file(dir.path().join(READER_FLOOR_WITNESS)).unwrap();
+        }
+        assert!(
+            WorkerStore::open(dir.path()).is_err(),
+            "{name}: invalid metadata was accepted"
+        );
+        assert!(
+            records(dir.path(), "cj").is_empty(),
+            "{name}: reconcile wrote CJ after metadata failure"
+        );
+        assert!(
+            records(dir.path(), "receipts").is_empty(),
+            "{name}: reconcile wrote receipts after metadata failure"
+        );
+        assert_eq!(records(dir.path(), "inbox").len(), 1, "{name}");
+    }
+}
+
+#[test]
+fn reader_floor_write_failure_poisons_and_retries_after_clean_reopen() {
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store.set_restore_generation(generation).unwrap();
+    let witness_path = dir.path().join(READER_FLOOR_WITNESS);
+    fs::create_dir(&witness_path).unwrap();
+    assert!(store.ensure_bound_reader_floor().is_err());
+    assert!(matches!(
+        store.restore_generation(),
+        Err(StoreError::NeedsReopen)
+    ));
+    assert!(matches!(
+        store.ensure_bound_reader_floor(),
+        Err(StoreError::NeedsReopen)
+    ));
+    let hub = fs::read_to_string(dir.path().join("hub.toml")).unwrap();
+    assert_eq!(hub, versioned_hub_text(generation));
+    assert!(toml::from_str::<OldHubState>(&hub).is_err());
+    drop(store);
+
+    fs::remove_dir(&witness_path).unwrap();
+    let mut reopened = WorkerStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    reopened.ensure_bound_reader_floor().unwrap();
+    assert_eq!(fs::read(&witness_path).unwrap(), b"version = 2\n");
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+}
+
+#[test]
+fn reader_floor_transition_contends_on_data_dir_and_honors_rollback_intent() {
+    use rustix::fs::{FlockOperation, flock};
+
+    let dir = private_dir();
+    let generation = Uuid::now_v7();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    store.set_restore_generation(generation).unwrap();
+    let plain = fs::read(dir.path().join("hub.toml")).unwrap();
+
+    let lock_file = fs::File::open(dir.path()).unwrap();
+    flock(&lock_file, FlockOperation::LockExclusive).unwrap();
+    let probe = fs::File::open(dir.path()).unwrap();
+    assert!(flock(&probe, FlockOperation::NonBlockingLockExclusive).is_err());
+    fs::write(dir.path().join(READER_ROLLBACK_INTENT), b"version = 1\n").unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let result = store.ensure_bound_reader_floor();
+        let _ = tx.send((store, result));
+    });
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    drop(lock_file);
+    let (mut store, result) = rx.recv().unwrap();
+    assert!(matches!(&result, Err(StoreError::ReaderFloor(_))));
+    assert!(matches!(store.cj_cursor(), Err(StoreError::NeedsReopen)));
+    assert_eq!(fs::read(dir.path().join("hub.toml")).unwrap(), plain);
+    assert!(!dir.path().join(READER_FLOOR_WITNESS).exists());
+    drop(store);
+    handle.join().unwrap();
+
+    fs::remove_file(dir.path().join(READER_ROLLBACK_INTENT)).unwrap();
+    let mut reopened = WorkerStore::open(dir.path()).unwrap();
+    reopened.ensure_bound_reader_floor().unwrap();
+    assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+    assert!(
+        toml::from_str::<OldHubState>(&fs::read_to_string(dir.path().join("hub.toml")).unwrap())
+            .is_err()
+    );
+}
