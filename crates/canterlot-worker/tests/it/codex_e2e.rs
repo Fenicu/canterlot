@@ -2564,6 +2564,7 @@ async fn run_delayed_first_scenario(include_echo: bool) {
             .exists(),
         "no rollout at thread/start means no marker yet"
     );
+    std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
     std::fs::write(&rollout, b"{}").unwrap();
     let t = Transmission {
         command_id: Uuid::now_v7(),
