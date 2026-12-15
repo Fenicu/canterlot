@@ -9159,6 +9159,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dynamic_success_keeps_open_native_permission_phase_in_journal() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestOpened {
+                request_id: "perm-1".into(),
+                kind: "permission".into(),
+                payload: serde_json::json!({
+                    "tool_name": "shell",
+                    "command": "ls",
+                    "cwd": "/tmp",
+                    "input": {}
+                }),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingPermission,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestOpened {
+                request_id: "dyn-1".into(),
+                kind: "question".into(),
+                payload: serde_json::json!({"questions": [{"id": "q0", "text": "?", "options": [{"label": "A"}], "multi_select": true, "allow_custom": false}]}),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingAnswer,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor.last_phase.as_ref().unwrap().phase,
+            "awaiting_answer"
+        );
+        assert_eq!(supervisor.sj.open_requests().len(), 2);
+        supervisor
+            .record(Body::DecisionTransmissionStarted(
+                DecisionTransmissionStarted {
+                    request_id: "dyn-1".into(),
+                    decision_id: "dec-1".into(),
+                    machine_time_ms: 0,
+                },
+            ))
+            .unwrap();
+        supervisor
+            .record(Body::DecisionApplied(DecisionApplied {
+                request_id: "dyn-1".into(),
+                decision_id: "dec-1".into(),
+                proof_kind: "codex_dynamic_tool_completed".into(),
+                proof_payload_json: b"{}".to_vec(),
+            }))
+            .unwrap();
+        let open_after = supervisor.sj.open_requests();
+        assert_eq!(open_after.len(), 1);
+        assert_eq!(open_after[0].request_id, "perm-1");
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingPermission,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor.last_phase.as_ref().unwrap().phase,
+            "awaiting_permission",
+            "an open native sibling must keep its real wait after dynamic success"
+        );
+        let bodies = shipped_bodies(&mut supervisor);
+        let phases: Vec<&str> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::PhaseChanged(fact) => Some(fact.phase.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                "awaiting_permission",
+                "awaiting_answer",
+                "awaiting_permission"
+            ]
+        );
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestClosed {
+                request_id: "perm-1".into(),
+                reason: "rpc_id_collision".into(),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::Generating,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(supervisor.last_phase.as_ref().unwrap().phase, "generating");
+        assert!(!supervisor.sj.has_open_requests());
+        let _ = first;
+    }
+
+    #[tokio::test]
     async fn retry_event_becomes_a_generating_phase_with_the_typed_payload() {
         let (_dir, mut supervisor, _state) = test_supervisor();
         queue_owner(&mut supervisor);
