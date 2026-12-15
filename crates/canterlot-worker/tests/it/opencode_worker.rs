@@ -792,6 +792,306 @@ async fn provider_quota_pauses_the_queue_with_the_reset_time() {
     stack.close().await;
 }
 
+/// Пустой баланс API: ход кончается оплатой провайдера, а не лимитом подписки,
+/// и до истории доходят и блок ошибки с маркером, и итог хода без тела ответа и повторов.
+#[tokio::test]
+async fn depleted_api_balance_fails_as_provider_billing_without_limit_or_retry() {
+    let pool = canterlot_hub::testkit::db().await;
+    let secret = "SYNTHETIC_BODY_SECRET_TASK340";
+    let mut script = Script::from_capture("start_stream", None)
+        .with_canterlot_mcp("connected")
+        .with_recorded_models();
+    for step in &mut script.steps {
+        let Step::Emit { events } = step else {
+            continue;
+        };
+        for event in events {
+            if event["type"] == "session.execution.succeeded" {
+                event["type"] = "session.execution.failed".into();
+                event["data"]["error"] = json!({
+                    "type": "provider.quota",
+                    "message": "Upstream request failed",
+                    "status": 429,
+                    "retryAfterMs": 1_800_000,
+                    "response": {"body": format!(
+                        "{{\"error\":{{\"code\":\"credit_balance_exhausted\",\"message\":\"{secret}\"}}}}"
+                    )},
+                });
+            }
+        }
+    }
+    let stack = Stack::start(pool.clone(), script).await;
+    sqlx::query("update conversations set crunch_enabled = true where id = $1")
+        .bind(stack.conversation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let crunch: bool = sqlx::query_scalar("select crunch_enabled from conversations where id = $1")
+        .bind(stack.conversation)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        crunch,
+        "test must run on a real crunch-enabled conversation"
+    );
+    let execution = stack.execution().await;
+    let input_id = stack.say("x").await;
+    let command_id: Uuid = sqlx::query_scalar("select command_id from inputs where id = $1")
+        .bind(input_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_ne!(
+        command_id, input_id,
+        "input id and command id are different"
+    );
+    stack.finished_runs(execution, 1).await;
+    until("execution failed with provider_billing", async || {
+        sqlx::query_scalar::<_, String>(
+            "select state || ':' || coalesce(outcome,'') from executions where id = $1",
+        )
+        .bind(execution)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == "failed:provider_billing"
+    })
+    .await;
+
+    let pauses = stack.pauses().await;
+    assert!(
+        pauses
+            .iter()
+            .all(|reason| !matches!(reason, PauseReason::LimitReached { .. })),
+        "false limit pause: {pauses:?}"
+    );
+    let quota_holds: i64 = sqlx::query_scalar(
+        "select count(*) from queue_state q, jsonb_array_elements(q.hold_reasons) h
+          where q.conversation_id = $1 and h->>'reason' in ('quota_exhausted','weekly_reserve')",
+    )
+    .bind(stack.conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(quota_holds, 0, "false quota hold");
+    let pending_wakes: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs where conversation_id = $1 and kind = 'wake' and state = 'pending'",
+    )
+    .bind(stack.conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_wakes, 0, "false quota wake scheduled");
+    let all_wakes: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs where conversation_id = $1 and kind = 'wake'",
+    )
+    .bind(stack.conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(all_wakes, 0, "unexpected wake job");
+    let resume_pending: bool =
+        sqlx::query_scalar("select resume_pending from conversations where id = $1")
+            .bind(stack.conversation)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!resume_pending, "false resume intent");
+    let crunch_held: i64 = sqlx::query_scalar(
+        "select count(*) from events where conversation_id = $1 and kind = 'crunch_held'",
+    )
+    .bind(stack.conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(crunch_held, 0, "false crunch hold event");
+    let (outcome, category, last_block_seq): (Option<String>, Option<String>, Option<i64>) =
+        sqlx::query_as(
+            "select outcome, error_category, last_block_seq from runs where input_command_id = $1",
+        )
+        .bind(command_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outcome.as_deref(), Some("failed"));
+    assert_eq!(category.as_deref(), Some("billing_error"));
+    let (block_seq, kind, content): (i64, String, String) = sqlx::query_as(
+        "select created_seq, kind, content from blocks where input_command_id = $1 and kind = 'error'",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kind, "error");
+    assert_eq!(
+        content,
+        "Ошибка OpenCode (provider.quota): credit_balance_exhausted: You have no credits remaining. Upstream request failed"
+    );
+    assert!(
+        !content.contains(secret),
+        "response body leaked into history: {content}"
+    );
+    assert_eq!(
+        last_block_seq,
+        Some(block_seq),
+        "the error block must reach history before run_finished"
+    );
+    let diagnostics: Vec<String> = sqlx::query_scalar(
+        "select payload::text from events where execution_id = $1 and kind = 'adapter_diagnostic'",
+    )
+    .bind(execution)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|payload| payload.contains("provider_billing")),
+        "terminal diagnostic missing: {diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().all(|payload| !payload.contains(secret)),
+        "response body leaked into diagnostics: {diagnostics:?}"
+    );
+    let limit_events: i64 = sqlx::query_scalar(
+        "select count(*) from events where conversation_id = $1 and kind = 'limit_reached'",
+    )
+    .bind(stack.conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(limit_events, 0, "false limit event");
+    let continuations: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs where conversation_id = $1 and payload->>'action' = 'continuation'",
+    )
+    .bind(stack.conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        continuations, 0,
+        "automatic continuation must not be scheduled"
+    );
+    let inputs: i64 = sqlx::query_scalar("select count(*) from inputs where conversation_id = $1")
+        .bind(stack.conversation)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(inputs, 1, "no automatic or resume input");
+    let runs: i64 = sqlx::query_scalar("select count(*) from runs where execution_id = $1")
+        .bind(execution)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 1, "no extra run sent");
+    let prompts = stack
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| {
+            request["method"] == "POST"
+                && request["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("/prompt"))
+        })
+        .count();
+    assert_eq!(prompts, 1, "no extra prompt sent");
+    stack.close().await;
+}
+
+/// Положительный контроль настоящего лимита на кранч-разговоре: он получает удержание,
+/// пробуждение и намерение продолжить, а не только паузу обычного разговора.
+#[tokio::test]
+async fn crunch_enabled_true_quota_holds_and_schedules_wake() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut script = Script::from_capture("start_stream", None)
+        .with_canterlot_mcp("connected")
+        .with_recorded_models();
+    for step in &mut script.steps {
+        let Step::Emit { events } = step else {
+            continue;
+        };
+        for event in events {
+            if event["type"] == "session.execution.succeeded" {
+                event["type"] = "session.execution.failed".into();
+                event["data"]["error"] = json!({
+                    "type": "provider.quota",
+                    "message": "Go usage limit reached",
+                    "status": 429,
+                    "retryAfterMs": 3_600_000,
+                });
+            }
+        }
+    }
+    let stack = Stack::start(pool.clone(), script).await;
+    sqlx::query("update conversations set crunch_enabled = true where id = $1")
+        .bind(stack.conversation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let execution = stack.execution().await;
+    stack.say("x").await;
+    stack.finished_runs(execution, 1).await;
+    until("crunch quota hold", async || {
+        sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from queue_state q, jsonb_array_elements(q.hold_reasons) h
+              where q.conversation_id = $1 and h->>'reason' = 'quota_exhausted'
+                and h->>'provider' = 'opencode')",
+        )
+        .bind(stack.conversation)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    until("crunch quota wake", async || {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from scheduled_jobs
+              where conversation_id = $1 and kind = 'wake' and state = 'pending'",
+        )
+        .bind(stack.conversation)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            > 0
+    })
+    .await;
+    let (crunch, resume_pending): (bool, bool) =
+        sqlx::query_as("select crunch_enabled, resume_pending from conversations where id = $1")
+            .bind(stack.conversation)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(crunch, "crunch must stay enabled");
+    assert!(resume_pending, "true quota schedules a resume intent");
+    let (reason, provider, window): (String, String, String) = sqlx::query_as(
+        "select h->>'reason', h->>'provider', h->>'window'
+           from queue_state q, jsonb_array_elements(q.hold_reasons) h
+          where q.conversation_id = $1 and h->>'reason' = 'quota_exhausted'",
+    )
+    .bind(stack.conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (reason.as_str(), provider.as_str(), window.as_str()),
+        ("quota_exhausted", "opencode", "five_hour")
+    );
+    let (state, payload): (String, serde_json::Value) = sqlx::query_as(
+        "select state, payload from scheduled_jobs
+          where conversation_id = $1 and kind = 'wake' and state = 'pending'",
+    )
+    .bind(stack.conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "pending");
+    assert_eq!(payload["provider"], "opencode");
+    assert_eq!(payload["window"], "five_hour");
+    stack.close().await;
+}
+
 /// Весь путь застрявшей сессии: факт воркера, пауза, команда хаба, снятие паузы.
 #[tokio::test]
 async fn stuck_session_pauses_the_queue_until_compaction_finishes() {

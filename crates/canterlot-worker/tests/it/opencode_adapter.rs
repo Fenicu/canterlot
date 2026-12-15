@@ -7748,6 +7748,104 @@ async fn go_access_refusal_stops_the_session_with_its_own_reason() {
     bench.close(CloseMode::Graceful).await;
 }
 
+// Пустой баланс API OpenCode отдаёт как `provider.quota`, но это не окно подписки:
+// ход останавливается причиной оплаты, без факта лимита и без повторной отправки ввода.
+#[tokio::test]
+async fn depleted_api_balance_stops_with_provider_billing_without_a_limit() {
+    let canonical = "credit_balance_exhausted: You have no credits remaining. Add credits at https://platform.openai.com/settings/organization/billing/ or choose another model.";
+    let mut bench = bench_with_turns(vec![
+        (
+            None,
+            TurnEnd::Failed(json!({
+                "type": "provider.quota",
+                "message": canonical,
+                "status": 429,
+                "retryAfterMs": 1_800_000,
+            })),
+        ),
+        (
+            None,
+            TurnEnd::Failed(json!({
+                "type": "provider.quota",
+                "message": "Upstream request failed",
+                "status": 429,
+                "response": {"body": "{\"error\":{\"code\":\"credit_balance_exhausted\",\"message\":\"synthetic body secret\"}}"},
+            })),
+        ),
+    ]);
+    bench.start_ok().await;
+    for structured in [false, true] {
+        let input = bench.input("x");
+        let before = bench.fake.requests().len();
+        bench.accepted(&input).await;
+        let events = bench.until_finished(input.command_id).await;
+        assert_eq!(limit_of(&events), None, "structured={structured}");
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, AdapterEvent::Limit(_) | AdapterEvent::Retry { .. })),
+            "no limit or retry event: {events:?}"
+        );
+        let errors = text_of(&events, "Error");
+        assert_eq!(errors.len(), 1, "structured={structured}: {errors:?}");
+        assert!(
+            errors[0].contains("credit_balance_exhausted: You have no credits remaining."),
+            "{errors:?}"
+        );
+        if structured {
+            assert_eq!(
+                errors[0],
+                "Ошибка OpenCode (provider.quota): credit_balance_exhausted: You have no credits remaining. Upstream request failed"
+            );
+        } else {
+            assert!(errors[0].contains("Add credits at"), "{errors:?}");
+        }
+        assert!(!errors[0].contains("synthetic body secret"), "{errors:?}");
+        let run_end = events
+            .iter()
+            .position(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+            .expect("run end");
+        let error_before = events.iter().position(|event| {
+            matches!(event, AdapterEvent::BlockFinal { text, .. }
+                if text.contains("credit_balance_exhausted"))
+        });
+        assert!(error_before.is_some_and(|at| at < run_end), "{events:?}");
+        let AdapterEvent::RunFinished {
+            end,
+            error_category,
+            ..
+        } = &events[run_end]
+        else {
+            panic!("not a run end");
+        };
+        assert_eq!(*end, canterlot_worker::adapter::RunEnd::Failed);
+        assert_eq!(error_category.as_deref(), Some("billing_error"));
+        let more = bench
+            .until(|event| matches!(event, AdapterEvent::Diagnostic { kind, .. } if *kind == "provider_billing"))
+            .await;
+        assert!(
+            more.iter()
+                .all(|event| !matches!(event, AdapterEvent::Limit(_) | AdapterEvent::Retry { .. }))
+        );
+        assert!(matches!(
+            more.last(),
+            Some(AdapterEvent::Diagnostic {
+                kind,
+                event_type,
+                required: true,
+                ..
+            }) if *kind == "provider_billing" && event_type.as_str() == "provider_billing"
+        ));
+        let sent = bench.since(before);
+        let prompts = sent
+            .iter()
+            .filter(|request| request["method"] == "POST" && path_of(request).ends_with("/prompt"))
+            .count();
+        assert_eq!(prompts, 1, "no extra prompt sent: {sent:?}");
+    }
+    bench.close(CloseMode::Graceful).await;
+}
+
 // Регион аккаунта OpenCode: сервер отдаёт 403 `RegionError`, а любой 401/403 приходит типом
 // `provider.auth`. Вход тут в порядке, и предлагать его заново нельзя.
 #[tokio::test]

@@ -90,6 +90,8 @@ pub struct RunFailure {
     pub retry_after_ms: Option<u64>,
     /// Провайдер отверг запрос как слишком длинный: свой повтор со сжатием сервер уже сделал.
     pub overflow: bool,
+    /// Провайдер прямо назвал пустой баланс API, а не исчерпание окна подписки.
+    pub credit_balance_exhausted: bool,
 }
 
 impl RunFailure {
@@ -102,8 +104,10 @@ impl RunFailure {
         };
         let kind = field("/type").unwrap_or("unknown").to_owned();
         let message = field("/message").unwrap_or_default().to_owned();
-        let overflow =
-            failure::is_overflow(&kind, &message, field("/response/body").unwrap_or_default());
+        let body = field("/response/body").unwrap_or_default();
+        let overflow = failure::is_overflow(&kind, &message, body);
+        let credit_balance_exhausted =
+            failure::is_credit_balance_exhausted_with_code(&kind, &message, body, field("/code"));
         Self {
             kind,
             message,
@@ -115,12 +119,18 @@ impl RunFailure {
                 .and_then(|error| error.get("retryAfterMs"))
                 .and_then(Value::as_u64),
             overflow,
+            credit_balance_exhausted,
         }
     }
 
     /// Категория для хаба: тип ошибки, иначе статус; текст не покидает воркер.
     pub fn category(&self) -> Option<&'static str> {
-        crate::adapter::retry::from_opencode_failure(&self.kind, self.status, &self.message)
+        crate::adapter::retry::from_opencode_failure_evidence(
+            &self.kind,
+            self.status,
+            &self.message,
+            self.credit_balance_exhausted,
+        )
     }
 }
 

@@ -3,6 +3,7 @@
 
 use super::events::RunFailure;
 use crate::adapter::{LimitFact, LimitWindow};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// 2.1.4 сводил отказы подписок к `provider.quota`; с 2.2.5 у Go, ChatGPT и бюджета рабочего
@@ -80,10 +81,62 @@ pub fn is_overflow(kind: &str, message: &str, body: &str) -> bool {
     OVERFLOW_TEXTS.iter().any(|pattern| text.contains(pattern))
 }
 
+const CREDIT_BALANCE_CODE: &str = "credit_balance_exhausted";
+pub(crate) const CREDIT_BALANCE_TEXT: &str =
+    "credit_balance_exhausted: You have no credits remaining.";
+
+/// Каноническое начало отказа: после точки должны стоять конец или пробельный символ,
+/// иначе это уже другой текст, а не тот же отказ с пояснением.
+pub(crate) fn has_canonical_credit_balance_prefix(message: &str) -> bool {
+    let Some(after) = message.trim_start().strip_prefix(CREDIT_BALANCE_TEXT) else {
+        return false;
+    };
+    after.chars().next().is_none_or(char::is_whitespace)
+}
+
+/// Исчерпан баланс API, а не окно подписки: OpenCode отдаёт это как `provider.quota`, но
+/// положительный признак — только каноническое начало сообщения или настоящий код ошибки
+/// провайдера в разобранном теле ответа. Голые 429, слова про квоту и цитаты не подходят.
+pub fn is_credit_balance_exhausted(kind: &str, message: &str, body: &str) -> bool {
+    is_credit_balance_exhausted_with_code(kind, message, body, None)
+}
+
+/// То же с прямым кодом ошибки в структурированном отказе, если CLI его отдал.
+pub fn is_credit_balance_exhausted_with_code(
+    kind: &str,
+    message: &str,
+    body: &str,
+    code: Option<&str>,
+) -> bool {
+    if kind != "provider.quota" {
+        return false;
+    }
+    if code == Some(CREDIT_BALANCE_CODE) {
+        return true;
+    }
+    if has_canonical_credit_balance_prefix(message) {
+        return true;
+    }
+    structured_credit_balance_code(body)
+}
+
+fn structured_credit_balance_code(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body.trim()) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if let Some(error) = object.get("error").and_then(Value::as_object) {
+        return error.get("code").and_then(Value::as_str) == Some(CREDIT_BALANCE_CODE);
+    }
+    object.get("code").and_then(Value::as_str) == Some(CREDIT_BALANCE_CODE)
+}
+
 /// Упор в лимит. Окна в отказе нет: дальше пяти часов сброс может быть только у длинного окна.
 /// Месячного окна у хаба нет.
 pub fn limit_fact(failure: &RunFailure, model: &str, now_ms: u64) -> Option<LimitFact> {
-    if !LIMIT_KINDS.contains(&failure.kind.as_str()) {
+    if failure.credit_balance_exhausted || !LIMIT_KINDS.contains(&failure.kind.as_str()) {
         return None;
     }
     let window = match failure.retry_after_ms {
@@ -176,6 +229,7 @@ impl StuckWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn failure(kind: &str, message: &str, wait: Option<u64>) -> RunFailure {
         RunFailure {
@@ -184,10 +238,12 @@ mod tests {
             status: None,
             retry_after_ms: wait,
             overflow: false,
+            credit_balance_exhausted: is_credit_balance_exhausted(kind, message, ""),
         }
     }
 
     const MODEL: &str = "opencode/deepseek-v4.1-flash-free";
+    const CREDIT_BALANCE: &str = "credit_balance_exhausted: You have no credits remaining. Add credits at https://platform.openai.com/settings/organization/billing/ or choose another model.";
 
     // Бесплатный лимит не относится к подписке: Go жива, и пауза на весь провайдер была бы ложной.
     #[test]
@@ -406,6 +462,130 @@ mod tests {
             "RegionError",
             None
         )));
+    }
+
+    #[test]
+    fn canonical_depleted_balance_is_non_retryable_billing_without_a_limit_fact() {
+        for status in [None, Some(429)] {
+            let mut observed = failure("provider.quota", CREDIT_BALANCE, Some(1_800_000));
+            observed.status = status;
+            assert!(observed.credit_balance_exhausted, "{status:?}");
+            assert_eq!(observed.category(), Some("billing_error"), "{status:?}");
+            assert_eq!(limit_fact(&observed, MODEL, 5), None, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn canonical_prefix_needs_end_or_whitespace_after_the_period() {
+        for message in [
+            CREDIT_BALANCE_TEXT,
+            "credit_balance_exhausted: You have no credits remaining. More advice",
+            "\n  credit_balance_exhausted: You have no credits remaining.\nMore advice",
+        ] {
+            assert!(has_canonical_credit_balance_prefix(message), "{message:?}");
+        }
+        for message in [
+            "credit_balance_exhausted: You have no credits remaining.evil",
+            "credit_balance_exhausted: You have no credits remaining",
+            "advice: credit_balance_exhausted: You have no credits remaining.",
+        ] {
+            assert!(!has_canonical_credit_balance_prefix(message), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn structured_provider_code_is_enough_but_only_as_a_real_code() {
+        let error = |message: &str, body: &str| {
+            RunFailure::from_error(Some(&json!({
+                "type": "provider.quota",
+                "message": message,
+                "status": 429,
+                "retryAfterMs": 1_800_000,
+                "response": {"body": body},
+            })))
+        };
+        let structured = error(
+            "Upstream request failed",
+            r#"{"error":{"message":"synthetic","code":"credit_balance_exhausted"}}"#,
+        );
+        assert!(structured.credit_balance_exhausted);
+        assert_eq!(structured.category(), Some("billing_error"));
+        assert_eq!(limit_fact(&structured, MODEL, 5), None);
+        let top_level = error(
+            "Upstream request failed",
+            r#"{"code":"credit_balance_exhausted"}"#,
+        );
+        assert!(top_level.credit_balance_exhausted);
+        assert_eq!(top_level.category(), Some("billing_error"));
+        let direct = RunFailure::from_error(Some(&json!({
+            "type": "provider.quota",
+            "message": "Upstream request failed",
+            "status": 429,
+            "code": "credit_balance_exhausted",
+        })));
+        assert!(direct.credit_balance_exhausted);
+        assert_eq!(direct.category(), Some("billing_error"));
+        assert_eq!(limit_fact(&direct, MODEL, 5), None);
+
+        for body in [
+            r#""credit_balance_exhausted""#,
+            r#"{"error":"credit_balance_exhausted"}"#,
+            r#"{"error":{"message":"quoted \"code\": \"credit_balance_exhausted\""}}"#,
+            r#"{"error":{"metadata":{"code":"credit_balance_exhausted"}}}"#,
+            r#"{"error":{"code":"credit_balance_exhausted_example"}}"#,
+            r#"{"message":"credit_balance_exhausted"}"#,
+        ] {
+            let negative = error("Upstream request failed", body);
+            assert!(!negative.credit_balance_exhausted, "{body}");
+            assert_eq!(negative.category(), Some("rate_limit"), "{body}");
+            assert!(limit_fact(&negative, MODEL, 5).is_some(), "{body}");
+        }
+    }
+
+    #[test]
+    fn bares_words_quotes_other_kinds_and_real_limits_keep_their_meaning() {
+        for (kind, message, status) in [
+            ("provider.quota", "429", Some(429)),
+            ("provider.quota", "quota", Some(429)),
+            ("provider.quota", "credit", Some(429)),
+            (
+                "provider.quota",
+                "You have no credits remaining.",
+                Some(429),
+            ),
+            (
+                "provider.quota",
+                "Advice: \"credit_balance_exhausted: You have no credits remaining.\"",
+                None,
+            ),
+            (
+                "provider.quota",
+                "credit_balance_exhausted: You have no credits remaining",
+                Some(429),
+            ),
+            (
+                "provider.quota",
+                "credit_balance_exhausted: You have no credits remaining.evil",
+                Some(429),
+            ),
+            ("provider.rate-limit", CREDIT_BALANCE, Some(429)),
+            ("provider.quota", "Go usage limit reached", Some(429)),
+            ("provider.quota", "insufficient quota", Some(402)),
+        ] {
+            let mut item = failure(kind, message, Some(1_800_000));
+            item.status = status;
+            assert!(!item.credit_balance_exhausted, "{kind}: {message}");
+            assert_eq!(item.category(), Some("rate_limit"), "{kind}: {message}");
+            if kind == "provider.quota" {
+                assert!(limit_fact(&item, MODEL, 5).is_some(), "{kind}: {message}");
+            }
+        }
+        let quoted_body = RunFailure::from_error(Some(&json!({
+            "type": "provider.quota",
+            "message": "Upstream request failed",
+            "response": {"body": r#"{"error":{"message":"\"credit_balance_exhausted\""}}"#},
+        })));
+        assert!(!quoted_body.credit_balance_exhausted);
     }
 
     #[test]

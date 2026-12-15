@@ -30,12 +30,18 @@ pub(crate) fn category_or_status(raw: Option<&str>, status: Option<u16>) -> Opti
     status.and_then(category_for_status)
 }
 
-/// Категория финального отказа OpenCode: тип ошибки `provider.*`, иначе статус.
-pub(crate) fn from_opencode_failure(
+/// Категория финального отказа OpenCode: тип ошибки, иначе статус; признак пустого
+/// баланса уже разобран из сообщения или тела ответа провайдера.
+pub(crate) fn from_opencode_failure_evidence(
     kind: &str,
     status: Option<u16>,
     message: &str,
+    credit_balance_exhausted: bool,
 ) -> Option<&'static str> {
+    // Пустой баланс API — не лимит подписки: хаб не ставит паузу и не повторяет ход сам.
+    if credit_balance_exhausted {
+        return Some("billing_error");
+    }
     // Известные типы упора в лимит важнее HTTP-статуса: именованная квота с 5xx
     // не должна стать `server_error`, после которого хаб продолжил бы сам.
     if crate::adapter::opencode::failure::LIMIT_KINDS.contains(&kind) {
@@ -95,19 +101,34 @@ pub(crate) fn from_claude(frame: &Value) -> RetryInfo {
 /// `session.retry.scheduled` OpenCode: `at` — время следующей попытки в мс эпохи.
 pub(crate) fn from_opencode(data: &Value, now_ms: u64) -> RetryInfo {
     let status = count(&data["error"]["status"]);
-    let category = match data["error"]["type"].as_str() {
-        Some("provider.rate-limit") => "rate_limit",
-        Some("provider.auth") => "authentication_failed",
-        Some("provider.invalid-request") => "invalid_request",
-        Some("provider.internal") => "server_error",
-        _ => match status {
-            529 => "overloaded",
-            429 => "rate_limit",
-            401 | 403 => "authentication_failed",
-            402 => "billing_error",
-            500..=599 => "server_error",
-            _ => "unknown",
-        },
+    let error = &data["error"];
+    let credit_balance_exhausted =
+        crate::adapter::opencode::failure::is_credit_balance_exhausted_with_code(
+            error["type"].as_str().unwrap_or_default(),
+            error["message"].as_str().unwrap_or_default(),
+            error
+                .pointer("/response/body")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            error["code"].as_str(),
+        );
+    let category = if credit_balance_exhausted {
+        "billing_error"
+    } else {
+        match error["type"].as_str() {
+            Some("provider.rate-limit") => "rate_limit",
+            Some("provider.auth") => "authentication_failed",
+            Some("provider.invalid-request") => "invalid_request",
+            Some("provider.internal") => "server_error",
+            _ => match status {
+                529 => "overloaded",
+                429 => "rate_limit",
+                401 | 403 => "authentication_failed",
+                402 => "billing_error",
+                500..=599 => "server_error",
+                _ => "unknown",
+            },
+        }
     };
     RetryInfo {
         attempt: data["attempt"]
@@ -136,6 +157,16 @@ pub(crate) fn summary(info: &RetryInfo) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn from_opencode_failure(
+        kind: &str,
+        status: Option<u16>,
+        message: &str,
+    ) -> Option<&'static str> {
+        let credit_balance_exhausted =
+            crate::adapter::opencode::failure::is_credit_balance_exhausted(kind, message, "");
+        from_opencode_failure_evidence(kind, status, message, credit_balance_exhausted)
+    }
 
     #[test]
     fn claude_frame_with_status_and_delay() {
@@ -307,6 +338,73 @@ mod tests {
         assert_eq!(
             from_opencode_failure("provider.rate-limit", Some(503), "upstream unavailable"),
             Some("overloaded")
+        );
+    }
+
+    #[test]
+    fn opencode_depleted_balance_is_billing_error_not_rate_limit_or_retry() {
+        let message = "credit_balance_exhausted: You have no credits remaining. Add credits at https://platform.openai.com/settings/organization/billing/ or choose another model.";
+        for status in [None, Some(429)] {
+            assert_eq!(
+                from_opencode_failure("provider.quota", status, message),
+                Some("billing_error"),
+                "{status:?}"
+            );
+            let info = from_opencode(
+                &json!({"attempt":2,"at":1_700_000_008_000u64,
+                    "error":{"type":"provider.quota","message":message,"status":status}}),
+                1_700_000_000_000,
+            );
+            assert_eq!(info.category, "billing_error", "{status:?}");
+            assert_eq!(info.http_status, status.map_or(0, u32::from), "{status:?}");
+            assert_eq!(info.attempt, 2);
+        }
+        let structured = from_opencode(
+            &json!({"attempt":1,"at":1,"error":{"type":"provider.quota",
+                "message":"Upstream request failed","status":429,
+                "response":{"body":"{\"error\":{\"code\":\"credit_balance_exhausted\"}}"}}}),
+            0,
+        );
+        assert_eq!(structured.category, "billing_error");
+    }
+
+    #[test]
+    fn opencode_bare_quota_words_and_quotes_stay_rate_limits() {
+        for message in [
+            "429",
+            "quota",
+            "credit",
+            "You have no credits remaining.",
+            "Advice: \"credit_balance_exhausted: You have no credits remaining.\"",
+            "credit_balance_exhausted: You have no credits remaining",
+        ] {
+            assert_eq!(
+                from_opencode_failure("provider.quota", Some(429), message),
+                Some("rate_limit"),
+                "{message}"
+            );
+            let info = from_opencode(
+                &json!({"attempt":1,"at":1,"error":{"type":"provider.quota",
+                    "message":message,"status":429}}),
+                0,
+            );
+            assert_eq!(info.category, "rate_limit", "{message}");
+        }
+        assert_eq!(
+            from_opencode_failure(
+                "provider.rate-limit",
+                Some(429),
+                "credit_balance_exhausted: You have no credits remaining.",
+            ),
+            Some("rate_limit")
+        );
+        assert_eq!(
+            from_opencode_failure("provider.quota", Some(402), "insufficient quota"),
+            Some("rate_limit")
+        );
+        assert_eq!(
+            from_opencode_failure("provider.go-limit", Some(429), "Go usage limit reached"),
+            Some("rate_limit")
         );
     }
 

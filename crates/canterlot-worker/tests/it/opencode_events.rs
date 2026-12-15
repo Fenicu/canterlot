@@ -213,6 +213,47 @@ fn an_overload_named_rate_limit_reaches_the_run_end_as_overloaded() {
 }
 
 #[test]
+fn a_depleted_api_balance_reaches_the_run_end_as_billing_error() {
+    for (status, body) in [
+        (None, ""),
+        (Some(429), ""),
+        (
+            Some(429),
+            r#"{"error":{"code":"credit_balance_exhausted","message":"synthetic"}}"#,
+        ),
+    ] {
+        let failure = RunFailure::from_error(Some(&json!({
+            "type": "provider.quota",
+            "message": "credit_balance_exhausted: You have no credits remaining. Add credits at https://platform.openai.com/settings/organization/billing/ or choose another model.",
+            "status": status,
+            "response": {"body": body},
+        })));
+        let (mut failed, command) = translator(&stream("start_stream"));
+        failed.note_error_category(&failure);
+        let AdapterEvent::RunFinished { error_category, .. } =
+            failed.finish_run(command, canterlot_worker::adapter::RunEnd::Failed)
+        else {
+            panic!("not a run end");
+        };
+        assert_eq!(error_category, Some("billing_error"), "{status:?}");
+    }
+    let structured = RunFailure::from_error(Some(&json!({
+        "type": "provider.quota",
+        "message": "Upstream request failed",
+        "status": 429,
+        "response": {"body": r#"{"error":{"code":"credit_balance_exhausted"}}"#},
+    })));
+    assert_eq!(structured.category(), Some("billing_error"));
+    let go = RunFailure::from_error(Some(&json!({
+        "type": "provider.quota",
+        "message": "Go usage limit reached",
+        "status": 429,
+    })));
+    assert_eq!(go.category(), Some("rate_limit"));
+    assert!(!go.credit_balance_exhausted);
+}
+
+#[test]
 fn usage_keeps_the_recorded_token_split() {
     let events = stream("start_stream");
     let (mut translator, command) = translator(&events);

@@ -1977,6 +1977,25 @@ impl OpenCodeAdapter {
     fn error_block(&mut self, failure: &RunFailure, command: Option<Uuid>) {
         let mut text = if failure.kind == failure::GO_ACCESS {
             GO_ACCESS_TEXT.to_owned()
+        } else if failure.credit_balance_exhausted
+            && !failure::has_canonical_credit_balance_prefix(&failure.message)
+        {
+            // Код провайдера доказал пустой баланс, хотя текст не назвал его канонически:
+            // оставляем безопасный маркер и исходное пояснение, без тела ответа.
+            if failure.message.is_empty() {
+                format!(
+                    "Ошибка OpenCode ({}): {}",
+                    failure.kind,
+                    failure::CREDIT_BALANCE_TEXT
+                )
+            } else {
+                format!(
+                    "Ошибка OpenCode ({}): {} {}",
+                    failure.kind,
+                    failure::CREDIT_BALANCE_TEXT,
+                    failure.message
+                )
+            }
         } else {
             format!("Ошибка OpenCode ({}): {}", failure.kind, failure.message)
         };
@@ -2084,6 +2103,14 @@ impl OpenCodeAdapter {
             follow.push(AdapterEvent::Diagnostic {
                 kind: "provider_go_access",
                 event_type: "provider_go_access".into(),
+                required: true,
+                field_names: Vec::new(),
+            });
+        } else if failure.credit_balance_exhausted {
+            // Это не лимит подписки: без оплаты баланса API ход не пройдёт, пауза и повтор не помогут.
+            follow.push(AdapterEvent::Diagnostic {
+                kind: "provider_billing",
+                event_type: "provider_billing".into(),
                 required: true,
                 field_names: Vec::new(),
             });
