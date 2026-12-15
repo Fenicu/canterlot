@@ -5017,6 +5017,8 @@ async fn reserve_hold_details_in_tx(
     })
 }
 
+type QueueReasonsRow = (Json<Vec<HoldReason>>, Json<Vec<PauseReason>>);
+
 fn queue_has_active_full_quota(
     holds: &[HoldReason],
     pauses: &[PauseReason],
@@ -5130,7 +5132,7 @@ pub async fn reserve_hold_view_in_tx(
     if !subscription.windows.contains(&Window::Weekly) {
         return Ok(not_held());
     }
-    let queue: Option<(Json<Vec<HoldReason>>, Json<Vec<PauseReason>>)> = sqlx::query_as(
+    let queue: Option<QueueReasonsRow> = sqlx::query_as(
         "select hold_reasons, pause_reasons from queue_state where conversation_id=$1",
     )
     .bind(conversation_id)
@@ -5795,7 +5797,7 @@ async fn spend_in_tx(
             Ok(SpendOutcome::NotHeld)
         };
     }
-    let pre_queue: Option<(Json<Vec<HoldReason>>, Json<Vec<PauseReason>>)> = sqlx::query_as(
+    let pre_queue: Option<QueueReasonsRow> = sqlx::query_as(
         "select hold_reasons, pause_reasons from queue_state where conversation_id=$1",
     )
     .bind(id)

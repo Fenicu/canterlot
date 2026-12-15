@@ -13,7 +13,7 @@ use canterlot_hub::{
     testkit,
 };
 use canterlot_proto::worker::v1::{LimitReached, LimitWindow};
-use chrono::{DateTime, SecondsFormat, TimeDelta};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde_json::{Value, json};
 use std::time::Duration;
 use support::Fixture;

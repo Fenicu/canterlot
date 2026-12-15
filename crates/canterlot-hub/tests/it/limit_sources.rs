@@ -4,7 +4,7 @@ use crate::support::locks::{pid, waiting_behind};
 use axum::http::{Method, StatusCode};
 use canterlot_hub::{machine_info, quota_identity::BindingKey, quota_store};
 use canterlot_proto::worker::v1::{HarnessInfo, MachineReport, ModelInfo};
-use chrono::{DateTime, TimeDelta};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use support::Fixture;

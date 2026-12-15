@@ -940,6 +940,14 @@ struct PendingWake {
     epoch_not_stale: bool,
 }
 
+type ProviderReserveRow = (
+    String,
+    String,
+    bool,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+);
+
 fn simulate_binding_holds(
     delivery: &crate::limits_exemption::ResolvedDelivery,
     holds: &[HoldReason],
@@ -1130,13 +1138,7 @@ async fn build_impacts(
             "episode_id": episode_id,
         }));
     }
-    let reserve_rows: Vec<(
-        String,
-        String,
-        bool,
-        Option<DateTime<Utc>>,
-        Option<DateTime<Utc>>,
-    )> = sqlx::query_as(
+    let reserve_rows: Vec<ProviderReserveRow> = sqlx::query_as(
         "select provider, account, weekly_reserve_active,
                 weekly_reserve_resets_at, weekly_resets_at
            from provider_limits order by provider, account",
