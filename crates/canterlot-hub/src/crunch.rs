@@ -6083,7 +6083,7 @@ async fn spend_in_tx(
         .bind(id).bind(until).execute(&mut *conn).await?;
     let slot = queue.slot()?;
     queue.save(conn, &slot, None, correlation_id).await?;
-    release_held_notifications_in_tx(conn, id, effective_now).await?;
+    release_held_notifications_in_tx(conn, id, now).await?;
     append(
         conn,
         id,
