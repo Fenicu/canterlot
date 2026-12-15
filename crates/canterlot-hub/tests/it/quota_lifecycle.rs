@@ -6687,8 +6687,6 @@ async fn fable_hold_is_removed_on_same_account_model_switch_to_opus(pool: PgPool
         .await?
         .expect("first Fable claim");
     assert!(claimed.newly_claimed);
-    receipts::apply_input_receipt(&pool, command_id, 1, InputReceipt::Accepted, Uuid::now_v7())
-        .await?;
     let execution_id: Uuid = sqlx::query_scalar(
         "select id from executions where conversation_id=$1 order by generation desc limit 1",
     )
@@ -6747,6 +6745,17 @@ async fn fable_hold_is_removed_on_same_account_model_switch_to_opus(pool: PgPool
         "owner",
         "weekly_fable"
     ));
+    executions::set_state(
+        &pool,
+        execution_id,
+        canterlot_hub::model::ExecutionState::Stopped,
+        Some("user_stop"),
+        Uuid::now_v7(),
+    )
+    .await?;
+    receipts::apply_input_receipt(&pool, command_id, 1, InputReceipt::Accepted, Uuid::now_v7())
+        .await?;
+    start_live(&pool, seed.owner_id, seed.conversation_id).await;
     sqlx::query("update queue_state set hold_reasons=$2 where conversation_id=$1")
         .bind(sibling)
         .bind(serde_json::json!([{
