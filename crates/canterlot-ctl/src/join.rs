@@ -956,7 +956,27 @@ fn fail_prechange(
     if gates.is_empty() {
         return error;
     }
-    cleanup_join_gates_on_failure(gates, operation, preserve_all, false, error.to_string())
+    let mut errors = Vec::new();
+    let mut preserved = preserve_all;
+    for gate in gates {
+        if gate.preexisting || preserve_all {
+            preserved = true;
+            continue;
+        }
+        if let Err(detail) = worker_floor::remove_owned_intent(&gate.data_dir, operation) {
+            errors.push(detail);
+        }
+    }
+    if !errors.is_empty() {
+        return CtlError::Other(format!(
+            "join_marker_cleanup_failed: {error}; {}",
+            errors.join("; ")
+        ));
+    }
+    if preserved {
+        return CtlError::Other(format!("join_barrier_preserved: {error}"));
+    }
+    error
 }
 
 fn settle_join_marker_after_success(layout: &Layout) -> Result<(), String> {
