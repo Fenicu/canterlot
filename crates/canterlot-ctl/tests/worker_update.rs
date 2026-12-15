@@ -668,7 +668,7 @@ async fn worker_update_refuses_rollback_to_unknown_previous_version_with_floor()
     let data_dir = custom_data_dir(&m, "unknown-prev");
     write_versioned_floor(&data_dir);
     write_worker_config(&m.layout, &data_dir);
-    let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |v| v == unknown, None);
+    let (runner, restarts) = fake_worker(&m.layout, FLOOR_RELEASE, |v| v == "0123abcd", None);
     let src = release_server(&[FLOOR_RELEASE]).await;
     let result = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host())
         .await
@@ -873,8 +873,10 @@ async fn cancelled_update_after_link_switch_keeps_rollback_intent() {
         reached: std::sync::Mutex::new(Some(sender)),
     };
     let src = release_server(&[FLOOR_RELEASE]).await;
+    let args = update_to(FLOOR_RELEASE);
+    let host = host();
     {
-        let update = update_worker(&update_to(FLOOR_RELEASE), &m.layout, &runner, &src, &host());
+        let update = update_worker(&args, &m.layout, &runner, &src, &host);
         tokio::pin!(update);
         tokio::select! {
             reached = receiver => assert!(reached.is_ok()),
