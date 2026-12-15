@@ -2837,14 +2837,1025 @@ async fn compact_accepts_when_idle_and_emits_the_episode() {
 }
 
 #[tokio::test]
-async fn compact_nothing_to_compact_is_failed() {
+async fn compact_nothing_to_compact_fails_without_episode_once() {
     let mut bench = Bench::new(&evidence_path("compaction"), &["--compact-refused"]);
     bench.start_ok().await;
+    let first = Uuid::now_v7();
+    assert_eq!(bench.adapter.compact(first).await, CompactOutcome::Accepted);
+    // Пока первый ответ не разобран актором, вторая команда не уходит в CLI.
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::NotApplicable
+    );
+    let mut events = Vec::new();
+    loop {
+        let event = bench.event().await;
+        let done = matches!(event, AdapterEvent::Compacted { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::Compacted { .. }))
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: false })
+    ));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::CompactionStarted { .. } | AdapterEvent::CompactionFinished { .. }
+    )));
+    assert!(
+        !format!("{events:?}").contains("Nothing to compact"),
+        "the refusal text must not leak into events: {events:?}"
+    );
+    let requests: Vec<_> = bench
+        .requests()
+        .into_iter()
+        .filter(|frame| frame["type"] == "compact")
+        .collect();
+    assert_eq!(requests.len(), 1, "duplicate command was not sent");
+    let first_id = requests[0]["id"].as_str().unwrap().to_owned();
+
+    // Итог снял ожидание: следующий запрос получает новый id и свой итог.
+    let second = Uuid::now_v7();
+    assert_eq!(
+        bench.adapter.compact(second).await,
+        CompactOutcome::Accepted
+    );
+    let mut second_events = Vec::new();
+    loop {
+        let event = bench.event().await;
+        let done = matches!(event, AdapterEvent::Compacted { .. });
+        second_events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert!(matches!(
+        second_events.last(),
+        Some(AdapterEvent::Compacted { ok: false })
+    ));
+    let requests: Vec<_> = bench
+        .requests()
+        .into_iter()
+        .filter(|frame| frame["type"] == "compact")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    let second_id = requests[1]["id"].as_str().unwrap().to_owned();
+    assert_ne!(first_id, second_id, "each command has a unique RPC id");
+    assert!(second_id.contains(&second.to_string()));
+    bench.close().await;
+}
+
+fn synthetic_compaction_result_with(summary: &str, first_kept: &str, tokens: u64) -> Value {
+    json!({
+        "summary": summary,
+        "firstKeptEntryId": first_kept,
+        "tokensBefore": tokens,
+        "estimatedTokensAfter": 10,
+    })
+}
+
+fn synthetic_compaction_result(tokens: u64) -> Value {
+    synthetic_compaction_result_with("synthetic summary", "entry-synthetic", tokens)
+}
+
+fn compact_started() -> Value {
+    json!({"type": "compaction_start", "reason": "manual"})
+}
+
+fn compact_ok_end(tokens: u64) -> Value {
+    json!({
+        "type": "compaction_end",
+        "reason": "manual",
+        "result": synthetic_compaction_result(tokens),
+        "aborted": false,
+        "willRetry": false,
+    })
+}
+
+fn compact_success_response(tokens: u64) -> Value {
+    json!({
+        "type": "response",
+        "command": "compact",
+        "success": true,
+        "data": synthetic_compaction_result(tokens),
+    })
+}
+
+fn compact_failure_response(error: &str) -> Value {
+    json!({
+        "type": "response",
+        "command": "compact",
+        "success": false,
+        "error": error,
+    })
+}
+
+fn compact_script(outputs: Vec<Value>) -> String {
+    let mut script = String::from("> {\"id\":\"c0\",\"type\":\"compact\"}\n");
+    for frame in outputs {
+        script.push_str(&frame.to_string());
+        script.push('\n');
+    }
+    script
+}
+
+async fn await_compact_hold(hold: &TempDir, bench: &mut Bench, seen: &mut Vec<AdapterEvent>) {
+    let mut attempts = 0;
+    let marker = hold.path().join("compact-hold");
+    while !marker.exists() {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            seen.push(event);
+        }
+        attempts += 1;
+        assert!(
+            attempts < 100_000,
+            "the fake never reached the compact barrier"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn release_compact_gate(hold: &TempDir) {
+    UnixStream::connect(hold.path().join("compact-release.sock"))
+        .await
+        .expect("compact gate socket");
+}
+
+async fn until_compacted(bench: &mut Bench) -> Vec<AdapterEvent> {
+    let mut events = Vec::new();
+    loop {
+        let event = bench.event().await;
+        let done = matches!(event, AdapterEvent::Compacted { .. });
+        events.push(event);
+        if done {
+            return events;
+        }
+    }
+}
+
+#[tokio::test]
+async fn compact_slow_after_start_survives_deadline_and_waits_for_response() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let script = compact_script(vec![
+        compact_started(),
+        compact_ok_end(120),
+        compact_success_response(120),
+    ]);
+    let mut bench = Bench::scripted(&script, &["--compact-gate", gate.as_str()]);
+    bench.start_ok().await;
+    let command = Uuid::now_v7();
+    assert_eq!(
+        bench.adapter.compact(command).await,
+        CompactOutcome::Accepted
+    );
+
+    let mut events = Vec::new();
+    loop {
+        let event = bench.event().await;
+        let started = matches!(event, AdapterEvent::CompactionStarted { manual: true });
+        events.push(event);
+        if started {
+            break;
+        }
+    }
+    await_compact_hold(&hold, &mut bench, &mut events).await;
+    assert!(
+        poll_once(&mut bench.adapter).await.is_none(),
+        "the command must not finish before end and response: {events:?}"
+    );
+    // Виртуальное время проходит дальше общего срока передачи: барьер всё ещё держит.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    assert!(
+        poll_once(&mut bench.adapter).await.is_none(),
+        "passing the ordinary deadline must not fail or release the command: {events:?}"
+    );
+
+    release_compact_gate(&hold).await;
+    loop {
+        let event = bench.event().await;
+        let done = matches!(event, AdapterEvent::Compacted { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::Compacted { .. }))
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: true })
+    ));
+    let finished = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                AdapterEvent::CompactionFinished {
+                    manual: true,
+                    ok: true,
+                    pre_tokens: 120,
+                    ..
+                }
+            )
+        })
+        .expect("finished event");
+    assert_eq!(finished, events.len() - 2, "{events:?}");
+    let requests: Vec<_> = bench
+        .requests()
+        .into_iter()
+        .filter(|frame| frame["type"] == "compact")
+        .collect();
+    assert_eq!(requests.len(), 1);
+    let id = requests[0]["id"].as_str().unwrap();
+    assert!(id.contains(&command.to_string()), "{id}");
+    assert!(
+        !format!("{events:?}").contains("synthetic summary"),
+        "compaction result text must not enter events: {events:?}"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn compact_delayed_aborted_failure_and_duplicate_finish_once() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let script = compact_script(vec![
+        compact_started(),
+        json!({
+            "type": "compaction_end",
+            "reason": "manual",
+            "aborted": true,
+            "willRetry": false,
+        }),
+        compact_failure_response("Compaction cancelled SYNTHETIC-SECRET"),
+    ]);
+    let mut bench = Bench::scripted(&script, &["--compact-gate", gate.as_str()]);
+    bench.start_ok().await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::NotApplicable
+    );
+    let mut events = Vec::new();
+    loop {
+        let event = bench.event().await;
+        let started = matches!(event, AdapterEvent::CompactionStarted { manual: true });
+        events.push(event);
+        if started {
+            break;
+        }
+    }
+    await_compact_hold(&hold, &mut bench, &mut events).await;
+    release_compact_gate(&hold).await;
+    let tail = until_compacted(&mut bench).await;
+    events.extend(tail);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::Compacted { .. }))
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: false })
+    ));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::CompactionFinished {
+            manual: true,
+            ok: false,
+            ..
+        }
+    )));
+    let debug = format!("{events:?}");
+    assert!(!debug.contains("SYNTHETIC-SECRET"), "{debug}");
+    assert!(!debug.contains("Compaction cancelled"), "{debug}");
+    let requests: Vec<_> = bench
+        .requests()
+        .into_iter()
+        .filter(|frame| frame["type"] == "compact")
+        .collect();
+    assert_eq!(requests.len(), 1, "the duplicate must not reach the CLI");
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn compact_rejects_malformed_wrong_or_unrelated_results() {
+    let cases: Vec<(&str, String, Vec<&str>)> = vec![
+        (
+            "null data",
+            compact_script(vec![
+                compact_started(),
+                compact_ok_end(120),
+                json!({"type": "response", "command": "compact", "success": true, "data": null}),
+            ]),
+            Vec::new(),
+        ),
+        (
+            "missing result fields",
+            compact_script(vec![json!({
+                "type": "response",
+                "command": "compact",
+                "success": true,
+                "data": {"summary": "s", "tokensBefore": 10},
+            })]),
+            Vec::new(),
+        ),
+        (
+            "wrong command",
+            compact_script(vec![
+                compact_started(),
+                compact_ok_end(120),
+                json!({
+                    "type": "response",
+                    "command": "other",
+                    "success": true,
+                    "data": synthetic_compaction_result(120),
+                }),
+            ]),
+            Vec::new(),
+        ),
+        (
+            "auto compaction is not the manual command",
+            compact_script(vec![
+                json!({"type": "compaction_start", "reason": "threshold"}),
+                json!({
+                    "type": "compaction_end",
+                    "reason": "threshold",
+                    "result": synthetic_compaction_result(120),
+                    "aborted": false,
+                    "willRetry": false,
+                }),
+                compact_failure_response("Nothing to compact (session too small)"),
+            ]),
+            Vec::new(),
+        ),
+        (
+            "aborted end despite success response",
+            compact_script(vec![
+                compact_started(),
+                json!({
+                    "type": "compaction_end",
+                    "reason": "manual",
+                    "aborted": true,
+                    "willRetry": false,
+                }),
+                compact_success_response(120),
+            ]),
+            Vec::new(),
+        ),
+        (
+            "started but no end",
+            compact_script(vec![compact_started(), compact_success_response(120)]),
+            Vec::new(),
+        ),
+        (
+            "stale success is ignored before real refusal",
+            compact_script(vec![compact_failure_response(
+                "Nothing to compact (session too small)",
+            )]),
+            vec!["--compact-stale-success"],
+        ),
+    ];
+    for (name, script, flags) in cases {
+        let mut bench = Bench::scripted(&script, &flags);
+        bench.start_ok().await;
+        assert_eq!(
+            bench.adapter.compact(Uuid::now_v7()).await,
+            CompactOutcome::Accepted,
+            "{name}"
+        );
+        let events = until_compacted(&mut bench).await;
+        assert!(
+            matches!(events.last(), Some(AdapterEvent::Compacted { ok: false })),
+            "{name}: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AdapterEvent::Compacted { .. }))
+                .count(),
+            1,
+            "{name}: {events:?}"
+        );
+        if name == "auto compaction is not the manual command" {
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    AdapterEvent::CompactionFinished {
+                        manual: false,
+                        ok: true,
+                        ..
+                    }
+                )),
+                "{name}: {events:?}"
+            );
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                AdapterEvent::CompactionStarted { manual: true }
+                    | AdapterEvent::CompactionFinished { manual: true, .. }
+            )));
+        }
+        if name == "started but no end" {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event,
+                        AdapterEvent::CompactionFinished {
+                            manual: true,
+                            ok: false,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1,
+                "the open episode is closed as failed once: {events:?}"
+            );
+        }
+        bench.close().await;
+    }
+}
+
+#[tokio::test]
+async fn compact_contradictory_valid_results_fail() {
+    let event_result = synthetic_compaction_result_with("summary event", "entry-event", 120);
+    let response_result =
+        synthetic_compaction_result_with("summary response", "entry-response", 130);
+    let script = compact_script(vec![
+        compact_started(),
+        json!({
+            "type": "compaction_end",
+            "reason": "manual",
+            "result": event_result,
+            "aborted": false,
+            "willRetry": false,
+        }),
+        json!({
+            "type": "response",
+            "command": "compact",
+            "success": true,
+            "data": response_result,
+        }),
+    ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    let events = until_compacted(&mut bench).await;
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: false })
+    ));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::Compacted { .. }))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::CompactionFinished {
+            manual: true,
+            ok: true,
+            pre_tokens: 120,
+            ..
+        }
+    )));
+    let debug = format!("{events:?}");
+    assert!(!debug.contains("summary event"), "{debug}");
+    assert!(!debug.contains("summary response"), "{debug}");
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn compact_stale_terminal_before_genuine_start_does_not_override() {
+    let real = synthetic_compaction_result_with("summary real", "entry-real", 200);
+    let cases = [
+        (
+            "stale failed",
+            json!({
+                "type": "compaction_end",
+                "reason": "manual",
+                "aborted": false,
+                "willRetry": false,
+                "errorMessage": "Compaction failed: synthetic stale",
+            }),
+        ),
+        (
+            "stale valid",
+            json!({
+                "type": "compaction_end",
+                "reason": "manual",
+                "result": synthetic_compaction_result_with("summary stale", "entry-stale", 1),
+                "aborted": false,
+                "willRetry": false,
+            }),
+        ),
+    ];
+    for (name, stale_end) in cases {
+        let script = compact_script(vec![
+            stale_end,
+            compact_started(),
+            json!({
+                "type": "compaction_end",
+                "reason": "manual",
+                "result": real.clone(),
+                "aborted": false,
+                "willRetry": false,
+            }),
+            json!({
+                "type": "response",
+                "command": "compact",
+                "success": true,
+                "data": real.clone(),
+            }),
+        ]);
+        let mut bench = Bench::scripted(&script, &[]);
+        bench.start_ok().await;
+        assert_eq!(
+            bench.adapter.compact(Uuid::now_v7()).await,
+            CompactOutcome::Accepted,
+            "{name}"
+        );
+        let events = until_compacted(&mut bench).await;
+        assert!(
+            matches!(events.last(), Some(AdapterEvent::Compacted { ok: true })),
+            "{name}: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AdapterEvent::Compacted { .. }))
+                .count(),
+            1,
+            "{name}: {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::CompactionFinished {
+                manual: true,
+                ok: true,
+                pre_tokens: 200,
+                ..
+            }
+        )));
+        let debug = format!("{events:?}");
+        assert!(!debug.contains("summary real"), "{name}: {debug}");
+        assert!(!debug.contains("summary stale"), "{name}: {debug}");
+        bench.close().await;
+    }
+}
+
+#[tokio::test]
+async fn compact_genuine_pi_failure_shape_fails_once() {
+    let script = compact_script(vec![
+        compact_started(),
+        json!({
+            "type": "compaction_end",
+            "reason": "manual",
+            "aborted": false,
+            "willRetry": false,
+            "errorMessage": "Compaction failed: Nothing to compact (session too small)",
+        }),
+        compact_failure_response("Compaction failed: Nothing to compact (session too small)"),
+    ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    let events = until_compacted(&mut bench).await;
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: false })
+    ));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::Compacted { .. }))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::CompactionFinished {
+            manual: true,
+            ok: false,
+            ..
+        }
+    )));
+    let debug = format!("{events:?}");
+    assert!(!debug.contains("Nothing to compact"), "{debug}");
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn compact_started_without_end_switches_phase_and_closes_once() {
+    let script = compact_script(vec![compact_started(), compact_success_response(120)]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    let events = until_compacted(&mut bench).await;
+    let last_phase = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            AdapterEvent::Phase { phase, .. } => Some(phase.clone()),
+            _ => None,
+        })
+        .expect("phase events");
+    assert!(matches!(last_phase, Phase::Generating), "{events:?}");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::CompactionStarted { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                AdapterEvent::CompactionFinished {
+                    manual: true,
+                    ok: false,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: false })
+    ));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn compact_interleaved_auto_episode_stays_open_for_its_own_end() {
+    let script = compact_script(vec![
+        json!({"type": "compaction_start", "reason": "threshold"}),
+        compact_started(),
+        compact_failure_response("Nothing to compact (session too small)"),
+        json!({
+            "type": "compaction_end",
+            "reason": "threshold",
+            "result": synthetic_compaction_result(120),
+            "aborted": false,
+            "willRetry": false,
+        }),
+    ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    let mut events = Vec::new();
+    loop {
+        let event = bench.event().await;
+        let done = matches!(
+            event,
+            AdapterEvent::CompactionFinished {
+                manual: false,
+                ok: true,
+                ..
+            }
+        );
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::Compacted { .. }))
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::Compacted { ok: false }))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::CompactionFinished { manual: true, .. }))
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                AdapterEvent::CompactionFinished {
+                    manual: false,
+                    ok: true,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn compact_rejected_while_auto_episode_open_keeps_it_for_its_end() {
+    let script = compact_script(vec![
+        json!({"type": "compaction_start", "reason": "threshold"}),
+        compact_failure_response("Nothing to compact (session too small)"),
+        json!({
+            "type": "compaction_end",
+            "reason": "threshold",
+            "result": synthetic_compaction_result(120),
+            "aborted": false,
+            "willRetry": false,
+        }),
+    ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    let mut events = Vec::new();
+    loop {
+        let event = bench.event().await;
+        let done = matches!(
+            event,
+            AdapterEvent::CompactionFinished {
+                manual: false,
+                ok: true,
+                pre_tokens: 120,
+                ..
+            }
+        );
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::Compacted { ok: false }))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::CompactionFinished {
+            manual: false,
+            ok: true,
+            pre_tokens: 120,
+            ..
+        }
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::CompactionFinished { manual: true, .. }))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::CompactionStarted { manual: true }))
+    );
+    bench.close().await;
+}
+
+async fn await_marker(path: &Path) {
+    let mut attempts = 0;
+    while !path.exists() {
+        attempts += 1;
+        assert!(attempts < 100_000, "{} never appeared", path.display());
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn compact_transport_write_failure_stops_without_false_receipt() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::new(
+        &evidence_path("turn"),
+        &["--break-stdin-gate", gate.as_str()],
+    );
+    bench.start_ok().await;
+    await_marker(&hold.path().join("break-ready")).await;
+    UnixStream::connect(hold.path().join("break-release.sock"))
+        .await
+        .expect("break release socket");
+    await_marker(&hold.path().join("stdin-broken")).await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    let event = bench.event().await;
+    assert!(
+        matches!(
+            &event,
+            AdapterEvent::Diagnostic {
+                kind: "pi_rpc_write_failed",
+                required: true,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+    let mut events = vec![event];
+    loop {
+        let event = bench.event().await;
+        let exited = matches!(event, AdapterEvent::ProcessExited { .. });
+        events.push(event);
+        if exited {
+            break;
+        }
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::Compacted { .. })),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::CompactionStarted { .. } | AdapterEvent::CompactionFinished { .. }
+        )),
+        "{events:?}"
+    );
     assert_eq!(
         bench.adapter.compact(Uuid::now_v7()).await,
         CompactOutcome::Failed
     );
     bench.close().await;
+}
+
+#[tokio::test]
+async fn compact_ignores_other_rpc_responses_and_extension_events() {
+    let script = compact_script(vec![
+        json!({
+            "type": "extension_error",
+            "extensionPath": "command:synthetic",
+            "event": "command",
+            "error": "SYNTHETIC-EXTENSION-ERROR",
+        }),
+        json!({
+            "type": "extension_ui_request",
+            "id": "note-1",
+            "method": "notify",
+            "notifyType": "info",
+            "message": "ignored notice",
+        }),
+        compact_started(),
+        compact_ok_end(120),
+        compact_success_response(120),
+    ]);
+    let mut bench = Bench::scripted(&script, &["--compact-other-rpc"]);
+    bench.start_ok().await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    let events = until_compacted(&mut bench).await;
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: true })
+    ));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::Compacted { .. }))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::Diagnostic {
+            kind: "extension_error",
+            ..
+        }
+    )));
+    assert!(!format!("{events:?}").contains("SYNTHETIC-EXTENSION-ERROR"));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn compact_terminal_without_start_closes_once() {
+    let script = compact_script(vec![compact_ok_end(120), compact_success_response(120)]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    let events = until_compacted(&mut bench).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::CompactionFinished {
+            manual: true,
+            ok: true,
+            pre_tokens: 120,
+            ..
+        }
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: true })
+    ));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AdapterEvent::Compacted { .. }))
+            .count(),
+        1
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn compact_lost_cli_clears_without_inventing_result() {
+    for flags in [
+        vec!["--exit-on", "compact"],
+        vec!["--compact-exit-after-start"],
+    ] {
+        let mut bench = Bench::new(&evidence_path("compaction"), &flags);
+        bench.start_ok().await;
+        assert_eq!(
+            bench.adapter.compact(Uuid::now_v7()).await,
+            CompactOutcome::Accepted
+        );
+        let mut events = Vec::new();
+        loop {
+            let event = bench.event().await;
+            let exited = matches!(event, AdapterEvent::ProcessExited { .. });
+            events.push(event);
+            if exited {
+                break;
+            }
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::Compacted { .. })),
+            "{flags:?}: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::CompactionFinished { .. })),
+            "{flags:?}: {events:?}"
+        );
+        if flags.len() == 1 {
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, AdapterEvent::CompactionStarted { manual: true }))
+            );
+        }
+        assert_eq!(
+            bench.adapter.compact(Uuid::now_v7()).await,
+            CompactOutcome::Failed
+        );
+        bench.close().await;
+    }
 }
 
 #[tokio::test]

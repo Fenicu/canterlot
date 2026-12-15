@@ -3840,6 +3840,10 @@ impl Supervisor {
             AdapterEvent::SessionStuck => self.on_stuck()?,
             AdapterEvent::Compacted { ok } => {
                 if let Some((id, attempt)) = self.pending_compaction.take() {
+                    // Квитанция закрывает только команду: эпизод ленты ведёт
+                    // собственный `CompactionFinished`, иначе чужие адаптеры
+                    // (Claude/Codex) создают вторую строку истории или теряют
+                    // открытый автоэпизод.
                     let state = if ok {
                         CompactionState::Completed
                     } else {
@@ -4504,8 +4508,10 @@ impl Supervisor {
         };
         match adapter.compact(command).await {
             CompactOutcome::Accepted => {
+                // Удержание и единственная ожидающая команда ставятся до записи
+                // намерения: события адаптера уже не обгонят pending_compaction.
+                self.pending_compaction = Some((id.clone(), attempt));
                 self.compaction_record(&id, attempt, CompactionState::SentToAgent)?;
-                self.pending_compaction = Some((id, attempt));
                 Ok(())
             }
             CompactOutcome::NotApplicable => {
@@ -4762,6 +4768,9 @@ impl Supervisor {
         if let Some((id, attempt)) = self.pending_compaction.take() {
             self.compaction_record(&id, attempt, CompactionState::Superseded)?;
         }
+        // Открытый эпизод остановленного исполнения закрывает хаб при переходе
+        // в терминальное состояние; в сопровождении он больше не держит занятость.
+        self.compaction_episode = None;
         self.pending_steers.clear();
         // Форк не удался до передачи: первый ещё не переданный ввод отклоняется
         // причиной `fork_failed`, чтобы хаб повторил ветку текстом. Пока ни один ввод
@@ -6947,6 +6956,177 @@ mod tests {
         let key = queue_owner(&mut supervisor);
         supervisor.try_transmit().await.unwrap();
         assert_delivered_once_with_proof(&mut supervisor, &state, key);
+    }
+
+    /// Квитанция команды не закрывает эпизод ленты: Claude присылает
+    /// `Compacted` раньше настоящего `CompactionFinished`, и синтетическое
+    /// закрытие создало бы вторую строку истории.
+    #[tokio::test]
+    async fn compacted_does_not_settle_timeline_episode_before_real_finish() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        supervisor.pending_compaction = Some(("compact-1".into(), 1));
+        supervisor
+            .on_adapter_event(AdapterEvent::CompactionStarted { manual: true })
+            .await
+            .unwrap();
+        let episode = supervisor.compaction_episode.as_ref().unwrap().0;
+        supervisor
+            .on_adapter_event(AdapterEvent::Compacted { ok: false })
+            .await
+            .unwrap();
+        let mut bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            !bodies
+                .iter()
+                .any(|body| matches!(body, Body::CompactionEvent(fact) if !fact.started)),
+            "Compacted must not synthesize a timeline finish: {bodies:?}"
+        );
+        assert_eq!(
+            supervisor.compaction_episode.map(|(id, _)| id),
+            Some(episode),
+            "the open episode belongs to its own finish"
+        );
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| matches!(
+                    body,
+                    Body::CompactionStatus(fact)
+                        if fact.command_id == "compact-1"
+                            && fact.state == CompactionState::Failed as i32
+                ))
+                .count(),
+            1
+        );
+        supervisor
+            .on_adapter_event(AdapterEvent::CompactionFinished {
+                manual: true,
+                ok: false,
+                pre_tokens: 0,
+                post_tokens: 0,
+            })
+            .await
+            .unwrap();
+        bodies.extend(shipped_bodies(&mut supervisor));
+        let starts: Vec<_> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::CompactionEvent(fact) if fact.started => Some(fact),
+                _ => None,
+            })
+            .collect();
+        let finishes: Vec<_> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::CompactionEvent(fact) if !fact.started => Some(fact),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts.len(), 1, "{bodies:?}");
+        assert_eq!(finishes.len(), 1, "{bodies:?}");
+        assert_eq!(starts[0].id, finishes[0].id);
+        assert_eq!(starts[0].id, episode.to_string());
+    }
+
+    /// Открытый автоэпизод не поглощается отказом ручной команды: он ждёт
+    /// собственный конец, а команда получает свой один терминальный статус.
+    #[tokio::test]
+    async fn compacted_does_not_consume_open_auto_episode() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        supervisor.pending_compaction = Some(("compact-1".into(), 1));
+        supervisor
+            .on_adapter_event(AdapterEvent::CompactionStarted { manual: false })
+            .await
+            .unwrap();
+        let episode = supervisor.compaction_episode.as_ref().unwrap().0;
+        supervisor
+            .on_adapter_event(AdapterEvent::Compacted { ok: false })
+            .await
+            .unwrap();
+        let mut bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            !bodies
+                .iter()
+                .any(|body| matches!(body, Body::CompactionEvent(fact) if !fact.started)),
+            "{bodies:?}"
+        );
+        assert_eq!(
+            supervisor.compaction_episode.map(|(id, _)| id),
+            Some(episode)
+        );
+        supervisor
+            .on_adapter_event(AdapterEvent::CompactionFinished {
+                manual: false,
+                ok: false,
+                pre_tokens: 0,
+                post_tokens: 0,
+            })
+            .await
+            .unwrap();
+        bodies.extend(shipped_bodies(&mut supervisor));
+        let finishes: Vec<_> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::CompactionEvent(fact) if !fact.started => Some(fact),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finishes.len(), 1, "{bodies:?}");
+        assert_eq!(finishes[0].id, episode.to_string());
+        assert!(!finishes[0].manual);
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| matches!(body, Body::CompactionEvent(fact) if fact.started))
+                .count(),
+            1,
+            "{bodies:?}"
+        );
+    }
+
+    /// Отказ записи в stdin CLI останавливает исполнение и даёт один
+    /// `Superseded`, не отправляя удержанный ввод в сломанный CLI.
+    #[tokio::test]
+    async fn transport_write_failure_supersedes_pending_compaction_without_input() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.pending_compaction = Some(("compact-1".into(), 1));
+        let key = queue_owner(&mut supervisor);
+        supervisor
+            .on_adapter_event(AdapterEvent::Diagnostic {
+                kind: "pi_rpc_write_failed",
+                event_type: "pi_rpc_write_failed".into(),
+                required: true,
+                field_names: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(supervisor.lifecycle, Lifecycle::Stopping(_)));
+        supervisor.adapter_exited = true;
+        supervisor.finish_stop().unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let statuses: Vec<_> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::CompactionStatus(fact) if fact.command_id == "compact-1" => Some(fact),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert_eq!(statuses[0].state, CompactionState::Superseded as i32);
+        assert!(state.lock().unwrap().transmit_calls.is_empty());
+        assert!(
+            !bodies.iter().any(|body| matches!(
+                body,
+                Body::TransmissionStarted(fact) if fact.command_id == key.0.to_string()
+            )),
+            "{bodies:?}"
+        );
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::DispatchDeferred(fact)
+                if fact.command_id == key.0.to_string()
+                    && fact.reason == "execution_stopped"
+        )));
     }
 
     fn steer_deliver(

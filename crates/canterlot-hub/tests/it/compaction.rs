@@ -308,6 +308,51 @@ async fn finished_compaction_lifts_the_pause() {
 }
 
 #[tokio::test]
+async fn completed_manual_compaction_with_timeline_episode_clears_pause() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    run.stuck(&pool).await;
+    let command = id_of(run.compact(&pool, KEY).await.unwrap());
+    run.status(&pool, command, CompactionState::SentToAgent)
+        .await;
+    let episode = Uuid::now_v7();
+    let execution_id = run.execution.execution_id.to_string();
+    let generation = run.execution.generation as u64;
+    for (started, ok, pre_tokens) in [(true, false, 0), (false, true, 9_000)] {
+        run.send(
+            &pool,
+            Body::CompactionEvent(CompactionEvent {
+                id: episode.to_string(),
+                execution_id: execution_id.clone(),
+                generation,
+                started,
+                manual: true,
+                ok,
+                pre_tokens,
+            }),
+        )
+        .await;
+    }
+    run.status(&pool, command, CompactionState::Completed).await;
+    assert_eq!(run.pauses(&pool).await, vec![]);
+    let row: (String, Option<i64>, Option<bool>) =
+        sqlx::query_as("select trigger, pre_tokens, ok from compactions where id = $1")
+            .bind(episode)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("manual".to_owned(), Some(9_000), Some(true)));
+    let commands: (String, serde_json::Value) =
+        sqlx::query_as("select delivery_state, result from commands where id = $1")
+            .bind(command)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(commands.0, "completed");
+    assert_eq!(commands.1["status"], "completed");
+}
+
+#[tokio::test]
 async fn context_overflow_names_the_pause_and_compaction_lifts_it() {
     let pool = canterlot_hub::testkit::db().await;
     let mut run = Run::start(&pool).await;

@@ -17,6 +17,7 @@ use crate::adapter::{
 use canterlot_proto::limits::BLOCK_FINAL_INLINE_MAX_BYTES;
 use canterlot_proto::worker::v1::RetryInfo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
@@ -45,6 +46,56 @@ const KNOWN: &[&str] = &[
 ];
 const BLOCK_NAMESPACE: Uuid = Uuid::from_u128(0x0f8d_65a1_4c3e_5b97_a2d4_61c8_0e37_9b52);
 const ERROR_TEXT_BYTES: usize = 4096;
+
+/// Идентичность результата `CompactionResult`: размер до сжатия и SHA-256
+/// канонического JSON. Сырые сводка и детали не удерживаются и наружу не идут.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CompactionIdentity {
+    pub tokens_before: u64,
+    digest: [u8; 32],
+}
+
+/// Обязательные поля `CompactionResult` Pi: сводка и id записи — строки,
+/// `tokensBefore` — неотрицательное целое.
+pub(super) fn compaction_result_identity(value: &Value) -> Option<CompactionIdentity> {
+    let result = value.as_object()?;
+    result.get("summary")?.as_str()?;
+    let first_kept = result.get("firstKeptEntryId")?.as_str()?;
+    if first_kept.is_empty() {
+        return None;
+    }
+    let tokens_before = result.get("tokensBefore")?.as_u64()?;
+    let bytes = serde_json::to_vec(value).ok()?;
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    Some(CompactionIdentity {
+        tokens_before,
+        digest,
+    })
+}
+
+/// Разбор `compaction_end`: успех только при валидном результате, явном
+/// `aborted:false` и отсутствии `errorMessage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CompactionEndFact {
+    pub manual: bool,
+    pub ok: bool,
+    pub pre_tokens: u64,
+    pub identity: Option<CompactionIdentity>,
+}
+
+pub(super) fn compaction_end_fact(frame: &Value) -> CompactionEndFact {
+    let manual = frame.get("reason").and_then(Value::as_str) == Some("manual");
+    let aborted = frame.get("aborted").and_then(Value::as_bool);
+    let result = frame.get("result").filter(|result| !result.is_null());
+    let identity = result.and_then(compaction_result_identity);
+    let ok = identity.is_some() && aborted == Some(false) && frame.get("errorMessage").is_none();
+    CompactionEndFact {
+        manual,
+        ok,
+        pre_tokens: identity.map_or(0, |identity| identity.tokens_before),
+        identity: identity.filter(|_| ok),
+    }
+}
 
 /// Режим разрешений. В `ask` и `read_only` карточка вызова ждёт уведомления
 /// гейта; в `owner` и `bypass` она выходит сразу с пометкой политики CLI.
@@ -530,23 +581,16 @@ impl Translator {
     }
 
     fn on_compaction_end(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
-        let manual = frame.get("reason").and_then(Value::as_str) == Some("manual");
-        let aborted = frame.get("aborted").and_then(Value::as_bool) == Some(true);
-        let result = frame.get("result").filter(|result| !result.is_null());
-        let ok = result.is_some() && !aborted && frame.get("errorMessage").is_none();
-        let pre_tokens = result
-            .and_then(|result| result.get("tokensBefore"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let fact = compaction_end_fact(frame);
         out.push_back(AdapterEvent::Phase {
             phase: Phase::Generating,
             tool_name: None,
             summary: None,
         });
         out.push_back(AdapterEvent::CompactionFinished {
-            manual,
-            ok,
-            pre_tokens,
+            manual: fact.manual,
+            ok: fact.ok,
+            pre_tokens: fact.pre_tokens,
             post_tokens: 0,
         });
     }

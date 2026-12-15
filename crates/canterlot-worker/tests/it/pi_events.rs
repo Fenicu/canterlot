@@ -445,6 +445,51 @@ fn compaction_without_a_result_is_not_ok() {
 }
 
 #[test]
+fn compaction_end_requires_a_valid_result_and_explicit_success() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    for malformed in [
+        json!({}),
+        json!("not an object"),
+        json!({"summary": "s", "tokensBefore": 10}),
+        json!({"summary": "s", "firstKeptEntryId": "entry", "tokensBefore": "10"}),
+    ] {
+        let events = translator.on_frame(&json!({
+            "type": "compaction_end",
+            "reason": "manual",
+            "result": malformed,
+            "aborted": false,
+            "willRetry": false,
+        }));
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AdapterEvent::CompactionFinished {
+                    manual: true,
+                    ok: false,
+                    ..
+                }
+            )),
+            "{malformed}: {events:?}"
+        );
+    }
+    let events = translator.on_frame(&json!({
+        "type": "compaction_end",
+        "reason": "manual",
+        "result": {"summary": "s", "firstKeptEntryId": "entry", "tokensBefore": 10},
+        "willRetry": false,
+    }));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::CompactionFinished {
+            manual: true,
+            ok: false,
+            ..
+        }
+    )));
+}
+
+#[test]
 fn assistant_image_content_becomes_media() {
     let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
     translator.begin_run(Uuid::now_v7());

@@ -15,13 +15,14 @@ use canterlot_journal::{Journal, JournalOptions};
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use canterlot_proto::worker::{
     ipc::{
-        Attach, Attached, ControlToSupervisor, DeliverAck, ShipFrom, SjAck, StartCli, StopRequest,
-        SupervisorToControl, control_to_supervisor as down, supervisor_to_control as up,
+        Attach, Attached, CompactRequest, ControlToSupervisor, DeliverAck, ShipFrom, SjAck,
+        StartCli, StopRequest, SupervisorToControl, control_to_supervisor as down,
+        supervisor_to_control as up,
     },
     v1::{
-        Command, ContentBlock, DeliverDecision, DeliverInput, Instructions, InterruptState,
-        RecordBody, SettingsOverride, TextBlock, TodoStatus, command::Kind, content_block,
-        record_body::Body,
+        CancelInput, Command, CompactionState, ContentBlock, DeliverDecision, DeliverInput,
+        Instructions, InterruptState, RecordBody, SettingsOverride, TextBlock, TodoStatus,
+        command::Kind, content_block, record_body::Body,
     },
 };
 use canterlot_worker::supervisor::ipc::{read_message, write_message};
@@ -791,6 +792,18 @@ async fn start_pi_with_account(
     account: Option<&str>,
     pilot_v1: bool,
 ) -> (Harness, TempDir) {
+    let script = canterlot_worker::adapter::pi::events::evidence_path(evidence);
+    start_pi_with_script(&script, permission_mode, flags, account, pilot_v1, false).await
+}
+
+async fn start_pi_with_script(
+    script: &Path,
+    permission_mode: &str,
+    flags: &str,
+    account: Option<&str>,
+    pilot_v1: bool,
+    compact_v1: bool,
+) -> (Harness, TempDir) {
     let pi = TempDir::new().unwrap();
     let owner = pi.path().join("owner");
     let package = pi.path().join("pi-package");
@@ -802,7 +815,6 @@ async fn start_pi_with_account(
     )
     .unwrap();
     let fake = env!("CARGO_BIN_EXE_fake-pi");
-    let script = canterlot_worker::adapter::pi::events::evidence_path(evidence);
     let node = pi.path().join("node");
     fs::write(
         &node,
@@ -833,6 +845,7 @@ async fn start_pi_with_account(
             effort: "low".into(),
             permission_mode: permission_mode.into(),
             pilot_v1,
+            compact_v1,
             instructions: Some(Instructions {
                 mode: "clean".into(),
                 ..Default::default()
@@ -844,6 +857,556 @@ async fn start_pi_with_account(
         .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
         .await;
     (harness, pi)
+}
+
+async fn start_pi_compaction(script: &str, flags: &str) -> (Harness, TempDir, TempDir) {
+    let script_dir = TempDir::new().unwrap();
+    let path = script_dir.path().join("compact-script.jsonl");
+    fs::write(&path, script).unwrap();
+    let (harness, pi_dir) = start_pi_with_script(&path, "owner", flags, None, false, true).await;
+    (harness, pi_dir, script_dir)
+}
+
+async fn wait_for_path(harness: &mut Harness, path: &Path) {
+    let mut attempts = 0;
+    while !path.exists() {
+        harness.pump(Duration::from_millis(5)).await;
+        attempts += 1;
+        assert!(attempts < 20_000, "{} never appeared", path.display());
+    }
+}
+
+async fn release_compact_gate(hold: &TempDir) {
+    UnixStream::connect(hold.path().join("compact-release.sock"))
+        .await
+        .expect("compact gate socket");
+}
+
+fn synthetic_compaction_result(tokens: u64) -> serde_json::Value {
+    serde_json::json!({
+        "summary": "synthetic summary",
+        "firstKeptEntryId": "entry-synthetic",
+        "tokensBefore": tokens,
+        "estimatedTokensAfter": 10,
+    })
+}
+
+fn compact_script_ok() -> String {
+    format!(
+        "> {{\"id\":\"c0\",\"type\":\"compact\"}}\n{}\n{}\n{}\n",
+        serde_json::json!({"type": "compaction_start", "reason": "manual"}),
+        serde_json::json!({
+            "type": "compaction_end",
+            "reason": "manual",
+            "result": synthetic_compaction_result(9000),
+            "aborted": false,
+            "willRetry": false,
+        }),
+        serde_json::json!({
+            "type": "response",
+            "command": "compact",
+            "success": true,
+            "data": synthetic_compaction_result(9000),
+        }),
+    )
+}
+
+/// Медленное ручное сжатие Pi через настоящий супервизор: старт виден до
+/// отпускания барьера, ввод держится, отмена и повтор команды обслуживаются,
+/// а терминальный статус и запуск ввода идут в причинном порядке.
+#[tokio::test]
+async fn pi_compact_slow_holds_input_and_completes_in_order() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let flags = format!("--compact-gate '{gate}'");
+    let (mut harness, _pi, _script) = start_pi_compaction(&compact_script_ok(), &flags).await;
+    harness
+        .wait_records("pi ready", |b| {
+            b.iter().any(
+                |body| matches!(body, Body::PhaseChanged(fact) if fact.phase == "awaiting_input"),
+            )
+        })
+        .await;
+
+    let compact = Uuid::now_v7();
+    harness
+        .send(down::Msg::Compact(CompactRequest {
+            command_id: compact.to_string(),
+            dispatch_attempt: 1,
+        }))
+        .await;
+    let bodies = harness
+        .wait_records("compaction accepted and started", |b| {
+            b.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::CompactionStatus(fact)
+                        if fact.command_id == compact.to_string()
+                )
+            }) && b
+                .iter()
+                .any(|body| matches!(body, Body::CompactionEvent(fact) if fact.started))
+        })
+        .await;
+    let statuses: Vec<_> = bodies
+        .iter()
+        .filter_map(|body| match body {
+            Body::CompactionStatus(fact) if fact.command_id == compact.to_string() => Some(fact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses.len(), 1, "{statuses:?}");
+    assert_eq!(statuses[0].state, CompactionState::SentToAgent as i32);
+    assert!(
+        !bodies.iter().any(|body| matches!(
+            body,
+            Body::CompactionEvent(fact) if !fact.started
+        )),
+        "the end must still be behind the barrier"
+    );
+    wait_for_path(&mut harness, &hold.path().join("compact-hold")).await;
+
+    // Повтор той же команды и отмена ожидающего ввода не должны ждать сжатие.
+    harness
+        .send(down::Msg::Compact(CompactRequest {
+            command_id: compact.to_string(),
+            dispatch_attempt: 1,
+        }))
+        .await;
+    let held = Uuid::now_v7();
+    assert_eq!(
+        harness
+            .deliver(held, 1, "held while compacting")
+            .await
+            .result,
+        "accepted_for_gate"
+    );
+    harness
+        .send(down::Msg::Cancel(CancelInput {
+            target_command_id: held.to_string(),
+            target_dispatch_attempt: 1,
+        }))
+        .await;
+    let bodies = harness
+        .wait_records("cancel while compact held", |b| {
+            b.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::CancelWon(fact) if fact.command_id == held.to_string()
+                )
+            })
+        })
+        .await;
+    assert!(
+        !bodies.iter().any(|body| matches!(
+            body,
+            Body::CompactionStatus(fact)
+                if fact.command_id == compact.to_string()
+                    && fact.state != CompactionState::SentToAgent as i32
+        )),
+        "no terminal status while the barrier holds"
+    );
+    assert!(!bodies.iter().any(|body| matches!(
+        body,
+        Body::TransmissionStarted(fact) if fact.command_id == held.to_string()
+    )));
+
+    let allowed = Uuid::now_v7();
+    assert_eq!(
+        harness.deliver(allowed, 1, "after compaction").await.result,
+        "accepted_for_gate"
+    );
+    release_compact_gate(&hold).await;
+    let bodies = harness
+        .wait_records("compaction completed and next input ran", |b| {
+            b.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::CompactionStatus(fact)
+                        if fact.command_id == compact.to_string()
+                            && fact.state == CompactionState::Completed as i32
+                )
+            }) && b.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::RunFinished(fact) if fact.input_command_id == allowed.to_string()
+                )
+            })
+        })
+        .await;
+
+    let sent = index(&bodies, |body| {
+        matches!(
+            body,
+            Body::CompactionStatus(fact)
+                if fact.command_id == compact.to_string()
+                    && fact.state == CompactionState::SentToAgent as i32
+        )
+    })
+    .expect("SentToAgent");
+    let started = index(
+        &bodies,
+        |body| matches!(body, Body::CompactionEvent(fact) if fact.started),
+    )
+    .expect("started episode");
+    let finished = index(
+        &bodies,
+        |body| matches!(body, Body::CompactionEvent(fact) if !fact.started),
+    )
+    .expect("finished episode");
+    let completed = index(&bodies, |body| {
+        matches!(
+            body,
+            Body::CompactionStatus(fact)
+                if fact.command_id == compact.to_string()
+                    && fact.state == CompactionState::Completed as i32
+        )
+    })
+    .expect("Completed");
+    let transmitted = index(&bodies, |body| {
+        matches!(
+            body,
+            Body::TransmissionStarted(fact) if fact.command_id == allowed.to_string()
+        )
+    })
+    .expect("next input transmitted");
+    assert!(
+        sent < started && started < finished && finished < completed && completed < transmitted,
+        "order: sent={sent} started={started} finished={finished} completed={completed} transmitted={transmitted}"
+    );
+
+    let episode_start = bodies
+        .iter()
+        .find_map(|body| match body {
+            Body::CompactionEvent(fact) if fact.started => Some(fact),
+            _ => None,
+        })
+        .unwrap();
+    let episode_finish = bodies
+        .iter()
+        .find_map(|body| match body {
+            Body::CompactionEvent(fact) if !fact.started => Some(fact),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(episode_start.id, episode_finish.id);
+    assert!(episode_start.manual && episode_finish.manual);
+    assert!(episode_finish.ok);
+    assert_eq!(episode_finish.pre_tokens, 9000);
+
+    let statuses: Vec<_> = bodies
+        .iter()
+        .filter_map(|body| match body {
+            Body::CompactionStatus(fact) if fact.command_id == compact.to_string() => Some(fact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses.len(), 2, "one intent and one terminal status");
+    assert_eq!(statuses[0].state, CompactionState::SentToAgent as i32);
+    assert_eq!(statuses[1].state, CompactionState::Completed as i32);
+    assert!(
+        !bodies.iter().any(|body| matches!(
+            body,
+            Body::TransmissionStarted(fact) if fact.command_id == held.to_string()
+        )),
+        "cancelled input never reaches the agent"
+    );
+    let debug = format!("{bodies:?}");
+    assert!(!debug.contains("synthetic summary"), "{debug}");
+    harness.shutdown().await;
+}
+
+/// Отрицательный ответ до старта: команда получает один терминальный отказ,
+/// эпизода в ленте нет, удержание снято и ожидающий ввод уходит после отказа.
+#[tokio::test]
+async fn pi_compact_negative_prestart_releases_input_and_fails_once() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let flags = format!("--compact-refused --compact-gate '{gate}'");
+    let (mut harness, _pi, _script) = start_pi_compaction("", &flags).await;
+    harness
+        .wait_records("pi ready", |b| {
+            b.iter().any(
+                |body| matches!(body, Body::PhaseChanged(fact) if fact.phase == "awaiting_input"),
+            )
+        })
+        .await;
+    let compact = Uuid::now_v7();
+    harness
+        .send(down::Msg::Compact(CompactRequest {
+            command_id: compact.to_string(),
+            dispatch_attempt: 1,
+        }))
+        .await;
+    let bodies = harness
+        .wait_records("negative compaction accepted", |b| {
+            b.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::CompactionStatus(fact)
+                        if fact.command_id == compact.to_string()
+                )
+            })
+        })
+        .await;
+    let statuses: Vec<_> = bodies
+        .iter()
+        .filter_map(|body| match body {
+            Body::CompactionStatus(fact) if fact.command_id == compact.to_string() => Some(fact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].state, CompactionState::SentToAgent as i32);
+    wait_for_path(&mut harness, &hold.path().join("compact-hold")).await;
+    let input = Uuid::now_v7();
+    assert_eq!(
+        harness
+            .deliver(input, 1, "after refused compaction")
+            .await
+            .result,
+        "accepted_for_gate"
+    );
+    release_compact_gate(&hold).await;
+    let bodies = harness
+        .wait_records("failed compaction and released input", |b| {
+            b.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::CompactionStatus(fact)
+                        if fact.command_id == compact.to_string()
+                            && fact.state == CompactionState::Failed as i32
+                )
+            }) && b.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::RunFinished(fact) if fact.input_command_id == input.to_string()
+                )
+            })
+        })
+        .await;
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| matches!(body, Body::CompactionEvent(_))),
+        "a negative pre-start RPC has no timeline episode"
+    );
+    let failed = index(&bodies, |body| {
+        matches!(
+            body,
+            Body::CompactionStatus(fact)
+                if fact.command_id == compact.to_string()
+                    && fact.state == CompactionState::Failed as i32
+        )
+    })
+    .unwrap();
+    let transmitted = index(&bodies, |body| {
+        matches!(
+            body,
+            Body::TransmissionStarted(fact) if fact.command_id == input.to_string()
+        )
+    })
+    .unwrap();
+    assert!(failed < transmitted, "input waits for the terminal status");
+    let statuses: Vec<_> = bodies
+        .iter()
+        .filter_map(|body| match body {
+            Body::CompactionStatus(fact) if fact.command_id == compact.to_string() => Some(fact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses.len(), 2);
+    assert!(
+        statuses
+            .iter()
+            .all(|fact| fact.state != CompactionState::Completed as i32
+                && fact.state != CompactionState::Superseded as i32)
+    );
+    assert!(!format!("{bodies:?}").contains("Nothing to compact"));
+    harness.shutdown().await;
+}
+
+/// Остановка во время удерживаемого сжатия отвечает и даёт один `Superseded`,
+/// не дожидаясь конца генерации суммы.
+#[tokio::test]
+async fn pi_compact_stop_supersedes_while_barrier_held() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let flags = format!("--compact-gate '{gate}'");
+    let (mut harness, _pi, _script) = start_pi_compaction(&compact_script_ok(), &flags).await;
+    harness
+        .wait_records("pi ready", |b| {
+            b.iter().any(
+                |body| matches!(body, Body::PhaseChanged(fact) if fact.phase == "awaiting_input"),
+            )
+        })
+        .await;
+    let compact = Uuid::now_v7();
+    harness
+        .send(down::Msg::Compact(CompactRequest {
+            command_id: compact.to_string(),
+            dispatch_attempt: 1,
+        }))
+        .await;
+    let bodies = harness
+        .wait_records("compaction accepted and started", |b| {
+            b.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::CompactionStatus(fact)
+                        if fact.command_id == compact.to_string()
+                )
+            }) && b
+                .iter()
+                .any(|body| matches!(body, Body::CompactionEvent(fact) if fact.started))
+        })
+        .await;
+    let statuses: Vec<_> = bodies
+        .iter()
+        .filter_map(|body| match body {
+            Body::CompactionStatus(fact) if fact.command_id == compact.to_string() => Some(fact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].state, CompactionState::SentToAgent as i32);
+    wait_for_path(&mut harness, &hold.path().join("compact-hold")).await;
+    harness
+        .send(down::Msg::Stop(StopRequest {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            force: true,
+            ..Default::default()
+        }))
+        .await;
+    let bodies = harness
+        .wait_records("stopped with superseded compaction", |b| {
+            b.iter().any(|body| matches!(
+                body,
+                Body::CompactionStatus(fact)
+                    if fact.command_id == compact.to_string()
+            )) && b.iter().any(|body| {
+                matches!(body, Body::ExecutionState(fact) if fact.state == "stopped" || fact.state == "failed")
+            })
+        })
+        .await;
+    let statuses: Vec<_> = bodies
+        .iter()
+        .filter_map(|body| match body {
+            Body::CompactionStatus(fact) if fact.command_id == compact.to_string() => Some(fact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses.len(), 2, "{statuses:?}");
+    assert_eq!(statuses[0].state, CompactionState::SentToAgent as i32);
+    assert_eq!(statuses[1].state, CompactionState::Superseded as i32);
+    assert!(statuses.iter().all(|fact| {
+        fact.state != CompactionState::Completed as i32
+            && fact.state != CompactionState::Failed as i32
+    }));
+    let _ = harness.wait_exit().await;
+}
+
+/// Старт ручного сжатия и точный положительный ответ без `compaction_end`:
+/// фаза возвращается из обслуживания контекста, эпизод закрывается один раз
+/// отказом, удержание снимается, второй строки истории нет.
+#[tokio::test]
+async fn pi_compact_started_without_end_clears_phase_and_closes_one_episode() {
+    let script = format!(
+        "> {{\"id\":\"c0\",\"type\":\"compact\"}}\n{}\n{}\n",
+        serde_json::json!({"type": "compaction_start", "reason": "manual"}),
+        serde_json::json!({
+            "type": "response",
+            "command": "compact",
+            "success": true,
+            "data": synthetic_compaction_result(120),
+        }),
+    );
+    let (mut harness, _pi, _script) = start_pi_compaction(&script, "").await;
+    harness
+        .wait_records("pi ready", |b| {
+            b.iter().any(
+                |body| matches!(body, Body::PhaseChanged(fact) if fact.phase == "awaiting_input"),
+            )
+        })
+        .await;
+    let compact = Uuid::now_v7();
+    harness
+        .send(down::Msg::Compact(CompactRequest {
+            command_id: compact.to_string(),
+            dispatch_attempt: 1,
+        }))
+        .await;
+    let bodies = harness
+        .wait_records("terminal without end", |b| {
+            b.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::CompactionStatus(fact)
+                        if fact.command_id == compact.to_string()
+                            && fact.state == CompactionState::Failed as i32
+                )
+            }) && b
+                .iter()
+                .any(|body| matches!(body, Body::CompactionEvent(fact) if !fact.started))
+        })
+        .await;
+    let last_phase = bodies
+        .iter()
+        .rev()
+        .find_map(|body| match body {
+            Body::PhaseChanged(fact) => Some(fact.phase.as_str()),
+            _ => None,
+        })
+        .expect("phase");
+    assert_eq!(last_phase, "generating", "{bodies:?}");
+    let starts: Vec<_> = bodies
+        .iter()
+        .filter_map(|body| match body {
+            Body::CompactionEvent(fact) if fact.started => Some(fact),
+            _ => None,
+        })
+        .collect();
+    let finishes: Vec<_> = bodies
+        .iter()
+        .filter_map(|body| match body {
+            Body::CompactionEvent(fact) if !fact.started => Some(fact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 1, "{bodies:?}");
+    assert_eq!(finishes.len(), 1, "{bodies:?}");
+    assert_eq!(starts[0].id, finishes[0].id);
+    assert!(finishes[0].manual && !finishes[0].ok);
+    let statuses: Vec<_> = bodies
+        .iter()
+        .filter_map(|body| match body {
+            Body::CompactionStatus(fact) if fact.command_id == compact.to_string() => Some(fact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0].state, CompactionState::SentToAgent as i32);
+    assert_eq!(statuses[1].state, CompactionState::Failed as i32);
+    let input = Uuid::now_v7();
+    assert_eq!(
+        harness
+            .deliver(input, 1, "after broken compact")
+            .await
+            .result,
+        "accepted_for_gate"
+    );
+    harness
+        .wait_records("input released after failed compact", |b| {
+            b.iter().any(|body| {
+                matches!(
+                    body,
+                    Body::RunFinished(fact) if fact.input_command_id == input.to_string()
+                )
+            })
+        })
+        .await;
+    harness.shutdown().await;
 }
 
 /// Настоящий супервизор Pi с настроенной меткой: текстовый упор в лимит

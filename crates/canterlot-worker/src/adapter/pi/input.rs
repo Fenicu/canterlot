@@ -30,6 +30,12 @@ pub fn steer_id(command: Uuid, attempt: u32) -> String {
     format!("s_{command}_{attempt}")
 }
 
+/// Идентификатор ручного сжатия: ответ Pi приходит без id события, поэтому
+/// команда ждёт точный ответ на свой уникальный запрос.
+pub fn compact_id(command: Uuid, seq: u64) -> String {
+    format!("m_{command}_{seq}")
+}
+
 /// Картинка для нативного блока. Неподходящий, большой или нечитаемый файл
 /// остаётся только путём в тексте: отказывать во вложении целиком нельзя.
 fn image_block(file: &LocalFile) -> Option<Value> {

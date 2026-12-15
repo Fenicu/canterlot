@@ -29,7 +29,9 @@ pub use catalog::{PiCatalog, PiModel, PiProbeError};
 pub use install::{PiInstall, PiInstallError, owner_agent_dir, resolve};
 
 use self::{
-    events::{RunMode, Translator},
+    events::{
+        CompactionIdentity, RunMode, Translator, compaction_end_fact, compaction_result_identity,
+    },
     gate::{AckOutcome, ConfirmAction, ForeignMethod, Gate, NoticeAction, UiFrame},
     process::{ExecLayout, PiProcess},
     sessions::{
@@ -99,6 +101,27 @@ struct LatePrompt {
     /// унёс из канала: `handled` с ней закрывается отказом, как при ответе в
     /// срок. После удержания ошибки той же команды считает сам канал.
     command_failed: bool,
+}
+
+/// Ожидающее ручное сжатие. Команда уходит неблокирующим запросом с уникальным
+/// id; `Compacted` выходит только по точному ответу на него и после настоящего
+/// `compaction_end` (в том числе пути без старта). События сжатия не несут RPC id,
+/// поэтому ручной эпизод, замеченный при открытой команде, считается её итогом.
+#[derive(Clone, Copy)]
+struct ManualCompactionEnd {
+    ok: bool,
+    /// Идентичность положительного результата для сверки с ответом RPC.
+    identity: Option<CompactionIdentity>,
+}
+
+struct ManualCompaction {
+    rpc_id: String,
+    /// Видел ли адаптер ручной старт текущего эпизода команды.
+    started: bool,
+    /// Открыл ли этот старт эпизод ленты (а не пришёл поверх автоэпизода).
+    owns_episode: bool,
+    /// Последний ручной итог после последнего старта; новый старт его сбрасывает.
+    ended: Option<ManualCompactionEnd>,
 }
 
 /// Переведённый конец хода, ждущий ответа `get_session_stats`. Живёт в адаптере,
@@ -223,10 +246,17 @@ pub struct PiAdapter {
     aborting: Arc<AtomicBool>,
     /// Дополнительные аргументы загрузчика: живые тесты подключают расширения через `-e`.
     extra_args: Vec<OsString>,
-    /// Запрос сжатия принят, но эпизод ещё не закрыт: `Compacted` ждёт `compaction_end`.
-    compact_pending: bool,
+    /// Единственная ожидающая ручная команда сжатия: её ответ и эпизод.
+    manual_compact: Option<ManualCompaction>,
+    /// Счётчик уникальных id запросов сжатия в этом процессе.
+    compact_seq: u64,
+    /// Открытый эпизод сжатия и его источник: ручной или авто. Первый старт
+    /// владеет эпизодом, как и в ленте сопровождения.
+    open_compaction: Option<bool>,
     /// `compaction_start` получен, `compaction_end` ещё нет: вливать некуда.
     compacting: bool,
+    /// Ошибка записи в stdin уже отдана как терминальная диагностика.
+    transport_failed: bool,
     /// Текущая модель принимает картинки; `None` — Pi не назвал вход модели.
     model_images: Option<bool>,
     /// Брокер MCP этого исполнения: сокет, секрет и вызовы инструментов canterlot.
@@ -316,8 +346,11 @@ impl PiAdapter {
             foreign_seen: Arc::new(AtomicBool::new(false)),
             aborting: Arc::new(AtomicBool::new(false)),
             extra_args: Vec::new(),
-            compact_pending: false,
+            manual_compact: None,
+            compact_seq: 0,
+            open_compaction: None,
             compacting: false,
+            transport_failed: false,
             model_images: None,
             broker: None,
             relay_executable: None,
@@ -517,12 +550,40 @@ impl PiAdapter {
         }
     }
 
+    /// Закрыть ожидание ручного сжатия без выдуманного итога: вызывается при
+    /// замене или потере процесса, когда терминальный статус решает сопровождение.
+    fn clear_manual_compact(&mut self) {
+        self.manual_compact = None;
+        if let Some(proc) = self.proc.as_mut() {
+            proc.channel().clear_late_compact();
+        }
+    }
+
+    /// Окончательный отказ записи в stdin: байты и writer уже сброшены
+    /// каналом, поэтому запрос не повторяется. Останавливаем процесс и отдаём
+    /// одну обязательную диагностику; терминальный статус команды пишет
+    /// сопровождение при остановке, а ввод в сломанный CLI не уходит.
+    fn on_transport_failure(&mut self) {
+        if self.transport_failed {
+            return;
+        }
+        self.transport_failed = true;
+        self.clear_late_prompt();
+        self.clear_manual_compact();
+        self.clear_settled_runtime();
+        self.live_catalog.reset_process();
+        self.open_compaction = None;
+        self.compacting = false;
+        self.stop_process();
+        self.diagnostic("pi_rpc_write_failed", true);
+    }
+
     /// Занятость для живого каталога: ход, сжатие, окно конца хода, открытое
     /// разрешение или вопрос, удержание позднего `prompt`, прерывание.
     fn catalog_busy_now(&self) -> bool {
         self.running
             || self.compacting
-            || self.compact_pending
+            || self.manual_compact.is_some()
             || self.finishing.is_some()
             || self.gate.has_open()
             || self.late_prompt.is_some()
@@ -1106,8 +1167,11 @@ impl PiAdapter {
     ) -> Result<Started, AdapterError> {
         // Новый процесс: удержание прошлого канала уже не доказательство.
         self.clear_late_prompt();
+        self.clear_manual_compact();
         self.clear_settled_runtime();
         self.live_catalog.reset_process();
+        self.open_compaction = None;
+        self.transport_failed = false;
         let started_at = Instant::now();
         let home = self
             .env("HOME")
@@ -1519,10 +1583,14 @@ impl PiAdapter {
     /// этого процесса больше не нужен, сокет освобождается для нового.
     async fn stop_for_restart(&mut self) {
         self.clear_late_prompt();
+        self.clear_manual_compact();
         self.clear_settled_runtime();
         self.live_catalog.reset_process();
         self.inline_installed = 0;
         self.running = false;
+        self.open_compaction = None;
+        self.compacting = false;
+        self.transport_failed = false;
         if let Some(proc) = self.proc.take() {
             let _ = proc.close(CloseMode::Graceful, self.stop_grace).await;
         }
@@ -1629,7 +1697,12 @@ impl PiAdapter {
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
                 == 0;
-        if !idle || self.running || self.compacting || self.gate.has_open() {
+        if !idle
+            || self.running
+            || self.compacting
+            || self.manual_compact.is_some()
+            || self.gate.has_open()
+        {
             return Err("settings_not_applied");
         }
 
@@ -1963,6 +2036,7 @@ impl PiAdapter {
         if self.running
             || self.finishing.is_some()
             || self.compacting
+            || self.manual_compact.is_some()
             || self.aborting.load(Ordering::Relaxed)
             || self.gate.has_open()
         {
@@ -2847,6 +2921,9 @@ impl PiAdapter {
                 UiFrame::Other => {}
             }
         }
+        if matches!(kind, Some("compaction_start") | Some("compaction_end")) {
+            self.observe_compaction_frame(&frame);
+        }
         let events = match self.translator.as_mut() {
             Some(translator) => translator.on_frame(&frame),
             None => Vec::new(),
@@ -2932,12 +3009,110 @@ impl PiAdapter {
         true
     }
 
+    /// Учесть границы сжатия до перевода: первый старт открывает эпизод ленты,
+    /// новый ручной старт сбрасывает прежний несвязанный конец, а ручной конец
+    /// сравнивается с ответом по идентичности результата.
+    fn observe_compaction_frame(&mut self, frame: &Value) {
+        match frame.get("type").and_then(Value::as_str) {
+            Some("compaction_start") => {
+                let manual = frame.get("reason").and_then(Value::as_str) == Some("manual");
+                let opened = self.open_compaction.is_none();
+                if opened {
+                    self.open_compaction = Some(manual);
+                }
+                if manual && let Some(pending) = self.manual_compact.as_mut() {
+                    if opened {
+                        pending.started = true;
+                        pending.owns_episode = true;
+                        pending.ended = None;
+                    } else if self.open_compaction == Some(false) {
+                        // Автоэпизод уже открыт: ручной старт не становится его владельцем.
+                        pending.started = true;
+                        pending.owns_episode = false;
+                        pending.ended = None;
+                    } else if !pending.started {
+                        pending.started = true;
+                        pending.owns_episode = false;
+                        pending.ended = None;
+                    }
+                }
+            }
+            Some("compaction_end") => {
+                let fact = compaction_end_fact(frame);
+                let closed = self.open_compaction.take().is_some();
+                if let Some(pending) = self.manual_compact.as_mut() {
+                    if closed && pending.owns_episode {
+                        pending.owns_episode = false;
+                    }
+                    if fact.manual {
+                        pending.ended = Some(ManualCompactionEnd {
+                            ok: fact.ok,
+                            identity: fact.identity,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Разобрать ответ на ожидающее ручное сжатие по точному id. Успех требует
+    /// валидного `CompactionResult` и совпадения с идентичностью ручного конца;
+    /// при старте без конца собственный эпизод закрывается отказом до одного
+    /// `Compacted` и с возвратом фазы.
+    fn on_manual_compact_response(&mut self, frame: &Value) -> bool {
+        let Some(pending) = self.manual_compact.as_ref() else {
+            return false;
+        };
+        if frame.get("id").and_then(Value::as_str) != Some(pending.rpc_id.as_str()) {
+            return false;
+        }
+        let response_identity = if frame.get("type").and_then(Value::as_str) == Some("response")
+            && frame.get("command").and_then(Value::as_str) == Some("compact")
+            && frame.get("success").and_then(Value::as_bool) == Some(true)
+        {
+            frame.get("data").and_then(compaction_result_identity)
+        } else {
+            None
+        };
+        let started = pending.started;
+        let owns_episode = pending.owns_episode;
+        let ended = pending.ended;
+        let mut ok = response_identity.is_some_and(|identity| {
+            ended.is_some_and(|end| end.ok && end.identity == Some(identity))
+        });
+        if started && ended.is_none() && owns_episode {
+            // Ответ закрыл собственный ручной эпизод раньше конца: возвращаем
+            // фазу и закрываем его отказом один раз, не трогая чужой эпизод.
+            self.compacting = false;
+            self.open_compaction = None;
+            self.events.push_back(AdapterEvent::Phase {
+                phase: Phase::Generating,
+                tool_name: None,
+                summary: None,
+            });
+            self.events.push_back(AdapterEvent::CompactionFinished {
+                manual: true,
+                ok: false,
+                pre_tokens: 0,
+                post_tokens: 0,
+            });
+            ok = false;
+        }
+        self.clear_manual_compact();
+        self.events.push_back(AdapterEvent::Compacted { ok });
+        true
+    }
+
     /// Ответ на запрос, пришедший без ожидающего `request`: так приходит
     /// статистика конца хода. Остальные ответы (просроченные) отбрасываются.
     fn on_response(&mut self, frame: Value) {
         // Ответ живого каталога со своим RPC-идентификатором разбирает его
         // модуль: ни статистику, ни удержание позднего `prompt` он не трогает.
         if self.live_catalog.take_response(&frame) {
+            return;
+        }
+        if self.on_manual_compact_response(&frame) {
             return;
         }
         if self.try_late_prompt(&frame) {
@@ -2981,11 +3156,6 @@ impl PiAdapter {
                     // Числа контекста спросим без ожидания: RunFinished выйдет,
                     // когда ответ придёт кадром, либо по сроку с нулями.
                     self.begin_finishing(input_command_id, usage, end, error_category);
-                    if self.compact_pending {
-                        // Ход кончился, не закрыв сжатие: команда не должна ждать вечно.
-                        self.compact_pending = false;
-                        self.events.push_back(AdapterEvent::Compacted { ok: false });
-                    }
                 }
                 AdapterEvent::CompactionStarted { manual } => {
                     self.compacting = true;
@@ -3005,12 +3175,6 @@ impl PiAdapter {
                         pre_tokens,
                         post_tokens,
                     });
-                    // `Compacted` закрывает команду хаба только у ручного сжатия:
-                    // автосжатие приходит без неё.
-                    if manual && self.compact_pending {
-                        self.compact_pending = false;
-                        self.events.push_back(AdapterEvent::Compacted { ok });
-                    }
                 }
                 other => self.events.push_back(other),
             }
@@ -3727,26 +3891,40 @@ impl Adapter for PiAdapter {
         }
     }
 
-    /// Сжать контекст. Pi не принимает ввод во время сжатия, поэтому `NotApplicable`
-    /// только для идущего хода и уже начатого сжатия.
-    async fn compact(&mut self, _command: Uuid) -> CompactOutcome {
+    /// Сжать контекст. Команда только отправляет запрос с уникальным id и не ждёт
+    /// долгую генерацию суммы: ответ разбирает насос событий. Pi не принимает
+    /// ввод во время сжатия, поэтому `NotApplicable` для хода и уже идущего сжатия.
+    async fn compact(&mut self, command: Uuid) -> CompactOutcome {
         if self.proc.is_none() || self.exited {
             return CompactOutcome::Failed;
         }
-        if self.running || self.compacting {
+        if self.running
+            || self.compacting
+            || self.manual_compact.is_some()
+            || self.finishing.is_some()
+            || self.transport_failed
+        {
             return CompactOutcome::NotApplicable;
         }
         // Сжатие меняет контекст проекта: снимок каталога до него чужой.
         self.invalidate_live_catalog();
         self.spoil_settled();
-        self.compact_pending = true;
-        match self.request("compact", json!({})).await {
-            Ok(_) => CompactOutcome::Accepted,
-            Err(_) => {
-                self.compact_pending = false;
-                CompactOutcome::Failed
-            }
+        self.compact_seq += 1;
+        let rpc_id = input::compact_id(command, self.compact_seq);
+        self.manual_compact = Some(ManualCompaction {
+            rpc_id: rpc_id.clone(),
+            started: false,
+            owns_episode: false,
+            ended: None,
+        });
+        if let Some(proc) = self.proc.as_mut() {
+            proc.channel().retain_late_compact(&rpc_id);
         }
+        if self.write_request(&rpc_id, "compact", json!({})).is_err() {
+            self.clear_manual_compact();
+            return CompactOutcome::Failed;
+        }
+        CompactOutcome::Accepted
     }
 
     /// Pi отвечает на `prompt` во время сжатия отказом, а не очередью: ввод
@@ -3845,8 +4023,19 @@ impl Adapter for PiAdapter {
         loop {
             // Ответ на диалог и запрос лежит в буфере канала: сбрасываем его
             // до любого ожидания, чтобы отмена не оставила кадр неотправленным.
-            if let Some(proc) = self.proc.as_mut() {
-                let _ = proc.channel().flush().await;
+            // Ошибка записи окончательна: не повторяем байты и останавливаем
+            // процесс одной обязательной диагностикой.
+            let flush_failed = if self.transport_failed {
+                false
+            } else {
+                match self.proc.as_mut() {
+                    Some(proc) => proc.channel().flush().await.is_err(),
+                    None => false,
+                }
+            };
+            if flush_failed {
+                self.on_transport_failure();
+                continue;
             }
             // Сроки каталога и готовая фоновая проекция разбираются здесь же:
             // ожидание насоса это не блокирует, а готовность приносит ветка
@@ -4018,8 +4207,11 @@ impl Adapter for PiAdapter {
                 }
                 if !self.exited {
                     self.clear_late_prompt();
+                    self.clear_manual_compact();
                     self.clear_settled_runtime();
                     self.live_catalog.reset_process();
+                    self.open_compaction = None;
+                    self.compacting = false;
                     self.exited = true;
                     let stderr = self
                         .proc
@@ -4098,8 +4290,11 @@ impl Adapter for PiAdapter {
         _group: &dyn Containment,
     ) -> Result<(), AdapterError> {
         self.clear_late_prompt();
+        self.clear_manual_compact();
         self.clear_settled_runtime();
         self.live_catalog.reset_process();
+        self.open_compaction = None;
+        self.compacting = false;
         let Some(proc) = self.proc.take() else {
             return Ok(());
         };

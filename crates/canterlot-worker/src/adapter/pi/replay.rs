@@ -21,6 +21,15 @@ const START_WAIT: Duration = Duration::from_millis(50);
 /// Экземпляр рантайма двойника: замена сессии в сценарии называет следующий.
 const TEST_RUNTIME: &str = "runtime-test";
 
+fn synthetic_compaction_result(tokens: u64) -> Value {
+    json!({
+        "summary": "synthetic summary",
+        "firstKeptEntryId": "entry-synthetic",
+        "tokensBefore": tokens,
+        "estimatedTokensAfter": 10,
+    })
+}
+
 #[derive(Debug)]
 pub struct Step {
     pub input: Value,
@@ -95,6 +104,18 @@ struct Options {
     resumed: bool,
     clear_steer: Option<String>,
     compact_refused: bool,
+    /// Барьер перед `compaction_end`/`response`: двойник отдаёт `compaction_start`
+    /// и ждёт одно подключение к сокету, чтобы тест отпустил конец сжатия сам.
+    compact_gate: Option<PathBuf>,
+    /// Перед настоящим ответом `compact` прислать устаревший успех с чужим id.
+    compact_stale_success: bool,
+    /// Перед настоящим ответом `compact` прислать ответ другого RPC.
+    compact_other_rpc: bool,
+    /// Начать ручное сжатие и сразу выйти, не закрывая эпизод.
+    compact_exit_after_start: bool,
+    /// После первого обработанного запроса закрыть stdin, оставив stdout живым:
+    /// ждём подключения к `break-release.sock`, затем заменяем процесс.
+    break_stdin_gate: Option<PathBuf>,
     prompt_refused: bool,
     text_only_model: bool,
     no_relay: bool,
@@ -139,6 +160,11 @@ fn parse_options(args: &[String]) -> Options {
             "--resumed-wrong-model" => options.resumed_wrong_model = true,
             "--clear-steer" => options.clear_steer = Some(value(index)),
             "--compact-refused" => options.compact_refused = true,
+            "--compact-gate" => options.compact_gate = Some(value(index).into()),
+            "--compact-stale-success" => options.compact_stale_success = true,
+            "--compact-other-rpc" => options.compact_other_rpc = true,
+            "--compact-exit-after-start" => options.compact_exit_after_start = true,
+            "--break-stdin-gate" => options.break_stdin_gate = Some(value(index).into()),
             "--prompt-refused" => options.prompt_refused = true,
             "--text-only-model" => options.text_only_model = true,
             "--no-relay" => options.no_relay = true,
@@ -179,6 +205,9 @@ struct Fake {
     foreign_started: bool,
     /// Пропуск `prompt` уже дан один раз: следующие шаги идут без ожидания.
     prompt_gate_released: bool,
+    /// Пропуск барьера `compact` уже дан один раз.
+    compact_gate_released: bool,
+    stdin_broken: bool,
 }
 
 impl Fake {
@@ -341,6 +370,98 @@ impl Fake {
         self.prompt_gate_released = true;
     }
 
+    /// Барьер медленного сжатия: метка появляется после отправки
+    /// `compaction_start`, а `compaction_end` и ответ ждут подключения к сокету.
+    async fn hold_compact(&mut self, dir: &Path) {
+        if self.compact_gate_released {
+            return;
+        }
+        let _ = std::fs::create_dir_all(dir);
+        let socket = dir.join("compact-release.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket);
+        let _ = std::fs::write(dir.join("compact-hold"), b"");
+        if let Ok(listener) = listener {
+            let _ = listener.accept().await;
+            let _ = std::fs::remove_file(&socket);
+        }
+        self.compact_gate_released = true;
+    }
+
+    /// Шаг `compact` с барьером перед концом и ответом. Начало эпизода уходит
+    /// до барьера, поэтому тест видит настоящий старт, не отпуская завершение.
+    async fn emit_gated_compact(&mut self, step: Step, id: &str) {
+        let Some(dir) = self.options.compact_gate.clone() else {
+            self.emit_step(step, id).await;
+            return;
+        };
+        let mut held = false;
+        for frame in step.outputs {
+            if self.stop {
+                return;
+            }
+            let kind = frame.get("type").and_then(Value::as_str).unwrap_or("");
+            if !held && matches!(kind, "compaction_end" | "response") {
+                self.hold_compact(&dir).await;
+                held = true;
+            }
+            if !self.send(self.rewrite(frame, id)).await {
+                return;
+            }
+        }
+    }
+
+    /// Закрыть читающий конец stdin после первого ответа, оставив stdout
+    /// открытым: процесс заменяется на спящего держателя stdout через `exec`.
+    async fn break_stdin(&mut self, dir: &Path) {
+        if self.stdin_broken {
+            return;
+        }
+        let _ = std::fs::create_dir_all(dir);
+        let socket = dir.join("break-release.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket);
+        let _ = std::fs::write(dir.join("break-ready"), b"");
+        if let Ok(listener) = listener {
+            let _ = listener.accept().await;
+            let _ = std::fs::remove_file(&socket);
+        }
+        let marker = dir.join("stdin-broken");
+        use std::os::unix::process::CommandExt as _;
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("touch \"$1\"; exec sleep 300")
+            .arg("sh")
+            .arg(&marker)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .exec();
+        self.stdin_broken = true;
+    }
+
+    async fn send_stale_compact_success(&mut self) {
+        self.send(json!({
+            "id": "stale_compact",
+            "type": "response",
+            "command": "compact",
+            "success": true,
+            "data": synthetic_compaction_result(1),
+        }))
+        .await;
+    }
+
+    async fn send_other_rpc_response(&mut self) {
+        self.send(json!({
+            "id": "other_rpc",
+            "type": "response",
+            "command": "get_state",
+            "success": true,
+            "data": {},
+        }))
+        .await;
+    }
+
     /// Шаг `prompt` с ручным пропуском: обычный режим держит ответ и всё после
     /// него последним кадром шага, `prompt_response_late` — только ответы.
     async fn emit_gated_prompt(&mut self, step: Step, id: &str) {
@@ -458,13 +579,34 @@ impl Fake {
                 }
             }
             "compact" => {
+                if self.options.compact_stale_success {
+                    self.send_stale_compact_success().await;
+                }
+                if self.options.compact_other_rpc {
+                    self.send_other_rpc_response().await;
+                }
+                if self.options.compact_exit_after_start {
+                    self.send(json!({"type": "compaction_start", "reason": "manual"}))
+                        .await;
+                    return false;
+                }
                 if self.options.compact_refused {
+                    if let Some(dir) = self.options.compact_gate.clone()
+                        && !self.compact_gate_released
+                    {
+                        self.hold_compact(&dir).await;
+                    }
                     self.refuse(&id, "compact", "Nothing to compact (session too small)")
                         .await;
                 } else if let Some(step) = self.scenario.take("compact") {
-                    self.emit_step(step, &id).await;
+                    if self.options.compact_gate.is_some() {
+                        self.emit_gated_compact(step, &id).await;
+                    } else {
+                        self.emit_step(step, &id).await;
+                    }
                 } else {
-                    self.respond(&id, "compact", Value::Null).await;
+                    self.respond(&id, "compact", synthetic_compaction_result(120))
+                        .await;
                 }
             }
             "abort" | "steer" | "new_session" | "switch_session" | "fork" => {
@@ -752,6 +894,8 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         _relay: None,
         foreign_started: false,
         prompt_gate_released: false,
+        compact_gate_released: false,
+        stdin_broken: false,
     };
     let replaced = project_replaces_canterlot();
     if !fake.options.no_relay && !replaced {
@@ -818,6 +962,11 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         }
         if !fake.handle(&frame).await {
             return ExitCode::from(1);
+        }
+        if let Some(dir) = fake.options.break_stdin_gate.clone()
+            && !fake.stdin_broken
+        {
+            fake.break_stdin(&dir).await;
         }
         if fake.stop {
             return ExitCode::SUCCESS;

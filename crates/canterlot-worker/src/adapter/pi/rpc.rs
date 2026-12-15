@@ -182,6 +182,10 @@ pub struct RpcChannel {
     /// прежних запросов), сюда не попадают — их учитывал тот запрос.
     late_prompt_watch: Option<String>,
     late_prompt_failed: bool,
+    /// Ответ единственного ожидающего ручного сжатия: посторонний запрос
+    /// не должен потерять его, пока ждёт свой ответ. Один кадр на удержание.
+    late_compact_id: Option<String>,
+    late_compact_parked: bool,
     /// Видел ли текущий запрос отказ наблюдаемой команды: живёт в канале,
     /// чтобы срок ожидания не терял уже увиденное вместе с будущим ожидания.
     watch_seen: bool,
@@ -209,6 +213,8 @@ impl RpcChannel {
             late_prompt_parked: false,
             late_prompt_watch: None,
             late_prompt_failed: false,
+            late_compact_id: None,
+            late_compact_parked: false,
             watch_seen: false,
             prefix: prefix.into(),
             counter: 0,
@@ -241,6 +247,20 @@ impl RpcChannel {
         self.late_prompt_failed = false;
     }
 
+    /// Удержать ответ ручного сжатия с точным id: если он придёт во время
+    /// другого запроса, кадр встанет в очередь по месту прихода, а не будет
+    /// отброшен как ответ просроченной команды.
+    pub fn retain_late_compact(&mut self, id: &str) {
+        self.late_compact_id = Some(id.to_owned());
+        self.late_compact_parked = false;
+    }
+
+    /// Снять удержание ответа сжатия: команда закрыта или процесс заменён.
+    pub fn clear_late_compact(&mut self) {
+        self.late_compact_id = None;
+        self.late_compact_parked = false;
+    }
+
     /// Явный отказ именно удержанной команды, принятый каналом после
     /// удержания (начальное значение — отказ за время исходного ожидания).
     pub fn late_prompt_failed(&self) -> bool {
@@ -262,20 +282,54 @@ impl RpcChannel {
     }
 
     /// Отправить накопленные кадры и дождаться, пока их примет stdin.
+    /// Отмена ожидания оставляет недописанный остаток и досылает только его.
+    /// Ошибка записи окончательна: writer и остаток сбрасываются, повторной
+    /// отправки и ожидания на сломанном stdin больше нет.
     pub async fn flush(&mut self) -> io::Result<()> {
-        let Some(writer) = &mut self.writer else {
+        if self.writer.is_none() {
+            self.out.clear();
+            self.out_pos = 0;
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
-        };
+        }
+        let mut failure: Option<io::Error> = None;
         while self.out_pos < self.out.len() {
-            let written = writer.write(&self.out[self.out_pos..]).await?;
-            if written == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
+            let result = match self.writer.as_mut() {
+                Some(writer) => writer.write(&self.out[self.out_pos..]).await,
+                None => {
+                    failure = Some(io::Error::from(io::ErrorKind::BrokenPipe));
+                    break;
+                }
+            };
+            match result {
+                Ok(0) => {
+                    failure = Some(io::Error::from(io::ErrorKind::WriteZero));
+                    break;
+                }
+                Ok(written) => self.out_pos += written,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
             }
-            self.out_pos += written;
+        }
+        if failure.is_none() {
+            let result = match self.writer.as_mut() {
+                Some(writer) => writer.flush().await,
+                None => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+            };
+            if let Err(error) = result {
+                failure = Some(error);
+            }
+        }
+        if let Some(error) = failure {
+            self.writer = None;
+            self.out.clear();
+            self.out_pos = 0;
+            return Err(error);
         }
         self.out.clear();
         self.out_pos = 0;
-        writer.flush().await
+        Ok(())
     }
 
     /// EOF stdin: Pi завершается сам, дожидаясь начатой работы. Кадры после закрытия
@@ -363,15 +417,24 @@ impl RpcChannel {
                 }
                 if frame.get("id").and_then(Value::as_str) != Some(id.as_str()) {
                     // Ответ на давно просроченный запрос: его уже никто не ждёт.
-                    // Исключение — единственный удержанный просроченный
-                    // `prompt`: его ответ нужен адаптеру как доказательство,
-                    // поэтому он встаёт в очередь по месту прихода, один раз.
-                    let retained = self
+                    // Исключения — единственный удержанный просроченный
+                    // `prompt` (доказательство приёма) и ответ ожидающего
+                    // ручного сжатия: они встают в очередь по месту прихода,
+                    // каждый один раз.
+                    let frame_id = frame.get("id").and_then(Value::as_str);
+                    let retained_prompt = self
                         .late_prompt_id
                         .as_deref()
-                        .is_some_and(|late| frame.get("id").and_then(Value::as_str) == Some(late));
-                    if retained && !self.late_prompt_parked {
+                        .is_some_and(|late| frame_id == Some(late));
+                    let retained_compact = self
+                        .late_compact_id
+                        .as_deref()
+                        .is_some_and(|late| frame_id == Some(late));
+                    if retained_prompt && !self.late_prompt_parked {
                         self.late_prompt_parked = true;
+                        self.pending.push_back(frame);
+                    } else if retained_compact && !self.late_compact_parked {
+                        self.late_compact_parked = true;
                         self.pending.push_back(frame);
                     }
                     continue;
@@ -437,6 +500,7 @@ impl RpcChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use tokio::io::{AsyncWriteExt, duplex};
 
     fn channel<W, R>(writer: W, reader: R) -> RpcChannel
@@ -634,6 +698,71 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// Ответ ожидающего ручного сжатия не теряется во время постороннего
+    /// запроса: встаёт в очередь один раз и только по точному id.
+    #[tokio::test]
+    async fn late_compact_response_is_parked_once_during_an_unrelated_request() {
+        let compact = "{\"type\":\"response\",\"id\":\"m_cmd_1\",\"command\":\"compact\",\"success\":true,\"data\":{\"tokensBefore\":120}}".to_owned();
+        let wrong = "{\"type\":\"response\",\"id\":\"m_old\",\"command\":\"compact\",\"success\":true,\"data\":{\"tokensBefore\":1}}".to_owned();
+        for (retain, middle, parked) in [
+            (
+                Some("m_cmd_1"),
+                vec![wrong.clone(), compact.clone(), compact.clone()],
+                true,
+            ),
+            (Some("m_other"), vec![compact.clone()], false),
+            (None, vec![compact.clone()], false),
+        ] {
+            let (channel_write, test_read) = duplex(4096);
+            let (test_write, channel_read) = duplex(4096);
+            let mut channel = channel(channel_write, channel_read);
+            let server = serve_unrelated(test_read, test_write, middle);
+            channel
+                .write_raw(&json!({"id": "m_cmd_1", "type": "compact"}))
+                .unwrap();
+            if let Some(id) = retain {
+                channel.retain_late_compact(id);
+            }
+            let data = channel
+                .request("get_state", json!({}), Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(data["ok"], true);
+            assert_eq!(channel.next_event().await.unwrap()["n"], 1);
+            if parked {
+                let response = channel.next_event().await.unwrap();
+                assert_eq!(response["id"], "m_cmd_1");
+                assert_eq!(response["command"], "compact");
+            }
+            assert_eq!(channel.next_event().await.unwrap()["n"], 2);
+            assert!(channel.next_event().await.is_none());
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cleared_compact_retention_drops_late_response() {
+        let (channel_write, test_read) = duplex(4096);
+        let (test_write, channel_read) = duplex(4096);
+        let mut channel = channel(channel_write, channel_read);
+        let compact = "{\"type\":\"response\",\"id\":\"m_cmd_1\",\"command\":\"compact\",\"success\":true,\"data\":{\"tokensBefore\":120}}".to_owned();
+        let server = serve_unrelated(test_read, test_write, vec![compact]);
+        channel
+            .write_raw(&json!({"id": "m_cmd_1", "type": "compact"}))
+            .unwrap();
+        channel.retain_late_compact("m_cmd_1");
+        channel.clear_late_compact();
+        let data = channel
+            .request("get_state", json!({}), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(data["ok"], true);
+        assert_eq!(channel.next_event().await.unwrap()["n"], 1);
+        assert_eq!(channel.next_event().await.unwrap()["n"], 2);
+        assert!(channel.next_event().await.is_none());
+        server.await.unwrap();
+    }
+
     /// Без удержания или с чужим id поздний ответ отбрасывается как раньше, а
     /// снятие удержания (перезапуск, замена процесса) тоже его отбрасывает.
     #[tokio::test]
@@ -721,6 +850,169 @@ mod tests {
         assert!(!channel.late_prompt_failed());
         drop(channel);
         server.await.unwrap();
+    }
+
+    struct PartialBroken {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl AsyncWrite for PartialBroken {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let calls = self.get_mut().calls.clone();
+            let mut calls = calls.lock().unwrap();
+            calls.push(buf.len());
+            if calls.len() == 1 {
+                std::task::Poll::Ready(Ok(buf.len().min(8)))
+            } else {
+                std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        calls: usize,
+        released: bool,
+        waker: Option<std::task::Waker>,
+        bytes: Vec<u8>,
+    }
+
+    struct GatedWriter(std::sync::Arc<std::sync::Mutex<GateState>>);
+
+    impl AsyncWrite for GatedWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let state = self.get_mut().0.clone();
+            let mut state = state.lock().unwrap();
+            state.calls += 1;
+            if !state.released {
+                state.waker = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            state.bytes.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_reader_fails_flush_once_while_stdout_stays_live() {
+        let (stdin_writer, stdin_reader) = duplex(64);
+        drop(stdin_reader);
+        let (mut stdout_writer, channel_read) = duplex(64);
+        let mut channel = channel(stdin_writer, channel_read);
+        channel
+            .write_raw(&json!({"id": "m_compact", "type": "compact"}))
+            .unwrap();
+        let error = channel.flush().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(channel.out.is_empty());
+        assert_eq!(channel.out_pos, 0);
+        assert!(channel.writer.is_none());
+        assert!(
+            channel
+                .write_raw(&json!({"id": "m_2", "type": "compact"}))
+                .is_err()
+        );
+        stdout_writer
+            .write_all(b"{\"type\":\"event\",\"n\":1}\n")
+            .await
+            .unwrap();
+        assert_eq!(channel.next_event().await.unwrap()["n"], 1);
+    }
+
+    #[tokio::test]
+    async fn partial_write_failure_is_not_retried() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_stdout_writer, channel_read) = duplex(64);
+        let mut channel = channel(
+            PartialBroken {
+                calls: calls.clone(),
+            },
+            channel_read,
+        );
+        channel
+            .write_raw(&json!({"id": "m_compact", "type": "compact"}))
+            .unwrap();
+        let error = channel.flush().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert!(channel.out.is_empty());
+        assert_eq!(channel.out_pos, 0);
+        assert!(channel.writer.is_none());
+        let retry = channel.flush().await.unwrap_err();
+        assert_eq!(retry.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "a failed flush must not retry bytes or a broken writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_successful_flush_stays_pending_until_released() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(GateState::default()));
+        let (_stdout_writer, channel_read) = duplex(64);
+        let mut channel = channel(GatedWriter(state.clone()), channel_read);
+        channel
+            .write_raw(&json!({"id": "m_compact", "type": "compact"}))
+            .unwrap();
+        let expected = channel.out.clone();
+        let mut flush = Box::pin(channel.flush());
+        let first = tokio::select! {
+            biased;
+            result = &mut flush => Some(result),
+            () = std::future::ready(()) => None,
+        };
+        assert!(first.is_none(), "flush must stay pending, not fail");
+        {
+            let mut gate = state.lock().unwrap();
+            assert_eq!(gate.calls, 1);
+            gate.released = true;
+            if let Some(waker) = gate.waker.take() {
+                waker.wake();
+            }
+        }
+        flush.await.unwrap();
+        let gate = state.lock().unwrap();
+        assert_eq!(gate.bytes, expected);
+        drop(gate);
+        assert!(channel.out.is_empty());
+        assert!(channel.writer.is_some());
     }
 
     #[tokio::test]
