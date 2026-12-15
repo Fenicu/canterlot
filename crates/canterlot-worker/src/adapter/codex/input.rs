@@ -394,6 +394,7 @@ pub fn started_turn_id(result: &Value) -> Option<String> {
         .get("turn")
         .and_then(|turn| turn.get("id"))
         .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
         .map(str::to_owned)
 }
 

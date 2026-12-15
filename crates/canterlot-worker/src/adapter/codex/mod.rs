@@ -1124,7 +1124,7 @@ impl CodexAdapter {
             .and_then(|turn| turn.get("id"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if turn_id.is_empty() {
+        if turn_id.trim().is_empty() {
             return true;
         }
         let stale = match self.outbox.active() {
@@ -1795,8 +1795,8 @@ impl CodexAdapter {
                 }
             }
             Translated::TurnStarted { turn_id } => {
-                // Malformed main notification without an id must not touch a live turn.
-                if turn_id.is_empty() {
+                // Малоформатное главное уведомление без id не должно трогать живой ход.
+                if turn_id.trim().is_empty() {
                     return;
                 }
                 let active_conflict = self
@@ -3942,8 +3942,8 @@ impl CodexAdapter {
                     self.reject_turn_response(input.command_id, diagnostic);
                     return TransmitOutcome::Undetermined;
                 }
-                // Настройки хода фиксируются только после положительного
-                // correlation ответа, не до разбора/проверки turn.id.
+                // Настройки хода фиксируются только после положительной
+                // корреляции ответа, а не до разбора и проверки turn.id.
                 self.apply_settings_override(input.settings.as_ref());
                 self.begin_turn(&turn_id, input.command_id);
             }
@@ -5277,6 +5277,16 @@ mod turn_correlation_settings_tests {
         merged.adapter.settle_late_turn();
         assert_untouched(&merged);
         assert!(merged.adapter.pending_turn.is_none());
+
+        let mut blank = fixture();
+        insert_late_result(
+            &mut blank,
+            Ok(json!({"turn": {"id": "   ", "status": "inProgress"}})),
+        );
+        blank.adapter.settle_late_turn();
+        assert_untouched(&blank);
+        assert!(blank.adapter.pending_turn.is_none());
+        assert!(blank.adapter.outbox.active().is_none());
     }
 
     #[test]
