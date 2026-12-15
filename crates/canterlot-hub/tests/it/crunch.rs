@@ -3750,3 +3750,6 @@ mod exemption;
 // Сохранение общего эпизода, привязка пробуждения к намерению и порядок FK-замков.
 #[path = "crunch/wake_intent_episode.rs"]
 mod wake_intent_episode;
+
+#[path = "crunch/legacy_binding.rs"]
+mod legacy_binding;
