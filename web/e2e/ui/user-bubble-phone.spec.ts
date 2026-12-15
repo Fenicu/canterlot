@@ -7,10 +7,22 @@ import { expect, resizeViewport, test } from './fixtures';
 
 // Компактный пузырь владельца на телефоне: принятое сообщение одной строкой, действия — в меню «⋯».
 // Геометрию считает только браузер: jsdom переносы и размеры текста не меряет.
-test.use({ reducedMotion: 'reduce' });
+test.use({ reducedMotion: 'reduce', timezoneId: 'UTC' });
 
 const OWNER = '00000000-0000-4000-8000-0000000000d1';
 const AT = '2026-12-14T14:29:00.000Z';
+const FIXED_NOW = '2026-12-15T12:00:00.000Z';
+const AT_TODAY = '2026-12-15T11:47:00.000Z';
+const AT_OLD = '2026-01-05T14:29:00.000Z';
+const LONG_MAIN = 'мы подготовили вопросы для команды и теперь можем обсудить итоги работы';
+const LONG_ENDLINE = 'мы подготовили вопросы для команды и теперь можем обсудить итоги';
+const LONG_NEWLINE_END = 'мы подготовили вопросы для команды и теперь можем обсудить\nитоги';
+const LONG_PARAGRAPHS = [
+	'Первый абзац длинного сообщения владельца: мы обсудили очередь, проверили сроки, подготовили вопросы и договорились вернуться к планам после обеда.',
+	'Второй абзац: нужно сохранить полную ширину строк выше нижнего края, чтобы подпись времени не превращалась в постоянную колонку справа на всю переписку.',
+	'Третий абзац: проверить переносы, старую дату и длинные слова без горизонтальной прокрутки ленты.'
+].join('\n');
+const LONG_EXPLICIT_LINES = 'первая строка\nвторая строка\nитоги';
 
 function input(api: FakeHubApi, seq: string, text: string, patch: Partial<HistoryInput> = {}): HistoryInput {
 	return {
@@ -30,7 +42,7 @@ function input(api: FakeHubApi, seq: string, text: string, patch: Partial<Histor
 	};
 }
 
-async function boot(page: Page, seeds: (api: FakeHubApi, conversation: string) => void, theme: string = 'light') {
+async function boot(page: Page, seeds: (api: FakeHubApi, conversation: string) => void, theme: string = 'light', now?: string) {
 	const hub = new FakeHub();
 	const api = new FakeHubApi(hub);
 	const machine = seedMachine(api, {
@@ -59,6 +71,7 @@ async function boot(page: Page, seeds: (api: FakeHubApi, conversation: string) =
 	seeds(api, conversation);
 	await installChatRoutes(page, hub, api, OWNER);
 	await page.addInitScript((value) => localStorage.setItem('canterlot.theme', value), theme);
+	if (now) await page.clock.setFixedTime(new Date(now));
 	await page.goto(`/c/${conversation}`);
 	await expect(page.locator('[data-ready]').first()).toBeVisible({ timeout: 15_000 });
 	return { api, conversation };
@@ -398,6 +411,374 @@ test('меню высокого сообщения у низа ленты тож
 	const bubble = bubbleFor(page, 'строка 0 длинного').first();
 	await bubble.getByRole('button', { name: 'Действия с сообщением' }).tap();
 	expectMenuInsideFeed(await menuGeometry(page));
+});
+
+interface BubbleGeometry {
+	bubble: { x: number; y: number; width: number; height: number; left: number; right: number; top: number; bottom: number };
+	text: { x: number; y: number; width: number; height: number; top: number; bottom: number; content: string };
+	lines: { left: number; right: number; top: number; bottom: number; width: number }[];
+	time: { x: number; y: number; width: number; height: number; left: number; right: number; top: number; bottom: number; text: string };
+	more: { left: number; right: number; top: number; bottom: number; width: number; height: number; marginTop: number; marginBottom: number; hit: boolean };
+	lineHeight: number;
+	textTimeHit: boolean;
+	moreHit: boolean;
+	inside: boolean;
+	overlapMore: boolean;
+	overlapTime: boolean;
+	feed: { scrollWidth: number; clientWidth: number };
+}
+
+/** Точный пузырь по полному тексту: иначе короткий текст и префикс длинного совпадают. */
+async function exactBubble(page: Page, text: string): Promise<import('@playwright/test').Locator> {
+	const bubbles = page.locator('article.bubble');
+	const count = await bubbles.count();
+	for (let i = 0; i < count; i++) {
+		const candidate = bubbles.nth(i);
+		if ((await candidate.locator('.text').textContent()) === text) return candidate;
+	}
+	throw new Error(`пузырь не найден: ${text}`);
+}
+
+async function bubbleGeometry(bubble: import('@playwright/test').Locator): Promise<BubbleGeometry> {
+	return bubble.evaluate((el) => {
+		const textEl = el.querySelector('.text') as HTMLElement;
+		const range = document.createRange();
+		range.selectNodeContents(textEl);
+		const lines: { left: number; right: number; top: number; bottom: number; width: number }[] = [];
+		for (const rect of [...range.getClientRects()].filter((entry) => entry.width > 0.5)) {
+			let line = lines.find((entry) => Math.abs(entry.top - rect.top) < 3);
+			if (!line) {
+				line = { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: 0 };
+				lines.push(line);
+			}
+			line.left = Math.min(line.left, rect.left);
+			line.right = Math.max(line.right, rect.right);
+			line.top = Math.min(line.top, rect.top);
+			line.bottom = Math.max(line.bottom, rect.bottom);
+		}
+		for (const line of lines) line.width = line.right - line.left;
+		const b = el.getBoundingClientRect();
+		const t = textEl.getBoundingClientRect();
+		const timeEl = el.querySelector('.status time') as HTMLElement;
+		const time = timeEl.getBoundingClientRect();
+		const moreEl = el.querySelector('.bubble-more') as HTMLElement;
+		const more = moreEl.getBoundingClientRect();
+		const moreStyle = getComputedStyle(moreEl);
+		const morePoint = document.elementFromPoint(more.left + more.width / 2, more.top + more.height / 2);
+		const timePoint = document.elementFromPoint(time.left + time.width / 2, time.top + time.height / 2);
+		const feed = el.closest('.feed-wrap') as HTMLElement;
+		const overlaps = (a: DOMRect, line: { left: number; right: number; top: number; bottom: number }) =>
+			a.left < line.right && a.right > line.left && a.top < line.bottom && a.bottom > line.top;
+		return {
+			bubble: { x: b.x, y: b.y, width: b.width, height: b.height, left: b.left, right: b.right, top: b.top, bottom: b.bottom },
+			text: { x: t.x, y: t.y, width: t.width, height: t.height, top: t.top, bottom: t.bottom, content: textEl.textContent },
+			lines: lines.map((line) => ({ ...line })),
+			time: { x: time.x, y: time.y, width: time.width, height: time.height, left: time.left, right: time.right, top: time.top, bottom: time.bottom, text: timeEl.textContent },
+			more: {
+				left: more.left, right: more.right, top: more.top, bottom: more.bottom, width: more.width, height: more.height,
+				marginTop: parseFloat(moreStyle.marginTop), marginBottom: parseFloat(moreStyle.marginBottom),
+				hit: morePoint === moreEl || moreEl.contains(morePoint)
+			},
+			lineHeight: parseFloat(getComputedStyle(textEl).lineHeight),
+			textTimeHit: timePoint === timeEl || timeEl.contains(timePoint),
+			moreHit: morePoint === moreEl || moreEl.contains(morePoint),
+			inside: more.left >= b.left - 0.5 && more.right <= b.right + 0.5 && more.top >= b.top - 0.5 && more.bottom <= b.bottom + 0.5,
+			overlapMore: lines.some((line) => overlaps(moreEl.getBoundingClientRect(), line)),
+			overlapTime: lines.some((line) => overlaps(time, line)),
+			feed: { scrollWidth: feed.scrollWidth, clientWidth: feed.clientWidth }
+		};
+	});
+}
+
+interface CompactFault {
+	text: string;
+	stamp: string;
+	w: number;
+	h: number;
+	lines: number[];
+	faults: string[];
+	hits: [boolean, boolean];
+	css: string | null;
+}
+
+async function settledFrames(page: Page) {
+	await page.evaluate(async () => {
+		await document.fonts.ready;
+		for (let i = 0; i < 8; i++) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+	});
+}
+
+/** Все смонтированные компактные пузыри без прокрутки к ним: геометрия и реальные попадания. */
+async function compactFaults(page: Page): Promise<CompactFault[]> {
+	return page.locator('article.bubble[data-compact]').evaluateAll((nodes) =>
+		nodes.map((node) => {
+			const el = node as HTMLElement;
+			const text = el.querySelector('.text') as HTMLElement;
+			const more = el.querySelector('.bubble-more') as HTMLElement;
+			const time = el.querySelector('.status time') as HTMLElement;
+			const b = el.getBoundingClientRect();
+			const k = more.getBoundingClientRect();
+			const d = time.getBoundingClientRect();
+			const feed = el.closest('.feed-wrap') as HTMLElement;
+			const range = document.createRange();
+			range.selectNodeContents(text);
+			const lines = [...range.getClientRects()].filter((rect) => rect.width > 0.5);
+			const overlap = (rect: DOMRect) =>
+				lines.some((line) => line.right > rect.left + 0.01 && line.left < rect.right - 0.01 && line.bottom > rect.top + 0.01 && line.top < rect.bottom - 0.01);
+			const inside = (rect: DOMRect) => rect.left >= b.left - 0.1 && rect.top >= b.top - 0.1 && rect.right <= b.right + 0.1 && rect.bottom <= b.bottom + 0.1;
+			const kPoint = document.elementFromPoint(k.left + k.width / 2, k.top + k.height / 2);
+			const dPoint = document.elementFromPoint(d.left + d.width / 2, d.top + d.height / 2);
+			const faults = [
+				overlap(k) && 'menu',
+				overlap(d) && 'time',
+				!inside(k) && 'escaped',
+				!inside(d) && 'offtime',
+				k.width < 44 && 'width',
+				k.height < 44 && 'height',
+				feed.scrollWidth > feed.clientWidth + 1 && 'overflow',
+				d.right > k.left + 0.1 && 'cross'
+			].filter(Boolean) as string[];
+			return {
+				text: text.textContent ?? '',
+				stamp: time.textContent ?? '',
+				w: b.width,
+				h: b.height,
+				lines: lines.map((line) => Math.round(line.width)),
+				faults,
+				hits: [kPoint !== null && more.contains(kPoint), dPoint !== null && time.contains(dPoint)] as [boolean, boolean],
+				css: el.getAttribute('style')
+			};
+		})
+	);
+}
+
+function expectNoCompactFaults(rows: CompactFault[], label: string) {
+	for (const row of rows) {
+		expect(row.faults, `${label}: ${row.text.slice(-28)} (${row.w}×${row.h}, ${row.stamp}, ${row.css})`).toEqual([]);
+	}
+}
+
+function expectCleanBubble(geo: BubbleGeometry, label: string) {
+	expect(geo.inside, `${label}: «⋯» выходит за пузырь`).toBe(true);
+	expect(geo.overlapMore, `${label}: «⋯» залезает на строку текста`).toBe(false);
+	expect(geo.overlapTime, `${label}: время залезает на строку текста`).toBe(false);
+	expect(geo.more.marginTop, `${label}: верхнее поле «⋯» отрицательное`).toBeGreaterThanOrEqual(0);
+	expect(geo.more.marginBottom, `${label}: нижнее поле «⋯» отрицательное`).toBeGreaterThanOrEqual(0);
+	expect(geo.more.width, `${label}: цель «⋯» уже целевой`).toBeGreaterThanOrEqual(44);
+	expect(geo.more.height, `${label}: цель «⋯» ниже целевой`).toBeGreaterThanOrEqual(44);
+	expect(geo.moreHit, `${label}: центр «⋯» перекрыт другим элементом`).toBe(true);
+	expect(geo.textTimeHit, `${label}: центр времени перекрыт другим элементом`).toBe(true);
+	expect(geo.feed.scrollWidth, `${label}: лента прокручивается вбок`).toBeLessThanOrEqual(geo.feed.clientWidth + 1);
+	expect(geo.time.right, `${label}: время и «⋯» не собраны вместе`).toBeLessThanOrEqual(geo.more.left);
+	expect(
+		Math.abs(geo.time.top + geo.time.height / 2 - (geo.more.top + geo.more.height / 2)),
+		`${label}: время и «⋯» разъехались по вертикали`
+	).toBeLessThan(4);
+}
+
+test('длинное принятое сообщение на телефоне не тратит высокий пустой футер', async ({ page }) => {
+	test.skip(test.info().project.name !== 'phone', 'проверка телефона');
+	await boot(page, (api, conversation) => {
+		seedInput(api, conversation, input(api, '2', 'тест подсказок', { created_at: AT_TODAY }));
+		seedInput(api, conversation, input(api, '4', LONG_MAIN, { created_at: AT_TODAY }));
+		seedInput(api, conversation, input(api, '6', LONG_ENDLINE, { created_at: AT_TODAY }));
+		seedInput(api, conversation, input(api, '8', LONG_MAIN, { created_at: AT_OLD }));
+		seedInput(api, conversation, input(api, '10', LONG_PARAGRAPHS, { created_at: AT_TODAY }));
+		seedInput(api, conversation, input(api, '12', LONG_EXPLICIT_LINES, { created_at: AT_TODAY }));
+		seedInput(api, conversation, input(api, '14', LONG_NEWLINE_END, { created_at: AT_TODAY }));
+	}, 'light', FIXED_NOW);
+	await resizeViewport(page, { width: 384, height: 915 });
+	const feedBeforeScroll = await page.locator('.feed-wrap').evaluate((el) => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }));
+	expect(feedBeforeScroll.scrollWidth, 'лента прокручивается вбок до прокрутки к пузырям').toBeLessThanOrEqual(feedBeforeScroll.clientWidth + 1);
+
+	const shortBubble = await exactBubble(page, 'тест подсказок');
+	const mainBubble = await exactBubble(page, LONG_MAIN);
+	const endlineBubble = await exactBubble(page, LONG_ENDLINE);
+	const oldBubble = page.locator('article.bubble').filter({ has: page.locator('.status time', { hasText: 'янв' }) }).first();
+	const longBubble = await exactBubble(page, LONG_PARAGRAPHS);
+	const explicitBubble = await exactBubble(page, LONG_EXPLICIT_LINES);
+	const newlineEndBubble = await exactBubble(page, LONG_NEWLINE_END);
+
+	// Короткое сообщение остаётся одной строкой.
+	await shortBubble.scrollIntoViewIfNeeded();
+	let geo = await bubbleGeometry(shortBubble);
+	expectCleanBubble(geo, 'короткое');
+	expect(geo.bubble.height, 'короткое: пузырь вырос выше одной строки').toBeLessThanOrEqual(56);
+	expect(geo.bubble.width, 'короткое: пузырь шире компактного').toBeLessThan(280);
+	expect(geo.time.text).toBe('11:47');
+
+	// Главный пример: две почти полные строки на базе, подпись должна делить высоту с текстом.
+	await mainBubble.scrollIntoViewIfNeeded();
+	geo = await bubbleGeometry(mainBubble);
+	expectCleanBubble(geo, 'основное');
+	expect(geo.text.content, 'текст сообщения изменился').toBe(LONG_MAIN);
+	expect(geo.bubble.height, 'основное: остался высокий пустой футер').toBeLessThanOrEqual(82);
+	expect(geo.more.top, 'основное: «⋯» всё ещё под отдельной строкой текста').toBeLessThan(geo.text.bottom - 1);
+	expect(geo.bubble.height, 'основное: высота больше строк текста и полей').toBeLessThanOrEqual(geo.lines.length * geo.lineHeight + 13);
+	expect(geo.time.text).toBe('11:47');
+
+	// Две строки с коротким хвостом.
+	await endlineBubble.scrollIntoViewIfNeeded();
+	geo = await bubbleGeometry(endlineBubble);
+	expectCleanBubble(geo, 'короткий хвост');
+	expect(geo.bubble.height, 'короткий хвост: пузырь вышел за строку с подписью').toBeLessThanOrEqual(82);
+	expect(geo.bubble.height).toBeLessThanOrEqual(geo.lines.length * geo.lineHeight + 13);
+
+	// Старая дата остаётся видимой, а подпись не наезжает на строки.
+	await oldBubble.scrollIntoViewIfNeeded();
+	geo = await bubbleGeometry(oldBubble);
+	expectCleanBubble(geo, 'старая дата');
+	expect(geo.time.text, 'старая дата пропала').toContain('янв');
+	expect(geo.bubble.height, 'старая дата: пузырь выше прежнего').toBeLessThan(108);
+	expect(geo.bubble.height).toBeLessThanOrEqual(geo.lines.length * geo.lineHeight + 13);
+
+	// Длинные абзацы не получают постоянную колонку справа.
+	await longBubble.scrollIntoViewIfNeeded();
+	geo = await bubbleGeometry(longBubble);
+	expectCleanBubble(geo, 'длинные абзацы');
+	expect(Math.max(...geo.lines.map((line) => line.width)), 'длинные абзацы: текст сузился постоянной колонкой').toBeGreaterThan(geo.text.width - 60);
+	expect(geo.bubble.height, 'длинные абзацы: высота больше строк текста и полей').toBeLessThanOrEqual(geo.lines.length * geo.lineHeight + 13);
+
+	// Явные переводы строк и короткий последний ряд.
+	await explicitBubble.scrollIntoViewIfNeeded();
+	geo = await bubbleGeometry(explicitBubble);
+	expectCleanBubble(geo, 'явные строки');
+	expect(geo.text.content, 'явные переводы строк потерялись').toBe(LONG_EXPLICIT_LINES);
+	expect(geo.lines.length, 'явные строки слились').toBe(3);
+	expect(geo.bubble.height).toBeLessThanOrEqual(geo.lines.length * geo.lineHeight + 13);
+
+	await newlineEndBubble.scrollIntoViewIfNeeded();
+	geo = await bubbleGeometry(newlineEndBubble);
+	expectCleanBubble(geo, 'длинная строка с коротким концом');
+	expect(geo.text.content).toBe(LONG_NEWLINE_END);
+	expect(geo.bubble.height, 'длинная строка с коротким концом: пузырь вырос').toBeLessThan(106);
+	expect(geo.bubble.height).toBeLessThanOrEqual(geo.lines.length * geo.lineHeight + 13);
+
+	await page.screenshot({ path: 'e2e/tmp/task321-phone-384.png' });
+});
+
+test('время и «⋯» в сжатом длинном пузыре независимо открывают подсказку и меню', async ({ page }) => {
+	test.skip(test.info().project.name !== 'phone', 'проверка телефона');
+	await boot(page, (api, conversation) => {
+		seedInput(api, conversation, input(api, '2', LONG_MAIN, { created_at: AT_TODAY }));
+	}, 'light', FIXED_NOW);
+	await resizeViewport(page, { width: 384, height: 915 });
+	const bubble = await exactBubble(page, LONG_MAIN);
+	await bubble.scrollIntoViewIfNeeded();
+	const time = bubble.locator('.status time');
+	const more = bubble.getByRole('button', { name: 'Действия с сообщением' });
+	const menu = page.getByRole('menu', { name: 'Действия с сообщением' });
+	const tip = page.getByRole('tooltip');
+
+	await time.tap();
+	await expect(tip).toBeVisible();
+	await expect(tip).toContainText('2026');
+	await expect(menu).toHaveCount(0);
+
+	await more.tap();
+	await expect(menu).toBeVisible();
+	await expect(tip).toHaveCount(0);
+
+	await page.locator('.chat-header').tap();
+	await expect(menu).toBeHidden();
+
+	// Долгая выдержка на тексте длинного пузыря открывает то же меню и не закрывается отпусканием.
+	const textBox = (await bubble.locator('.text').boundingBox())!;
+	const client = await page.context().newCDPSession(page);
+	await client.send('Input.dispatchTouchEvent', {
+		type: 'touchStart',
+		touchPoints: [{ x: textBox.x + 8, y: textBox.y + 8, id: 3 }]
+	});
+	await expect(menu).toBeVisible({ timeout: 5_000 });
+	await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+	await expect(menu).toBeVisible();
+	await page.locator('.chat-header').tap();
+	await expect(menu).toBeHidden();
+});
+
+test('старая дата и 125% шрифт не оставляют подпись на строках текста', async ({ page }) => {
+	test.skip(test.info().project.name !== 'phone', 'проверка телефона');
+	const texts = [
+		'Давайте обсудим подробно результаты. Нужно проверить остальные задачи и отправить',
+		'Давайте обсудим сегодня результаты. Нужно проверить остальные задачи и отправить кратко',
+		'Давайте обсудим дальше результаты. Нужно проверить остальные задачи и отправить',
+		'Давайте обсудим подробно результаты. Нужно проверить остальные задачи и отп'
+	];
+	await page.setViewportSize({ width: 384, height: 915 });
+	await boot(page, (api, conversation) => {
+		texts.forEach((text, index) => seedInput(api, conversation, input(api, String(2 + index * 2), text, { created_at: AT_OLD })));
+	}, 'light', FIXED_NOW);
+	for (const width of [384, 360]) {
+		await page.setViewportSize({ width, height: 915 });
+		await page.evaluate(() => {
+			document.documentElement.style.fontSize = '125%';
+		});
+		await settledFrames(page);
+		const rows = await compactFaults(page);
+		expect(rows.length, `ширина ${width}: не все пузыри смонтированы`).toBe(texts.length);
+		expectNoCompactFaults(rows, `ширина ${width}, 125%`);
+		expect(rows.every((row) => row.hits[0] && row.hits[1]), `ширина ${width}: центр подписи не нажимается`).toBe(true);
+	}
+});
+
+test('смена размера и масштаба сбрасывает старую раскладку подписи', async ({ page }) => {
+	test.skip(test.info().project.name !== 'phone', 'проверка телефона');
+	const texts = [
+		'Сохрани список замечаний в файле.',
+		'Давайте обсудим подробно результаты. Нужно проверить остальные задачи и отп',
+		'Давайте обсудим дальше результаты. Нужно проверить остальные задачи и отправить',
+		'Собрались выбрать место встречи и можем уже обсудить дату.',
+		'Всё готово для обсуждения?',
+		'Короткий абзац с хвостом\nДа',
+		'Что уже успели проверить?',
+		'Да',
+		'Запиши, что получилось, и подведи итоги.'
+	];
+	await page.setViewportSize({ width: 384, height: 1400 });
+	await boot(page, (api, conversation) => {
+		texts.forEach((text, index) => seedInput(api, conversation, input(api, String(2 + index * 2), text, { created_at: index % 4 === 1 ? AT_OLD : AT_TODAY })));
+	}, 'light', FIXED_NOW);
+	const steps: [number, number][] = [[384, 100], [360, 100], [390, 100], [412, 100], [384, 125], [360, 125], [412, 125], [320, 100], [384, 100]];
+	for (const [width, percent] of steps) {
+		await page.setViewportSize({ width, height: 1400 });
+		await page.evaluate((value) => {
+			document.documentElement.style.fontSize = `${value}%`;
+		}, percent);
+		await settledFrames(page);
+		const rows = await compactFaults(page);
+		expect(rows.length, `${width}/${percent}%: не все пузыри смонтированы`).toBe(texts.length);
+		expectNoCompactFaults(rows, `${width}/${percent}%`);
+		expect(rows.every((row) => row.hits[0] && row.hits[1]), `${width}/${percent}%: центр подписи не нажимается`).toBe(true);
+	}
+});
+
+test('выделение текста и нажатия не задевают время и «⋯»', async ({ page }) => {
+	test.skip(test.info().project.name !== 'phone', 'проверка телефона');
+	const msg = 'Сверим список задач после обеда и обсудим результаты за сегодня.';
+	await page.setViewportSize({ width: 384, height: 800 });
+	await boot(page, (api, conversation) => {
+		seedInput(api, conversation, input(api, '2', 'Хорошо', { created_at: AT_TODAY }));
+		seedInput(api, conversation, input(api, '4', LONG_MAIN, { created_at: AT_TODAY }));
+		seedInput(api, conversation, input(api, '6', msg, { created_at: AT_TODAY }));
+	}, 'light', FIXED_NOW);
+	await settledFrames(page);
+	const bubble = await exactBubble(page, msg);
+	await expect(bubble).toBeVisible();
+	const geo = await bubbleGeometry(bubble);
+	expectCleanBubble(geo, 'выделение');
+	expect(geo.moreHit).toBe(true);
+	expect(geo.textTimeHit).toBe(true);
+	const first = geo.lines[0]!;
+	const last = geo.lines.at(-1)!;
+	await page.mouse.move(first.left + 3, first.top + 7);
+	await page.mouse.down();
+	await page.mouse.move(last.right - 1, last.bottom - 6, { steps: 12 });
+	await page.mouse.up();
+	const selected = await page.evaluate(() => window.getSelection()?.toString() ?? '');
+	expect(selected, 'выделение не прошло по тексту').toContain('список задач');
+	expect(selected).toContain('результаты');
+	expect(selected, 'в выделение попало время').not.toContain('11:47');
+	await page.evaluate(() => window.getSelection()?.removeAllRanges());
 });
 
 test('долгая выдержка с движением не открывает меню; на широкой ленте выдержка не работает', async ({ page }) => {

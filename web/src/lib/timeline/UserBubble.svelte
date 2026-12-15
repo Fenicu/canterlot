@@ -1,3 +1,102 @@
+<script module lang="ts">
+  type FeedListener = (narrow: boolean, changed: boolean) => void;
+  interface FeedWatch {
+    wrap: Element;
+    narrow: boolean;
+    width: number;
+    root: number;
+    listeners: FeedListener[];
+  }
+  const feeds: FeedWatch[] = [];
+  let feedObserver: ResizeObserver | null = null;
+  let htmlObserver: MutationObserver | null = null;
+  let resizeBound = false;
+
+  function rootFontSize(): number {
+    return parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  }
+
+  function feedState(wrap: Element): { narrow: boolean; width: number; root: number } {
+    const width = wrap.getBoundingClientRect().width;
+    const root = rootFontSize();
+    return { narrow: width <= 40 * root, width, root };
+  }
+
+  function syncFeed(watch: FeedWatch): void {
+    if (!watch.wrap.isConnected) return;
+    const next = feedState(watch.wrap);
+    const modeChanged = next.narrow !== watch.narrow;
+    const metricsChanged = next.width !== watch.width || next.root !== watch.root;
+    watch.narrow = next.narrow;
+    watch.width = next.width;
+    watch.root = next.root;
+    if (!modeChanged && !(next.narrow && metricsChanged)) return;
+    for (const listener of [...watch.listeners]) listener(next.narrow, modeChanged || metricsChanged);
+  }
+
+  function onWindowResize(): void {
+    for (const watch of [...feeds]) syncFeed(watch);
+  }
+
+  function bindGlobal(): void {
+    if (resizeBound || typeof window === 'undefined') return;
+    resizeBound = true;
+    window.addEventListener('resize', onWindowResize);
+    if (typeof MutationObserver !== 'undefined') {
+      htmlObserver = new MutationObserver(() => {
+        for (const watch of [...feeds]) syncFeed(watch);
+      });
+      htmlObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] });
+    }
+    if (typeof ResizeObserver !== 'undefined') {
+      feedObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const watch = feeds.find((candidate) => candidate.wrap === entry.target);
+          if (watch) syncFeed(watch);
+        }
+      });
+    }
+  }
+
+  function unbindGlobalIfEmpty(): void {
+    if (feeds.length > 0 || !resizeBound) return;
+    resizeBound = false;
+    window.removeEventListener('resize', onWindowResize);
+    htmlObserver?.disconnect();
+    htmlObserver = null;
+    feedObserver?.disconnect();
+    feedObserver = null;
+  }
+
+  /** Один наблюдатель ширины ленты на ленту, а не по слушателю на каждый пузырь. */
+  function subscribeFeedNarrow(wrap: Element | null, listener: FeedListener): () => void {
+    if (!wrap) {
+      listener(true, true);
+      return () => {};
+    }
+    let watch = feeds.find((candidate) => candidate.wrap === wrap);
+    if (!watch) {
+      bindGlobal();
+      watch = { wrap, ...feedState(wrap), listeners: [] };
+      feeds.push(watch);
+      feedObserver?.observe(wrap);
+    }
+    watch.listeners.push(listener);
+    listener(watch.narrow, true);
+    return () => {
+      const current = feeds.find((candidate) => candidate.wrap === wrap);
+      if (!current) return;
+      const index = current.listeners.indexOf(listener);
+      if (index >= 0) current.listeners.splice(index, 1);
+      if (current.listeners.length > 0) return;
+      feedObserver?.unobserve(wrap);
+      const feedIndex = feeds.indexOf(current);
+      if (feedIndex >= 0) feeds.splice(feedIndex, 1);
+      unbindGlobalIfEmpty();
+    };
+  }
+</script>
+
 <script lang="ts">
   import { getRuntime } from '#lib/app/runtime.js';
   import { errorText } from '#lib/api/errors.js';
@@ -139,6 +238,18 @@
   const canBranch = $derived(onBranch !== undefined && !rewound && !editing && branchableInput(input));
   const canRewind = $derived(onRewind !== undefined && !editing && rewindableInput(input));
   const hasActions = $derived(canBookmark || canBranch || canRewind);
+  // Подпись у нижнего правого края делят высоту с последними строками только у простого
+  // принятого текста в узкой ленте; происхождение, предисловие и правка остаются прежними.
+  const endflow = $derived(
+    accepted &&
+      !editing &&
+      input.attachments.length === 0 &&
+      input.origin == null &&
+      input.preface === undefined &&
+      input.revision <= 1 &&
+      !unsure &&
+      (stampAt !== null || hasActions)
+  );
 
   // Узкая лента: постоянная обойма действий съедала отдельную строку ради трёх значков,
   // поэтому там одна кнопка «⋯» открывает то же меню. Кнопка и ожидание живут здесь,
@@ -246,6 +357,190 @@
   // Пока действий не осталось (сообщение откачено, началась правка), открытое меню бесцельно.
   $effect(() => {
     if (!hasActions) menuOpen = false;
+  });
+
+  const END_SAFE = 'data-endflow-safe';
+  const END_PROPS = ['--end-cluster', '--end-width', '--end-start', '--end-shape', '--end-shift'];
+  const MAX_EXTRA_LINES = 4;
+  const MAX_PASSES = 6;
+
+  function clearEndVars(node: HTMLElement): void {
+    for (const prop of END_PROPS) node.style.removeProperty(prop);
+  }
+
+  /** Обычный поток компактного пузыря: подпись снова в строке после текста, без обтекания. */
+  function applySafeFlow(node: HTMLElement): void {
+    clearEndVars(node);
+    node.setAttribute(END_SAFE, '');
+  }
+
+  /** Проверка уже разложенного DOM: цель внутри пузыря, строки не задеты, лишней высоты нет. */
+  function endflowLayoutOk(node: HTMLElement): boolean {
+    const text = node.querySelector<HTMLElement>('.text');
+    const row = node.querySelector<HTMLElement>('.status-row');
+    const more = node.querySelector<HTMLElement>('.bubble-more');
+    const time = node.querySelector<HTMLElement>('.status time');
+    if (!text || !row || !more || !time || !node.getClientRects().length) return false;
+    const bubble = node.getBoundingClientRect();
+    if (bubble.width <= 0 || bubble.height <= 0) return false;
+    const rowRect = row.getBoundingClientRect();
+    const moreRect = more.getBoundingClientRect();
+    const timeRect = time.getBoundingClientRect();
+    const inside = (rect: DOMRect) =>
+      rect.left >= bubble.left - 0.5 && rect.top >= bubble.top - 0.5 && rect.right <= bubble.right + 0.5 && rect.bottom <= bubble.bottom + 0.5;
+    if (!inside(rowRect) || !inside(moreRect) || !inside(timeRect)) return false;
+    if (moreRect.width < 43.5 || moreRect.height < 43.5) return false;
+    if (timeRect.right > moreRect.left + 0.1) return false;
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    const lines = [...range.getClientRects()].filter((rect) => rect.width > 0.5);
+    const overlap = (a: DOMRect, b: DOMRect) =>
+      a.left < b.right - 0.1 && a.right > b.left + 0.1 && a.top < b.bottom - 0.1 && a.bottom > b.top + 0.1;
+    if (lines.some((line) => overlap(rowRect, line) || overlap(moreRect, line) || overlap(timeRect, line))) return false;
+    if (!node.hasAttribute(END_SAFE)) {
+      const style = getComputedStyle(node);
+      const padding = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+      const expected = text.getBoundingClientRect().height + padding;
+      if (Math.abs(bubble.height - expected) > 1) return false;
+    }
+    const feed = node.closest('.feed-wrap');
+    if (feed && feed.scrollWidth > feed.clientWidth + 1) return false;
+    return true;
+  }
+
+  function endflowInputKey(node: HTMLElement): string {
+    const text = node.querySelector<HTMLElement>('.text');
+    const row = node.querySelector<HTMLElement>('.status-row');
+    if (!text || !row) return '';
+    const style = getComputedStyle(node);
+    const textStyle = getComputedStyle(text);
+    const textRect = text.getBoundingClientRect();
+    return [
+      node.getBoundingClientRect().width.toFixed(2),
+      textRect.width.toFixed(2),
+      textRect.height.toFixed(2),
+      row.getBoundingClientRect().width.toFixed(2),
+      text.textContent ?? '',
+      textStyle.font,
+      textStyle.lineHeight,
+      style.getPropertyValue('--target'),
+      style.getPropertyValue('--s3'),
+      style.getPropertyValue('--s4'),
+      style.getPropertyValue('--s5')
+    ].join('|');
+  }
+
+  /** Поток текста вокруг подписи задаёт CSS; скрипт ищет ограниченный устойчивый сдвиг формы. */
+  function alignEndflow(node: HTMLElement): void {
+    const text = node.querySelector<HTMLElement>('.text');
+    const row = node.querySelector<HTMLElement>('.status-row');
+    if (!text || !row || !node.getClientRects().length) return;
+    node.removeAttribute(END_SAFE);
+    clearEndVars(node);
+    const style = getComputedStyle(node);
+    const token = (name: string, fallback: number) => parseFloat(style.getPropertyValue(name)) || fallback;
+    const target = token('--target', 44);
+    const gap = token('--s5', 10);
+    const cluster = row.getBoundingClientRect().width;
+    if (cluster <= 0) return;
+    node.style.setProperty('--end-width', `${cluster + gap}px`);
+    const textStyle = getComputedStyle(text);
+    const fontSize = parseFloat(textStyle.fontSize) || 15;
+    const baseLh = parseFloat(textStyle.lineHeight) || fontSize * token('--lh-body', 1.5);
+    const single = text.getBoundingClientRect().height <= baseLh * 1.5;
+    if (single) node.style.setProperty('--end-shift', `${Math.max(0, (target - baseLh) / 2)}px`);
+    let chosen = false;
+    const maxExtra = single ? 0 : MAX_EXTRA_LINES;
+    for (let extra = 0; extra <= maxExtra && !chosen; extra++) {
+      const shapeHeight = single ? baseLh : target + extra * baseLh;
+      node.style.setProperty('--end-shape', `${shapeHeight}px`);
+      let start = 0;
+      let seen = '';
+      node.style.setProperty('--end-start', '0px');
+      for (let pass = 0; pass < MAX_PASSES; pass++) {
+        const height = text.getBoundingClientRect().height;
+        const nextStart = Math.max(0, height - shapeHeight);
+        if (Math.abs(nextStart - start) < 0.25) {
+          if (endflowLayoutOk(node)) chosen = true;
+          break;
+        }
+        const key = `|${Math.round(height * 100)}:${Math.round(start * 100)}|`;
+        if (seen.includes(key)) break;
+        seen += key;
+        start = nextStart;
+        node.style.setProperty('--end-start', `${start}px`);
+      }
+      if (!chosen) node.style.setProperty('--end-start', '0px');
+    }
+    if (!chosen) applySafeFlow(node);
+  }
+
+  $effect(() => {
+    if (!endflow || !host) return;
+    void input.text;
+    void today;
+    void stampAt;
+    void hasActions;
+    const node = host;
+    let narrow = false;
+    let frame = 0;
+    let observer: ResizeObserver | null = null;
+    let verifiedKey = '';
+
+    const teardownNarrow = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      observer?.disconnect();
+      observer = null;
+      narrow = false;
+      verifiedKey = '';
+      clearEndVars(node);
+      node.removeAttribute(END_SAFE);
+    };
+
+    const align = () => {
+      frame = 0;
+      if (!narrow || !node.isConnected || !node.getClientRects().length) return;
+      const key = endflowInputKey(node);
+      if (key && key === verifiedKey && endflowLayoutOk(node)) return;
+      alignEndflow(node);
+      if (!endflowLayoutOk(node)) applySafeFlow(node);
+      verifiedKey = endflowInputKey(node);
+    };
+
+    const setupNarrow = () => {
+      if (narrow) return;
+      narrow = true;
+      if (typeof ResizeObserver !== 'undefined') {
+        observer = new ResizeObserver(() => {
+          if (frame) return;
+          frame = requestAnimationFrame(align);
+        });
+        observer.observe(node);
+        const text = node.querySelector<HTMLElement>('.text');
+        const row = node.querySelector<HTMLElement>('.status-row');
+        if (text) observer.observe(text);
+        if (row) observer.observe(row);
+      }
+      align();
+    };
+
+    const unsubscribe = subscribeFeedNarrow(node.closest('.feed-wrap'), (isNarrow, changed) => {
+      if (!isNarrow) {
+        if (narrow) teardownNarrow();
+        return;
+      }
+      if (!narrow) {
+        setupNarrow();
+        return;
+      }
+      if (changed) align();
+    });
+
+    return () => {
+      unsubscribe();
+      teardownNarrow();
+    };
   });
 
   // Долгое нажатие пальцем — второй вход в то же меню, только в узкой ленте, где видна «⋯»:
@@ -452,6 +747,7 @@
   data-origin={input.origin?.kind}
   data-optimistic={input.optimistic ? '' : undefined}
   data-compact={accepted && !editing && input.attachments.length === 0 ? '' : undefined}
+  data-endflow={endflow ? '' : undefined}
   data-jump={highlight ? '' : undefined}
   tabindex={highlight ? -1 : undefined}
   onpointerdown={pressStart}
@@ -682,6 +978,39 @@
     .bubble[data-compact] .origin, .bubble[data-compact] .preface { flex-basis: 100%; }
     .bubble[data-compact] .status-row { flex-direction: row; flex-wrap: nowrap; align-items: center; flex: 0 1 auto; margin-left: auto; gap: var(--s4); row-gap: var(--s2); }
     .bubble[data-compact] .edited { flex-basis: 100%; }
+    /* Простой принятый текст в узкой ленте обтекает правый нижний кластер времени и «⋯»:
+       текст остаётся обычным потоком, а крайние строки сами уступают место подписи без
+       постоянной колонки и отдельной строки футера. */
+    .bubble[data-endflow]:not([data-endflow-safe]) {
+      --end-zero: calc(var(--s0) * var(--hairline));
+      --end-width: var(--end-zero);
+      --end-start: var(--end-zero);
+      --end-shape: var(--end-zero);
+      --end-shift: var(--end-zero);
+      display: block;
+      width: fit-content;
+      padding-block: calc(var(--s3) + var(--end-shift));
+    }
+    .bubble[data-endflow]:not([data-endflow-safe]) .text::before {
+      content: '';
+      float: right;
+      width: var(--end-width);
+      height: calc(var(--end-start) + var(--end-shape));
+      shape-outside: inset(var(--end-start) var(--s0) var(--s0) var(--s0));
+    }
+    .bubble[data-endflow]:not([data-endflow-safe]) .status-row {
+      position: absolute;
+      inset-inline-end: var(--s6);
+      inset-block-end: var(--s3);
+      flex: none;
+      flex-direction: row;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: var(--s4);
+      width: max-content;
+      margin: var(--s0);
+    }
+    .bubble[data-endflow]:not([data-endflow-safe]) .bubble-more { align-self: center; }
   }
   [data-state='rejected'] .status { color: var(--danger); font-weight: var(--weight-medium); }
   [data-state='acceptance_unconfirmed'] .status { color: var(--warning); }
