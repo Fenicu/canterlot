@@ -317,6 +317,10 @@ pub struct CodexAdapter {
     multiple_choice_fresh_pending: bool,
     /// Последнее эхо userMessage основного треда: команда и ход сообщения.
     proof_echo: Option<(Uuid, String)>,
+    /// Активный ход, опровергнутый новым main turn/started до ответа turn/start.
+    contradicted_turn: Option<String>,
+    /// Ввод, чей turn/started переиспользовал уже известный id до ответа turn/start.
+    contradicted_pending_command: Option<Uuid>,
     multiple_choice_live: HashMap<DynamicCallKey, Value>,
     multiple_choice_consumed: HashSet<DynamicCallKey>,
     multiple_choice_proofs: HashMap<String, Option<bool>>,
@@ -324,6 +328,9 @@ pub struct CodexAdapter {
 }
 
 const MAX_DYNAMIC_LIVE: usize = 8;
+/// Предел принятых идентичностей вызовов в пределах одного корневого хода;
+/// на новом ходе множество сбрасывается, поэтому длинная сессия не упирается
+/// в общий лимит процесса.
 const MAX_DYNAMIC_CONSUMED: usize = 64;
 
 struct DirectTurn {
@@ -503,6 +510,8 @@ impl CodexAdapter {
             multiple_choice_pending_turn: None,
             multiple_choice_fresh_pending: false,
             proof_echo: None,
+            contradicted_turn: None,
+            contradicted_pending_command: None,
             multiple_choice_live: HashMap::new(),
             multiple_choice_consumed: HashSet::new(),
             multiple_choice_proofs: HashMap::new(),
@@ -1219,7 +1228,20 @@ impl CodexAdapter {
         self.apply_request_intake(intake, id);
     }
 
+    fn multiple_choice_current_turn_key(&self, key: &DynamicCallKey) -> bool {
+        self.effective
+            .as_ref()
+            .is_some_and(|effective| effective.thread_id == key.thread_id)
+            && self
+                .outbox
+                .active()
+                .is_some_and(|active| active.turn_id == key.turn_id)
+    }
+
     fn consume_multiple_choice_call(&mut self, key: &DynamicCallKey) -> bool {
+        if !self.multiple_choice_current_turn_key(key) {
+            return false;
+        }
         if self.multiple_choice_consumed.contains(key)
             || self.multiple_choice_consumed.len() >= MAX_DYNAMIC_CONSUMED
         {
@@ -1400,6 +1422,37 @@ impl CodexAdapter {
             && item.get("status").and_then(Value::as_str) == Some("inProgress")
             && arguments.is_some()
             && encoded_len.is_some_and(|len| len <= multiple_choice::MAX_SERIALIZED_BYTES);
+        if let Some(request_id) =
+            self.requests
+                .dynamic_request_id_for_item(&key.thread_id, &key.turn_id, &key.call_id)
+        {
+            let Some(expectation) = self.requests.dynamic_expectation(&request_id) else {
+                return;
+            };
+            if shape_valid && arguments == Some(&expectation.arguments) {
+                // Точный повтор уже открытого старта безвреден.
+                return;
+            }
+            self.multiple_choice_live.remove(&key);
+            self.consume_multiple_choice_call(&key);
+            if expectation.selected.is_none() {
+                if let Some(line) = self.requests.refuse(&request_id) {
+                    self.pending_writes.push_back(line);
+                }
+                self.multiple_choice_proofs.remove(&request_id);
+                self.events.push_back(AdapterEvent::RequestClosed {
+                    request_id,
+                    reason: "dynamic_start_conflict".into(),
+                });
+                self.publish_multiple_choice_exit_phase();
+            } else {
+                // Ответ уже записан: ожидание завершения больше не может стать
+                // доказательством, а поздний completion не должен его переписать.
+                self.requests.retire_dynamic(&request_id);
+                self.multiple_choice_proofs.remove(&request_id);
+            }
+            return;
+        }
         if self.multiple_choice_live.contains_key(&key) {
             // Повтор того же старта не заменяет сохранённые аргументы; иной или
             // малоформатный кадр с той же идентичностью закрывает пару.
@@ -1425,6 +1478,7 @@ impl CodexAdapter {
             return;
         }
         if self.multiple_choice_consumed.contains(&key)
+            || self.multiple_choice_consumed.len() >= MAX_DYNAMIC_CONSUMED
             || self.multiple_choice_live.len() >= MAX_DYNAMIC_LIVE
         {
             return;
@@ -1665,6 +1719,12 @@ impl CodexAdapter {
                 let late_echo = !was_proof
                     && main
                     && command.is_some_and(|command| self.unconfirmed.remove(&command));
+                // Свежий корень мог стартовать без рулона, а к первому main-эху
+                // CLI уже создал файл: попытка регистрации не даёт прав на ход
+                // без отдельного direct-подтверждения, только завершает маркер.
+                if main && command.is_some() {
+                    self.ensure_fresh_multiple_choice_registration();
+                }
                 if late_echo && let Some(command_id) = command {
                     // Позднее эхо доказало приём: блок инструкций доехал.
                     self.settle_pending_instructions(command_id);
@@ -1699,18 +1759,34 @@ impl CodexAdapter {
             Translated::TurnStarted { turn_id } => {
                 // Ход, начатый при открытой команде сжатия, — ход самого сжатия.
                 let compaction = self.compact_pending.is_some() && !self.turn_running();
+                let active_conflict = self
+                    .outbox
+                    .active()
+                    .filter(|active| active.turn_id != turn_id)
+                    .cloned();
                 self.multiple_choice_direct_input = None;
                 if compaction {
                     self.compact_turn = true;
                 }
                 let reused = self.outbox.announced_or_known(&turn_id);
                 self.outbox.on_turn_started(&turn_id);
+                if let Some(active) = active_conflict {
+                    self.clear_multiple_choice_turn();
+                    self.proof_echo = None;
+                    if self.pending_turn.is_some() {
+                        self.contradicted_turn = Some(active.turn_id);
+                    } else {
+                        self.abort_contradicted_turn();
+                    }
+                    return;
+                }
                 // Ответ turn/start ещё не разобран, а элементы хода уже идут.
                 if self.outbox.active().is_none()
                     && let Some(command_id) = self.pending_turn.as_ref().map(|t| t.command_id)
                 {
                     if reused {
                         self.diagnostic("turn_merged", true);
+                        self.contradicted_pending_command = Some(command_id);
                     } else {
                         self.outbox.adopt(&turn_id, command_id);
                         self.begin_turn(&turn_id, command_id);
@@ -1813,6 +1889,11 @@ impl CodexAdapter {
         // turn_items живут до следующего хода: при прерывании конец хода приходит
         // раньше списка терминалов (ev/interrupt_cleanup.jsonl:34-37).
         self.completed_status.clear();
+        if command.is_some() {
+            // Граница реального главного хода: если рулон уже появился, свежий
+            // корень получает свой маркер независимо от прямого ввода.
+            self.ensure_fresh_multiple_choice_registration();
+        }
         if !was_active {
             return;
         }
@@ -2662,6 +2743,7 @@ impl CodexAdapter {
         self.multiple_choice_confirmed_turn = None;
         self.multiple_choice_pending_turn = None;
         self.multiple_choice_live.clear();
+        self.multiple_choice_consumed.clear();
         self.multiple_choice_proofs.clear();
         self.requests.end_dynamic_turn();
     }
@@ -2670,8 +2752,9 @@ impl CodexAdapter {
         self.multiple_choice_registration = None;
         self.multiple_choice_fresh_pending = false;
         self.multiple_choice_live_version_verified = false;
-        self.multiple_choice_consumed.clear();
         self.proof_echo = None;
+        self.contradicted_turn = None;
+        self.contradicted_pending_command = None;
         self.clear_multiple_choice_turn();
     }
 
@@ -2699,6 +2782,69 @@ impl CodexAdapter {
             turn_id: turn_id.to_owned(),
             command_id,
         });
+    }
+
+    // Противоречивый ответ/повтор хода: корреляция потеряна, ввод не подтверждаем,
+    // но явно завершаем его как неуспешный, чтобы очередь не ждала вечно.
+    fn reject_turn_response(&mut self, command_id: Uuid, diagnostic: AdapterEvent) {
+        self.clear_multiple_choice_turn();
+        self.proof_for = None;
+        self.proof_echo = None;
+        self.contradicted_turn = None;
+        if self.last_command == Some(command_id) {
+            self.last_command = None;
+        }
+        self.events.push_back(diagnostic);
+        self.finish_without_turn(command_id, RunEnd::Failed);
+    }
+
+    fn fail_contradicted_pending(&mut self, command_id: Uuid) {
+        self.proof_for = None;
+        self.proof_echo = None;
+        self.contradicted_turn = None;
+        self.clear_multiple_choice_turn();
+        if self.last_command == Some(command_id) {
+            self.last_command = None;
+        }
+        self.finish_without_turn(command_id, RunEnd::Failed);
+    }
+
+    // Новый главный turn/started с другим id опровергает активный ход. Не ждём
+    // конца чужого/противоречивого хода, чтобы не держать ввод вечно: явный
+    // RunFinished Failed освобождает слот, не выдавая подтверждения доставки.
+    fn abort_contradicted_turn(&mut self) {
+        let active = self.outbox.active().cloned();
+        self.contradicted_turn = None;
+        self.proof_for = None;
+        self.proof_echo = None;
+        self.clear_multiple_choice_turn();
+        let Some(active) = active else {
+            return;
+        };
+        self.unconfirmed.remove(&active.command_id);
+        if self.last_command == Some(active.command_id) {
+            self.last_command = None;
+        }
+        self.outbox.clear_adopted(&active.turn_id);
+        self.outbox.on_turn_completed(&active.turn_id);
+        self.hold.release_all(&mut self.events);
+        self.completed_status.clear();
+        self.turn_items.clear();
+        self.pending_writes.extend(self.requests.refuse_subagents());
+        let mut finish = Vec::new();
+        if let Some(translator) = self.translator.as_mut() {
+            finish.push(translator.finish_turn(RunEnd::Failed));
+        }
+        finish.push(AdapterEvent::Phase {
+            phase: Phase::AwaitingInput,
+            tool_name: None,
+            summary: None,
+        });
+        self.events.extend(finish);
+        tracing::warn!(
+            kind = "codex_turn_id_contradiction",
+            "an active turn contradicts a server turn identifier"
+        );
     }
 
     fn note_multiple_choice_refusal(&mut self) {
@@ -3171,6 +3317,8 @@ impl CodexAdapter {
     fn begin_turn(&mut self, turn_id: &str, command_id: Uuid) {
         // Новый ход в любом процессе эпохи: каталог до него не доказан.
         self.invalidate_catalog(SessionCatalogStatus::Busy);
+        self.contradicted_turn = None;
+        self.contradicted_pending_command = None;
         self.clear_multiple_choice_turn();
         if let Some(translator) = self.translator.as_mut() {
             translator.begin_turn(turn_id, command_id);
@@ -3401,6 +3549,18 @@ impl CodexAdapter {
         let Some(pending) = self.pending_turn.take() else {
             return;
         };
+        if self.contradicted_pending_command.take().is_some() {
+            self.apply_settings_override(pending.settings.as_ref());
+            self.settle_pending_instructions(pending.command_id);
+            self.fail_contradicted_pending(pending.command_id);
+            return;
+        }
+        if self.contradicted_turn.take().is_some() {
+            self.apply_settings_override(pending.settings.as_ref());
+            self.settle_pending_instructions(pending.command_id);
+            self.abort_contradicted_turn();
+            return;
+        }
         let accepted = result.as_ref().ok().map(input::started_turn_id);
         match accepted {
             Some(Some(turn_id)) => {
@@ -3414,6 +3574,7 @@ impl CodexAdapter {
                             "late turn/start response contradicts the announced turn"
                         );
                         self.multiple_choice_pending_turn = None;
+                        self.abort_contradicted_turn();
                         return;
                     }
                     AdoptedTurn::Match => {
@@ -3429,7 +3590,9 @@ impl CodexAdapter {
                     AdoptedTurn::None => {}
                 }
                 match self.outbox.on_turn_response(pending.command_id, &turn_id) {
-                    Some(diagnostic) => self.events.push_back(diagnostic),
+                    Some(diagnostic) => {
+                        self.reject_turn_response(pending.command_id, diagnostic);
+                    }
                     None => {
                         self.begin_turn(&turn_id, pending.command_id);
                         if pending.direct_owner_input
@@ -3647,6 +3810,18 @@ impl CodexAdapter {
         let Some(response) = self.wait_response(id, limit).await else {
             // pending_turn остаётся: поздний ответ разберёт settle_late_turn.
             self.proof_for = None;
+            if let Some(command_id) = self.contradicted_pending_command.take() {
+                self.pending_turn = None;
+                self.rpc.forget(id);
+                self.fail_contradicted_pending(command_id);
+                return TransmitOutcome::Undetermined;
+            }
+            if self.contradicted_turn.take().is_some() {
+                self.pending_turn = None;
+                self.rpc.forget(id);
+                self.abort_contradicted_turn();
+                return TransmitOutcome::Undetermined;
+            }
             if self.proof_seen {
                 self.settle_pending_instructions(input.command_id);
                 return TransmitOutcome::Accepted(Proof {
@@ -3658,6 +3833,15 @@ impl CodexAdapter {
             return TransmitOutcome::Undetermined;
         };
         self.pending_turn = None;
+        if let Some(command_id) = self.contradicted_pending_command.take() {
+            self.fail_contradicted_pending(command_id);
+            return TransmitOutcome::Undetermined;
+        }
+        if self.contradicted_turn.take().is_some() {
+            self.proof_for = None;
+            self.abort_contradicted_turn();
+            return TransmitOutcome::Undetermined;
+        }
         // Отказ сервера оставляет прежние модель, усилие и режим.
         if response.is_ok() {
             self.apply_settings_override(input.settings.as_ref());
@@ -3683,13 +3867,14 @@ impl CodexAdapter {
                     kind = "codex_adopted_turn_mismatch",
                     "turn/start response contradicts the announced turn"
                 );
+                self.abort_contradicted_turn();
                 return TransmitOutcome::Undetermined;
             }
             AdoptedTurn::Match => {}
             AdoptedTurn::None => {
                 if let Some(diagnostic) = self.outbox.on_turn_response(input.command_id, &turn_id) {
                     self.proof_for = None;
-                    self.events.push_back(diagnostic);
+                    self.reject_turn_response(input.command_id, diagnostic);
                     return TransmitOutcome::Undetermined;
                 }
                 self.begin_turn(&turn_id, input.command_id);
