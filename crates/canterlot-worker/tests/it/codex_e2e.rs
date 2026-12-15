@@ -3319,6 +3319,8 @@ async fn fresh_contradictory_main_start_refuses_open_dynamic_rpc() {
         "result": {"success": false, "errorMessage": "Multiple-choice question was closed."},
     })));
     lines.push(turn_end("thread-mc", "turn-C", "completed"));
+    lines.extend(turn_exchange(12, "thread-mc", "turn-2"));
+    lines.push(turn_end("thread-mc", "turn-2", "completed"));
     let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
     mc_version(&fake.dir);
     fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
@@ -3351,10 +3353,26 @@ async fn fresh_contradictory_main_start_refuses_open_dynamic_rpc() {
         AdapterEvent::RunFinished { end, .. }
             if *end == canterlot_worker::adapter::RunEnd::Failed
     )));
+    // Барьер: следующий turn/start отпускается двойником только после того,
+    // как он прочитал отказ по RPC 100050 и сбросил его в stdin.log. Заодно
+    // проверяем, что после противоречия сессия принимает новый ввод.
+    let next = fake.start_turn("next").await;
+    let next_events = fake.finish(next).await;
+    assert!(next_events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::RunFinished { end, .. }
+            if *end == canterlot_worker::adapter::RunEnd::Completed
+    )));
     let log = fake.stdin_log();
     let replies = replies_with_id(&log, &json!(100050));
     assert_eq!(replies.len(), 1, "one safe refusal: {replies:?}");
-    assert_eq!(replies[0]["result"]["success"], false);
+    assert_eq!(
+        replies[0]["result"],
+        json!({
+            "success": false,
+            "errorMessage": "Multiple-choice question was closed.",
+        })
+    );
     assert!(replies[0]["result"].get("structuredContent").is_none());
     fake.close().await;
 }
