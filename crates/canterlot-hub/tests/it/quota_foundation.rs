@@ -56,6 +56,21 @@ fn now() -> DateTime<Utc> {
     DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap()
 }
 
+/// Синтетическая дата примеров ходов: не зависит от часов машины и не создаёт
+/// новых чтений времени в тестах.
+fn synthetic_time(offset_seconds: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(1_900_000_000 + offset_seconds, 0).unwrap()
+}
+
+/// Стабильная метка времени, сохранённая фикстурой владельца, для срока в будущем
+/// относительно часов приложения.
+async fn persisted_owner_time(pool: &PgPool, owner: Uuid) -> Result<DateTime<Utc>, sqlx::Error> {
+    sqlx::query_scalar("select created_at from owners where id=$1")
+        .bind(owner)
+        .fetch_one(pool)
+        .await
+}
+
 async fn new_owner(pool: &PgPool) -> Uuid {
     let owner = Uuid::now_v7();
     sqlx::query("insert into owners(id) values($1)")
@@ -4634,7 +4649,7 @@ async fn filtered_pi_prefix_aba_rejects_late_stamped_fact(pool: PgPool) -> TestR
     );
 
     // Поздний SJ факт с прежней печатью подтверждается журналом, но не даёт эффектов.
-    let reset = now() + Duration::hours(2);
+    let reset = persisted_owner_time(&pool, owner).await? + Duration::hours(2);
     let before_holds: Json<Vec<HoldReason>> =
         sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
             .bind(conversation)
@@ -5043,8 +5058,7 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
         live_claimed_command(&pool, owner, machine, "pi", api_model).await;
     let (claude_conv, claude_exec, claude_cmd) =
         live_claimed_command(&pool, owner, machine, "synthetic", "synthetic-small").await;
-    let base =
-        DateTime::from_timestamp_millis((now() - Duration::hours(3)).timestamp_millis()).unwrap();
+    let base = synthetic_time(0);
     let reset = base + Duration::days(3);
     set_weekly_reading(&pool, "codex", "work", 701, reset, base).await;
     start_run(&pool, legacy_cmd, legacy_exec, legacy_conv, machine, base).await?;
@@ -5274,8 +5288,7 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
         live_claimed_command(&pool, owner_b, machine_b, "codex", "gpt-6.1").await;
     let (pi_conv_b, pi_exec_b, pi_cmd_b) =
         live_claimed_command(&pool, owner_b, machine_b, "pi", codex_model).await;
-    let base_b =
-        DateTime::from_timestamp_millis((now() - Duration::hours(2)).timestamp_millis()).unwrap();
+    let base_b = synthetic_time(3600);
     let reset_b = base_b + Duration::days(3);
     set_weekly_reading(&pool, "codex", "workb", 701, reset_b, base_b).await;
     start_run(
@@ -5384,8 +5397,7 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
         live_claimed_command(&pool, owner_c, machine_work, "codex", "gpt-6.1").await;
     let (other_conv, other_exec, other_cmd) =
         live_claimed_command(&pool, owner_c, machine_other, "codex", "").await;
-    let base_c =
-        DateTime::from_timestamp_millis((now() - Duration::hours(1)).timestamp_millis()).unwrap();
+    let base_c = synthetic_time(7200);
     let reset_c = base_c + Duration::days(3);
     set_weekly_reading(&pool, "codex", "work", 701, reset_c, base_c).await;
     set_weekly_reading(&pool, "codex", "other", 701, reset_c, base_c).await;
@@ -5499,9 +5511,7 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
     assert_eq!(manual_assignment, ("pair".into(), "manual".into()));
     let (remote_conv, remote_exec, remote_cmd) =
         live_claimed_command(&pool, owner_d, machine_codex, "codex", "").await;
-    let base_d =
-        DateTime::from_timestamp_millis((now() - Duration::minutes(30)).timestamp_millis())
-            .unwrap();
+    let base_d = synthetic_time(10800);
     let reset_d = base_d + Duration::days(3);
     set_weekly_reading(&pool, "codex", "manual", 701, reset_d, base_d).await;
     start_run(
@@ -5563,6 +5573,71 @@ async fn legacy_model_less_native_overlap_suppresses_exact_and_keeps_tokens(
     let remote_limit = remote_costs[0].limit.as_ref().expect("Codex weekly limit");
     assert_eq!(remote_limit.weekly_delta_permille, 2);
     assert!(!remote_limit.exact);
+    Ok(())
+}
+
+/// Обычный отчёт и правка только списка моделей не должны обращаться к таблице
+/// неизменяемых назначений: без неё отчёт обязан пройти, а список моделей — поднять
+/// перечисленный ключ.
+#[tokio::test]
+async fn machine_report_skips_extant_assignment_scan_without_catalog_transitions() -> TestResult {
+    let pool = testkit::db().await;
+    let owner = new_owner(&pool).await;
+    let machine = new_machine(&pool, owner, "report-no-extant-scan").await;
+    let codex_model = "openai-codex/gpt-6.1-sol";
+    let kimi_model = "kimi-coding/k3";
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "work", &[codex_model, kimi_model])],
+    )
+    .await;
+    let kimi_key = BindingKey::new(machine, "pi", ProviderGroup::Prefix("kimi-coding".into()))?;
+    let before = binding_generation(&pool, owner, &kimi_key).await?;
+    sqlx::query(
+        "alter table quota_dispatch_assignments
+           rename to quota_dispatch_assignments_no_scan",
+    )
+    .execute(&pool)
+    .await?;
+    let released = report_released(
+        &pool,
+        owner,
+        machine,
+        vec![harness("pi", "pi", "work", &[codex_model, kimi_model])],
+    )
+    .await;
+    assert!(
+        released.is_empty(),
+        "identical report changed queues: {released:?}"
+    );
+    let released = report_released(
+        &pool,
+        owner,
+        machine,
+        vec![harness(
+            "pi",
+            "pi",
+            "work",
+            &[codex_model, kimi_model, "kimi-coding/k4"],
+        )],
+    )
+    .await;
+    assert!(
+        released.is_empty(),
+        "model-list-only report changed queues: {released:?}"
+    );
+    assert!(
+        binding_generation(&pool, owner, &kimi_key).await? > before,
+        "listed prefix must still bump on a model-list-only change"
+    );
+    sqlx::query(
+        "alter table quota_dispatch_assignments_no_scan
+           rename to quota_dispatch_assignments",
+    )
+    .execute(&pool)
+    .await?;
     Ok(())
 }
 
