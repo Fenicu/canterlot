@@ -1,6 +1,8 @@
 //! Сквозные сценарии жизненного цикла общей квоты: первый захват outbox, резерв,
 //! ручное разрешение, смена привязки A→B→A, настоящий SJ-факт предела и пробуждение.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use canterlot_hub::{
     blocks::ExecutionRef,
     config::LimitsConfig,
@@ -12,7 +14,7 @@ use canterlot_hub::{
         submit_input,
     },
     executions,
-    ingest::{Ingest, IngestOutcome, JournalKind},
+    ingest::{Ingest, IngestError, IngestOutcome, JournalKind},
     limit_settings::{self, LimitSettings},
     limits::{self, DataConfidence, Observation, ObservationSource, Window},
     machine_info, outbox,
@@ -35,7 +37,7 @@ use uuid::Uuid;
 
 use crate::support::{
     cases::{Snapshot, restore, run_cases},
-    locks::{assert_free, pid, waiting_behind},
+    locks::{assert_free, finishes_without_waiting, pid, waiting_behind},
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -4662,19 +4664,24 @@ async fn settings_rejection_fallback_retries_without_stale_reserve(pool: PgPool)
         tx.commit().await?;
         Ok::<crunch::WeeklyEffect, sqlx::Error>(effect)
     });
-    let _leave_pid = leave_pid_rx.await.expect("leave backend pid");
+    let leave_pid = leave_pid_rx.await.expect("leave backend pid");
     waiting_behind(&pool, barrier_pid, 1).await;
 
     let receipt = InputReceipt::RejectedBeforeTransmission {
         reason: "settings_unavailable".into(),
     };
-    let busy = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        receipts::apply_input_receipt(&pool, command, 1, receipt.clone(), Uuid::now_v7()),
-    )
-    .await
-    .expect("settings fallback must not wait for the pair under the queue")
-    .expect_err("uncommitted leave must make the fallback retryable");
+    let done = AtomicBool::new(false);
+    let receipt_future = async {
+        let result =
+            receipts::apply_input_receipt(&pool, command, 1, receipt.clone(), Uuid::now_v7()).await;
+        done.store(true, Ordering::SeqCst);
+        result
+    };
+    let probe = async {
+        finishes_without_waiting(&pool, leave_pid, &done).await;
+    };
+    let (result, ()) = tokio::join!(receipt_future, probe);
+    let busy = result.expect_err("uncommitted leave must make the fallback retryable");
     assert!(
         canterlot_hub::dberr::describe(&busy).is_unavailable(),
         "busy marker must be a genuine unavailable retry: {busy:?}"
@@ -4875,10 +4882,15 @@ async fn pending_revalidation_fallback_at_dispatch_retries_without_stale_hold(
         .await?;
     let barrier_pid = pid(&mut barrier).await;
     let owner = seed.owner_id;
+    let (leave_pid_tx, leave_pid_rx) = tokio::sync::oneshot::channel();
     let pool_leave = pool.clone();
     let at = now + TimeDelta::seconds(2);
     let leave_task = tokio::spawn(async move {
         let mut tx = pool_leave.begin().await?;
+        let backend: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await?;
+        let _ = leave_pid_tx.send(backend);
         let effect = crunch::apply_weekly_rule_in_tx(
             &mut tx,
             owner,
@@ -4892,15 +4904,20 @@ async fn pending_revalidation_fallback_at_dispatch_retries_without_stale_hold(
         tx.commit().await?;
         Ok::<crunch::WeeklyEffect, sqlx::Error>(effect)
     });
+    let leave_pid = leave_pid_rx.await.expect("leave backend pid");
     waiting_behind(&pool, barrier_pid, 1).await;
 
-    let busy = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        dispatch_next(&pool, moving, gate(), Uuid::now_v7()),
-    )
-    .await
-    .expect("dispatch fallback must not wait for the pair under the queue")
-    .expect_err("uncommitted leave must make dispatch fallback retryable");
+    let done = AtomicBool::new(false);
+    let dispatch_future = async {
+        let result = dispatch_next(&pool, moving, gate(), Uuid::now_v7()).await;
+        done.store(true, Ordering::SeqCst);
+        result
+    };
+    let probe = async {
+        finishes_without_waiting(&pool, leave_pid, &done).await;
+    };
+    let (result, ()) = tokio::join!(dispatch_future, probe);
+    let busy = result.expect_err("uncommitted leave must make dispatch fallback retryable");
     assert!(
         canterlot_hub::dberr::describe(&busy).is_unavailable(),
         "dispatch busy must be retryable: {busy:?}"
@@ -4994,6 +5011,219 @@ async fn pending_revalidation_fallback_at_dispatch_retries_without_stale_hold(
     Ok(())
 }
 
+/// Настоящий путь CJ-журнала: отказ настроек под очередью получает Busy (а не
+/// Database и не стоп журнала) после внутренних повторов, курсор и событие не
+/// фиксируются; после выхода из резерва тот же пакет применяется один раз.
+async fn journal_settings_rejection_busy_retries_without_stop_or_missed_cursor(
+    pool: PgPool,
+) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    let model_a = "openai-codex/gpt-6.1-sol";
+    let model_out = "openai/gpt-6.1";
+    prepare_pi_machine(&pool, seed.owner_id, seed.machine_id, &[model_a, model_out]).await;
+    let moving = seed.conversation_id;
+    set_pi_model(&pool, moving, model_a).await;
+    start_live(&pool, seed.owner_id, moving).await;
+    let sibling = testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await;
+    set_pi_model(&pool, sibling, model_a).await;
+    let now = persisted_time(&pool, moving).await;
+    let reset = now + TimeDelta::days(2);
+    set_active_weekly_reserve(&pool, "codex", "owner", 960, reset, now).await;
+    run_weekly_rule(&pool, seed.owner_id, "codex", "owner", now).await;
+    conversations::change_settings(
+        &pool,
+        seed.owner_id,
+        moving,
+        "journal-fallback-select-out",
+        SettingsPatch {
+            model: Some(model_out.into()),
+            ..Default::default()
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    let input = submit(&pool, &seed).await;
+    let (command, attempt) = dispatch(&pool, moving).await;
+    assert_eq!(attempt, 1);
+    let payload: Value = sqlx::query_scalar("select payload from commands where id=$1")
+        .bind(command)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(payload["settings"]["model"], model_out);
+    sqlx::query(
+        "update provider_limits set weekly_low_count=2
+          where provider='codex' and account='owner'",
+    )
+    .execute(&pool)
+    .await?;
+
+    let journal = Uuid::now_v7();
+    let records = JournalRecords {
+        journal_id: journal.to_string(),
+        records: vec![JournalRecord {
+            seq: 1,
+            body: Some(RecordBody {
+                body: Some(Body::InputRejected(
+                    canterlot_proto::worker::v1::InputRejected {
+                        command_id: command.to_string(),
+                        dispatch_attempt: 1,
+                        reason: "settings_unavailable".into(),
+                    },
+                )),
+            }),
+        }],
+    };
+    let mut barrier = pool.begin().await?;
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(sibling)
+        .fetch_one(&mut *barrier)
+        .await?;
+    let barrier_pid = pid(&mut barrier).await;
+    let owner = seed.owner_id;
+    let pool_leave = pool.clone();
+    let at = now + TimeDelta::seconds(1);
+    let leave_task = tokio::spawn(async move {
+        let mut tx = pool_leave.begin().await?;
+        let effect = crunch::apply_weekly_rule_in_tx(
+            &mut tx,
+            owner,
+            "codex",
+            "owner",
+            &LimitsConfig::default(),
+            at,
+            Uuid::now_v7(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<crunch::WeeklyEffect, sqlx::Error>(effect)
+    });
+    waiting_behind(&pool, barrier_pid, 1).await;
+
+    let ingest = Ingest::new(pool.clone());
+    let first = ingest
+        .apply_batch(
+            seed.machine_id,
+            &seed.credential_digest(),
+            JournalKind::Cj,
+            &records,
+        )
+        .await;
+    assert!(
+        matches!(first, Err(IngestError::Busy)),
+        "receipt retry must be classified as Busy, got {first:?}"
+    );
+    let cursor: i64 = sqlx::query_scalar(
+        "select coalesce((select committed_seq from journal_cursors where journal_id=$1), 0)",
+    )
+    .bind(journal)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(cursor, 0, "busy batch must not advance cursor");
+    let stops: i64 = sqlx::query_scalar("select count(*) from journal_stops where journal_id=$1")
+        .bind(journal)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(stops, 0, "busy retry must not stop journal");
+    let pending_model: Option<String> =
+        sqlx::query_scalar("select pending_settings->>'model' from conversations where id=$1")
+            .bind(moving)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(pending_model.as_deref(), Some(model_out));
+    let (delivery_state, result): (String, Option<Value>) =
+        sqlx::query_as("select delivery_state, result from commands where id=$1")
+            .bind(command)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(delivery_state, "pending");
+    assert!(result.is_none(), "receipt must not apply early");
+    let input_state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(input.input_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(input_state, "dispatched");
+    let rejected_events: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where scope=$1 and kind='conversation_settings_changed'
+            and payload ? 'rejected'",
+    )
+    .bind(format!("conversation:{moving}"))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(rejected_events, 0, "busy retry emits no rejection");
+    assert!(!has_weekly(
+        &queue_holds(&pool, moving).await,
+        "codex",
+        "owner"
+    ));
+
+    barrier.rollback().await?;
+    let _effect = leave_task.await??;
+    let applied = ingest
+        .apply_batch(
+            seed.machine_id,
+            &seed.credential_digest(),
+            JournalKind::Cj,
+            &records,
+        )
+        .await?;
+    assert_eq!(applied, IngestOutcome::Committed { up_to_seq: 1 });
+    let cursor: i64 =
+        sqlx::query_scalar("select committed_seq from journal_cursors where journal_id=$1")
+            .bind(journal)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(cursor, 1);
+    let rejected_event: Option<Value> = sqlx::query_scalar(
+        "select payload from events
+          where scope=$1 and kind='conversation_settings_changed'
+            and payload ? 'rejected'",
+    )
+    .bind(format!("conversation:{moving}"))
+    .fetch_optional(&pool)
+    .await?;
+    let rejected_event = rejected_event.expect("settings rejection event applied");
+    assert_eq!(rejected_event["rejected"]["reason"], "settings_unavailable");
+    assert_eq!(
+        rejected_event["rejected"]["keys"],
+        serde_json::json!(["model"])
+    );
+    let pending_after: Option<String> =
+        sqlx::query_scalar("select pending_settings->>'model' from conversations where id=$1")
+            .bind(moving)
+            .fetch_one(&pool)
+            .await?;
+    assert!(pending_after.is_none());
+    let input_state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(input.input_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(input_state, "rejected");
+    assert!(
+        !has_weekly(&queue_holds(&pool, moving).await, "codex", "owner"),
+        "applied receipt after leave leaves no stale hold"
+    );
+    let replay = ingest
+        .apply_batch(
+            seed.machine_id,
+            &seed.credential_digest(),
+            JournalKind::Cj,
+            &records,
+        )
+        .await?;
+    assert_eq!(replay, IngestOutcome::Committed { up_to_seq: 1 });
+    let events_after_replay: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where scope=$1 and kind='conversation_settings_changed'
+            and payload ? 'rejected'",
+    )
+    .bind(format!("conversation:{moving}"))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(events_after_replay, 1, "same batch is applied once");
+    Ok(())
+}
+
 #[tokio::test]
 async fn quota_lifecycle_cases() {
     let pool = canterlot_hub::testkit::db().await;
@@ -5023,5 +5253,6 @@ async fn quota_lifecycle_cases() {
         weekly_rule_exit_races_model_switch_from_outside,
         settings_rejection_fallback_retries_without_stale_reserve,
         pending_revalidation_fallback_at_dispatch_retries_without_stale_hold,
+        journal_settings_rejection_busy_retries_without_stop_or_missed_cursor,
     );
 }
