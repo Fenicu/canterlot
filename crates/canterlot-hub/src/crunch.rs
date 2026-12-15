@@ -2860,14 +2860,14 @@ pub(crate) async fn prelock_owner_reserve_providers_in_tx(
     // строки) и заново берём весь отсортированный набор, чтобы не ждать строку не по порядку.
     loop {
         let mut savepoint = conn.begin().await?; // db::begin: savepoint
-        let providers = owner_reserve_pairs_in_tx(&mut *savepoint, owner_id).await?;
+        let providers = owner_reserve_pairs_in_tx(&mut savepoint, owner_id).await?;
         let mut locked = BTreeSet::new();
         for (provider, account) in &providers {
-            if limits::lock_provider_existing(&mut *savepoint, provider, account).await? {
+            if limits::lock_provider_existing(&mut savepoint, provider, account).await? {
                 locked.insert((provider.clone(), account.clone()));
             }
         }
-        let after = owner_reserve_pairs_in_tx(&mut *savepoint, owner_id).await?;
+        let after = owner_reserve_pairs_in_tx(&mut savepoint, owner_id).await?;
         let mut stable = after == providers;
         if stable {
             for (provider, account) in &after {
@@ -2876,7 +2876,7 @@ pub(crate) async fn prelock_owner_reserve_providers_in_tx(
                 )
                 .bind(provider)
                 .bind(account)
-                .fetch_one(&mut *savepoint)
+                .fetch_one(&mut savepoint)
                 .await?;
                 if exists && !locked.contains(&(provider.clone(), account.clone())) {
                     stable = false;
@@ -2970,14 +2970,14 @@ pub async fn reapply_reserve_in_tx(
     } else {
         loop {
             let mut savepoint = conn.begin().await?; // db::begin: savepoint
-            let providers = owner_reserve_pairs_in_tx(&mut *savepoint, owner_id).await?;
+            let providers = owner_reserve_pairs_in_tx(&mut savepoint, owner_id).await?;
             let mut locked = BTreeSet::new();
             for (provider, account) in &providers {
-                if limits::lock_provider_existing(&mut *savepoint, provider, account).await? {
+                if limits::lock_provider_existing(&mut savepoint, provider, account).await? {
                     locked.insert((provider.clone(), account.clone()));
                 }
             }
-            let after = owner_reserve_pairs_in_tx(&mut *savepoint, owner_id).await?;
+            let after = owner_reserve_pairs_in_tx(&mut savepoint, owner_id).await?;
             let mut stable = after == providers;
             if stable {
                 for (provider, account) in &after {
@@ -2986,7 +2986,7 @@ pub async fn reapply_reserve_in_tx(
                     )
                     .bind(provider)
                     .bind(account)
-                    .fetch_one(&mut *savepoint)
+                    .fetch_one(&mut savepoint)
                     .await?;
                     if exists && !locked.contains(&(provider.clone(), account.clone())) {
                         stable = false;

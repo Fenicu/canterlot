@@ -188,15 +188,15 @@ pub async fn save_in_tx(
     // настройка откатывается вместе с ним и решение повторится без потери одобрения.
     let mut savepoint = conn.begin().await?; // db::begin: savepoint
     let result = async {
-        let before = effective(&mut *savepoint, owner_id, config).await?;
-        replace(&mut *savepoint, owner_id, settings).await?;
-        let after = effective(&mut *savepoint, owner_id, config).await?;
+        let before = effective(&mut savepoint, owner_id, config).await?;
+        replace(&mut savepoint, owner_id, settings).await?;
+        let after = effective(&mut savepoint, owner_id, config).await?;
         if before.reserve_remaining_pct != after.reserve_remaining_pct {
             // Пересчёт сразу в той же транзакции: сохранение не ждёт следующего показания.
             // Старые разрешения и голые сроки отзываются пофайлово в пересчёте, без
             // подъёма общего поколения, чтобы не гасить чужие пробуждения.
             crunch::reapply_reserve_in_tx(
-                &mut *savepoint,
+                &mut savepoint,
                 owner_id,
                 config,
                 Utc::now(),

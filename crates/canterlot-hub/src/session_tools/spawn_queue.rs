@@ -929,16 +929,16 @@ pub async fn start_now_in_tx(
         .bind(queue_id)
         .bind(parent)
         .bind(owner_id)
-        .fetch_optional(&mut *savepoint)
+        .fetch_optional(&mut savepoint)
         .await?;
         if let Some(row) = pre_row
             && row.state == STATE_QUEUED
             && row.expires_at > now
-            && !parent_stopped_in_tx(&mut *savepoint, parent).await?
+            && !parent_stopped_in_tx(&mut savepoint, parent).await?
         {
-            let machine = machine_of(&mut *savepoint, parent).await?;
+            let machine = machine_of(&mut savepoint, parent).await?;
             if let Some(target) = prelock_row_target(
-                &mut *savepoint,
+                &mut savepoint,
                 runtime,
                 owner_id,
                 parent,
@@ -950,11 +950,11 @@ pub async fn start_now_in_tx(
             )
             .await?
             {
-                spawn::prelock_launch_pairs_in_tx(&mut *savepoint, owner_id, &[target]).await?;
+                spawn::prelock_launch_pairs_in_tx(&mut savepoint, owner_id, &[target]).await?;
             }
         }
         match start_now_locked(
-            &mut *savepoint,
+            &mut savepoint,
             runtime,
             owner_id,
             parent,
