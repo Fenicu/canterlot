@@ -1828,6 +1828,9 @@ async fn install_late_floor_refusal_records_needs_owner_with_worker_record_locat
         write_private_file(&path.join("hub.toml"), &hub_bytes_hook);
         write_private_file(&path.join(INSTALL_WITNESS), &witness_hook);
     });
+    let config_before =
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap();
+    let token_before = std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap();
     let err = install(args(), &fx.layout, &fx.runner, &src, &host())
         .await
         .unwrap_err();
@@ -1837,7 +1840,7 @@ async fn install_late_floor_refusal_records_needs_owner_with_worker_record_locat
         "{err}"
     );
     let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
-    match rec.result {
+    match &rec.result {
         Some(OpResult::NeedsOwner { steps }) => {
             let text = steps.join("\n");
             assert!(text.contains("worker_reader_floor"), "{text}");
@@ -1850,6 +1853,7 @@ async fn install_late_floor_refusal_records_needs_owner_with_worker_record_locat
                 text.contains("canterlot install --version 1.76.0"),
                 "{text}"
             );
+            assert!(!text.contains("left unchanged"), "{text}");
         }
         other => panic!("expected NeedsOwner, got {other:?}"),
     }
@@ -1862,5 +1866,114 @@ async fn install_late_floor_refusal_records_needs_owner_with_worker_record_locat
         std::fs::read(data_dir.join(INSTALL_WITNESS)).unwrap(),
         witness
     );
+    let refused_id = rec.id.clone();
+    let refused_bytes =
+        std::fs::read(fx.layout.ops_dir().join(format!("{}.json", refused_id))).unwrap();
+
+    let release = tempfile::tempdir().unwrap();
+    let floor = "1.76.0";
+    release_dir(release.path(), floor);
+    *fx.probe_version.lock().unwrap() = floor.to_owned();
+    let mut forward = args();
+    forward.from_dir = Some(release.path().to_path_buf());
+    install(forward, &fx.layout, &fx.runner, &offline_source(), &host())
+        .await
+        .unwrap();
+    let done = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_ne!(done.id, refused_id);
+    assert_eq!(done.target.as_ref().map(Version::as_str), Some(floor));
+    assert_eq!(done.result, Some(OpResult::Done));
+    assert_eq!(
+        std::fs::read(fx.layout.ops_dir().join(format!("{}.json", refused_id))).unwrap(),
+        refused_bytes,
+        "the refusal record changed during the forward install"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.layout.worker_current()).unwrap(),
+        Path::new("releases").join(floor)
+    );
+    assert_eq!(std::fs::read(data_dir.join("hub.toml")).unwrap(), hub_bytes);
+    assert_eq!(
+        std::fs::read(data_dir.join(INSTALL_WITNESS)).unwrap(),
+        witness
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/worker.toml")).unwrap(),
+        config_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.home.join(".config/canterlot/token")).unwrap(),
+        token_before
+    );
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    server.abort();
+}
+
+#[tokio::test]
+async fn install_retry_after_mutating_partial_and_promoted_floor_uses_late_recovery() {
+    let (src, server) = release_server().await;
+    let fx = fixture();
+    active_worker_state(&fx, "old-unit");
+    let wl = Layout::new(fx.layout.root.clone(), Some(fx.home.clone()));
+    let stalled = OpRecord::new(OpKind::Update, Some(Version::parse("1.75.1").unwrap()));
+    let stalled = ops::begin(&wl.worker_ops_dir(), stalled).unwrap();
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CtlError::Unfinished(_)), "{err:?}");
+    let partial = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(partial.kind, OpKind::Install);
+    assert!(partial.history.iter().any(|(_, phase)| phase == "stack"));
+    assert!(partial.history.iter().any(|(_, phase)| phase == "worker"));
+    assert!(!fx.layout.worker_current().exists());
+    assert_eq!(
+        std::fs::read(fx.layout.worker_unit()).unwrap(),
+        b"old-unit".to_vec()
+    );
+    assert!(!fx.layout.worker_data_dir().join(INSTALL_ROLLBACK).exists());
+
+    let data_dir = private_worker_data_dir(&fx.home);
+    write_private_file(
+        &data_dir.join("hub.toml"),
+        format!(
+            "restore_generation = {{ version = 2, uuid = \"{}\" }}\n",
+            IDS[2]
+        )
+        .as_bytes(),
+    );
+    write_private_file(&data_dir.join(INSTALL_WITNESS), b"version = 2\n");
+    let err = install(args(), &fx.layout, &fx.runner, &src, &host())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("worker_reader_floor_requires_floor_aware_target"),
+        "{err}"
+    );
+    let after = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(after.id, partial.id);
+    match &after.result {
+        Some(OpResult::NeedsOwner { steps }) => {
+            let text = steps.join("\n");
+            assert!(!text.contains("left unchanged"), "{text}");
+            assert!(text.contains("stack"), "{text}");
+            assert!(text.contains("worker"), "{text}");
+            assert!(
+                text.contains("canterlot install --version 1.76.0"),
+                "{text}"
+            );
+        }
+        other => panic!("expected NeedsOwner, got {other:?}"),
+    }
+    assert!(ops::unfinished(&fx.layout.ops_dir()).unwrap().is_none());
+    assert!(!fx.layout.worker_current().exists());
+    assert_eq!(
+        std::fs::read(fx.layout.worker_unit()).unwrap(),
+        b"old-unit".to_vec()
+    );
+    assert!(!data_dir.join(INSTALL_ROLLBACK).exists());
+    let still = ops::unfinished(&wl.worker_ops_dir()).unwrap().unwrap();
+    assert_eq!(still.id, stalled.id);
+    assert_eq!(still.result, None);
     server.abort();
 }

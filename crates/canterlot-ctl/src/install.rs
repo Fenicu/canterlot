@@ -1125,8 +1125,8 @@ async fn install_worker(
     if !immediate.is_empty() {
         chown_worker_exact(runner, user, home, &immediate).await?;
     }
-    // Host install must not take an interrupted user operation for a fresh worker
-    // or switch the link behind its back; reject before touching the worker tree.
+    // Worker-часть install не должна принимать прерванную пользовательскую операцию
+    // за свежий воркер или переключать ссылку у него за спиной; отказ до изменения дерева воркера.
     if let Some(stale) = ops::unfinished(&ops_dir)? {
         return Err(CtlError::Unfinished(stale));
     }
@@ -1176,8 +1176,8 @@ async fn install_worker(
                     "worker_reader_floor_data_dir: {detail}; refusing host worker switch with unsafe retained worker data_dir"
                 ))
             })?;
-            // Record and create the private data directory before the gate writes the
-            // intent, so a failure before the ownership pass can restore it on retry.
+            // Записать и создать приватный каталог данных до записи намерения, чтобы
+            // сбой до смены владельца можно было восстановить повтором.
             let _ = ensure_worker_dir(home, &data_dir, 0o700, layout, rec)?;
             match worker_floor::open_root_pre_floor_switch(home, &data_dir, operation) {
                 Ok(gate) => {
@@ -1279,8 +1279,8 @@ async fn install_worker(
         fsx::replace_symlink(link, &bin_link)?;
     }
 
-    // Ownership is restored over exactly the paths this operation created or wrote,
-    // without recursive takeover of retained directories or data.
+    // Владелец восстанавливается точно по путям, созданным или записанным этой
+    // операцией, без рекурсивного захвата сохранённых каталогов и данных.
     let mut owned_paths = rec.details.worker_owned_paths.clone();
     if std::fs::symlink_metadata(&guard_path).is_ok() {
         owned_paths.push(guard_path.clone());
@@ -1304,8 +1304,8 @@ async fn install_worker(
         user_cmd(&["--user", "enable", "--now", "canterlot-worker"]),
     )
     .await?;
-    // `enable --now` is a no-op for an already active unit; always restart so a
-    // running older worker cannot keep the old release live behind the new link.
+    // `enable --now` ничего не меняет для уже активного юнита; перезапуск нужен,
+    // чтобы старый воркер не остался живым за новой ссылкой.
     run_ok(
         runner,
         "systemctl --user restart",
@@ -1404,6 +1404,52 @@ fn cleanup_install_floor_gates(gates: &[PreFloorSwitch], operation: &str) -> Res
     }
 }
 
+fn settle_worker_floor_late_refusal(
+    layout: &Layout,
+    ops_dir: &Path,
+    rec: &mut OpRecord,
+    version: &Version,
+    worker_home: Option<&Path>,
+    error_text: String,
+) -> Result<(), CtlError> {
+    let phases: Vec<&str> = rec
+        .history
+        .iter()
+        .map(|(_, phase)| phase.as_str())
+        .collect();
+    let worker_phase = rec.history.iter().any(|(_, phase)| phase == "worker");
+    let mut steps = vec![
+        error_text,
+        if worker_phase {
+            format!(
+                "this install already recorded worker and earlier durable phases ({}); the worker link, unit, identity or rollback marker may have been changed by this or an earlier attempt, so inspect them instead of assuming the worker is unchanged",
+                phases.join(", ")
+            )
+        } else {
+            format!(
+                "this install already recorded earlier durable phases ({}); host or worker state may already have changed, so inspect the current link, unit and markers instead of assuming they are unchanged",
+                phases.join(", ")
+            )
+        },
+        format!(
+            "a pre-floor target {version} cannot be used with the worker's reader floor; continue forward with a compatible floor-aware release (1.76.0 or newer), for example `canterlot install --version 1.76.0` or a newer --from-dir bundle; do not delete or rewrite the worker data floor or witness"
+        ),
+    ];
+    if let Some(home) = worker_home {
+        let wl = Layout::new(layout.root.clone(), Some(home.to_path_buf()));
+        steps.push(format!(
+            "worker operation records and any unfinished worker operation are in {}; inspect them before the forward install",
+            wl.worker_ops_dir().display()
+        ));
+    }
+    steps.push(format!(
+        "this system install record is {}; do not blindly retry the pre-floor target or move the record",
+        ops_dir.join(format!("{}.json", rec.id)).display()
+    ));
+    rec.details.worker_floor_late_refusal = true;
+    ops::finish(ops_dir, rec, OpResult::NeedsOwner { steps })
+}
+
 pub async fn install(
     args: InstallArgs,
     layout: &Layout,
@@ -1494,7 +1540,19 @@ pub async fn install(
         .ok_or_else(|| CtlError::Other("install record without target".into()))?;
 
     let mut warnings = Vec::new();
-    ops::advance(&ops_dir, &mut rec, "preflight")?;
+    let prior_mutating = rec.history.iter().any(|(_, phase)| {
+        matches!(
+            phase.as_str(),
+            "configs"
+                | "postgres"
+                | "init"
+                | "initialized"
+                | "stack"
+                | "probe"
+                | "worker"
+                | "geoip"
+        )
+    });
     let worker_home = match &worker_user {
         Some(user) => {
             let entry = passwd(runner, user).await?;
@@ -1505,16 +1563,28 @@ pub async fn install(
     if let Some(home) = &worker_home
         && let Err(err) = preflight_worker_floor(layout, home, &version)
     {
-        let reason = err.to_string();
-        ops::finish(
-            &ops_dir,
-            &mut rec,
-            OpResult::FailedBeforeChange {
-                reason: reason.clone(),
-            },
-        )?;
+        if prior_mutating {
+            settle_worker_floor_late_refusal(
+                layout,
+                &ops_dir,
+                &mut rec,
+                &version,
+                worker_home.as_deref(),
+                err.to_string(),
+            )?;
+        } else {
+            let reason = err.to_string();
+            ops::finish(
+                &ops_dir,
+                &mut rec,
+                OpResult::FailedBeforeChange {
+                    reason: reason.clone(),
+                },
+            )?;
+        }
         return Err(err);
     }
+    ops::advance(&ops_dir, &mut rec, "preflight")?;
     preflight(runner, layout, worker_user.is_some(), &mut warnings).await?;
     if let Some(user) = &worker_user {
         // Без linger пользовательский менеджер воркера живёт только пока открыт сеанс.
@@ -1603,24 +1673,14 @@ pub async fn install(
     if let Err(error) = &result {
         let text = error.to_string();
         if rec.result.is_none() && rec.phase == "worker" && text.contains("worker_reader_floor_") {
-            let mut steps = vec![
-                text.clone(),
-                "the worker was not switched or enabled; its current link, identity, unit and data store were left unchanged".into(),
-                format!("a pre-floor target {version} cannot be used with the worker's reader floor; continue forward with a compatible floor-aware release (1.76.0 or newer), for example `canterlot install --version 1.76.0` or a newer --from-dir bundle; do not delete or rewrite the worker data floor or witness"),
-            ];
-            if let Some(home) = &worker_home {
-                let wl = Layout::new(layout.root.clone(), Some(home.clone()));
-                steps.push(format!(
-                    "worker operation records and any unfinished worker operation are in {}; inspect them before the forward install",
-                    wl.worker_ops_dir().display()
-                ));
-            }
-            steps.push(format!(
-                "this system install record is {}; the hub stack may already run {version} while the worker remained on its previous release; do not blindly retry the pre-floor target or move the record",
-                ops_dir.join(format!("{}.json", rec.id)).display()
-            ));
-            rec.details.worker_floor_late_refusal = true;
-            ops::finish(&ops_dir, &mut rec, OpResult::NeedsOwner { steps })?;
+            settle_worker_floor_late_refusal(
+                layout,
+                &ops_dir,
+                &mut rec,
+                &version,
+                worker_home.as_deref(),
+                text,
+            )?;
         }
     }
     result
