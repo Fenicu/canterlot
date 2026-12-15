@@ -2895,7 +2895,7 @@ async fn lock_owner_reserve_existing_in_tx(
         }
         if stable {
             savepoint.commit().await?;
-            break locked;
+            break Ok(locked);
         }
         savepoint.rollback().await?;
     }
