@@ -4229,6 +4229,227 @@ async fn overlap_locks_only_relevant_runs(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+async fn opencode_go_and_outside_attribute_weekly_samples_by_assignment(
+    pool: PgPool,
+) -> TestResult {
+    let owner = new_owner(&pool).await;
+    let machine = new_machine(&pool, owner, "runs-opencode").await;
+    report(
+        &pool,
+        owner,
+        machine,
+        vec![harness(
+            "opencode",
+            "opencode",
+            "work",
+            &["opencode-go/x", "openai/x"],
+        )],
+    )
+    .await;
+    let (go_conv, go_exec, go_cmd) =
+        live_claimed_command(&pool, owner, machine, "opencode", "opencode-go/x").await;
+    let (api_conv, api_exec, api_cmd) =
+        live_claimed_command(&pool, owner, machine, "opencode", "openai/x").await;
+    let go_target: (String, String) = sqlx::query_as(
+        "select target_kind,subscription from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(go_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(go_target, ("pair".into(), "opencode".into()));
+    let api_target: String = sqlx::query_scalar(
+        "select target_kind from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(api_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(api_target, "outside");
+    let base =
+        DateTime::from_timestamp_millis((now() - Duration::hours(1)).timestamp_millis()).unwrap();
+    let reset = base + Duration::days(3);
+    set_weekly_reading(&pool, "opencode", "work", 701, reset, base).await;
+    start_run(&pool, go_cmd, go_exec, go_conv, machine, base).await?;
+    start_run(
+        &pool,
+        api_cmd,
+        api_exec,
+        api_conv,
+        machine,
+        base + Duration::seconds(1),
+    )
+    .await?;
+    set_weekly_reading(
+        &pool,
+        "opencode",
+        "work",
+        703,
+        reset,
+        base + Duration::seconds(2),
+    )
+    .await;
+    finish_run(
+        &pool,
+        api_cmd,
+        execution_ref(api_exec, api_conv, machine),
+        base + Duration::seconds(3),
+        2000,
+        "openai/x",
+    )
+    .await?;
+    finish_run(
+        &pool,
+        go_cmd,
+        execution_ref(go_exec, go_conv, machine),
+        base + Duration::seconds(4),
+        4000,
+        "opencode-go/x",
+    )
+    .await?;
+    let go_samples: (Option<i32>, Option<i32>, bool, bool) = sqlx::query_as(
+        "select weekly_before_permille,weekly_after_permille,exact,overlapped
+           from runs where input_command_id=$1",
+    )
+    .bind(go_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(go_samples, (Some(701), Some(703), true, false));
+    let api_samples: (Option<i32>, Option<i32>, bool, bool) = sqlx::query_as(
+        "select weekly_before_permille,weekly_after_permille,exact,overlapped
+           from runs where input_command_id=$1",
+    )
+    .bind(api_cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        api_samples,
+        (None, None, true, false),
+        "proved Outside run must not take physical weekly samples"
+    );
+    let mut conn = pool.acquire().await?;
+    let go_costs = history::run_costs(&mut conn, go_conv, &[go_cmd]).await?;
+    let go_limit = go_costs[0].limit.as_ref().expect("Go weekly limit");
+    assert_eq!(go_limit.weekly_delta_permille, 2);
+    assert!(go_limit.exact);
+    let api_costs = history::run_costs(&mut conn, api_conv, &[api_cmd]).await?;
+    assert!(
+        api_costs[0].limit.is_none(),
+        "API-only run has no Go RunLimit"
+    );
+    let rows = limits::usage_by_day(
+        &pool,
+        owner,
+        None,
+        base - Duration::minutes(1),
+        base + Duration::minutes(1),
+        "UTC",
+    )
+    .await?;
+    let go_row = rows
+        .iter()
+        .find(|row| row.model == "opencode-go/x")
+        .expect("Go usage row");
+    assert_eq!(go_row.weekly_delta_permille, 2);
+    assert_eq!((go_row.input_tokens, go_row.output_tokens), (10, 20));
+    let api_row = rows
+        .iter()
+        .find(|row| row.model == "openai/x")
+        .expect("API usage row");
+    assert_eq!(api_row.weekly_delta_permille, 0);
+    assert_eq!((api_row.input_tokens, api_row.output_tokens), (10, 20));
+    assert!(
+        rows.iter()
+            .all(|row| row.provider == "opencode" && row.account == "work")
+    );
+    assert_eq!(rows.iter().map(|row| row.input_tokens).sum::<i64>(), 20);
+    assert_eq!(rows.iter().map(|row| row.output_tokens).sum::<i64>(), 40);
+
+    // Ручная привязка на другую учётную запись не приписывает физические показания work.
+    let owner2 = new_owner(&pool).await;
+    let main = new_machine(&pool, owner2, "runs-manual-main").await;
+    let other = new_machine(&pool, owner2, "runs-manual-other").await;
+    report(
+        &pool,
+        owner2,
+        main,
+        vec![harness("opencode", "opencode", "work", &["openai/x"])],
+    )
+    .await;
+    report(
+        &pool,
+        owner2,
+        other,
+        vec![harness("opencode", "opencode", "other", &["openai/x"])],
+    )
+    .await;
+    let key = BindingKey::new(main, "opencode", ProviderGroup::Prefix("openai".into()))?;
+    let target = BindingTarget::Pair(QuotaPair::new("opencode", "other")?);
+    let mut tx = pool.begin().await?;
+    set_override_in_tx(&mut tx, owner2, &key, &target, 0).await?;
+    tx.commit().await?;
+    let (conv, exec, cmd) = live_claimed_command(&pool, owner2, main, "opencode", "openai/x").await;
+    let target_pair: (String, String, String) = sqlx::query_as(
+        "select target_kind,subscription,account from quota_dispatch_assignments where command_id=$1",
+    )
+    .bind(cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        target_pair,
+        ("pair".into(), "opencode".into(), "other".into())
+    );
+    let base2 =
+        DateTime::from_timestamp_millis((now() - Duration::hours(2)).timestamp_millis()).unwrap();
+    let reset2 = base2 + Duration::days(3);
+    set_weekly_reading(&pool, "opencode", "work", 701, reset2, base2).await;
+    start_run(&pool, cmd, exec, conv, main, base2).await?;
+    set_weekly_reading(
+        &pool,
+        "opencode",
+        "work",
+        703,
+        reset2,
+        base2 + Duration::seconds(2),
+    )
+    .await;
+    finish_run(
+        &pool,
+        cmd,
+        execution_ref(exec, conv, main),
+        base2 + Duration::seconds(4),
+        4000,
+        "openai/x",
+    )
+    .await?;
+    let samples: (Option<i32>, Option<i32>, bool, bool) = sqlx::query_as(
+        "select weekly_before_permille,weekly_after_permille,exact,overlapped
+           from runs where input_command_id=$1",
+    )
+    .bind(cmd)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        samples,
+        (None, None, true, false),
+        "manual pair/account mismatch must not take physical work samples"
+    );
+    let mut conn = pool.acquire().await?;
+    let costs = history::run_costs(&mut conn, conv, &[cmd]).await?;
+    assert!(costs[0].limit.is_none());
+    let rows = limits::usage_by_day(
+        &pool,
+        owner2,
+        None,
+        base2 - Duration::minutes(1),
+        base2 + Duration::minutes(1),
+        "UTC",
+    )
+    .await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].weekly_delta_permille, 0);
+    assert_eq!((rows[0].input_tokens, rows[0].output_tokens), (10, 20));
+    Ok(())
+}
+
 /// Настоящие случаи на шаблоне базы хаба с откатом снимка перед каждым.
 #[tokio::test]
 async fn quota_foundation_cases() {
@@ -4254,5 +4475,6 @@ async fn quota_foundation_cases() {
         blocked_preclaim_retry_is_attributed_to_real_retry_fact,
         released_stamped_command_legacy_retry_never_uses_old_stamp,
         overlap_locks_only_relevant_runs,
+        opencode_go_and_outside_attribute_weekly_samples_by_assignment,
     );
 }

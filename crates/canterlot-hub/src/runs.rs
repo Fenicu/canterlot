@@ -215,6 +215,40 @@ async fn provider_of_input(
     )))
 }
 
+async fn weekly_sample_for_run_in_tx(
+    conn: &mut PgConnection,
+    command: Uuid,
+    provider: Option<&'static str>,
+    account: &str,
+) -> Result<Option<i32>, sqlx::Error> {
+    let Some(provider) = provider else {
+        return Ok(None);
+    };
+    let eligible =
+        match crate::quota_store::dispatch_assignment_for_command_in_tx(&mut *conn, command).await?
+        {
+            crate::quota_store::CommandAssignment::Missing => true,
+            crate::quota_store::CommandAssignment::Ambiguous => false,
+            crate::quota_store::CommandAssignment::Unique(assignment) => match &assignment.target {
+                crate::quota_identity::BindingTarget::Pair(pair) => {
+                    pair.subscription.as_str() == provider && pair.account.as_str() == account
+                }
+                crate::quota_identity::BindingTarget::Outside => false,
+            },
+        };
+    if !eligible {
+        return Ok(None);
+    }
+    let sample: Option<Option<i32>> = sqlx::query_scalar(
+        "select weekly_used_permille from provider_limits where provider=$1 and account=$2",
+    )
+    .bind(provider)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(sample.flatten())
+}
+
 pub async fn start_in_tx(
     conn: &mut PgConnection,
     input_command_id: Uuid,
@@ -225,8 +259,10 @@ pub async fn start_in_tx(
     let Some((provider, account)) = provider_of_input(conn, input_command_id, run).await? else {
         return Ok(());
     };
-    let inserted = sqlx::query("insert into runs(input_command_id,execution_id,conversation_id,provider,started_at,weekly_before_permille,exact,account) values($1,$2,$3,$4,$5,(select weekly_used_permille from provider_limits where provider=$4 and account=$7),$6,$7) on conflict do nothing")
-        .bind(input_command_id).bind(run.execution_id).bind(run.conversation_id).bind(provider).bind(at).bind(now - at <= EXACT_WINDOW).bind(&account).execute(&mut *conn).await?.rows_affected();
+    let weekly_before =
+        weekly_sample_for_run_in_tx(conn, input_command_id, provider, &account).await?;
+    let inserted = sqlx::query("insert into runs(input_command_id,execution_id,conversation_id,provider,started_at,weekly_before_permille,exact,account) values($1,$2,$3,$4,$5,$6,$7,$8) on conflict do nothing")
+        .bind(input_command_id).bind(run.execution_id).bind(run.conversation_id).bind(provider).bind(at).bind(weekly_before).bind(now - at <= EXACT_WINDOW).bind(&account).execute(&mut *conn).await?.rows_affected();
     if inserted > 0 && provider.is_some() {
         refresh_overlap(conn, &[input_command_id], at).await?;
     }
@@ -264,11 +300,20 @@ pub async fn finish_in_tx(
     // Ход без сохранённого начала восстанавливается по длительности и исключается из оценки.
     sqlx::query("insert into runs(input_command_id,execution_id,conversation_id,provider,started_at,exact,account) values($1,$2,$3,$4,$5,false,$6) on conflict do nothing")
         .bind(command).bind(run.execution_id).bind(run.conversation_id).bind(provider).bind(restored).bind(&account).execute(&mut *conn).await?;
-    let started: DateTime<Utc> =
-        sqlx::query_scalar("select started_at from runs where input_command_id=$1")
+    let (started, stored_provider, stored_account): (DateTime<Utc>, Option<String>, String) =
+        sqlx::query_as("select started_at, provider, account from runs where input_command_id=$1")
             .bind(command)
             .fetch_one(&mut *conn)
             .await?;
+    let same_physical = matches!(
+        (stored_provider.as_deref(), provider),
+        (Some(stored), Some(current)) if stored == current
+    ) && stored_account == account;
+    let weekly_after = if same_physical {
+        weekly_sample_for_run_in_tx(conn, command, provider, &account).await?
+    } else {
+        None
+    };
     if provider.is_some() {
         prelock_overlap(conn, &[command], started).await?;
     }
@@ -282,8 +327,8 @@ pub async fn finish_in_tx(
     } else {
         None
     };
-    let changed=sqlx::query("update runs set finished_at=started_at+($2::bigint * interval '1 millisecond'),duration_ms=$2,outcome=$7,error_category=nullif($8,''),error_signature=$9,last_block_seq=(select max(created_seq) from blocks where conversation_id=(select conversation_id from runs where input_command_id=$1)),context_tokens=$3,context_window_tokens=$4,weekly_after_permille=(select weekly_used_permille from provider_limits where provider=runs.provider and account=runs.account),exact=exact and $5,git=coalesce($6,git),forced_close=false,working_ms=null,finish_count=finish_count+1 where input_command_id=$1 and (finished_at is null or forced_close)")
-        .bind(command).bind(duration).bind(context_value(fact.context_tokens)?).bind(context_value(fact.context_window_tokens)?).bind(now - at <= EXACT_WINDOW).bind(git_json(fact)?).bind(outcome_of(fact.end)).bind(&fact.error_category).bind(error_signature).execute(&mut *conn).await?.rows_affected();
+    let changed=sqlx::query("update runs set finished_at=started_at+($2::bigint * interval '1 millisecond'),duration_ms=$2,outcome=$7,error_category=nullif($8,''),error_signature=$9,last_block_seq=(select max(created_seq) from blocks where conversation_id=(select conversation_id from runs where input_command_id=$1)),context_tokens=$3,context_window_tokens=$4,weekly_after_permille=$10,exact=exact and $5,git=coalesce($6,git),forced_close=false,working_ms=null,finish_count=finish_count+1 where input_command_id=$1 and (finished_at is null or forced_close)")
+        .bind(command).bind(duration).bind(context_value(fact.context_tokens)?).bind(context_value(fact.context_window_tokens)?).bind(now - at <= EXACT_WINDOW).bind(git_json(fact)?).bind(outcome_of(fact.end)).bind(&fact.error_category).bind(error_signature).bind(weekly_after).execute(&mut *conn).await?.rows_affected();
     if changed == 0 {
         if fact.adopted {
             // Номер конца хода: задание продолжения, поставленное после прежнего конца,
