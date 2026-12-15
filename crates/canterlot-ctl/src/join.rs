@@ -623,7 +623,7 @@ fn exchange_uncertain_steps(rec: &OpRecord, layout: &Layout) -> Vec<String> {
     let data_dir = join_marker_dir(layout);
     let record_path = layout.worker_ops_dir().join(format!("{}.json", rec.id));
     vec![
-        "join exchange outcome is uncertain: the hub may have accepted the one-time code, but no completed worker identity checkpoint was saved; a repeated join will not send the code again".into(),
+        "join_exchange_uncertain: the hub may have accepted the one-time code, but no completed worker identity checkpoint was saved; a repeated join will not send the code again".into(),
         format!(
             "inspect the worker identity files in {}, the current link, the unit, running processes and the rollback marker in {}; do not overwrite or delete evidence blindly",
             layout.worker_config_dir().display(),
@@ -802,7 +802,11 @@ pub async fn join(
                 let steps = exchange_uncertain_steps(&rec, layout);
                 let _ = ops::finish(&ops_dir, &mut rec, OpResult::NeedsOwner { steps });
             } else if identity_mismatch {
-                let steps = identity_mismatch_steps(&rec, layout, &text);
+                let steps = identity_mismatch_steps(
+                    &rec,
+                    layout,
+                    "worker identity does not match the completed checkpoint",
+                );
                 let _ = ops::finish(&ops_dir, &mut rec, OpResult::NeedsOwner { steps });
             } else if marker_cleanup || link_uncertain || barrier_preserved {
                 let result = OpResult::NeedsOwner {
