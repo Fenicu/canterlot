@@ -3625,6 +3625,7 @@ impl CodexAdapter {
         if block_sent && let Some(pending) = self.pending_instructions.as_mut() {
             pending.carry(input.command_id);
         }
+        self.outbox.forget_ended_adopted();
         let (id, message) = self.rpc.request("turn/start", request.params);
         // До записи: turn/started и userMessage могут обогнать ответ.
         self.proof_for = Some(input.command_id);

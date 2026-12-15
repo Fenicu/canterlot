@@ -575,6 +575,17 @@ impl Outbox {
         AdoptedTurn::Match
     }
 
+    // Принятый, но уже закончившийся ход без ответа turn/start не должен
+    // сверяться с новым запуском: его id остаётся известным как чужой повтор.
+    pub fn forget_ended_adopted(&mut self) {
+        if self.active.is_some() {
+            return;
+        }
+        if let Some(adopted) = self.adopted.take() {
+            self.known_turns.insert(adopted);
+        }
+    }
+
     pub fn announced_or_known(&self, turn_id: &str) -> bool {
         self.knows(turn_id)
     }
