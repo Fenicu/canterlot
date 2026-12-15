@@ -3664,6 +3664,6 @@ mod kimi_reset;
 #[path = "crunch/exemption.rs"]
 mod exemption;
 
-// №306: сохранение общего эпизода, привязка пробуждения к намерению и порядок FK-замков.
-#[path = "crunch/quota_306.rs"]
-mod quota_306;
+// Сохранение общего эпизода, привязка пробуждения к намерению и порядок FK-замков.
+#[path = "crunch/wake_intent_episode.rs"]
+mod wake_intent_episode;
