@@ -201,6 +201,7 @@ mod harness {
                     }],
                     settings,
                     merge_branches: Vec::new(),
+                    direct_owner_input: false,
                 })),
             }
         }

@@ -1117,7 +1117,10 @@ pub(super) async fn forget_conversation(
     command: &Command,
     request: &canterlot_proto::worker::v1::ForgetConversation,
 ) -> Result<(), ExecError> {
-    use crate::adapter::codex::seen::{Forgotten, SeenStore};
+    use crate::adapter::codex::{
+        multiple_choice::RegistrationStore,
+        seen::{Forgotten, SeenStore},
+    };
     // Квитанции команд разговора убираются первыми: если это не удалось, записи тредов
     // остаются нетронутыми и повтор команды начнёт с того же места.
     let execution_ids = request.execution_ids.clone();
@@ -1145,9 +1148,20 @@ pub(super) async fn forget_conversation(
         .clone();
     let thread_ids = request.thread_ids.clone();
     let done = tokio::task::spawn_blocking(move || {
-        SeenStore::for_worker(codex.as_ref(), &data_dir)
-            .map(|store| store.forget(&thread_ids))
-            .unwrap_or_default()
+        let mut done = Forgotten::default();
+        if let Some(store) = SeenStore::for_worker(codex.as_ref(), &data_dir) {
+            let part = store.forget(&thread_ids);
+            done.removed += part.removed;
+            done.skipped += part.skipped;
+            done.failed += part.failed;
+        }
+        if let Some(store) = RegistrationStore::for_worker(codex.as_ref(), &data_dir) {
+            let part = store.forget(&thread_ids);
+            done.removed += part.removed;
+            done.skipped += part.skipped;
+            done.failed += part.failed;
+        }
+        done
     })
     .await
     .map_err(|_| ExecError::Shutdown)?;
@@ -2202,6 +2216,7 @@ impl Actor {
                 send_now_v1: start.capabilities.iter().any(|c| c == "send_now_v1"),
                 prompt_suggestions: prompt_suggestions_enabled(start),
                 inline_suggestion_revision: inline_suggestion_revision(start),
+                multiple_choice_root: multiple_choice_root(start),
                 fork_from_native: start.fork_from_native.clone(),
                 fork_recipe: start.fork_recipe.clone(),
                 fork_at_v1: start.fork_at,
@@ -3808,6 +3823,21 @@ pub fn prompt_suggestions_enabled(start: &StartExecution) -> bool {
             .any(|c| c == crate::session::CAPABILITY_PROMPT_SUGGESTIONS_V1)
 }
 
+/// Происхождение корня Codex multiple-choice передаётся только на согласованном
+/// соединении и только обычному небоковому запуску Codex.
+pub fn multiple_choice_root(start: &StartExecution) -> bool {
+    start.multiple_choice_root
+        && start.harness == "codex"
+        && !start.isolate_mcp
+        && start.canterlot_mcp != "side"
+        && start.fork_from_native.is_empty()
+        && start.fork_recipe.is_none()
+        && start
+            .capabilities
+            .iter()
+            .any(|c| c == crate::session::CAPABILITY_CODEX_MULTIPLE_CHOICE_V1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3930,6 +3960,33 @@ mod tests {
         assert!(!prompt_suggestions_enabled(&start(false, true, false)));
         assert!(!prompt_suggestions_enabled(&start(true, false, false)));
         assert!(!prompt_suggestions_enabled(&start(true, true, true)));
+    }
+
+    #[test]
+    fn multiple_choice_root_needs_the_capability_and_an_ordinary_codex_start() {
+        let start = |flag: bool, capability: bool, isolate: bool, side: bool| StartExecution {
+            harness: "codex".into(),
+            multiple_choice_root: flag,
+            isolate_mcp: isolate,
+            canterlot_mcp: if side { "side".into() } else { String::new() },
+            capabilities: if capability {
+                vec!["pilot_v1".into(), "codex_multiple_choice_v1".into()]
+            } else {
+                vec!["pilot_v1".into()]
+            },
+            ..Default::default()
+        };
+        assert!(multiple_choice_root(&start(true, true, false, false)));
+        assert!(!multiple_choice_root(&start(false, true, false, false)));
+        assert!(!multiple_choice_root(&start(true, false, false, false)));
+        assert!(!multiple_choice_root(&start(true, true, true, false)));
+        assert!(!multiple_choice_root(&start(true, true, false, true)));
+        let mut fork = start(true, true, false, false);
+        fork.fork_recipe = Some(canterlot_proto::worker::v1::ForkRecipe::default());
+        assert!(!multiple_choice_root(&fork));
+        let mut other = start(true, true, false, false);
+        other.harness = "claude_code".into();
+        assert!(!multiple_choice_root(&other));
     }
 
     #[test]
@@ -4254,7 +4311,10 @@ mod tests {
     async fn forget_conversation_removes_only_the_named_records_and_acknowledges() {
         use crate::adapter::{
             InstructionMode,
-            codex::seen::{Seen, SeenStore},
+            codex::{
+                multiple_choice::{CONTRACT_VERSION, Registration, RegistrationStore},
+                seen::{Seen, SeenStore},
+            },
         };
         use canterlot_proto::worker::v1::ForgetConversation;
 
@@ -4286,8 +4346,20 @@ mod tests {
             dil_seen: false,
             inline_revision: 0,
         };
+        let registrations = RegistrationStore::beside_home(&home).unwrap();
         for id in ["thread-a", "thread-b", "thread-keep"] {
             seen.write(id, &record).unwrap();
+            registrations
+                .write(&Registration {
+                    contract_version: CONTRACT_VERSION,
+                    conversation_id: Uuid::now_v7(),
+                    thread_id: id.into(),
+                    rollout_path_sha256: "a".repeat(64),
+                    rollout_store_sha256: "b".repeat(64),
+                    rollout_store_dev: 1,
+                    rollout_store_ino: 2,
+                })
+                .unwrap();
         }
         let outside = root.path().join("outside.json");
         std::fs::write(&outside, b"{}").unwrap();
@@ -4313,6 +4385,12 @@ mod tests {
         assert!(seen.read("thread-a").is_none());
         assert!(seen.read("thread-b").is_none());
         assert!(seen.read("thread-keep").is_some(), "unnamed records stay");
+        assert!(registrations.read("thread-a").is_none());
+        assert!(registrations.read("thread-b").is_none());
+        assert!(
+            registrations.read("thread-keep").is_some(),
+            "unnamed registration records stay"
+        );
         assert!(
             outside.exists(),
             "a path-like id never leaves the directory"
@@ -4340,8 +4418,8 @@ mod tests {
                 assert_eq!(acks[0].command_id, id);
                 assert_eq!(acks[0].dispatch_attempt, 3);
                 assert_eq!(acks[0].outcome, "forgotten");
-                assert_eq!((acks[0].removed, acks[0].skipped), (2, 1));
-                assert_eq!((acks[1].removed, acks[1].skipped), (0, 1));
+                assert_eq!((acks[0].removed, acks[0].skipped), (4, 2));
+                assert_eq!((acks[1].removed, acks[1].skipped), (0, 2));
                 Ok(())
             })
             .await

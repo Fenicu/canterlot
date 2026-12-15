@@ -190,6 +190,8 @@ struct Input {
     settings: Option<SettingsChange>,
     /// Ветки делегатов для пробы слияния на конец хода этого ввода (`git_merge_probe_v1`).
     merge_branches: Vec<String>,
+    /// Обычный прямой ввод владельца для Codex multiple-choice (`codex_multiple_choice_v1`).
+    direct_owner_input: bool,
 }
 
 #[derive(Clone)]
@@ -833,6 +835,17 @@ async fn catalog_reply_ready(pending: &mut Option<PendingSessionCatalog>) {
         None => std::task::Poll::Pending,
     })
     .await
+}
+
+/// Хаб подтвердил корень Codex multiple-choice; старое сопровождение поле не знает,
+/// а форк, боковая копия и делегированный запуск права не получают даже с флагом.
+fn multiple_choice_scope(start: &canterlot_proto::worker::ipc::StartCli) -> bool {
+    start.multiple_choice_root
+        && start.profile == "codex"
+        && !start.isolate_mcp
+        && start.canterlot_mcp != "side"
+        && start.fork_recipe.is_none()
+        && start.fork_from_native.is_empty()
 }
 
 impl Supervisor {
@@ -2692,6 +2705,7 @@ impl Supervisor {
                 .parent()
                 .map(|dir| dir.join(".cli-versions.json"))
         }));
+        adapter.set_multiple_choice_scope(self.spec.conversation_id, multiple_choice_scope(&start));
         adapter.set_fork_at(start.fork_at_v1);
         adapter.set_source_workdir(
             (!start.source_workdir.is_empty()).then(|| PathBuf::from(&start.source_workdir)),
@@ -2861,6 +2875,12 @@ impl Supervisor {
             }
             _ => Vec::new(),
         };
+        let direct_owner_input = match &command.kind {
+            Some(canterlot_proto::worker::v1::command::Kind::DeliverInput(input)) => {
+                input.direct_owner_input
+            }
+            _ => false,
+        };
         let attempt = command.dispatch_attempt;
         let key = (id, attempt);
         let result = if command.execution_id != self.spec.execution_id.to_string()
@@ -2887,6 +2907,7 @@ impl Supervisor {
                     files: Vec::new(),
                     settings: None,
                     merge_branches: Vec::new(),
+                    direct_owner_input: false,
                 },
             );
             "duplicate"
@@ -2910,6 +2931,7 @@ impl Supervisor {
                         .collect(),
                     settings,
                     merge_branches,
+                    direct_owner_input,
                 },
             );
             self.queue.push_back(key);
@@ -3031,6 +3053,7 @@ impl Supervisor {
                     .collect(),
                 settings,
                 merge_branches: Vec::new(),
+                direct_owner_input: false,
             },
         );
         let transmission = Transmission {
@@ -3041,6 +3064,7 @@ impl Supervisor {
             settings: self.inputs.get_mut(&key).unwrap().settings.take(),
         };
         self.inputs.get_mut(&key).unwrap().state = InputState::Transmitting;
+        adapter.set_direct_owner_input(sid, false);
         // Снимка влитому вводу не нужно: он испортит доказательство
         // родительского хода пометкой ниже, а не отдельной записью.
         let outcome = adapter.steer(&transmission).await;
@@ -3174,6 +3198,7 @@ impl Supervisor {
                     files: Vec::new(),
                     settings: None,
                     merge_branches: Vec::new(),
+                    direct_owner_input: false,
                 },
             );
             self.record(Body::CancelWon(InputCancelWon {
@@ -3212,6 +3237,7 @@ impl Supervisor {
                         files: Vec::new(),
                         settings: None,
                         merge_branches: Vec::new(),
+                        direct_owner_input: false,
                     },
                 );
                 self.record(Body::InputWithdrawn(InputWithdrawn {
@@ -3302,6 +3328,7 @@ impl Supervisor {
                     "[canterlot] This branch runs in a new working copy at {workdir}. Paths in the inherited history refer to the original copy.\n\n{text}"
                 );
             }
+            let direct_owner_input = input.direct_owner_input;
             let transmission = Transmission {
                 command_id: key.0,
                 attempt: key.1,
@@ -3379,6 +3406,7 @@ impl Supervisor {
             let Some(adapter) = self.adapter.as_mut() else {
                 break;
             };
+            adapter.set_direct_owner_input(key.0, direct_owner_input);
             let outcome = adapter.transmit(&transmission, &*self.containment).await;
             match outcome {
                 TransmitOutcome::Accepted(_) => {
@@ -4903,6 +4931,34 @@ mod tests {
     use canterlot_proto::worker::v1::SessionCatalogEntry;
 
     use super::*;
+
+    #[test]
+    fn multiple_choice_scope_needs_flag_ordinary_codex_and_no_copy() {
+        use canterlot_proto::worker::ipc::StartCli;
+        let start = |flag: bool, profile: &str, isolate: bool, side: bool| StartCli {
+            profile: profile.into(),
+            multiple_choice_root: flag,
+            isolate_mcp: isolate,
+            canterlot_mcp: if side { "side".into() } else { String::new() },
+            ..Default::default()
+        };
+        assert!(multiple_choice_scope(&start(true, "codex", false, false)));
+        assert!(!multiple_choice_scope(&start(false, "codex", false, false)));
+        assert!(!multiple_choice_scope(&start(
+            true,
+            "claude_code",
+            false,
+            false
+        )));
+        assert!(!multiple_choice_scope(&start(true, "codex", true, false)));
+        assert!(!multiple_choice_scope(&start(true, "codex", false, true)));
+        let mut fork = start(true, "codex", false, false);
+        fork.fork_recipe = Some(canterlot_proto::worker::v1::ForkRecipe::default());
+        assert!(!multiple_choice_scope(&fork));
+        let mut native = start(true, "codex", false, false);
+        native.fork_from_native = "thread-parent".into();
+        assert!(!multiple_choice_scope(&native));
+    }
 
     async fn start_text_block(supervisor: &mut Supervisor) -> Uuid {
         let block_id = Uuid::now_v7();
@@ -6769,6 +6825,7 @@ mod tests {
                 files: Vec::new(),
                 settings: None,
                 merge_branches: Vec::new(),
+                direct_owner_input: false,
             },
         );
         supervisor.queue.push_back((id, 1));
@@ -6960,6 +7017,7 @@ mod tests {
                     }],
                     settings: None,
                     merge_branches: Vec::new(),
+                    direct_owner_input: false,
                 })),
             }),
             files: Vec::new(),
@@ -8601,6 +8659,7 @@ mod tests {
                 }],
                 settings: None,
                 merge_branches: Vec::new(),
+                direct_owner_input: false,
             },
         );
         supervisor.queue.push_back((id, 1));
@@ -8676,6 +8735,7 @@ mod tests {
                 files: Vec::new(),
                 settings: None,
                 merge_branches: Vec::new(),
+                direct_owner_input: false,
             },
         );
         supervisor.late_transmitted.insert(
@@ -9117,6 +9177,181 @@ mod tests {
             "no cut without the negotiated bit: {accepted:?}"
         );
     }
+    #[tokio::test]
+    async fn dynamic_close_phase_unblocks_steer_before_the_next_cli_event() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().steer_accept = true;
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestOpened {
+                request_id: "dyn-1".into(),
+                kind: "question".into(),
+                payload: serde_json::json!({"questions": [{"id": "q0", "text": "?", "options": [{"label": "A"}, {"label": "B"}], "multi_select": true, "allow_custom": false}]}),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingAnswer,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor.last_phase.as_ref().unwrap().phase,
+            "awaiting_answer"
+        );
+        // Адаптер закрывает динамическую карточку и сразу публикует реальную
+        // не-ожидающую фазу: без неё один только прежний awaiting_answer держал бы
+        // «Отправить сейчас» до следующего события CLI.
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestClosed {
+                request_id: "dyn-1".into(),
+                reason: "cli_cancelled".into(),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::Generating,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(supervisor.last_phase.as_ref().unwrap().phase, "generating");
+        assert!(!supervisor.sj.has_open_requests());
+        let deliver = steer_deliver(&supervisor, first.0, "now");
+        let key = steer_key(&deliver);
+        supervisor.on_steer(deliver).await.unwrap();
+        assert!(
+            supervisor.inputs[&key].accepted,
+            "stale wait must not block steer once the dynamic card is gone"
+        );
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(!bodies.iter().any(|body| matches!(
+            body,
+            Body::DispatchDeferred(deferred) if deferred.reason == "steer_request_open"
+        )));
+    }
+
+    #[tokio::test]
+    async fn dynamic_success_keeps_open_native_permission_phase_in_journal() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        let _first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestOpened {
+                request_id: "perm-1".into(),
+                kind: "permission".into(),
+                payload: serde_json::json!({
+                    "tool_name": "shell",
+                    "command": "ls",
+                    "cwd": "/tmp",
+                    "input": {}
+                }),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingPermission,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestOpened {
+                request_id: "dyn-1".into(),
+                kind: "question".into(),
+                payload: serde_json::json!({"questions": [{"id": "q0", "text": "?", "options": [{"label": "A"}], "multi_select": true, "allow_custom": false}]}),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingAnswer,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor.last_phase.as_ref().unwrap().phase,
+            "awaiting_answer"
+        );
+        assert_eq!(supervisor.sj.open_requests().len(), 2);
+        supervisor
+            .record(Body::DecisionTransmissionStarted(
+                DecisionTransmissionStarted {
+                    request_id: "dyn-1".into(),
+                    decision_id: "dec-1".into(),
+                    machine_time_ms: 0,
+                },
+            ))
+            .unwrap();
+        supervisor
+            .record(Body::DecisionApplied(DecisionApplied {
+                request_id: "dyn-1".into(),
+                decision_id: "dec-1".into(),
+                proof_kind: "codex_dynamic_tool_completed".into(),
+                proof_payload_json: b"{}".to_vec(),
+            }))
+            .unwrap();
+        let open_after = supervisor.sj.open_requests();
+        assert_eq!(open_after.len(), 1);
+        assert_eq!(open_after[0].request_id, "perm-1");
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingPermission,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor.last_phase.as_ref().unwrap().phase,
+            "awaiting_permission",
+            "an open native sibling must keep its real wait after dynamic success"
+        );
+        let bodies = shipped_bodies(&mut supervisor);
+        let phases: Vec<&str> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::PhaseChanged(fact) => Some(fact.phase.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                "awaiting_permission",
+                "awaiting_answer",
+                "awaiting_permission"
+            ]
+        );
+        supervisor
+            .on_adapter_event(AdapterEvent::RequestClosed {
+                request_id: "perm-1".into(),
+                reason: "rpc_id_collision".into(),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::Generating,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(supervisor.last_phase.as_ref().unwrap().phase, "generating");
+        assert!(!supervisor.sj.has_open_requests());
+    }
+
     #[tokio::test]
     async fn retry_event_becomes_a_generating_phase_with_the_typed_payload() {
         let (_dir, mut supervisor, _state) = test_supervisor();

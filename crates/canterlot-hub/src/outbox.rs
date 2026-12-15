@@ -86,6 +86,10 @@ struct InputPayload {
     /// Ветки делегатов для пробы слияния на конец хода (`git_merge_probe_v1`).
     #[serde(default)]
     merge_branches: Vec<String>,
+    /// Прямой ввод владельца для Codex multiple-choice (`codex_multiple_choice_v1`).
+    #[serde(default)]
+    #[allow(dead_code)]
+    direct_owner_input: bool,
 }
 #[derive(Deserialize)]
 struct SettingsPayload {
@@ -346,6 +350,7 @@ fn to_proto_with_capability(
             crate::session::CAPABILITY_SEND_NOW_V1,
             crate::session::CAPABILITY_PROMPT_SUGGESTIONS_V1,
             crate::session::CAPABILITY_INLINE_NEXT_V1,
+            crate::session::CAPABILITY_CODEX_MULTIPLE_CHOICE_V1,
         ]
         .into_iter()
         .filter(|capability| has(capability))
@@ -362,11 +367,26 @@ fn to_proto_with_capability(
         } else {
             0
         };
+        // Флаг корня Codex multiple-choice — только на соединении с этой возможностью.
+        start.multiple_choice_root = has(crate::session::CAPABILITY_CODEX_MULTIPLE_CHOICE_V1)
+            && row
+                .payload
+                .get("multiple_choice_root")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         // Старый воркер поле не знает и пропустил бы его: флаг уходит только вместе с возможностью.
         start.disable_claude_auto_memory &= has(crate::memory::CAPABILITY_MEMORY_SCOPE_V1);
         // Точки разреза и исход `fork_failed` — только на соединении, объявившем
         // нативный форк для харнесса этого запуска.
         start.fork_at = crate::session::supports_fork_at(capabilities, &start.harness);
+    }
+    if let Some(command::Kind::DeliverInput(input)) = &mut command.kind {
+        input.direct_owner_input = has(crate::session::CAPABILITY_CODEX_MULTIPLE_CHOICE_V1)
+            && row
+                .payload
+                .get("direct_owner_input")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
     }
     if command.encoded_len() > MAX_MESSAGE_BYTES {
         return Err(OutboxError::ResourceLimit);
@@ -446,6 +466,7 @@ pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxErro
                     instructions: instructions_proto(&s.instructions),
                 }),
                 merge_branches: payload.merge_branches,
+                direct_owner_input: false,
             })
         }
         "start_execution" => command::Kind::StartExecution(StartExecution {
@@ -556,6 +577,7 @@ pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxErro
             // поэтому поля выключены и не попадают в байты.
             fork_at: false,
             inline_suggestion_revision: 0,
+            multiple_choice_root: false,
         }),
         "cancel_input" => {
             let (target_command_id, target_dispatch_attempt) = target(&row.payload)?;
@@ -1278,6 +1300,60 @@ async fn claim_for_send_inner(
             // повторный захват не меняет ни рецепт, ни путь ветки: воркер применит
             // выданное или откажет, а сверка закроет исполнение; новый путь требует
             // нового исполнения.
+            if kind == "start_execution"
+                && let Some(conversation_id) = conversation_id
+                && payload.as_ref().is_some_and(|value| {
+                    value.get("multiple_choice_root").and_then(Value::as_bool) == Some(true)
+                })
+            {
+                let eligible =
+                    crate::multiple_choice::eligible_in_tx(&mut *conn, conversation_id).await?;
+                if !eligible {
+                    sqlx::query(
+                        "update commands set payload = payload - 'multiple_choice_root'
+                          where id = $1",
+                    )
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
+            if kind == "deliver_input"
+                && payload.as_ref().is_some_and(|value| {
+                    value.get("direct_owner_input").and_then(Value::as_bool) == Some(true)
+                })
+            {
+                let input_id = payload
+                    .as_ref()
+                    .and_then(|value| value.get("input_id"))
+                    .and_then(Value::as_str)
+                    .and_then(|raw| Uuid::parse_str(raw).ok());
+                let eligible = match (conversation_id, input_id) {
+                    (Some(conversation_id), Some(input_id)) => {
+                        crate::multiple_choice::eligible_in_tx(&mut *conn, conversation_id).await?
+                            && sqlx::query_scalar::<_, bool>(
+                                "select i.direct_owner_input
+                                   from inputs i
+                                  where i.id = $1 and i.command_id = $2",
+                            )
+                            .bind(input_id)
+                            .bind(id)
+                            .fetch_optional(&mut *conn)
+                            .await?
+                            .unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                if !eligible {
+                    sqlx::query(
+                        "update commands set payload = payload - 'direct_owner_input'
+                          where id = $1",
+                    )
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
             if kind == "start_execution"
                 && let Some(conversation_id) = conversation_id
             {
@@ -2213,6 +2289,48 @@ mod fork_at_tests {
     }
 
     /// Ревизия уходит только вместе с возможностью; старый воркер не получает поле.
+    fn multiple_choice_root(command: &Command) -> bool {
+        match command.kind.as_ref() {
+            Some(command::Kind::StartExecution(start)) => start.multiple_choice_root,
+            _ => panic!("not a start"),
+        }
+    }
+
+    fn direct_owner_input(command: &Command) -> bool {
+        match command.kind.as_ref() {
+            Some(command::Kind::DeliverInput(input)) => input.direct_owner_input,
+            _ => panic!("not an input"),
+        }
+    }
+
+    #[test]
+    fn multiple_choice_transport_fields_need_the_negotiated_capability() {
+        let mut row = start_row("codex");
+        row.payload["multiple_choice_root"] = json!(true);
+        let capable = [crate::session::CAPABILITY_CODEX_MULTIPLE_CHOICE_V1.to_owned()];
+        assert!(multiple_choice_root(
+            &to_proto_with_capability(&row, &capable).unwrap()
+        ));
+        assert!(!multiple_choice_root(
+            &to_proto_with_capability(&row, &[]).unwrap()
+        ));
+
+        let mut input = start_row("codex");
+        input.kind = "deliver_input".into();
+        input.payload = json!({
+            "input_id": Uuid::now_v7().to_string(),
+            "conversation_id": row.conversation_id.unwrap().to_string(),
+            "content": [{"type": "text", "text": "hello"}],
+            "direct_owner_input": true,
+        });
+        assert!(direct_owner_input(
+            &to_proto_with_capability(&input, &capable).unwrap()
+        ));
+        assert!(!direct_owner_input(
+            &to_proto_with_capability(&input, &[]).unwrap()
+        ));
+    }
+
     #[test]
     fn the_inline_suggestion_revision_needs_the_negotiated_capability() {
         let mut row = start_row("pi");

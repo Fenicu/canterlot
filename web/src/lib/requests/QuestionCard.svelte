@@ -45,6 +45,7 @@
   let selectedSingle = $state<Record<string, string>>({});
   let selectedMulti = $state<Record<string, string[]>>({});
   let customValues = $state<Record<string, string>>({});
+  let submitting = $state(false);
 
   $effect(() => {
     if (request.winnerDecision && typeof request.winnerDecision === 'object') {
@@ -106,7 +107,7 @@
   }
 
   const questions = $derived(normalizeQuestions(request.payload));
-  const isDisabled = $derived(disabled || request.state !== 'open');
+  const isDisabled = $derived(disabled || request.state !== 'open' || submitting);
   const facts = $derived(
     waitFactsFromRequest('question', request.payload, request.createdAt)
   );
@@ -234,7 +235,7 @@
 
   async function handleSubmit(e: MouseEvent | SubmitEvent) {
     e.preventDefault();
-    if (isDisabled) return;
+    if (isDisabled || submitting) return;
 
     if (formEl) {
       const inputs = formEl.querySelectorAll<HTMLInputElement>('input[data-custom="true"]');
@@ -250,10 +251,15 @@
     if (!complete) return;
     const answers: Record<string, string | string[]> = {};
     for (const q of questions) answers[q.id] = answerOf(q);
-    await onDecision({
-      kind: 'question',
-      answers
-    });
+    submitting = true;
+    try {
+      await onDecision({
+        kind: 'question',
+        answers
+      });
+    } finally {
+      submitting = false;
+    }
   }
 </script>
 

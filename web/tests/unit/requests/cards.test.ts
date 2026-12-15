@@ -178,6 +178,65 @@ describe('PWA Request Cards', () => {
     }
   });
 
+  it('codex_multiple_choice_uses_the_backward_visible_header_warning_and_submits_once', async () => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    let resolveDecision!: () => void;
+    const onDecision = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDecision = resolve;
+        })
+    );
+    const warning = 'Ответ сохранится в истории и может попасть в ветку. Не передавайте секреты';
+    const request: RequestItem = {
+      id: 'req-codex-multiple',
+      conversationId: 'conv-1',
+      kind: 'question',
+      state: 'open',
+      payload: {
+        questions: [
+          {
+            id: 'q0',
+            text: 'Что выбрать?',
+            header: warning,
+            options: [{ label: 'Alpha' }, { label: 'Gamma' }],
+            multi_select: true,
+            allow_custom: false,
+            is_secret: false
+          }
+        ]
+      }
+    };
+    const instance = mount(QuestionCard, { target, props: { request, onDecision } });
+    flushSync();
+    const headers = target.querySelectorAll<HTMLElement>('.q-header');
+    expect(headers.length).toBe(1);
+    expect(headers[0]!.textContent).toBe(warning);
+    const header = headers[0]!;
+    const alpha = target.querySelector<HTMLElement>('[data-option="Alpha"]')!;
+    expect(header.compareDocumentPosition(alpha) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(target.querySelector('input[data-custom="true"]')).toBeNull();
+    alpha.click();
+    flushSync();
+    expect(target.querySelector<HTMLButtonElement>('button[type=submit]')!.disabled).toBe(false);
+    target.querySelector<HTMLElement>('[data-option="Gamma"]')!.click();
+    flushSync();
+    const submit = target.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    submit.click();
+    submit.click();
+    flushSync();
+    expect(onDecision).toHaveBeenCalledTimes(1);
+    expect(onDecision).toHaveBeenCalledWith({
+      kind: 'question',
+      answers: { q0: ['Alpha', 'Gamma'] }
+    });
+    expect(submit.disabled).toBe(true);
+    resolveDecision();
+    await vi.waitFor(() => expect(submit.disabled).toBe(false));
+    unmount(instance);
+  });
+
   it('secret_custom_answer_keeps_its_spaces', async () => {
     const target = document.createElement('div');
     document.body.appendChild(target);

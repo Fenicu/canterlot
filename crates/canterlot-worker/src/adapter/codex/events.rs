@@ -295,6 +295,11 @@ fn file_name(path: &str) -> &str {
 }
 
 impl Translator {
+    /// Текущая опубликованная фаза перевода хода (без временных ожиданий адаптера).
+    pub fn current_phase(&self) -> Phase {
+        self.phase.clone()
+    }
+
     pub fn new(main_thread_id: &str, model: &str) -> Self {
         Self {
             main_thread_id: main_thread_id.to_owned(),

@@ -464,6 +464,40 @@ pub async fn dispatch_next(
             .execute(&mut *conn)
             .await?;
     }
+    // Прямой ввод владельца для динамического вопроса Codex: независимое второе
+    // условие к происхождению корня и точная привязка к этой команде ввода.
+    let direct_owner_input = gate
+        .session_capabilities
+        .iter()
+        .any(|v| v == crate::session::CAPABILITY_CODEX_MULTIPLE_CHOICE_V1)
+        && crate::multiple_choice::eligible_in_tx(&mut *conn, conversation_id).await?
+        && sqlx::query_scalar::<_, bool>(
+            "select i.direct_owner_input
+               from inputs i
+              where i.id = $1 and i.command_id = $2",
+        )
+        .bind(input_id)
+        .bind(command_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .unwrap_or(false);
+    if direct_owner_input {
+        sqlx::query(
+            "update commands set payload = payload || jsonb_build_object('direct_owner_input', true)
+              where id = $1",
+        )
+        .bind(command_id)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        sqlx::query(
+            "update commands set payload = payload - 'direct_owner_input'
+              where id = $1 and payload ? 'direct_owner_input'",
+        )
+        .bind(command_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     // Напоминания складываются заметками прямо перед сборкой приставки и едут с этим вводом;
     // откат выдачи откатывает и их, и отметку о том, что они сказаны.
     crate::reminders::prepare_in_tx(&mut *conn, conversation_id, correlation_id).await?;

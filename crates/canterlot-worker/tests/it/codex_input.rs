@@ -12,7 +12,7 @@ use canterlot_worker::adapter::{
             background_terminals_list_params, build_turn_request_with_instructions,
             build_turn_start, build_turn_steer, error_rejection, history_contains,
             history_lookup_params, instructions_block, interrupt_params, model_entries,
-            terminals_to_terminate, threshold_note, validate_settings,
+            started_turn_id, terminals_to_terminate, threshold_note, validate_settings,
         },
         process::{AppServerProcess, LaunchSpec},
         rpc::{Incoming, RpcClient, RpcError},
@@ -753,4 +753,16 @@ fn pending_instructions_debug_hides_the_preset_text() {
     let pending = PendingInstructions::new("[canterlot] note\nSECRET-PRESET-TEXT");
     let debug = format!("{pending:?}");
     assert!(!debug.contains("SECRET-PRESET-TEXT"), "{debug}");
+}
+
+#[test]
+fn started_turn_id_rejects_blank_ids_and_keeps_opaque_ids_intact() {
+    assert_eq!(started_turn_id(&json!({"turn": {"id": ""}})), None);
+    assert_eq!(started_turn_id(&json!({"turn": {"id": "   \t"}})), None);
+    assert_eq!(started_turn_id(&json!({"turn": {}})), None);
+    let opaque = "  opaque turn id  ";
+    assert_eq!(
+        started_turn_id(&json!({"turn": {"id": opaque}})),
+        Some(opaque.to_owned())
+    );
 }

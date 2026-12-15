@@ -3,7 +3,7 @@
 
 use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
 use canterlot_worker::adapter::{
-    AdapterEvent,
+    AdapterEvent, Phase,
     codex::{
         requests::{Intake, Requests, Resolved, RouteCtx, check_decision, cli_policy_mark},
         rpc::RpcId,
@@ -12,6 +12,7 @@ use canterlot_worker::adapter::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use uuid::Uuid;
 
 fn evidence_data(name: &str, line: usize) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1333,6 +1334,535 @@ fn new_generation_frees_rpc_id_but_stale_pending_cannot_be_answered() {
             request_id: fresh.clone()
         })
     );
+}
+
+fn dynamic_call_params(call_id: &str, option_ids: &[&str]) -> Value {
+    json!({
+        "threadId": "thread-main",
+        "turnId": "turn-main",
+        "callId": call_id,
+        "namespace": null,
+        "tool": "canterlot_ask_multiple_choice",
+        "supportedResultFormat": "structuredContent",
+        "arguments": {
+            "question": "Pick?",
+            "options": option_ids.iter().map(|id| json!({"id": id, "label": id.to_uppercase()})).collect::<Vec<_>>(),
+        }
+    })
+}
+
+fn open_dynamic_call(requests: &mut Requests, id: RpcId, card_id: &str) -> (String, String, Value) {
+    let params = dynamic_call_params("call-1", &["alpha", "beta", "gamma"]);
+    let question =
+        canterlot_worker::adapter::codex::multiple_choice::MultipleChoiceQuestion::parse_arguments(
+            &params["arguments"],
+        )
+        .expect("arguments");
+    match requests.open_dynamic(
+        id,
+        "item/tool/call",
+        &params,
+        card_id.to_owned(),
+        question,
+        "call-1".into(),
+        "thread-main".into(),
+        "turn-main".into(),
+        Uuid::now_v7(),
+        params["arguments"].clone(),
+    ) {
+        Intake::Open(AdapterEvent::RequestOpened {
+            request_id,
+            kind,
+            payload,
+        }) => (request_id, kind, payload),
+        other => panic!("expected dynamic Open, got {other:?}"),
+    }
+}
+
+fn multiple_labels(labels: &[&str]) -> DecisionPayload {
+    DecisionPayload::Question {
+        answers: BTreeMap::from([(
+            "q0".to_owned(),
+            AnswerValue::Multiple(labels.iter().map(|s| (*s).to_owned()).collect()),
+        )]),
+    }
+}
+
+#[test]
+fn dynamic_question_opens_typed_card_and_returns_only_selected_ids() {
+    let mut requests = Requests::new();
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let (request_id, kind, payload) = open_dynamic_call(&mut requests, RpcId::Int(0), &card_id);
+    assert_eq!(request_id, card_id);
+    assert_eq!(kind, "question");
+    assert_eq!(payload["questions"][0]["id"], "q0");
+    assert_eq!(payload["questions"][0]["multi_select"], true);
+    assert_eq!(payload["questions"][0]["allow_custom"], false);
+    assert_eq!(
+        payload["questions"][0]["header"],
+        "Ответ сохранится в истории и может попасть в ветку. Не передавайте секреты"
+    );
+    assert!(requests.has_dynamic_pending());
+    assert_eq!(
+        requests.dynamic_expectation(&request_id).unwrap().selected,
+        None
+    );
+    let line = requests
+        .answer(&request_id, &multiple_labels(&["GAMMA", "ALPHA"]))
+        .unwrap();
+    assert_eq!(line["id"], 0);
+    assert_eq!(
+        line["result"],
+        json!({"success": true, "structuredContent": {"selected": ["gamma", "alpha"]}})
+    );
+    assert_eq!(
+        requests.dynamic_expectation(&request_id).unwrap().selected,
+        Some(vec!["gamma".into(), "alpha".into()])
+    );
+    assert_eq!(
+        requests.answer(&request_id, &multiple_labels(&["BETA"])),
+        Err("request_not_pending")
+    );
+    assert!(!format!("{requests:?}").contains("GAMMA"));
+    assert!(!format!("{line:?}").contains("question"));
+}
+
+#[test]
+fn dynamic_question_rejects_forged_answers_and_refusals_keep_the_id() {
+    let mut requests = Requests::new();
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let (request_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &card_id);
+    for decision in [
+        multiple_labels(&[]),
+        multiple_labels(&["alpha"]),
+        multiple_labels(&["ALPHA", "ALPHA"]),
+        multiple_labels(&["Custom"]),
+        DecisionPayload::Permission {
+            behavior: PermissionBehavior::Allow,
+            message: None,
+        },
+    ] {
+        assert_eq!(
+            requests.answer(&request_id, &decision),
+            Err("decision_mismatch")
+        );
+    }
+    let refusal = requests.refuse(&request_id).expect("dynamic refusal");
+    assert_eq!(refusal["id"], 0);
+    assert_eq!(
+        refusal["result"],
+        json!({"success": false, "errorMessage": "Multiple-choice question was closed."})
+    );
+    assert!(!requests.has_dynamic_pending());
+    // До конца поколения id остаётся занятым: повтор кадра не открывает карточку.
+    let params = dynamic_call_params("call-1", &["alpha", "beta"]);
+    let question =
+        canterlot_worker::adapter::codex::multiple_choice::MultipleChoiceQuestion::parse_arguments(
+            &params["arguments"],
+        )
+        .unwrap();
+    assert!(matches!(
+        requests.open_dynamic(
+            RpcId::Int(0),
+            "item/tool/call",
+            &params,
+            format!("dyn-{}", Uuid::now_v7()),
+            question,
+            "call-1".into(),
+            "thread-main".into(),
+            "turn-main".into(),
+            Uuid::now_v7(),
+            params["arguments"].clone(),
+        ),
+        Intake::Dropped { .. }
+    ));
+}
+
+#[test]
+fn dynamic_and_native_requests_share_rpc_id_reservation_in_both_orders() {
+    let mut requests = Requests::new();
+    let first = open_cmd(&mut requests, RpcId::Int(0), "exec-1", "first");
+    let params = dynamic_call_params("call-1", &["alpha", "beta"]);
+    assert!(matches!(
+        requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &params),
+        Intake::Dropped { .. }
+    ));
+    assert!(requests.is_pending(&first));
+    assert_eq!(requests.answer(&first, &allow()), Err("rpc_id_collision"));
+
+    let mut requests = Requests::new();
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let dynamic = open_dynamic_call(&mut requests, RpcId::Int(0), &card_id);
+    assert_eq!(dynamic.0, card_id);
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-2", "second-secret"),
+        ),
+        "other"
+    );
+    assert_eq!(
+        requests.answer(&card_id, &multiple_labels(&["ALPHA"])),
+        Err("rpc_id_collision")
+    );
+}
+
+#[test]
+fn dynamic_reservation_survives_terminal_and_stray_resolved_until_new_process() {
+    let mut requests = Requests::new();
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let (request_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &card_id);
+    let line = requests
+        .answer(&request_id, &multiple_labels(&["ALPHA"]))
+        .unwrap();
+    assert_eq!(
+        line["result"]["structuredContent"]["selected"],
+        json!(["alpha"])
+    );
+    assert!(requests.retire_dynamic(&request_id));
+    // Чужой resolved не снимает надгробие уже завершённого динамического id.
+    assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
+    let params = dynamic_call_params("call-1", &["alpha", "beta", "gamma"]);
+    // Точный поздний повтор того же кадра не получает второго ответа.
+    assert!(matches!(
+        requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &params),
+        Intake::Dropped {
+            conflict: false,
+            ..
+        }
+    ));
+    // Конфликтующее переиспользование того же id тоже отбрасывается.
+    let other = dynamic_call_params("call-2", &["alpha", "beta"]);
+    assert!(matches!(
+        requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &other),
+        Intake::Dropped { conflict: true, .. }
+    ));
+    // Строковый "0" — отдельный адресат и не занят числовым 0.
+    match requests.refuse_dynamic_call(RpcId::Str("0".into()), "item/tool/call", &params) {
+        Intake::Reply(reply) => assert_eq!(reply["id"], json!("0")),
+        other => panic!("string id must be independent: {other:?}"),
+    }
+    // Реальная замена процесса начинает нумерацию заново.
+    requests.next_generation();
+    let fresh_card = format!("dyn-{}", Uuid::now_v7());
+    let (fresh_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &fresh_card);
+    assert_eq!(fresh_id, fresh_card);
+}
+
+#[test]
+fn dynamic_end_of_turn_keeps_native_reservations_with_dyn_like_request_ids() {
+    let mut requests = Requests::new();
+    let native = open_cmd(&mut requests, RpcId::Int(0), "dyn-source", "ls");
+    assert_eq!(native, "dyn-source/0");
+    requests.end_dynamic_turn();
+    assert!(requests.is_pending(&native));
+    assert_eq!(
+        requests.answer(&native, &allow()).unwrap()["result"]["decision"],
+        "accept"
+    );
+}
+
+#[test]
+fn conflict_after_dynamic_answer_is_ambiguous_through_proof_wait() {
+    let mut requests = Requests::new();
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let (request_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &card_id);
+    requests
+        .answer(&request_id, &multiple_labels(&["ALPHA"]))
+        .unwrap();
+    assert!(!requests.is_ambiguous(&request_id));
+    let params = json!({
+        "threadId": "thread-main",
+        "turnId": "turn-main",
+        "itemId": "exec-conflict",
+        "command": "ls",
+        "cwd": "/tmp",
+    });
+    assert!(matches!(
+        requests.on_server_request(
+            RpcId::Int(0),
+            "item/commandExecution/requestApproval",
+            &params,
+            &RouteCtx {
+                agent: "orchestrator",
+                item: None
+            },
+        ),
+        Intake::Dropped { conflict: true, .. }
+    ));
+    assert!(requests.is_ambiguous(&request_id));
+    assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
+}
+
+#[test]
+fn native_wait_phase_counts_only_outstanding_current_unambiguous_unanswered_requests() {
+    let mut requests = Requests::new();
+    assert!(requests.native_wait_phase().is_none());
+    let perm = open_cmd(&mut requests, RpcId::Int(99), "exec-wait", "ls");
+    assert!(matches!(
+        requests.native_wait_phase(),
+        Some(Phase::AwaitingPermission)
+    ));
+    let question = evidence_data("question_default_mode", 28);
+    let (question_id, _, payload) = open(&mut requests, &question, "orchestrator", None);
+    assert!(matches!(
+        requests.native_wait_phase(),
+        Some(Phase::AwaitingPermission)
+    ));
+    requests.answer(&perm, &allow()).unwrap();
+    assert!(
+        matches!(requests.native_wait_phase(), Some(Phase::AwaitingAnswer)),
+        "answered permission awaiting resolved is no longer an outstanding wait"
+    );
+    let answers: BTreeMap<String, AnswerValue> = payload["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| {
+            let id = q["id"].as_str().unwrap().to_owned();
+            let label = q["options"][0]["label"].as_str().unwrap().to_owned();
+            (id, AnswerValue::Single(label))
+        })
+        .collect();
+    requests
+        .answer(&question_id, &DecisionPayload::Question { answers })
+        .unwrap();
+    assert!(requests.native_wait_phase().is_none());
+    assert_eq!(
+        requests.on_resolved(&RpcId::Int(99)),
+        Some(Resolved::Ours {
+            request_id: perm.clone(),
+        })
+    );
+
+    let _old = open_cmd(&mut requests, RpcId::Int(100), "exec-old", "old");
+    assert!(matches!(
+        requests.native_wait_phase(),
+        Some(Phase::AwaitingPermission)
+    ));
+    requests.next_generation();
+    assert!(
+        requests.native_wait_phase().is_none(),
+        "old-generation pending must not count as a current wait"
+    );
+
+    let open = open_cmd(&mut requests, RpcId::Int(101), "exec-collision", "first");
+    assert!(matches!(
+        requests.native_wait_phase(),
+        Some(Phase::AwaitingPermission)
+    ));
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(101),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-other", "second"),
+        ),
+        "other"
+    );
+    assert!(
+        requests.native_wait_phase().is_none(),
+        "ambiguous closed native request must not keep a false wait"
+    );
+    assert!(requests.is_pending(&open));
+}
+
+#[test]
+fn retired_dynamic_rpc_ids_do_not_fill_live_capacity_or_allow_replay() {
+    let mut requests = Requests::new();
+    const CALLS: i64 = 1100;
+    for i in 0..CALLS {
+        let card_id = format!("dyn-{}", Uuid::now_v7());
+        let (request_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(i), &card_id);
+        assert!(requests.retire_dynamic(&request_id));
+    }
+    assert!(requests.native_wait_phase().is_none());
+    let oldest_params = dynamic_call_params("call-1", &["alpha", "beta", "gamma"]);
+    assert!(
+        matches!(
+            requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &oldest_params),
+            Intake::Dropped { .. }
+        ),
+        "delayed replay of oldest retired dynamic RPC must get no reply"
+    );
+    assert_eq!(
+        requests.on_resolved(&RpcId::Int(0)),
+        None,
+        "stray resolved must not clear retired replay protection"
+    );
+    assert!(matches!(
+        requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &oldest_params),
+        Intake::Dropped { .. }
+    ));
+    match requests.refuse_dynamic_call(RpcId::Str("0".into()), "item/tool/call", &oldest_params) {
+        Intake::Reply(line) => assert_eq!(line["id"], json!("0")),
+        other => panic!("typed string id must stay independent: {other:?}"),
+    }
+    let native = open_cmd(&mut requests, RpcId::Int(2000), "exec-fresh", "ls");
+    assert_eq!(native, "exec-fresh/2000");
+    assert!(matches!(
+        requests.native_wait_phase(),
+        Some(Phase::AwaitingPermission)
+    ));
+    assert_eq!(
+        requests.answer(&native, &allow()).unwrap()["result"]["decision"],
+        "accept"
+    );
+}
+
+#[test]
+fn retired_dynamic_saturation_refuses_new_dynamic_fixed_without_blocking_native() {
+    let mut requests = Requests::new();
+    let params = dynamic_call_params("call-1", &["alpha", "beta", "gamma"]);
+    for index in 0..4096_i64 {
+        let id = RpcId::Int(index * 2);
+        assert!(matches!(
+            requests.refuse_dynamic_call(id, "item/tool/call", &params),
+            Intake::Reply(_)
+        ));
+    }
+    // Следующий несовпадающий диапазон исчерпывает компактный предел и
+    // переводит новые динамические вызовы в фиксированный отказ, не в зависание.
+    assert!(matches!(
+        requests.refuse_dynamic_call(
+            RpcId::Int(8192),
+            "item/tool/call",
+            &params
+        ),
+        Intake::Reply(line) if line["result"]["success"] == false
+    ));
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let question =
+        canterlot_worker::adapter::codex::multiple_choice::MultipleChoiceQuestion::parse_arguments(
+            &params["arguments"],
+        )
+        .expect("arguments");
+    match requests.open_dynamic(
+        RpcId::Int(9000),
+        "item/tool/call",
+        &params,
+        card_id,
+        question,
+        "call-1".into(),
+        "thread-main".into(),
+        "turn-main".into(),
+        Uuid::now_v7(),
+        params["arguments"].clone(),
+    ) {
+        Intake::Reply(line) => {
+            assert_eq!(line["id"], json!(9000));
+            assert_eq!(line["result"]["success"], false);
+        }
+        other => panic!("saturated dynamic call must receive fixed refusal: {other:?}"),
+    }
+    let native = open_cmd(&mut requests, RpcId::Int(9001), "exec-after-cap", "ls");
+    assert_eq!(native, "exec-after-cap/9001");
+    assert!(matches!(
+        requests.native_wait_phase(),
+        Some(Phase::AwaitingPermission)
+    ));
+    assert_eq!(
+        requests.answer(&native, &allow()).unwrap()["result"]["decision"],
+        "accept"
+    );
+}
+
+#[test]
+fn open_dynamic_refusal_skips_answered_and_ambiguous_requests() {
+    let mut requests = Requests::new();
+    let answered_card = format!("dyn-{}", Uuid::now_v7());
+    let (answered_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &answered_card);
+    requests
+        .answer(&answered_id, &multiple_labels(&["ALPHA"]))
+        .unwrap();
+    let ambiguous_card = format!("dyn-{}", Uuid::now_v7());
+    let (ambiguous_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(1), &ambiguous_card);
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(1),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-other", "second"),
+        ),
+        "other"
+    );
+    assert!(requests.is_ambiguous(&ambiguous_id));
+    let open_card = format!("dyn-{}", Uuid::now_v7());
+    let (open_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(2), &open_card);
+    let lines = requests.refuse_open_dynamic_requests();
+    assert_eq!(
+        lines.len(),
+        1,
+        "only unambiguous open dynamic is refused: {lines:?}"
+    );
+    assert_eq!(lines[0]["id"], json!(2));
+    assert_eq!(lines[0]["result"]["success"], false);
+    assert!(!requests.is_pending(&open_id));
+    assert!(
+        requests.is_pending(&answered_id),
+        "answered dynamic id is not removed or rewritten"
+    );
+    assert!(
+        requests.is_pending(&ambiguous_id),
+        "collided dynamic id is not removed or rewritten"
+    );
+}
+
+#[test]
+fn end_dynamic_turn_retires_open_dynamic_rpcs_without_touching_native_pending() {
+    let mut requests = Requests::new();
+    let native = open_cmd(&mut requests, RpcId::Int(1), "exec-native", "ls");
+    let card_id = format!("dyn-{}", Uuid::now_v7());
+    let (dynamic_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &card_id);
+    requests.end_dynamic_turn();
+    assert!(requests.is_pending(&native), "native pending must survive");
+    assert!(!requests.is_pending(&dynamic_id));
+    let params = dynamic_call_params("call-1", &["alpha", "beta", "gamma"]);
+    assert!(matches!(
+        requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &params),
+        Intake::Dropped { .. }
+    ));
+    assert!(matches!(
+        requests.native_wait_phase(),
+        Some(Phase::AwaitingPermission)
+    ));
+}
+
+#[test]
+fn dynamic_refusal_is_fixed_and_bounded_without_raw_arguments() {
+    let mut requests = Requests::new();
+    let params = json!({
+        "threadId": "thread-main",
+        "turnId": "turn-main",
+        "callId": "call-1",
+        "namespace": null,
+        "tool": "canterlot_ask_multiple_choice",
+        "supportedResultFormat": "structuredContent",
+        "arguments": {"question": "SECRET-ARG", "options": []},
+    });
+    match requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &params) {
+        Intake::Reply(line) => {
+            assert_eq!(
+                line["result"],
+                json!({"success": false, "errorMessage": "Multiple-choice questions are not available in this session."})
+            );
+            assert!(!format!("{line:?}").contains("SECRET-ARG"));
+        }
+        other => panic!("expected fixed refusal, got {other:?}"),
+    }
+    assert!(requests.drain_diagnostics().is_empty());
+    // Чужой resolved не снимает бронирование немедленного динамического отказа.
+    assert_eq!(requests.on_resolved(&RpcId::Int(0)), None);
+    // Повтор того же кадра не отвечает второй раз.
+    assert!(matches!(
+        requests.refuse_dynamic_call(RpcId::Int(0), "item/tool/call", &params),
+        Intake::Dropped {
+            conflict: false,
+            ..
+        }
+    ));
 }
 
 #[test]

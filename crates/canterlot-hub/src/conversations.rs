@@ -1168,7 +1168,22 @@ pub async fn create(
                         branches::create_in_tx(conn, req, from, limits, correlation_id, &registry)
                             .await
                     }
-                    None => create_in_tx(conn, req, limits, correlation_id, &registry, None).await,
+                    None => {
+                        let owner_original = req.resume_native_id.is_none()
+                            && req.parent.is_none()
+                            && req.worktree_source.is_none()
+                            && !req.canonical_workdir;
+                        create_in_tx(
+                            conn,
+                            req,
+                            limits,
+                            correlation_id,
+                            &registry,
+                            None,
+                            owner_original,
+                        )
+                        .await
+                    }
                 }
             })
         },
@@ -1290,8 +1305,21 @@ pub async fn create_routed(
                 req.harness = decision.harness.clone();
                 req.model = decision.model.clone();
                 req.effort = decision.effort.clone();
-                let created =
-                    create_in_tx(conn, req, limits, correlation_id, &registry, None).await?;
+                let owner_original = req.resume_native_id.is_none()
+                    && req.parent.is_none()
+                    && req.worktree_source.is_none()
+                    && req.branch_from.is_none()
+                    && !req.canonical_workdir;
+                let created = create_in_tx(
+                    conn,
+                    req,
+                    limits,
+                    correlation_id,
+                    &registry,
+                    None,
+                    owner_original,
+                )
+                .await?;
                 sqlx::query("update conversations set routing=$2 where id=$1")
                     .bind(created.conversation_id)
                     .bind(sqlx::types::Json(&decision))
@@ -1681,8 +1709,19 @@ pub(crate) async fn create_in_tx(
     correlation_id: Uuid,
     registry: &Registry,
     fork: Option<&executions::ForkRecipe>,
+    owner_original: bool,
 ) -> Result<Created, CreateError> {
-    create_in_tx_impl(conn, req, limits, correlation_id, registry, fork, None).await
+    create_in_tx_impl(
+        conn,
+        req,
+        limits,
+        correlation_id,
+        registry,
+        fork,
+        owner_original,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn create_prelocked_in_tx(
@@ -1701,6 +1740,7 @@ pub(crate) async fn create_prelocked_in_tx(
         correlation_id,
         registry,
         fork,
+        false,
         Some(prelocked),
     )
     .await
@@ -1714,6 +1754,7 @@ async fn create_in_tx_impl(
     correlation_id: Uuid,
     registry: &Registry,
     fork: Option<&executions::ForkRecipe>,
+    owner_original: bool,
     prelocked: Option<&BTreeSet<(String, String)>>,
 ) -> Result<Created, CreateError> {
     lock_owner(conn, req.owner_id).await?;
@@ -1937,6 +1978,18 @@ async fn create_in_tx_impl(
         .execute(&mut *conn)
         .await?;
     replace_groups(conn, id, &req.group_ids).await?;
+    if owner_original
+        && req.harness == "codex"
+        && req.parent.is_none()
+        && req.resume_native_id.is_none()
+        && req.worktree_source.is_none()
+        && fork.is_none()
+        && !req.canonical_workdir
+    {
+        crate::multiple_choice::record_root_in_tx(&mut *conn, id, req.owner_id, req.machine_id)
+            .await
+            .map_err(CreateError::Db)?;
+    }
     let execution = if req.start {
         Some(
             executions::start_in_tx_with_native(

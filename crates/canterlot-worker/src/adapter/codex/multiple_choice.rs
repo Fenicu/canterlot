@@ -9,13 +9,24 @@
 
 use canterlot_proto::requests::{AnswerValue, DecisionPayload};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
+use uuid::Uuid;
 
 pub const TOOL_NAME: &str = "canterlot_ask_multiple_choice";
 pub const TOOL_DESCRIPTION: &str = "Ask the owner one non-secret multiple-choice question with two to twelve options; the owner may select one or more options. The result contains only the selected option identifiers and grants no permission, secret, or setting change.";
 pub const WORKER_QUESTION_ID: &str = "q0";
+/// Версия контракта регистрации динамического инструмента. Меняется только
+/// вместе с проверкой нового жизненного цикла на живом CLI.
+pub const CONTRACT_VERSION: u32 = 2;
+/// Фиксированное предупреждение карточки именно этого инструмента.
+pub const NOTICE: &str =
+    "Ответ сохранится в истории и может попасть в ветку. Не передавайте секреты";
 pub const MIN_OPTIONS: usize = 2;
 pub const MAX_OPTIONS: usize = 12;
 pub const MAX_OPTION_ID_BYTES: usize = 64;
@@ -285,6 +296,7 @@ impl MultipleChoiceQuestion {
             "questions": [{
                 "id": WORKER_QUESTION_ID,
                 "text": self.question,
+                "header": NOTICE,
                 "options": self.options.iter().map(|o| json!({"label": o.label})).collect::<Vec<_>>(),
                 "multi_select": true,
                 "allow_custom": false,
@@ -380,6 +392,330 @@ pub fn dynamic_tool() -> Value {
     })
 }
 
+/// Долговечная запись о том, что инструмент зарегистрировал именно этот воркер
+/// на своём свежем корневом треде. Не связана с `Seen`: запись «видел инструкции»
+/// может быть заменена или унаследована, а право открывать карточку — нет.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registration {
+    pub contract_version: u32,
+    pub conversation_id: Uuid,
+    pub thread_id: String,
+    /// SHA-256 канонического пути фактического рулона, возвращённого CLI.
+    pub rollout_path_sha256: String,
+    /// SHA-256 канонического каталога рулонов дома владельца.
+    pub rollout_store_sha256: String,
+    /// Физическая идентичность каталога рулонов: замена каталога по тому же
+    /// пути или перенацеливание ссылки дают другие dev/ino.
+    pub rollout_store_dev: u64,
+    pub rollout_store_ino: u64,
+}
+
+impl fmt::Debug for Registration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Registration")
+            .field("contract_version", &self.contract_version)
+            .field("conversation_id", &self.conversation_id)
+            .field("thread_id_len", &self.thread_id.len())
+            .field("rollout_path_sha256_len", &self.rollout_path_sha256.len())
+            .field("rollout_store_sha256_len", &self.rollout_store_sha256.len())
+            .field(
+                "has_store_identity",
+                &(self.rollout_store_dev != 0 || self.rollout_store_ino != 0),
+            )
+            .finish()
+    }
+}
+
+/// Проверенное доказательство фактического рулона в физическом каталоге рулонов.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RolloutEvidence {
+    pub path_sha256: String,
+    pub store_sha256: String,
+    pub store_dev: u64,
+    pub store_ino: u64,
+}
+
+impl RolloutEvidence {
+    pub fn registration(&self, conversation_id: Uuid, thread_id: &str) -> Registration {
+        Registration {
+            contract_version: CONTRACT_VERSION,
+            conversation_id,
+            thread_id: thread_id.to_owned(),
+            rollout_path_sha256: self.path_sha256.clone(),
+            rollout_store_sha256: self.store_sha256.clone(),
+            rollout_store_dev: self.store_dev,
+            rollout_store_ino: self.store_ino,
+        }
+    }
+}
+
+fn valid_thread_id(thread_id: &str) -> bool {
+    !thread_id.is_empty()
+        && thread_id.len() <= 128
+        && thread_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn path_sha256(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt as _;
+    Sha256::digest(path.as_os_str().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+/// Сверить фактический рулон, возвращённый запущенным CLI, с физическим
+/// каталогом рулонов. Ссылки раскрываются, путь обязан лежать внутри каталога,
+/// а имя файла — принадлежать точному треду. Нет файла или каталога — нет права.
+pub fn verify_rollout(
+    store_root: &Path,
+    thread_id: &str,
+    rollout_path: Option<&Path>,
+) -> Option<RolloutEvidence> {
+    if !valid_thread_id(thread_id) {
+        return None;
+    }
+    let rollout_path = rollout_path.filter(|path| path.is_absolute())?;
+    let store = std::fs::canonicalize(store_root).ok()?;
+    let store_meta = std::fs::metadata(&store).ok()?;
+    if !store_meta.is_dir() {
+        return None;
+    }
+    let rollout = std::fs::canonicalize(rollout_path).ok()?;
+    let rollout_meta = std::fs::metadata(&rollout).ok()?;
+    if !rollout_meta.is_file()
+        || rollout == store
+        || !rollout.starts_with(&store)
+        || rollout
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|name| !name.ends_with(&format!("-{thread_id}.jsonl")))
+    {
+        return None;
+    }
+    use std::os::unix::fs::MetadataExt as _;
+    Some(RolloutEvidence {
+        path_sha256: path_sha256(&rollout),
+        store_sha256: path_sha256(&store),
+        store_dev: store_meta.dev(),
+        store_ino: store_meta.ino(),
+    })
+}
+
+/// Версия, которую объявил сам запущенный процесс в ответе `initialize`.
+/// `userAgent` имеет вид `<app>/<version> (...)`; предрелизные метки и иной
+/// формат не проходят точное сравнение.
+pub fn initialize_reports_exact_version(result: &Value, expected: &str) -> bool {
+    let Some(user_agent) = result.get("userAgent").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some((app, rest)) = user_agent.split_once('/') else {
+        return false;
+    };
+    if app.is_empty()
+        || !app
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return false;
+    }
+    rest.split_whitespace().next() == Some(expected)
+}
+
+fn valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Каталог записей регистрации рядом с домом canterlot: `<home>-multiple-choice`.
+#[derive(Clone, Debug)]
+pub struct RegistrationStore {
+    dir: PathBuf,
+}
+
+impl RegistrationStore {
+    pub fn beside_home(home: &Path) -> Option<Self> {
+        let mut name: std::ffi::OsString = home.file_name()?.to_os_string();
+        name.push("-multiple-choice");
+        Some(Self {
+            dir: home.with_file_name(name),
+        })
+    }
+
+    /// Каталог записей воркера без запуска исполнения; путь выбирается так же,
+    /// как у `SeenStore::for_worker`.
+    pub fn for_worker(
+        config: Option<&crate::config::CodexConfig>,
+        data_dir: &Path,
+    ) -> Option<Self> {
+        let home = config
+            .and_then(|config| config.home_dir.clone())
+            .unwrap_or_else(|| data_dir.join("codex-home"));
+        home.is_absolute()
+            .then(|| Self::beside_home(&home))
+            .flatten()
+    }
+
+    /// Убирает записи названных тредов так же безопасно, как `SeenStore::forget`:
+    /// идемпотентно, без обхода ссылок и без выхода за каталог записей.
+    pub fn forget(&self, thread_ids: &[String]) -> super::seen::Forgotten {
+        let mut done = super::seen::Forgotten::default();
+        let valid: Vec<&String> = thread_ids
+            .iter()
+            .filter(|id| {
+                let ok = valid_thread_id(id);
+                if !ok {
+                    done.skipped += 1;
+                }
+                ok
+            })
+            .collect();
+        let lost = u32::try_from(valid.len()).unwrap_or(u32::MAX);
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return done,
+            _ => {
+                done.failed += lost;
+                return done;
+            }
+        }
+        for id in valid {
+            let Some(path) = self.path(id) else {
+                done.skipped += 1;
+                continue;
+            };
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => done.skipped += 1,
+                Ok(_) => match std::fs::remove_file(&path) {
+                    Ok(()) => done.removed += 1,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => done.failed += 1,
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => done.failed += 1,
+            }
+        }
+        done
+    }
+
+    fn path(&self, thread_id: &str) -> Option<PathBuf> {
+        valid_thread_id(thread_id).then(|| self.dir.join(format!("{thread_id}.json")))
+    }
+
+    /// Чтение без перехода по ссылкам: каталог и файл обязаны быть обычными.
+    pub fn read(&self, thread_id: &str) -> Option<Registration> {
+        let path = self.path(thread_id)?;
+        let dir_meta = std::fs::symlink_metadata(&self.dir).ok()?;
+        if !dir_meta.file_type().is_dir() {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_file() || meta.len() > 4096 {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+            .ok()?;
+        let mut body = Vec::new();
+        let mut reader = file.take(4097);
+        reader.read_to_end(&mut body).ok()?;
+        if body.len() > 4096 {
+            return None;
+        }
+        let registration: Registration = serde_json::from_slice(&body).ok()?;
+        (registration.contract_version == CONTRACT_VERSION
+            && registration.thread_id == thread_id
+            && valid_thread_id(&registration.thread_id)
+            && valid_sha256_hex(&registration.rollout_path_sha256)
+            && valid_sha256_hex(&registration.rollout_store_sha256))
+        .then_some(registration)
+    }
+
+    /// Атомарная запись `0600`: временный файл, fsync, rename, fsync каталога.
+    /// Уже существующая другая запись того же треда не перезаписывается.
+    pub fn write(&self, registration: &Registration) -> io::Result<()> {
+        if registration.contract_version != CONTRACT_VERSION
+            || !valid_thread_id(&registration.thread_id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid registration",
+            ));
+        }
+        let path = self.path(&registration.thread_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "thread id is not a file name")
+        })?;
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "registration directory is not a plain directory",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&self.dir)?;
+            }
+            Err(error) => return Err(error),
+        }
+        // Существующий файл того же треда не перезаписываем, даже если он битый
+        // или не обычный: иначе подмена/порча открыла бы право новым содержимым.
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_file()
+                && self.read(&registration.thread_id).as_ref() == Some(registration)
+            {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "thread already has another registration",
+            ));
+        }
+        let body = serde_json::to_vec(registration).map_err(io::Error::other)?;
+        let temporary = self.dir.join(format!(
+            ".{}.{}.tmp",
+            registration.thread_id,
+            Uuid::now_v7().simple()
+        ));
+        let written = (|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&temporary)?;
+            file.write_all(&body)?;
+            file.sync_all()?;
+            // `hard_link` не перезаписывает гонку: если файл появился между
+            // проверкой и записью, ссылка не создастся.
+            std::fs::hard_link(&temporary, &path)?;
+            if let Err(error) = std::fs::remove_file(&temporary) {
+                let _ = std::fs::remove_file(&path);
+                return Err(error);
+            }
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            if self.read(&registration.thread_id).as_ref() == Some(registration) {
+                return Ok(());
+            }
+        }
+        written?;
+        std::fs::File::open(&self.dir)?.sync_all()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,6 +762,12 @@ mod tests {
         let q = &questions[0];
         assert_eq!(q["id"], WORKER_QUESTION_ID);
         assert_eq!(q["text"], "Pick deployment options?");
+        assert_eq!(q["header"], NOTICE);
+        assert_eq!(
+            q["header"],
+            "Ответ сохранится в истории и может попасть в ветку. Не передавайте секреты"
+        );
+        assert!(q.get("notice").is_none());
         assert_eq!(q["multi_select"], true);
         assert_eq!(q["allow_custom"], false);
         assert_eq!(q["is_secret"], false);
@@ -868,5 +1210,188 @@ mod tests {
         assert!(!rendered.contains("Pick deployment options?"));
         assert!(!rendered.contains("Alpha"));
         assert!(!rendered.contains("alpha"));
+    }
+
+    fn rollout_registration(home: &Path, conversation: Uuid, thread_id: &str) -> Registration {
+        let sessions = home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join(format!("rollout-{thread_id}.jsonl"));
+        if !rollout.exists() {
+            std::fs::write(&rollout, b"{}\n").unwrap();
+        }
+        verify_rollout(&sessions, thread_id, Some(&rollout))
+            .unwrap()
+            .registration(conversation, thread_id)
+    }
+
+    #[test]
+    fn initialize_version_evidence_requires_exact_running_version_shape() {
+        assert!(initialize_reports_exact_version(
+            &json!({"userAgent": "canterlot/0.177.4 (Linux; x86_64)"}),
+            "0.177.4"
+        ));
+        assert!(initialize_reports_exact_version(
+            &json!({"userAgent": "codex_cli_rs/0.177.4"}),
+            "0.177.4"
+        ));
+        assert!(!initialize_reports_exact_version(
+            &json!({"userAgent": "canterlot/0.177.3 (Linux)"}),
+            "0.177.4"
+        ));
+        assert!(!initialize_reports_exact_version(
+            &json!({"userAgent": "canterlot/0.177.4-alpha (Linux)"}),
+            "0.177.4"
+        ));
+        assert!(!initialize_reports_exact_version(
+            &json!({"codexHome": "/h"}),
+            "0.177.4"
+        ));
+        assert!(!initialize_reports_exact_version(
+            &json!({"userAgent": ""}),
+            "0.177.4"
+        ));
+    }
+
+    #[test]
+    fn rollout_evidence_binds_actual_path_and_physical_store_identity() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let owner = root.path().join("owner-home");
+        let sessions = owner.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join("rollout-thread-1.jsonl");
+        std::fs::write(&rollout, b"{}").unwrap();
+        let original = verify_rollout(&sessions, "thread-1", Some(&rollout)).unwrap();
+        assert_eq!(
+            verify_rollout(&sessions, "thread-2", Some(&rollout)),
+            None,
+            "the returned path belongs to the exact thread"
+        );
+        assert_eq!(verify_rollout(&sessions, "thread-1", None), None);
+        // Законное общее хранилище: путь через ссылку другого дома канонизируется
+        // к тому же каталогу и даёт то же доказательство.
+        let other_home = root.path().join("clean-home");
+        std::fs::create_dir_all(&other_home).unwrap();
+        symlink(&sessions, other_home.join("sessions")).unwrap();
+        let through_link = other_home.join("sessions").join("rollout-thread-1.jsonl");
+        assert_eq!(
+            verify_rollout(&sessions, "thread-1", Some(&through_link)),
+            Some(original.clone())
+        );
+        // Замена каталога по тому же пути на восстановленную копию: тот же путь и
+        // имя файла, но другой физический каталог.
+        let old_sessions = owner.join("old-sessions");
+        std::fs::rename(&sessions, &old_sessions).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(&rollout, b"{}").unwrap();
+        let replaced = verify_rollout(&sessions, "thread-1", Some(&rollout)).unwrap();
+        assert_ne!(replaced, original);
+        // Ссылка, перенацеленная на другой каталог, тоже не проходит ту же привязку.
+        let alt = owner.join("alt-sessions");
+        std::fs::create_dir_all(&alt).unwrap();
+        let alt_rollout = alt.join("rollout-thread-1.jsonl");
+        std::fs::write(&alt_rollout, b"{}").unwrap();
+        std::fs::remove_dir_all(&sessions).unwrap();
+        symlink(&alt, &sessions).unwrap();
+        let retargeted = verify_rollout(&sessions, "thread-1", Some(&rollout)).unwrap();
+        assert_ne!(retargeted, original);
+        assert_ne!(retargeted, replaced);
+    }
+
+    #[test]
+    fn registration_roundtrips_and_refuses_another_record_for_the_same_thread() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("codex-home");
+        let store = RegistrationStore::beside_home(&home).unwrap();
+        let conversation = Uuid::now_v7();
+        let registration = rollout_registration(&home, conversation, "thread-1");
+        assert_eq!(store.read("thread-1"), None);
+        store.write(&registration).unwrap();
+        assert_eq!(store.read("thread-1"), Some(registration.clone()));
+        // Тот же повтор идемпотентен.
+        store.write(&registration).unwrap();
+        let other = rollout_registration(&home, Uuid::now_v7(), "thread-1");
+        assert_eq!(
+            store.write(&other).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(store.read("thread-1"), Some(registration));
+    }
+
+    #[test]
+    fn forget_removes_only_named_registration_records_and_skips_links_or_dirs() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("codex-home");
+        let store = RegistrationStore::beside_home(&home).unwrap();
+        for id in ["thread-a", "thread-b", "thread-keep"] {
+            store
+                .write(&rollout_registration(&home, Uuid::now_v7(), id))
+                .unwrap();
+        }
+        let target = root.path().join("outside.json");
+        std::fs::write(&target, b"{}").unwrap();
+        symlink(&target, store.dir.join("thread-link.json")).unwrap();
+        std::fs::create_dir(store.dir.join("thread-dir.json")).unwrap();
+        let ids: Vec<String> = [
+            "thread-a",
+            "thread-b",
+            "thread-link",
+            "thread-dir",
+            "thread-missing",
+            "../outside",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let done = store.forget(&ids);
+        assert_eq!((done.removed, done.skipped, done.failed), (3, 2, 0));
+        assert!(store.read("thread-a").is_none());
+        assert!(store.read("thread-b").is_none());
+        assert!(
+            store.read("thread-keep").is_some(),
+            "unrelated record stays"
+        );
+        assert!(target.exists(), "link target outside is untouched");
+        assert!(std::fs::symlink_metadata(store.dir.join("thread-link.json")).is_err());
+        assert!(store.dir.join("thread-dir.json").is_dir());
+        let repeated = store.forget(&ids);
+        assert_eq!(
+            (repeated.removed, repeated.skipped, repeated.failed),
+            (0, 2, 0)
+        );
+        // Каталог записей, подменённый ссылкой, не обходится и даёт ошибку.
+        let moved = root.path().join("moved");
+        std::fs::rename(&store.dir, &moved).unwrap();
+        symlink(&moved, &store.dir).unwrap();
+        let failed = store.forget(&["thread-keep".into()]);
+        assert_eq!((failed.removed, failed.failed), (0, 1));
+        assert!(moved.join("thread-keep.json").exists());
+    }
+
+    #[test]
+    fn registration_read_does_not_follow_symlinks_or_trust_bad_names() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("codex-home");
+        let store = RegistrationStore::beside_home(&home).unwrap();
+        let registration = rollout_registration(&home, Uuid::now_v7(), "thread-1");
+        store.write(&registration).unwrap();
+        let target = root.path().join("target.json");
+        std::fs::write(&target, serde_json::to_vec(&registration).unwrap()).unwrap();
+        symlink(&target, store.dir.join("thread-link.json")).unwrap();
+        assert_eq!(store.read("thread-link"), None);
+        assert_eq!(store.read("../thread-1"), None);
+        std::fs::write(store.dir.join("thread-corrupt.json"), b"{not json").unwrap();
+        assert_eq!(store.read("thread-corrupt"), None);
+        assert_eq!(store.read("thread-1"), Some(registration));
+        // Каталог, подменённый ссылкой, не читается и не обновляется.
+        let moved = root.path().join("moved");
+        std::fs::rename(&store.dir, &moved).unwrap();
+        symlink(&moved, &store.dir).unwrap();
+        assert_eq!(store.read("thread-1"), None);
+        let other = rollout_registration(&home, Uuid::now_v7(), "thread-2");
+        assert!(store.write(&other).is_err());
+        assert!(!moved.join("thread-2.json").exists());
     }
 }
