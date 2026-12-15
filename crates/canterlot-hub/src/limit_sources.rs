@@ -1080,8 +1080,6 @@ async fn build_impacts(
             LimitImpactEffect::TargetChanged
         } else if reserve_revoked || wakes_cancelled > 0 {
             LimitImpactEffect::AuthorizationReset
-        } else if !current_waiting.is_empty() || row.queued_inputs > 0 {
-            LimitImpactEffect::Unchanged
         } else {
             LimitImpactEffect::Unchanged
         };
@@ -1110,13 +1108,12 @@ async fn build_impacts(
                 "Запланированные пробуждения будут отменены: {wakes_cancelled}."
             ));
         }
-        if conflict_next {
-            if let LimitResolutionView::Conflict { reason, .. } = &proposed_resolution {
-                reason_parts.push(format!(
-                    "Автоматический запуск остановится из-за конфликта: {}.",
-                    reason.text
-                ));
-            }
+        if conflict_next && let LimitResolutionView::Conflict { reason, .. } = &proposed_resolution
+        {
+            reason_parts.push(format!(
+                "Автоматический запуск остановится из-за конфликта: {}.",
+                reason.text
+            ));
         }
         if proposed_other {
             reason_parts.push("Другие паузы и удержания очереди сохранятся.".to_owned());
@@ -1390,9 +1387,7 @@ async fn view_with_snapshot(
             }
         }
         if !quota_identity::is_multi_provider_harness(&harness.harness) {
-            grouped
-                .entry(ProviderGroup::Native)
-                .or_insert_with(Vec::new);
+            grouped.entry(ProviderGroup::Native).or_default();
         }
         let account = if canterlot_proto::limits::valid_account(&harness.account) {
             harness.account.clone()

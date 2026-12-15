@@ -4784,6 +4784,14 @@ pub struct ReserveHoldView {
     pub details: Option<ReserveHoldDetails>,
 }
 
+type ReserveLimitRow = (
+    Option<i32>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    bool,
+    Option<DateTime<Utc>>,
+);
+
 async fn reserve_hold_details_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -4792,13 +4800,7 @@ async fn reserve_hold_details_in_tx(
     delivery: &crate::limits_exemption::ResolvedDelivery,
 ) -> Result<ReserveHoldDetails, sqlx::Error> {
     let settings = crate::limit_settings::effective(&mut *conn, owner_id, config).await?;
-    let row: Option<(
-        Option<i32>,
-        Option<DateTime<Utc>>,
-        Option<DateTime<Utc>>,
-        bool,
-        Option<DateTime<Utc>>,
-    )> = sqlx::query_as(
+    let row: Option<ReserveLimitRow> = sqlx::query_as(
         "select weekly_used_permille, weekly_resets_at, weekly_observed_at,
                 weekly_reserve_active, weekly_reserve_resets_at
            from provider_limits where provider=$1 and account=$2",
@@ -5214,7 +5216,7 @@ pub async fn initialize_reserve_episode_in_tx(
     let mut savepoint = conn.begin().await?; // db::begin: savepoint
     let outcome: Result<Option<ReserveHoldProof>, CrunchError> = async {
         let episode = ensure_active_episode_in_tx(
-            &mut *savepoint,
+            &mut savepoint,
             owner_id,
             &pair,
             EpisodeKind::WeeklyReserve,
@@ -5241,14 +5243,14 @@ pub async fn initialize_reserve_episode_in_tx(
         }) {
             return Ok(None);
         }
-        let fresh_snapshot = load_owner_snapshot_guarded(&mut *savepoint, owner_id)
+        let fresh_snapshot = load_owner_snapshot_guarded(&mut savepoint, owner_id)
             .await
             .map_err(CrunchError::Db)?;
         if fresh_snapshot.guard() != snapshot.guard() {
             return Err(CrunchError::InvalidState);
         }
         let Some(fresh_delivery) = crate::limits_exemption::resolve_next_for_snapshot_in_tx(
-            &mut *savepoint,
+            &mut savepoint,
             &fresh_snapshot,
             conversation_id,
         )
@@ -5257,7 +5259,7 @@ pub async fn initialize_reserve_episode_in_tx(
             return Err(CrunchError::InvalidState);
         };
         let Some((fresh_pair, _)) = spend_target_for_delivery_in_tx(
-            &mut *savepoint,
+            &mut savepoint,
             owner_id,
             conversation_id,
             &fresh_snapshot,
@@ -5272,14 +5274,13 @@ pub async fn initialize_reserve_episode_in_tx(
         {
             return Err(CrunchError::InvalidState);
         }
-        let (still_active, still_reset) =
-            reserve_active_reset_in_tx(&mut *savepoint, &pair).await?;
+        let (still_active, still_reset) = reserve_active_reset_in_tx(&mut savepoint, &pair).await?;
         if !still_active || still_reset.is_some_and(|at| at <= now) || still_reset != resets_at {
             return Err(CrunchError::InvalidState);
         }
         let (conversation_generation, hold_generation) =
             crate::quota_store::current_hold_generation_in_tx(
-                &mut *savepoint,
+                &mut savepoint,
                 owner_id,
                 conversation_id,
                 &weekly_key(&pair.subscription, &pair.account),
@@ -5378,22 +5379,24 @@ pub async fn spend_reserve_for_episode_in_tx(
     .await
 }
 
+type QuotaWindowUsageRow = (
+    Option<i32>,
+    Option<DateTime<Utc>>,
+    Option<i32>,
+    Option<DateTime<Utc>>,
+    Option<i32>,
+    Option<DateTime<Utc>>,
+    Option<i32>,
+    Option<DateTime<Utc>>,
+);
+
 async fn pair_full_quota_in_tx(
     conn: &mut PgConnection,
     pair: &QuotaPair,
     windows: &[Window],
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
-    let row: Option<(
-        Option<i32>,
-        Option<DateTime<Utc>>,
-        Option<i32>,
-        Option<DateTime<Utc>>,
-        Option<i32>,
-        Option<DateTime<Utc>>,
-        Option<i32>,
-        Option<DateTime<Utc>>,
-    )> = sqlx::query_as(
+    let row: Option<QuotaWindowUsageRow> = sqlx::query_as(
         "select five_hour_used_permille, five_hour_resets_at,
                 weekly_used_permille, weekly_resets_at,
                 monthly_used_permille, monthly_resets_at,

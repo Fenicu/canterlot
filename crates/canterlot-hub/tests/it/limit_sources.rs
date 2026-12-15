@@ -706,8 +706,7 @@ async fn orphaned_rule_is_visible_with_reset_and_preview_reports_waiting_impacts
         canterlot_hub::quota_identity::ProviderGroup::Prefix("gone".into()),
     )
     .unwrap();
-    let mut conn = pool.acquire().await.unwrap();
-    let mut tx = conn.begin().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
     sqlx::query(
         "insert into quota_binding_overrides
            (owner_id,machine_id,harness,group_kind,provider_group,target_kind,revision)
