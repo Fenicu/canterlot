@@ -1775,7 +1775,7 @@ fn open_dynamic_refusal_skips_answered_and_ambiguous_requests() {
     let answered_card = format!("dyn-{}", Uuid::now_v7());
     let (answered_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &answered_card);
     requests
-        .answer(&answered_id, &multiple_labels(&["alpha"]))
+        .answer(&answered_id, &multiple_labels(&["ALPHA"]))
         .unwrap();
     let ambiguous_card = format!("dyn-{}", Uuid::now_v7());
     let (ambiguous_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(1), &ambiguous_card);
