@@ -11,6 +11,7 @@ use canterlot_hub::{
     delivery::{
         ContentBlock, SubmitInput,
         dispatch::{BlockReason, DispatchOutcome, GateInputs, dispatch_next},
+        receipts::{self, InputReceipt},
         submit_input,
     },
     executions,
@@ -6686,6 +6687,8 @@ async fn fable_hold_is_removed_on_same_account_model_switch_to_opus(pool: PgPool
         .await?
         .expect("first Fable claim");
     assert!(claimed.newly_claimed);
+    receipts::apply_input_receipt(&pool, command_id, 1, InputReceipt::Accepted, Uuid::now_v7())
+        .await?;
     let execution_id: Uuid = sqlx::query_scalar(
         "select id from executions where conversation_id=$1 order by generation desc limit 1",
     )
