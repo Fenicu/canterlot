@@ -1634,7 +1634,7 @@ async fn pi_opencode_go_and_api_openai_do_not_cross_quotas_and_kimi_stays_native
         "opencode",
         "owner",
         Window::Weekly,
-        960,
+        920,
         reset,
         seen,
     )
@@ -1666,7 +1666,7 @@ async fn pi_opencode_go_and_api_openai_do_not_cross_quotas_and_kimi_stays_native
                     {"harness": "pi", "model": "kimi-coding/k3", "effort": "high"}
                 ]}
             },
-            "providers": {"opencode": {"max_weekly_percent": 95}, "kimi": {"max_monthly_percent": 95}},
+            "providers": {"opencode": {"max_weekly_percent": 90}, "kimi": {"max_monthly_percent": 95}},
             "unknown_limits": "skip"
         }),
         json!([

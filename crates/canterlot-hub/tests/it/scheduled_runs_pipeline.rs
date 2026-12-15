@@ -3490,7 +3490,7 @@ async fn valid_weekly_grant(
     let mut tx = pool.begin().await.unwrap();
     let resets_at = now + TimeDelta::days(2);
     let episode = ensure_active_episode_in_tx(
-        &mut *tx,
+        &mut tx,
         owner,
         &pair,
         EpisodeKind::WeeklyReserve,
@@ -3501,7 +3501,7 @@ async fn valid_weekly_grant(
     .await
     .unwrap();
     grant_reserve_in_tx(
-        &mut *tx,
+        &mut tx,
         owner,
         &ReserveGrantRequest {
             conversation_id: conversation,
