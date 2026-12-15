@@ -2433,11 +2433,19 @@ async fn a_hold_removed_early_delivers_postponed_notifications_right_away(pool: 
     );
 
     // Владелец тратит резерв раньше срока: держать уведомление больше нечем.
+    let proof = {
+        let mut conn = pool.acquire().await.unwrap();
+        crunch::reserve_hold_proof_in_tx(&mut conn, p.owner, p.subscriber)
+            .await
+            .unwrap()
+            .expect("reserve hold proof")
+    };
     let outcome = crunch::spend_reserve(
         &pool,
         p.owner,
         p.subscriber,
         "spend-before-reset",
+        &proof,
         now,
         &Dispatcher::channel().0,
         Uuid::now_v7(),
@@ -2518,11 +2526,19 @@ async fn a_postponed_event_never_arrives_after_a_newer_one(pool: PgPool) {
         .unwrap();
     assert!(delivered(&pool, p.subscriber).await.is_empty());
 
+    let proof = {
+        let mut conn = pool.acquire().await.unwrap();
+        crunch::reserve_hold_proof_in_tx(&mut conn, p.owner, p.subscriber)
+            .await
+            .unwrap()
+            .expect("reserve hold proof")
+    };
     crunch::spend_reserve(
         &pool,
         p.owner,
         p.subscriber,
         "spend-after-two-events",
+        &proof,
         now,
         &Dispatcher::channel().0,
         Uuid::now_v7(),

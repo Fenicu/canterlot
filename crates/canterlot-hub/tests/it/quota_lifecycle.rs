@@ -34,6 +34,7 @@ use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
 use crate::support::cases::{Snapshot, restore, run_cases};
+use crate::support::locks::{pid, waiting_behind};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -3397,6 +3398,187 @@ async fn reserve_reset_correction_and_upgrade_bootstrap(pool: PgPool) -> TestRes
     Ok(())
 }
 
+/// Подготовка старого резерва перечитывает авторитетный срок под замком пары
+/// и модель/привязку/удержание под замком очереди; любой дрейф откатывает
+/// приготовленный эпизод, не трогая чужой эпизод и не выдавая разрешение.
+async fn reserve_prepare_rechecks_locked_state_and_rolls_back(pool: PgPool) -> TestResult {
+    let seed = testkit::seed(&pool).await;
+    report(
+        &pool,
+        seed.owner_id,
+        seed.machine_id,
+        vec![harness(
+            "synthetic",
+            "claude",
+            "owner",
+            &["synthetic-small"],
+        )],
+    )
+    .await;
+    sqlx::query("update conversations set model='synthetic-small' where id=$1")
+        .bind(seed.conversation_id)
+        .execute(&pool)
+        .await?;
+    let now = start();
+    let reset_one = now + TimeDelta::days(2);
+    let reset_two = now + TimeDelta::days(3);
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_used_permille,weekly_resets_at,
+                                     weekly_observed_at,weekly_reserve_active,
+                                     weekly_reserve_resets_at,updated_at)
+         values('claude','owner',960,$1,$2,true,$1,clock_timestamp())
+         on conflict(provider,account) do update set
+           weekly_used_permille=960,weekly_resets_at=$1,weekly_observed_at=$2,
+           weekly_reserve_active=true,weekly_reserve_resets_at=$1,
+           updated_at=clock_timestamp()",
+    )
+    .bind(reset_one)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    sqlx::query("update queue_state set hold_reasons=$2 where conversation_id=$1")
+        .bind(seed.conversation_id)
+        .bind(serde_json::json!([{
+            "reason": "weekly_reserve",
+            "provider": "claude",
+            "account": "owner",
+            "resets_at": reset_one.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        }]))
+        .execute(&pool)
+        .await?;
+
+    // Существующий активный эпизод: смена срока под замком пары не должна его
+    // закрыть или пересоздать, подготовка отказывает.
+    let episode_id = Uuid::now_v7();
+    sqlx::query(
+        "insert into quota_episodes(id,owner_id,subscription,account,kind,window_kind,
+                                    resets_at,config_generation,state,opened_at)
+         values($1,$2,'claude','owner','weekly_reserve','weekly',$3,0,'active',$4)",
+    )
+    .bind(episode_id)
+    .bind(seed.owner_id)
+    .bind(reset_one)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let mut barrier = pool.begin().await?;
+    sqlx::query(
+        "select provider from provider_limits where provider='claude' and account='owner' for update",
+    )
+    .fetch_one(&mut *barrier)
+    .await?;
+    let barrier_pid = pid(&mut barrier).await;
+    let (owner_id, conversation_id) = (seed.owner_id, seed.conversation_id);
+    let task = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await?;
+            let result = crunch::initialize_reserve_episode_in_tx(
+                &mut tx,
+                owner_id,
+                conversation_id,
+                now,
+            )
+            .await;
+            tx.rollback().await?;
+            Ok::<_, sqlx::Error>(result)
+        }
+    });
+    waiting_behind(&pool, barrier_pid, 1).await;
+    sqlx::query(
+        "update provider_limits
+            set weekly_resets_at=$1, weekly_reserve_resets_at=$1, weekly_observed_at=$2
+          where provider='claude' and account='owner'",
+    )
+    .bind(reset_two)
+    .bind(now)
+    .execute(&mut *barrier)
+    .await?;
+    barrier.commit().await?;
+    let result = task.await??;
+    assert!(matches!(result, Err(CrunchError::InvalidState)));
+    let (state, resets): (String, Option<DateTime<Utc>>) =
+        sqlx::query_as("select state, resets_at from quota_episodes where id=$1")
+            .bind(episode_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(state, "active");
+    assert_eq!(resets, Some(reset_one));
+    let episodes: i64 = sqlx::query_scalar(
+        "select count(*) from quota_episodes where owner_id=$1 and kind='weekly_reserve'",
+    )
+    .bind(seed.owner_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(episodes, 1, "no unrelated episode rotation");
+    sqlx::query("delete from quota_episodes where id=$1")
+        .bind(episode_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "update provider_limits
+            set weekly_resets_at=$1, weekly_reserve_resets_at=$1, weekly_observed_at=$2
+          where provider='claude' and account='owner'",
+    )
+    .bind(reset_one)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+
+    // Очередь и эффективная модель сменились до возврата доказательства: созданный
+    // в подготовке эпизод откатывается, разрешения и изменений не остаётся.
+    let mut barrier = pool.begin().await?;
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(seed.conversation_id)
+        .fetch_one(&mut *barrier)
+        .await?;
+    let barrier_pid = pid(&mut barrier).await;
+    let (owner_id, conversation_id) = (seed.owner_id, seed.conversation_id);
+    let task = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await?;
+            let result = crunch::initialize_reserve_episode_in_tx(
+                &mut tx,
+                owner_id,
+                conversation_id,
+                now,
+            )
+            .await;
+            tx.rollback().await?;
+            Ok::<_, sqlx::Error>(result)
+        }
+    });
+    waiting_behind(&pool, barrier_pid, 1).await;
+    sqlx::query("update conversations set model='synthetic-large' where id=$1")
+        .bind(seed.conversation_id)
+        .execute(&mut *barrier)
+        .await?;
+    barrier.commit().await?;
+    let result = task.await??;
+    assert!(matches!(result, Err(CrunchError::InvalidState)));
+    let episodes: i64 = sqlx::query_scalar(
+        "select count(*) from quota_episodes where owner_id=$1 and kind='weekly_reserve'",
+    )
+    .bind(seed.owner_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(episodes, 0, "rollback removes the prepared episode");
+    let grants: i64 =
+        sqlx::query_scalar("select count(*) from quota_reserve_grants where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(grants, 0);
+    let override_until: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select reserve_override_until from conversations where id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(override_until.is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn quota_lifecycle_cases() {
     let pool = canterlot_hub::testkit::db().await;
@@ -3418,5 +3600,6 @@ async fn quota_lifecycle_cases() {
         old_verified_timer_does_not_spend_new_resume_after_aba,
         legacy_no_model_typed_reserve_consistent_through_claim,
         reserve_reset_correction_and_upgrade_bootstrap,
+        reserve_prepare_rechecks_locked_state_and_rolls_back,
     );
 }

@@ -51,6 +51,7 @@ pub mod installation;
 pub mod leases;
 pub mod limit_display;
 pub mod limit_settings;
+pub mod limit_sources;
 pub mod limits;
 pub mod limits_exemption;
 pub mod limits_forecast;

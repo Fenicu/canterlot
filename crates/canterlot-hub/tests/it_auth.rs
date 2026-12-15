@@ -61,6 +61,8 @@ mod installation;
 mod limit_display;
 #[path = "it/limit_settings.rs"]
 mod limit_settings;
+#[path = "it/limit_sources.rs"]
+mod limit_sources;
 #[path = "it/limits_absent.rs"]
 mod limits_absent;
 #[path = "it/limits_fable.rs"]
