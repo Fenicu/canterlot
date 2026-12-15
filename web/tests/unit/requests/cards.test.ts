@@ -178,7 +178,7 @@ describe('PWA Request Cards', () => {
     }
   });
 
-  it('codex_multiple_choice_shows_the_fixed_notice_keeps_exact_labels_and_submits_once', async () => {
+  it('codex_multiple_choice_uses_the_backward_visible_header_warning_and_submits_once', async () => {
     const target = document.createElement('div');
     document.body.appendChild(target);
     let resolveDecision!: () => void;
@@ -188,7 +188,7 @@ describe('PWA Request Cards', () => {
           resolveDecision = resolve;
         })
     );
-    const notice = 'Ответ сохранится в истории и может попасть в ветку. Не передавайте секреты';
+    const warning = 'Ответ сохранится в истории и может попасть в ветку. Не передавайте секреты';
     const request: RequestItem = {
       id: 'req-codex-multiple',
       conversationId: 'conv-1',
@@ -199,7 +199,7 @@ describe('PWA Request Cards', () => {
           {
             id: 'q0',
             text: 'Что выбрать?',
-            notice,
+            header: warning,
             options: [{ label: 'Alpha' }, { label: 'Gamma' }],
             multi_select: true,
             allow_custom: false,
@@ -210,10 +210,12 @@ describe('PWA Request Cards', () => {
     };
     const instance = mount(QuestionCard, { target, props: { request, onDecision } });
     flushSync();
-    const noticeEl = target.querySelector<HTMLElement>('[data-question-notice]')!;
-    expect(noticeEl.textContent).toBe(notice);
+    const headers = target.querySelectorAll<HTMLElement>('.q-header');
+    expect(headers.length).toBe(1);
+    expect(headers[0]!.textContent).toBe(warning);
+    const header = headers[0]!;
     const alpha = target.querySelector<HTMLElement>('[data-option="Alpha"]')!;
-    expect(noticeEl.compareDocumentPosition(alpha) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(header.compareDocumentPosition(alpha) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(target.querySelector('input[data-custom="true"]')).toBeNull();
     alpha.click();
     flushSync();

@@ -13,7 +13,6 @@
     id: string;
     text: string;
     header?: string;
-    notice?: string;
     options?: Array<string | QuestionOption>;
     multi_select?: boolean;
     allow_custom?: boolean;
@@ -80,7 +79,6 @@
           id: String(qRec.id ?? `q${idx}`),
           text: String(qRec.text ?? qRec.question ?? ''),
           header: qRec.header ? String(qRec.header) : undefined,
-          notice: qRec.notice ? String(qRec.notice) : undefined,
           options: Array.isArray(qRec.options) ? (qRec.options as Array<string | QuestionOption>) : undefined,
           multi_select: Boolean(qRec.multi_select ?? qRec.multiSelect),
           allow_custom: Boolean(qRec.allow_custom ?? qRec.is_other ?? qRec.allowCustom ?? qRec.isOther),
@@ -96,7 +94,6 @@
           id: String(rec.id ?? 'q0'),
           text: String(rec.text ?? rec.question ?? ''),
           header: rec.header ? String(rec.header) : undefined,
-          notice: rec.notice ? String(rec.notice) : undefined,
           options: Array.isArray(rec.options) ? (rec.options as Array<string | QuestionOption>) : undefined,
           multi_select: Boolean(rec.multi_select ?? rec.multiSelect),
           allow_custom: Boolean(rec.allow_custom ?? rec.is_other ?? rec.allowCustom ?? rec.isOther),
@@ -313,10 +310,6 @@
           {/if}
         </div>
 
-        {#if q.notice}
-          <p class="q-notice" data-question-notice>{q.notice}</p>
-        {/if}
-
         {#if q.options && q.options.length > 0}
           <span class="selection-mode">
             {q.multi_select ? 'Выберите несколько вариантов' : 'Выберите один вариант'}
@@ -484,16 +477,6 @@
     font-weight: var(--weight-semibold);
     line-height: var(--lh-tight);
     color: var(--text);
-    overflow-wrap: anywhere;
-  }
-
-  .q-notice {
-    margin: var(--s0);
-    padding: var(--s2) var(--s3);
-    border-radius: var(--radius-sm);
-    background: var(--warning-soft);
-    color: var(--text);
-    font-size: var(--fs-meta);
     overflow-wrap: anywhere;
   }
 
