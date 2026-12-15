@@ -226,7 +226,6 @@ async fn reserve_race_blocks_before_claim_and_retry_stamps_new_attempt(pool: PgP
            weekly_reserve_resets_at=excluded.weekly_reserve_resets_at,
            updated_at=clock_timestamp()",
     )
-    .bind(&seed.conversation_id)
     .bind(reset)
     .bind(now)
     .execute(&pool)
@@ -417,7 +416,6 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
            weekly_reserve_active=true,weekly_reserve_resets_at=$2,
            updated_at=clock_timestamp()",
     )
-    .bind(&seed.conversation_id)
     .bind(reset)
     .bind(now)
     .execute(&pool)
@@ -475,7 +473,7 @@ async fn active_override_episode_binding_switch_and_threshold(pool: PgPool) -> T
     let opencode_pair = QuotaPair::new("opencode", "owner")?;
     let mut conn = pool.acquire().await?;
     let delivery =
-        canterlot_hub::limits_exemption::next_resolved_in_tx(&mut *conn, seed.conversation_id)
+        canterlot_hub::limits_exemption::next_resolved_in_tx(&mut conn, seed.conversation_id)
             .await?
             .expect("resolved delivery");
     let binding = delivery.binding().cloned().expect("bound pair");
@@ -1114,7 +1112,6 @@ async fn launch_and_pending_invalid_fallback_use_resolved_pair(pool: PgPool) -> 
            weekly_reserve_active=true,weekly_reserve_resets_at=$2,
            updated_at=clock_timestamp()",
     )
-    .bind(&seed.conversation_id)
     .bind(reset)
     .bind(now)
     .execute(&pool)
@@ -1176,7 +1173,6 @@ async fn launch_and_pending_invalid_fallback_use_resolved_pair(pool: PgPool) -> 
            weekly_reserve_active=true,weekly_reserve_resets_at=$2,
            updated_at=clock_timestamp()",
     )
-    .bind(other)
     .bind(reset)
     .bind(now)
     .execute(&pool)
