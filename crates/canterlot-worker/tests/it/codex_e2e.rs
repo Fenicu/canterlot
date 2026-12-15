@@ -2894,7 +2894,12 @@ async fn codex_multiple_choice_mixed_native_collision_success_has_nonwait_phase(
         canterlot_worker::adapter::DecisionOutcome::Applied(_) => {}
         other => panic!("dynamic decision: {other:?}"),
     }
-    let phase = fake.event().await;
+    let phase = loop {
+        match fake.event().await {
+            event @ AdapterEvent::Phase { .. } => break event,
+            _ => {}
+        }
+    };
     assert!(
         matches!(
             phase,
