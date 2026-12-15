@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 pub use crate::crunch::LimitReachedEffect;
 pub use crate::limits_forecast::Forecast;
 use crate::{
@@ -388,6 +390,65 @@ pub(crate) fn known_provider(provider: &str) -> bool {
 pub(crate) fn has_readings(provider: &str) -> bool {
     subscription_registry::by_id(provider).is_some() || known_provider(provider)
 }
+/// Маркер занятого per-pair advisory при попытке взять его без ожидания под очередью.
+pub(crate) const WEEKLY_ADVISORY_BUSY: &str = "weekly pair advisory busy";
+
+#[derive(Clone, Copy)]
+enum WeeklyAdvisoryMode {
+    Blocking,
+    Prelocked,
+}
+
+/// Общий ключ и порядок недельного advisory: владелец, провайдер, учётная запись.
+pub(crate) async fn lock_limit_pair_advisory_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    provider: &str,
+    account: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended(
+            'canterlot:limit-pair:' || $1::text || ':' || $2 || ':' || $3, 0))",
+    )
+    .bind(owner_id)
+    .bind(provider)
+    .bind(account)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn try_lock_limit_pair_advisory_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    provider: &str,
+    account: &str,
+) -> Result<bool, sqlx::Error> {
+    let held: bool = sqlx::query_scalar(
+        "select pg_try_advisory_xact_lock(hashtextextended(
+            'canterlot:limit-pair:' || $1::text || ':' || $2 || ':' || $3, 0))",
+    )
+    .bind(owner_id)
+    .bind(provider)
+    .bind(account)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(held)
+}
+
+/// Отсортированный набор пар (BTreeSet) до очередей: одинаковый порядок с
+/// предварительным захватом настроек резерва.
+pub(crate) async fn lock_limit_pair_advisories_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    pairs: &BTreeSet<(String, String)>,
+) -> Result<(), sqlx::Error> {
+    for (provider, account) in pairs {
+        lock_limit_pair_advisory_in_tx(&mut *conn, owner_id, provider, account).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn record_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -396,6 +457,55 @@ pub(crate) async fn record_in_tx(
     config: &LimitsConfig,
     mapped: bool,
     correlation_id: Uuid,
+) -> Result<Recorded, sqlx::Error> {
+    record_in_tx_mode(
+        conn,
+        owner_id,
+        o,
+        now,
+        config,
+        mapped,
+        correlation_id,
+        WeeklyAdvisoryMode::Blocking,
+    )
+    .await
+}
+
+/// Для пакетов SJ и отчётов опроса: недельный advisory уже взят до очередей.
+/// Если сопоставление пары изменилось, не ждём под очередью, а возвращаем
+/// маркер WEEKLY_ADVISORY_BUSY для безопасного повтора пакета.
+pub(crate) async fn record_in_tx_prelocked(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    o: &Observation,
+    now: DateTime<Utc>,
+    config: &LimitsConfig,
+    mapped: bool,
+    correlation_id: Uuid,
+) -> Result<Recorded, sqlx::Error> {
+    record_in_tx_mode(
+        conn,
+        owner_id,
+        o,
+        now,
+        config,
+        mapped,
+        correlation_id,
+        WeeklyAdvisoryMode::Prelocked,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_in_tx_mode(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    o: &Observation,
+    now: DateTime<Utc>,
+    config: &LimitsConfig,
+    mapped: bool,
+    correlation_id: Uuid,
+    weekly_mode: WeeklyAdvisoryMode,
 ) -> Result<Recorded, sqlx::Error> {
     if o.used_permille > 1000
         || !has_readings(&o.provider)
@@ -460,6 +570,23 @@ pub(crate) async fn record_in_tx(
         }).bind(&o.provider).bind(i32::from(o.used_permille)).bind(o.resets_at).bind(observed_at).bind(o.data_confidence.as_str()).bind(now).bind(&o.account).execute(&mut *conn).await?;
     }
     if newer && o.window == Window::Weekly {
+        // Узкая синхронизация с решением о недельном резерве: per-pair advisory
+        // берётся после строки пары и до чтения порогов, поэтому первое
+        // наблюдение отсутствующей пары не прочитает старый порог после
+        // фиксации новых настроек. Пакетные пути уже взяли его до очередей;
+        // под очередью дрейф сопоставления повторяет пакет без ожидания.
+        match weekly_mode {
+            WeeklyAdvisoryMode::Blocking => {
+                lock_limit_pair_advisory_in_tx(conn, owner_id, &o.provider, &o.account).await?;
+            }
+            WeeklyAdvisoryMode::Prelocked => {
+                if !try_lock_limit_pair_advisory_in_tx(conn, owner_id, &o.provider, &o.account)
+                    .await?
+                {
+                    return Err(sqlx::Error::Protocol(WEEKLY_ADVISORY_BUSY.to_owned()));
+                }
+            }
+        }
         weekly_stage(conn, owner_id, o, observed_at, now, config).await?;
     }
     // Свежее показание сперва попадает в `provider_limits`, поэтому условие будильника

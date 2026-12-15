@@ -3,7 +3,7 @@
 //! Разрешённый запуск выполняют два задания: `spawn` создаёт сессию, держа только её очередь,
 //! `spawn_close` закрывает запрос под очередью родителя. Так две очереди не блокируются вместе.
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use chrono::{DateTime, Utc};
@@ -1151,11 +1151,64 @@ pub(crate) fn check_parent_domain(parent: &access::Session) -> Result<(), ToolEr
     Ok(())
 }
 
+pub(crate) enum StartChildError {
+    Busy,
+    Tool(ToolError),
+}
+
+impl From<ToolError> for StartChildError {
+    fn from(error: ToolError) -> Self {
+        Self::Tool(error)
+    }
+}
+
+impl From<sqlx::Error> for StartChildError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Tool(ToolError::from(error))
+    }
+}
+
+/// Захватить строки целевых пар запуска в отсортированном порядке до очереди
+/// родителя. Новые строки пар создаются здесь; под очередью только повторная
+/// неблокирующая проверка уже взятой строки.
+pub(crate) async fn prelock_launch_pairs_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    targets: &[(Uuid, String, String)],
+) -> Result<BTreeSet<(String, String)>, sqlx::Error> {
+    let mut pairs = BTreeSet::new();
+    if targets.is_empty() {
+        return Ok(pairs);
+    }
+    let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, owner).await?;
+    for (machine, harness, model) in targets {
+        let delivery = crate::limits_exemption::resolve_command_from_snapshot(
+            &snapshot, owner, *machine, harness, model, true,
+        );
+        match &delivery.identity {
+            crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
+                pairs.insert((pair.subscription.clone(), pair.account.clone()));
+            }
+            crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
+                if let Some(provider) = canterlot_proto::harness::provider_of(harness) {
+                    pairs.insert((provider.to_owned(), delivery.account.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (provider, account) in &pairs {
+        crate::limits::share_provider(conn, provider, account).await?;
+    }
+    Ok(pairs)
+}
+
 pub(crate) async fn start_child(
     conn: &mut PgConnection,
     launch: Launch<'_>,
     publish_attributes: bool,
-) -> Result<Started, ToolError> {
+    prelocked: &BTreeSet<(String, String)>,
+) -> Result<Started, StartChildError> {
     check_parent_domain(launch.parent)?;
     let Launch {
         registry,
@@ -1187,7 +1240,7 @@ pub(crate) async fn start_child(
             .bind(parent.id)
             .fetch_one(&mut *conn)
             .await?;
-    let created = conversations::create_in_tx(
+    let created = match conversations::create_prelocked_in_tx(
         conn,
         NewConversation {
             owner_id: owner,
@@ -1221,9 +1274,18 @@ pub(crate) async fn start_child(
         correlation_id,
         registry,
         None,
+        prelocked,
     )
     .await
-    .map_err(create_error)?;
+    {
+        Ok(created) => created,
+        Err(CreateError::Db(sqlx::Error::Protocol(message)))
+            if message.as_str() == conversations::LAUNCH_PAIR_BUSY =>
+        {
+            return Err(StartChildError::Busy);
+        }
+        Err(error) => return Err(StartChildError::Tool(create_error(error))),
+    };
     let child = created.conversation_id;
     if conversations::auto_title_in_tx(conn, owner, child, &brief).await? && publish_attributes {
         conversations::emit_attributes(conn, owner, child, correlation_id).await?;
@@ -1482,191 +1544,89 @@ async fn open_card(
     Ok(id)
 }
 
-pub async fn spawn(
+async fn prelock_direct_spawn_if_starting(
+    conn: &mut PgConnection,
     context: &ToolContext,
     caller: &Caller,
-    arguments: Value,
-) -> Result<Value, ToolError> {
-    let mut args: SpawnArgs = parse_arguments("session_spawn", normalise_route(arguments)?)?;
-    check_arguments(&args)?;
-    let mut tx = crate::db::begin(&context.pool).await?;
-    send::lock_sender(&mut tx, caller.conversation_id).await?;
-    if let Some(answer) = replayed(&mut tx, caller, &context.guards).await? {
-        return Ok(answer);
+    args: &SpawnArgs,
+) -> Result<BTreeSet<(String, String)>, sqlx::Error> {
+    if spawn_queue::find_by_call(conn, caller.owner_id, caller.call_id)
+        .await?
+        .is_some()
+        || spawn_queue::parent_stopped_in_tx(conn, caller.conversation_id).await?
+    {
+        return Ok(BTreeSet::new());
     }
-    // Владелец раньше строки разговора: тот же порядок у удаления и создания.
-    conversations::lock_owner(&mut tx, caller.owner_id).await?;
-    // Очередь родителя: остановка и постановка идут через одну блокировку.
-    send::lock_queue(&mut tx, caller.conversation_id).await?;
-    // Повтор вызова, который уже встал в очередь, отвечает тем же элементом.
-    if let Some(row) = spawn_queue::find_by_call(&mut tx, caller.owner_id, caller.call_id).await? {
-        let answer = spawn_queue::answer_replay(&mut tx, &row).await?;
-        tx.commit().await?;
-        return Ok(answer);
+    let Ok(parent) = access::caller_in_tx(conn, caller.owner_id, caller.conversation_id).await
+    else {
+        return Ok(BTreeSet::new());
+    };
+    if check_parent_domain(&parent).is_err()
+        || parent.spawn_depth >= context.config.max_spawn_depth as i32
+    {
+        return Ok(BTreeSet::new());
     }
-    if spawn_queue::parent_stopped_in_tx(&mut tx, caller.conversation_id).await? {
-        return Err(ToolError::new(ToolErrorCode::ConversationClosed));
+    let mut prepared = args.clone();
+    let Ok(machine) = resolve_machine(conn, caller, prepared.machine.as_deref()).await else {
+        return Ok(BTreeSet::new());
+    };
+    if machine.is_some() && refuse_runner(conn, machine).await.is_err() {
+        return Ok(BTreeSet::new());
     }
-    let parent = access::caller_in_tx(&mut tx, caller.owner_id, caller.conversation_id).await?;
-    check_parent_domain(&parent)?;
-    // Имя или id → машина; дальше очередь, карточка и повтор помнят только её id.
-    let requested_machine = args.machine.take();
-    args.machine_id = resolve_machine(&mut tx, caller, requested_machine.as_deref()).await?;
-    refuse_runner(&mut tx, args.machine_id).await?;
-    // Поколение допуска записывается при заявке; присланное моделью значение не доверяется.
-    args.admission_generation = None;
-    if let Some(target) = args.machine_id {
-        args.admission_generation =
-            Some(admit_remote_in_tx(&mut tx, caller.owner_id, target, None).await?);
+    prepared.machine_id = machine;
+    let Ok(depth) = access::current_depth(conn, parent.id).await else {
+        return Ok(BTreeSet::new());
+    };
+    if access::check_depth(&context.config, depth + 1).is_err() {
+        return Ok(BTreeSet::new());
     }
-    if parent.spawn_depth >= context.config.max_spawn_depth as i32 {
-        return Err(ToolError::new(ToolErrorCode::SpawnDepthExceeded));
-    }
-    let depth = access::current_depth(&mut tx, parent.id).await?;
-    access::check_depth(&context.config, depth + 1)?;
-    // Номер задачи плана → её ID один раз: отложенный запуск свяжет именно эту задачу.
-    if let Some(number) = args.plan_task {
-        args.plan_task_id = Some(
-            super::plan::resolve_for_spawn_in_tx(&mut tx, caller.owner_id, parent.id, number)
-                .await?,
-        );
-    }
-    let plan_later = args
-        .plan_task
-        .map(|number| format!(" Plan task #{number} is linked when the session starts."));
     let now = Utc::now();
     let spawn_context = SpawnContext::of(context);
-    let runtime = spawn_queue::Runtime {
-        registry: Some(&context.registry),
-        session_tools: &context.config,
-        spawn_queue: &context.spawn_queue,
-        guards: &context.guards,
-        routing_enabled: context.routing_enabled,
-        routing_stale: context.routing_stale,
-        routing_queue_horizon: context.routing_queue_horizon,
-    };
-    // Маршрут мог упереться только в занятость или лимит: это очередь, а не отказ.
-    let mut queued_by_route: Option<(&'static str, String)> = None;
-    let resolved = match args.route.clone() {
-        Some(route) => match validate_routed(
-            &mut tx,
-            &spawn_context,
-            caller,
-            &parent,
-            args.clone(),
-            route,
-            depth,
-            now,
-            false,
-        )
-        .await
-        {
-            Ok((spec, first_model)) => Some((spec, first_model)),
-            Err(RouteFailure::Tool(error)) => return Err(error),
-            Err(RouteFailure::NoExecutor { considered, reset }) => {
-                let detail = routing::no_executor_message(&considered, reset);
-                match routing::queue_reason(&considered, reset, now, context.routing_queue_horizon)
-                {
-                    Some(reason) => {
-                        queued_by_route = Some((reason, detail));
-                        None
-                    }
-                    // Прошедший сброс и неизвестные лимиты при политике skip тоже
-                    // лечатся ожиданием: первый заход должен вести себя как повтор.
-                    None if routing::retry_blocked_by_unknown_limits(&considered) => {
-                        queued_by_route = Some(("limits", detail));
-                        None
-                    }
-                    None => {
-                        return Err(ToolError::with_message(
-                            ToolErrorCode::NoExecutorAvailable,
-                            detail,
-                        ));
-                    }
-                }
+    let candidate = match prepared.route.clone() {
+        Some(route) => {
+            match validate_routed(
+                conn,
+                &spawn_context,
+                caller,
+                &parent,
+                prepared.clone(),
+                route,
+                depth,
+                now,
+                false,
+            )
+            .await
+            {
+                Ok((spec, first_model)) => Some((spec, first_model)),
+                Err(_) => None,
             }
-        },
-        None => match validate(
-            &mut tx,
-            &spawn_context,
-            caller,
-            &parent,
-            args.clone(),
-            depth,
-        )
-        .await
-        {
+        }
+        None => match validate(conn, &spawn_context, caller, &parent, prepared, depth).await {
             Ok((spec, catalog)) => {
                 Some((spec, catalog.first_model().unwrap_or_default().to_owned()))
             }
-            Err(error) => return Err(error),
+            Err(_) => None,
         },
     };
-    let Some((spec, first_model)) = resolved else {
-        // Маршрут не выбрал исполнителя из-за занятости или лимита: элемент повторяет
-        // выбор на момент запуска, поэтому спецификация сейчас не нужна.
-        let (reason, detail) =
-            queued_by_route.unwrap_or((super::spawn_queue::REASON_RESOURCES, String::new()));
-        if !args.queue {
-            return Err(ToolError::with_message(
-                ToolErrorCode::NoExecutorAvailable,
-                detail,
-            ));
-        }
-        let answer = spawn_queue::enqueue_in_tx(
-            &mut tx,
-            &runtime,
-            spawn_queue::Enqueue {
-                owner_id: caller.owner_id,
-                parent_id: parent.id,
-                call_id: caller.call_id,
-                args,
-                chain_depth: depth,
-                reason,
-                detail: serde_json::json!({"detail": detail}),
-                not_before: now
-                    + chrono::TimeDelta::from_std(context.spawn_queue.retry_delay)
-                        .unwrap_or_else(|_| chrono::TimeDelta::seconds(60)),
-                resolved: None,
-            },
-            now,
-            caller.call_id,
-        )
-        .await?;
-        tx.commit().await?;
-        if let Some(dispatcher) = &context.dispatcher {
-            dispatcher.trigger(parent.id);
-        }
-        return Ok(with_plan_hint(answer, plan_later.as_deref()));
+    let Some((spec, first_model)) = candidate else {
+        return Ok(BTreeSet::new());
     };
-    let list = whitelist::view(&mut tx, caller.owner_id).await?;
+    let list = whitelist::view(conn, caller.owner_id).await?;
     let needs_card = spec.wider_than_parent
         || !whitelist::allows(&list.entries, &spec.harness, &spec.model, &first_model);
-    // Карточки считаются в часовом окне: зацикленный родитель не растит их без предела.
-    let rate = access::rate_state(&mut tx, &context.config, parent.id, now).await?;
-    if needs_card && rate.blocked {
-        return Err(ToolError::new(ToolErrorCode::RateLimited));
-    }
     if needs_card {
-        let request = open_card(&mut tx, caller, &spec).await?;
-        tx.commit().await?;
-        return Ok(with_plan_hint(
-            pending_answer(request, &spec.model),
-            plan_later.as_deref(),
-        ));
+        return Ok(BTreeSet::new());
     }
-    // Единственные препятствия дальше — частота, страж машины или (у маршрута)
-    // занятость и лимит: они ставят запуск в очередь.
-    let queue_reason = if rate.blocked {
-        Some(super::spawn_queue::REASON_RATE)
-    } else {
-        None
-    };
-    // Страж и связь — целевой машины. Недоступная цель ставит запуск в очередь.
+    let rate = access::rate_state(conn, &context.config, parent.id, now).await?;
+    if rate.blocked {
+        return Ok(BTreeSet::new());
+    }
     let target = spec.launch_machine(caller.machine_id);
-    let remote_block = spawn_queue::remote_block(&context.registry, target, spec.machine_id);
+    if spawn_queue::remote_block(&context.registry, target, spec.machine_id).is_some() {
+        return Ok(BTreeSet::new());
+    }
     let guard = guard::check_in_tx(
-        &mut tx,
+        conn,
         caller.owner_id,
         target,
         Some(caller.conversation_id),
@@ -1674,195 +1634,429 @@ pub async fn spawn(
         now,
     )
     .await?;
-    let queue_reason = queue_reason
-        .or_else(|| remote_block.as_ref().map(|block| block.reason))
-        .or_else(|| {
-            guard
-                .blocked()
-                .then_some(super::spawn_queue::REASON_RESOURCES)
-        });
-    let child = if queue_reason.is_none() {
-        spawn_queue::child_block(
-            &mut tx,
-            &context.config,
-            parent.id,
-            now,
-            now + chrono::TimeDelta::from_std(context.spawn_queue.retry_delay)
-                .unwrap_or_else(|_| chrono::TimeDelta::seconds(60)),
-        )
+    if guard.blocked() {
+        return Ok(BTreeSet::new());
+    }
+    let retry_at = now
+        + chrono::TimeDelta::from_std(context.spawn_queue.retry_delay)
+            .unwrap_or_else(|_| chrono::TimeDelta::seconds(60));
+    if spawn_queue::child_block(conn, &context.config, parent.id, now, retry_at)
         .await?
-    } else {
-        None
-    };
-    let queue_reason = queue_reason.or_else(|| child.as_ref().map(|block| block.reason));
-    if let Some(reason) = queue_reason {
-        if !args.queue {
-            return Err(match reason {
-                super::spawn_queue::REASON_RATE => ToolError::new(ToolErrorCode::RateLimited),
-                // Частота уже названа выше; иначе причина — недоступная цель.
-                _ if remote_block.is_some() => remote_block.as_ref().map_or_else(
-                    || ToolError::new(ToolErrorCode::Internal),
-                    spawn_queue::RemoteBlock::error,
-                ),
-                super::spawn_queue::REASON_CHILDREN | super::spawn_queue::REASON_STAGGER => {
-                    ToolError::with_message(
+        .is_some()
+    {
+        return Ok(BTreeSet::new());
+    }
+    prelock_launch_pairs_in_tx(
+        conn,
+        caller.owner_id,
+        &[(target, spec.harness.clone(), spec.model.clone())],
+    )
+    .await
+}
+
+pub async fn spawn(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    let template: SpawnArgs = parse_arguments("session_spawn", normalise_route(arguments)?)?;
+    check_arguments(&template)?;
+    'attempt: loop {
+        let mut args = template.clone();
+        let mut tx = crate::db::begin(&context.pool).await?;
+        send::lock_sender(&mut tx, caller.conversation_id).await?;
+        if let Some(answer) = replayed(&mut tx, caller, &context.guards).await? {
+            return Ok(answer);
+        }
+        // Владелец раньше строки разговора: тот же порядок у удаления и создания.
+        conversations::lock_owner(&mut tx, caller.owner_id).await?;
+        // Строка пары запуска раньше очереди родителя: встречный путь SJ держит
+        // пару и идёт в ту же очередь, поэтому ждать её под очередью нельзя.
+        let prelocked = prelock_direct_spawn_if_starting(&mut tx, context, caller, &args).await?;
+        // Очередь родителя: остановка и постановка идут через одну блокировку.
+        send::lock_queue(&mut tx, caller.conversation_id).await?;
+        // Повтор вызова, который уже встал в очередь, отвечает тем же элементом.
+        if let Some(row) =
+            spawn_queue::find_by_call(&mut tx, caller.owner_id, caller.call_id).await?
+        {
+            let answer = spawn_queue::answer_replay(&mut tx, &row).await?;
+            tx.commit().await?;
+            return Ok(answer);
+        }
+        if spawn_queue::parent_stopped_in_tx(&mut tx, caller.conversation_id).await? {
+            return Err(ToolError::new(ToolErrorCode::ConversationClosed));
+        }
+        let parent = access::caller_in_tx(&mut tx, caller.owner_id, caller.conversation_id).await?;
+        check_parent_domain(&parent)?;
+        // Имя или id → машина; дальше очередь, карточка и повтор помнят только её id.
+        let requested_machine = args.machine.take();
+        args.machine_id = resolve_machine(&mut tx, caller, requested_machine.as_deref()).await?;
+        refuse_runner(&mut tx, args.machine_id).await?;
+        // Поколение допуска записывается при заявке; присланное моделью значение не доверяется.
+        args.admission_generation = None;
+        if let Some(target) = args.machine_id {
+            args.admission_generation =
+                Some(admit_remote_in_tx(&mut tx, caller.owner_id, target, None).await?);
+        }
+        if parent.spawn_depth >= context.config.max_spawn_depth as i32 {
+            return Err(ToolError::new(ToolErrorCode::SpawnDepthExceeded));
+        }
+        let depth = access::current_depth(&mut tx, parent.id).await?;
+        access::check_depth(&context.config, depth + 1)?;
+        // Номер задачи плана → её ID один раз: отложенный запуск свяжет именно эту задачу.
+        if let Some(number) = args.plan_task {
+            args.plan_task_id = Some(
+                super::plan::resolve_for_spawn_in_tx(&mut tx, caller.owner_id, parent.id, number)
+                    .await?,
+            );
+        }
+        let plan_later = args
+            .plan_task
+            .map(|number| format!(" Plan task #{number} is linked when the session starts."));
+        let now = Utc::now();
+        let spawn_context = SpawnContext::of(context);
+        let runtime = spawn_queue::Runtime {
+            registry: Some(&context.registry),
+            session_tools: &context.config,
+            spawn_queue: &context.spawn_queue,
+            guards: &context.guards,
+            routing_enabled: context.routing_enabled,
+            routing_stale: context.routing_stale,
+            routing_queue_horizon: context.routing_queue_horizon,
+        };
+        // Маршрут мог упереться только в занятость или лимит: это очередь, а не отказ.
+        let mut queued_by_route: Option<(&'static str, String)> = None;
+        let resolved = match args.route.clone() {
+            Some(route) => match validate_routed(
+                &mut tx,
+                &spawn_context,
+                caller,
+                &parent,
+                args.clone(),
+                route,
+                depth,
+                now,
+                false,
+            )
+            .await
+            {
+                Ok((spec, first_model)) => Some((spec, first_model)),
+                Err(RouteFailure::Tool(error)) => return Err(error),
+                Err(RouteFailure::NoExecutor { considered, reset }) => {
+                    let detail = routing::no_executor_message(&considered, reset);
+                    match routing::queue_reason(
+                        &considered,
+                        reset,
+                        now,
+                        context.routing_queue_horizon,
+                    ) {
+                        Some(reason) => {
+                            queued_by_route = Some((reason, detail));
+                            None
+                        }
+                        // Прошедший сброс и неизвестные лимиты при политике skip тоже
+                        // лечатся ожиданием: первый заход должен вести себя как повтор.
+                        None if routing::retry_blocked_by_unknown_limits(&considered) => {
+                            queued_by_route = Some(("limits", detail));
+                            None
+                        }
+                        None => {
+                            return Err(ToolError::with_message(
+                                ToolErrorCode::NoExecutorAvailable,
+                                detail,
+                            ));
+                        }
+                    }
+                }
+            },
+            None => match validate(
+                &mut tx,
+                &spawn_context,
+                caller,
+                &parent,
+                args.clone(),
+                depth,
+            )
+            .await
+            {
+                Ok((spec, catalog)) => {
+                    Some((spec, catalog.first_model().unwrap_or_default().to_owned()))
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        let Some((spec, first_model)) = resolved else {
+            // Маршрут не выбрал исполнителя из-за занятости или лимита: элемент повторяет
+            // выбор на момент запуска, поэтому спецификация сейчас не нужна.
+            let (reason, detail) =
+                queued_by_route.unwrap_or((super::spawn_queue::REASON_RESOURCES, String::new()));
+            if !args.queue {
+                return Err(ToolError::with_message(
+                    ToolErrorCode::NoExecutorAvailable,
+                    detail,
+                ));
+            }
+            let answer = spawn_queue::enqueue_in_tx(
+                &mut tx,
+                &runtime,
+                spawn_queue::Enqueue {
+                    owner_id: caller.owner_id,
+                    parent_id: parent.id,
+                    call_id: caller.call_id,
+                    args,
+                    chain_depth: depth,
+                    reason,
+                    detail: serde_json::json!({"detail": detail}),
+                    not_before: now
+                        + chrono::TimeDelta::from_std(context.spawn_queue.retry_delay)
+                            .unwrap_or_else(|_| chrono::TimeDelta::seconds(60)),
+                    resolved: None,
+                },
+                now,
+                caller.call_id,
+            )
+            .await?;
+            tx.commit().await?;
+            if let Some(dispatcher) = &context.dispatcher {
+                dispatcher.trigger(parent.id);
+            }
+            return Ok(with_plan_hint(answer, plan_later.as_deref()));
+        };
+        let list = whitelist::view(&mut tx, caller.owner_id).await?;
+        let needs_card = spec.wider_than_parent
+            || !whitelist::allows(&list.entries, &spec.harness, &spec.model, &first_model);
+        // Карточки считаются в часовом окне: зацикленный родитель не растит их без предела.
+        let rate = access::rate_state(&mut tx, &context.config, parent.id, now).await?;
+        if needs_card && rate.blocked {
+            return Err(ToolError::new(ToolErrorCode::RateLimited));
+        }
+        if needs_card {
+            let request = open_card(&mut tx, caller, &spec).await?;
+            tx.commit().await?;
+            return Ok(with_plan_hint(
+                pending_answer(request, &spec.model),
+                plan_later.as_deref(),
+            ));
+        }
+        // Единственные препятствия дальше — частота, страж машины или (у маршрута)
+        // занятость и лимит: они ставят запуск в очередь.
+        let queue_reason = if rate.blocked {
+            Some(super::spawn_queue::REASON_RATE)
+        } else {
+            None
+        };
+        // Страж и связь — целевой машины. Недоступная цель ставит запуск в очередь.
+        let target = spec.launch_machine(caller.machine_id);
+        let remote_block = spawn_queue::remote_block(&context.registry, target, spec.machine_id);
+        let guard = guard::check_in_tx(
+            &mut tx,
+            caller.owner_id,
+            target,
+            Some(caller.conversation_id),
+            &context.guards,
+            now,
+        )
+        .await?;
+        let queue_reason = queue_reason
+            .or_else(|| remote_block.as_ref().map(|block| block.reason))
+            .or_else(|| {
+                guard
+                    .blocked()
+                    .then_some(super::spawn_queue::REASON_RESOURCES)
+            });
+        let child = if queue_reason.is_none() {
+            spawn_queue::child_block(
+                &mut tx,
+                &context.config,
+                parent.id,
+                now,
+                now + chrono::TimeDelta::from_std(context.spawn_queue.retry_delay)
+                    .unwrap_or_else(|_| chrono::TimeDelta::seconds(60)),
+            )
+            .await?
+        } else {
+            None
+        };
+        let queue_reason = queue_reason.or_else(|| child.as_ref().map(|block| block.reason));
+        if let Some(reason) = queue_reason {
+            if !args.queue {
+                return Err(match reason {
+                    super::spawn_queue::REASON_RATE => ToolError::new(ToolErrorCode::RateLimited),
+                    // Частота уже названа выше; иначе причина — недоступная цель.
+                    _ if remote_block.is_some() => remote_block.as_ref().map_or_else(
+                        || ToolError::new(ToolErrorCode::Internal),
+                        spawn_queue::RemoteBlock::error,
+                    ),
+                    super::spawn_queue::REASON_CHILDREN | super::spawn_queue::REASON_STAGGER => {
+                        ToolError::with_message(
+                            ToolErrorCode::MachineBusy,
+                            child
+                                .as_ref()
+                                .map(|block| block.detail.clone())
+                                .unwrap_or_default(),
+                        )
+                    }
+                    _ => ToolError::with_message(
                         ToolErrorCode::MachineBusy,
-                        child
+                        guard.detail.clone().unwrap_or_default(),
+                    ),
+                });
+            }
+            let (detail, not_before) = match reason {
+                super::spawn_queue::REASON_CHILDREN | super::spawn_queue::REASON_STAGGER => {
+                    let block = child.as_ref().expect("reason came from a child block");
+                    (
+                        serde_json::json!({"detail": block.detail.clone()}),
+                        block.at,
+                    )
+                }
+                super::spawn_queue::REASON_RATE => {
+                    let at = rate
+                        .retry_at
+                        .unwrap_or_else(|| now + chrono::TimeDelta::hours(1));
+                    (
+                        serde_json::json!({
+                            "detail": format!(
+                                "{} spawns in the last hour; the next slot opens at {}",
+                                rate.count,
+                                at.format("%H:%M UTC")
+                            ),
+                            "count": rate.count,
+                            "limit": rate.limit,
+                        }),
+                        at,
+                    )
+                }
+                _ if remote_block.is_some() => (
+                    serde_json::json!({
+                        "detail": remote_block
                             .as_ref()
                             .map(|block| block.detail.clone())
                             .unwrap_or_default(),
-                    )
-                }
-                _ => ToolError::with_message(
-                    ToolErrorCode::MachineBusy,
-                    guard.detail.clone().unwrap_or_default(),
-                ),
-            });
-        }
-        let (detail, not_before) = match reason {
-            super::spawn_queue::REASON_CHILDREN | super::spawn_queue::REASON_STAGGER => {
-                let block = child.as_ref().expect("reason came from a child block");
-                (
-                    serde_json::json!({"detail": block.detail.clone()}),
-                    block.at,
-                )
-            }
-            super::spawn_queue::REASON_RATE => {
-                let at = rate
-                    .retry_at
-                    .unwrap_or_else(|| now + chrono::TimeDelta::hours(1));
-                (
-                    serde_json::json!({
-                        "detail": format!(
-                            "{} spawns in the last hour; the next slot opens at {}",
-                            rate.count,
-                            at.format("%H:%M UTC")
-                        ),
-                        "count": rate.count,
-                        "limit": rate.limit,
                     }),
-                    at,
-                )
+                    now + chrono::TimeDelta::from_std(context.spawn_queue.retry_delay)
+                        .unwrap_or_else(|_| chrono::TimeDelta::seconds(60)),
+                ),
+                _ => (
+                    serde_json::json!({
+                        "detail": guard.detail.clone().unwrap_or_default(),
+                        "guard": guard.to_value(),
+                    }),
+                    now + chrono::TimeDelta::from_std(context.spawn_queue.retry_delay)
+                        .unwrap_or_else(|_| chrono::TimeDelta::seconds(60)),
+                ),
+            };
+            let answer = spawn_queue::enqueue_in_tx(
+                &mut tx,
+                &runtime,
+                spawn_queue::Enqueue {
+                    owner_id: caller.owner_id,
+                    parent_id: parent.id,
+                    call_id: caller.call_id,
+                    args,
+                    chain_depth: depth,
+                    reason,
+                    detail,
+                    not_before,
+                    resolved: Some((spec.harness.clone(), spec.model.clone())),
+                },
+                now,
+                caller.call_id,
+            )
+            .await?;
+            tx.commit().await?;
+            if let Some(dispatcher) = &context.dispatcher {
+                dispatcher.trigger(parent.id);
             }
-            _ if remote_block.is_some() => (
-                serde_json::json!({
-                    "detail": remote_block
-                        .as_ref()
-                        .map(|block| block.detail.clone())
-                        .unwrap_or_default(),
-                }),
-                now + chrono::TimeDelta::from_std(context.spawn_queue.retry_delay)
-                    .unwrap_or_else(|_| chrono::TimeDelta::seconds(60)),
-            ),
-            _ => (
-                serde_json::json!({
-                    "detail": guard.detail.clone().unwrap_or_default(),
-                    "guard": guard.to_value(),
-                }),
-                now + chrono::TimeDelta::from_std(context.spawn_queue.retry_delay)
-                    .unwrap_or_else(|_| chrono::TimeDelta::seconds(60)),
-            ),
-        };
-        let answer = spawn_queue::enqueue_in_tx(
+            return Ok(with_plan_hint(answer, plan_later.as_deref()));
+        }
+        let started = match start_child(
             &mut tx,
-            &runtime,
-            spawn_queue::Enqueue {
-                owner_id: caller.owner_id,
-                parent_id: parent.id,
-                call_id: caller.call_id,
-                args,
-                chain_depth: depth,
-                reason,
-                detail,
-                not_before,
-                resolved: Some((spec.harness.clone(), spec.model.clone())),
+            Launch {
+                registry: &context.registry,
+                owner: caller.owner_id,
+                machine: target,
+                parent: &parent,
+                spec: &spec,
+                key: input_key(caller),
+                correlation_id: caller.call_id,
             },
-            now,
-            caller.call_id,
+            true,
+            &prelocked,
         )
-        .await?;
+        .await
+        {
+            Ok(started) => started,
+            Err(StartChildError::Busy) => {
+                tx.rollback().await?;
+                continue 'attempt;
+            }
+            Err(StartChildError::Tool(error)) => return Err(error),
+        };
+        let provider_status = provider_warning(&mut tx, &spec.harness, now).await?;
+        let remote_name = match spec.machine_id {
+            Some(machine) => Some(machine_name(&mut tx, machine).await?),
+            None => None,
+        };
         tx.commit().await?;
         if let Some(dispatcher) = &context.dispatcher {
-            dispatcher.trigger(parent.id);
+            dispatcher.trigger(started.session_id);
         }
-        return Ok(with_plan_hint(answer, plan_later.as_deref()));
-    }
-    let started = start_child(
-        &mut tx,
-        Launch {
-            registry: &context.registry,
-            owner: caller.owner_id,
-            machine: target,
-            parent: &parent,
-            spec: &spec,
-            key: input_key(caller),
-            correlation_id: caller.call_id,
-        },
-        true,
-    )
-    .await?;
-    let provider_status = provider_warning(&mut tx, &spec.harness, now).await?;
-    let remote_name = match spec.machine_id {
-        Some(machine) => Some(machine_name(&mut tx, machine).await?),
-        None => None,
-    };
-    tx.commit().await?;
-    if let Some(dispatcher) = &context.dispatcher {
-        dispatcher.trigger(started.session_id);
-    }
-    let mut answer = started_answer(
-        started.session_id,
-        &spec.model,
-        &spec.permission_mode,
-        started.worktree.as_ref(),
-        spec.subscribe,
-        remote_name.as_deref(),
-    );
-    if guard.stale {
-        answer["machine_metrics"] = serde_json::json!("stale");
-    }
-    if let Some(warning) = provider_status {
-        answer["provider_status"] = warning;
-    }
-    if let Some(routing) = spec.routing.as_ref()
-        && let Ok(decision) = serde_json::from_value::<super::routing::Decision>(routing.clone())
-    {
-        answer["routing"] = serde_json::json!({
-            "task_type": decision.task_type,
-            "harness": decision.harness,
-            "model": decision.model,
-            "effort": decision.effort,
-            "policy_revision": decision.policy_revision,
-        });
-        let mut hint = format!(
-            "Routed {} to {}/{} ({});",
-            decision.task_type, decision.harness, decision.model, decision.effort,
+        let mut answer = started_answer(
+            started.session_id,
+            &spec.model,
+            &spec.permission_mode,
+            started.worktree.as_ref(),
+            spec.subscribe,
+            remote_name.as_deref(),
         );
-        if let Some(skipped) = decision
-            .considered
-            .iter()
-            .find(|entry| entry.verdict != "chosen")
-        {
-            hint.push_str(&format!(
-                " skipped {}: {}.",
-                skipped.harness, skipped.reason
-            ));
+        if guard.stale {
+            answer["machine_metrics"] = serde_json::json!("stale");
         }
-        if let Some(chosen) = decision
-            .considered
-            .iter()
-            .find(|entry| entry.verdict == "chosen" && !entry.reason.is_empty())
-        {
-            hint.push_str(&format!(" note {}: {}.", chosen.harness, chosen.reason));
+        if let Some(warning) = provider_status {
+            answer["provider_status"] = warning;
         }
-        answer["hint"] = serde_json::json!(hint);
+        if let Some(routing) = spec.routing.as_ref()
+            && let Ok(decision) =
+                serde_json::from_value::<super::routing::Decision>(routing.clone())
+        {
+            answer["routing"] = serde_json::json!({
+                "task_type": decision.task_type,
+                "harness": decision.harness,
+                "model": decision.model,
+                "effort": decision.effort,
+                "policy_revision": decision.policy_revision,
+            });
+            let mut hint = format!(
+                "Routed {} to {}/{} ({});",
+                decision.task_type, decision.harness, decision.model, decision.effort,
+            );
+            if let Some(skipped) = decision
+                .considered
+                .iter()
+                .find(|entry| entry.verdict != "chosen")
+            {
+                hint.push_str(&format!(
+                    " skipped {}: {}.",
+                    skipped.harness, skipped.reason
+                ));
+            }
+            if let Some(chosen) = decision
+                .considered
+                .iter()
+                .find(|entry| entry.verdict == "chosen" && !entry.reason.is_empty())
+            {
+                hint.push_str(&format!(" note {}: {}.", chosen.harness, chosen.reason));
+            }
+            answer["hint"] = serde_json::json!(hint);
+        }
+        if let Some(plan) = &started.plan {
+            answer["plan_task"] = plan.to_value();
+            let note = format!(" {}", plan.note());
+            answer = with_plan_hint(answer, Some(&note));
+        }
+        return Ok(answer);
     }
-    if let Some(plan) = &started.plan {
-        answer["plan_task"] = plan.to_value();
-        let note = format!(" {}", plan.note());
-        answer = with_plan_hint(answer, Some(&note));
-    }
-    Ok(answer)
 }
 
 /// Предупреждение ответа о статусе провайдера харнесса: запуск не отклоняется,
@@ -2043,7 +2237,7 @@ async fn allow(
     launch: Launch<'_>,
     now: DateTime<Utc>,
     routing_stale: std::time::Duration,
-) -> Result<Started, ToolError> {
+) -> Result<Started, StartChildError> {
     let mode = resolve_mode(
         &launch.parent.harness,
         parent_mode(
@@ -2056,12 +2250,12 @@ async fn allow(
     )?;
     // Владелец одобрял карточку без пометки: стать сильнее родителя запуск не может.
     if mode.wider_than_parent && !launch.spec.wider_than_parent {
-        return Err(ToolError::new(ToolErrorCode::PermissionModeTooWide));
+        return Err(ToolError::new(ToolErrorCode::PermissionModeTooWide).into());
     }
     // Маршрутизированная карточка одобряет конкретного исполнителя: точную цель
     // перепроверяем без выбора запасного кандидата. Явный ручной запуск остаётся
     // ручным и квотой маршрута не режется.
-    if launch.spec.routing.is_some() {
+    let routed_recheck = if launch.spec.routing.is_some() {
         let (policy, _) = super::routing::load_policy(conn, launch.owner).await?;
         let expected_minutes = launch
             .spec
@@ -2073,29 +2267,60 @@ async fn allow(
             .map(|decision| decision.expected_minutes)
             .unwrap_or(super::routing::DEFAULT_EXPECTED_MINUTES);
         let remote = launch.spec.machine_id.is_some();
-        if let Err(reason) = super::routing::recheck_exact_target(
+        Some((policy, expected_minutes, remote))
+    } else {
+        None
+    };
+    if let Some((policy, expected_minutes, remote)) = &routed_recheck
+        && let Err(reason) = super::routing::recheck_exact_target(
             conn,
             launch.owner,
             launch.machine,
             &launch.spec.harness,
             &launch.spec.model,
-            &policy,
-            expected_minutes,
+            policy,
+            *expected_minutes,
             routing_stale,
             now,
-            remote,
+            *remote,
         )
         .await
-        {
-            return Err(ToolError::with_message(
-                ToolErrorCode::NoExecutorAvailable,
-                reason,
-            ));
-        }
+    {
+        return Err(ToolError::with_message(ToolErrorCode::NoExecutorAvailable, reason).into());
+    }
+    // Строка пары одобренного запуска берётся до любых записей и не под очередью.
+    let prelocked = prelock_launch_pairs_in_tx(
+        conn,
+        launch.owner,
+        &[(
+            launch.machine,
+            launch.spec.harness.clone(),
+            launch.spec.model.clone(),
+        )],
+    )
+    .await?;
+    // Чтение квоты для точной цели должно быть после захвата строки пары:
+    // иначе ожидание строки пропустит изменившийся расход.
+    if let Some((policy, expected_minutes, remote)) = &routed_recheck
+        && let Err(reason) = super::routing::recheck_exact_target(
+            conn,
+            launch.owner,
+            launch.machine,
+            &launch.spec.harness,
+            &launch.spec.model,
+            policy,
+            *expected_minutes,
+            routing_stale,
+            now,
+            *remote,
+        )
+        .await
+    {
+        return Err(ToolError::with_message(ToolErrorCode::NoExecutorAvailable, reason).into());
     }
     // Вложенная точка сохранения на уже открытой транзакции, не новое соединение.
     let mut attempt = conn.begin().await?; // db::begin: savepoint
-    match start_child(&mut attempt, launch, true).await {
+    match start_child(&mut attempt, launch, true, &prelocked).await {
         Ok(child) => {
             attempt.commit().await?;
             Ok(child)
@@ -2169,11 +2394,17 @@ pub(crate) async fn run_job(
                     )
                     .await
                 }
-                None => Err(ToolError::new(ToolErrorCode::MachineUnavailable)),
+                None => Err(ToolError::new(ToolErrorCode::MachineUnavailable).into()),
             };
             match outcome {
                 Ok(child) => started(request_id, &spec, &child),
-                Err(error) => {
+                Err(StartChildError::Busy) => {
+                    return Ok(JobOutcome::Retry {
+                        at: now,
+                        poll: false,
+                    });
+                }
+                Err(StartChildError::Tool(error)) => {
                     let quota_reason = (error.code == ToolErrorCode::NoExecutorAvailable)
                         .then_some(error.message.as_str());
                     failed(request_id, depth, error.code.as_str(), quota_reason)

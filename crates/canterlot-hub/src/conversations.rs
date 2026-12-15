@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::{
     activity,
     branches::{self, BranchError, BranchFrom},
@@ -1668,6 +1670,10 @@ pub(crate) async fn read_only_switch_blocked_in_tx(
     }))
 }
 
+/// Строка пары уже взята до очереди родителя: под очередью новую строку не
+/// ждём и не создаём, иначе SJ с той же парой и очередью даёт взаимоблокировку.
+pub(crate) const LAUNCH_PAIR_BUSY: &str = "launch pair locked or missing";
+
 pub(crate) async fn create_in_tx(
     conn: &mut PgConnection,
     req: NewConversation,
@@ -1675,6 +1681,40 @@ pub(crate) async fn create_in_tx(
     correlation_id: Uuid,
     registry: &Registry,
     fork: Option<&executions::ForkRecipe>,
+) -> Result<Created, CreateError> {
+    create_in_tx_impl(conn, req, limits, correlation_id, registry, fork, None).await
+}
+
+pub(crate) async fn create_prelocked_in_tx(
+    conn: &mut PgConnection,
+    req: NewConversation,
+    limits: LimitsConfig,
+    correlation_id: Uuid,
+    registry: &Registry,
+    fork: Option<&executions::ForkRecipe>,
+    prelocked: &BTreeSet<(String, String)>,
+) -> Result<Created, CreateError> {
+    create_in_tx_impl(
+        conn,
+        req,
+        limits,
+        correlation_id,
+        registry,
+        fork,
+        Some(prelocked),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_in_tx_impl(
+    conn: &mut PgConnection,
+    req: NewConversation,
+    limits: LimitsConfig,
+    correlation_id: Uuid,
+    registry: &Registry,
+    fork: Option<&executions::ForkRecipe>,
+    prelocked: Option<&BTreeSet<(String, String)>>,
 ) -> Result<Created, CreateError> {
     lock_owner(conn, req.owner_id).await?;
     let m = sqlx::query("select * from machines where id=$1 and owner_id=$2 for no key update")
@@ -1829,16 +1869,30 @@ pub(crate) async fn create_in_tx(
         &req.model,
         true,
     );
-    match &delivery.identity {
+    let pair = match &delivery.identity {
         crate::quota_identity::QuotaIdentity::Subscription { pair, .. } => {
-            crate::limits::share_provider(conn, &pair.subscription, &pair.account).await?;
+            Some((pair.subscription.clone(), pair.account.clone()))
         }
         crate::quota_identity::QuotaIdentity::LegacyUnknown { .. } => {
-            if let Some(provider) = canterlot_proto::harness::provider_of(&req.harness) {
-                crate::limits::share_provider(conn, provider, &delivery.account).await?;
-            }
+            canterlot_proto::harness::provider_of(&req.harness)
+                .map(|provider| (provider.to_owned(), delivery.account.clone()))
         }
-        _ => {}
+        _ => None,
+    };
+    if let Some((provider, account)) = pair {
+        if let Some(prelocked) = prelocked {
+            // Под очередью цель обязана остаться ровно той парой, чья строка
+            // захвачена до очереди: новую свободную пару здесь не берём.
+            if !prelocked.contains(&(provider.clone(), account.clone()))
+                || !crate::executions::try_share_provider(conn, &provider, &account).await?
+            {
+                return Err(CreateError::Db(sqlx::Error::Protocol(
+                    LAUNCH_PAIR_BUSY.to_owned(),
+                )));
+            }
+        } else {
+            crate::limits::share_provider(conn, &provider, &account).await?;
+        }
     }
     let id = Uuid::now_v7();
     let mut holds = vec![HoldReason::NoLiveExecution];

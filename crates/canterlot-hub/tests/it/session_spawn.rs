@@ -22,7 +22,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::cases::{Snapshot, restore, run_cases};
+use crate::{
+    support::cases::{Snapshot, restore, run_cases},
+    support::locks::{assert_free, pid, waiting_behind},
+};
 
 const OUTSIDE: &str = "opus[1m]";
 const INSIDE: &str = "haiku";
@@ -2403,4 +2406,176 @@ async fn routed_approval_uses_configured_staleness_without_substitution() {
     assert_eq!(harness, "codex");
     assert_eq!(model, "gpt-first");
     assert_eq!(f.request_state(valid_request).await, "decision_applied");
+}
+
+/// Прямой запуск ждёт строку пары до очереди родителя: иначе встреча с SJ,
+/// который держит пару и идёт в ту же очередь, даёт взаимоблокировку.
+#[tokio::test]
+async fn direct_spawn_waits_for_pair_before_parent_queue_and_starts_once() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    sqlx::query(
+        "insert into provider_limits(provider,account) values('claude','owner') on conflict do nothing",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "select provider from provider_limits where provider='claude' and account='owner' for update",
+    )
+    .fetch_one(&mut *holder)
+    .await
+    .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let context = f.context.clone();
+    let caller = f.caller();
+    let spawn = tokio::spawn(async move {
+        session_tools::call(&context, &caller, "sessions.spawn", inside()).await
+    });
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    // Очередь родителя ещё свободна, пока запуск ждёт пару.
+    assert_free(
+        &mut holder,
+        "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+        f.parent,
+    )
+    .await;
+    holder.commit().await.unwrap();
+    let answer = spawn.await.unwrap().unwrap();
+    assert_eq!(answer["status"], "started", "{answer}");
+    let children: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(children, 1, "one child only");
+}
+
+/// Одобренный запуск тоже ждёт пару до очереди родителя и не теряет решение.
+#[tokio::test]
+async fn approved_spawn_waits_for_pair_before_parent_queue_and_keeps_decision() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let request = f.pending(outside()).await;
+    f.decide(request, PermissionBehavior::Allow).await;
+    sqlx::query(
+        "insert into provider_limits(provider,account) values('claude','owner') on conflict do nothing",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "select provider from provider_limits where provider='claude' and account='owner' for update",
+    )
+    .fetch_one(&mut *holder)
+    .await
+    .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let scheduler = f.scheduler.clone();
+    let tick = tokio::spawn(async move { scheduler.tick(Utc::now()).await.unwrap() });
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    assert_free(
+        &mut holder,
+        "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+        f.parent,
+    )
+    .await;
+    assert_eq!(f.request_state(request).await, "decision_saved");
+    holder.commit().await.unwrap();
+    tick.await.unwrap();
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let children: i64 =
+        sqlx::query_scalar("select count(*) from conversations where parent_conversation_id=$1")
+            .bind(f.parent)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(children, 1, "one child only");
+}
+
+/// Одобренный маршрутный запуск перепроверяет точную цель после захвата строки
+/// пары: чтение 50% до захвата и 80% после не должно дать запуск по старой квоте.
+#[tokio::test]
+async fn routed_approval_rechecks_exact_target_after_pair_lock() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    sqlx::query("update conversations set permission_mode='ask' where id=$1")
+        .bind(f.parent)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update owners set routing_policy=$2 where id=$1")
+        .bind(f.owner)
+        .bind(json!({
+            "task_types": {"audit": {"title": "Аудит", "candidates": [
+                {"harness": "codex", "model": "gpt-first", "effort": "medium"}
+            ]}},
+            "providers": {
+                "codex": {"max_weekly_percent": 70},
+                "claude": {"max_weekly_percent": 70}
+            },
+            "unknown_limits": "allow"
+        }))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let reset = now + chrono::TimeDelta::days(7);
+    let fresh = now - chrono::TimeDelta::minutes(1);
+    set_owner_window(&f.pool, "codex", 500, reset, fresh).await;
+    set_owner_window(&f.pool, "claude", 500, reset, fresh).await;
+    let request = f
+        .pending(json!({
+            "route": {"task_type": "audit"},
+            "permission_mode": "ask",
+            "brief": "Проверь"
+        }))
+        .await;
+    f.decide(request, PermissionBehavior::Allow).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query(
+        "select provider from provider_limits where provider='codex' and account='owner' for update",
+    )
+    .fetch_one(&mut *holder)
+    .await
+    .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let scheduler = f.scheduler.clone();
+    let tick = tokio::spawn(async move { scheduler.tick(Utc::now()).await.unwrap() });
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    assert_free(
+        &mut holder,
+        "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+        f.parent,
+    )
+    .await;
+    assert_eq!(f.request_state(request).await, "decision_saved");
+    sqlx::query(
+        "update provider_limits set weekly_used_permille=800
+          where provider='codex' and account='owner'",
+    )
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    holder.commit().await.unwrap();
+    tick.await.unwrap();
+    assert!(
+        f.child().await.is_none(),
+        "stale eligibility must not start"
+    );
+    assert_eq!(f.request_state(request).await, "decision_not_applied");
+    assert_eq!(
+        f.closed_reason(request).await.as_deref(),
+        Some("no_executor_available")
+    );
+    let notes = f.notes().await;
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("no_executor_available")),
+        "{notes:?}"
+    );
 }

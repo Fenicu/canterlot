@@ -9,6 +9,8 @@
 //! потом очередь родителя. Поэтому подсчёт частоты, занятости и вставка элемента не
 //! расходятся с параллельным запуском.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -921,6 +923,76 @@ pub async fn start_now_in_tx(
     let Some(parent_session) = access::session_any_in_tx(conn, owner_id, parent).await? else {
         return Err(ToolError::new(ToolErrorCode::SessionNotFound));
     };
+    loop {
+        let mut savepoint = conn.begin().await?; // db::begin: savepoint
+        let pre_row: Option<QueueRow> = sqlx::query_as(
+            "select * from spawn_queue where id=$1 and parent_id=$2 and owner_id=$3",
+        )
+        .bind(queue_id)
+        .bind(parent)
+        .bind(owner_id)
+        .fetch_optional(&mut *savepoint)
+        .await?;
+        let mut prelocked = BTreeSet::new();
+        if let Some(row) = pre_row
+            && row.state == STATE_QUEUED
+            && row.expires_at > now
+            && !parent_stopped_in_tx(&mut savepoint, parent).await?
+        {
+            let machine = machine_of(&mut savepoint, parent).await?;
+            if let Some(target) = prelock_row_target(
+                &mut savepoint,
+                runtime,
+                owner_id,
+                parent,
+                &parent_session,
+                machine,
+                &row,
+                now,
+                true,
+            )
+            .await?
+            {
+                prelocked =
+                    spawn::prelock_launch_pairs_in_tx(&mut savepoint, owner_id, &[target]).await?;
+            }
+        }
+        match start_now_locked(
+            &mut savepoint,
+            runtime,
+            owner_id,
+            parent,
+            &parent_session,
+            queue_id,
+            correlation_id,
+            now,
+            &prelocked,
+        )
+        .await?
+        {
+            StartNowAttempt::Done(outcome) => {
+                savepoint.commit().await?;
+                return Ok(outcome);
+            }
+            StartNowAttempt::Busy => {
+                savepoint.rollback().await?;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_now_locked(
+    conn: &mut PgConnection,
+    runtime: &Runtime<'_>,
+    owner_id: Uuid,
+    parent: Uuid,
+    parent_session: &access::Session,
+    queue_id: Uuid,
+    correlation_id: Uuid,
+    now: DateTime<Utc>,
+    prelocked: &BTreeSet<(String, String)>,
+) -> Result<StartNowAttempt, ToolError> {
     // Очередь раньше строки разговора (README, шаги 6–7): продолжение остановленного
     // родителя (`executions::start_in_tx`) держит очередь и правит ту же строку.
     crate::session_tools::send::lock_queue(conn, parent).await?;
@@ -941,13 +1013,13 @@ pub async fn start_now_in_tx(
     .await?
     .ok_or_else(|| ToolError::new(ToolErrorCode::NotParent))?;
     if row.state != STATE_QUEUED {
-        return Ok(existing_outcome(&row));
+        return Ok(StartNowAttempt::Done(existing_outcome(&row)));
     }
     if stopped {
         row.result = Some(json!({"reason": "parent_stopped"}));
         let result = row.result.clone();
         set_state_in_tx(conn, &mut row, STATE_CANCELLED, result, now, correlation_id).await?;
-        return Ok(existing_outcome(&row));
+        return Ok(StartNowAttempt::Done(existing_outcome(&row)));
     }
     if row.expires_at <= now {
         row.result = Some(json!({"reason": "expired"}));
@@ -967,7 +1039,7 @@ pub async fn start_now_in_tx(
         )
         .await?;
         wake_in_tx(conn, owner_id, parent, now, None).await?;
-        return Ok(existing_outcome(&row));
+        return Ok(StartNowAttempt::Done(existing_outcome(&row)));
     }
     let machine = machine_of(conn, parent).await?;
     let caller = Caller {
@@ -981,17 +1053,19 @@ pub async fn start_now_in_tx(
         conn,
         runtime,
         &caller,
-        &parent_session,
+        parent_session,
         &mut row,
         now,
         correlation_id,
         true,
+        prelocked,
     )
     .await?
     {
+        Attempt::Busy => Ok(StartNowAttempt::Busy),
         Attempt::Started(started) => {
             let AttemptStarted { child, spec } = *started;
-            Ok(StartNowOutcome {
+            Ok(StartNowAttempt::Done(StartNowOutcome {
                 status: "started".to_owned(),
                 queue_id: row.id,
                 session_id: Some(child.session_id),
@@ -999,7 +1073,7 @@ pub async fn start_now_in_tx(
                 harness: Some(spec.harness),
                 model: Some(spec.model),
                 refusal: None,
-            })
+            }))
         }
         Attempt::Blocked { reason, detail, at } => {
             row.reason = reason.to_owned();
@@ -1015,7 +1089,7 @@ pub async fn start_now_in_tx(
                 REASON_RESOURCES | REASON_MACHINE_OFFLINE => SpawnRefusalCode::MachineUnavailable,
                 _ => SpawnRefusalCode::Unknown,
             };
-            Ok(StartNowOutcome {
+            Ok(StartNowAttempt::Done(StartNowOutcome {
                 status: "queued".to_owned(),
                 queue_id: row.id,
                 session_id: None,
@@ -1028,7 +1102,7 @@ pub async fn start_now_in_tx(
                     state: STATE_QUEUED.to_owned(),
                     retry_at: Some(at),
                 }),
-            })
+            }))
         }
         Attempt::Failed { code, message } => {
             row.result = Some(json!({"code": code}));
@@ -1049,7 +1123,7 @@ pub async fn start_now_in_tx(
             .await?;
             wake_in_tx(conn, owner_id, parent, now, None).await?;
             let refusal = SpawnRefusalCode::parse(code).unwrap_or(SpawnRefusalCode::Unknown);
-            Ok(StartNowOutcome {
+            Ok(StartNowAttempt::Done(StartNowOutcome {
                 status: "failed".to_owned(),
                 queue_id: row.id,
                 session_id: None,
@@ -1057,7 +1131,7 @@ pub async fn start_now_in_tx(
                 harness: None,
                 model: None,
                 refusal: Some(SpawnRefusal::new(refusal, message, STATE_FAILED)),
-            })
+            }))
         }
     }
 }
@@ -1085,6 +1159,139 @@ enum Attempt {
         code: &'static str,
         message: String,
     },
+    Busy,
+}
+
+enum StartNowAttempt {
+    Done(StartNowOutcome),
+    Busy,
+}
+
+/// Целевая пара элемента очереди, если он сейчас прошёл бы проверки запуска.
+/// Все чтения до очереди родителя; строка пары берётся вызывающим отсортированно.
+#[allow(clippy::too_many_arguments)]
+async fn prelock_row_target(
+    conn: &mut PgConnection,
+    runtime: &Runtime<'_>,
+    owner_id: Uuid,
+    parent: Uuid,
+    parent_session: &access::Session,
+    machine: Uuid,
+    row: &QueueRow,
+    now: DateTime<Utc>,
+    start_now: bool,
+) -> Result<Option<(Uuid, String, String)>, sqlx::Error> {
+    let Some(registry) = runtime.registry else {
+        return Ok(None);
+    };
+    if row.state != STATE_QUEUED || row.expires_at <= now {
+        return Ok(None);
+    }
+    let Ok(queued) = serde_json::from_value::<QueuedSpawn>(row.spec.clone()) else {
+        return Ok(None);
+    };
+    let args = queued.args;
+    let target = args.machine_id.unwrap_or(machine);
+    if args.machine_id.is_some() {
+        let recorded = Some(args.admission_generation.unwrap_or(0));
+        if spawn::admit_remote_in_tx(&mut *conn, owner_id, target, recorded)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        if remote_block(registry, target, args.machine_id).is_some() {
+            return Ok(None);
+        }
+    }
+    if registry.session_info(target).is_none() {
+        return Ok(None);
+    }
+    let caller = Caller {
+        owner_id,
+        conversation_id: parent,
+        execution_id: Uuid::nil(),
+        machine_id: machine,
+        call_id: row.call_id,
+    };
+    let context = runtime.spawn_context();
+    let spec = match args.route.clone() {
+        Some(route) => {
+            match spawn::validate_routed(
+                &mut *conn,
+                &context,
+                &caller,
+                parent_session,
+                args.clone(),
+                route,
+                queued.chain_depth,
+                now,
+                start_now,
+            )
+            .await
+            {
+                Ok((spec, _)) => spec,
+                Err(_) => return Ok(None),
+            }
+        }
+        None => {
+            match spawn::validate(
+                &mut *conn,
+                &context,
+                &caller,
+                parent_session,
+                args.clone(),
+                queued.chain_depth,
+            )
+            .await
+            {
+                Ok((spec, _)) => spec,
+                Err(_) => return Ok(None),
+            }
+        }
+    };
+    let list = whitelist::view(&mut *conn, owner_id).await?;
+    let first_model: String = sqlx::query_scalar(
+        "select coalesce(models->0->>'id','') from machine_harnesses
+          where machine_id=$1 and harness=$2",
+    )
+    .bind(target)
+    .bind(&spec.harness)
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or_default();
+    if spec.wider_than_parent
+        || !whitelist::allows(&list.entries, &spec.harness, &spec.model, &first_model)
+    {
+        return Ok(None);
+    }
+    if !start_now {
+        let rate = access::rate_state(&mut *conn, runtime.session_tools, parent, now).await?;
+        if rate.blocked {
+            return Ok(None);
+        }
+        let verdict = guard::check_in_tx(
+            &mut *conn,
+            owner_id,
+            target,
+            Some(parent),
+            runtime.guards,
+            now,
+        )
+        .await?;
+        if verdict.blocked() {
+            return Ok(None);
+        }
+        let retry = retry_at(runtime.spawn_queue, now);
+        if child_block(&mut *conn, runtime.session_tools, parent, now, retry)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+    }
+    let launch_machine = spec.launch_machine(caller.machine_id);
+    Ok(Some((launch_machine, spec.harness, spec.model)))
 }
 
 /// Повторная проверка элемента на текущих данных и запуск.
@@ -1098,6 +1305,7 @@ async fn try_start(
     now: DateTime<Utc>,
     correlation_id: Uuid,
     start_now: bool,
+    prelocked: &BTreeSet<(String, String)>,
 ) -> Result<Attempt, sqlx::Error> {
     let Some(registry) = runtime.registry else {
         return Ok(Attempt::Blocked {
@@ -1308,6 +1516,7 @@ async fn try_start(
             correlation_id,
         },
         false,
+        prelocked,
     )
     .await;
     match started {
@@ -1378,7 +1587,11 @@ async fn try_start(
             wake_in_tx(conn, caller.owner_id, row.parent_id, now, None).await?;
             Ok(Attempt::Started(Box::new(AttemptStarted { child, spec })))
         }
-        Err(error) => {
+        Err(spawn::StartChildError::Busy) => {
+            attempt.rollback().await?;
+            Ok(Attempt::Busy)
+        }
+        Err(spawn::StartChildError::Tool(error)) => {
             attempt.rollback().await?;
             use crate::session_tools::ToolErrorCode as Code;
             let retry = matches!(error.code, Code::MachineUnavailable | Code::Internal);
@@ -1458,6 +1671,43 @@ pub(crate) async fn run_job_in_tx(
     correlation_id: Uuid,
 ) -> Result<JobOutcome, SubmitError> {
     conversations::lock_owner(&mut *conn, job.owner_id).await?;
+    // Строки пар целей берутся до очереди родителя: встречный SJ держит пару
+    // и идёт в эту же очередь, поэтому ждать пару под очередью нельзя.
+    let mut prelocked = BTreeSet::new();
+    if let Some(pre_parent) = access::session_any_in_tx(&mut *conn, job.owner_id, parent).await?
+        && !pre_parent.archived
+        && !parent_stopped_in_tx(&mut *conn, parent).await?
+    {
+        let pre_machine = machine_of(&mut *conn, parent).await?;
+        let rows: Vec<QueueRow> = sqlx::query_as(
+            "select * from spawn_queue
+              where parent_id=$1 and state='queued' and not_before<=$2
+              order by created_at,id",
+        )
+        .bind(parent)
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut targets = Vec::new();
+        for row in &rows {
+            if let Some(target) = prelock_row_target(
+                &mut *conn,
+                runtime,
+                job.owner_id,
+                parent,
+                &pre_parent,
+                pre_machine,
+                row,
+                now,
+                false,
+            )
+            .await?
+            {
+                targets.push(target);
+            }
+        }
+        prelocked = spawn::prelock_launch_pairs_in_tx(&mut *conn, job.owner_id, &targets).await?;
+    }
     crate::session_tools::send::lock_queue(conn, parent).await?;
     let Some(parent_session) = access::session_any_in_tx(conn, job.owner_id, parent).await? else {
         return Ok(JobOutcome::Done(json!({"skipped": "parent_missing"})));
@@ -1522,6 +1772,7 @@ pub(crate) async fn run_job_in_tx(
             now,
             correlation_id,
             false,
+            &prelocked,
         )
         .await?
         {
@@ -1559,6 +1810,12 @@ pub(crate) async fn run_job_in_tx(
                     now,
                 )
                 .await?;
+            }
+            Attempt::Busy => {
+                return Ok(JobOutcome::Retry {
+                    at: now,
+                    poll: false,
+                });
             }
         }
     }
