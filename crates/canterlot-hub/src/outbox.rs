@@ -1428,6 +1428,24 @@ async fn claim_for_send_inner(
                     {
                         Ok(_) => stamped_assignment = true,
                         Err(crate::quota_store::QuotaStoreError::Db(error)) => return Err(error),
+                        Err(crate::quota_store::QuotaStoreError::AssignmentConflict) => {
+                            // Захват этой попытки ранее был снят только после доказанной
+                            // неотправки. Новая цель/привязка не должна молча пропускать
+                            // команду навсегда: возвращаем тот же ввод на новую попытку,
+                            // сохраняя прежнюю неизменяемую печать в истории.
+                            apply_input_receipt_in_tx(
+                                &mut *conn,
+                                id,
+                                attempt,
+                                InputReceipt::DispatchBlocked {
+                                    reason: "assignment_changed".into(),
+                                    hold: None,
+                                },
+                                Uuid::now_v7(),
+                            )
+                            .await?;
+                            return Ok(None);
+                        }
                         Err(_) => return Ok(None),
                     },
                     crate::crunch::ClaimQuotaDecision::Allow { assignment: None } => {}
@@ -1520,7 +1538,7 @@ async fn withhold(
 
 /// Снимает захват команды, которая точно не попала в транспорт. Замок тот же,
 /// что у выдачи и правки: отмена не увидит команду захваченной.
-async fn release_claim(pool: &PgPool, row: &CommandRow) {
+pub async fn release_claim(pool: &PgPool, row: &CommandRow) {
     let id = row.id;
     let attempt = row.dispatch_attempt;
     let conversation_id = row.conversation_id;

@@ -374,6 +374,19 @@ pub(crate) async fn decide_claim_in_tx(
         context.pending,
     );
     let holds = &context.queue.hold_reasons.0;
+    // Ожидающая смена выбранной модели больше не подтверждена каталогом: это не
+    // старый неизвестный id, а негодная заявка. Возвращаем ввод на перепроверку,
+    // чтобы следующая попытка проверила фактический фолбэк, а не шла мимо квоты.
+    if matches!(
+        delivery.evidence(),
+        crate::quota_identity::ModelEvidence::PendingUnlisted
+    ) && matches!(&delivery.identity, QuotaIdentity::LegacyUnknown { .. })
+    {
+        return Ok(ClaimQuotaDecision::Blocked {
+            reason: "model_unlisted",
+            hold: None,
+        });
+    }
     match &delivery.identity {
         QuotaIdentity::Conflict { .. } => Ok(ClaimQuotaDecision::Blocked {
             reason: "binding_conflict",

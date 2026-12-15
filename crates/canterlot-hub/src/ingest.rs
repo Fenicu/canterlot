@@ -932,9 +932,8 @@ impl Ingest {
                         && let Some(pair) = assignment.target.pair()
                     {
                         // Строку пары обработчик возьмёт под очередью в любом случае:
-                        // её нужно взять заранее. Эпизод заводится только для назначения,
-                        // всё ещё совпадающего с текущей привязкой и целью; устаревший
-                        // факт не должен оставлять активный эпизод.
+                        // её нужно взять заранее. Существующий эпизод только блокируется
+                        // заранее; перекат делает обработчик после проверки записи.
                         providers.insert((pair.subscription.clone(), pair.account.clone()));
                         let mut snapshot = None;
                         for _ in 0..4 {
@@ -984,47 +983,41 @@ impl Ingest {
                             && same_target
                             && let Some(window) = crate::limits::Window::from_proto(f.window).ok()
                         {
-                            assigned_limits.push((
-                                pair.clone(),
-                                window,
-                                crate::limits::timestamp(f.resets_at_ms).ok().flatten(),
-                            ));
+                            assigned_limits.push((pair.clone(), window));
                         }
                     }
                 }
                 for (provider, account) in &providers {
                     crate::limits::lock_provider(&mut *conn, provider, account).await?;
                 }
-                // Эпизоды берутся после строк пар и до очередей; повторный вызов
-                // в обработчике факта под очередью только переиспользует тот же id.
-                assigned_limits.sort_by(|a, b| {
-                    (&a.0, a.1.as_str()).cmp(&(&b.0, b.1.as_str()))
-                });
-                for (pair, window, fact_resets) in assigned_limits {
-                    let resets_at = crate::crunch::pair_reset_in_tx(
-                        &mut *conn,
-                        &pair,
-                        window,
-                        fact_resets,
-                        chrono::Utc::now(),
+                // Только блокировка существующих активных эпизодов после строк пар и
+                // до очередей: невалидная запись пачки не должна заранее перекатить
+                // эпизод или создать новый. Сам обработчик меняет эпизод после проверки.
+                let mut episode_locks: Vec<(String, String, &'static str)> = assigned_limits
+                    .into_iter()
+                    .map(|(pair, window)| {
+                        (
+                            pair.subscription,
+                            pair.account,
+                            window.as_str(),
+                        )
+                    })
+                    .collect();
+                episode_locks.sort();
+                episode_locks.dedup();
+                for (subscription, account, window) in episode_locks {
+                    sqlx::query(
+                        "select id from quota_episodes
+                          where owner_id=$1 and subscription=$2 and account=$3
+                            and kind='quota' and window_kind=$4 and state='active'
+                          order by id for update",
                     )
+                    .bind(owner_id)
+                    .bind(&subscription)
+                    .bind(&account)
+                    .bind(window)
+                    .fetch_all(&mut *conn)
                     .await?;
-                    if let Err(error) = crate::quota_store::ensure_active_episode_in_tx(
-                        &mut *conn,
-                        owner_id,
-                        &pair,
-                        crate::quota_store::EpisodeKind::Quota,
-                        window,
-                        resets_at,
-                        chrono::Utc::now(),
-                    )
-                    .await
-                    {
-                        return Err(match error {
-                            crate::quota_store::QuotaStoreError::Db(error) => error.into(),
-                            _ => IngestError::Database,
-                        });
-                    }
                 }
                 if pending.iter().any(|(record, _)| {
                     matches!(

@@ -932,13 +932,70 @@ pub async fn dispatch_assignment_for_command_in_tx(
     .bind(command_id)
     .fetch_all(&mut *conn)
     .await?;
-    match rows.as_slice() {
-        [] => Ok(CommandAssignment::Missing),
-        [row] => Ok(CommandAssignment::Unique(Box::new(assignment_from_row(
-            row,
-        )?))),
-        _ => Ok(CommandAssignment::Ambiguous),
+    if rows.is_empty() {
+        return Ok(CommandAssignment::Missing);
     }
+    if rows.len() > 1 {
+        return Ok(CommandAssignment::Ambiguous);
+    }
+    let assignment = assignment_from_row(&rows[0])?;
+    // Одна печать не доказывает попытку, если у команды были и попытки без
+    // печати (старый неизвестный путь). Смотрим на фактические признаки: текущая
+    // неподписанная попытка ещё не захвачена — факт мог прийти только от печати;
+    // отправленная или промежуточная неподписанная попытка делает выбор неоднозначным.
+    let command: Option<(
+        i32,
+        String,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        Option<String>,
+    )> = sqlx::query_as::<
+        _,
+        (
+            i32,
+            String,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            Option<String>,
+        ),
+    >(
+        "select dispatch_attempt, delivery_state, dispatch_claimed_at, stored_at, last_status
+           from commands where id=$1",
+    )
+    .bind(command_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((current_attempt, delivery_state, claimed_at, stored_at, last_status)) = command
+    else {
+        return Ok(CommandAssignment::Ambiguous);
+    };
+    if current_attempt < assignment.dispatch_attempt {
+        return Ok(CommandAssignment::Ambiguous);
+    }
+    if current_attempt == assignment.dispatch_attempt {
+        return Ok(if current_attempt == 1 {
+            CommandAssignment::Unique(Box::new(assignment))
+        } else {
+            CommandAssignment::Ambiguous
+        });
+    }
+    // Текущая попытка новее единственной печати. Если между ними были ещё
+    // неподписанные попытки, их исход уже не виден по строке команды.
+    if current_attempt != assignment.dispatch_attempt + 1 {
+        return Ok(CommandAssignment::Ambiguous);
+    }
+    let current_unsent = (claimed_at.is_none()
+        && stored_at.is_none()
+        && matches!(delivery_state.as_str(), "pending" | "held"))
+        || matches!(
+            last_status.as_deref(),
+            Some("withdrawn" | "cancel_won" | "rejected_before_transmission")
+        );
+    Ok(if current_unsent {
+        CommandAssignment::Unique(Box::new(assignment))
+    } else {
+        CommandAssignment::Ambiguous
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
