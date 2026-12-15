@@ -3081,7 +3081,8 @@ async fn shared_assignment_overlap_suppresses_exact_weekly_delta_without_changin
         live_claimed_command(&pool, owner, machine, "codex", "gpt-6.1").await;
     let (pi_conv, pi_exec, pi_cmd) =
         live_claimed_command(&pool, owner, machine, "pi", codex_model).await;
-    let base = DateTime::from_timestamp_millis(now().timestamp_millis()).unwrap();
+    let base =
+        DateTime::from_timestamp_millis((now() - Duration::hours(3)).timestamp_millis()).unwrap();
     let reset = base + Duration::days(3);
     set_weekly_reading(&pool, "codex", "work", 701, reset, base).await;
     start_run(&pool, native_cmd, native_exec, native_conv, machine, base).await?;
@@ -3204,7 +3205,8 @@ async fn shared_assignment_overlap_suppresses_exact_weekly_delta_without_changin
         .await?
         .expect("unstamped legacy attempt claims");
     assert!(second.newly_claimed);
-    let base_u = DateTime::from_timestamp_millis(now().timestamp_millis()).unwrap();
+    let base_u =
+        DateTime::from_timestamp_millis((now() - Duration::hours(2)).timestamp_millis()).unwrap();
     let reset_u = base_u + Duration::days(3);
     set_weekly_reading(&pool, "codex", "work", 701, reset_u, base_u).await;
     start_run(
@@ -3305,7 +3307,8 @@ async fn shared_assignment_overlap_suppresses_exact_weekly_delta_without_changin
     assert_eq!(api_target, "outside");
     let (other_conv, other_exec, other_cmd) =
         live_claimed_command(&pool, owner_i, machine_other, "codex", "gpt-6.1").await;
-    let base_i = DateTime::from_timestamp_millis(now().timestamp_millis()).unwrap();
+    let base_i =
+        DateTime::from_timestamp_millis((now() - Duration::hours(1)).timestamp_millis()).unwrap();
     let reset_i = base_i + Duration::days(3);
     set_weekly_reading(&pool, "codex", "work", 701, reset_i, base_i).await;
     set_weekly_reading(&pool, "codex", "other", 500, reset_i, base_i).await;
