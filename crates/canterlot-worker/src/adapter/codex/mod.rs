@@ -1771,6 +1771,7 @@ impl CodexAdapter {
                 let reused = self.outbox.announced_or_known(&turn_id);
                 self.outbox.on_turn_started(&turn_id);
                 if let Some(active) = active_conflict {
+                    self.outbox.seal_announced(&turn_id);
                     self.clear_multiple_choice_turn();
                     self.proof_echo = None;
                     if self.pending_turn.is_some() {
@@ -1786,6 +1787,7 @@ impl CodexAdapter {
                 {
                     if reused {
                         self.diagnostic("turn_merged", true);
+                        self.outbox.seal_announced(&turn_id);
                         self.contradicted_pending_command = Some(command_id);
                     } else {
                         self.outbox.adopt(&turn_id, command_id);
@@ -1795,6 +1797,7 @@ impl CodexAdapter {
                     // Ход сжатия последней команде не приписывается: он должен кончиться
                     // как неотслеживаемый, только там закрывается команда сжатия.
                     // Приписанный ход держал бы её и ввод владельца до срока сжатия.
+                    self.outbox.seal_announced(&turn_id);
                 } else if self.outbox.active().is_none() && self.pending_turn.is_none() && !reused {
                     // Ход начат самим app-server: цель продолжает работать без нашего
                     // turn/start. Приписываем его последней команде владельца и открываем
@@ -1807,8 +1810,11 @@ impl CodexAdapter {
                         self.outbox.attach(&turn_id, command_id);
                         self.begin_turn(&turn_id, command_id);
                     } else {
+                        self.outbox.seal_announced(&turn_id);
                         self.diagnostic("autonomous_run_unattributed", false);
                     }
+                } else if reused && self.outbox.active().is_none() {
+                    self.outbox.seal_announced(&turn_id);
                 }
             }
             Translated::Event(event) => self.on_block_event(event),

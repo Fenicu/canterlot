@@ -518,10 +518,7 @@ impl Outbox {
     // Ответ turn/start: знакомый turn.id значит слияние — очередь останавливается.
     // `Some` — диагностика `turn_merged`, `None` — ход принят и активен.
     pub fn on_turn_response(&mut self, command_id: Uuid, turn_id: &str) -> Option<AdapterEvent> {
-        // Новый ответ не может переиспользовать id, уже объявленный этим
-        // процессом (включая ручное сжатие): принятый adopted-ответ идёт через
-        // take_adopted_checked и сюда не попадает.
-        if self.known_turns.contains(turn_id) || self.announced_turns.contains(turn_id) {
+        if !self.known_turns.insert(turn_id.to_owned()) {
             return Some(AdapterEvent::Diagnostic {
                 kind: "turn_merged",
                 event_type: "turn_merged".into(),
@@ -529,7 +526,6 @@ impl Outbox {
                 field_names: Vec::new(),
             });
         }
-        self.known_turns.insert(turn_id.to_owned());
         self.turns.insert(command_id, turn_id.to_owned());
         self.prove(command_id, turn_id);
         self.active = Some(ActiveTurn {
@@ -571,6 +567,8 @@ impl Outbox {
             return AdoptedTurn::None;
         };
         if adopted != turn_id {
+            // Отвергнутый adopted id уже нельзя принимать в позднем ответе.
+            self.known_turns.insert(adopted);
             return AdoptedTurn::Mismatch;
         }
         if !self.known_turns.insert(turn_id.to_owned()) {
@@ -593,6 +591,15 @@ impl Outbox {
     pub fn clear_adopted(&mut self, turn_id: &str) {
         if self.adopted.as_deref() == Some(turn_id) {
             self.adopted = None;
+            self.known_turns.insert(turn_id.to_owned());
+        }
+    }
+
+    // turn/started без ожидаемого ответа turn/start (например ручное сжатие)
+    // закрывает id как известный, чтобы поздний ответ не принял его за новый ход.
+    pub fn seal_announced(&mut self, turn_id: &str) {
+        if self.announced_turns.remove(turn_id) {
+            self.known_turns.insert(turn_id.to_owned());
         }
     }
 
@@ -691,15 +698,16 @@ mod tests {
         assert_eq!(outbox.take_adopted_checked("turn-a"), AdoptedTurn::Mismatch);
         assert!(outbox.announced_or_known("turn-a"));
         assert!(outbox.on_turn_response(Uuid::now_v7(), "turn-a").is_some());
-        // Объявленный, но не усыновлённый id (например ручное сжатие) тоже
-        // нельзя переиспользовать в ответе turn/start.
+        // Закрытый объявленный id (например ручное сжатие) тоже нельзя
+        // переиспользовать в ответе turn/start.
         let mut outbox = Outbox::new();
         outbox.on_turn_started("turn-announced");
+        outbox.seal_announced("turn-announced");
         assert!(
             outbox
                 .on_turn_response(Uuid::now_v7(), "turn-announced")
                 .is_some()
         );
-        assert!(!outbox.known_turns.contains("turn-announced"));
+        assert!(outbox.known_turns.contains("turn-announced"));
     }
 }

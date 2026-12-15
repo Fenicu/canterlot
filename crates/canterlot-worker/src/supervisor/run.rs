@@ -9161,7 +9161,7 @@ mod tests {
     #[tokio::test]
     async fn dynamic_success_keeps_open_native_permission_phase_in_journal() {
         let (_dir, mut supervisor, _state) = test_supervisor();
-        let first = queue_owner(&mut supervisor);
+        let _first = queue_owner(&mut supervisor);
         supervisor.try_transmit().await.unwrap();
         supervisor
             .on_adapter_event(AdapterEvent::RequestOpened {
@@ -9271,7 +9271,6 @@ mod tests {
             .unwrap();
         assert_eq!(supervisor.last_phase.as_ref().unwrap().phase, "generating");
         assert!(!supervisor.sj.has_open_requests());
-        let _ = first;
     }
 
     #[tokio::test]
