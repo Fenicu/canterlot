@@ -486,8 +486,8 @@ async fn retained_join_refuses_floor_and_plain_keeps_compatibility() {
     let stub = enroll_stub(&ca, &ca, &["127.0.0.1"], "").await;
     let runner = connected_runner();
     let src = release_server(&[VERSION]).await;
-    let args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
-    let err = join(&args, &layout, &runner, &src, &host())
+    let floor_args = args(stub.addr.to_string(), pin_of(&ca.cert_der));
+    let err = join(&floor_args, &layout, &runner, &src, &host())
         .await
         .unwrap_err();
     assert!(
