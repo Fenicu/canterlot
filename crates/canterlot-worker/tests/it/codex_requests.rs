@@ -1770,6 +1770,47 @@ fn retired_dynamic_saturation_refuses_new_dynamic_fixed_without_blocking_native(
 }
 
 #[test]
+fn open_dynamic_refusal_skips_answered_and_ambiguous_requests() {
+    let mut requests = Requests::new();
+    let answered_card = format!("dyn-{}", Uuid::now_v7());
+    let (answered_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(0), &answered_card);
+    requests
+        .answer(&answered_id, &multiple_labels(&["alpha"]))
+        .unwrap();
+    let ambiguous_card = format!("dyn-{}", Uuid::now_v7());
+    let (ambiguous_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(1), &ambiguous_card);
+    assert_eq!(
+        send(
+            &mut requests,
+            RpcId::Int(1),
+            "item/commandExecution/requestApproval",
+            &cmd_params("exec-other", "second"),
+        ),
+        "other"
+    );
+    assert!(requests.is_ambiguous(&ambiguous_id));
+    let open_card = format!("dyn-{}", Uuid::now_v7());
+    let (open_id, ..) = open_dynamic_call(&mut requests, RpcId::Int(2), &open_card);
+    let lines = requests.refuse_open_dynamic_requests();
+    assert_eq!(
+        lines.len(),
+        1,
+        "only unambiguous open dynamic is refused: {lines:?}"
+    );
+    assert_eq!(lines[0]["id"], json!(2));
+    assert_eq!(lines[0]["result"]["success"], false);
+    assert!(!requests.is_pending(&open_id));
+    assert!(
+        requests.is_pending(&answered_id),
+        "answered dynamic id is not removed or rewritten"
+    );
+    assert!(
+        requests.is_pending(&ambiguous_id),
+        "collided dynamic id is not removed or rewritten"
+    );
+}
+
+#[test]
 fn end_dynamic_turn_retires_open_dynamic_rpcs_without_touching_native_pending() {
     let mut requests = Requests::new();
     let native = open_cmd(&mut requests, RpcId::Int(1), "exec-native", "ls");

@@ -3301,6 +3301,65 @@ async fn codex_multiple_choice_announced_only_turn_reuse_is_rejected() {
 }
 
 #[tokio::test]
+async fn fresh_contradictory_main_start_refuses_open_dynamic_rpc() {
+    let args = mc_args();
+    let mut lines = mc_handshake("thread-mc");
+    lines.extend(turn_exchange(10, "thread-mc", "turn-1"));
+    lines.push(mc_started("thread-mc", "turn-1", "call_1", &args));
+    lines.push(w_out(mc_request_with_id(
+        100050,
+        "thread-mc",
+        "turn-1",
+        "call_1",
+        &args,
+    )));
+    lines.push(turn_started("thread-mc", "turn-C"));
+    lines.push(w_await(json!({
+        "id": 100050,
+        "result": {"success": false, "errorMessage": "Multiple-choice question was closed."},
+    })));
+    lines.push(turn_end("thread-mc", "turn-C", "completed"));
+    let mut fake = with_mc_rollout(Fake::with_home(lines), "thread-mc");
+    mc_version(&fake.dir);
+    fake.adapter.set_multiple_choice_scope(Uuid::now_v7(), true);
+    fake.start().await;
+    let (id, outcome) = transmit_direct(&mut fake, "ask", true).await;
+    assert!(matches!(outcome, TransmitOutcome::Accepted(_)));
+    let _request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened {
+                request_id, kind, ..
+            } if kind == "question" => break request_id,
+            AdapterEvent::RunFinished { .. } => panic!("question never opened"),
+            _ => {}
+        }
+    };
+    let mut events = Vec::new();
+    loop {
+        let event = fake.event().await;
+        let done = matches!(
+            event,
+            AdapterEvent::RunFinished { input_command_id, .. } if input_command_id == id
+        );
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::RunFinished { end, .. }
+            if *end == canterlot_worker::adapter::RunEnd::Failed
+    )));
+    let log = fake.stdin_log();
+    let replies = replies_with_id(&log, &json!(100050));
+    assert_eq!(replies.len(), 1, "one safe refusal: {replies:?}");
+    assert_eq!(replies[0]["result"]["success"], false);
+    assert!(replies[0]["result"].get("structuredContent").is_none());
+    fake.close().await;
+}
+
+#[tokio::test]
 async fn codex_multiple_choice_requires_verified_version_and_root_scope() {
     for (version, scope) in [("codex-cli 0.177.3", true), ("codex-cli 0.177.4", false)] {
         let lines = mc_handshake("thread-mc");
@@ -4562,6 +4621,86 @@ async fn late_turn_start_refusal_frees_the_queue() {
 }
 
 #[tokio::test]
+async fn stale_and_malformed_main_turn_started_do_not_abort_live_turn() {
+    let mut lines = handshake("thread-mini");
+    lines.extend(turn_exchange(10, "thread-mini", "turn-A"));
+    lines.push(turn_end("thread-mini", "turn-A", "completed"));
+    lines.push(w_in(11, "turn/start", json!({})));
+    lines.push(w_out(
+        json!({"id": 11, "result": {"turn": {"id": "turn-B", "status": "inProgress"}}}),
+    ));
+    lines.extend(user_message("thread-mini", "turn-B"));
+    lines.push(w_out(json!({
+        "id": 1,
+        "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread-mini", "turnId": "turn-B", "itemId": "exec-live",
+            "command": "ls", "cwd": "/tmp"},
+    })));
+    lines.push(turn_started("thread-mini", "turn-A"));
+    lines.push(note(
+        "turn/started",
+        json!({"threadId": "thread-mini", "turn": {"status": "inProgress", "items": []}}),
+    ));
+    lines.push(w_await(json!({"id": 1, "result": {"decision": "accept"}})));
+    lines.push(note(
+        "serverRequest/resolved",
+        json!({"threadId": "thread-mini", "requestId": 1}),
+    ));
+    lines.push(turn_end("thread-mini", "turn-B", "completed"));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    let first = fake.start_turn("first").await;
+    let first_events = fake.finish(first).await;
+    assert!(first_events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == first
+    )));
+    let second = fake.start_turn("second").await;
+    let mut events = Vec::new();
+    let request_id = loop {
+        match fake.event().await {
+            AdapterEvent::RequestOpened { request_id, .. } => break request_id,
+            event @ AdapterEvent::RunFinished { .. } => {
+                panic!("live turn ended before its request opened: {event:?}")
+            }
+            event => events.push(event),
+        }
+    };
+    assert_eq!(request_id, "exec-live/1");
+    match tokio::time::timeout(WAIT, fake.adapter.deliver_decision(&request_id, &allow()))
+        .await
+        .unwrap()
+    {
+        canterlot_worker::adapter::DecisionOutcome::Applied(proof) => {
+            assert_eq!(proof.proof_kind, "codex_server_request_resolved");
+        }
+        other => panic!("live B decision must still prove: {other:?}"),
+    }
+    events.extend(fake.finish(second).await);
+    let finishes = events
+        .iter()
+        .filter(|event| {
+            matches!(event, AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == second)
+        })
+        .count();
+    assert_eq!(
+        finishes, 1,
+        "original B must terminate exactly once: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::Phase {
+                phase: Phase::Generating,
+                ..
+            }
+        )),
+        "stale/malformed main start must not clobber the live wait phase: {events:?}"
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
 async fn server_turn_end_returns_the_phase_to_awaiting_input() {
     // Ход без ввода canterlot (продолжение после субагента): приписывается последней
     // команде, становится приписанным запуском и тоже заканчивается фазой ожидания.
@@ -5244,6 +5383,50 @@ async fn rejected_turn_keeps_the_previous_settings() {
         starts[1]["effort"], "low",
         "rejected effort not kept: {}",
         starts[1]
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn merged_turn_response_does_not_commit_requested_settings() {
+    let mut lines = handshake("thread-mini");
+    lines.extend(turn_exchange(10, "thread-mini", "turn-A"));
+    lines.push(turn_end("thread-mini", "turn-A", "completed"));
+    lines.push(w_in(11, "turn/start", json!({})));
+    lines.push(w_out(
+        json!({"id": 11, "result": {"turn": {"id": "turn-A", "status": "inProgress"}}}),
+    ));
+    lines.extend(turn_exchange(12, "thread-mini", "turn-C"));
+    lines.push(turn_end("thread-mini", "turn-C", "completed"));
+    let mut fake = Fake::new(lines);
+    fake.start().await;
+    let first = fake.start_turn("first").await;
+    fake.finish(first).await;
+    let mut t = fake.tx("merged");
+    t.settings = Some(adapter::SettingsChange {
+        effort: Some("high".into()),
+        permission_mode: Some("bypass".into()),
+        ..Default::default()
+    });
+    let out = tokio::time::timeout(WAIT, fake.adapter.transmit(&t, &fake.group))
+        .await
+        .unwrap();
+    assert!(matches!(out, TransmitOutcome::Undetermined), "{out:?}");
+    let next = fake.start_turn("plain").await;
+    fake.finish(next).await;
+    let starts: Vec<Value> = fake
+        .stdin_log()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|message| message["method"] == "turn/start")
+        .map(|message| message["params"].clone())
+        .collect();
+    assert_eq!(starts.len(), 3, "{starts:?}");
+    assert_eq!(
+        starts[2].get("effort"),
+        Some(&json!("low")),
+        "contradictory response must not commit requested effort: {}",
+        starts[2]
     );
     fake.close().await;
 }

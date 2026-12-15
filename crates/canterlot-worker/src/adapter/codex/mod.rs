@@ -1065,6 +1065,9 @@ impl CodexAdapter {
                     if self.handle_multiple_choice_notification(&method, &params) {
                         return;
                     }
+                    if self.ignore_stale_or_malformed_turn_started(&method, &params) {
+                        return;
+                    }
                     let translated = self.feed_notification(&method, &params);
                     let markable = (method == "item/started")
                         .then(|| params.get("item"))
@@ -1098,6 +1101,41 @@ impl CodexAdapter {
                 Incoming::Invalid => self.diagnostic("unparsed_line", false),
             },
         }
+    }
+
+    // Поздний main turn/started уже завершённого/известного хода или кадр без id
+    // не должен даже публиковать новую фазу поверх живого хода и его ожидания.
+    fn ignore_stale_or_malformed_turn_started(&mut self, method: &str, params: &Value) -> bool {
+        if method != "turn/started" {
+            return false;
+        }
+        let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
+            return false;
+        };
+        if self
+            .effective
+            .as_ref()
+            .is_none_or(|effective| effective.thread_id != thread_id)
+        {
+            return false;
+        }
+        let turn_id = params
+            .get("turn")
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if turn_id.is_empty() {
+            return true;
+        }
+        let stale = match self.outbox.active() {
+            Some(active) if active.turn_id != turn_id => self.outbox.announced_or_known(turn_id),
+            Some(_) => false,
+            None => self.pending_turn.is_none() && self.outbox.announced_or_known(turn_id),
+        };
+        if stale {
+            self.outbox.seal_announced(turn_id);
+        }
+        stale
     }
 
     // Уведомления без ожидания: перевод и очередь событий.
@@ -1757,30 +1795,42 @@ impl CodexAdapter {
                 }
             }
             Translated::TurnStarted { turn_id } => {
-                // Ход, начатый при открытой команде сжатия, — ход самого сжатия.
-                let compaction = self.compact_pending.is_some() && !self.turn_running();
+                // Malformed main notification without an id must not touch a live turn.
+                if turn_id.is_empty() {
+                    return;
+                }
                 let active_conflict = self
                     .outbox
                     .active()
                     .filter(|active| active.turn_id != turn_id)
                     .cloned();
-                self.multiple_choice_direct_input = None;
-                if compaction {
-                    self.compact_turn = true;
-                }
-                let reused = self.outbox.announced_or_known(&turn_id);
-                self.outbox.on_turn_started(&turn_id);
                 if let Some(active) = active_conflict {
+                    if self.outbox.announced_or_known(&turn_id) {
+                        // Поздний повтор уже известного/завершённого хода не
+                        // опровергает живой B и не трогает его ожидание.
+                        self.outbox.seal_announced(&turn_id);
+                        return;
+                    }
+                    self.multiple_choice_direct_input = None;
+                    self.outbox.on_turn_started(&turn_id);
                     self.outbox.seal_announced(&turn_id);
-                    self.clear_multiple_choice_turn();
-                    self.proof_echo = None;
                     if self.pending_turn.is_some() {
+                        self.abandon_multiple_choice_turn_state();
+                        self.proof_echo = None;
                         self.contradicted_turn = Some(active.turn_id);
                     } else {
                         self.abort_contradicted_turn();
                     }
                     return;
                 }
+                // Ход, начатый при открытой команде сжатия, — ход самого сжатия.
+                let compaction = self.compact_pending.is_some() && !self.turn_running();
+                self.multiple_choice_direct_input = None;
+                if compaction {
+                    self.compact_turn = true;
+                }
+                let reused = self.outbox.announced_or_known(&turn_id);
+                self.outbox.on_turn_started(&turn_id);
                 // Ответ turn/start ещё не разобран, а элементы хода уже идут.
                 if self.outbox.active().is_none()
                     && let Some(command_id) = self.pending_turn.as_ref().map(|t| t.command_id)
@@ -2815,6 +2865,12 @@ impl CodexAdapter {
         self.finish_without_turn(command_id, RunEnd::Failed);
     }
 
+    fn abandon_multiple_choice_turn_state(&mut self) {
+        let refused = self.requests.refuse_open_dynamic_requests();
+        self.pending_writes.extend(refused);
+        self.clear_multiple_choice_turn();
+    }
+
     // Новый главный turn/started с другим id опровергает активный ход. Не ждём
     // конца чужого/противоречивого хода, чтобы не держать ввод вечно: явный
     // RunFinished Failed освобождает слот, не выдавая подтверждения доставки.
@@ -2823,7 +2879,7 @@ impl CodexAdapter {
         self.contradicted_turn = None;
         self.proof_for = None;
         self.proof_echo = None;
-        self.clear_multiple_choice_turn();
+        self.abandon_multiple_choice_turn_state();
         let Some(active) = active else {
             return;
         };
@@ -3546,8 +3602,12 @@ impl CodexAdapter {
                 // Ход ввода прошёл: сервер принял ввод с его настройками, и следующий
                 // turn/start должен нести их, а не прежние.
                 if let Some(pending) = self.pending_turn.take() {
-                    self.apply_settings_override(pending.settings.as_ref());
-                    self.settle_pending_instructions(pending.command_id);
+                    let contradicted_pending = self.contradicted_pending_command.take().is_some();
+                    let contradicted_active = self.contradicted_turn.take().is_some();
+                    if !contradicted_pending && !contradicted_active {
+                        self.apply_settings_override(pending.settings.as_ref());
+                        self.settle_pending_instructions(pending.command_id);
+                    }
                 }
             }
             return;
@@ -3556,23 +3616,18 @@ impl CodexAdapter {
             return;
         };
         if self.contradicted_pending_command.take().is_some() {
-            self.apply_settings_override(pending.settings.as_ref());
-            self.settle_pending_instructions(pending.command_id);
+            self.contradicted_turn = None;
             self.fail_contradicted_pending(pending.command_id);
             return;
         }
         if self.contradicted_turn.take().is_some() {
-            self.apply_settings_override(pending.settings.as_ref());
-            self.settle_pending_instructions(pending.command_id);
+            self.contradicted_pending_command = None;
             self.abort_contradicted_turn();
             return;
         }
         let accepted = result.as_ref().ok().map(input::started_turn_id);
         match accepted {
             Some(Some(turn_id)) => {
-                self.apply_settings_override(pending.settings.as_ref());
-                // Поздний ответ turn/start тоже доказывает, что ход с вводом пошёл.
-                self.settle_pending_instructions(pending.command_id);
                 match self.outbox.take_adopted_checked(&turn_id) {
                     AdoptedTurn::Mismatch => {
                         tracing::warn!(
@@ -3584,6 +3639,10 @@ impl CodexAdapter {
                         return;
                     }
                     AdoptedTurn::Match => {
+                        // Поздний ответ turn/start подтвердил уже принятый ход:
+                        // только теперь настройки и Seen становятся действующими.
+                        self.apply_settings_override(pending.settings.as_ref());
+                        self.settle_pending_instructions(pending.command_id);
                         if pending.direct_owner_input
                             && self.outbox.active().is_some_and(|active| {
                                 active.turn_id == turn_id && active.command_id == pending.command_id
@@ -3600,6 +3659,8 @@ impl CodexAdapter {
                         self.reject_turn_response(pending.command_id, diagnostic);
                     }
                     None => {
+                        self.apply_settings_override(pending.settings.as_ref());
+                        self.settle_pending_instructions(pending.command_id);
                         self.begin_turn(&turn_id, pending.command_id);
                         if pending.direct_owner_input
                             && self.outbox.active().is_some_and(|active| {
@@ -3848,10 +3909,6 @@ impl CodexAdapter {
             self.abort_contradicted_turn();
             return TransmitOutcome::Undetermined;
         }
-        // Отказ сервера оставляет прежние модель, усилие и режим.
-        if response.is_ok() {
-            self.apply_settings_override(input.settings.as_ref());
-        }
         let turn_id = match response {
             Ok(value) => match input::started_turn_id(&value) {
                 Some(id) => id,
@@ -3876,13 +3933,18 @@ impl CodexAdapter {
                 self.abort_contradicted_turn();
                 return TransmitOutcome::Undetermined;
             }
-            AdoptedTurn::Match => {}
+            AdoptedTurn::Match => {
+                self.apply_settings_override(input.settings.as_ref());
+            }
             AdoptedTurn::None => {
                 if let Some(diagnostic) = self.outbox.on_turn_response(input.command_id, &turn_id) {
                     self.proof_for = None;
                     self.reject_turn_response(input.command_id, diagnostic);
                     return TransmitOutcome::Undetermined;
                 }
+                // Настройки хода фиксируются только после положительного
+                // correlation ответа, не до разбора/проверки turn.id.
+                self.apply_settings_override(input.settings.as_ref());
                 self.begin_turn(&turn_id, input.command_id);
             }
         }
@@ -5050,5 +5112,211 @@ mod inline_next_resume_tests {
 
         assert!(adapter.pending_instructions.is_none());
         assert_eq!(adapter.inline_installed, 0);
+    }
+}
+
+#[cfg(test)]
+mod turn_correlation_settings_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    struct Fixture {
+        adapter: CodexAdapter,
+        home: TempDir,
+        command: Uuid,
+        seen: Seen,
+        rpc_id: i64,
+    }
+
+    fn fixture() -> Fixture {
+        let home = TempDir::new().unwrap();
+        let mut adapter = CodexAdapter::new(
+            CodexConfig::default(),
+            PathBuf::from("/srv/exec"),
+            Duration::from_secs(5),
+        );
+        adapter.effective = Some(thread::Effective {
+            rollout_path: None,
+            forked_from: None,
+            thread_id: "thread-1".into(),
+            model: "old-model".into(),
+            approval_policy: json!("on-request"),
+            sandbox: json!({"type": "readOnly", "networkAccess": false}),
+            instruction_sources: 0,
+            cli_version: "0.177.4".into(),
+            cwd: Some("/srv/repo".into()),
+        });
+        adapter.mode = PermissionMode::ReadOnly;
+        adapter.effort = Some("low".into());
+        adapter.owner = thread::owner_defaults_from(&json!({}));
+        adapter.seen = Some(SeenStore::beside_home(&home.path().join("codex-home")).unwrap());
+        adapter.translator = Some(Translator::new("thread-1", "old-model"));
+        let command = Uuid::now_v7();
+        let seen = Seen {
+            mode: InstructionMode::Preset,
+            preset_id: None,
+            revision: 9,
+            dil_seen: true,
+            inline_revision: 0,
+        };
+        let mut pending = PendingInstructions::new("synthetic").with_seen(seen);
+        pending.carry(command);
+        adapter.pending_instructions = Some(pending);
+        let (rpc_id, _) = adapter.rpc.request("turn/start", json!({}));
+        adapter.pending_turn = Some(PendingTurn {
+            rpc_id,
+            command_id: command,
+            settings: Some(SettingsChange {
+                model: Some("new-model".into()),
+                effort: Some("high".into()),
+                permission_mode: Some("bypass".into()),
+                instructions: None,
+            }),
+            direct_owner_input: false,
+        });
+        Fixture {
+            adapter,
+            home,
+            command,
+            seen,
+            rpc_id,
+        }
+    }
+
+    fn assert_untouched(fixture: &Fixture) {
+        let adapter = &fixture.adapter;
+        assert_eq!(adapter.mode, PermissionMode::ReadOnly);
+        assert_eq!(adapter.effort.as_deref(), Some("low"));
+        let effective = adapter.effective.as_ref().unwrap();
+        assert_eq!(effective.model, "old-model");
+        assert_eq!(effective.approval_policy, json!("on-request"));
+        assert_eq!(
+            effective.sandbox,
+            json!({"type": "readOnly", "networkAccess": false})
+        );
+        assert_eq!(
+            adapter.pending_instructions.as_ref().unwrap().seen(),
+            Some(fixture.seen)
+        );
+        let store = SeenStore::beside_home(&fixture.home.path().join("codex-home")).unwrap();
+        assert_eq!(store.read("thread-1"), None);
+    }
+
+    fn assert_applied(fixture: &Fixture) {
+        let adapter = &fixture.adapter;
+        assert_eq!(adapter.mode, PermissionMode::Bypass);
+        assert_eq!(adapter.effort.as_deref(), Some("high"));
+        let effective = adapter.effective.as_ref().unwrap();
+        assert_eq!(effective.model, "new-model");
+        assert_eq!(effective.approval_policy, json!("never"));
+        assert_eq!(effective.sandbox, json!({"type": "dangerFullAccess"}));
+        assert!(adapter.pending_instructions.is_none());
+        let store = SeenStore::beside_home(&fixture.home.path().join("codex-home")).unwrap();
+        assert_eq!(store.read("thread-1"), Some(fixture.seen));
+    }
+
+    fn insert_late_result(fixture: &mut Fixture, result: RpcResult) {
+        fixture.adapter.responses.insert(fixture.rpc_id, result);
+    }
+
+    #[test]
+    fn late_error_after_either_contradiction_flag_does_not_commit_settings_or_seen() {
+        for active_flag in [false, true] {
+            let mut fixture = fixture();
+            if active_flag {
+                fixture.adapter.outbox.adopt("turn-old", fixture.command);
+                fixture
+                    .adapter
+                    .translator
+                    .as_mut()
+                    .unwrap()
+                    .begin_turn("turn-old", fixture.command);
+                fixture.adapter.contradicted_turn = Some("turn-old".into());
+            } else {
+                fixture.adapter.contradicted_pending_command = Some(fixture.command);
+            }
+            insert_late_result(
+                &mut fixture,
+                Err(RpcError {
+                    code: -32600,
+                    message: "rejected".into(),
+                    data: None,
+                }),
+            );
+            fixture.adapter.settle_late_turn();
+            assert_untouched(&fixture);
+            assert!(fixture.adapter.pending_turn.is_none());
+        }
+    }
+
+    #[test]
+    fn late_mismatch_and_merged_response_do_not_commit_settings_or_seen() {
+        let mut mismatch = fixture();
+        mismatch.adapter.outbox.adopt("turn-A", mismatch.command);
+        mismatch
+            .adapter
+            .translator
+            .as_mut()
+            .unwrap()
+            .begin_turn("turn-A", mismatch.command);
+        insert_late_result(
+            &mut mismatch,
+            Ok(json!({"turn": {"id": "turn-B", "status": "inProgress"}})),
+        );
+        mismatch.adapter.settle_late_turn();
+        assert_untouched(&mismatch);
+        assert!(mismatch.adapter.pending_turn.is_none());
+
+        let mut merged = fixture();
+        merged.adapter.outbox.on_turn_started("turn-known");
+        merged.adapter.outbox.seal_announced("turn-known");
+        insert_late_result(
+            &mut merged,
+            Ok(json!({"turn": {"id": "turn-known", "status": "inProgress"}})),
+        );
+        merged.adapter.settle_late_turn();
+        assert_untouched(&merged);
+        assert!(merged.adapter.pending_turn.is_none());
+    }
+
+    #[test]
+    fn positive_late_acceptance_paths_still_apply_settings_and_seen() {
+        let mut fresh = fixture();
+        insert_late_result(
+            &mut fresh,
+            Ok(json!({"turn": {"id": "turn-ok", "status": "inProgress"}})),
+        );
+        fresh.adapter.settle_late_turn();
+        assert_applied(&fresh);
+        assert_eq!(
+            fresh.adapter.outbox.active().map(|a| a.turn_id.as_str()),
+            Some("turn-ok")
+        );
+
+        let mut adopted = fixture();
+        adopted.adapter.outbox.adopt("turn-A", adopted.command);
+        adopted
+            .adapter
+            .translator
+            .as_mut()
+            .unwrap()
+            .begin_turn("turn-A", adopted.command);
+        insert_late_result(
+            &mut adopted,
+            Ok(json!({"turn": {"id": "turn-A", "status": "inProgress"}})),
+        );
+        adopted.adapter.settle_late_turn();
+        assert_applied(&adopted);
+        assert_eq!(
+            adopted.adapter.outbox.active().map(|a| a.turn_id.as_str()),
+            Some("turn-A")
+        );
+
+        let mut completed = fixture();
+        completed.adapter.outbox.adopt("turn-A", completed.command);
+        assert!(completed.adapter.outbox.on_turn_completed("turn-A"));
+        completed.adapter.settle_late_turn();
+        assert_applied(&completed);
+        assert!(completed.adapter.pending_turn.is_none());
     }
 }

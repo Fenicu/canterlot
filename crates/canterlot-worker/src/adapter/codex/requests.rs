@@ -1101,6 +1101,25 @@ impl Requests {
         })
     }
 
+    /// Безопасно отказать только открытым однозначным динамическим RPC при
+    /// вынужденном закрытии хода: отвеченные и неоднозначные id не трогаем.
+    pub fn refuse_open_dynamic_requests(&mut self) -> Vec<Value> {
+        let open: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                pending.dynamic.is_some()
+                    && pending.generation == self.generation
+                    && !pending.answered
+                    && !pending.ambiguous
+            })
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        open.iter()
+            .filter_map(|request_id| self.refuse(request_id))
+            .collect()
+    }
+
     pub fn has_dynamic_pending(&self) -> bool {
         self.pending
             .values()
