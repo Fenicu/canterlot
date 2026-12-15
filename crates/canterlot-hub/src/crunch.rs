@@ -1414,16 +1414,18 @@ pub async fn initial_holds_in_tx(
     provider: &str,
     account: &str,
 ) -> Result<Vec<HoldReason>, sqlx::Error> {
-    let row: Option<(bool, Time, Time)> = sqlx::query_as("select weekly_reserve_active,weekly_reserve_resets_at,weekly_resets_at from provider_limits where provider=$1 and account=$2")
-        .bind(provider).bind(account).fetch_optional(conn).await?;
-    Ok(match row {
-        Some((true, reserve, weekly)) => vec![HoldReason::WeeklyReserve {
-            provider: provider.into(),
-            account: account.into(),
-            resets_at: reserve.or(weekly),
-        }],
-        _ => Vec::new(),
-    })
+    let Ok(pair) = QuotaPair::new(provider, account) else {
+        return Ok(Vec::new());
+    };
+    let (active, resets_at) = reserve_active_reset_in_tx(conn, &pair).await?;
+    if !active {
+        return Ok(Vec::new());
+    }
+    Ok(vec![HoldReason::WeeklyReserve {
+        provider: provider.into(),
+        account: account.into(),
+        resets_at,
+    }])
 }
 
 /// Смена метки харнесса в отчёте машины: удержания и обычные паузы лимита её разговоров по
@@ -2201,37 +2203,25 @@ async fn reconcile_queue_with_snapshot_in_tx(
         let weekly = subscription_registry::by_id(&pair.subscription)
             .is_some_and(|subscription| subscription.windows.contains(&Window::Weekly));
         if weekly {
-            let row: Option<(bool, Time, Time)> = sqlx::query_as(
-                "select weekly_reserve_active,weekly_reserve_resets_at,weekly_resets_at
-                   from provider_limits where provider=$1 and account=$2",
-            )
-            .bind(&pair.subscription)
-            .bind(&pair.account)
-            .fetch_optional(&mut *conn)
-            .await?;
-            let active = match row {
-                Some((true, reserve, weekly_reset)) => {
-                    if let Some(binding) = delivery.binding() {
-                        if reserve_override_active_in_tx(
-                            &mut *conn,
-                            owner_id,
-                            conversation_id,
-                            pair,
-                            binding,
-                            now,
-                        )
-                        .await?
-                        {
-                            None
-                        } else {
-                            Some(reserve.or(weekly_reset))
-                        }
-                    } else {
-                        Some(reserve.or(weekly_reset))
-                    }
+            let (reserve_active, resets_at) = reserve_active_reset_in_tx(&mut *conn, pair).await?;
+            let overridden = if reserve_active {
+                if let Some(binding) = delivery.binding() {
+                    reserve_override_active_in_tx(
+                        &mut *conn,
+                        owner_id,
+                        conversation_id,
+                        pair,
+                        binding,
+                        now,
+                    )
+                    .await?
+                } else {
+                    false
                 }
-                _ => None,
+            } else {
+                false
             };
+            let active = (reserve_active && !overridden).then_some(resets_at);
             if let Some(resets_at) = active {
                 let desired = HoldReason::WeeklyReserve {
                     provider: pair.subscription.clone(),
