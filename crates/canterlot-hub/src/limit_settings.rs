@@ -5,11 +5,15 @@
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{config::LimitsConfig, crunch};
+
+/// Ошибка-маркер: пересчёт резерва под очередью встретил занятую пару и
+/// должен повториться отдельной транзакцией, не удерживая очередь.
+pub(crate) const RESERVE_LOCK_BUSY: &str = "reserve pair lock busy";
 
 /// Остаток ниже этого порога окрашивает полосу в жёлтый.
 pub const WARN_REMAINING_DEFAULT: u16 = 20;
@@ -180,14 +184,37 @@ pub async fn save_in_tx(
 ) -> Result<(), sqlx::Error> {
     // Владелец раньше строк пар и очередей: смена порогов идёт общим порядком замков.
     crate::conversations::lock_owner(conn, owner_id).await?;
-    let before = effective(conn, owner_id, config).await?;
-    replace(conn, owner_id, settings).await?;
-    let after = effective(conn, owner_id, config).await?;
-    if before.reserve_remaining_pct != after.reserve_remaining_pct {
-        // Пересчёт сразу в той же транзакции: сохранение не ждёт следующего показания.
-        // Старые разрешения и голые сроки отзываются пофайлово в пересчёте, без
-        // подъёма общего поколения, чтобы не гасить чужие пробуждения.
-        crunch::reapply_reserve_in_tx(conn, owner_id, config, Utc::now(), correlation_id).await?;
+    // Точка сохранения: если пересчёт под очередью встретил занятую пару, новая
+    // настройка откатывается вместе с ним и решение повторится без потери одобрения.
+    let mut savepoint = conn.begin().await?; // db::begin: savepoint
+    let result = async {
+        let before = effective(&mut *savepoint, owner_id, config).await?;
+        replace(&mut *savepoint, owner_id, settings).await?;
+        let after = effective(&mut *savepoint, owner_id, config).await?;
+        if before.reserve_remaining_pct != after.reserve_remaining_pct {
+            // Пересчёт сразу в той же транзакции: сохранение не ждёт следующего показания.
+            // Старые разрешения и голые сроки отзываются пофайлово в пересчёте, без
+            // подъёма общего поколения, чтобы не гасить чужие пробуждения.
+            crunch::reapply_reserve_in_tx(
+                &mut *savepoint,
+                owner_id,
+                config,
+                Utc::now(),
+                correlation_id,
+            )
+            .await?;
+        }
+        Ok::<(), sqlx::Error>(())
     }
-    Ok(())
+    .await;
+    match result {
+        Ok(()) => {
+            savepoint.commit().await?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = savepoint.rollback().await;
+            Err(error)
+        }
+    }
 }

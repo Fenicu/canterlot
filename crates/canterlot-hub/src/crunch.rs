@@ -14,7 +14,7 @@ use canterlot_proto::{
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool, types::Json};
+use sqlx::{Connection, PgConnection, PgPool, types::Json};
 use uuid::Uuid;
 
 use crate::{
@@ -2855,10 +2855,44 @@ pub(crate) async fn prelock_owner_reserve_providers_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let providers = owner_reserve_pairs_in_tx(conn, owner_id).await?;
-    for (provider, account) in &providers {
-        limits::lock_provider_existing(conn, provider, account).await?;
+    // Набор пар может измениться, пока берём строки: новая строка пары появляется
+    // после первого наблюдения. Откатываем точку сохранения (она освобождает взятые
+    // строки) и заново берём весь отсортированный набор, чтобы не ждать строку не по порядку.
+    loop {
+        let mut savepoint = conn.begin().await?; // db::begin: savepoint
+        let providers = owner_reserve_pairs_in_tx(&mut *savepoint, owner_id).await?;
+        let mut locked = BTreeSet::new();
+        for (provider, account) in &providers {
+            if limits::lock_provider_existing(&mut *savepoint, provider, account).await? {
+                locked.insert((provider.clone(), account.clone()));
+            }
+        }
+        let after = owner_reserve_pairs_in_tx(&mut *savepoint, owner_id).await?;
+        let mut stable = after == providers;
+        if stable {
+            for (provider, account) in &after {
+                let exists: bool = sqlx::query_scalar(
+                    "select exists(select 1 from provider_limits where provider=$1 and account=$2)",
+                )
+                .bind(provider)
+                .bind(account)
+                .fetch_one(&mut *savepoint)
+                .await?;
+                if exists && !locked.contains(&(provider.clone(), account.clone())) {
+                    stable = false;
+                    break;
+                }
+            }
+        }
+        if stable {
+            savepoint.commit().await?;
+            break;
+        }
+        savepoint.rollback().await?;
     }
+    sqlx::query("select set_config('canterlot.reserve_prelocked','on',true)")
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -2871,10 +2905,102 @@ pub async fn reapply_reserve_in_tx(
 ) -> Result<(), sqlx::Error> {
     let settings = crate::limit_settings::effective(conn, owner_id, config).await?;
     let threshold = settings.reserve_threshold_permille();
-    let providers = owner_reserve_pairs_in_tx(conn, owner_id).await?;
-    for (provider, account) in &providers {
-        limits::lock_provider_existing(conn, provider, account).await?;
-    }
+    // Предварительный захват до очереди уже взял строки; под очередью новые пары
+    // не ждём: занятая пара возвращает маркер повтора до любых изменений. Вне
+    // очереди (HTTP) набор берётся целиком заново через точку сохранения.
+    let prelocked: bool = sqlx::query_scalar::<_, Option<String>>(
+        "select current_setting('canterlot.reserve_prelocked', true)",
+    )
+    .fetch_one(&mut *conn)
+    .await?
+    .as_deref()
+        == Some("on");
+    let providers = if prelocked {
+        let providers = owner_reserve_pairs_in_tx(&mut *conn, owner_id).await?;
+        let mut locked = BTreeSet::new();
+        for (provider, account) in &providers {
+            let found: Option<String> = sqlx::query_scalar(
+                "select provider from provider_limits
+                  where provider=$1 and account=$2 for update skip locked",
+            )
+            .bind(provider)
+            .bind(account)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if found.is_some() {
+                locked.insert((provider.clone(), account.clone()));
+            } else {
+                let exists: bool = sqlx::query_scalar(
+                    "select exists(select 1 from provider_limits where provider=$1 and account=$2)",
+                )
+                .bind(provider)
+                .bind(account)
+                .fetch_one(&mut *conn)
+                .await?;
+                if exists {
+                    return Err(sqlx::Error::Protocol(
+                        crate::limit_settings::RESERVE_LOCK_BUSY.to_owned(),
+                    ));
+                }
+            }
+        }
+        let after = owner_reserve_pairs_in_tx(&mut *conn, owner_id).await?;
+        let mut stable = after == providers;
+        if stable {
+            for (provider, account) in &after {
+                let exists: bool = sqlx::query_scalar(
+                    "select exists(select 1 from provider_limits where provider=$1 and account=$2)",
+                )
+                .bind(provider)
+                .bind(account)
+                .fetch_one(&mut *conn)
+                .await?;
+                if exists && !locked.contains(&(provider.clone(), account.clone())) {
+                    stable = false;
+                    break;
+                }
+            }
+        }
+        if !stable {
+            return Err(sqlx::Error::Protocol(
+                crate::limit_settings::RESERVE_LOCK_BUSY.to_owned(),
+            ));
+        }
+        providers
+    } else {
+        loop {
+            let mut savepoint = conn.begin().await?; // db::begin: savepoint
+            let providers = owner_reserve_pairs_in_tx(&mut *savepoint, owner_id).await?;
+            let mut locked = BTreeSet::new();
+            for (provider, account) in &providers {
+                if limits::lock_provider_existing(&mut *savepoint, provider, account).await? {
+                    locked.insert((provider.clone(), account.clone()));
+                }
+            }
+            let after = owner_reserve_pairs_in_tx(&mut *savepoint, owner_id).await?;
+            let mut stable = after == providers;
+            if stable {
+                for (provider, account) in &after {
+                    let exists: bool = sqlx::query_scalar(
+                        "select exists(select 1 from provider_limits where provider=$1 and account=$2)",
+                    )
+                    .bind(provider)
+                    .bind(account)
+                    .fetch_one(&mut *savepoint)
+                    .await?;
+                    if exists && !locked.contains(&(provider.clone(), account.clone())) {
+                        stable = false;
+                        break;
+                    }
+                }
+            }
+            if stable {
+                savepoint.commit().await?;
+                break providers;
+            }
+            savepoint.rollback().await?;
+        }
+    };
 
     for (provider, account) in providers {
         let row: Option<ReserveState> = sqlx::query_as(

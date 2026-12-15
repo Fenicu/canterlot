@@ -1562,21 +1562,29 @@ pub(crate) async fn run_job(
         Some(DecisionPayload::Permission {
             behavior: PermissionBehavior::Allow,
             ..
-        }) => {
-            apply(
-                conn,
-                job.owner_id,
-                parent,
-                request_id,
-                proposal,
-                correlation,
-                limits,
-                cloud_configured,
-                config,
-                registry,
-            )
-            .await?
-        }
+        }) => match apply(
+            conn,
+            job.owner_id,
+            parent,
+            request_id,
+            proposal,
+            correlation,
+            limits,
+            cloud_configured,
+            config,
+            registry,
+        )
+        .await
+        {
+            Ok(resolution) => resolution,
+            Err(SubmitError::Db(sqlx::Error::Protocol(message)))
+                if message == crate::limit_settings::RESERVE_LOCK_BUSY =>
+            {
+                // Настройка откатилась внутри savepoint, запрос остался decision_saved.
+                return Ok(JobOutcome::Retry { at: now, poll: false });
+            }
+            Err(error) => return Err(error),
+        },
         _ => Resolution {
             state: RequestState::DecisionNotApplied,
             reason: "invalid_payload",
