@@ -45,9 +45,9 @@
     font-size: var(--fs-sm);
     text-align: left;
   }
-  .chevron { flex: none; color: var(--muted); transition: transform var(--duration-expand) var(--ease-expand); }
+  .chevron { flex: none; color: var(--muted); transition: transform var(--duration-expand) var(--ease-expand), color var(--duration-fast) var(--ease); }
   .chevron :global(svg) { width: var(--icon-small); height: var(--icon-small); }
-  .chevron[data-open] { transform: rotate(90deg); }
+  .chevron[data-open] { transform: rotate(90deg); color: var(--accent-link); }
   .name { flex: 0 1 auto; min-width: 0; max-width: 70%; overflow: hidden; font-family: var(--font-mono); font-weight: var(--weight-semibold); text-overflow: ellipsis; white-space: nowrap; }
   .dir { margin-left: var(--s3); color: var(--muted); }
   .summary { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--secondary); font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }

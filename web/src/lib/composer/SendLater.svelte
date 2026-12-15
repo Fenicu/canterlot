@@ -152,7 +152,7 @@
     {@render fields()}
   </Sheet>
 {:else if open}
-  <div class="popover" id={panelId} role="dialog" aria-labelledby="{panelId}-title" out:leave|global use:dismissable={{ onclose: dismissBy, keep: (target) => target.closest(`[aria-controls="${panelId}"]`) !== null }}>
+  <div class="popover pop-motion from-bottom" id={panelId} role="dialog" aria-labelledby="{panelId}-title" out:leave|global use:dismissable={{ onclose: dismissBy, keep: (target) => target.closest(`[aria-controls="${panelId}"]`) !== null }}>
     <header>
       <h2 id="{panelId}-title">Отправить позже</h2>
       <IconButton icon="close" label="Закрыть" onclick={dismiss} />
@@ -177,11 +177,7 @@
     display: flex;
     flex-direction: column;
     gap: var(--s4);
-    animation: popover-enter var(--duration-fast) var(--ease);
   }
-  /* Уход зеркалит вход (`ui/exit.ts`): окно опускается и гаснет, уходящее ничего не принимает. */
-  .popover:global([data-leaving]) { animation: none; opacity: 0; transform: translateY(var(--shift-label)); pointer-events: none; transition: opacity var(--duration-fast) var(--ease-exit), transform var(--duration-fast) var(--ease-exit); }
-  @keyframes popover-enter { from { opacity: 0; transform: translateY(var(--shift-label)); } to { opacity: 1; transform: none; } }
   header { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); }
   h2 { margin: 0; font-size: var(--fs-title); font-weight: var(--weight-semibold); }
   .presets { display: flex; flex-direction: column; gap: var(--s1); margin-bottom: var(--s2); }

@@ -119,9 +119,9 @@
   }
   .hit { position: absolute; inset: var(--s0); width: 100%; border-radius: var(--radius-card); background: var(--transparent); }
   .head :global(a) { position: relative; z-index: 1; }
-  .chevron { flex: none; display: inline-flex; color: var(--muted); pointer-events: none; transition: transform var(--duration-expand) var(--ease-expand); }
+  .chevron { flex: none; display: inline-flex; color: var(--muted); pointer-events: none; transition: transform var(--duration-expand) var(--ease-expand), color var(--duration-fast) var(--ease); }
   .chevron :global(svg) { width: var(--icon-small); height: var(--icon-small); }
-  .chevron[data-open] { transform: rotate(90deg); }
+  .chevron[data-open] { transform: rotate(90deg); color: var(--accent-link); }
   /* Значок семейства встаёт на место шеврона, шеврон уходит к правому краю: колонка текста остаётся той же, что у карточек без значка. */
   .family { flex: none; display: inline-flex; pointer-events: none; }
   .feed-card[data-icon] .chevron { order: 5; }
@@ -134,7 +134,8 @@
   /* Точка стоит перед словом отдельным элементом, а зазор до слова даёт шапка: слово меняется подписью и уходит из документа, когда опустело. */
   .dot { flex: none; width: var(--mark); height: var(--mark); border-radius: var(--radius-round); background: currentColor; }
   /* Сессия занята делом: точка дышит, как активный пункт плана, и это единственное дыхание карточки: значок рядом стоит ровно. Без движения — ровный тон. */
-  .dot[data-live] { animation: card-pulse var(--duration-stage-pulse) var(--ease-stage-pulse) infinite; }
+  .dot[data-live] { animation: card-pulse var(--duration-stage-pulse) var(--ease-stage-pulse) infinite; animation-play-state: var(--loop-state, running); }
+  :global([data-stale]) .dot[data-live] { animation: none; color: var(--muted); }
   @keyframes card-pulse { 50% { opacity: var(--opacity-stage-halo); } }
   :is(.word, .dot)[data-tone='accent'] { color: var(--accent-link); }
   :is(.word, .dot)[data-tone='blue'] { color: var(--blue); }

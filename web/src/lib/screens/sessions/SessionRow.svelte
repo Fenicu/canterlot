@@ -44,7 +44,7 @@
       return null;
     }
   }
-  // Кольцо дышит только у видимой строки: сто работающих сессий не держат сто петель прозрачности.
+  // Движение только у видимой строки с подтверждённой работой.
   let visible = $state(false);
   const seen = (value: boolean) => { visible = value; };
   const machines = $derived(runtime()?.machines.items ?? null);
@@ -55,6 +55,8 @@
   const vendor = $derived(vendorOf(item.harness.provider, item.model_resolved || item.model));
   // Знак на аватаре говорит только о состоянии процесса; цвет владельца — полоска у левого края строки.
   const mark = $derived(stateMark(item.activity as Activity));
+  const evidence = $derived((item.activity as Activity).evidence);
+  const moving = $derived(mark.state === 'running' && !evidence?.lease_wait && evidence?.phase !== 'no_link' && !evidence?.retry);
   const owner = $derived(item.color ? colorVar(item.color) : null);
   const stampTs = $derived.by(() => {
     const parsed = item.last_activity_at ? Date.parse(item.last_activity_at) : Number.NaN;
@@ -99,7 +101,7 @@
 <article class="row" data-state={mark.state} class:dim={mark.dim} class:strong={mark.strong} class:current class:child={depth > 0} class:depth-1={depth === 1} class:depth-2={depth >= 2} data-session={copy ? undefined : item.id} data-waiting={copy ? item.id : undefined} data-vendor={vendor ?? 'letter'} use:inView={seen} oncontextmenu={(event) => { event.preventDefault(); open(event); }}>
   {#if owner}<span class="owner" data-owner-color={item.color} style:--owner="var({owner})" aria-hidden="true"></span>{/if}
   <a href={resolve(`/c/${item.id}` as '/')} aria-current={current ? 'page' : undefined} onpointerdown={down} onpointerup={up} onpointercancel={up} onclick={click}>
-    <VendorAvatar {vendor} model={item.model_resolved || item.model} title={item.title} tone={mark.dot ?? 'none'} halo={mark.halo} dashed={mark.dashed} dim={mark.dim} breathe={visible && mark.state === 'running'} size={depth > 0 ? 'small' : 'row'} />
+    <VendorAvatar {vendor} model={item.model_resolved || item.model} title={item.title} tone={mark.dot ?? 'none'} halo={mark.halo} dashed={mark.dashed} dim={mark.dim} breathe={visible && moving} size={depth > 0 ? 'small' : 'row'} />
     <span class="sr-only">{mark.word}</span>
     <span class="main">
       <span class="l1">

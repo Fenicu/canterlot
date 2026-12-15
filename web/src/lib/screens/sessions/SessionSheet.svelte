@@ -758,7 +758,7 @@
 {#if touch}
   <Sheet open title="Меню сессии" onclose={() => closeFromSheet()}>{@render fields()}</Sheet>
 {:else}
-  <div class="popover" role="dialog" aria-label="Сессия" bind:this={panel} use:dismissable={{ onclose: dismissBy, keep: ownToggle }} style:top={`${top}px`} style:max-height={room === null ? undefined : `${room}px`}>
+  <div class="popover pop-motion" role="dialog" aria-label="Сессия" bind:this={panel} use:dismissable={{ onclose: dismissBy, keep: ownToggle }} style:top={`${top}px`} style:max-height={room === null ? undefined : `${room}px`}>
     {@render fields()}
   </div>
 {/if}
@@ -775,9 +775,7 @@
     border-radius: var(--radius-card);
     background: var(--surface);
     color: var(--text);
-    animation: popover-enter var(--duration-fast) var(--ease);
   }
-  @keyframes popover-enter { from { opacity: 0; transform: translateY(var(--shift-label)); } to { opacity: 1; transform: none; } }
   .sheet-view { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
   .head { display: flex; align-items: center; gap: var(--s4); min-width: 0; }
   .color-dot { flex: none; width: var(--s6); height: var(--s6); border-radius: var(--radius-round); background: var(--muted); }

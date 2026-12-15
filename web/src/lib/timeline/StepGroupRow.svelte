@@ -70,7 +70,9 @@
     border-top-color: var(--accent);
     border-radius: var(--radius-round);
     animation: spin var(--duration-stage-spin) var(--ease-stage-spin) infinite;
+    animation-play-state: var(--loop-state, running);
   }
+  :global([data-stale]) .spin { animation: none; border-color: var(--muted); }
   @keyframes spin { to { transform: rotate(1turn); } }
   /* Под мышью закрытая группа без плашки, шаги раскрытой стоят вплотную, как строки карточки. */
   @media (hover: hover) and (pointer: fine) {

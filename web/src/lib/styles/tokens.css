@@ -101,7 +101,7 @@
   --duration-expand: 240ms;
   --duration-caret: 1400ms;
   --ease: cubic-bezier(.2, .7, .2, 1);
-  --ease-expand: cubic-bezier(.22, 1, .36, 1);
+  --ease-expand: cubic-bezier(.3, .08, .16, 1);
   --ease-caret: step-end;
   --opacity-low: .3;
   --opacity-dim: .5;
@@ -1529,7 +1529,7 @@
 
   
   --duration-stage-pulse: 1800ms;
-  --ease-stage-pulse: cubic-bezier(.22, 1, .36, 1);
+  --ease-stage-pulse: cubic-bezier(.38, 0, .25, 1);
   --scale-stage-halo: 2.6;
   --opacity-stage-halo: .4;
 
@@ -1544,9 +1544,8 @@
   
   --duration-label-out: 100ms;
   --duration-label-in: 200ms;
-  --ease-label: cubic-bezier(.22, 1, .36, 1);
+  --ease-label: cubic-bezier(.18, .8, .28, 1);
   --shift-label: 4px;
-  --blur-label: 2px;
 
   
   --duration-stage-resize: 280ms;
@@ -1576,7 +1575,12 @@
 }
 :root {
   --motion-scale: 1;
-  --ease-sheet: var(--ease-expand);
+  --ease-sheet: cubic-bezier(.22, .72, .2, 1);
+  --ease-release: cubic-bezier(.2, .9, .3, 1.28);
+  --motion-base-sheet: 340ms;
+  --duration-sheet: calc(var(--motion-base-sheet) * var(--motion-scale));
+  --motion-base-orbit: 4200ms;
+  --duration-orbit: calc(var(--motion-base-orbit) * var(--motion-scale));
   --stage-ring-inset: 2px;
   --stage-ring-arc: 28;
   --stage-ring-circumference: 100;
@@ -1611,11 +1615,10 @@
   --duration-press: calc(var(--motion-base-press) * var(--motion-scale));
   --motion-base-text-reveal: 180ms;
   --duration-text-reveal: calc(var(--motion-base-text-reveal) * var(--motion-scale));
-  --blur-text-reveal: 2px;
   /* Идущее сжатие: строки текста сходятся в одну и расходятся; итог оседает в подпись. */
   --motion-base-compact-fold: 2400ms;
   --duration-compact-fold: calc(var(--motion-base-compact-fold) * var(--motion-scale));
-  --motion-base-compact-settle: 560ms;
+  --motion-base-compact-settle: 420ms;
   --duration-compact-settle: calc(var(--motion-base-compact-settle) * var(--motion-scale));
   --ease-compact-fold: cubic-bezier(.65, 0, .35, 1);
   --compact-fold-width: var(--icon-small);
@@ -1641,17 +1644,16 @@
   --duration-ink: calc(var(--motion-base-ink) * var(--motion-scale));
   --ease-ink: cubic-bezier(.65, 0, .35, 1);
   /* Уход поверхности, которая въехала: быстрее входа и без рывка в первом кадре, поэтому кривая разгоняется, а не тормозит, как `--ease-sheet`. */
-  --ease-exit: cubic-bezier(.3, 0, .8, .15);
-  /* Агент работает: на одной строке по очереди пишутся три слова и стираются. Сжатие складывает строки по вертикали, работа пишет вдоль. */
-  --motion-base-work-write: 2000ms;
+  --ease-exit: cubic-bezier(.36, .02, .72, .44);
+  /* Движение вдоль следа пера, с плавным набором скорости и паузой перед новым росчерком. */
+  --motion-base-work-write: 2200ms;
   --duration-work-write: calc(var(--motion-base-work-write) * var(--motion-scale));
-  --ease-work-write: cubic-bezier(.22, 1, .36, 1);
+  --ease-work-write: cubic-bezier(.35, .08, .45, 1);
   --work-write-width: var(--icon-small);
-  --work-write-gap: var(--s1);
   /* Строка списка уходит или возвращается: высота сходится и растёт, соседи едут следом. */
   --motion-base-row-fold: 280ms;
   --duration-row-fold: calc(var(--motion-base-row-fold) * var(--motion-scale));
-  --ease-row-fold: cubic-bezier(.25, 1, .5, 1);
+  --ease-row-fold: var(--ease-expand);
   /* Шкала доезжает до нового показания: видно, куда сдвинулся остаток. */
   --motion-base-gauge: 640ms;
   --duration-gauge: calc(var(--motion-base-gauge) * var(--motion-scale));
@@ -1687,6 +1689,8 @@
 }
 @media (prefers-reduced-motion: reduce) {
   :root { --motion-scale: 0 !important;
+    --duration-sheet: 0ms;
+    --duration-orbit: 0ms;
     --duration-fast: 0ms;
     --duration-expand: 0ms;
     --duration-caret: 0ms;

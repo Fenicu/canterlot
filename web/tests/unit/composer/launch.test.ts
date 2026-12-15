@@ -45,6 +45,18 @@ afterEach(() => {
 });
 
 describe('launch', () => {
+  it('retires a previous flight even if its finish was already queued', () => {
+    launch(button);
+    const late = animations[0]!.onfinish!;
+    launch(button);
+    late();
+    expect(animations[0]!.cancelled).toBe(true);
+    expect(animations).toHaveLength(2);
+    arrow.remove();
+    animations[1]!.onfinish!();
+    expect(animations).toHaveLength(2);
+  });
+
   it('sends_the_arrow_out_and_brings_a_new_one_in_from_below', () => {
     launch(button);
     expect(animations).toHaveLength(1);

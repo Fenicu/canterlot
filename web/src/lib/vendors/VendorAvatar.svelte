@@ -78,14 +78,29 @@
   .haloed { outline: var(--s1) solid var(--halo); outline-offset: var(--s1); }
   .size-small.haloed { outline-offset: var(--hairline); }
   .haloed.dashed { outline-style: dashed; }
-  /* Дыхание: кольцо работающей сессии — отдельный слой той же геометрии, меняется только его прозрачность.
-     Без движения (система или масштаб 0) длительность токена нулевая и слой стоит сплошным кольцом. */
-  .haloed.breathe { outline-color: var(--transparent); }
-  .haloed.breathe::before { content: ''; position: absolute; inset: calc(var(--s1) * -2); border: var(--s1) solid var(--halo); border-radius: var(--radius-round); animation: avatar-breathe var(--duration-stage-pulse) var(--ease-stage-pulse) infinite alternate; }
-  .size-small.haloed.breathe::before { inset: calc((var(--s1) + var(--hairline)) * -1); }
-  @keyframes avatar-breathe { from { opacity: var(--opacity-high); } to { opacity: var(--opacity-stage-halo); } }
-  /* Связь пропала: живое кольцо замирает вместе с часами. */
-  :global([data-stale]) .haloed.breathe::before { animation: none; }
+  /* По неподвижному контуру проходит более насыщенная дуга. Без движения остаётся
+     исходное сплошное кольцо, в том числе у снимка без связи. */
+  @media (prefers-reduced-motion: no-preference) {
+    :global(:root:not([data-motion=off])) .haloed.breathe {
+      outline-color: color-mix(in srgb, var(--halo) 48%, var(--transparent));
+    }
+    :global(:root:not([data-motion=off])) .haloed.breathe::before {
+      content: '';
+      position: absolute;
+      inset: calc(var(--s1) * -2);
+      pointer-events: none;
+      border: var(--s1) solid var(--transparent);
+      border-top-color: var(--halo);
+      border-right-color: var(--halo);
+      border-radius: var(--radius-round);
+      animation: avatar-ink var(--duration-orbit) var(--ease-stage-spin) infinite;
+      animation-play-state: var(--loop-state, running);
+    }
+    :global(:root:not([data-motion=off])) .size-small.haloed.breathe::before { inset: calc((var(--s1) + var(--hairline)) * -1); }
+  }
+  @keyframes avatar-ink { to { transform: rotate(1turn); } }
+  :global([data-stale]) .avatar.haloed.breathe { outline-color: var(--muted); }
+  :global([data-stale]) .avatar.haloed.breathe::before { display: none; }
   [data-halo='--accent'] { --halo: var(--accent); }
   [data-halo='--warning'] { --halo: var(--warning); }
   [data-halo='--danger'] { --halo: var(--danger); }

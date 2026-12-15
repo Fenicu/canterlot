@@ -33,7 +33,7 @@
   const runner = $derived(data.refusal === null && (data.auto || stateNow === 'waiting_runner') ? runnerLine({ state: stateNow, machineName: facts ? facts.machineName : data.machine }) : '');
   const source = $derived(sourceLine(facts?.source ?? data.source));
   // Подвоз кода и сбор результатов идут не на раннере, а на несущей: тот же мотив пера, что у живой строки хода; без движения он стоит написанным.
-  const staged = $derived(stateNow === 'staging' || stateNow === 'collecting');
+  const staged = $derived(!note && (stateNow === 'staging' || stateNow === 'collecting'));
   const meta = $derived(data.refusal === null ? [runner, source, facts?.workdir || data.workdir, finished && exit !== null ? `код ${exit}` : '', took, note, why].filter(Boolean) : []);
   const results = $derived(data.refusal === null ? outputsLine({ state: stateNow, outputsDir: facts ? facts.outputsDir : data.outputsDir || null, outputsNote: facts ? facts.outputsNote : data.outputsNote || null }) : null);
   const all = $derived(data.outputTail.replace(/\n$/, '').split('\n'));
@@ -41,7 +41,7 @@
 </script>
 
 <!-- Команда на месте: строка называет машину и задачу, справа живое состояние, раскрытие показывает хвост вывода. -->
-<CardShell {call} {env} {line} {grows} status={state?.word ?? ''} tone={state?.tone ?? 'muted'} live={state?.live === true} dot={state?.live === true} reveal="вывод">
+<CardShell {call} {env} {line} {grows} status={state?.word ?? ''} tone={state?.tone ?? 'muted'} live={state?.live === true && !note && !staged} dot={state?.live === true} reveal="вывод">
   {#snippet head()}<CardLine {line} {link} />{/snippet}
   {#if meta.length > 0}
     <p class="meta" data-role="job-meta">{#if staged}<span class="stage" data-role="job-stage"><WorkMotif /></span>{/if}<span class="text">{meta.join(' · ')}</span></p>

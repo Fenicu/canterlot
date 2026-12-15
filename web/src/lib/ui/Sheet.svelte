@@ -142,7 +142,14 @@
   dialog:modal { overscroll-behavior: contain; }
   dialog:modal::backdrop { overflow: hidden; overscroll-behavior: contain; }
   dialog::backdrop { background: var(--scrim-soft); }
-  dialog[open] { animation: sheet-enter var(--duration-expand) var(--ease-sheet); }
+  dialog { --sheet-from: translateY(100%); --sheet-opacity: 1; }
+  dialog[open] {
+    pointer-events: auto;
+    opacity: 1;
+    transform: none;
+    transition: transform var(--duration-sheet) var(--ease-sheet), opacity var(--duration-expand) var(--ease-label);
+  }
+  dialog[open]::backdrop { opacity: 1; transition: opacity var(--duration-expand) var(--ease-label); }
   .handle { width: var(--handle-width); height: var(--handle-height); border-radius: var(--radius-pill); background: var(--control-line); margin: var(--s4) auto; }
   header { flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--s4); }
   .sheet-actions { flex: none; display: flex; align-items: center; gap: var(--s4); }
@@ -161,7 +168,7 @@
   .sheet-footer { flex: none; display: flex; flex-direction: column; gap: var(--s4); padding-block: var(--s6) calc(var(--s6) + env(safe-area-inset-bottom)); border-top: var(--hairline) solid var(--line); background: var(--surface); }
   .sheet-footer :global(.reason) { margin-block: var(--s0); }
   :global([data-layout='desktop']) .body { padding-bottom: var(--s10); }
-  :global([data-layout='desktop']) dialog[open] { animation-name: sheet-rise; }
+  :global([data-layout='desktop']) dialog { --sheet-from: translateY(var(--shift-enter)) scale(.965); --sheet-opacity: 0; }
   h2.line { display: flex; align-items: baseline; gap: var(--s1); min-width: 0; white-space: nowrap; }
   .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .marker { flex: none; color: var(--muted); font-size: var(--fs-meta); font-weight: var(--weight-normal); }
@@ -171,19 +178,17 @@
   /*
    * Уход листа: тем же путём, каким пришёл, но быстрее. Лист закрывается сразу (фокус, история и страница
    * под ним свободны с первого кадра), а `display` и `overlay` меняются дискретно в конце перехода,
-   * поэтому закрытый лист остаётся в верхнем слое, пока доезжает. Кривая входа отдаёт почти весь путь
-   * первому кадру и на выходе лист просто пропал бы, потому уход идёт по `--ease-exit`.
+   * поэтому закрытый лист остаётся в верхнем слое, пока доезжает. При повторном открытии тот же
+   * переход разворачивается с текущей позиции. Отдельной анимации, которая перебила бы его, нет.
    * Где `overlay` не поддержан (Firefox), закрытый лист выходит из верхнего слоя сразу и рисовать его
    * уход нельзя: без этого блока он закрывается мгновенно, как раньше. Без движения токен 0 мс.
    */
   @supports (overlay: auto) {
-    dialog { pointer-events: none; transform: translateY(100%); transition: transform var(--duration-fast) var(--ease-exit), overlay var(--duration-fast) allow-discrete, display var(--duration-fast) allow-discrete; }
-    dialog[open] { pointer-events: auto; transform: none; }
-    dialog::backdrop { opacity: 0; transition: opacity var(--duration-fast) var(--ease-exit), overlay var(--duration-fast) allow-discrete, display var(--duration-fast) allow-discrete; }
-    dialog[open]::backdrop { opacity: var(--opacity-high); }
-    :global([data-layout='desktop']) dialog { opacity: 0; transform: translateY(var(--shift-enter)); transition: transform var(--duration-fast) var(--ease-exit), opacity var(--duration-fast) var(--ease-exit), overlay var(--duration-fast) allow-discrete, display var(--duration-fast) allow-discrete; }
-    :global([data-layout='desktop']) dialog[open] { opacity: var(--opacity-high); transform: none; }
+    dialog:not([open]) { pointer-events: none; opacity: var(--sheet-opacity); transform: var(--sheet-from); transition: transform var(--duration-fast) var(--ease-exit), opacity var(--duration-fast) var(--ease-exit), overlay var(--duration-fast) allow-discrete, display var(--duration-fast) allow-discrete; }
+    dialog:not([open])::backdrop { pointer-events: none; opacity: 0; transition: opacity var(--duration-fast) var(--ease-exit), overlay var(--duration-fast) allow-discrete, display var(--duration-fast) allow-discrete; }
   }
-  @keyframes sheet-enter { from { transform: translateY(100%); } to { transform: none; } }
-  @keyframes sheet-rise { from { opacity: 0; transform: translateY(var(--shift-enter)); } to { opacity: 1; transform: none; } }
+  @starting-style {
+    dialog[open] { opacity: var(--sheet-opacity); transform: var(--sheet-from); }
+    dialog[open]::backdrop { opacity: 0; }
+  }
 </style>

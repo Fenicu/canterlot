@@ -1,10 +1,13 @@
 import { durationMs } from '../motion';
+import { onMotionStop } from './motion-stop';
 
 export interface SwapWord {
   /** Слово как есть; пустое убирает элемент из документа. */
   text: string;
   /** Состояние, о котором слово. Движение только при смене ключа: слово при том же состоянии подменяется сразу. */
   key: string;
+  /** Подпись при живых часах меняется вместе с ними, без ухода прежнего слова. */
+  direct?: boolean;
 }
 
 /**
@@ -21,8 +24,9 @@ export interface SwapWord {
 export function swapOn(node: HTMLElement, initial: SwapWord) {
   let target = initial.text;
   let key = initial.key;
-  let leaving: Animation | undefined;
-  let entering: Animation | undefined;
+  let flight: Animation | undefined;
+  let leaving = false;
+  let unwatch: (() => void) | undefined;
   let hole: Comment | undefined;
 
   /** Текст пишется в существующий текстовый узел, а не заменяет его. */
@@ -51,14 +55,37 @@ export function swapOn(node: HTMLElement, initial: SwapWord) {
       write(target);
     }
   }
-  function style() {
-    const root = getComputedStyle(document.documentElement);
-    return { shift: root.getPropertyValue('--shift-label').trim(), blur: root.getPropertyValue('--blur-label').trim(), easing: root.getPropertyValue('--ease-label').trim() };
+  function cancel() {
+    const old = flight;
+    flight = undefined;
+    leaving = false;
+    unwatch?.();
+    unwatch = undefined;
+    old?.cancel();
   }
-  function arrive() {
-    if (!node.animate) return;
-    const { shift, blur, easing } = style();
-    entering = node.animate([{ opacity: 0, transform: `translateY(${shift})`, filter: `blur(${blur})` }, { opacity: 1, transform: 'none', filter: 'blur(0)' }], { duration: durationMs('--duration-label-in'), easing });
+  function finish() {
+    cancel();
+    settle();
+  }
+  function move(out: boolean, direct = false) {
+    if (document.hidden || !node.animate || !durationMs('--duration-label-out')) return finish();
+    const style = getComputedStyle(document.documentElement);
+    const shift = style.getPropertyValue('--shift-label').trim();
+    const easing = style.getPropertyValue(out ? '--ease-exit' : '--ease-label').trim();
+    const rest = { opacity: 1, transform: 'none' };
+    const edge = { opacity: direct ? 1 : 0, transform: `translateY(${out ? '-' : ''}${shift})` };
+    const animation = out
+      ? node.animate([rest, edge], { duration: durationMs('--duration-label-out'), easing, fill: 'forwards' })
+      : node.animate([edge, rest], { duration: durationMs('--duration-label-in'), easing });
+    flight = animation;
+    leaving = out;
+    unwatch = onMotionStop(finish);
+    animation.oncancel = () => { if (animation === flight) finish(); };
+    animation.onfinish = () => {
+      if (animation !== flight) return;
+      finish();
+      if (out && target) move(false);
+    };
   }
 
   settle();
@@ -68,40 +95,21 @@ export function swapOn(node: HTMLElement, initial: SwapWord) {
     const changed = next.key !== key;
     key = next.key;
     // Идущий уход сам подхватит новое слово.
-    if (leaving) return;
-    const moves = changed && durationMs('--duration-label-out') > 0 && typeof node.animate === 'function';
-    if (!moves) {
-      entering?.cancel();
-      entering = undefined;
+    if (leaving && !next.direct) return;
+    if (!changed) return settle();
+    cancel();
+    if (hole || next.direct) {
       settle();
+      if (target) move(false, next.direct);
       return;
     }
-    entering?.cancel();
-    entering = undefined;
-    if (hole) {
-      // Слова не было: оно только приходит.
-      settle();
-      arrive();
-      return;
-    }
-    const { shift, blur, easing } = style();
-    leaving = node.animate([{ opacity: 1, transform: 'none', filter: 'blur(0)' }, { opacity: 0, transform: `translateY(-${shift})`, filter: `blur(${blur})` }], { duration: durationMs('--duration-label-out'), easing, fill: 'forwards' });
-    leaving.onfinish = () => {
-      const gone = target === '';
-      leaving?.cancel();
-      leaving = undefined;
-      settle();
-      if (!gone) arrive();
-    };
+    move(true);
   }
 
   return {
     update,
     destroy() {
-      leaving?.cancel();
-      entering?.cancel();
-      leaving = undefined;
-      entering = undefined;
+      cancel();
       hole?.remove();
       hole = undefined;
     }

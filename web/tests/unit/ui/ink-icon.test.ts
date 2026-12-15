@@ -68,6 +68,22 @@ describe('InkIcon', () => {
   });
 
   describe('motion', () => {
+    it('does not replay a cancelled completion after re-enabling motion', async () => {
+      const props = inkProps('ink');
+      instance = mount(InkIcon, { target, props });
+      flushSync();
+      setMotionScale(0);
+      await Promise.resolve();
+      setMotionScale(1);
+      flushSync();
+      expect(svg().dataset.motion).toBe('off');
+      props.state = 'sketch';
+      flushSync();
+      props.state = 'ink';
+      flushSync();
+      expect(svg().dataset.motion).toBe('on');
+    });
+
     it('is_on_by_default', () => {
       instance = mount(InkIcon, { target, props: inkProps('ink') });
       expect(svg().dataset.motion).toBe('on');

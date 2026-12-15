@@ -6,6 +6,7 @@ vi.mock('../../../src/lib/motion', () => ({
 }));
 
 import { swapOn } from '../../../src/lib/ui/swap';
+import { swapLabel } from '../../../src/lib/ui/stage-track';
 
 interface FakeAnimation {
   keyframes: Keyframe[];
@@ -53,6 +54,44 @@ afterEach(() => {
 });
 
 describe('swapOn', () => {
+  it('keeps a stage counter current without replaying its transition on ticks', () => {
+    const stage = swapLabel(node, 'Передано 9,9%');
+    stage.update('Передано 10%');
+    expect(node.textContent).toBe('Передано 10%');
+    expect(animations).toHaveLength(0);
+    stage.destroy();
+  });
+  it('writes a live phase with its clock immediately, even on rapid changes', () => {
+    const swap = swapOn(node, { text: 'Запускается', key: 'starting', direct: true });
+    swap.update({ text: 'Генерирует', key: 'working', direct: true });
+    expect(node.textContent).toBe('Генерирует');
+    swap.update({ text: 'Выполняет Read', key: 'tool', direct: true });
+    expect(node.textContent).toBe('Выполняет Read');
+    swap.destroy();
+  });
+  it('settles the newest text when motion stops mid-swap, ignoring a late finish', async () => {
+    const swap = swapOn(node, { text: 'идёт', key: 'running' });
+    swap.update({ text: 'ответ', key: 'done' });
+    const late = animations[0]!.onfinish!;
+    swap.update({ text: 'ошибка', key: 'error' });
+    document.documentElement.dataset.motion = 'off';
+    await Promise.resolve();
+    delete document.documentElement.dataset.motion;
+    expect(node.textContent).toBe('ошибка');
+    late();
+    expect(animations).toHaveLength(1);
+    swap.destroy();
+  });
+
+  it('does not replace a destroyed word when a queued finish arrives', () => {
+    const swap = swapOn(node, { text: 'идёт', key: 'running' });
+    swap.update({ text: '', key: 'done' });
+    const late = animations[0]!.onfinish!;
+    swap.destroy();
+    late();
+    expect(node.isConnected).toBe(true);
+  });
+
   it('writes_the_first_word_without_motion', () => {
     swapOn(node, { text: 'идёт', key: 'running' });
     expect(node.textContent).toBe('идёт');

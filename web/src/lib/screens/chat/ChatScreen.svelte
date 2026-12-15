@@ -462,7 +462,7 @@
 
 <svelte:window onpointerup={dockPointerUp} onpointercancel={dockPointerCancel} onclick={dockClick} />
 
-<section class="screen" data-ready>
+<section class="screen" data-ready data-stale={(chat.activity?.evidence as { phase?: string } | undefined)?.phase === 'no_link' ? '' : undefined}>
 	<ChatHeader
 		{chat}
 		interrupt={turn ? interrupt : null}

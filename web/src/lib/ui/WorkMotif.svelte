@@ -1,47 +1,65 @@
-<!-- Мотив работы: три строки выписываются слева направо. Общий для живой строки хода и карточек, которые что-то собирают. -->
-<span class="write" aria-hidden="true"><i></i><i></i><i></i></span>
+<script lang="ts">
+  import Icon from './Icon.svelte';
+  import { motionInView } from './in-view';
+
+  let { tool = false }: { tool?: boolean } = $props();
+  // След пера — траектория движения, общая для подложки, чернил и кончика.
+  const stroke = 'M1.5 11 C5 9 8 1 9 2.5 S4 16 7.5 13 S14 4 13 8 S11 14 14 12 L18.5 8';
+</script>
+
+<span class="write" use:motionInView aria-hidden="true">
+  {#if tool}
+    <span class="wrench-mark"><Icon name="wrench" /></span>
+  {:else}
+    <svg viewBox="0 0 20 16" focusable="false">
+      <path d={stroke} class="trace" />
+      <path d={stroke} class="ink" pathLength="100" />
+      <path d={stroke} class="tip" pathLength="100" />
+    </svg>
+  {/if}
+</span>
 
 <style>
-  /* Три слова одной строки, разной длины. Без движения они стоят написанными. */
   .write {
     flex: none;
-    display: flex;
-    align-items: center;
-    gap: var(--work-write-gap);
+    display: inline-grid;
+    place-items: center;
     width: var(--work-write-width);
-    height: var(--compact-fold-height);
-    color: var(--accent);
+    height: var(--icon-small);
+    color: var(--accent-link);
+    pointer-events: none;
   }
-  .write i {
-    height: var(--compact-fold-line);
-    border-radius: var(--radius-pill);
-    background: currentColor;
-    transform-origin: left center;
+  svg { display: block; width: 100%; fill: none; stroke: currentColor; stroke-width: var(--focus-width); }
+  .trace { opacity: var(--opacity-stage-halo); }
+  /* До первой отметки видимости остаётся только подложка, без вспышки целого штриха. */
+  .write:not(:global([data-in-view])) .ink { opacity: 0; }
+  .tip { opacity: 0; stroke-width: calc(var(--focus-width) * 1.5); stroke-dasharray: 1 110; }
+  .wrench-mark { transform-origin: 30% 70%; }
+  .wrench-mark :global(svg) { width: var(--icon-small); height: var(--icon-small); }
+  .write:global([data-in-view]) .wrench-mark { animation: tighten var(--duration-work-write) var(--ease-ink) infinite; }
+  .write:global([data-in-view]) .ink, .write:global([data-in-view]) .tip {
+    animation: write var(--duration-work-write) var(--ease-work-write) infinite;
   }
-  .write i:nth-child(1) { flex: 5; animation: work-write-first var(--duration-work-write) var(--ease-work-write) infinite; }
-  .write i:nth-child(2) { flex: 3; animation: work-write-second var(--duration-work-write) var(--ease-work-write) infinite; }
-  .write i:nth-child(3) { flex: 4; animation: work-write-third var(--duration-work-write) var(--ease-work-write) infinite; }
-
-  /* Слово выписывается слева направо, строка держится и стирается целиком: ритм письма, а не мигание. */
-  @keyframes work-write-first {
-    0% { transform: scaleX(0); opacity: 1; }
-    14%, 76% { transform: scaleX(1); opacity: 1; }
-    92%, 100% { transform: scaleX(1); opacity: 0; }
+  .write:global([data-in-view]) .ink { stroke-dasharray: 100 110; }
+  .write:global([data-in-view]) .tip { animation-name: nib; }
+  .write:global([data-in-view]) :is(.ink, .tip, .wrench-mark) { animation-play-state: var(--loop-state, running); }
+  /* Кончик и чернила проходят один и тот же путь; след виден и между росчерками. */
+  @keyframes write {
+    from { stroke-dashoffset: 100; }
+    60%, 73% { stroke-dashoffset: 0; }
+    97%, to { stroke-dashoffset: -105; }
   }
-  @keyframes work-write-second {
-    0%, 18% { transform: scaleX(0); opacity: 1; }
-    32%, 76% { transform: scaleX(1); opacity: 1; }
-    92%, 100% { transform: scaleX(1); opacity: 0; }
+  @keyframes nib {
+    from { stroke-dashoffset: 0; opacity: 0; }
+    60% { stroke-dashoffset: -100; opacity: 1; }
+    72%, to { stroke-dashoffset: -100; opacity: 0; }
   }
-  @keyframes work-write-third {
-    0%, 36% { transform: scaleX(0); opacity: 1; }
-    50%, 76% { transform: scaleX(1); opacity: 1; }
-    92%, 100% { transform: scaleX(1); opacity: 0; }
+  @keyframes tighten {
+    0%, 74%, 100% { transform: none; }
+    22% { transform: rotate(-26deg); }
+    40% { transform: rotate(8deg); }
+    56% { transform: rotate(-12deg); }
   }
-  @media (prefers-reduced-motion: reduce) {
-    .write i { animation: none; }
-  }
-  /* Снимок без связи: движение пера и акцент гаснут, текст остаётся на месте. */
   :global([data-stale]) .write { color: var(--muted); }
-  :global([data-stale]) .write i { animation: none; }
+  :global([data-stale]) .write:global([data-in-view]) :is(.ink, .tip, .wrench-mark) { animation: none; }
 </style>

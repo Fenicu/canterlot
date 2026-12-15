@@ -202,6 +202,11 @@
 		font-variant-numeric: tabular-nums;
 		text-align: center;
 		white-space: nowrap;
+		transition: transform var(--duration-enter) var(--ease-release);
+	}
+	/* Новая очередь подхватывает движение стрелки. Цель и цифры при обновлении стоят. */
+	@starting-style {
+		.badge { transform: translateY(var(--shift-enter)) scale(.72); }
 	}
 	.seg[data-problem='true'] .badge {
 		background: var(--danger-soft);

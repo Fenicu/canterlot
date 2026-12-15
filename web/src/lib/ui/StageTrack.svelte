@@ -159,6 +159,7 @@
 
 .st-point[data-state=active][data-kind=pulse] .st-halo {
   animation: st-halo var(--duration-stage-pulse) var(--ease-stage-pulse) var(--st-halo-delay) infinite;
+  animation-play-state: var(--loop-state, running);
 }
 
 .st-point[data-landed] .st-halo {
@@ -177,6 +178,7 @@
   opacity: 1;
   transition-delay: var(--st-arrive-delay);
   animation: st-spin var(--duration-stage-spin) var(--ease-stage-spin) infinite;
+  animation-play-state: var(--loop-state, running);
 }
 @keyframes st-spin { to { transform: rotate(1turn); } }
 

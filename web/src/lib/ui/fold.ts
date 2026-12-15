@@ -61,7 +61,8 @@ export function branchGrow(node: HTMLElement): TransitionConfig {
 export const blockFold: (node: HTMLElement) => TransitionConfig = () => ({
   duration: durationMs('--duration-expand'),
   easing: easing('--ease-expand'),
-  css: (t) => `grid-template-rows: ${t.toFixed(4)}fr; opacity: ${Math.min(1, t * 2).toFixed(3)};`
+  // Содержимое выходит из-под шапки, не меняя размера текста. Та же траектория при развороте.
+  css: (t) => `grid-template-rows: ${t.toFixed(4)}fr; opacity: ${Math.min(1, t * 1.6).toFixed(3)}; transform: translateY(calc(${(t - 1).toFixed(4)} * var(--shift-label)));`
 });
 
 const IDENTITY = ['data-session', 'data-slot', 'data-section-slot'];

@@ -18,6 +18,7 @@
   import { pane } from './pane.svelte';
   import Nav from './Nav.svelte';
   import { applyMotion } from '#lib/screens/settings/preferences.js';
+  import { watchTransitions } from '#lib/ui/motion-stop.js';
   import { trackViewport } from './viewport';
   import { trackTypedText } from './unsaved';
   import { installation, register } from '#lib/pwa/register.js';
@@ -259,11 +260,14 @@
       changed();
       void update?.check().catch(() => undefined);
     }).catch(() => { updateError = 'Не удалось подготовить обновление. Повторите при восстановлении связи'; });
+    const stopTransitions = watchTransitions();
     const visibility = () => {
+      document.documentElement.toggleAttribute('data-background', document.hidden);
       if (document.hidden && update?.state === 'available') void applyUpdate(false);
       else if (!document.hidden) void update?.check().catch(() => undefined);
     };
     document.addEventListener('visibilitychange', visibility);
+    document.documentElement.toggleAttribute('data-background', document.hidden);
     const read = () => {
       width = document.documentElement.clientWidth;
       height = document.documentElement.clientHeight;
@@ -296,6 +300,8 @@
       window.removeEventListener('pageshow', checkUpdate);
       window.removeEventListener('online', checkUpdate);
       document.removeEventListener('visibilitychange', visibility);
+      stopTransitions();
+      document.documentElement.removeAttribute('data-background');
       window.removeEventListener('resize', read);
       pointer.removeEventListener('change', readPointer);
       stopViewport();

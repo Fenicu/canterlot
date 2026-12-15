@@ -1,5 +1,8 @@
 <script lang="ts">
 	import type { CompactionModel } from '#lib/stores/timeline.js';
+	import { prefersReducedMotion } from '#lib/motion.js';
+	import { motionInView } from '#lib/ui/in-view.js';
+	import { onMotionStop } from '#lib/ui/motion-stop.js';
 	import {
 		compactionLine,
 		compactionRunningLine,
@@ -10,7 +13,11 @@
 
 	// Время приходит общим маятником приложения; отдельного таймера у строки нет.
 	let { compaction, now = Date.now() }: { compaction: CompactionModel; now?: number } = $props();
-	const running = $derived(compaction.ok === null);
+	// Лента может передать тот же итог новым объектом во время оседания.
+	// У движения только два входа из модели: эпизод и его исход.
+	const episode = $derived(compaction.id);
+	const outcome = $derived(compaction.ok);
+	const running = $derived(outcome === null);
 	const elapsedMs = $derived(
 		running
 			? liveCompactionDuration(compaction.createdAt, now)
@@ -24,19 +31,18 @@
 			: compactionLine({ trigger: compaction.trigger, ok: compaction.ok, pre_tokens: compaction.preTokens })
 	);
 
-	// Строка, которую владелец видел идущей, при итоге оседает: строки сходятся, подпись встаёт на место.
-	// Перечитанная готовая строка появляется сразу, без движения.
-	let watched = false;
+	// Оседает только тот абзац, который был виден до успешного конца этого же сжатия.
+	let fold = $state<HTMLSpanElement>();
+	let watched: string | undefined;
 	let settling = $state(false);
 	$effect.pre(() => {
-		if (running) {
-			watched = true;
-			settling = false;
-			return;
-		}
-		if (!watched) return;
-		watched = false;
-		settling = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+		const success = watched === episode && outcome === true;
+		watched = running ? episode : undefined;
+		settling = success && !document.hidden && !prefersReducedMotion()
+			&& !!fold?.hasAttribute('data-in-view') && !fold.closest('[data-stale]');
+	});
+	$effect(() => {
+		if (settling) return onMotionStop(() => { settling = false; });
 	});
 </script>
 
@@ -48,6 +54,8 @@
 >
 	{#if running || settling}
 		<span
+			bind:this={fold}
+			use:motionInView
 			class="fold"
 			aria-hidden="true"
 			onanimationend={(event) => {
@@ -82,13 +90,14 @@
 		font-variant-numeric: tabular-nums;
 	}
 
-	/* Три строки текста: длины разные, как у абзаца, правый край рваный. */
+	/* Строки по очереди подбираются к середине, как края листа к сгибу. */
 	.fold {
 		position: relative;
 		flex: none;
 		width: var(--compact-fold-width);
 		height: var(--compact-fold-height);
-		color: var(--accent);
+		color: var(--accent-link);
+		pointer-events: none;
 	}
 	.fold i {
 		position: absolute;
@@ -97,124 +106,67 @@
 		height: var(--compact-fold-line);
 		border-radius: var(--radius-pill);
 		background: currentColor;
-		transform-origin: left center;
+		transform: var(--rest, none);
+		animation: compact-fold var(--duration-compact-fold) var(--ease-compact-fold) infinite;
+		animation-play-state: var(--loop-state, running);
 	}
 	.fold i:nth-child(1) {
 		top: 0;
-		transform: scaleX(1);
-		animation: compact-fold-top var(--duration-compact-fold) var(--ease-compact-fold) infinite;
+		--fold-y: var(--s2);
+		--tilt: 10deg;
 	}
 	.fold i:nth-child(2) {
-		top: calc(50% - var(--compact-fold-line) / 2);
-		transform: scaleX(.6);
-		opacity: .7;
-		animation: compact-fold-middle var(--duration-compact-fold) var(--ease-compact-fold) infinite;
+		inset: 0;
+		margin: auto;
+		width: var(--s4);
+		height: var(--s4);
+		border-radius: var(--s1);
+		--rest: translateX(-18%) rotate(0deg) scale(1.64, .25);
+		animation-name: compact-crease;
 	}
 	.fold i:nth-child(3) {
 		bottom: 0;
-		transform: scaleX(.8);
-		opacity: .85;
-		animation: compact-fold-bottom var(--duration-compact-fold) var(--ease-compact-fold) infinite;
+		--fold-y: calc(-1 * var(--s2));
+		--tilt: -10deg;
+		--rest: translateX(-20%) scaleX(.6);
+		animation-delay: calc(var(--duration-compact-fold) * .065);
 	}
+	@keyframes compact-fold {
+		14%, 88% { transform: var(--rest, none); }
+		30% { transform: translateY(calc(var(--fold-y) * .3)) rotate(var(--tilt)) scaleX(.84); }
+		49%, 59% { transform: translateY(var(--fold-y)) scaleX(.28); opacity: 0; }
+		74% { transform: translateY(calc(var(--fold-y) * .2)) scaleX(.72); }
+	}
+	@keyframes compact-crease {
+		16%, 92% { transform: var(--rest); }
+		38% { transform: translateX(0) rotate(0deg) scale(1.32, .25); }
+		55%, 64% { transform: translateX(0) rotate(45deg) scale(.92); }
+		80% { transform: translateX(0) rotate(0deg) scale(1.78, .25); }
+	}
+	.fold:not(:global([data-in-view])) i { animation-play-state: paused; }
+	:global([data-stale]) .fold { color: var(--muted); }
+	:global([data-stale]) .fold i { animation: none; }
 
-	/* Строки сходятся к средней и ложатся одним плотным бруском, потом расходятся снова. */
-	@keyframes compact-fold-top {
-		0%,
-		22%,
-		100% {
-			transform: translateY(0) scaleX(1);
-		}
-		48%,
-		66% {
-			transform: translateY(var(--s2)) scaleX(.7);
-		}
-	}
-	@keyframes compact-fold-middle {
-		0%,
-		24%,
-		100% {
-			transform: scaleX(.6);
-			opacity: .7;
-		}
-		48%,
-		66% {
-			transform: scaleX(.7) scaleY(2);
-			opacity: 1;
-		}
-	}
-	@keyframes compact-fold-bottom {
-		0%,
-		26%,
-		100% {
-			transform: translateY(0) scaleX(.8);
-		}
-		50%,
-		66% {
-			transform: translateY(calc(var(--s2) * -1)) scaleX(.7);
-		}
-	}
-
-	/* Итог: строки сходятся в последний раз, брусок уходит в подпись, подпись встаёт на отступ текста. */
-	.compact[data-settling='true'] .fold {
+	/* Замораживаем текущую складку, не возвращая её к первому кадру. Итог уже в потоке:
+	   его переносы и высота окончательны, даже когда подпись в две строки. */
+	.compact[data-settling] .fold {
 		position: absolute;
 		left: var(--s6);
-		top: calc(50% - var(--compact-fold-height) / 2);
+		top: calc((var(--fs-sm) * var(--lh-body) - var(--compact-fold-height)) / 2);
+		opacity: 0;
+		animation: compact-settle-fold var(--duration-compact-settle) var(--ease-ink) backwards;
 	}
-	.compact[data-settling='true'] .fold i:nth-child(1) {
-		animation: compact-settle-top var(--duration-compact-settle) var(--ease-enter) forwards;
-	}
-	.compact[data-settling='true'] .fold i:nth-child(2) {
-		animation: compact-settle-fold var(--duration-compact-settle) var(--ease-enter) forwards;
-	}
-	.compact[data-settling='true'] .fold i:nth-child(3) {
-		animation: compact-settle-bottom var(--duration-compact-settle) var(--ease-enter) forwards;
-	}
-	.compact[data-settling='true'] .text {
-		animation: compact-settle-text var(--duration-compact-settle) var(--ease-enter) both;
-	}
-	@keyframes compact-settle-top {
-		45% {
-			transform: translateY(var(--s2)) scaleX(.7);
-			opacity: 1;
-		}
-		100% {
-			transform: translateY(var(--s2)) scaleX(0);
-			opacity: 0;
-		}
+	.compact[data-settling] .fold i { animation-play-state: paused; }
+	.compact[data-settling] .text {
+		animation: compact-settle-text var(--duration-compact-settle) var(--ease-ink) backwards;
 	}
 	@keyframes compact-settle-fold {
-		45% {
-			transform: scaleX(.7) scaleY(2);
-			opacity: 1;
-		}
-		100% {
-			transform: scaleX(0) scaleY(2);
-			opacity: 0;
-		}
-	}
-	@keyframes compact-settle-bottom {
-		45% {
-			transform: translateY(calc(var(--s2) * -1)) scaleX(.7);
-			opacity: 1;
-		}
-		100% {
-			transform: translateY(calc(var(--s2) * -1)) scaleX(0);
-			opacity: 0;
-		}
+		from { opacity: 1; }
+		38% { transform: scale(.65, .38); opacity: 1; }
+		76%, to { transform: translateX(-50%) scale(.12, .24); opacity: 0; }
 	}
 	@keyframes compact-settle-text {
-		0%,
-		35% {
-			transform: translateX(calc(var(--compact-fold-width) + var(--s3)));
-			opacity: .4;
-		}
-		100% {
-			transform: translateX(0);
-			opacity: 1;
-		}
+		0%, 23% { transform: translateX(calc(var(--compact-fold-width) + var(--s3))); }
+		to { transform: none; }
 	}
-	.compact[data-failed='true'][data-settling='true'] .fold {
-		color: var(--danger);
-	}
-
 </style>

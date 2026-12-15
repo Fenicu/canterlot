@@ -1208,7 +1208,7 @@
       {/if}
       <button
         type="button"
-        class="send"
+        class="send press-icon"
         class:off={!model.gate.ok || model.sending}
         aria-label={sendActionLabel(turnLive)}
         title={sendActionLabel(turnLive)}

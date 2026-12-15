@@ -117,7 +117,7 @@
   const runner = $derived(facts ? runnerLine(facts) : '');
   const source = $derived(facts ? sourceLine(facts.source) : '');
   const results = $derived(facts ? outputsLine(facts) : null);
-  const staged = $derived(job?.state === 'staging' || job?.state === 'collecting');
+  const staged = $derived(!note && (job?.state === 'staging' || job?.state === 'collecting'));
   const commandLines = $derived((job?.shell ?? '').split('\n'));
   const command = $derived((allCommand ? commandLines : commandLines.slice(0, COMMAND_LINES)).map((line) => ({ text: line })));
   const late = $derived(job?.late_report ? 'Воркер сообщил об итоге после потери связи; состояние осталось прежним' : '');

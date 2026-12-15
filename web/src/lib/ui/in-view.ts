@@ -33,3 +33,9 @@ export function inView(node: Element, report: (visible: boolean) => void) {
     }
   };
 }
+
+/** Видимость нужна только оформлению: не будим реактивный список при прокрутке. */
+export function motionInView(node: Element) {
+  const { destroy } = inView(node, (visible) => node.toggleAttribute('data-in-view', visible));
+  return { destroy };
+}
