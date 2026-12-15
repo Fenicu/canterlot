@@ -3663,3 +3663,7 @@ mod kimi_reset;
 // Модель вне подписки харнесса не держится лимитом этой подписки.
 #[path = "crunch/exemption.rs"]
 mod exemption;
+
+// Сохранение общего эпизода, привязка пробуждения к намерению и порядок FK-замков.
+#[path = "crunch/wake_intent_episode.rs"]
+mod wake_intent_episode;

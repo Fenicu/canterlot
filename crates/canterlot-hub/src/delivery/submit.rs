@@ -848,7 +848,9 @@ async fn submit_attempt(
 
     // Ввод владельца сам становится продолжением после лимита.
     let resumed: Option<(bool, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "update conversations set resume_pending = false where id = $1 and resume_pending
+        "update conversations set resume_pending = false,
+                resume_intent_generation = resume_intent_generation + 1
+          where id = $1 and resume_pending
          returning crunch_enabled, reserve_override_until",
     )
     .bind(req.conversation_id)
