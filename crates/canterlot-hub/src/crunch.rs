@@ -4999,7 +4999,7 @@ pub async fn prepare_reserve(
     key: &str,
     config: &LimitsConfig,
     now: DateTime<Utc>,
-    correlation_id: Uuid,
+    _correlation_id: Uuid,
 ) -> Result<ReserveHoldView, CrunchError> {
     let found: Option<Uuid> =
         sqlx::query_scalar("select id from conversations where id=$1 and owner_id=$2")

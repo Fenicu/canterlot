@@ -1451,7 +1451,7 @@ async fn view_with_snapshot(
                 group: ProviderGroupView::from_group(&group),
                 physical: LimitPhysicalView {
                     provider: harness.provider.clone(),
-                    account,
+                    account: account.clone(),
                 },
                 models: model_views,
                 options,
