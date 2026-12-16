@@ -333,3 +333,225 @@ async fn a_capable_worker_gets_the_setting_and_an_old_one_nothing() {
         }
     }
 }
+
+fn opencode_report(models: &[&str]) -> MachineReport {
+    let mut report = crate::support::task3::report();
+    report.harnesses = vec![HarnessInfo {
+        harness: "opencode".into(),
+        provider: "opencode".into(),
+        title: "OpenCode".into(),
+        models: models
+            .iter()
+            .map(|id| ModelInfo {
+                id: (*id).into(),
+                title: (*id).into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }];
+    report
+}
+
+async fn apply_opencode_report(pool: &PgPool, owner: Uuid, machine: Uuid, models: &[&str]) {
+    let report = opencode_report(models);
+    canterlot_hub::machine_info::apply_report(pool, owner, machine, &report, Uuid::now_v7())
+        .await
+        .unwrap();
+}
+
+async fn snapshot_warnings(client: &TestClient, machine: Uuid) -> Vec<String> {
+    let response = client
+        .send(Method::GET, "/api/v1/snapshot/machines", None, None)
+        .await;
+    assert_eq!(response.status.as_u16(), 200);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    let id_text = machine.to_string();
+    body["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"].as_str() == Some(id_text.as_str()))
+        .map(|item| {
+            item["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Потеря всех моделей `opencode-go/` в принятом каталоге машины даёт нейтральное
+/// предупреждение в снимке; пустой список во время загрузки, первая машина без Go и
+/// публичный статус на него не влияют; возврат Go снимает предупреждение.
+#[tokio::test]
+async fn machine_warns_after_all_opencode_go_models_disappear_from_the_accepted_catalog() {
+    let pool = testkit::db().await;
+    let (deps, _dir) =
+        testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+    let owner = deps.installation.owner_id;
+    let machine = machines::add(&pool, owner, "opencode-box")
+        .await
+        .unwrap()
+        .machine_id;
+    let other = machines::add(&pool, owner, "other-box")
+        .await
+        .unwrap()
+        .machine_id;
+    let state = AppState::new(deps);
+    let router = http::router(state.clone());
+    let client = TestClient::in_process(router).as_owner();
+
+    // Машина никогда не знала Go: `opencode/*` не считается.
+    apply_opencode_report(&pool, owner, machine, &["opencode/zen", "openrouter/a"]).await;
+    assert!(
+        !snapshot_warnings(&client, machine)
+            .await
+            .contains(&"opencode_go_missing".to_owned())
+    );
+    // Первый принятый каталог с Go запоминает его, но ещё не тревожит.
+    apply_opencode_report(
+        &pool,
+        owner,
+        machine,
+        &["opencode-go/deepseek", "opencode/zen"],
+    )
+    .await;
+    assert!(
+        !snapshot_warnings(&client, machine)
+            .await
+            .contains(&"opencode_go_missing".to_owned())
+    );
+    // Пустой список во время загрузки/выхода не доказательство потери.
+    apply_opencode_report(&pool, owner, machine, &[]).await;
+    assert!(
+        !snapshot_warnings(&client, machine)
+            .await
+            .contains(&"opencode_go_missing".to_owned())
+    );
+    // Все модели Go пропали, чужие семейства остались — предупреждаем.
+    apply_opencode_report(&pool, owner, machine, &["opencode/zen", "openrouter/a"]).await;
+    let warnings = snapshot_warnings(&client, machine).await;
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|warning| warning.as_str() == "opencode_go_missing")
+            .count(),
+        1,
+        "{warnings:?}"
+    );
+    // Повтор того же отчёта не удваивает запись, а отчёт без OpenCode не стирает её.
+    apply_opencode_report(&pool, owner, machine, &["opencode/zen", "openrouter/a"]).await;
+    assert_eq!(
+        snapshot_warnings(&client, machine)
+            .await
+            .iter()
+            .filter(|warning| warning.as_str() == "opencode_go_missing")
+            .count(),
+        1
+    );
+    let unrelated = crate::support::task3::report();
+    canterlot_hub::machine_info::apply_report(&pool, owner, machine, &unrelated, Uuid::now_v7())
+        .await
+        .unwrap();
+    assert!(
+        snapshot_warnings(&client, machine)
+            .await
+            .contains(&"opencode_go_missing".to_owned()),
+        "a report without OpenCode does not prove recovery"
+    );
+
+    // Вторая машина независима: у неё Go на месте, предупреждения нет.
+    apply_opencode_report(&pool, owner, other, &["opencode-go/keep"]).await;
+    assert!(
+        !snapshot_warnings(&client, other)
+            .await
+            .contains(&"opencode_go_missing".to_owned())
+    );
+    // Возврат Go в принятом каталоге снимает предупреждение только с этой машины.
+    apply_opencode_report(&pool, owner, machine, &["opencode-go/returned"]).await;
+    assert!(
+        !snapshot_warnings(&client, machine)
+            .await
+            .contains(&"opencode_go_missing".to_owned())
+    );
+    // Снова пропал — снова предупреждение; и снова пустой список его не меняет.
+    apply_opencode_report(&pool, owner, machine, &["opencode/zen"]).await;
+    assert!(
+        snapshot_warnings(&client, machine)
+            .await
+            .contains(&"opencode_go_missing".to_owned())
+    );
+    apply_opencode_report(&pool, owner, machine, &[]).await;
+    assert!(
+        snapshot_warnings(&client, machine)
+            .await
+            .contains(&"opencode_go_missing".to_owned())
+    );
+}
+
+/// Старая установка после миграции не имеет строки состояния, но прежний принятый
+/// каталог уже содержит Go: первый отчёт без Go обязан включить предупреждение.
+#[tokio::test]
+async fn upgrade_uses_the_previous_accepted_catalog_without_false_positives() {
+    let pool = testkit::db().await;
+    let (deps, _dir) =
+        testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+    let owner = deps.installation.owner_id;
+    let upgraded = machines::add(&pool, owner, "legacy-go")
+        .await
+        .unwrap()
+        .machine_id;
+    let never = machines::add(&pool, owner, "never-go")
+        .await
+        .unwrap()
+        .machine_id;
+    let unrelated = machines::add(&pool, owner, "unrelated-provider")
+        .await
+        .unwrap()
+        .machine_id;
+    let state = AppState::new(deps);
+    let router = http::router(state.clone());
+    let client = TestClient::in_process(router).as_owner();
+
+    apply_opencode_report(&pool, owner, upgraded, &["opencode-go/old", "opencode/zen"]).await;
+    // Как у существующей установки до миграции 0199: снимок харнесса есть, состояния нет.
+    sqlx::query("delete from machine_catalog_state where machine_id=$1")
+        .bind(upgraded)
+        .execute(&pool)
+        .await
+        .unwrap();
+    apply_opencode_report(&pool, owner, upgraded, &["opencode/zen"]).await;
+    assert!(
+        snapshot_warnings(&client, upgraded)
+            .await
+            .contains(&"opencode_go_missing".to_owned())
+    );
+
+    apply_opencode_report(&pool, owner, never, &["opencode/zen"]).await;
+    assert!(
+        !snapshot_warnings(&client, never)
+            .await
+            .contains(&"opencode_go_missing".to_owned())
+    );
+
+    let mut report = crate::support::task3::report();
+    report.harnesses[0].harness = "codex".into();
+    report.harnesses[0].provider = "codex".into();
+    report.harnesses[0].models = vec![ModelInfo {
+        id: "opencode-go/unrelated".into(),
+        title: "unrelated".into(),
+        ..Default::default()
+    }];
+    canterlot_hub::machine_info::apply_report(&pool, owner, unrelated, &report, Uuid::now_v7())
+        .await
+        .unwrap();
+    apply_opencode_report(&pool, owner, unrelated, &["opencode/zen"]).await;
+    assert!(
+        !snapshot_warnings(&client, unrelated)
+            .await
+            .contains(&"opencode_go_missing".to_owned())
+    );
+}

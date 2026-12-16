@@ -3817,6 +3817,15 @@ export interface components {
             reason: string;
             verdict: string;
         };
+        /** @description Отдельный статус Console API в ленте OpenCode: не влияет на уровень поколения Go. */
+        ConsoleStatus: {
+            /** @description Причины сбоя Console API словами страницы. */
+            description: string;
+            /** @description До трёх незакрытых инцидентов Console API. */
+            incidents: components["schemas"]["ProviderIncident"][];
+            /** @description Уровень службы `console`; `unknown` — данных о ней нет или они устарели. */
+            level: components["schemas"]["ProviderStatusLevel"];
+        };
         /**
          * @description Блок содержимого ввода. Владелец присылает только `text`; блоки `attachment` хаб добавляет
          *     сам после текста при привязке готовых вложений.
@@ -5694,7 +5703,7 @@ export interface components {
             worker_version?: string | null;
         };
         /** @enum {string} */
-        MachineWarning: "disk_usage_high" | "metrics_stale" | "limits_mismatch" | "cj_journal_stopped" | "sj_journal_stopped" | "cj_journal_sealed" | "sj_journal_sealed" | "memory_low" | "processes_leaked";
+        MachineWarning: "disk_usage_high" | "metrics_stale" | "limits_mismatch" | "cj_journal_stopped" | "sj_journal_stopped" | "cj_journal_sealed" | "sj_journal_sealed" | "memory_low" | "processes_leaked" | "opencode_go_missing";
         MachinesSnapshot: {
             items: components["schemas"]["MachineView"][];
         };
@@ -6793,6 +6802,7 @@ export interface components {
             changed_at: string;
             /** @description Важные для харнесса компоненты не в рабочем состоянии. */
             components: string[];
+            console?: components["schemas"]["ConsoleStatus"] | null;
             /** @description Общая строка страницы, например «Partial System Outage». */
             description: string;
             /** @description Последнее удачное чтение страницы. */

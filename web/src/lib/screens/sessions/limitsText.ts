@@ -10,6 +10,8 @@ import {
   limitView,
   multiAccountProviders,
   statusBadge,
+  consoleBadge,
+  type ConsoleBadge,
   type CredentialLine,
   type CreditEntry,
   type CreditsLine,
@@ -42,6 +44,8 @@ export interface LimitRow {
   estimated: boolean;
   /** Статус провайдера словом, когда он не в порядке; иначе `null`. */
   status: StatusBadge | null;
+  /** Отдельный сбой Console API у OpenCode; поколение Go остаётся в `status`. */
+  consoleStatus: ConsoleBadge | null;
   /** Конец входа по машинам: строка на машину с известной датой; у одной машины без её имени. */
   credentials: CredentialLine[];
   /** Сбросы лимитов по машинам; пусто — их нет или воркер о них молчит. */
@@ -94,8 +98,16 @@ export function limitStrip(
     .flatMap(({ view }) => [view.five.observedAt, view.week.observedAt, view.fable?.observedAt ?? Number.NaN])
     .filter((stamp) => Number.isFinite(stamp));
   const latest = seen.length ? Math.max(...seen) : 0;
+  const consoleShown = new Set<string>();
   return {
-    rows: views.map(({ provider, view }) => limitRow(provider, view, multi, now)),
+    rows: views.map(({ provider, view }) => {
+      // Console API общий на провайдера: у нескольких учётных записей строка одна.
+      const consoleStatus = provider.provider === "opencode" && !consoleShown.has(provider.provider)
+        ? consoleBadge(provider.status)
+        : null;
+      if (consoleStatus) consoleShown.add(provider.provider);
+      return limitRow(provider, view, multi, now, consoleStatus);
+    }),
     tone,
     updated: latest ? `обновлено ${dayClock(latest, now)}` : "",
     updatedAt: latest,
@@ -107,6 +119,7 @@ function limitRow(
   view: ReturnType<typeof limitView>,
   multi: ReadonlySet<string>,
   now: number,
+  consoleStatus: ConsoleBadge | null,
 ): LimitRow {
   const label = accountLabel(provider.provider, provider.account, multi);
   return {
@@ -123,6 +136,7 @@ function limitRow(
     reserve: provider.weekly_reserve_active,
     estimated: provider.data_confidence === "estimated",
     status: statusBadge(provider.provider, provider.status),
+    consoleStatus,
     credentials: accountCredentialLines(provider, label, now),
     creditLines: accountCreditLines(provider, label, now),
     creditList: accountCreditEntries(provider),

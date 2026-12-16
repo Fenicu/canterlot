@@ -56,4 +56,19 @@ describe('machines store: machine_report_updated', () => {
     expect(resync).toHaveBeenCalledTimes(1);
     expect(store.unknownKinds).toBe(0);
   });
+
+  it('keeps_the_opencode_go_missing_warning_from_the_machine_snapshot', () => {
+    const api = new FakeHubApi(new FakeHub());
+    const machine = seedMachine(api, { name: 'opencode-box', warnings: ['opencode_go_missing'] });
+    const store = new MachinesStore({
+      connection: {} as ConnectionManager,
+      clock: new FakeClock(1),
+      api: { snapshot: () => api.machinesSnapshot(), events: async () => ({ events: [], head: '0' }) as never },
+    });
+    store.applier.applySnapshot({ items: [machine] }, '1');
+    expect(store.items.get(machine.id)?.warnings).toContain('opencode_go_missing');
+    // Снимок после переподключения/перезагрузки приносит тот же признак с сервера.
+    store.applier.applySnapshot({ items: [{ ...machine, warnings: ['opencode_go_missing'] }] }, '2');
+    expect(store.items.get(machine.id)?.warnings).toContain('opencode_go_missing');
+  });
 });

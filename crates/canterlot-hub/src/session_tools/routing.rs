@@ -3025,6 +3025,7 @@ mod tests {
                         name: "Elevated errors".to_owned(),
                         url: None,
                     }],
+                    console: None,
                     url: "https://status.example".to_owned(),
                     fetched_at: Some(now()),
                     changed_at: now(),

@@ -190,6 +190,7 @@
 
   const showTrash = $derived(tab.kind === 'trash');
   const rows = $derived(runtime ? [...runtime.list.items.values()] : []);
+  const machineRecords = $derived(runtime ? [...runtime.machines.items.values()] : []);
   const groups = $derived(runtime?.list.groups ?? []);
   const tabs = $derived(runtime ? tabCounts(runtime.list.counts, groups) : []);
   const groupIcons = $derived(Object.fromEntries(groups.map((group) => [group.id, group.icon])));
@@ -514,7 +515,7 @@
     <SearchBar bind:value={query} onreset={resetSearch} />
   {/if}
   {#if runtime}
-    <MainLimits providers={runtime.list.limits} now={now} thresholds={limitThresholds} />
+    <MainLimits providers={runtime.list.limits} now={now} thresholds={limitThresholds} machines={machineRecords} />
     {#if !synced && runtime.list.limits.length === 0}
       <!-- Место лимитов держится до снимка, чтобы строки не съезжали вниз, когда она придёт. -->
       <div class="strip-slot" aria-hidden="true"></div>

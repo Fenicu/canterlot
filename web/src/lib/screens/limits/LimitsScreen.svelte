@@ -22,6 +22,7 @@
   import { multiAccountProviders } from '#lib/stores/limits.js';
   import { LimitsRefresh } from '#lib/stores/limitsRefresh.svelte.js';
   import { limitsSubtitle, sevenDays, usageRows, usageGroups, historyRange, speedRows, currentBlocks, historyCharts, alignCharts, providersWithWeekly } from './model.js';
+  import { goMissingMachines, GO_MISSING_HINT } from '#lib/limits/warnings.js';
   import '../secondary.css';
   let runtime = $state<Runtime | null>(null);
   let series = $state<components['schemas']['ProviderSeries'][]>([]);
@@ -34,7 +35,9 @@
   const accounts = $derived(multiAccountProviders(runtime?.list.limits ?? []));
   const groups = $derived(usageGroups(usageRows(usage, days.at(-1) ?? '', runtime?.list.items ?? new Map(), weekly), accounts));
   const subtitle = $derived(limitsSubtitle(runtime?.list.limits ?? []));
-  const blocks = $derived(currentBlocks(runtime?.list.limits ?? [], now, limitThresholds));
+  const machineRecords = $derived(runtime ? [...runtime.machines.items.values()] : []);
+  const catalogWarnings = $derived(goMissingMachines(machineRecords));
+  const blocks = $derived(currentBlocks(runtime?.list.limits ?? [], now, limitThresholds, machineRecords));
   const charts = $derived(alignCharts(historyCharts(series, days, zone, accounts), blocks));
   const strip = $derived(limitStrip(runtime?.list.limits ?? [], now, limitThresholds));
   const refresher = new LimitsRefresh();
@@ -69,6 +72,13 @@
           <button type="button" class="refresh" class:pending={refresher.pending} aria-label={refresher.pending ? 'Обновляю лимиты' : 'Обновить лимиты'} {...refreshState} onclick={() => refresher.run(strip.updatedAt)}><Icon name="retry" />{refresher.pending ? 'Обновляю' : 'Обновить'}</button>{/if}
       </div>
       <p class="note status" role="status">{refresher.note}</p>
+      {#if catalogWarnings.length && !blocks.some(block => block.provider === 'opencode' && block.catalogWarnings.length)}
+        <section class="now-warnings" data-limits-catalog-warnings aria-label="Предупреждения каталога">
+          {#each catalogWarnings as warning (warning.key)}
+            <p data-catalog-warning>{warning.text} <span>{GO_MISSING_HINT}</span></p>
+          {/each}
+        </section>
+      {/if}
       <!-- Текущие лимиты приходят со снимком списка и видны, даже когда история не загрузилась. -->
       {#if blocks.length}<CurrentLimits {blocks} />{:else if !loading}<p class="empty">Хаб ещё не прислал лимитов</p>{/if}
     </section>
@@ -107,6 +117,9 @@
   @keyframes spin { to { transform: rotate(-360deg); } }
   .secondary-content .status { margin-block: var(--s0); }
   .secondary-content .status:not(:empty) { margin-block-end: var(--s4); }
+  .now-warnings { display: flex; flex-direction: column; gap: var(--s2); margin-block: var(--s4); color: var(--warning); font-size: var(--fs-sm); }
+  .now-warnings p { margin: var(--s0); overflow-wrap: anywhere; }
+  .now-warnings span { color: var(--secondary); }
   .empty { margin: var(--s0); padding: var(--s8); background: var(--surface); border-radius: var(--radius-card); color: var(--muted); font-size: var(--fs-meta); }
   /* Сегодняшний расход и скорость: на широком экране рядом, расход шире — в нём больше колонок. */
   .today { display: grid; grid-template-columns: minmax(0, 1fr); column-gap: var(--s12); }

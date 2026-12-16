@@ -4,6 +4,7 @@ import { resetPhrase } from '#lib/format/countdown.js';
 import type { components } from '#lib/api/generated/openapi.js';
 import { accountLabel, accountRank, dayClock, limitKey, multiAccountProviders, remainingPct, remainingText, shortWeekday, type ForecastView, type LimitThresholds, type MeterTone, type MeterView, type ProviderLimits } from '#lib/stores/limits.js';
 import { limitStrip, providerRank } from '#lib/screens/sessions/limitsText.js';
+import { goMissingMachines, type MachineCatalogSource } from '#lib/limits/warnings.js';
 type Series = components['schemas']['ProviderSeries'];
 type Usage = components['schemas']['UsageDay'];
 
@@ -70,8 +71,17 @@ function leadWindow(windows: WindowRow[]): LeadWindow | null {
 }
 
 /** Текущие лимиты по провайдерам: строка на каждое окно, которое у провайдера есть. */
-export function currentBlocks(providers: ProviderLimits[], now: number, cfg: LimitThresholds) {
+export function currentBlocks(
+  providers: ProviderLimits[],
+  now: number,
+  cfg: LimitThresholds,
+  machines: Iterable<MachineCatalogSource> = [],
+) {
+  const catalog = goMissingMachines(machines);
+  let catalogAttached = false;
   return limitStrip(providers, now, cfg).rows.map(row => {
+    const attachCatalog = row.provider === 'opencode' && !catalogAttached;
+    if (attachCatalog) catalogAttached = true;
     const meters: [WindowKey, MeterView | null][] = [['five', row.five], ['week', row.week], ['fable', row.fable], ['month', row.month]];
     const windows: WindowRow[] = meters
       .filter((entry): entry is [WindowKey, MeterView] => Boolean(entry[1]?.known))
@@ -93,6 +103,10 @@ export function currentBlocks(providers: ProviderLimits[], now: number, cfg: Lim
       status: lead ? TONE_WORD[lead.tone] : '',
       /** Статус провайдера словом, когда он не в порядке. */
       providerStatus: row.status,
+      /** Отдельный сбой Console API, не смешанный с поколением Go. */
+      consoleStatus: row.consoleStatus,
+      /** Пропажа OpenCode Go в принятом каталоге машин владельца. */
+      catalogWarnings: attachCatalog ? catalog : [],
       /** Конец входа по машинам: дата, предупреждение или «закончился»; у нескольких машин — с именем машины. */
       credentials: row.credentials,
       /** Сбросы лимитов: каждый поимённо, со сроком сгорания; у нескольких машин — с именем машины. */

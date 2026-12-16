@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use canterlot_proto::worker::v1::{
     OpenCodeCatalogOverview, OpenCodeModelFilter, OpenCodeProviderPatterns,
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use utoipa::ToSchema;
@@ -211,4 +212,101 @@ pub fn revision(setting: Option<&OpenCodeSetting>) -> i64 {
     crate::session_tools::owner_settings::js_safe_revision(
         &serde_json::to_value(setting).expect("a settings value is JSON"),
     )
+}
+
+/// Модель принадлежит провайдеру Go по точному префиксу `opencode-go/`.
+pub(crate) fn has_go_model(model: &str) -> bool {
+    model
+        .split_once('/')
+        .is_some_and(|(provider, id)| provider == GO_PROVIDER && !id.is_empty())
+}
+
+/// Пропал ли OpenCode Go в последнем принятом каталоге машины.
+pub async fn machine_go_missing(
+    conn: &mut PgConnection,
+    machine: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let missing: Option<bool> = sqlx::query_scalar(
+        "select opencode_go_missing from machine_catalog_state where machine_id=$1",
+    )
+    .bind(machine)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(missing.unwrap_or(false))
+}
+
+/// Учитывает принятый каталог OpenCode машины. Пустой список и отсутствие OpenCode в
+/// отчёте ничего не доказывают; потеря всех моделей `opencode-go/` после уже
+/// подтверждённого Go включает предупреждение, возврат Go снимает его. Прежний
+/// принятый снимок `machine_harnesses` тоже подтверждает Go при обновлении установки.
+pub(crate) async fn observe_report_in_tx(
+    conn: &mut PgConnection,
+    machine: Uuid,
+    opencode_models: Option<&[String]>,
+    previous_models: Option<&[String]>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let stored: Option<(bool, bool)> = sqlx::query_as(
+        "select opencode_go_seen,opencode_go_missing
+           from machine_catalog_state where machine_id=$1",
+    )
+    .bind(machine)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let prior_go =
+        previous_models.is_some_and(|models| models.iter().any(|model| has_go_model(model)));
+    let stored_seen = stored.map(|(seen, _)| seen).unwrap_or(false);
+    let missing = stored.map(|(_, missing)| missing).unwrap_or(false);
+    let seen = stored_seen || prior_go;
+    let (next_seen, next_missing) = match opencode_models.filter(|models| !models.is_empty()) {
+        None => (seen, missing),
+        Some(models) => {
+            let go = models.iter().any(|model| has_go_model(model));
+            if go {
+                (true, false)
+            } else if seen {
+                (true, true)
+            } else {
+                (false, false)
+            }
+        }
+    };
+    let changed = stored != Some((next_seen, next_missing));
+    if changed && (stored.is_some() || next_seen || next_missing) {
+        sqlx::query(
+            "insert into machine_catalog_state
+                (machine_id,opencode_go_seen,opencode_go_missing,opencode_go_missing_since)
+             values($1,$2,$3,case when $3 then $4 end)
+             on conflict(machine_id) do update set
+                opencode_go_seen=excluded.opencode_go_seen,
+                opencode_go_missing=excluded.opencode_go_missing,
+                opencode_go_missing_since=case when excluded.opencode_go_missing
+                    then coalesce(machine_catalog_state.opencode_go_missing_since,
+                                  excluded.opencode_go_missing_since)
+                    else null end,
+                updated_at=clock_timestamp()",
+        )
+        .bind(machine)
+        .bind(next_seen)
+        .bind(next_missing)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(next_missing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_models_use_the_exact_provider_prefix() {
+        assert!(has_go_model("opencode-go/deepseek"));
+        assert!(has_go_model("opencode-go/beam-free"));
+        assert!(!has_go_model("opencode-go"));
+        assert!(!has_go_model("opencode-go/"));
+        assert!(!has_go_model("opencode/deepseek"));
+        assert!(!has_go_model("openrouter/opencode-go/x"));
+    }
 }

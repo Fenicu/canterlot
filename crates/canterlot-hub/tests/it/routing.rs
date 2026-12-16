@@ -1070,6 +1070,67 @@ async fn degraded_provider_is_chosen_with_a_note() {
     assert_eq!(answer["provider_status"]["level"], "degraded");
 }
 
+#[tokio::test]
+async fn console_outage_does_not_change_routing_but_generation_outage_does() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    provider_status(&f.pool, "opencode", "ok").await;
+    let baseline = f
+        .call("routing.preview", json!({"task_type": "bugfix"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        baseline["decision"]["harness"], "opencode",
+        "baseline must choose OpenCode: {baseline}"
+    );
+    let console_outage = json!({
+        "level": "major_outage",
+        "description": "Elevated error rates",
+        "incidents": [{"name": "Elevated error rates on Console API", "url": null}]
+    });
+    let updated =
+        sqlx::query("update provider_status set console=$1::jsonb where provider='opencode'")
+            .bind(&console_outage)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected();
+    assert_eq!(updated, 1, "exactly the OpenCode console row is updated");
+    let console_only = f
+        .call("routing.preview", json!({"task_type": "bugfix"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        console_only["decision"], baseline["decision"],
+        "Console API alone must not change candidate selection: {console_only}"
+    );
+
+    let updated =
+        sqlx::query("update provider_status set level='partial_outage' where provider='opencode'")
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected();
+    assert_eq!(updated, 1, "exactly the OpenCode generation row is updated");
+    let generation_outage = f
+        .call("routing.preview", json!({"task_type": "bugfix"}))
+        .await
+        .unwrap();
+    assert_ne!(
+        generation_outage["decision"], baseline["decision"],
+        "generation outage must still affect routing: {generation_outage}"
+    );
+    let considered = generation_outage["decision"]["considered"]
+        .as_array()
+        .unwrap();
+    assert!(
+        considered
+            .iter()
+            .any(|item| { item["harness"] == "opencode" && item["verdict"] == "provider_outage" }),
+        "{generation_outage}"
+    );
+}
+
 /// Приложение владельца и машина с каталогом: корневая сессия создаётся по HTTP.
 struct RootFx {
     f: Fx,

@@ -19,12 +19,21 @@ export interface LimitWindow {
 
 export type ProviderStatusLevel = "ok" | "degraded" | "maintenance" | "partial_outage" | "major_outage" | "unknown";
 
+/** Отдельный статус Console API в ленте OpenCode; поколение Go он не меняет. */
+export interface ProviderConsoleStatus {
+  level: ProviderStatusLevel;
+  description: string;
+  incidents: { name: string; url: string | null }[];
+}
+
 /** Публичный статус провайдера со страницы статуса, которую опрашивает хаб. */
 export interface ProviderStatus {
   level: ProviderStatusLevel;
   description: string;
   components: string[];
   incidents: { name: string; url: string | null }[];
+  /** Отдельный статус Console API у OpenCode; у остальных провайдеров и у старого хаба поля нет. */
+  console?: ProviderConsoleStatus | null;
   url: string;
   fetched_at: string | null;
   changed_at: string;
@@ -524,5 +533,37 @@ export function statusBadge(provider: string, status: ProviderStatus | null | un
     title: `${company}: ${word.text}${parts.length ? ` (${parts.join("; ")})` : ""}. Открыть страницу статуса`,
     description: status.description,
     incidents: status.incidents,
+  };
+}
+
+/** Метка отдельного сбоя Console API; не говорит о сбое поколения Go. */
+export interface ConsoleBadge {
+  /** «Сбой Console API» или «Обслуживание Console API». */
+  text: string;
+  tone: "warning" | "danger";
+  url: string;
+  title: string;
+  description: string;
+  incidents: { name: string; url: string | null }[];
+}
+
+export function consoleBadge(status: ProviderStatus | null | undefined): ConsoleBadge | null {
+  const console = status?.console;
+  if (!status || !console) return null;
+  const incidents = console.incidents ?? [];
+  const notable = console.level === "degraded" || console.level === "maintenance"
+    || console.level === "partial_outage" || console.level === "major_outage";
+  if (!notable && incidents.length === 0) return null;
+  const maintenance = console.level === "maintenance";
+  const text = maintenance ? "Обслуживание Console API" : "Сбой Console API";
+  const tone = console.level === "partial_outage" || console.level === "major_outage" ? "danger" : "warning";
+  const parts = [console.description, ...incidents.map((incident) => incident.name)].filter(Boolean);
+  return {
+    text,
+    tone,
+    url: status.url,
+    title: `OpenCode: ${text}${parts.length ? ` (${parts.join("; ")})` : ""}. Открыть страницу статуса`,
+    description: console.description,
+    incidents,
   };
 }

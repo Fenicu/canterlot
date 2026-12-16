@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { statusBadge, type ProviderStatus } from "#lib/stores/limits.js";
+import { consoleBadge, statusBadge, type ProviderStatus } from "#lib/stores/limits.js";
 import { ListStore } from "#lib/stores/list.svelte.js";
 import { limitStrip } from "#lib/screens/sessions/limitsText.js";
 import { DEFAULT_LIMIT_THRESHOLDS } from "#lib/stores/limits.js";
@@ -86,6 +86,43 @@ describe("provider status", () => {
     expect(strip.rows.map((row) => row.status?.text ?? null)).toEqual(["частичный сбой", null, null]);
   });
 
+  it("console_outage_is_separate_from_generation_status", () => {
+    const consoleOutage = status("ok", {
+      console: {
+        level: "major_outage",
+        description: "Elevated error rates",
+        incidents: [{ name: "Elevated error rates on Console API", url: null }],
+      },
+    });
+    expect(statusBadge("opencode", consoleOutage)).toBeNull();
+    expect(consoleBadge(consoleOutage)).toMatchObject({
+      text: "Сбой Console API",
+      tone: "danger",
+      description: "Elevated error rates",
+      incidents: [{ name: "Elevated error rates on Console API", url: null }],
+    });
+    expect(consoleBadge(status("major_outage"))).toBeNull();
+    expect(consoleBadge(status("ok"))).toBeNull();
+    expect(consoleBadge(status("ok", { console: { level: "ok", description: "", incidents: [] } }))).toBeNull();
+    expect(
+      consoleBadge(
+        status("ok", {
+          console: {
+            level: "unknown",
+            description: "",
+            incidents: [{ name: "Elevated error rates on Console API", url: null }],
+          },
+        }),
+      ),
+    ).toMatchObject({ text: "Сбой Console API", tone: "warning" });
+    // Оба сигнала видны отдельно.
+    const both = status("major_outage", {
+      console: { level: "major_outage", description: "Elevated error rates", incidents: [] },
+    });
+    expect(statusBadge("opencode", both)?.text).toBe("сбой");
+    expect(consoleBadge(both)?.text).toBe("Сбой Console API");
+  });
+
   it("provider_status_changed_updates_the_strip_and_waits_for_a_provider_not_yet_listed", () => {
     const list = listOf();
     const window = { used_permille: 10, resets_at: null, observed_at: "2026-11-12T16:00:00.000Z" };
@@ -118,5 +155,29 @@ describe("provider status", () => {
     expect(list.limits.find((item) => item.provider === "codex")?.status?.level).toBe("degraded");
     expect(list.limits.find((item) => item.provider === "claude")?.status?.level).toBe("ok");
     expect(list.unknownKinds).toBe(0);
+  });
+
+  it("provider_status_changed_keeps_console_incidents_separate_from_generation", () => {
+    const list = listOf();
+    const window = { used_permille: 10, resets_at: null, observed_at: "2026-11-12T16:00:00.000Z" };
+    list.limits = [{ provider: "opencode", weekly: window, weekly_reserve_active: false }];
+    const consoleOutage = status("ok", {
+      console: {
+        level: "major_outage",
+        description: "Elevated error rates",
+        incidents: [{ name: "Elevated error rates on Console API", url: null }],
+      },
+    });
+    list.applier.applyEvents([
+      { event: ev("provider_status_changed", { provider: "opencode", status: consoleOutage }, "9"), overlap: false },
+    ]);
+    expect(list.providerStatus.opencode?.console?.level).toBe("major_outage");
+    expect(list.limits[0]!.status?.level).toBe("ok");
+    expect(list.limits[0]!.status?.console?.incidents[0]?.name).toBe("Elevated error rates on Console API");
+    list.applier.applyEvents([
+      { event: ev("provider_status_changed", { provider: "opencode", status: status("partial_outage") }, "10"), overlap: false },
+    ]);
+    expect(list.limits[0]!.status?.console).toBeUndefined();
+    expect(list.limits[0]!.status?.level).toBe("partial_outage");
   });
 });

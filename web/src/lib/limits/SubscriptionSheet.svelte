@@ -9,13 +9,15 @@
   import { fmt } from '#lib/format/ru.js';
   import SubscriptionLogo from './SubscriptionLogo.svelte';
   import type { Pair, WindowView } from './subscriptions.js';
+  import type { WarningView } from './warnings.js';
 
   let {
     pairs,
     single,
     updated,
     updatedAt,
-    onclose
+    onclose,
+    warnings = []
   }: {
     pairs: Pair[];
     /** Лист одной пары; иначе список всех подписок. */
@@ -23,6 +25,7 @@
     updated: string;
     updatedAt: number;
     onclose: () => void;
+    warnings?: WarningView[];
   } = $props();
 
   const only = $derived(single ? pairs[0] : undefined);
@@ -42,6 +45,22 @@
     <span class="refresh" class:pending={refresher.pending}><IconButton icon="retry" label={refresher.pending ? 'Обновляю лимиты' : 'Обновить лимиты'} inert={refresher.pending} onclick={() => refresher.run(updatedAt)} /></span>
   {/snippet}
   <p class="refresh-note" role="status">{refresher.note}</p>
+  {#if warnings.length}
+    <section class="warnings" data-limits-warnings-details aria-label="Предупреждения">
+      {#each warnings as warning (warning.key)}
+        <div class="warning" data-warning-kind={warning.kind} data-tone={warning.tone}>
+          {#if warning.url}
+            <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- внешняя страница статуса провайдера -->
+            <a href={warning.url} target="_blank" rel="noopener noreferrer">{warning.text}</a>
+          {:else}
+            <p>{warning.text}</p>
+          {/if}
+          {#if warning.detail}<p class="detail">{warning.detail}</p>{/if}
+          {#if warning.hint}<p class="detail">{warning.hint}</p>{/if}
+        </div>
+      {/each}
+    </section>
+  {/if}
   {#each pairs as pair (pair.key)}
     <section class="pair" data-pair={pair.key}>
       <!-- Лист одной пары называет её в своей шапке: здесь остаются только пометки. -->
@@ -103,6 +122,12 @@
   @keyframes spin { to { transform: rotate(-360deg); } }
   .refresh-note { margin: var(--s0); color: var(--secondary); font-size: var(--fs-sm); }
   .refresh-note:empty { display: none; }
+  .warnings { display: flex; flex-direction: column; gap: var(--s4); margin: var(--s4) var(--s0); }
+  .warning { padding: var(--s4) var(--s5); border-radius: var(--radius-card); background: var(--surface); color: var(--warning); overflow-wrap: anywhere; }
+  .warning[data-tone='danger'] { color: var(--danger); }
+  .warning p { margin: var(--s0); }
+  .warning a { color: inherit; }
+  .warning .detail { color: var(--secondary); font-size: var(--fs-sm); margin-top: var(--s2); }
   .pair + .pair { margin-top: var(--s10); }
   .head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s4); padding-bottom: var(--s4); }
   h3 { margin: var(--s0); font-size: var(--fs-body); font-weight: var(--weight-semibold); }

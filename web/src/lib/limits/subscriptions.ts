@@ -10,6 +10,8 @@ import {
   limitView,
   multiAccountProviders,
   statusBadge,
+  consoleBadge,
+  type ConsoleBadge,
   type CreditEntry,
   type CredentialLine,
   type LimitThresholds,
@@ -22,7 +24,17 @@ import { paymentDate, paymentMarker, type ProviderBillingView } from '#lib/scree
 import { fmt } from '#lib/format/ru.js';
 import type { LimitDisplay, Subscription, WindowId } from './api.js';
 import { orderedSubscriptions } from './display.js';
-import { displayName } from './names.js';
+import { displayName, subscriptionPlan } from './names.js';
+import {
+  catalogWarnings,
+  consoleWarning,
+  goMissingMachines,
+  type GoCatalogWarning,
+  type MachineCatalogSource,
+  type WarningView
+} from './warnings.js';
+
+export type { WarningView } from './warnings.js';
 
 const DAY_MS = 86_400_000;
 
@@ -85,6 +97,10 @@ export interface Pair {
   reserve: boolean;
   estimated: boolean;
   status: StatusBadge | null;
+  /** Отдельный сбой Console API, не смешанный с поколением Go. */
+  consoleStatus: ConsoleBadge | null;
+  /** Машины, где принятый каталог потерял все модели OpenCode Go. */
+  catalogWarnings: GoCatalogWarning[];
   notes: Note[];
   credentials: CredentialLine[];
   credits: CreditEntry[];
@@ -111,6 +127,8 @@ export interface Overview {
   orphanNotes: Note[];
   /** Строка вида «Строка»; `null` — показывать нечего. */
   summary: Summary | null;
+  /** Отдельные предупреждения Console API и потери OpenCode Go по машинам. */
+  warnings: WarningView[];
   updated: string;
   updatedAt: number;
 }
@@ -122,6 +140,8 @@ export interface OverviewInput {
   thresholds: LimitThresholds;
   display: LimitDisplay;
   now: number;
+  /** Снимок машин владельца для предупреждения о пропаже OpenCode Go. */
+  machines?: Iterable<MachineCatalogSource>;
 }
 
 const urgency = (a: Note, b: Note) => NOTE_RANK[a.kind] - NOTE_RANK[b.kind] || a.at - b.at;
@@ -229,14 +249,26 @@ export function buildOverview(input: OverviewInput): Overview {
   const multi = multiAccountProviders(rows);
   const subscriptions = orderedSubscriptions(registry, display);
   const rowOf = new Map<string, ProviderLimits>();
+  const machineList = input.machines ? [...input.machines] : [];
+  const missingMachines = goMissingMachines(machineList);
+  const catalog = catalogWarnings(machineList);
+  const warnings: WarningView[] = [];
+  const seenWarnings = new Set<string>();
+  const addWarning = (warning: WarningView | null) => {
+    if (!warning || seenWarnings.has(warning.key)) return;
+    seenWarnings.add(warning.key);
+    warnings.push(warning);
+  };
 
   const pairs = subscriptions.flatMap((subscription) => {
     const payment = subscription.billing ? paymentOf(billing, subscription.id) : null;
+    const statusLabel = displayName(subscription, display.names, subscriptionPlan(rows, subscription.id));
     const own: (ProviderLimits | null)[] = rows
       .filter((row) => row.provider === subscription.id)
       .toSorted((a, b) => accountRank(a).localeCompare(accountRank(b)));
     // Подписка без строки лимитов нужна листу и заметкам, только когда о ней есть что сказать.
     if (!own.length && payment) own.push(null);
+    let catalogAttached = false;
     const built = own.map((row): Pair => {
       const key = limitKey(subscription.id, row?.account);
       const account = accountOf(row ?? {});
@@ -247,6 +279,8 @@ export function buildOverview(input: OverviewInput): Overview {
       const seen = windows.map((item) => item.meter.observedAt).filter((stamp) => Number.isFinite(stamp));
       const updatedAt = seen.length ? Math.max(...seen) : 0;
       if (row) rowOf.set(key, row);
+      const attachCatalog = subscription.id === 'opencode' && !catalogAttached;
+      if (attachCatalog) catalogAttached = true;
       return {
         key,
         id: subscription.id,
@@ -262,6 +296,8 @@ export function buildOverview(input: OverviewInput): Overview {
         reserve: row?.weekly_reserve_active ?? false,
         estimated: row?.data_confidence === 'estimated',
         status: statusBadge(subscription.id, row?.status),
+        consoleStatus: subscription.id === 'opencode' ? consoleBadge(row?.status) : null,
+        catalogWarnings: attachCatalog ? missingMachines : [],
         notes: [],
         credentials: row ? accountCredentialLines(row, name, now) : [],
         credits: row ? accountCreditEntries(row) : [],
@@ -270,7 +306,10 @@ export function buildOverview(input: OverviewInput): Overview {
         updatedAt
       };
     });
-    for (const pair of built) pair.notes = notesOf(pair, rowOf.get(pair.key) ?? null, input);
+    for (const pair of built) {
+      pair.notes = notesOf(pair, rowOf.get(pair.key) ?? null, input);
+      addWarning(consoleWarning(pair.id, statusLabel, rowOf.get(pair.key)?.status));
+    }
     const payer = built.find((pair) => pair.hasData) ?? built[0];
     if (payer && payment) {
       payer.payment = { text: paymentText(payment.days, payment.date), tone: payment.days <= display.notes.payment.days ? 'warning' : 'normal' };
@@ -286,6 +325,7 @@ export function buildOverview(input: OverviewInput): Overview {
     }
     return built;
   });
+  for (const warning of catalog) addWarning(warning);
 
   const open = pairs.filter((pair) => !pair.hidden);
   const main = open.filter((pair) => pair.hasData);
@@ -299,6 +339,7 @@ export function buildOverview(input: OverviewInput): Overview {
     note,
     orphanNotes: notes.filter((item) => !shown.has(item.subscription)),
     summary: summaryOf(main, note),
+    warnings,
     updated: updatedAt ? `обновлено ${dayClock(updatedAt, now)}` : '',
     updatedAt
   };

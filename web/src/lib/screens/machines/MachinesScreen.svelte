@@ -37,6 +37,7 @@
   import OpenCodeLoginBanner from './OpenCodeLoginBanner.svelte';
   import OpenCodeLoginSheet from './OpenCodeLoginSheet.svelte';
   import { opencodeAuthMark } from './login.js';
+  import { goMissingMachines, GO_MISSING_HINT } from '#lib/limits/warnings.js';
   import CloudSection from './CloudSection.svelte';
   import { codeHint, sortPending, type PendingMachine } from './pending.js';
   import '../secondary.css';
@@ -66,6 +67,7 @@
   $effect(() => { if (!machines.some(m => m.id === selected)) selected = machines[0]?.id ?? ''; });
   const machine = $derived(machines.find(m => m.id === selected) ?? machines[0]);
   const authMark = $derived(opencodeAuthMark(machine));
+  const goMissing = $derived(goMissingMachines(machines).find((item) => item.machine_id === machine?.id) ?? null);
   let loginOpen = $state(false);
   const metrics = $derived(machine?.metrics);
   const stale = $derived(Boolean(metrics && (now - Date.parse(metrics.observed_at) > config.metrics_stale_after_secs * 1000 || machine?.warnings.includes('metrics_stale'))));
@@ -258,6 +260,12 @@
       {#if authMark.required}
         <OpenCodeLoginBanner machineName={machine.name} sso={authMark.sso} onclick={() => (loginOpen = true)} />
       {/if}
+      {#if goMissing}
+        <section class="catalog-warning" data-opencode-go-missing aria-labelledby="opencode-go-missing-title">
+          <h3 id="opencode-go-missing-title">{goMissing.text}</h3>
+          <p class="note">{GO_MISSING_HINT}</p>
+        </section>
+      {/if}
       {#if runner}
         <div class="runner-facts" data-runner>
           <div class="runner-line">
@@ -411,6 +419,9 @@
   .watch .meta, .watch .hint { color: var(--muted); font-size: var(--fs-meta); }
   .watch .reason { color: var(--muted); font-family: var(--font-mono); font-size: var(--fs-sm); overflow-wrap: anywhere; white-space: pre-wrap; }
   .watch .hint { margin-block: var(--s2) 0; }
+  .catalog-warning { background: var(--warning-soft); border-radius: var(--radius-card); padding: var(--s5) var(--s6); margin-block: var(--s4); }
+  .catalog-warning h3 { margin: 0; font-size: var(--fs-body); font-weight: var(--weight-semibold); color: var(--warning); overflow-wrap: anywhere; }
+  .catalog-warning .note { margin: var(--s2) 0 0; color: var(--secondary); font-size: var(--fs-meta); }
   /* Выключатель — одна поверхность с подписью; зависит от владельца, а не от метрик. */
   .remote { background: var(--surface); border-radius: var(--radius-card); padding: var(--s5) var(--s6); margin-block: var(--s4); }
   .remote .note { margin: var(--s3) 0 0; color: var(--muted); font-size: var(--fs-meta); }

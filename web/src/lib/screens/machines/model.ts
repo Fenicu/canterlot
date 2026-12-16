@@ -35,15 +35,15 @@ export function diskTone(freeBytes: number, limits: DiskLimits): DiskTone {
 }
 
 export function machineWarnings(values: string[]): string[] {
-  const labels: Record<string, string> = { disk_usage_high: 'Мало свободного места на диске', metrics_stale: 'Данные устарели', limits_mismatch: 'Лимиты машины не совпадают с настройками хаба', cj_journal_stopped: 'Хаб не принимает журнал машины: все её сессии и команды стоят, пока не обновлён хаб или воркер', sj_journal_stopped: 'Хаб не принимает журнал сессии: её события не доставляются, пока не обновлён хаб или воркер', cj_journal_sealed: 'Хранилище машины потеряло записи журнала команд: сессии и команды стоят, пока владелец не сбросит локальное состояние', sj_journal_sealed: 'Хранилище машины потеряло записи журнала сессии: её события не доставляются, нужно решение владельца' };
+  const labels: Record<string, string> = { disk_usage_high: 'Мало свободного места на диске', metrics_stale: 'Данные устарели', limits_mismatch: 'Лимиты машины не совпадают с настройками хаба', cj_journal_stopped: 'Хаб не принимает журнал машины: все её сессии и команды стоят, пока не обновлён хаб или воркер', sj_journal_stopped: 'Хаб не принимает журнал сессии: её события не доставляются, пока не обновлён хаб или воркер', cj_journal_sealed: 'Хранилище машины потеряло записи журнала команд: сессии и команды стоят, пока владелец не сбросит локальное состояние', sj_journal_sealed: 'Хранилище машины потеряло записи журнала сессии: её события не доставляются, нужно решение владельца', opencode_go_missing: 'OpenCode Go пропал из каталога машины' };
   return values.flatMap(value => labels[value] ? [labels[value]!] : []);
 }
 
-/** Предупреждения сторожа машины показаны своими блоками, а не общей строкой. */
-const WATCH_WARNINGS = new Set(['memory_low', 'processes_leaked']);
+/** Предупреждения сторожа и потеря OpenCode Go показаны своими блоками, а не общей строкой. */
+const DEDICATED_WARNINGS = new Set(['memory_low', 'processes_leaked', 'opencode_go_missing']);
 
 export function generalWarnings(values: string[]): string[] {
-  return machineWarnings(values.filter(value => !WATCH_WARNINGS.has(value)));
+  return machineWarnings(values.filter(value => !DEDICATED_WARNINGS.has(value)));
 }
 
 export function journalStops(values: string[]): string[] {

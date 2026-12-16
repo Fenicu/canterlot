@@ -219,6 +219,8 @@ pub enum MachineWarning {
     MemoryLow,
     /// Свежий отчёт сторожа называет процессы, пережившие свои исполнения.
     ProcessesLeaked,
+    /// В принятом каталоге OpenCode машины пропали все модели `opencode-go/`.
+    OpencodeGoMissing,
 }
 #[derive(Serialize, ToSchema)]
 pub struct Workdirs {
@@ -425,6 +427,9 @@ pub(crate) async fn load_stored(
     });
     if watch_fresh && watch.as_ref().is_some_and(|w| !w.leaked.is_empty()) {
         warnings.push(MachineWarning::ProcessesLeaked);
+    }
+    if crate::opencode_catalog::machine_go_missing(&mut *conn, id).await? {
+        warnings.push(MachineWarning::OpencodeGoMissing);
     }
     let roots: sqlx::types::Json<Vec<String>> = r.try_get("allowed_roots")?;
     let role: String = r.try_get("role")?;
@@ -1576,4 +1581,25 @@ pub struct ProcessView {
     pub alive: bool,
     pub cpu_permille: u32,
     pub rss_bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MachineWarning;
+
+    #[test]
+    fn opencode_go_missing_warning_uses_the_exact_wire_name() {
+        assert_eq!(
+            serde_json::to_value(MachineWarning::OpencodeGoMissing).unwrap(),
+            serde_json::json!("opencode_go_missing")
+        );
+        let schema =
+            serde_json::to_value(<MachineWarning as utoipa::PartialSchema>::schema()).unwrap();
+        assert!(
+            schema["enum"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|v| v == "opencode_go_missing")),
+            "{schema}"
+        );
+    }
 }

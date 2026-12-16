@@ -5741,6 +5741,57 @@
                     ]
                   }
                 },
+                "console": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "level": {
+                      "enum": [
+                        "ok",
+                        "degraded",
+                        "maintenance",
+                        "partial_outage",
+                        "major_outage",
+                        "unknown"
+                      ]
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "incidents": {
+                      "type": "array",
+                      "maxItems": 3,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "url": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "url"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "level",
+                    "description",
+                    "incidents"
+                  ]
+                },
                 "url": {
                   "type": "string"
                 },

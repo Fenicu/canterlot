@@ -313,6 +313,31 @@ pub async fn apply_report_with_capabilities(
         .await?;
 
     let now = Utc::now();
+    // Принятый каталог OpenCode: пустой список и отчёт без OpenCode состояние не меняют.
+    let opencode_models: Option<Vec<String>> = report
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "opencode")
+        .map(|h| h.models.iter().map(|m| m.id.clone()).collect());
+    let previous_opencode_models: Option<Vec<String>> = previous_harnesses
+        .iter()
+        .find(|(harness, _, _, _)| harness == "opencode")
+        .map(|(_, _, _, models)| {
+            models
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|model| model["id"].as_str().map(str::to_owned))
+                .collect()
+        });
+    crate::opencode_catalog::observe_report_in_tx(
+        &mut *conn,
+        machine_id,
+        opencode_models.as_deref(),
+        previous_opencode_models.as_deref(),
+        now,
+    )
+    .await?;
     // Харнесс, интеграция, первый провайдер и причина пометки: один эпизод на интеграцию.
     let mut current_auth: Vec<(String, String, String, String)> = Vec::new();
     for h in &report.harnesses {

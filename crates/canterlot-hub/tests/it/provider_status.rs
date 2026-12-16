@@ -11,7 +11,7 @@ use axum::{
 };
 use canterlot_hub::{
     config::{ProviderStatusConfig, StatusPage},
-    provider_status::{self, ProviderStatusLevel},
+    provider_status::{self, ProviderIncident, ProviderStatusLevel},
     testkit,
 };
 use chrono::{TimeDelta, Utc};
@@ -300,4 +300,286 @@ async fn poller_reads_the_opencode_feed_and_distrusts_a_stale_one() {
         assert!(request.get("cookie").is_none());
         assert!(request.get("authorization").is_none());
     }
+}
+
+fn opencode_console_feed(console_outage: bool) -> String {
+    let (status, console, reason, incidents) = if console_outage {
+        (
+            "outage",
+            "outage",
+            "errors",
+            json!([{
+                "id": "console-1",
+                "service": "console",
+                "startedAt": 1_795_919_972_498i64,
+                "status": "outage",
+                "reason": "errors"
+            }]),
+        )
+    } else {
+        ("degraded", "operational", "none", json!([]))
+    };
+    json!({
+        "stale": false,
+        "status": status,
+        "components": [
+            {"service": "console", "status": console, "reason": reason},
+            {"service": "go", "status": "operational", "reason": "none"},
+            {"service": "inference", "status": "operational", "reason": "none"}
+        ],
+        "incidents": incidents
+    })
+    .to_string()
+}
+
+async fn opencode_page() -> (Fake, StatusPage) {
+    let fake = Fake::default();
+    fake.set(Some(&opencode_console_feed(true)));
+    let url = serve_at(fake.clone(), "/status/api/status").await;
+    let mut page = ProviderStatusConfig::default()
+        .pages()
+        .into_iter()
+        .find(|page| page.provider == "opencode")
+        .unwrap();
+    page.url = url;
+    (fake, page)
+}
+
+/// Сбой Console API приходит вместе с обычным статусом, но своим полем и своим
+/// событием: поколение Go и Inference остаётся `ok`, а восстановление Console API
+/// тоже объявляется.
+#[tokio::test]
+async fn console_only_incident_changes_are_announced_without_touching_generation() {
+    let pool = canterlot_hub::testkit::db().await;
+    testkit::seed(&pool).await;
+    let (fake, page) = opencode_page().await;
+    let client = provider_status::client().unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    let status = provider_status::load(&mut conn, "opencode", Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.level, ProviderStatusLevel::Ok);
+    assert!(status.components.is_empty());
+    assert!(status.incidents.is_empty());
+    let console = status.console.expect("Console API is stored separately");
+    assert_eq!(console.level, ProviderStatusLevel::MajorOutage);
+    assert_eq!(console.description, "Elevated error rates");
+    assert_eq!(
+        console.incidents,
+        [ProviderIncident {
+            name: "Elevated error rates on Console API".into(),
+            url: None,
+        }]
+    );
+    let seen = changes(&pool).await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0]["status"]["level"], "ok");
+    assert_eq!(seen[0]["status"]["components"], json!([]));
+    assert_eq!(seen[0]["status"]["incidents"], json!([]));
+    assert_eq!(seen[0]["status"]["console"]["level"], "major_outage");
+    assert_eq!(
+        seen[0]["status"]["console"]["incidents"][0]["name"],
+        "Elevated error rates on Console API"
+    );
+    let validator = validator();
+    for event in event_rows(&pool).await {
+        assert!(validator.is_valid(&event), "{event}");
+    }
+
+    // Тот же ответ — без повторного события.
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    assert_eq!(changes(&pool).await.len(), 1);
+
+    // Неудачный опрос держит предупреждение до истечения срока.
+    fake.set(None);
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    let held = provider_status::load(&mut conn, "opencode", Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    let failed: bool =
+        sqlx::query_scalar("select failed from provider_status where provider='opencode'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(failed);
+    assert_eq!(held.level, ProviderStatusLevel::Ok);
+    assert_eq!(
+        held.console.as_ref().unwrap().level,
+        ProviderStatusLevel::MajorOutage
+    );
+    assert_eq!(changes(&pool).await.len(), 1);
+
+    // Восстановление только Console API при том же `ok` поколения.
+    fake.set(Some(&opencode_console_feed(false)));
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    let recovered = provider_status::load(&mut conn, "opencode", Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.level, ProviderStatusLevel::Ok);
+    let console = recovered.console.unwrap();
+    assert_eq!(console.level, ProviderStatusLevel::Ok);
+    assert!(console.incidents.is_empty());
+    let seen = changes(&pool).await;
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[1]["status"]["level"], "ok");
+    assert_eq!(seen[1]["status"]["console"]["level"], "ok");
+}
+
+/// Явно перечисленный `console` в `[provider_status.opencode].components` не попадает
+/// в уровень поколения, но обычный сбой Go по-прежнему его меняет.
+#[tokio::test]
+async fn explicit_console_component_stays_out_of_generation_status() {
+    let pool = canterlot_hub::testkit::db().await;
+    testkit::seed(&pool).await;
+    let (fake, mut page) = opencode_page().await;
+    page.components = vec!["go".into(), "inference".into(), "console".into()];
+    let client = provider_status::client().unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    let status = provider_status::load(&mut conn, "opencode", Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.level, ProviderStatusLevel::Ok);
+    assert!(status.components.is_empty());
+    assert!(status.incidents.is_empty());
+    assert_eq!(
+        status.console.expect("console status").level,
+        ProviderStatusLevel::MajorOutage
+    );
+
+    let feed = json!({
+        "stale": false,
+        "status": "outage",
+        "components": [
+            {"service": "console", "status": "outage", "reason": "errors"},
+            {"service": "go", "status": "outage", "reason": "latency"},
+            {"service": "inference", "status": "operational", "reason": "none"}
+        ],
+        "incidents": [
+            {"id": "console-1", "service": "console", "startedAt": 1,
+             "status": "outage", "reason": "errors"},
+            {"id": "go-1", "service": "go", "startedAt": 1,
+             "status": "outage", "reason": "latency"}
+        ]
+    });
+    fake.set(Some(&feed.to_string()));
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    let status = provider_status::load(&mut conn, "opencode", Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.level, ProviderStatusLevel::MajorOutage);
+    assert_eq!(status.components, ["Go"]);
+    assert_eq!(
+        status.incidents,
+        [ProviderIncident {
+            name: "Slow responses on Go".into(),
+            url: None,
+        }]
+    );
+    assert_eq!(
+        status.console.expect("console status").level,
+        ProviderStatusLevel::MajorOutage
+    );
+    let seen = changes(&pool).await;
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[1]["status"]["level"], "major_outage");
+    assert_eq!(seen[1]["status"]["components"], json!(["Go"]));
+    assert_eq!(seen[1]["status"]["console"]["level"], "major_outage");
+}
+
+/// Устаревание и отключение опроса снимают предупреждение Console API, даже когда
+/// уровень поколения был и остаётся `unknown`/`ok`.
+#[tokio::test]
+async fn console_warning_expires_and_is_retired_when_the_feed_is_disabled() {
+    let pool = canterlot_hub::testkit::db().await;
+    testkit::seed(&pool).await;
+    let (fake, page) = opencode_page().await;
+    let client = provider_status::client().unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    assert_eq!(changes(&pool).await.len(), 1);
+
+    // `stale: true` считается сорвавшимся опросом и не стирает прежнее чтение.
+    let mut stale: Value = serde_json::from_str(&opencode_console_feed(true)).unwrap();
+    stale["stale"] = json!(true);
+    fake.set(Some(&stale.to_string()));
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    let status = provider_status::load(&mut conn, "opencode", Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.console.as_ref().unwrap().level,
+        ProviderStatusLevel::MajorOutage
+    );
+    assert_eq!(changes(&pool).await.len(), 1);
+
+    // Истечение данных: у поколения unknown, у Console API тоже unknown без инцидентов.
+    sqlx::query(
+        "update provider_status set expires_at=now()-interval '1 second' where provider='opencode'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    let status = provider_status::load(&mut conn, "opencode", Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.level, ProviderStatusLevel::Unknown);
+    assert!(status.stale);
+    let console = status
+        .console
+        .expect("expired console remains known as unknown");
+    assert_eq!(console.level, ProviderStatusLevel::Unknown);
+    assert!(console.incidents.is_empty());
+    let seen = changes(&pool).await;
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[1]["status"]["console"]["level"], "unknown");
+    assert_eq!(seen[1]["status"]["console"]["incidents"], json!([]));
+
+    // Новый сбой, затем `retire` при выключенном опросе: предупреждение снимается.
+    fake.set(Some(&opencode_console_feed(true)));
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    assert_eq!(changes(&pool).await.len(), 3);
+    assert_eq!(provider_status::retire(&pool, Utc::now()).await.unwrap(), 1);
+    let status = provider_status::load(&mut conn, "opencode", Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.level, ProviderStatusLevel::Unknown);
+    assert!(status.console.is_none());
+    let seen = changes(&pool).await;
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert_eq!(seen[3]["status"]["level"], "unknown");
+    assert!(seen[3]["status"].get("console").is_none() || seen[3]["status"]["console"].is_null());
 }

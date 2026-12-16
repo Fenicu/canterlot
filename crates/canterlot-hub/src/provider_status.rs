@@ -114,6 +114,17 @@ pub struct ProviderIncident {
     pub url: Option<String>,
 }
 
+/// Отдельный статус Console API в ленте OpenCode: не влияет на уровень поколения Go.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ConsoleStatus {
+    /// Уровень службы `console`; `unknown` — данных о ней нет или они устарели.
+    pub level: ProviderStatusLevel,
+    /// Причины сбоя Console API словами страницы.
+    pub description: String,
+    /// До трёх незакрытых инцидентов Console API.
+    pub incidents: Vec<ProviderIncident>,
+}
+
 /// Разобранная страница статуса.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reading {
@@ -122,6 +133,8 @@ pub struct Reading {
     /// Перечисленные в конфиге компоненты не в рабочем состоянии.
     pub components: Vec<String>,
     pub incidents: Vec<ProviderIncident>,
+    /// Статус Console API из той же ленты OpenCode; у statuspage его нет.
+    pub console: Option<ConsoleStatus>,
     /// Адрес страницы для человека.
     pub url: String,
 }
@@ -268,6 +281,7 @@ fn read_statuspage(body: &[u8], page: &StatusPage) -> Result<Reading, &'static s
         description: clip(summary.status.description.as_deref().unwrap_or_default()),
         components: affected,
         incidents,
+        console: None,
         url: http_url(summary.page.as_ref().and_then(|page| page.url.as_deref()))
             .unwrap_or_else(|| human_url(page)),
     })
@@ -326,6 +340,7 @@ fn opencode_service(service: &str) -> &str {
     match service {
         "go" => "Go",
         "inference" => "Inference API",
+        "console" => "Console API",
         other => other,
     }
 }
@@ -360,7 +375,11 @@ fn read_opencode(
     let mut level: Option<ProviderStatusLevel> = None;
     let mut affected: Vec<String> = Vec::new();
     let mut troubles: Vec<&str> = Vec::new();
-    for component in feed.components.iter().filter(|c| listed(&c.service)) {
+    for component in feed
+        .components
+        .iter()
+        .filter(|c| c.service != "console" && listed(&c.service))
+    {
         let Some(found) = component.status.as_deref().and_then(opencode_level) else {
             continue;
         };
@@ -385,7 +404,48 @@ fn read_opencode(
     let incidents = feed
         .incidents
         .iter()
-        .filter(|incident| listed(&incident.service))
+        .filter(|incident| incident.service != "console" && listed(&incident.service))
+        .filter(|incident| incident.resolved_at.is_none_or(|at| at > now_ms))
+        .take(MAX_INCIDENTS)
+        .map(|incident| ProviderIncident {
+            name: clip(&format!(
+                "{} on {}",
+                opencode_trouble(incident.status.as_deref(), incident.reason.as_deref()),
+                opencode_service(&incident.service)
+            )),
+            url: None,
+        })
+        .collect();
+    // Console API читается из той же ленты отдельно и никогда не попадает в уровень
+    // поколения, даже если `components` явно перечисляет `console`.
+    let mut console_level: Option<ProviderStatusLevel> = None;
+    let mut console_troubles: Vec<&str> = Vec::new();
+    for component in feed
+        .components
+        .iter()
+        .filter(|component| component.service == "console")
+    {
+        let Some(found) = component.status.as_deref().and_then(opencode_level) else {
+            continue;
+        };
+        console_level = Some(console_level.map_or(found, |known| known.max(found)));
+        if found != ProviderStatusLevel::Ok {
+            let trouble =
+                opencode_trouble(component.status.as_deref(), component.reason.as_deref());
+            if !console_troubles.contains(&trouble) {
+                console_troubles.push(trouble);
+            }
+        }
+    }
+    let console_level = console_level.unwrap_or(ProviderStatusLevel::Unknown);
+    let console_description = match console_level {
+        ProviderStatusLevel::Ok | ProviderStatusLevel::Unknown => String::new(),
+        _ => console_troubles.join("; "),
+    };
+    let console_incidents = feed
+        .incidents
+        .iter()
+        .filter(|incident| incident.service == "console")
         .filter(|incident| incident.resolved_at.is_none_or(|at| at > now_ms))
         .take(MAX_INCIDENTS)
         .map(|incident| ProviderIncident {
@@ -402,6 +462,11 @@ fn read_opencode(
         description: clip(&description),
         components: affected,
         incidents,
+        console: Some(ConsoleStatus {
+            level: console_level,
+            description: clip(&console_description),
+            incidents: console_incidents,
+        }),
         url: human_url(page),
     })
 }
@@ -415,6 +480,8 @@ pub struct Status {
     pub description: String,
     pub components: Vec<String>,
     pub incidents: Vec<ProviderIncident>,
+    /// Отдельный статус Console API у OpenCode; `unknown` при отсутствии свежих данных.
+    pub console: Option<ConsoleStatus>,
     pub url: String,
     pub fetched_at: Option<DateTime<Utc>>,
     pub changed_at: DateTime<Utc>,
@@ -453,6 +520,9 @@ pub struct ProviderStatusView {
     pub components: Vec<String>,
     /// До трёх незакрытых инцидентов.
     pub incidents: Vec<ProviderIncident>,
+    /// Отдельный статус Console API у OpenCode; отсутствует у остальных провайдеров.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console: Option<ConsoleStatus>,
     /// Страница статуса для человека.
     pub url: String,
     /// Последнее удачное чтение страницы.
@@ -474,6 +544,7 @@ impl From<&Status> for ProviderStatusView {
             description: status.description.clone(),
             components: status.components.clone(),
             incidents: status.incidents.clone(),
+            console: status.console.clone(),
             url: status.url.clone(),
             fetched_at: status.fetched_at.map(wire),
             changed_at: wire(status.changed_at),
@@ -488,6 +559,19 @@ fn status_of(row: &sqlx::postgres::PgRow, now: DateTime<Utc>) -> Result<Status, 
     let expires_at: Option<DateTime<Utc>> = row.try_get("expires_at")?;
     let fresh = fetched_at.is_some() && expires_at.is_some_and(|at| at > now);
     let list = |name: &str| -> Result<Value, sqlx::Error> { row.try_get(name) };
+    let console: Option<ConsoleStatus> = row
+        .try_get::<Option<sqlx::types::Json<ConsoleStatus>>, _>("console")?
+        .map(|stored| stored.0);
+    let console = if fresh {
+        console
+    } else {
+        console.map(|mut status| {
+            status.level = ProviderStatusLevel::Unknown;
+            status.description.clear();
+            status.incidents.clear();
+            status
+        })
+    };
     Ok(Status {
         provider: row.try_get("provider")?,
         level: if fresh {
@@ -498,6 +582,7 @@ fn status_of(row: &sqlx::postgres::PgRow, now: DateTime<Utc>) -> Result<Status, 
         description: row.try_get("description")?,
         components: serde_json::from_value(list("components")?).unwrap_or_default(),
         incidents: serde_json::from_value(list("incidents")?).unwrap_or_default(),
+        console,
         url: row.try_get("url")?,
         fetched_at,
         changed_at: row.try_get("changed_at")?,
@@ -511,7 +596,7 @@ pub async fn load_all(
     now: DateTime<Utc>,
 ) -> Result<HashMap<String, Status>, sqlx::Error> {
     let rows = sqlx::query(
-        "select provider,level,description,components,incidents,url,fetched_at,expires_at,
+        "select provider,level,description,components,incidents,console,url,fetched_at,expires_at,
                 changed_at
            from provider_status order by provider",
     )
@@ -528,7 +613,7 @@ pub async fn load(
     now: DateTime<Utc>,
 ) -> Result<Option<Status>, sqlx::Error> {
     let row = sqlx::query(
-        "select provider,level,description,components,incidents,url,fetched_at,expires_at,
+        "select provider,level,description,components,incidents,console,url,fetched_at,expires_at,
                 changed_at
            from provider_status where provider=$1",
     )
@@ -557,8 +642,11 @@ pub async fn record(
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    let announced: String = sqlx::query_scalar(
-        "select announced_level from provider_status where provider=$1 for update",
+    let (announced, announced_console): (
+        String,
+        Option<sqlx::types::Json<ConsoleStatus>>,
+    ) = sqlx::query_as(
+        "select announced_level,announced_console from provider_status where provider=$1 for update",
     )
     .bind(page.provider)
     .fetch_one(&mut *tx)
@@ -569,7 +657,7 @@ pub async fn record(
                 .unwrap_or(chrono::TimeDelta::minutes(9));
             sqlx::query(
                 "update provider_status set level=$2,description=$3,components=$4,incidents=$5,
-                   url=$6,fetched_at=$7,expires_at=$8,checked_at=$7,failed=false
+                   console=$6,url=$7,fetched_at=$8,expires_at=$9,checked_at=$8,failed=false
                  where provider=$1",
             )
             .bind(page.provider)
@@ -577,6 +665,7 @@ pub async fn record(
             .bind(&reading.description)
             .bind(json!(reading.components))
             .bind(json!(reading.incidents))
+            .bind(reading.console.clone().map(sqlx::types::Json))
             .bind(&reading.url)
             .bind(now)
             .bind(now + lifetime)
@@ -594,12 +683,15 @@ pub async fn record(
     let mut status = load(&mut tx, page.provider, now)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
-    if status.level.as_str() != announced {
+    let console_changed = status.console != announced_console.map(|stored| stored.0);
+    if status.level.as_str() != announced || console_changed {
         sqlx::query(
-            "update provider_status set announced_level=$2,changed_at=$3 where provider=$1",
+            "update provider_status set announced_level=$2,announced_console=$3,changed_at=$4
+              where provider=$1",
         )
         .bind(page.provider)
         .bind(status.level.as_str())
+        .bind(status.console.clone().map(sqlx::types::Json))
         .bind(now)
         .execute(&mut *tx)
         .await?;
@@ -617,21 +709,24 @@ pub async fn record(
 pub async fn retire(pool: &PgPool, now: DateTime<Utc>) -> Result<usize, sqlx::Error> {
     let mut tx = crate::db::begin(pool).await?;
     let announced: Vec<String> = sqlx::query_scalar(
-        "select provider from provider_status where announced_level <> 'unknown'
-         order by provider for update",
+        "select provider from provider_status
+          where announced_level <> 'unknown' or announced_console is not null
+          order by provider for update",
     )
     .fetch_all(&mut *tx)
     .await?;
     sqlx::query(
         "update provider_status set level='unknown',description='',components='[]',
-           incidents='[]',fetched_at=null,expires_at=null,failed=false
-         where fetched_at is not null or level <> 'unknown' or announced_level <> 'unknown'",
+           incidents='[]',console=null,fetched_at=null,expires_at=null,failed=false
+         where fetched_at is not null or level <> 'unknown' or console is not null
+            or announced_level <> 'unknown' or announced_console is not null",
     )
     .execute(&mut *tx)
     .await?;
     for provider in &announced {
         sqlx::query(
-            "update provider_status set announced_level='unknown',changed_at=$2 where provider=$1",
+            "update provider_status set announced_level='unknown',announced_console=null,
+                    changed_at=$2 where provider=$1",
         )
         .bind(provider)
         .bind(now)
@@ -997,6 +1092,7 @@ mod tests {
                 name: "Elevated errors".into(),
                 url: None,
             }],
+            console: None,
             url: "https://status.claude.com".into(),
             fetched_at: Some(changed_at),
             changed_at,
@@ -1140,5 +1236,127 @@ mod tests {
                                     "startedAt": 1}]);
         let reading = read(&serde_json::to_vec(&feed).unwrap(), &page("opencode")).unwrap();
         assert_eq!(reading.incidents[0].name, "Outage on Inference API");
+    }
+
+    fn console_feed(console_status: &str, incidents: Value) -> Vec<u8> {
+        let body = json!({
+            "stale": false,
+            "status": "outage",
+            "components": [
+                {"service": "console", "status": console_status, "reason": "errors"},
+                {"service": "logs", "status": "outage", "reason": "errors"},
+                {"service": "free", "status": "outage", "reason": "errors"},
+                {"service": "payg", "status": "outage", "reason": "errors"},
+                {"service": "go", "status": "operational", "reason": "none"},
+                {"service": "inference", "status": "operational", "reason": "none"}
+            ],
+            "incidents": incidents
+        });
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    #[test]
+    fn opencode_console_incidents_are_separate_from_generation() {
+        let incidents = json!([
+            {"id": "console-1", "service": "console", "startedAt": 1_795_919_972_498i64,
+             "status": "outage", "reason": "errors"},
+            {"id": "console-closed", "service": "console", "startedAt": 1,
+             "resolvedAt": 1_795_920_272_000i64, "status": "outage", "reason": "latency"},
+            {"id": "logs-1", "service": "logs", "startedAt": 1,
+             "status": "outage", "reason": "errors"}
+        ]);
+        let reading = read(&console_feed("outage", incidents), &page("opencode")).unwrap();
+        assert_eq!(reading.level, ProviderStatusLevel::Ok);
+        assert!(reading.components.is_empty());
+        assert!(
+            reading.incidents.is_empty(),
+            "generation incidents do not include console or other services"
+        );
+        let console = reading.console.expect("console is parsed separately");
+        assert_eq!(console.level, ProviderStatusLevel::MajorOutage);
+        assert_eq!(console.description, "Elevated error rates");
+        assert_eq!(
+            console.incidents,
+            [ProviderIncident {
+                name: "Elevated error rates on Console API".into(),
+                url: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn opencode_console_ignores_unrelated_services_and_unknown_statuses() {
+        let reading = read(&console_feed("no_data", json!([])), &page("opencode")).unwrap();
+        assert_eq!(reading.level, ProviderStatusLevel::Ok);
+        assert!(reading.incidents.is_empty());
+        let console = reading.console.expect("console field");
+        assert_eq!(console.level, ProviderStatusLevel::Unknown);
+        assert!(console.incidents.is_empty());
+
+        let body = json!({
+            "stale": false,
+            "status": "major_outage",
+            "components": [
+                {"service": "console", "status": "operational", "reason": "none"},
+                {"service": "logs", "status": "outage", "reason": "errors"},
+                {"service": "free", "status": "outage", "reason": "errors"},
+                {"service": "payg", "status": "outage", "reason": "errors"},
+                {"service": "go", "status": "operational", "reason": "none"},
+                {"service": "inference", "status": "operational", "reason": "none"}
+            ],
+            "incidents": [{"service": "logs", "startedAt": 1, "status": "outage", "reason": "errors"}]
+        });
+        let reading = read(&serde_json::to_vec(&body).unwrap(), &page("opencode")).unwrap();
+        assert_eq!(reading.level, ProviderStatusLevel::Ok);
+        let console = reading.console.expect("console field");
+        assert_eq!(console.level, ProviderStatusLevel::Ok);
+        assert!(console.incidents.is_empty());
+    }
+
+    #[test]
+    fn opencode_console_is_excluded_from_generation_even_when_configured() {
+        let page = with_components("opencode", &["go", "inference", "console"]);
+        let reading = read(&console_feed("outage", json!([])), &page).unwrap();
+        assert_eq!(reading.level, ProviderStatusLevel::Ok);
+        assert!(reading.components.is_empty());
+        assert!(reading.incidents.is_empty());
+        assert_eq!(
+            reading.console.expect("console status").level,
+            ProviderStatusLevel::MajorOutage
+        );
+
+        let only_console = with_components("opencode", &["console"]);
+        let reading = read(&console_feed("outage", json!([])), &only_console).unwrap();
+        assert_eq!(reading.level, ProviderStatusLevel::Unknown);
+        assert!(reading.components.is_empty());
+
+        let generation_outage = json!({
+            "stale": false,
+            "status": "outage",
+            "components": [
+                {"service": "console", "status": "outage", "reason": "errors"},
+                {"service": "go", "status": "outage", "reason": "latency"},
+                {"service": "inference", "status": "operational", "reason": "none"}
+            ],
+            "incidents": [
+                {"id": "console-1", "service": "console", "startedAt": 1, "status": "outage", "reason": "errors"},
+                {"id": "go-1", "service": "go", "startedAt": 1, "status": "outage", "reason": "latency"}
+            ]
+        });
+        let body = serde_json::to_vec(&generation_outage).unwrap();
+        let reading = read(&body, &page).unwrap();
+        assert_eq!(reading.level, ProviderStatusLevel::MajorOutage);
+        assert_eq!(reading.components, ["Go"]);
+        assert_eq!(
+            reading.incidents,
+            [ProviderIncident {
+                name: "Slow responses on Go".into(),
+                url: None,
+            }]
+        );
+        assert_eq!(
+            reading.console.expect("console status").level,
+            ProviderStatusLevel::MajorOutage
+        );
     }
 }

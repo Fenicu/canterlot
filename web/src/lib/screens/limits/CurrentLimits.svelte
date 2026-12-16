@@ -1,6 +1,7 @@
 <script lang="ts">
   import Gauge from '#lib/ui/Gauge.svelte';
   import { timeTip } from '#lib/ui/time-tip.js';
+  import { GO_MISSING_HINT } from '#lib/limits/warnings.js';
   import type { currentBlocks } from './model.js';
   let { blocks }: { blocks: ReturnType<typeof currentBlocks> } = $props();
 </script>
@@ -12,10 +13,15 @@
         <!-- Крупно — самое тесное свежее окно: сколько осталось там, где кончится раньше всего. -->
         {#if block.lead}<p class="lead" data-window={block.lead.key}><b>{block.lead.pct}</b><span>{block.lead.caption}</span></p>
         {:else if block.stale}<p class="lead"><b>устарело</b><span>{block.seen}</span></p>{/if}
-        {#if block.status || block.markers.length || block.providerStatus}<p class="status">{#if block.status}<span class="word">{block.status}</span>{/if}{#each block.markers as marker (marker)}<span class="marker" class:reserve={marker === 'резерв недели'}>{marker}</span>{/each}{#if block.providerStatus}
+        {#if block.status || block.markers.length || block.providerStatus || block.consoleStatus}<p class="status">{#if block.status}<span class="word">{block.status}</span>{/if}{#each block.markers as marker (marker)}<span class="marker" class:reserve={marker === 'резерв недели'}>{marker}</span>{/each}{#if block.providerStatus}
           <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- внешняя страница статуса провайдера -->
-          <a class="pstatus" data-status-tone={block.providerStatus.tone} href={block.providerStatus.url} target="_blank" rel="noopener noreferrer" title={block.providerStatus.title} aria-label={block.providerStatus.title}>{block.providerStatus.company}: {block.providerStatus.text}</a>{/if}</p>{/if}
+          <a class="pstatus" data-status-tone={block.providerStatus.tone} href={block.providerStatus.url} target="_blank" rel="noopener noreferrer" title={block.providerStatus.title} aria-label={block.providerStatus.title}>{block.providerStatus.company}: {block.providerStatus.text}</a>{/if}{#if block.consoleStatus}
+          <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- внешняя страница статуса провайдера -->
+          <a class="pstatus" data-console-status data-status-tone={block.consoleStatus.tone} href={block.consoleStatus.url} target="_blank" rel="noopener noreferrer" title={block.consoleStatus.title} aria-label={block.consoleStatus.title}>{block.consoleStatus.text}</a>{/if}</p>{/if}
       </header>
+      {#each block.catalogWarnings as warning (warning.key)}
+        <p class="catalog-warning" data-catalog-warning>{warning.text} <span>{GO_MISSING_HINT}</span></p>
+      {/each}
       {#each block.credentials as line, index (index)}<p class="credential" data-provider={block.provider} data-tone={line.tone}>{line.text}</p>{/each}
       {#if block.credits.length}
         <ul class="credits" aria-label="Сбросы лимитов">
@@ -82,6 +88,8 @@
   .credential { margin: var(--s0) 0 var(--s6); color: var(--muted); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   .credential[data-tone='warning'] { color: var(--warning); }
   .credential[data-tone='danger'] { color: var(--danger); }
+  .catalog-warning { margin: var(--s0) 0 var(--s6); color: var(--warning); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .catalog-warning span { color: var(--secondary); }
   /* Сбросы лимитов: список под шапкой, срок — тише заголовка. */
   .credits { margin: var(--s0) 0 var(--s6); padding: var(--s0); list-style: none; color: var(--text); font-size: var(--fs-sm); }
   .credits li { overflow-wrap: anywhere; }

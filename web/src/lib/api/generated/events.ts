@@ -1392,6 +1392,45 @@ export interface ProviderStatusChanged {
               url: string | null;
             }
           ];
+      console?: {
+        level: "ok" | "degraded" | "maintenance" | "partial_outage" | "major_outage" | "unknown";
+        description: string;
+        /**
+         * @maxItems 3
+         */
+        incidents:
+          | []
+          | [
+              {
+                name: string;
+                url: string | null;
+              }
+            ]
+          | [
+              {
+                name: string;
+                url: string | null;
+              },
+              {
+                name: string;
+                url: string | null;
+              }
+            ]
+          | [
+              {
+                name: string;
+                url: string | null;
+              },
+              {
+                name: string;
+                url: string | null;
+              },
+              {
+                name: string;
+                url: string | null;
+              }
+            ];
+      };
       url: string;
       fetched_at: Time | null;
       changed_at: Time;
