@@ -6,6 +6,7 @@
   import CardShell from './CardShell.svelte';
   import CodeLines from './CodeLines.svelte';
   import CopyButton from './CopyButton.svelte';
+  import ExecutionSummary from './ExecutionSummary.svelte';
   import type { ShellData } from './defs/shell';
   import type { CardProps } from './types';
   import { columnsFor, DEFAULT_COLUMNS, layoutCommand } from './shellLayout';
@@ -84,6 +85,9 @@
     {#if outputLines > 0}<span>вывод · {outputLines} {fmt.plural(outputLines, ['строка', 'строки', 'строк'])}</span>{/if}
     {#if !env.requested && data.copy !== null}<CopyButton text={data.copy} label="Скопировать команду" />{/if}
   </div>
+  {#each data.summaries as summary, index (index)}
+    <ExecutionSummary {summary} />
+  {/each}
   {#snippet fold()}
     {#if call.result}
       <ToolOutput block={call.result} running={call.state === 'running'} load={env.load} />

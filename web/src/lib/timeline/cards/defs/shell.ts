@@ -1,6 +1,9 @@
 // Команда оболочки: Bash у Claude Code, bash у OpenCode, commandExecution у Codex.
+import { stripAnsi } from '#lib/render/ansi.js';
+import { cleanToolOutput, isLaunchResult } from '#lib/timeline/present.js';
 import { list, str, type JsonObject } from '../json';
 import { clip, firstLine } from '../copy';
+import { nativeEvidenceIncomplete, parseExecutionSummaries, type ExecutionSummary } from '../executionSummary';
 import { bareArgument, callOutcome, type Outcome } from '../outcome';
 import { formatCommand } from '../shell';
 import { layoutCommand, type ShellRow } from '../shellLayout';
@@ -21,6 +24,8 @@ export interface ShellData {
   /** Запущена в фоне: её вывод придёт позже отдельным инструментом. */
   background: boolean;
   outcome: Outcome;
+  /** Компактная сводка настоящего вывода команды; пусто, если доказательств результата нет. */
+  summaries: ExecutionSummary[];
 }
 
 /**
@@ -76,12 +81,34 @@ export function shellCommand(call: CardCall): string {
   return commandSource(call).command;
 }
 
+/**
+ * Вывод для разбора сводки: берём завершённый блок результата без внешнего trim,
+ * чтобы не потерять значимые ведущие пробелы строк (например, первую колонку git status).
+ * Незавершённый, обрезанный или с дырами ревизий блок помечает сводку как фрагмент.
+ */
+function summaryOutput(call: CardCall): { text: string; incomplete: boolean } {
+  const result = call.result;
+  if (!result || result.state === 'streaming' || isLaunchResult(result)) return { text: '', incomplete: true };
+  const text = cleanToolOutput(stripAnsi(result.text));
+  const incomplete = nativeEvidenceIncomplete({
+    block: call.block,
+    result,
+    partial: call.partial,
+    interrupted: call.state === 'interrupted'
+  });
+  return { text, incomplete };
+}
+
 export const shell: CardLogic<ShellData> = {
   label: 'Команда',
   parse(call) {
     const { command, copy } = commandSource(call);
     if (!command) return null;
     const input = call.hasInput ? call.input : {};
+    const outcome = callOutcome(call);
+    const failed = outcome.denied || outcome.failed || (outcome.exit !== null && outcome.exit !== 0) || call.state === 'error';
+    const succeeded = call.state === 'done' && !failed && (outcome.exit === 0 || outcome.exit === null);
+    const parsed = summaryOutput(call);
     return {
       command,
       copy,
@@ -90,7 +117,8 @@ export const shell: CardLogic<ShellData> = {
       description: str(input.description).trim(),
       cwd: str(input.cwd) || str(input.workdir) || str(input.workingDirectory),
       background: input.run_in_background === true,
-      outcome: callOutcome(call)
+      outcome,
+      summaries: parseExecutionSummaries(parsed.text, { command, failed, succeeded, incomplete: parsed.incomplete })
     };
   },
   summary: (_call, data) => (data.description ? clip(data.description, 90) : `Команда: ${clip(firstLine(data.command), 90)}`)

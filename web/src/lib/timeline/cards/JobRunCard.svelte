@@ -7,12 +7,18 @@
   import CardShell from './CardShell.svelte';
   import CodeLines from './CodeLines.svelte';
   import CopyButton from './CopyButton.svelte';
+  import ExecutionSummary from './ExecutionSummary.svelte';
+  import { nativeEvidenceIncomplete, parseExecutionSummaries } from './executionSummary';
   import type { JobCallData } from './defs/jobs';
   import type { CardProps } from './types';
 
   let { call, data, line, link, word, grows, env }: CardProps<JobCallData> = $props();
   /** Столько последних строк вывода видно в раскрытой карточке; остальное — в листе задачи. */
   const SHOWN = 30;
+
+  function bytesOf(text: string): number {
+    return typeof TextEncoder === 'undefined' ? text.length : new TextEncoder().encode(text).length;
+  }
 
   const runtime = runtimeOrNull();
   // Строка задачи живая: событие хаба меняет её на месте; у задачи из истории её читают у хаба один раз.
@@ -38,6 +44,46 @@
   const results = $derived(data.refusal === null ? outputsLine({ state: stateNow, outputsDir: facts ? facts.outputsDir : data.outputsDir || null, outputsNote: facts ? facts.outputsNote : data.outputsNote || null }) : null);
   const all = $derived(data.outputTail.replace(/\n$/, '').split('\n'));
   const lines = $derived(all.slice(-SHOWN).map((text) => ({ text })));
+  const snapshotFinished = $derived(isTerminal(data.state));
+  const failedJob = $derived(
+    stateNow === 'failed' ||
+      stateNow === 'timed_out' ||
+      stateNow === 'lost' ||
+      data.state === 'failed' ||
+      data.state === 'timed_out' ||
+      data.state === 'lost' ||
+      (exit !== null && exit !== 0) ||
+      (data.exitCode !== null && data.exitCode !== 0)
+  );
+  const succeededJob = $derived(
+    !failedJob &&
+      stateNow === 'succeeded' &&
+      data.state === 'succeeded' &&
+      (exit === null || exit === 0) &&
+      (data.exitCode === null || data.exitCode === 0)
+  );
+  // Полнота относится к снимку ответа, а не к позднему живому состоянию задачи:
+  // старый неполный хвост не становится доказательством финальной сводки.
+  const nativeIncomplete = $derived(
+    nativeEvidenceIncomplete({
+      block: call.block,
+      result: call.result,
+      partial: call.partial,
+      interrupted: call.state === 'interrupted'
+    })
+  );
+  const outputIncomplete = $derived(
+    nativeIncomplete ||
+      !snapshotFinished ||
+      data.truncated ||
+      data.outputBytes === null ||
+      (data.outputBytes !== null && data.outputBytes !== bytesOf(data.outputTail))
+  );
+  const summaries = $derived(
+    data.refusal === null
+      ? parseExecutionSummaries(data.outputTail, { failed: failedJob, succeeded: succeededJob, incomplete: outputIncomplete })
+      : []
+  );
 </script>
 
 <!-- Команда на месте: строка называет машину и задачу, справа живое состояние, раскрытие показывает хвост вывода. -->
@@ -54,6 +100,10 @@
       {#if results.note}<p class="note" data-role="job-outputs-note">{results.note}</p>{/if}
     </div>
   {/if}
+  {#if data.refusal === null && data.lateReport}<p class="note" data-role="job-late">Воркер сообщил об итоге после потери связи; состояние осталось прежним</p>{/if}
+  {#each summaries as summary, index (index)}
+    <ExecutionSummary {summary} />
+  {/each}
   {#snippet fold()}
     {#if data.outputTail}
       {#if all.length > lines.length || data.truncated}<p class="note">Последние {lines.length} из {all.length} строк</p>{/if}
