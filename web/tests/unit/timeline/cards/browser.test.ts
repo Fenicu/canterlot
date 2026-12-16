@@ -154,15 +154,15 @@ describe('browser cards', () => {
   });
 
   it('navigate_back_forward_and_reload_say_their_word', () => {
-    expect(card<BrowserData>(made('mcp__agent-f__navigate', { action: 'back' }, CLICK))!.line).toBe('Назад');
-    expect(card<BrowserData>(made('mcp__agent-f__navigate', { action: 'forward' }, CLICK))!.line).toBe('Вперёд');
-    expect(card<BrowserData>(made('mcp__agent-f__navigate', { action: 'reload' }, CLICK))!.line).toBe('Обновила страницу');
+    expect(card<BrowserData>(made('mcp__agent-f__navigate', { action: 'back' }, CLICK))!.line).toBe('Назад · Example Console · example.com');
+    expect(card<BrowserData>(made('mcp__agent-f__navigate', { action: 'forward' }, CLICK))!.line).toBe('Вперёд · Example Console · example.com');
+    expect(card<BrowserData>(made('mcp__agent-f__navigate', { action: 'reload' }, CLICK))!.line).toBe('Обновила страницу · Example Console · example.com');
     expect(card<BrowserData>(made('mcp__agent-f__navigate', { url: 'https://example.com/console/go' }, CLICK))!.line).toBe('Открыла: Example Console · example.com');
   });
 
   it('click_names_the_element_and_shows_shortened_effects', () => {
     const resolved = card<BrowserData>(made('mcp__agent-f__click', { ref: 'e508' }, CLICK))!;
-    expect(resolved.line).toBe('Нажала «Manage subscription»');
+    expect(resolved.line).toBe('Нажала «Manage subscription» → появилось окно «Manage subscription»');
     expect(resolved.data.effects).toEqual(['появилось окно «Manage subscription»']);
     expect(resolved.data.changes).toEqual([]);
   });
@@ -327,9 +327,9 @@ describe('browser card mounted for genuine harness names', () => {
   });
 
   it.each([
-    ['agent_f_blue7.click', 'agent_f_blue7 · Нажала «Manage subscription»'],
+    ['agent_f_blue7.click', 'agent_f_blue7 · Нажала «Manage subscription» → появилось окно «Manage subscription»'],
     ['agent_f_mini2.open_tab', 'agent_f_mini2 · Открыла: Example Console · example.com'],
-    ['mcp__plugin_sample7_agent_f_blue7__click', 'agent_f_blue7 · Нажала «Manage subscription»']
+    ['mcp__plugin_sample7_agent_f_blue7__click', 'agent_f_blue7 · Нажала «Manage subscription» → появилось окно «Manage subscription»']
   ])('mounts %s with its line', (toolName, line) => {
     const call = made(toolName, toolName.endsWith('open_tab') ? { url: 'https://example.com/console/go' } : { selector: '#save' }, CLICK);
     const resolved = card<BrowserData>(call)!;
