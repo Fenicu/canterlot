@@ -1892,7 +1892,11 @@ async fn later_run_does_not_replace_a_held_result() {
     .await
     .unwrap();
     let t1 = now + TimeDelta::seconds(1);
-    add_answer_run(&f.pool, f.machine, f.child, execution, t1, 1, "answer one").await;
+    let answer = format!(
+        "answer one\n{}\nWAITING FOR FAST JOB example",
+        "я".repeat(12_000)
+    );
+    add_answer_run(&f.pool, f.machine, f.child, execution, t1, 1, &answer).await;
     f.refresh_id(f.child, now + TimeDelta::seconds(2)).await;
     assert_eq!(alarm_state(&f.pool, alarm_id(&armed)).await.0, "fired");
 
@@ -1918,6 +1922,12 @@ async fn later_run_does_not_replace_a_held_result() {
     let inputs = f.alarm_inputs().await;
     let text = &inputs[0].0;
     assert!(text.contains("answer one"), "{text}");
+    assert!(text.contains("WAITING FOR FAST JOB example"), "{text}");
+    assert!(text.contains("truncated") && text.contains("next_offset"));
+    assert!(
+        text.len() < 3 * 1024,
+        "one compact result plus alarm header"
+    );
     assert!(
         !text.contains("answer two"),
         "a later run does not replace the held result: {text}"
@@ -2232,27 +2242,36 @@ async fn settle_after_deadline_keeps_the_timeout() {
     );
 }
 
-/// Двадцать пачек по две цели с ответами по 8 КиБ: их общий текст не влезает в один ввод.
-async fn arm_large_batches(f: &Fx, now: DateTime<Utc>) -> Vec<(Uuid, Uuid)> {
-    let mut pairs = Vec::new();
+// Даже после сокращения до 2 КиБ на цель двадцать пачек не влезают в один ввод.
+const LARGE_BATCH_TARGETS: usize = 7;
+
+async fn large_batch_targets(f: &Fx) -> Vec<Uuid> {
+    let mut targets = Vec::new();
+    for _ in 0..LARGE_BATCH_TARGETS {
+        targets.push(testkit::seed_conversation(&f.pool, f.owner, f.machine).await);
+    }
+    targets
+}
+
+async fn arm_large_batches(f: &Fx, now: DateTime<Utc>) {
+    let mut batches = Vec::new();
     for n in 0..20 {
-        let one = testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
-        let two = testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
+        let targets = large_batch_targets(f).await;
         f.call(
             "alarms.set",
             json!({
-                "when": {"kind": "session_state", "session_ids": [one, two], "all": true},
+                "when": {"kind": "session_state", "session_ids": targets, "all": true},
                 "batch": true,
                 "key": format!("wave-{n}")
             }),
         )
         .await
         .unwrap();
-        pairs.push((one, two));
+        batches.push(targets);
     }
     // Блоки ответов должны быть позже взвода подписки, иначе окно итога их не увидит.
-    for (one, two) in &pairs {
-        for (target, n) in [(one, 1_i64), (two, 2_i64)] {
+    for targets in batches {
+        for (n, target) in (1_i64..).zip(targets) {
             let execution = Uuid::now_v7();
             sqlx::query(
                 "insert into executions(id,conversation_id,generation,state,outcome)
@@ -2278,11 +2297,9 @@ async fn arm_large_batches(f: &Fx, now: DateTime<Utc>) -> Vec<(Uuid, Uuid)> {
             .execute(&f.pool)
             .await
             .unwrap();
+            f.refresh_id(target, now + TimeDelta::seconds(2)).await;
         }
-        f.refresh_id(*one, now + TimeDelta::seconds(2)).await;
-        f.refresh_id(*two, now + TimeDelta::seconds(2)).await;
     }
-    pairs
 }
 
 /// Отпущенный пачкой итог несёт свою границу: цель успевает сходить ещё раз до
@@ -2313,16 +2330,25 @@ async fn released_batch_event_keeps_the_held_answer() {
     .execute(&f.pool)
     .await
     .unwrap();
-    add_answer_run(
+    let answer = format!(
+        "held answer\n{}\nКакой вариант выбрать?",
+        "длинный список\n".repeat(3000)
+    );
+    let command = add_answer_run(
         &f.pool,
         f.machine,
         f.child,
         execution,
         now + TimeDelta::seconds(1),
         1,
-        "held answer",
+        &answer,
     )
     .await;
+    let block: Uuid = sqlx::query_scalar("select block_id from blocks where input_command_id=$1")
+        .bind(command)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
     f.refresh_id(f.child, now + TimeDelta::seconds(2)).await;
     assert_eq!(
         alarm_state(&f.pool, alarm_id(&armed)).await.0,
@@ -2356,7 +2382,7 @@ async fn released_batch_event_keeps_the_held_answer() {
             .fired,
         1
     );
-    let (text, _): (String, Option<Value>) = sqlx::query_as(
+    let (text, origin): (String, Value) = sqlx::query_as(
         "select content->0->>'text',origin from inputs where conversation_id=$1
          order by input_seq desc limit 1",
     )
@@ -2365,6 +2391,19 @@ async fn released_batch_event_keeps_the_held_answer() {
     .await
     .unwrap();
     assert!(text.contains("held answer"), "{text}");
+    assert!(text.len() <= 2048 && text.contains("Какой вариант выбрать?"));
+    assert!(text.contains(&format!(
+        "session_inspect(session_id={}, block_id={block}, offset=0)",
+        f.child
+    )));
+    assert!(text.contains("next_offset") && text.contains("truncated"));
+    assert_eq!(origin["from"], json!(f.child));
+    assert_eq!(origin["event"]["answer_block_id"], json!(block));
+    assert_eq!(origin["event"]["answer_bytes"], json!(answer.len()));
+    assert_eq!(
+        origin["event"]["answer"],
+        json!(answer.chars().take(8192).collect::<String>())
+    );
     assert!(
         !text.contains("newer answer"),
         "the released event keeps the held boundary: {text}"
@@ -2440,21 +2479,22 @@ async fn already_settled_target_completes_a_batch_without_the_deadline() {
     assert!(batch.0.contains(&f.child2.to_string()), "{}", batch.0);
 }
 
-/// Двадцать сторожевых пачек по две устоявшиеся цели с ответами по 8 КиБ: к сроку
+/// Двадцать сторожевых пачек с ответами по 8 КиБ: к сроку
 /// накопленные итоги не влезают в один ввод, а задание срока — одно из срабатывающих.
 async fn arm_timeout_batches(f: &Fx, now: DateTime<Utc>) -> Vec<Uuid> {
     let still = testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
     let mut alarms = Vec::new();
     for n in 0..20 {
-        let one = testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
-        let two = testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
+        let targets = large_batch_targets(f).await;
+        let mut watched = targets.clone();
+        watched.push(still);
         let armed = f
             .call(
                 "alarms.set",
                 json!({
                     "when": {
                         "kind": "session_state",
-                        "session_ids": [one, two, still],
+                        "session_ids": watched,
                         "all": true
                     },
                     "batch": true,
@@ -2466,7 +2506,7 @@ async fn arm_timeout_batches(f: &Fx, now: DateTime<Utc>) -> Vec<Uuid> {
             .await
             .unwrap();
         alarms.push(alarm_id(&armed));
-        for (target, seq) in [(one, 1_i64), (two, 2_i64)] {
+        for (seq, target) in (1_i64..).zip(targets) {
             let execution = Uuid::now_v7();
             sqlx::query(
                 "insert into executions(id,conversation_id,generation,state,outcome)
@@ -2645,11 +2685,11 @@ async fn abandoned_timeout_continuation_finalizes_every_remaining_alarm() {
     .await;
     assert_eq!(undelivered, 0, "no fired alarm is left without a job");
 
-    // Каждая пачка держит по два итога: отпускаем ровно по одному заданию на итог.
+    // Отпускаем ровно по одному заданию на каждый итог оставшихся пачек.
     let released = f.event_jobs().await;
     assert_eq!(
         released,
-        remaining.len() as i64 * 2,
+        (remaining.len() * LARGE_BATCH_TARGETS) as i64,
         "every held summary is released once"
     );
     sch.tick(later + TimeDelta::seconds(3)).await.unwrap();

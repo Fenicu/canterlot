@@ -616,7 +616,7 @@ async fn event_message(
             if event.asks_in_text {
                 facts.asks_in_text = Some(true);
             }
-            let text = summary::render(&summary);
+            let text = summary.notice(summary::TEXT_LIMIT, Some(&facts));
             let origin = json!({"kind":"event","from":id,"title":summary.title,"harness":summary.harness,"model":summary.model,"chain_depth":depth,"event":facts});
             (text, origin)
         }

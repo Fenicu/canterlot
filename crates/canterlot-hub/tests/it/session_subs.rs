@@ -609,6 +609,79 @@ async fn subscription_survives_subscriber_restart(pool: PgPool) {
     assert_eq!(delivered(&pool, p.subscriber).await.len(), 1);
 }
 
+async fn compact_question_survives_sender_redaction(pool: PgPool) {
+    let p = pair(&pool).await;
+    sqlx::query("update conversations set title='Private task', model='private-model' where id=$1")
+        .bind(p.target)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let execution = start(&pool, p.owner, p.target).await;
+    let now = Utc::now();
+    long_idle(&pool, p.target, now).await;
+    subscribe(&pool, &p).await;
+    let block = Uuid::now_v7();
+    let answer = format!("Report\n{}\n\nShould I continue?", "details\n".repeat(5000));
+    sqlx::query(
+        "insert into blocks(block_id,execution_id,conversation_id,kind,state,rev,content,created_seq,parent_block_id)
+         values($1,$2,$3,'text','final',1,$4,1,null),
+               ($5,$2,$3,'reasoning','final',1,'hidden reasoning',2,null),
+               ($6,$2,$3,'text','final',1,'hidden nested text',3,$1)",
+    )
+    .bind(block)
+    .bind(execution.execution_id)
+    .bind(p.target)
+    .bind(&answer)
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await
+    .unwrap();
+    refresh_at(&pool, p.target, now).await;
+    refresh_at(&pool, p.target, now + TimeDelta::seconds(15)).await;
+    scheduler(&pool)
+        .tick(now + TimeDelta::seconds(20))
+        .await
+        .unwrap();
+    let inputs = delivered(&pool, p.subscriber).await;
+    assert_eq!(inputs.len(), 1);
+    let (text, origin, _) = &inputs[0];
+    assert!(text.len() <= 2048 && text.contains("Should I continue?"));
+    assert!(text.contains("Question in text") && text.contains("truncated"));
+    assert!(text.contains(&format!("block_id={block}, offset=0")));
+    assert_eq!(origin["event"]["asks_in_text"], true);
+    assert!(!text.contains("hidden") && !origin.to_string().contains("hidden"));
+    let original: String = sqlx::query_scalar("select content from blocks where block_id=$1")
+        .bind(block)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(original, answer);
+
+    executions::set_state(
+        &pool,
+        execution.execution_id,
+        ExecutionState::Stopped,
+        Some("machine_rebooted"),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    delete(&pool, &p, p.target, "delete-reporter")
+        .await
+        .unwrap();
+    let inputs = delivered(&pool, p.subscriber).await;
+    let (text, origin, _) = &inputs[0];
+    assert_eq!(
+        origin,
+        &json!({"kind":"event","chain_depth":0,"sender_deleted":true})
+    );
+    assert!(text.contains("not the owner") && text.contains("Should I continue?"));
+    for private in ["Private task", "private-model", &p.target.to_string()] {
+        assert!(!text.contains(private), "{text}");
+    }
+}
+
 async fn stalled_fires_once_per_episode(pool: PgPool) {
     let p = pair(&pool).await;
     let execution = start(&pool, p.owner, p.target).await;
@@ -2648,6 +2721,7 @@ async fn subscription_delivery_cases() {
         turn_shorter_than_debounce_still_fires,
         refresh_results_do_not_depend_on_subscriptions,
         subscription_survives_subscriber_restart,
+        compact_question_survives_sender_redaction,
         explicit_subscribe_skips_the_state_already_settled,
         idle_closes_and_send_rearms,
         idle_summary_names_armed_alarms_without_their_notes,

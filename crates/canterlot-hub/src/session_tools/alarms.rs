@@ -3782,7 +3782,7 @@ async fn render_one_in_tx(
         )
         .await?
         {
-            text.push_str(&summary::render_bounded(&built, budget));
+            text.push_str(&built.notice(budget, None));
         } else {
             text.push_str(&format!(
                 "[canterlot] Session {target} is now {}; its summary is gone.",

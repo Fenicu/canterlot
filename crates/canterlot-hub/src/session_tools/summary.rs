@@ -18,6 +18,8 @@ use crate::{
     test_summary::{TestFreshness, TestSummary},
 };
 
+mod notice;
+
 /// Предел итогового ответа в тексте события.
 pub const ANSWER_LIMIT: usize = 8192;
 /// Предел всего текста события.
@@ -119,10 +121,25 @@ struct Git {
     files: Vec<File>,
 }
 
+type AnswerRow = (Uuid, String, i64, String);
+
 struct Answer {
     block_id: Uuid,
     head: String,
     total_bytes: usize,
+    /// Конец того же блока для короткого уведомления, не часть отчёта в ленте.
+    tail: String,
+}
+
+impl From<AnswerRow> for Answer {
+    fn from((block_id, head, total, tail): AnswerRow) -> Self {
+        Self {
+            block_id,
+            head,
+            total_bytes: total.max(0) as usize,
+            tail,
+        }
+    }
 }
 
 enum Detail {
@@ -484,9 +501,9 @@ pub async fn build_bounded(
     }
     // Ответ удержанного итога — по идентичности хода или по последовательности блоков хаба,
     // снятой при удержании. Без границы действует прежнее окно подписки.
-    let answer: Option<(Uuid, String, i64)> = if let Some(boundary) = boundary {
+    let answer: Option<AnswerRow> = if let Some(boundary) = boundary {
         sqlx::query_as(
-            "select block_id,left(content,$5::int),octet_length(content)::bigint from blocks
+            "select block_id,left(content,$5::int),octet_length(content)::bigint,right(content,$6::int) from blocks
                  where conversation_id=$1 and kind='text' and parent_block_id is null
                    and btrim(content) <> '' and canterlot_rewound_block(block_id) is null
                    and (input_command_id = any($3)
@@ -499,11 +516,12 @@ pub async fn build_bounded(
         .bind(&boundary.command_ids)
         .bind(boundary.block_seq)
         .bind(ANSWER_LIMIT as i32)
+        .bind(notice::LIMIT as i32)
         .fetch_optional(&mut *conn)
         .await?
     } else {
         sqlx::query_as(
-            "select block_id,left(content,$4::int),octet_length(content)::bigint from blocks
+            "select block_id,left(content,$4::int),octet_length(content)::bigint,right(content,$5::int) from blocks
                  where conversation_id=$1 and kind='text' and parent_block_id is null
                    and btrim(content) <> '' and canterlot_rewound_block(block_id) is null
                    and (input_command_id = any($2)
@@ -514,6 +532,7 @@ pub async fn build_bounded(
         .bind(&run_ids)
         .bind(armed_at)
         .bind(ANSWER_LIMIT as i32)
+        .bind(notice::LIMIT as i32)
         .fetch_optional(&mut *conn)
         .await?
     };
@@ -524,11 +543,7 @@ pub async fn build_bounded(
     .bind(target_id)
     .fetch_one(&mut *conn)
     .await?;
-    let answer = answer.map(|(block_id, head, total)| Answer {
-        block_id,
-        head,
-        total_bytes: total.max(0) as usize,
-    });
+    let answer = answer.map(Answer::from);
     // Автопинок: число толчков и последние сигналы видны и обычному итогу, и пачке.
     let nudge_rule: Option<(i32, String)> =
         sqlx::query_as("select total,state from nudge_rules where conversation_id=$1")
@@ -562,7 +577,7 @@ pub async fn build_bounded(
                 .map(|boundary| boundary.command_ids.as_slice())
                 .unwrap_or(run_ids.as_slice());
             let query = format!(
-                "select block_id,left(content,$5::int),octet_length(content)::bigint from blocks
+                "select block_id,left(content,$5::int),octet_length(content)::bigint,right(content,$6::int) from blocks
                  where conversation_id=$1 and kind='text' and parent_block_id is null
                    and {} and btrim(content) <> '' and block_id<>$2
                    and canterlot_rewound_block(block_id) is null
@@ -572,19 +587,16 @@ pub async fn build_bounded(
                  order by created_seq desc,created_at desc limit 1",
                 crate::agents::main_agent_filter("agent")
             );
-            sqlx::query_as::<_, (Uuid, String, i64)>(sqlx::AssertSqlSafe(query))
+            sqlx::query_as::<_, AnswerRow>(sqlx::AssertSqlSafe(query))
                 .bind(target_id)
                 .bind(latest.block_id)
                 .bind(commands)
                 .bind(armed_at)
                 .bind(ANSWER_LIMIT as i32)
+                .bind(notice::LIMIT as i32)
                 .fetch_optional(&mut *conn)
                 .await?
-                .map(|(block_id, head, total)| Answer {
-                    block_id,
-                    head,
-                    total_bytes: total.max(0) as usize,
-                })
+                .map(Answer::from)
         }
         _ => None,
     };
@@ -1023,7 +1035,7 @@ pub fn render(summary: &SessionSummary) -> String {
     render_bounded(summary, TEXT_LIMIT)
 }
 
-/// Тот же итог, но не длиннее `limit`: пачка делит общий предел поровну между целями.
+/// Полный итог с ограничением длины. Для очереди подписчика есть отдельный короткий текст.
 pub fn render_bounded(summary: &SessionSummary, limit: usize) -> String {
     let mut head = format!(
         "[canterlot] Session \"{}\" (id {}, {}, model {}) is now {}.\n",
@@ -1116,7 +1128,7 @@ pub fn render_bounded(summary: &SessionSummary, limit: usize) -> String {
 }
 
 impl SessionSummary {
-    /// Факты для ленты владельца: текст события остаётся прежним.
+    /// Факты для ленты владельца не зависят от сокращения уведомления.
     pub fn hub_event(&self) -> HubEvent {
         let kind = match self.state.as_str() {
             "idle" => "session_result",
