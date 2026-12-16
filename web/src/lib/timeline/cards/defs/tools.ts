@@ -1,6 +1,7 @@
 // Навыки, Taiga, Context7, вопрос владельцу, субагент и служебные вызовы.
 import { bool, isObject, list, num, obj, str, strings, type Json, type JsonObject } from '../json';
 import { clip, say } from '../copy';
+import { resultIncomplete } from '../receipt';
 import { mcpOperationName } from './mcpOps';
 import type { CardCall, CardLogic } from '../types';
 
@@ -522,7 +523,49 @@ export const taiga: CardLogic<TaigaData> = {
 
 /* ------------------------------------------------------------------ Context7 */
 
-export type DocsAction = 'resolve' | 'docs' | 'read' | 'grep' | 'glob' | 'find' | 'upgrade' | 'feedback';
+export type DocsAction =
+  | 'resolve'
+  | 'docs'
+  | 'read'
+  | 'grep'
+  | 'glob'
+  | 'find'
+  | 'upgrade'
+  | 'feedback'
+  | 'calls'
+  | 'callees'
+  | 'trace'
+  | 'search'
+  | 'impact'
+  | 'map'
+  | 'diff';
+
+export interface DocsCandidate {
+  title: string;
+  id: string;
+  description: string;
+  /** Всего сниппетов у библиотеки по данным ответа; отсутствие числа — не ноль. */
+  snippets: number | null;
+  reputation: string;
+  benchmark: string;
+  /** Релевантность или место показываем только если их прислал сам ответ. */
+  relevance: string;
+  rank: string;
+}
+
+export interface DocsSection {
+  title: string;
+}
+
+export interface DocsExample {
+  lang: string;
+  code: string;
+  source: string;
+  /** Код сокращён границами карточки; полный текст остаётся в раскрытии. */
+  truncated: boolean;
+  /** В коде скрыты небезопасные части URL или похожие на секреты значения. */
+  redacted: boolean;
+}
 
 export interface DocsData {
   library: string;
@@ -538,7 +581,34 @@ export interface DocsData {
   symbol: string;
   fromVersion: string;
   toVersion: string;
+  from: string;
+  to: string;
+  query: string;
+  candidates: DocsCandidate[];
+  sections: DocsSection[];
+  examples: DocsExample[];
+  /** Сколько примеров реально вернул ответ; `null`, если ответ не разобран целиком. */
+  exampleTotal: number | null;
+  /** Всего сниппетов библиотеки из шапки ответа; не путать с числом примеров ответа. */
+  snippetTotal: number | null;
+  reputation: string;
+  benchmark: string;
+  requestedVersion: string;
+  servedVersion: string;
+  error: string;
+  /** Нативный ответ инструмента неполон: счётчики и фрагменты нельзя считать полными. */
+  incomplete: boolean;
 }
+
+const DOCS_PARSE_CHARS = 200_000;
+const DOCS_PARSE_LINES = 4000;
+const DOCS_CANDIDATES_PARSE = 32;
+const DOCS_SECTIONS_PARSE = 64;
+const DOCS_EXAMPLES_PARSE = 32;
+const DOCS_EXAMPLE_LINES = 20;
+const DOCS_EXAMPLE_CHARS = 1200;
+export const CONTEXT7_MAX_SECTIONS = 12;
+export const CONTEXT7_MAX_EXAMPLES = 4;
 
 function libraryName(id: string): string {
   const parts = id.split('/').filter(Boolean);
@@ -573,6 +643,371 @@ function baseName(raw: string): string {
   return parts.at(-1) ?? '';
 }
 
+function cleanSource(raw: string): string {
+  const cleaned = cleanSubject(raw);
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
+    try {
+      const url = new URL(cleaned);
+      url.username = '';
+      url.password = '';
+      url.search = '';
+      url.hash = '';
+      return clip(url.href, 200);
+    } catch {
+      return clip(cleaned, 200);
+    }
+  }
+  return clip(cleaned, 200);
+}
+
+function sanitizeSnippetUrl(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+const SENSITIVE_SEGMENTS = new Set([
+  'password',
+  'passwd',
+  'passphrase',
+  'secret',
+  'secrets',
+  'token',
+  'tokens',
+  'credential',
+  'credentials',
+  'authorization',
+  'bearer'
+]);
+const SENSITIVE_KEY_PREFIXES = new Set([
+  'api',
+  'access',
+  'private',
+  'secret',
+  'client',
+  'auth',
+  'credential',
+  'credentials',
+  'oauth',
+  'session',
+  'account',
+  'refresh',
+  'bearer',
+  'personal',
+  'admin',
+  'root',
+  'master',
+  'db',
+  'database'
+]);
+const SENSITIVE_COMPOUND_KEY = /^(?:api|access|private|secret|client|auth|credential|credentials|oauth|session|account|refresh|bearer|personal|admin|root|master|db|database)key$/;
+const SENSITIVE_ROOTS = ['password', 'passwd', 'passphrase', 'secret', 'token', 'credential', 'authorization', 'bearer'];
+const SENSITIVE_COMPACT_SUFFIX = /^(?:s|es|id|ids|name|names|value|values|key|keys|hash|header|headers|string|str|text|field|fields|env|config|data|file|path|url|uri|length|size|count|expiry|expires|type|source|pool|store|manager|provider|client|server|service|code|token|secret|password|passwd)?$/;
+
+function splitSnippetIdentifier(identifier: string): string[] {
+  const spaced = identifier
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  return spaced
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((part) => part.toLowerCase().replace(/\d+$/, ''))
+    .filter(Boolean);
+}
+
+function isSensitiveSnippetIdentifier(identifier: string): boolean {
+  const parts = splitSnippetIdentifier(identifier);
+  if (parts.some((part) => SENSITIVE_SEGMENTS.has(part))) return true;
+  if (parts.includes('key') && parts.some((part) => part !== 'key' && SENSITIVE_KEY_PREFIXES.has(part))) return true;
+  const compact = identifier.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (SENSITIVE_COMPOUND_KEY.test(compact)) return true;
+  for (const root of SENSITIVE_ROOTS) {
+    if (compact === root || compact === `${root}s`) return true;
+    if (compact.endsWith(root)) {
+      const prefix = compact.slice(0, -root.length);
+      if (prefix.length >= 2) return true;
+    }
+    if (compact.startsWith(root)) {
+      const suffix = compact.slice(root.length);
+      if (SENSITIVE_COMPACT_SUFFIX.test(suffix)) return true;
+    }
+  }
+  return false;
+}
+
+function isSensitiveSnippetLine(line: string): boolean {
+  for (const identifier of line.match(/[A-Za-z][A-Za-z0-9_-]*/g) ?? []) {
+    if (isSensitiveSnippetIdentifier(identifier)) return true;
+  }
+  return false;
+}
+
+/** Убирает из удобного фрагмента небезопасные части ссылок и закрыто скрывает подозрительные строки. */
+function sanitizeSnippetLine(line: string): { text: string; redacted: boolean; blocked: boolean } {
+  if (isSensitiveSnippetLine(line)) return { text: '…', redacted: true, blocked: true };
+  let redacted = false;
+  let blocked = false;
+  const text = line.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>]+/gi, (match) => {
+    const tail = /[.,;:!?]+$/.exec(match)?.[0] ?? '';
+    const core = tail ? match.slice(0, -tail.length) : match;
+    const safe = sanitizeSnippetUrl(core);
+    if (safe === null) {
+      redacted = true;
+      blocked = true;
+      return match;
+    }
+    if (safe + tail !== match) redacted = true;
+    return safe + tail;
+  });
+  if (blocked) return { text: '…', redacted: true, blocked: true };
+  return { text, redacted, blocked: false };
+}
+
+function cleanError(output: string): string {
+  const line = output.slice(0, 4096).split('\n').find((part) => part.trim())?.trim() ?? '';
+  const match = /^([a-z_]+):\s*(.+)$/.exec(line);
+  return subject(match?.[2] ?? line, 160);
+}
+
+function reputationLabel(value: string): string {
+  const lower = value.trim().toLowerCase();
+  if (lower === 'high' || lower === 'высокая') return 'высокая';
+  if (lower === 'medium' || lower === 'средняя') return 'средняя';
+  if (lower === 'low' || lower === 'низкая') return 'низкая';
+  return subject(value, 40);
+}
+
+/** Целое из поля ответа; «примерно» и диапазоны не превращаем в число. */
+function intValue(raw: string): number | null {
+  const match = /^(\d[\d\s,_]*)/.exec(raw.trim());
+  if (!match) return null;
+  const digits = match[1]!.replace(/\D/g, '');
+  if (!digits) return null;
+  const value = Number.parseInt(digits, 10);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function fieldOf(line: string): { key: string; value: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const withoutBullet = trimmed.replace(/^(?:[-*]|\d+[.)])\s+/, '');
+  const field = /^([A-Za-z][A-Za-z0-9 _-]*?)\s*:\s*(.*)$/.exec(withoutBullet);
+  if (!field) return null;
+  return { key: field[1]!.trim().toLowerCase().replace(/[\s_-]+/g, ' '), value: field[2]!.trim() };
+}
+
+function parseResolveCandidates(output: string): DocsCandidate[] {
+  if (!output) return [];
+  const lines = output.slice(0, DOCS_PARSE_CHARS).split('\n').slice(0, DOCS_PARSE_LINES);
+  const candidates: DocsCandidate[] = [];
+  let current: DocsCandidate | null = null;
+  const blank = (): DocsCandidate => ({ title: '', id: '', description: '', snippets: null, reputation: '', benchmark: '', relevance: '', rank: '' });
+  for (const rawLine of lines) {
+    const field = fieldOf(rawLine);
+    if (!field) continue;
+    const { key, value } = field;
+    if (key === 'title' || key === 'name') {
+      if (current && (current.title || current.id)) {
+        candidates.push(current);
+        current = null;
+        if (candidates.length >= DOCS_CANDIDATES_PARSE) break;
+      }
+      if (!current) current = blank();
+      current.title = subject(value, 80);
+      continue;
+    }
+    if (key === 'context7 compatible library id' || key === 'context7-compatible library id' || key === 'library id' || key === 'context7compatiblelibraryid') {
+      if (!current) current = blank();
+      current.id = subject(value, 160);
+      continue;
+    }
+    if (!current) continue;
+    switch (key) {
+      case 'description':
+        current.description = subject(value, 200);
+        break;
+      case 'code snippets':
+      case 'total snippets':
+      case 'snippets':
+        current.snippets = intValue(value);
+        break;
+      case 'source reputation':
+      case 'reputation':
+        current.reputation = reputationLabel(value);
+        break;
+      case 'benchmark score':
+      case 'benchmark':
+        current.benchmark = subject(value, 24);
+        break;
+      case 'relevance':
+      case 'relevance score':
+        current.relevance = subject(value, 24);
+        break;
+      case 'rank':
+        current.rank = subject(value, 24);
+        break;
+      default:
+        break;
+    }
+  }
+  if (current && (current.title || current.id)) candidates.push(current);
+  return candidates.filter((item) => item.title || item.id).slice(0, DOCS_CANDIDATES_PARSE);
+}
+
+function fenceOpen(line: string): { char: string; len: number; info: string } | null {
+  const match = /^\s*(`{3,}|~{3,})\s*([^\s`]*)/.exec(line);
+  if (!match) return null;
+  const marker = match[1]!;
+  return { char: marker[0]!, len: marker.length, info: match[2] ?? '' };
+}
+
+function fenceClose(line: string, char: string, len: number): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < len) return false;
+  for (const item of trimmed) if (item !== char) return false;
+  return true;
+}
+
+function boundExampleCode(lines: string[], more: boolean): { code: string; truncated: boolean } {
+  const kept = lines.slice(0, DOCS_EXAMPLE_LINES);
+  let code = kept.join('\n');
+  let truncated = more;
+  if (code.length > DOCS_EXAMPLE_CHARS) {
+    code = code.slice(0, DOCS_EXAMPLE_CHARS).trimEnd();
+    truncated = true;
+  }
+  return { code: truncated ? `${code}\n…` : code, truncated };
+}
+
+interface ParsedDocs {
+  sections: DocsSection[];
+  examples: DocsExample[];
+  exampleTotal: number | null;
+  snippetTotal: number | null;
+  reputation: string;
+  benchmark: string;
+  servedVersion: string;
+}
+
+function parseDocsOutput(output: string, incomplete = false): ParsedDocs {
+  const rawLines = output.slice(0, DOCS_PARSE_CHARS).split('\n');
+  const capped = output.length > DOCS_PARSE_CHARS || rawLines.length > DOCS_PARSE_LINES;
+  const lines = rawLines.slice(0, DOCS_PARSE_LINES);
+  const sections: DocsSection[] = [];
+  const examples: DocsExample[] = [];
+  let exampleCount = 0;
+  let inFence: { char: string; len: number; lang: string } | null = null;
+  let codeLines: string[] = [];
+  let codeMore = false;
+  let codeRedacted = false;
+  let codeBlocked = false;
+  let currentSource = '';
+  let snippetTotal: number | null = null;
+  let reputation = '';
+  let benchmark = '';
+  let servedVersion = '';
+  let section = 0;
+  let lastExampleSection = -1;
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\r$/, '');
+    if (inFence) {
+      if (fenceClose(line, inFence.char, inFence.len)) {
+        exampleCount += 1;
+        if (examples.length < DOCS_EXAMPLES_PARSE) {
+          const bounded = boundExampleCode(codeLines, codeMore);
+          examples.push({
+            lang: inFence.lang,
+            code: codeBlocked ? '…' : bounded.code,
+            source: currentSource,
+            truncated: codeBlocked ? false : bounded.truncated,
+            redacted: codeRedacted || codeBlocked
+          });
+          lastExampleSection = section;
+        }
+        inFence = null;
+        codeLines = [];
+        codeMore = false;
+        codeRedacted = false;
+        codeBlocked = false;
+      } else if (codeLines.length < DOCS_EXAMPLE_LINES) {
+        const clean = sanitizeSnippetLine(line);
+        if (clean.redacted) codeRedacted = true;
+        if (clean.blocked) codeBlocked = true;
+        codeLines.push(clean.text);
+      } else {
+        codeMore = true;
+      }
+      continue;
+    }
+    const opened = fenceOpen(line);
+    if (opened) {
+      inFence = { char: opened.char, len: opened.len, lang: subject(opened.info, 24) };
+      codeLines = [];
+      codeMore = false;
+      codeRedacted = false;
+      codeBlocked = false;
+      continue;
+    }
+    const heading = /^\s{0,3}#{1,6}\s+(.+)$/.exec(line);
+    if (heading) {
+      currentSource = '';
+      section += 1;
+      const title = subject(heading[1] ?? '', 80);
+      if (title && sections.length < DOCS_SECTIONS_PARSE) sections.push({ title });
+      continue;
+    }
+    const field = fieldOf(line);
+    if (!field) continue;
+    const { key, value } = field;
+    if (key === 'source') {
+      const source = cleanSource(value);
+      currentSource = source;
+      const last = examples[examples.length - 1];
+      if (last && !last.source && lastExampleSection === section) last.source = source;
+      continue;
+    }
+    switch (key) {
+      case 'version':
+      case 'library version':
+      case 'served version':
+        servedVersion = subject(value, 40);
+        break;
+      case 'code snippets':
+      case 'total snippets':
+      case 'snippets':
+        snippetTotal = intValue(value);
+        break;
+      case 'source reputation':
+      case 'reputation':
+        reputation = reputationLabel(value);
+        break;
+      case 'benchmark score':
+      case 'benchmark':
+        benchmark = subject(value, 24);
+        break;
+      default:
+        // Идентификатор библиотеки и прочие поля не превращаем в версию или число.
+        break;
+    }
+  }
+  return {
+    sections,
+    examples,
+    exampleTotal: exampleCount === 0 ? null : capped || incomplete || inFence !== null ? null : exampleCount,
+    snippetTotal,
+    reputation,
+    benchmark,
+    servedVersion
+  };
+}
+
 const emptyDocs: DocsData = {
   library: '',
   topic: '',
@@ -586,7 +1021,21 @@ const emptyDocs: DocsData = {
   operation: '',
   symbol: '',
   fromVersion: '',
-  toVersion: ''
+  toVersion: '',
+  from: '',
+  to: '',
+  query: '',
+  candidates: [],
+  sections: [],
+  examples: [],
+  exampleTotal: null,
+  snippetTotal: null,
+  reputation: '',
+  benchmark: '',
+  requestedVersion: '',
+  servedVersion: '',
+  error: '',
+  incomplete: false
 };
 
 export const context7: CardLogic<DocsData> = {
@@ -599,33 +1048,55 @@ export const context7: CardLogic<DocsData> = {
     const id = str(input.context7CompatibleLibraryID) || str(input.libraryId) || str(input.library_id);
     const library = libraryName(id) || str(input.libraryName);
     const repo = str(input.repo).trim();
+    const error = call.state === 'error' ? cleanError(call.output) : '';
+    const incomplete = resultIncomplete(call);
+    const base = { ...emptyDocs, error, incomplete };
 
     if (op === 'resolve-library-id') {
       const name = str(input.libraryName) || str(input.query);
       if (!name) return null;
-      return { ...emptyDocs, action: 'resolve', resolving: true, library: name };
+      return {
+        ...base,
+        action: 'resolve',
+        resolving: true,
+        library: name,
+        candidates: error ? [] : parseResolveCandidates(call.output)
+      };
     }
     if (op === 'query-docs' || op === 'get-library-docs') {
       const topic = str(input.topic) || str(input.query);
       if (!library && !topic) return null;
-      return { ...emptyDocs, library, topic };
+      const parsed = error ? null : parseDocsOutput(call.output, incomplete);
+      return {
+        ...base,
+        library,
+        topic,
+        requestedVersion: str(input.version) || str(input.version_id) || str(input.versionId),
+        servedVersion: parsed?.servedVersion ?? '',
+        sections: parsed?.sections ?? [],
+        examples: parsed?.examples ?? [],
+        exampleTotal: parsed?.exampleTotal ?? null,
+        snippetTotal: incomplete ? null : parsed?.snippetTotal ?? null,
+        reputation: parsed?.reputation ?? '',
+        benchmark: parsed?.benchmark ?? ''
+      };
     }
     if (op === 'read-code') {
       const file = baseName(str(input.file_path) || str(input.filePath));
       if (!repo || !file) return null;
       const rawOffset = num(input.offset);
       const offset = rawOffset !== null && rawOffset >= 1 ? Math.trunc(rawOffset) : null;
-      return { ...emptyDocs, action: 'read', library: baseName(repo), repo, file, offset };
+      return { ...base, action: 'read', library: baseName(repo), repo, file, offset };
     }
     if (op === 'grep-code') {
       const pattern = str(input.pattern).trim();
       if (!repo || !pattern) return null;
-      return { ...emptyDocs, action: 'grep', library: baseName(repo), repo, pattern, path: str(input.path).trim() };
+      return { ...base, action: 'grep', library: baseName(repo), repo, pattern, path: str(input.path).trim() };
     }
     if (op === 'glob-code') {
       if (!repo) return null;
       return {
-        ...emptyDocs,
+        ...base,
         action: 'glob',
         library: baseName(repo),
         repo,
@@ -640,7 +1111,7 @@ export const context7: CardLogic<DocsData> = {
       // Для структуры файла символ не нужен, для определения и ссылок — обязателен.
       if (!repo || (operation !== 'outline' && !symbol)) return null;
       return {
-        ...emptyDocs,
+        ...base,
         action: 'find',
         library: baseName(repo),
         repo,
@@ -649,11 +1120,49 @@ export const context7: CardLogic<DocsData> = {
         path: str(input.path).trim()
       };
     }
+    if (op === 'find-callers' || op === 'find-callees') {
+      const symbol = str(input.symbol).trim() || str(input.name).trim();
+      if (!repo || !symbol) return null;
+      return {
+        ...base,
+        action: op === 'find-callers' ? 'calls' : 'callees',
+        library: baseName(repo),
+        repo,
+        symbol,
+        path: str(input.path).trim()
+      };
+    }
+    if (op === 'trace-call-path') {
+      const from = str(input.from_symbol) || str(input.fromSymbol) || str(input.from) || str(input.source) || str(input.start) || str(input.caller);
+      const to = str(input.to_symbol) || str(input.toSymbol) || str(input.to) || str(input.target) || str(input.end) || str(input.callee);
+      if (!repo || !from || !to) return null;
+      return { ...base, action: 'trace', library: baseName(repo), repo, from, to };
+    }
+    if (op === 'search-code') {
+      const query = str(input.query) || str(input.pattern) || str(input.q);
+      if (!repo || !query.trim()) return null;
+      return { ...base, action: 'search', library: baseName(repo), repo, query, path: str(input.path).trim() };
+    }
+    if (op === 'analyze-impact') {
+      const symbol = str(input.symbol).trim() || str(input.name).trim();
+      if (!repo || !symbol) return null;
+      return { ...base, action: 'impact', library: baseName(repo), repo, symbol, path: str(input.path).trim() };
+    }
+    if (op === 'get-repo-map') {
+      if (!repo) return null;
+      return { ...base, action: 'map', library: baseName(repo), repo };
+    }
+    if (op === 'diff-code') {
+      if (!repo) return null;
+      const from = str(input.from) || str(input.fromVersion) || str(input.from_version) || str(input.base) || str(input.ref);
+      const to = str(input.to) || str(input.toVersion) || str(input.to_version) || str(input.head) || str(input.target);
+      return { ...base, action: 'diff', library: baseName(repo), repo, from, to };
+    }
     if (op === 'get-upgrade-guide') {
       const fromVersion = str(input.fromVersion) || str(input.from_version);
       if (!library || !fromVersion) return null;
       return {
-        ...emptyDocs,
+        ...base,
         action: 'upgrade',
         library,
         fromVersion,
@@ -663,7 +1172,7 @@ export const context7: CardLogic<DocsData> = {
     if (op === 'submit-docs-feedback') {
       const score = num(input.score);
       if (!library || score === null || score < 0 || score > 5 || !str(input.comment).trim()) return null;
-      return { ...emptyDocs, action: 'feedback', library };
+      return { ...base, action: 'feedback', library };
     }
     return null;
   },
@@ -688,6 +1197,22 @@ export const context7: CardLogic<DocsData> = {
         const head = data.operation === 'references' ? 'Ссылки' : 'Определение';
         return `${head}: ${subject(data.symbol)}${data.path ? ` · ${subject(baseName(data.path), 40)}` : ''}`;
       }
+      case 'calls':
+        return `Вызовы: ${subject(data.symbol)}`;
+      case 'callees':
+        return `Вызываемые: ${subject(data.symbol)}`;
+      case 'trace':
+        return `Путь вызова: ${subject(data.from)} → ${subject(data.to)}`;
+      case 'search':
+        return `Поиск кода: ${subject(data.query)}`;
+      case 'impact':
+        return `Влияние: ${subject(data.symbol)}`;
+      case 'map':
+        return `Карта репозитория: ${subject(data.repo)}`;
+      case 'diff':
+        return data.from && data.to
+          ? `Разница кода: ${subject(data.from)} → ${subject(data.to)}`
+          : `Разница кода: ${subject(data.repo)}`;
       case 'upgrade':
         return `Обновление: ${subject(data.library)} · с ${subject(data.fromVersion, 40)}${data.toVersion ? ` на ${subject(data.toVersion, 40)}` : ''}`;
       case 'feedback':

@@ -8,6 +8,7 @@ import type { BlockModel } from '#lib/stores/blocks.js';
 import AcceptCard from './AcceptCard.svelte';
 import AlarmListCard from './AlarmListCard.svelte';
 import BrowserCard from './BrowserCard.svelte';
+import Context7Card from './Context7Card.svelte';
 import GitlabCard from './GitlabCard.svelte';
 import HistoryCard from './HistoryCard.svelte';
 import InspectCard from './InspectCard.svelte';
@@ -295,7 +296,7 @@ const REGISTRY: Record<string, AnyCard> = {
 /** Семейства, где карточка одна на все операции сервера. */
 const FAMILIES: Record<string, AnyCard> = {
   taiga: card({ ...taiga, link: (_call, data) => (data.url ? { text: data.ref ? `#${data.ref}` : 'Taiga', href: data.url, external: true } : null) }, TaigaCard),
-  context7: card(context7),
+  context7: card(context7, Context7Card),
   forgejo: card(forgejo, ForgejoCard),
   gitlab: card(gitlab, GitlabCard),
   wiki: card(wiki),
