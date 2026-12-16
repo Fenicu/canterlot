@@ -21,7 +21,7 @@ describe("laneModel", () => {
 
     const blocks = [root, child];
 
-    // While streaming
+    // Идёт вызов.
     let model = laneModel(blocks, "agent-tool-1");
     expect(model.title).toBe("Поиск дедупликации");
     expect(model.subtitle).toBe("Субагент · Explore · Haiku · workstation");
@@ -30,16 +30,16 @@ describe("laneModel", () => {
     expect(model.status).toBe("Работает параллельно с основным агентом");
     expect(model.running).toBe(true);
 
-    // When finished
+    // Записан только вызов: ответа ещё нет.
     root.state = "final";
     model = laneModel(blocks, "agent-tool-1");
-    expect(model.status).toBe("Готово");
+    expect(model.status).toBe("Итог неизвестен");
     expect(model.running).toBe(false);
 
-    // When interrupted
+    // Потеря наблюдения сама по себе не доказывает прерывание.
     root.state = "incomplete";
     model = laneModel(blocks, "agent-tool-1");
-    expect(model.status).toBe("Прервано");
+    expect(model.status).toBe("Итог неизвестен");
     expect(model.running).toBe(false);
   });
 
@@ -87,6 +87,35 @@ describe("laneModel", () => {
     const failed = laneModel(blocks, "agent-tool-1", { result: launch, working: false, background: fact("failed") });
     expect(failed.status).toBe("Ошибка");
     const stopped = laneModel(blocks, "agent-tool-1", { result: launch, working: false, background: fact("stopped") });
-    expect(stopped.status).toBe("Прервано");
+    expect(stopped.status).toBe("Итог неизвестен");
+    expect(laneModel(blocks, root.id, { result: launch, working: true }).running).toBe(false);
+  });
+
+  test("a_loaded_lane_without_a_root_has_no_result", () => {
+    expect(laneModel([], "missing", { load: "ready" })).toMatchObject({
+      running: false, status: "Итог неизвестен",
+    });
+  });
+
+  test("opencode_launch_and_stale_children_do_not_override_background_evidence", () => {
+    const call = new BlockModel("call", "tool_call");
+    call.toolName = "subagent";
+    call.state = "final";
+    const result = new BlockModel("launch", "tool_result");
+    result.parentId = call.id;
+    result.state = "final";
+    const step = new BlockModel("step", "text");
+    step.parentId = call.id;
+    const lane = (state?: string) => laneModel([call, result, step], call.id, {
+      result, working: true, background: state ? { state, kind: "agent", endedAt: null } : null,
+    });
+    expect(lane()).toMatchObject({ running: false, status: "Итог неизвестен" });
+    expect(lane("running").running).toBe(true);
+    expect(lane("completed")).toMatchObject({ running: false, status: "Готово" });
+    expect(lane("failed").status).toBe("Ошибка");
+    expect(lane("stopped").status).toBe("Итог неизвестен");
+    expect(lane("future").status).toBe("Итог неизвестен");
+    result.summary = "error";
+    expect(lane().status).toBe("Ошибка запуска");
   });
 });

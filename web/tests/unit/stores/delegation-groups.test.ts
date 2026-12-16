@@ -86,12 +86,20 @@ describe('stores/delegation groups', () => {
 			T0 + 60 * 60_000
 		);
 		expect(groups.older).toHaveLength(5);
-		expect(groups.interrupted).toBe(4);
-		expect(interruptedCount(groups.older)).toBe(4);
+		expect(groups.interrupted).toBe(3);
+		expect(interruptedCount(groups.older)).toBe(3);
 	});
 
 	it('running_count_ignores_finished', () => {
 		expect(runningCount([node('a', 'running', 0), node('b', 'done', 0, 1), node('c', 'waiting', 0), node('d', 'stopped', 0, 1)])).toBe(2);
+	});
+
+	it('unknown_is_neither_running_nor_interrupted_and_a_terminal_snapshot_does_not_restart', () => {
+		const unknown = node('u', 'unknown', 0);
+		expect(runningCount([unknown])).toBe(0);
+		expect(interruptedCount([unknown])).toBe(0);
+		const done = node('a', 'done', 0, 3);
+		expect(mergeNodes([done], [node('a', 'running', 0)])[0]).toEqual(done);
 	});
 
 	it('latest_turn_starts_at_the_first_block_of_the_run_of_the_newest_block', () => {

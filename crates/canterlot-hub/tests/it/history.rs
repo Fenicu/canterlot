@@ -537,6 +537,53 @@ async fn delegation_names_the_subagent_not_the_launch_result(pool: PgPool) {
         .unwrap();
     assert!(f.get(&f.path("/delegation")).await[0]["subagent"].is_null());
 }
+async fn delegation_does_not_report_a_launch_as_a_finished_child(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    let e = f.execution().await;
+    let call = f.block(e, 1, "tool_call", "args").await;
+    let result = f.block(e, 2, "tool_result", "launch").await;
+    let path = f.path("/delegation");
+    for (harness, tool, final_state) in [
+        ("opencode", "subagent", "incomplete"),
+        ("codex", "spawn_agent", "done"),
+    ] {
+        sqlx::query("update conversations set harness=$2 where id=$1")
+            .bind(f.seed.conversation_id)
+            .bind(harness)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        sqlx::query("update blocks set tool_name=$2 where block_id=$1")
+            .bind(call)
+            .bind(tool)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        sqlx::query("update blocks set parent_block_id=null where block_id=$1")
+            .bind(result)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let initial = f.get(&path).await;
+        assert_eq!(initial[0]["state"], "incomplete");
+        assert!(initial[0]["finished_at"].is_null());
+        for (summary, state) in [
+            ("async_launched", "incomplete"),
+            ("error", "failed"),
+            ("", final_state),
+        ] {
+            sqlx::query("update blocks set parent_block_id=$2,summary=$3 where block_id=$1")
+                .bind(result)
+                .bind(call)
+                .bind(summary)
+                .execute(&f.pool)
+                .await
+                .unwrap();
+            assert_eq!(f.get(&path).await[0]["state"], state);
+        }
+    }
+}
+
 async fn adopt(f: &Fixture, parent: Uuid, children: &[Uuid]) {
     sqlx::query("update blocks set parent_block_id=$2 where block_id=any($1)")
         .bind(children)
@@ -933,6 +980,7 @@ async fn run_and_delegation_cases() {
         run_info_context_normalizes_zero_and_unknown_window,
         delegation_tree_lists_subagent_calls_with_state_name_model_and_task,
         delegation_names_the_subagent_not_the_launch_result,
+        delegation_does_not_report_a_launch_as_a_finished_child,
         lane_pages_the_whole_subtree_newest_first_without_gaps,
         lane_of_a_leaf_is_just_the_root_and_bad_requests_are_rejected,
         input_items_expose_the_idempotency_key_to_the_owner_only,

@@ -24,30 +24,45 @@ const hubState = (state: string): string => (state === 'streaming' ? 'running' :
 /** Как у хаба: вызов субагента финален сразу, его состояние читается отсюда. */
 export interface SubagentFacts {
 	background: ReadonlyMap<string, BackgroundFact>;
-	/** Исполнение живо: вызов без результата ещё работает. */
+	/** Потеря исполнения отменяет признак живой работы, но не сообщает итог. */
 	live: boolean;
 }
 
-const TASK_STATE: Record<string, string> = { completed: 'done', failed: 'failed', stopped: 'stopped' };
+const SUBAGENT_CALLS = new Set(['agent', 'task', 'spawn_agent', 'subagent']);
 
-function subagentState(block: BlockModel, result: BlockModel | undefined, facts: SubagentFacts): { state: string; finishedAt: number | null } {
-	const task = facts.background.get(block.id);
-	if (task) {
-		if (task.state === 'running') return { state: 'running', finishedAt: null };
-		return { state: TASK_STATE[task.state] ?? 'stopped', finishedAt: task.endedAt ?? block.finishedAt };
+/** У OpenCode даже финальный ответ инструмента подтверждает только вызов, а не конец работы. */
+export function observedState(
+	block: BlockModel | undefined,
+	result: BlockModel | null | undefined,
+	task: BackgroundFact | null | undefined,
+	live: boolean
+): { state: string; finishedAt: number | null } {
+	const unknown = { state: 'unknown', finishedAt: null };
+	const running = { state: 'running', finishedAt: null };
+	const launch = block?.toolName?.toLowerCase() === 'subagent';
+	if (task?.kind === 'agent') {
+		if (task.state === 'completed' || task.state === 'failed')
+			return { state: task.state === 'completed' ? 'done' : 'failed', finishedAt: task.endedAt };
+		// В старом зеркале stopped бывает и после пропуска в списке или потери исполнения.
+		if (task.state === 'running') return live ? running : unknown;
 	}
-	if (result) {
-		if (result.state === 'streaming') return { state: 'running', finishedAt: null };
-		const state = result.state !== 'final' ? 'incomplete' : (RESULT_STATE[result.summary ?? ''] ?? 'done');
-		return { state, finishedAt: result.finishedAt ?? block.finishedAt };
+	if (result?.state === 'final' && result.summary !== 'async_launched') {
+		const finishedAt = result.finishedAt;
+		if (result.summary === 'error') return { state: launch ? 'launch_failed' : 'failed', finishedAt };
+		if (launch) return unknown;
+		return { state: result.summary === 'interrupted' ? 'stopped' : 'done', finishedAt };
 	}
-	if (hubState(block.state) === 'incomplete' || !facts.live) return { state: 'incomplete', finishedAt: block.finishedAt };
-	return { state: 'running', finishedAt: null };
+	if (task || !live || launch) return unknown;
+	// Живой процесс родителя мог начать уже другой ход.
+	return (result ?? block)?.state === 'streaming' ? running : unknown;
 }
 
-const SUBAGENT_CALLS = new Set(['agent', 'task', 'spawn_agent']);
-const RESULT_STATE: Record<string, string> = { error: 'failed', interrupted: 'stopped' };
-const TOOL_LAUNCHED = 'async_launched';
+export function agentResult(block: BlockModel, children: readonly BlockModel[]): BlockModel | undefined {
+	return children.findLast((child) =>
+		child.kind === 'tool_result' && child.parentId === block.id && child.agent === block.agent &&
+		(child.state === 'streaming' || child.summary !== 'async_launched')
+	);
+}
 
 /**
  * Вызовы субагентов по блокам ленты, как их отдаёт хаб: вызов делегирования, имя и модель
@@ -79,9 +94,11 @@ export function buildDelegation(blocks: Iterable<BlockModel>, facts?: SubagentFa
 			const own = (children.get(block.id) ?? []).toSorted(order);
 			// Первым идёт результат запуска основного агента: субагента называют его собственные блоки.
 			const first = own.find((child) => child.agent !== block.agent);
-			const result = own.findLast((child) => child.kind === 'tool_result' && child.summary !== TOOL_LAUNCHED);
-			const tracked = facts && SUBAGENT_CALLS.has((block.toolName ?? '').toLowerCase());
-			const end = tracked ? subagentState(block, result, facts) : { state: hubState(block.state), finishedAt: block.finishedAt };
+			const name = block.toolName?.toLowerCase() ?? '';
+			const tracked = name === 'subagent' || (facts && SUBAGENT_CALLS.has(name));
+			const end = tracked
+				? observedState(block, agentResult(block, own), facts?.background.get(block.id), facts?.live ?? false)
+				: { state: hubState(block.state), finishedAt: block.finishedAt };
 			return {
 				block_id: block.id,
 				parent_block_id: block.parentId,
@@ -95,11 +112,15 @@ export function buildDelegation(blocks: Iterable<BlockModel>, facts?: SubagentFa
 		});
 }
 
-const FINISHED = new Set(['done', 'final', 'completed', 'failed', 'error', 'aborted', 'stopped', 'incomplete']);
-const INTERRUPTED = new Set(['failed', 'error', 'aborted', 'stopped', 'incomplete']);
+const FINISHED = new Set(['done', 'final', 'completed', 'failed', 'error', 'aborted', 'stopped', 'launch_failed']);
+const INTERRUPTED = new Set(['failed', 'error', 'aborted', 'stopped', 'launch_failed']);
 
 export function isRunning(node: DelegationNode): boolean {
-	return !FINISHED.has(node.state);
+	return node.state === 'running' || node.state === 'waiting';
+}
+
+export function unknownOutcome(node: DelegationNode): boolean {
+	return !isRunning(node) && !FINISHED.has(node.state);
 }
 
 export function runningCount(nodes: readonly DelegationNode[]): number {
@@ -111,7 +132,7 @@ export function interruptedCount(nodes: readonly DelegationNode[]): number {
 }
 
 /**
- * Снимок хаба дополняется живыми узлами: у одного блока побеждает живой. Живой узел из зеркала
+ * Неполное окно ленты не открывает заново уже законченный вызов. Живой узел из зеркала
  * фоновых задач не знает ни имени субагента, ни родителя, их оставляет снимок.
  */
 export function mergeNodes(server: readonly DelegationNode[], live: readonly DelegationNode[]): DelegationNode[] {
@@ -119,6 +140,7 @@ export function mergeNodes(server: readonly DelegationNode[], live: readonly Del
 	for (const node of server) map.set(node.block_id, node);
 	for (const node of live) {
 		const known = map.get(node.block_id);
+		if (known && FINISHED.has(known.state) && !FINISHED.has(node.state)) continue;
 		map.set(
 			node.block_id,
 			known ? { ...node, parent_block_id: node.parent_block_id ?? known.parent_block_id, subagent: node.subagent ?? known.subagent } : node
@@ -147,9 +169,9 @@ export function latestTurnStart(blocks: Iterable<BlockModel>): number | null {
 }
 
 export interface DelegationGroups {
-	/** Работающие, затем закончившие в последнем ходе. */
+	/** Работающие, затем остальные из последнего хода. */
 	shown: DelegationNode[];
-	/** Всё остальное завершённое, новые сверху. */
+	/** Более ранние, в том числе без известного итога, новые сверху. */
 	older: DelegationNode[];
 	/** Сколько из `older` оборвано или упало. */
 	interrupted: number;

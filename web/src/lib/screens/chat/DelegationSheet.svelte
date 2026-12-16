@@ -19,6 +19,8 @@
 
 <Sheet open {title} {onclose}>
 	<DelegationTabs {chat} onnavigate={onclose}>
-		<DelegationTree {chat} href={(blockId) => resolve(`/c/${chat.id}/lane/${blockId}` as '/')} />
+		{#key chat.id}
+			<DelegationTree {chat} onnavigate={onclose} href={(blockId) => resolve(`/c/${chat.id}/lane/${blockId}` as '/')} />
+		{/key}
 	</DelegationTabs>
 </Sheet>

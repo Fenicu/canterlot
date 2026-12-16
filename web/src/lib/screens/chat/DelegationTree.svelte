@@ -10,13 +10,16 @@
 	import { browserRuntime } from '#lib/app/browser.js';
 	import { activityLine, type Activity } from '#lib/screens/sessions/activityText.js';
 	import type { ListRow } from '#lib/stores/list.svelte.js';
-	import { groupDelegation, latestTurnStart, mergeNodes, subagentVerb, type DelegationNode } from '#lib/stores/delegation.js';
+	import { groupDelegation, latestTurnStart, subagentVerb, unknownOutcome, type DelegationNode } from '#lib/stores/delegation.js';
 	import { isMainAgent, nodeStatus, STATUS_TONE, STATUS_WORD, toolTitle } from '#lib/timeline/present.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import { branchGrow } from '#lib/ui/fold.js';
-	import { liveNodes } from './delegationNodes';
+	import { managedAvailable, pendingLaunches, recoveredNodes } from './delegationNodes';
+	import DelegationAnswer from './DelegationAnswer.svelte';
+	import DelegationJobs from './DelegationJobs.svelte';
+	import { spawnApprovalView } from '#lib/requests/spawnApprovalView.js';
 	import StageTrack from '#lib/ui/StageTrack.svelte';
-	import { QUEUE_STAGES, itemReason, itemTarget, itemTitle, stageIndex, type QueueItem } from '#lib/routing/queue.js';
+	import { QUEUE_STAGES, endedLabel, itemReason, itemTarget, itemTitle, stageIndex, type QueueItem } from '#lib/routing/queue.js';
 	import { catalogTitles } from '#lib/routing/decision.js';
 	import { routingTitles } from '#lib/routing/titles.svelte.js';
 
@@ -24,10 +27,12 @@
 		chat,
 		selected = null,
 		onselect,
+		onnavigate,
 		href
 	}: {
 		chat: ChatStore;
 		selected?: string | null;
+		onnavigate?: () => void;
 		/** Выбор узла на месте: панель стола раскрывает его линию рядом. */
 		onselect?: (blockId: string) => void;
 		/** Ссылка на линию узла: на телефоне линия открывается отдельным экраном. */
@@ -37,6 +42,7 @@
 	let serverNodes = $state<DelegationNode[]>([]);
 	// Дерево, собранное при открытии, стоит сразу; ветки, пришедшие после, вырастают из своей связи.
 	let loaded = $state(false);
+	let historyFailed = $state(false);
 	let expanded = $state(false);
 	let sessionsExpanded = $state(false);
 	const listId = $props.id();
@@ -48,14 +54,18 @@
 		runtime = null;
 	}
 
-	const nodes = $derived(mergeNodes(serverNodes, liveNodes(chat)));
+	const nodes = $derived(recoveredNodes(chat, serverNodes));
 	const groups = $derived(groupDelegation(nodes, latestTurnStart(chat.blocks.values())));
 	const sessionTitle = $derived((chat.detail?.title as string) || 'Сессия');
-	const olderLabel = $derived(`Завершённые · ${groups.older.length}${groups.interrupted > 0 ? `, прервано ${groups.interrupted}` : ''}`);
+	const olderLabel = $derived(`Ранее · ${groups.older.length}${groups.interrupted > 0 ? `, прервано ${groups.interrupted}` : ''}`);
 
 	// Делегированные сессии живут в общем списке и обновляются его событиями.
+	const managed = $derived(managedAvailable(chat));
+	const approvals = $derived(managed ? pendingLaunches(chat) : []);
 	const sessions = $derived(
-		runtime ? [...runtime.list.items.values()].filter((row) => row.parent_id === chat.id) : []
+		managed && runtime ? [...runtime.list.items.values()].filter((row) =>
+			row.parent_id === chat.id && !row.side_of && !row.trashed_at
+		) : []
 	);
 	const sessionDone = (row: ListRow): boolean =>
 		row.activity.state === 'stopped' || row.activity.state === 'failed';
@@ -67,7 +77,7 @@
 			.filter(sessionDone)
 			.sort((a, b) => (b.last_activity_at ?? b.created_at).localeCompare(a.last_activity_at ?? a.created_at))
 	);
-	const sessionsLabel = $derived(`Завершённые · ${olderSessions.length}`);
+	const sessionsLabel = $derived(`Завершённые сессии · ${olderSessions.length}`);
 	const modelTitles = $derived(catalogTitles(runtime?.machines.items.values() ?? []));
 	// Модели называет каталог той машины, на которой идёт сессия: у каждой он свой.
 	const chatMachineId = $derived((chat.detail as { machine?: { id?: string } } | null)?.machine?.id ?? '');
@@ -76,16 +86,14 @@
 	const sessionModel = (row: ListRow): string =>
 		catalogModelName(row.harness.id, row.model, runtime?.machines.items.get(row.machine.id));
 	$effect(() => {
-		if (chat.spawnQueue.some((item) => item.task_type)) routingTitles.ensure(runtime?.list.routingRevision ?? null);
+		if (managed && chat.spawnQueue.some((item) => item.parent_id === chat.id && item.task_type)) routingTitles.ensure(runtime?.list.routingRevision ?? null);
 	});
 	// Элемент очереди — бледный узел, пока не появилась его сессия: тогда вырастает настоящий узел.
 	const queued = $derived(
-		chat.spawnQueue.filter(
-			(item) =>
-				item.state === 'queued' ||
-				item.state === 'starting' ||
-				(item.state === 'started' && item.child_id && !sessions.some((row) => row.id === item.child_id))
-		)
+		managed ? chat.spawnQueue.filter((item) => item.parent_id === chat.id && (
+			item.state === 'queued' || item.state === 'starting' || endedLabel(item) ||
+			(item.state === 'started' && !sessions.some((row) => row.id === item.child_id))
+		)) : []
 	);
 
 	onMount(async () => {
@@ -94,24 +102,46 @@
 		} catch {
 			// список недоступен: остаются узлы живой ленты
 		}
-		try {
-			const res = await delegation(chat.id);
-			if (res.data && Array.isArray(res.data)) serverNodes = res.data as DelegationNode[];
-		} catch {
-			// остаются узлы из живой ленты
-		}
-		loaded = true;
+	});
+
+	// После разрыва мог прийти итог вызова, которого уже нет в окне ленты.
+	const connected = $derived(chat.status === 'live');
+	$effect(() => {
+		void connected;
+		const id = chat.id;
+		let current = true;
+		void delegation(id).then(({ data }) => {
+			if (!current) return;
+			serverNodes = data.map((node) => ({
+				...node,
+				tool_name: node.tool_name ?? null,
+				task: node.task ?? null,
+				subagent: node.subagent ?? null,
+				parent_block_id: node.parent_block_id ?? null,
+				finished_at: node.finished_at ?? null
+			}));
+			historyFailed = false;
+		}).catch(() => {
+			if (current) historyFailed = true;
+		}).finally(() => {
+			if (current) loaded = true;
+		});
+		return () => { current = false; };
 	});
 
 	function verb(node: DelegationNode): string {
+		if (node.state === 'launch_failed') return 'Ошибка запуска';
+		if (unknownOutcome(node)) return 'Итог неизвестен';
 		const status = nodeStatus(node.state);
 		if (status === 'running' && node.tool_name && node.tool_name !== 'Agent' && node.tool_name !== 'Task') return subagentVerb(node.tool_name);
 		return STATUS_WORD[status];
 	}
 
-	const tone = (node: DelegationNode): string => STATUS_TONE[nodeStatus(node.state)];
+	const tone = (node: DelegationNode): string =>
+		unknownOutcome(node) ? 'muted' : node.state === 'launch_failed' ? 'danger' : STATUS_TONE[nodeStatus(node.state)];
 
 	function sessionLine(row: ListRow): { text: string; tone: string } {
+		if (row.activity.state === 'idle' && row.queue?.queued > 0) return { text: 'Ввод в очереди', tone: 'muted' };
 		const line = activityLine(row.activity as Activity, { now: Date.now() });
 		return { text: line.text, tone: line.tone === 'default' ? 'muted' : line.tone };
 	}
@@ -156,14 +186,20 @@
 
 {#snippet sessionRow(row: ListRow)}
 	<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
-	<a class="tree-node" href={resolve(`/c/${row.id}` as '/')}>
+	<a class="tree-node" href={resolve(`/c/${row.id}` as '/')} onclick={onnavigate}>
 		<span class="branch">└</span>
 		<span class="grow node-info session-info">
-			<span class="session-name">{row.title}</span>
+			<span class="session-name">{row.title || 'Сессия'}</span>
+			{#if row.preview}<small class="node-task">Последний ответ: {row.preview}</small>{/if}
 			<small class="node-task">{[sessionModel(row), workedSession(row)].filter(Boolean).join(' · ')}</small>
 		</span>
 		<span class={sessionLine(row).tone}>{sessionLine(row).text}</span>
 	</a>
+	{#if row.activity.state === 'idle' || sessionDone(row)}
+		{#key row.last_activity_at}
+			<DelegationAnswer childId={row.id} {onnavigate} />
+		{/key}
+	{/if}
 {/snippet}
 
 {#snippet queueRow(item: QueueItem)}
@@ -171,8 +207,14 @@
 		<span class="branch">└</span>
 		<span class="grow node-info session-info">
 			<span class="session-name">{itemTitle(item)}</span>
-			<small class="node-task queue-reason">{[itemTarget(item, (key) => routingTitles.title(key), modelTitles), itemReason(item)].filter(Boolean).join(' · ')}</small>
-			<StageTrack stages={QUEUE_STAGES} index={stageIndex(item)} form="compact" label="Запуск из очереди" />
+			{#if endedLabel(item)}
+				<small class="warning">{endedLabel(item)}</small>
+			{:else if item.state === 'started'}
+				<small class="muted">Создана · сессии нет в списке</small>
+			{:else}
+				<small class="node-task queue-reason">{[QUEUE_STAGES[stageIndex(item)]?.label, itemTarget(item, (key) => routingTitles.title(key), modelTitles), itemReason(item)].filter(Boolean).join(' · ')}</small>
+				<StageTrack stages={QUEUE_STAGES} index={stageIndex(item)} form="compact" label="Запуск из очереди" />
+			{/if}
 		</span>
 	</div>
 {/snippet}
@@ -180,6 +222,12 @@
 <div class="tree">
 	<div class="tree-root">{sessionTitle}</div>
 
+	{#if historyFailed}
+		<span class="muted" role="status">Не удалось обновить историю субагентов</span>
+	{/if}
+	{#if nodes.length > 0}
+		<div class="tree-root">Субагенты · только наблюдение</div>
+	{/if}
 	{#key loaded}
 	{#each groups.shown as node (node.block_id)}
 		<div class="sprout" data-node={node.block_id} in:branchGrow>{@render row(node)}</div>
@@ -200,13 +248,19 @@
 		{/if}
 	{/if}
 
-	{#if sessions.length > 0 || queued.length > 0}
-		<div class="tree-root sessions-title">Сессии</div>
-		{#key loaded}
+	{#if sessions.length > 0 || queued.length > 0 || approvals.length > 0}
+		<div class="tree-root sessions-title">Дочерние сессии</div>
+		{#each approvals as approval (approval.id)}
+			<div class="tree-node queue-node" data-approval={approval.id}>
+				<span class="grow session-info">
+					<span class="warning">{approval.state === 'sending' ? 'Решение отправляется' : 'Ждёт одобрения запуска'}</span>
+					<small class="muted">{spawnApprovalView(approval.payload).facts.slice(0, 2).map((fact) => fact.value).join(' · ')} · Решение в чате</small>
+				</span>
+			</div>
+		{/each}
 		{#each shownSessions as row (row.id)}
 			<div class="sprout" data-node={row.id} in:branchGrow>{@render sessionRow(row)}</div>
 		{/each}
-		{/key}
 		{#each queued as item (item.id)}
 			<div class="sprout" data-queue-node={item.id} data-state={item.state} in:branchGrow out:branchGrow>{@render queueRow(item)}</div>
 		{/each}
@@ -223,6 +277,9 @@
 				</div>
 			{/if}
 		{/if}
+	{/if}
+	{#if managed && runtime}
+		<DelegationJobs {runtime} {chat} {onnavigate} />
 	{/if}
 </div>
 
@@ -340,7 +397,7 @@
 		overflow-wrap: anywhere;
 	}
 	.session-name,
-	.session-info .node-task {
+	.session-info .node-task:not(.queue-reason) {
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;

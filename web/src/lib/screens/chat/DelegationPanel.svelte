@@ -21,7 +21,8 @@
 		onclose?: () => void;
 	} = $props();
 
-	let selectedBlockId = $state<string | null>(null);
+	let selection = $state<{ chatId: string; blockId: string } | null>(null);
+	const selectedBlockId = $derived(selection?.chatId === chat.id ? selection.blockId : null);
 	let runtime: Runtime | null = null;
 	try {
 		runtime = getRuntime();
@@ -50,9 +51,13 @@
 		{/if}
 	</header>
 
-	<div class="tree-slot" class:plan-open={planOpen} class:stack={stacked} class:alone={stacked && !selectedBlockId}>
+	<div class="tree-slot" class:plan-open={planOpen} class:stack={stacked} class:alone={!selectedBlockId}>
 		<DelegationTabs {chat} {stacked}>
-			<DelegationTree {chat} selected={selectedBlockId} onselect={(id) => (selectedBlockId = selectedBlockId === id ? null : id)} />
+			{#key chat.id}
+				<DelegationTree {chat} selected={selectedBlockId} onselect={(blockId) => {
+					selection = selectedBlockId === blockId ? null : { chatId: chat.id, blockId };
+				}} />
+			{/key}
 		</DelegationTabs>
 	</div>
 

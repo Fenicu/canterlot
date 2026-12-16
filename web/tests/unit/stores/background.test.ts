@@ -77,17 +77,17 @@ describe('delegation state', () => {
 		expect(node).toMatchObject({ state: 'running', finished_at: null });
 	});
 
-	it('synchronous_agent_runs_until_its_real_result', () => {
+	it('synchronous_agent_finishes_only_with_its_real_result', () => {
 		const facts = { background: none, live: true };
-		expect(buildDelegation([call()], facts)[0]?.state).toBe('running');
+		expect(buildDelegation([call()], facts)[0]?.state).toBe('unknown');
 		const [node] = buildDelegation([call(), result(null)], facts);
 		expect(node?.state).toBe('done');
 		expect(node?.finished_at).toBe(new Date(3000).toISOString());
 		expect(buildDelegation([call(), result('error')], facts)[0]?.state).toBe('failed');
 	});
 
-	it('call_without_a_result_of_a_dead_execution_is_incomplete', () => {
-		expect(buildDelegation([call()], { background: none, live: false })[0]?.state).toBe('incomplete');
+	it('call_without_a_result_of_a_dead_execution_has_unknown_outcome', () => {
+		expect(buildDelegation([call()], { background: none, live: false })[0]?.state).toBe('unknown');
 	});
 
 	it('background_end_decides', () => {
@@ -117,11 +117,11 @@ describe('delegation state', () => {
 		});
 	});
 
-	it('codex_spawn_runs_until_the_result_of_its_child', () => {
+	it('codex_spawn_does_not_prove_a_child_is_still_running', () => {
 		const facts = { background: none, live: true };
 		const spawn = call();
 		spawn.toolName = 'spawn_agent';
-		expect(buildDelegation([spawn], facts)[0]?.state).toBe('running');
+		expect(buildDelegation([spawn], facts)[0]?.state).toBe('unknown');
 		expect(buildDelegation([spawn, result(null)], facts)[0]?.state).toBe('done');
 		expect(buildDelegation([spawn, result('error')], facts)[0]?.state).toBe('failed');
 		expect(buildDelegation([spawn, result('interrupted')], facts)[0]?.state).toBe('stopped');

@@ -972,36 +972,31 @@ pub struct DelegationNode {
 /// сделан. Состояние даёт фоновая задача, а без неё настоящий результат вызова.
 fn subagent_state(
     r: &sqlx::postgres::PgRow,
-    call: &'static str,
-    finished_at: Option<DateTime<Utc>>,
+    streaming: bool,
+    launch_only: bool,
 ) -> Result<(&'static str, Option<DateTime<Utc>>), sqlx::Error> {
     let live: bool = r.try_get("live")?;
-    if let Some(task) = r.try_get::<Option<&str>, _>("task_state")? {
-        let state = match task {
-            "running" if live => return Ok(("running", None)),
-            "completed" => "done",
-            "failed" => "failed",
-            _ => "stopped",
-        };
-        let ended = r.try_get::<Option<DateTime<Utc>>, _>("task_ended_at")?;
-        return Ok((state, ended.or(finished_at)));
+    // Старое зеркало пишет stopped и при потере наблюдения. Итог тогда неизвестен.
+    let task = r.try_get::<Option<&str>, _>("task_state")?;
+    let ended = r.try_get::<Option<DateTime<Utc>>, _>("task_ended_at")?;
+    match task {
+        Some("running") if live => return Ok(("running", None)),
+        Some("completed") => return Ok(("done", ended)),
+        Some("failed") => return Ok(("failed", ended)),
+        _ => {}
     }
-    if let Some(result) = r.try_get::<Option<&str>, _>("result_state")? {
-        let summary = r.try_get::<Option<&str>, _>("result_summary")?;
-        let state = match (result, summary) {
-            ("streaming", _) => return Ok(("running", None)),
-            ("final", Some("error")) => "failed",
-            ("final", Some("interrupted")) => "stopped",
-            ("final", _) => "done",
-            _ => "incomplete",
-        };
-        let ended = r.try_get::<Option<DateTime<Utc>>, _>("result_finished_at")?;
-        return Ok((state, ended.or(finished_at)));
-    }
-    Ok(match call {
-        "incomplete" => ("incomplete", finished_at),
-        _ if live => ("running", None),
-        _ => ("incomplete", finished_at),
+    let result = r.try_get::<Option<&str>, _>("result_state")?;
+    let summary = r.try_get::<Option<&str>, _>("result_summary")?;
+    let finished = r.try_get::<Option<DateTime<Utc>>, _>("result_finished_at")?;
+    // У OpenCode сам вызов subagent заканчивается запуском, а не ответом потомка.
+    Ok(match (result, summary) {
+        (Some("final"), Some("error")) => ("failed", finished),
+        _ if launch_only => ("incomplete", None),
+        (Some("final"), Some("interrupted")) => ("stopped", finished),
+        (Some("final"), _) => ("done", finished),
+        (Some("streaming"), _) if live && task.is_none() => ("running", None),
+        (None, _) if streaming && live && task.is_none() => ("running", None),
+        _ => ("incomplete", None),
     })
 }
 
@@ -1022,9 +1017,11 @@ pub async fn delegation(
         join conversations c on c.id=b.conversation_id
         left join lateral (select agent,model from blocks c where c.parent_block_id=b.block_id and c.conversation_id=b.conversation_id and c.agent<>b.agent order by c.created_seq,c.block_id limit 1) child on true
         left join lateral (select e.id from executions e where e.conversation_id=b.conversation_id and e.state in ('created','starting','running','stopping') limit 1) live on true
-        left join background_tasks t on t.conversation_id=b.conversation_id and t.block_id=b.block_id
-        left join lateral (select r.state,r.summary,r.finished_at from blocks r where r.parent_block_id=b.block_id and r.conversation_id=b.conversation_id and r.kind='tool_result' and r.summary is distinct from 'async_launched' order by r.created_seq desc,r.block_id limit 1) result on true
-        where b.conversation_id=$1 and b.kind='tool_call' and (lower(b.tool_name) in ('agent','task','spawn_agent','delegate') or exists(select 1 from blocks c where c.parent_block_id=b.block_id and c.conversation_id=b.conversation_id and c.agent<>b.agent)) order by b.created_seq,b.block_id").bind(conversation_id).fetch_all(conn).await?;
+        left join lateral (select state,ended_at from background_tasks t
+            where t.conversation_id=b.conversation_id and t.block_id=b.block_id and t.kind='agent'
+            order by t.started_at desc,t.task_id limit 1) t on true
+        left join lateral (select r.state,r.summary,r.finished_at from blocks r where r.parent_block_id=b.block_id and r.conversation_id=b.conversation_id and r.kind='tool_result' and r.agent=b.agent and r.summary is distinct from 'async_launched' order by r.created_seq desc,r.block_id limit 1) result on true
+        where b.conversation_id=$1 and b.kind='tool_call' and (lower(b.tool_name) in ('agent','task','spawn_agent','delegate','subagent') or exists(select 1 from blocks c where c.parent_block_id=b.block_id and c.conversation_id=b.conversation_id and c.agent<>b.agent)) order by b.created_seq,b.block_id").bind(conversation_id).fetch_all(conn).await?;
     rows.into_iter()
         .map(|r| {
             let tool_name: Option<String> = r.try_get("tool_name")?;
@@ -1035,12 +1032,13 @@ pub async fn delegation(
             };
             let finished_at: Option<DateTime<Utc>> = r.try_get("finished_at")?;
             let name = tool_name.as_deref().unwrap_or_default().to_lowercase();
+            let harness = r.try_get::<&str, _>("harness")?;
             let subagent_call = matches!(
-                (r.try_get::<&str, _>("harness")?, name.as_str()),
+                (harness, name.as_str()),
                 ("claude_code", "agent" | "task") | ("codex", "spawn_agent")
             );
-            let (state, finished_at) = if subagent_call {
-                subagent_state(&r, call, finished_at)?
+            let (state, finished_at) = if subagent_call || name == "subagent" {
+                subagent_state(&r, call == "running", name == "subagent")?
             } else {
                 (call, finished_at)
             };
