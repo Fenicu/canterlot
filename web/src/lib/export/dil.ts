@@ -1,5 +1,10 @@
 import type { BlockModel } from "#lib/stores/blocks.js";
-import { tryDilDocument, type DilCard, type DilNode } from "#lib/render/dil/index.js";
+import {
+  tryDilDocument,
+  type DilCard,
+  type DilDocument,
+  type DilNode,
+} from "#lib/render/dil/index.js";
 import {
   attrValue,
   conditionHolds,
@@ -7,6 +12,7 @@ import {
   stateDefaults,
   stringAttr,
 } from "#lib/render/dil/presentation.js";
+import { dilBlockEligible } from "#lib/timeline/dilGate.js";
 
 // Экспорт картинки не имеет права видеть живую форму: несохранённые
 // правки будут жить в свойствах полей, атрибутах и выбранной ветке условия
@@ -14,6 +20,8 @@ import {
 // [data-dil-document] целиком заменяется статичной проекцией, собранной
 // только из сохранённого текста блока и объявленных значений по умолчанию.
 const BLOCKED_TEXT = "Карточка недоступна в экспорте";
+const DIAGRAM_OMISSION = "Схема не показана. Исходник — в Markdown.";
+const EMPTY_CARD_TEXT = "Содержимое карточки не показано. Исходник — в Markdown.";
 
 const BLOCK_TAGS = new Set([
   "box",
@@ -69,9 +77,10 @@ function collectNode(
   if (element.tag === "divider") return "\n---\n";
   if (element.tag === "icon") return "";
   if (element.tag === "CodeBlock") return `\n${plainText(element.children)}\n`;
-  if (element.tag === "svg" || element.tag === "g") {
-    return element.children.map((child) => collectNode(child, state, groupValue)).join("\n");
-  }
+  // Геометрия и цвета схемы не переносятся в статический текст: подписи без
+  // формы вводили бы в заблуждение, а сырые теги — тем более.
+  if (element.tag === "svg") return `\n${DIAGRAM_OMISSION}\n`;
+  if (element.tag === "g") return "";
   const joiner = BLOCK_TAGS.has(element.tag) ? "\n" : "";
   const inner = element.children
     .map((child) => collectNode(child, state, groupValue))
@@ -79,14 +88,14 @@ function collectNode(
   return BLOCK_TAGS.has(element.tag) ? `\n${inner}\n` : inner;
 }
 
-function cardStaticText(card: DilCard, fallback: string): string {
+function cardStaticText(card: DilCard): string {
   const state = stateDefaults(card);
   const raw = collectNode(card.root, state, null);
   const lines = raw
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "");
-  return lines.length > 0 ? lines.join("\n") : fallback.trim();
+  return lines.length > 0 ? lines.join("\n") : EMPTY_CARD_TEXT;
 }
 
 function staticPre(className: string, text: string): HTMLPreElement {
@@ -128,29 +137,12 @@ function blockedElement(blockId: string | null): HTMLDivElement {
   return div;
 }
 
-function staticReplacement(
-  live: HTMLElement,
-  blocks: ReadonlyMap<string, BlockModel>,
+function projectDilDocument(
+  doc: DilDocument,
+  source: string,
+  blockId: string,
+  marker: "final" | "streaming",
 ): HTMLElement {
-  const blockId = live.getAttribute("data-block");
-  const marker = live.getAttribute("data-dil-document");
-  const block = blockId ? blocks.get(blockId) : undefined;
-  // Нет совпавшего сохранённого источника — закрываем фрагмент заглушкой,
-  // а не молча берём текст и значения из живого DOM.
-  if (!blockId || !block || (marker !== "final" && marker !== "streaming")) {
-    return blockedElement(blockId);
-  }
-  const final = marker === "final";
-  if (block.kind !== "text" || block.state !== marker) {
-    return blockedElement(blockId);
-  }
-  const source = block.text || block.body || "";
-  if (!source) return blockedElement(blockId);
-  const doc = tryDilDocument(source, final);
-  if (!doc || doc.final !== final || doc.source !== source) {
-    return blockedElement(blockId);
-  }
-
   const wrap = document.createElement("div");
   wrap.className = "text prose dil-answer dil-export-static";
   wrap.dataset.block = blockId;
@@ -166,9 +158,7 @@ function staticReplacement(
       }
       wrap.appendChild(div);
     } else if (part.kind === "card") {
-      wrap.appendChild(
-        staticPre("dil-export-card", cardStaticText(part.card, source.slice(part.start, part.end))),
-      );
+      wrap.appendChild(staticPre("dil-export-card", cardStaticText(part.card)));
     } else if (part.kind === "literal") {
       wrap.appendChild(staticPre("dil-export-literal", source.slice(part.start, part.end)));
     } else {
@@ -176,6 +166,52 @@ function staticReplacement(
     }
   }
   return wrap;
+}
+
+function staticReplacement(
+  live: HTMLElement,
+  blocks: ReadonlyMap<string, BlockModel>,
+): HTMLElement {
+  const blockId = live.getAttribute("data-block");
+  const marker = live.getAttribute("data-dil-document");
+  const block = blockId ? blocks.get(blockId) : undefined;
+  // Нет совпавшего сохранённого источника — закрываем фрагмент заглушкой,
+  // а не молча берём текст и значения из живого DOM.
+  if (!blockId || !block || (marker !== "final" && marker !== "streaming")) {
+    return blockedElement(blockId);
+  }
+  const mode = marker === "final" ? "final" : "streaming";
+  if (block.kind !== "text" || block.state !== mode) {
+    return blockedElement(blockId);
+  }
+  const final = mode === "final";
+  const source = block.text || block.body || "";
+  if (!source) return blockedElement(blockId);
+  const doc = tryDilDocument(source, final);
+  if (!doc || doc.final !== final || doc.source !== source) {
+    return blockedElement(blockId);
+  }
+  return projectDilDocument(doc, source, blockId, mode);
+}
+
+/**
+ * Статическая проекция DIL из сохранённого источника для виртуализированного
+ * экспорта. Контекст и блок подтверждает доверенный вызывающий; по разметке,
+ * имени агента или живому DOM допуск не выводится. Для обычного текста без DIL
+ * возвращает null, чтобы остался прежний текстовый экспорт блока.
+ */
+export function staticDilBlockProjection(
+  block: BlockModel,
+  contextOk: boolean,
+): HTMLElement | null {
+  if (!dilBlockEligible(block, contextOk)) return null;
+  const mode = block.state === "final" ? "final" : "streaming";
+  const final = mode === "final";
+  const source = block.text || block.body || "";
+  if (!source) return null;
+  const doc = tryDilDocument(source, final);
+  if (!doc || doc.final !== final || doc.source !== source) return null;
+  return projectDilDocument(doc, source, block.id, mode);
 }
 
 /**

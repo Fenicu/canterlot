@@ -91,6 +91,7 @@ const COLOR_VALUES = ['default', 'muted', 'subtle', 'accent', 'success', 'warnin
 const ALIGN_VALUES = ['start', 'center', 'end'] as const;
 const JUSTIFY_VALUES = ['start', 'center', 'end', 'between', 'around'] as const;
 const SIZE_VALUES = ['xs', 'sm', 'md', 'lg', 'xl'] as const;
+const SIZE_VALUES_2XL = [...SIZE_VALUES, '2xl'] as const;
 const WEIGHT_VALUES = ['normal', 'medium', 'semibold', 'bold'] as const;
 const VARIANT_VALUES = ['solid', 'soft', 'outline', 'primary', 'secondary', 'ghost'] as const;
 const DIRECTION_VALUES = ['row', 'col'] as const;
@@ -109,7 +110,7 @@ const BACKGROUND_VALUES = [
 ] as const;
 const RADIUS_VALUES = ['none', 'sm', 'md', 'lg', 'full'] as const;
 
-type AttrKind = 'string' | 'number' | 'boolean' | 'variable' | 'handler' | 'suggestion' | 'points';
+type AttrKind = 'string' | 'number' | 'boolean' | 'variable' | 'handler' | 'suggestion' | 'points' | 'paint';
 
 interface AttrSpec {
   readonly kind: AttrKind;
@@ -122,10 +123,13 @@ interface AttrSpec {
 const numberSpec = (min: number, max: number): AttrSpec => ({ kind: 'number', min, max });
 const stringSpec = (values: readonly string[]): AttrSpec => ({ kind: 'string', values });
 const patternSpec = (pattern: RegExp): AttrSpec => ({ kind: 'string', pattern });
+const paintSpec = (): AttrSpec => ({ kind: 'paint' });
+const HEX_PAINT_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
 const COLOR = stringSpec(COLOR_VALUES);
-const FILL = stringSpec([...COLOR_VALUES, 'none']);
-const STROKE = stringSpec([...COLOR_VALUES, 'none']);
+const FILL = paintSpec();
+const STROKE = paintSpec();
+const COLOR_SET = new Set<string>(COLOR_VALUES);
 
 const TAG_ATTRS: Readonly<Record<DilTag, Readonly<Record<string, AttrSpec>>>> = {
   box: {
@@ -166,12 +170,12 @@ const TAG_ATTRS: Readonly<Record<DilTag, Readonly<Record<string, AttrSpec>>>> = 
   },
   title: {
     color: COLOR,
-    size: stringSpec(SIZE_VALUES),
+    size: stringSpec(SIZE_VALUES_2XL),
     align: stringSpec(ALIGN_VALUES)
   },
   text: {
     color: COLOR,
-    size: stringSpec(SIZE_VALUES),
+    size: stringSpec(SIZE_VALUES_2XL),
     align: stringSpec(ALIGN_VALUES),
     weight: stringSpec(WEIGHT_VALUES),
     tabularNums: { kind: 'boolean' },
@@ -179,7 +183,7 @@ const TAG_ATTRS: Readonly<Record<DilTag, Readonly<Record<string, AttrSpec>>>> = 
   },
   caption: {
     color: COLOR,
-    size: stringSpec(SIZE_VALUES),
+    size: stringSpec(SIZE_VALUES_2XL),
     align: stringSpec(ALIGN_VALUES)
   },
   badge: {
@@ -322,13 +326,49 @@ type TextPolicy = 'any' | 'whitespace';
 
 class CardParser {
   private pos = 0;
+  private usedCompatibility = false;
+  private hasBehavior = false;
 
   constructor(
     private readonly text: string,
     private readonly budget: DilBudget,
     private readonly declarations: ReadonlyMap<string, DilStateDeclaration>,
     private readonly setters: ReadonlySet<string>
-  ) {}
+  ) {
+    this.hasBehavior = declarations.size > 0;
+  }
+
+  get compatibilityUsed(): boolean {
+    return this.usedCompatibility;
+  }
+
+  get behaviorUsed(): boolean {
+    return this.hasBehavior;
+  }
+
+  private markCompatibility(): void {
+    this.usedCompatibility = true;
+  }
+
+  private canonicalSvgName(name: string, tag: DilTag, svg: boolean): string {
+    if (tag === 'svg' && name === 'viewbox') return 'viewBox';
+    if (svg && tag === 'text') {
+      if (name === 'fontSize') return 'font-size';
+      if (name === 'textAnchor') return 'text-anchor';
+    }
+    if (
+      svg &&
+      (tag === 'circle' ||
+        tag === 'rect' ||
+        tag === 'line' ||
+        tag === 'polyline' ||
+        tag === 'polygon') &&
+      name === 'strokeWidth'
+    ) {
+      return 'stroke-width';
+    }
+    return name;
+  }
 
   parse(): DilElement {
     this.skipWhitespace();
@@ -352,11 +392,13 @@ class CardParser {
 
   private readName(): string {
     const start = this.pos;
+    if (this.pos >= this.text.length) throw truncated('unclosed');
     if (!isNameStart(this.text[this.pos])) throw new DilError('invalid-attribute');
     this.pos += 1;
     while (this.pos < this.text.length && isNameChar(this.text[this.pos])) {
       this.pos += 1;
     }
+    if (this.pos >= this.text.length) throw truncated('unclosed');
     return this.text.slice(start, this.pos);
   }
 
@@ -379,6 +421,7 @@ class CardParser {
 
     const tag = name;
     this.validateControlPlacement(tag, parent, controlDepth);
+    if (CONTROL_TAGS.has(tag)) this.hasBehavior = true;
     if (FIELD_TAGS.has(tag)) addField(this.budget);
     this.enterNode();
 
@@ -583,7 +626,9 @@ class CardParser {
       if (this.text[this.pos] === '<') throw new DilError('invalid-tree');
       if (list.length >= DIL_LIMITS.maxAttributes) throw new DilError('too-many-attributes');
 
-      const name = this.readName();
+      const originalName = this.readName();
+      const name = this.canonicalSvgName(originalName, tag, svg);
+      if (name !== originalName) this.markCompatibility();
       if (list.some(attr => attr.name === name)) throw new DilError('duplicate-attribute');
       const spec = Object.prototype.hasOwnProperty.call(specs, name)
         ? (specs[name] as AttrSpec | undefined)
@@ -595,7 +640,7 @@ class CardParser {
       if (this.text[this.pos] === '=') {
         this.pos += 1;
         this.skipWhitespace();
-        value = this.readAttributeValue(spec);
+        value = this.readAttributeValue(spec, tag, svg, name);
       } else {
         if (spec.kind !== 'boolean') throw new DilError('invalid-attribute');
         value = { kind: 'boolean', value: true };
@@ -604,8 +649,14 @@ class CardParser {
     }
   }
 
-  private readAttributeValue(spec: AttrSpec): DilAttributeValue {
+  private readAttributeValue(
+    spec: AttrSpec,
+    tag: DilTag,
+    svg: boolean,
+    name: string
+  ): DilAttributeValue {
     const ch = this.text[this.pos];
+    if (ch === undefined) throw truncated('unclosed');
     if (ch === '"') {
       this.pos += 1;
       const start = this.pos;
@@ -618,7 +669,7 @@ class CardParser {
       const raw = this.text.slice(start, this.pos);
       this.pos += 1;
       if (raw.length > DIL_LIMITS.maxFieldChars) throw new DilError('invalid-attribute');
-      return this.stringValue(spec, raw);
+      return this.stringValue(spec, raw, tag, svg, name);
     }
     if (ch === '{') {
       const raw = this.readBraces();
@@ -627,25 +678,65 @@ class CardParser {
     throw new DilError('invalid-attribute');
   }
 
-  private stringValue(spec: AttrSpec, raw: string): DilAttributeValue {
+  private numberValue(spec: AttrSpec, raw: string): number {
+    if (!NUMBER_RE.test(raw)) throw new DilError('invalid-attribute');
+    const value = Number(raw);
+    if (!Number.isFinite(value)) throw new DilError('invalid-attribute');
+    if (spec.min !== undefined && value < spec.min) throw new DilError('invalid-attribute');
+    if (spec.max !== undefined && value > spec.max) throw new DilError('invalid-attribute');
+    return value;
+  }
+
+  private stringValue(
+    spec: AttrSpec,
+    raw: string,
+    tag: DilTag,
+    svg: boolean,
+    name: string
+  ): DilAttributeValue {
     if (spec.kind === 'points') {
       this.addPoints(raw);
       return { kind: 'string', value: raw };
     }
+    if (spec.kind === 'paint') {
+      if (raw === 'none' || COLOR_SET.has(raw)) return { kind: 'string', value: raw };
+      if (raw === 'currentColor') {
+        this.markCompatibility();
+        return { kind: 'currentColor' };
+      }
+      if (HEX_PAINT_RE.test(raw)) {
+        this.markCompatibility();
+        const hex = raw.slice(1);
+        const expanded = hex.length === 3 ? hex.split('').map(char => char + char).join('') : hex;
+        return { kind: 'rgb', value: Number.parseInt(expanded, 16) };
+      }
+      throw new DilError('invalid-attribute');
+    }
+    if (spec.kind === 'number') {
+      if (tag === 'svg' && name === 'width' && raw === '100%') {
+        this.markCompatibility();
+        return { kind: 'string', value: '100%' };
+      }
+      if (tag !== 'svg' && !svg) throw new DilError('invalid-attribute');
+      this.markCompatibility();
+      return { kind: 'number', value: this.numberValue(spec, raw) };
+    }
     if (spec.kind !== 'string') throw new DilError('invalid-attribute');
     if (spec.values && !spec.values.includes(raw)) throw new DilError('invalid-attribute');
+    if (
+      raw === '2xl' &&
+      !svg &&
+      (tag === 'title' || tag === 'text' || tag === 'caption')
+    ) {
+      this.markCompatibility();
+    }
     if (spec.pattern && !spec.pattern.test(raw)) throw new DilError('invalid-attribute');
     return { kind: 'string', value: raw };
   }
 
   private expressionValue(spec: AttrSpec, raw: string): DilAttributeValue {
     if (spec.kind === 'number') {
-      if (!NUMBER_RE.test(raw)) throw new DilError('invalid-attribute');
-      const value = Number(raw);
-      if (!Number.isFinite(value)) throw new DilError('invalid-attribute');
-      if (spec.min !== undefined && value < spec.min) throw new DilError('invalid-attribute');
-      if (spec.max !== undefined && value > spec.max) throw new DilError('invalid-attribute');
-      return { kind: 'number', value };
+      return { kind: 'number', value: this.numberValue(spec, raw) };
     }
     if (spec.kind === 'variable' || spec.kind === 'handler') {
       if (!NAME_RE.test(raw)) throw new DilError('invalid-attribute');
@@ -858,6 +949,7 @@ class CardParser {
     textPolicy: TextPolicy
   ): DilConditional {
     if (depth > DIL_LIMITS.maxDepth) throw new DilError('too-deep');
+    this.hasBehavior = true;
     this.pos += 4; // {#if
     const end = this.text.indexOf('}', this.pos);
     if (end < 0) throw truncated('unclosed');
@@ -995,6 +1087,36 @@ function parseDeclarations(
   return index;
 }
 
+function hasNumericAttr(element: DilElement, name: string): boolean {
+  return element.attrs.some(attr => attr.name === name && attr.value.kind === 'number');
+}
+
+function validateCompatibilityGeometry(node: DilNode): void {
+  if (node.kind === 'text') return;
+  if (node.kind === 'conditional') {
+    for (const child of node.consequent) validateCompatibilityGeometry(child);
+    for (const child of node.alternate) validateCompatibilityGeometry(child);
+    return;
+  }
+  if (node.tag === 'rect' && (!hasNumericAttr(node, 'width') || !hasNumericAttr(node, 'height'))) {
+    throw new DilError('incomplete-diagram');
+  }
+  if (node.tag === 'circle' && !hasNumericAttr(node, 'r')) {
+    throw new DilError('incomplete-diagram');
+  }
+  if (node.tag === 'polyline' || node.tag === 'polygon') {
+    const value = node.attrs.find(attr => attr.name === 'points')?.value;
+    if (!value || value.kind !== 'string') throw new DilError('incomplete-diagram');
+    const trimmed = value.value.trim();
+    const tokenCount = trimmed ? trimmed.split(/[\s,]+/).length : 0;
+    const minimum = node.tag === 'polyline' ? 2 : 3;
+    if (tokenCount % 2 !== 0 || tokenCount / 2 < minimum) {
+      throw new DilError('incomplete-diagram');
+    }
+  }
+  for (const child of node.children) validateCompatibilityGeometry(child);
+}
+
 /**
  * Разбирает одну карточку. Возвращает типизированное дерево, отказ или
  * признак обрыва, по которому документ решает, показать буквальный исходник
@@ -1020,6 +1142,10 @@ export function parseDilCard(raw: string, budget: DilBudget): DilCardParse {
 
     const parser = new CardParser(body, budget, declarations, setters);
     const root = parser.parse();
+    if (parser.compatibilityUsed && parser.behaviorUsed) {
+      throw new DilError('compatibility-control');
+    }
+    if (parser.compatibilityUsed) validateCompatibilityGeometry(root);
     return { status: 'card', card: { root, declarations: [...declarations.values()] } };
   } catch (error) {
     if (error instanceof DilError) {

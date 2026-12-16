@@ -8,6 +8,7 @@
 	import type { RunInfo } from '#lib/stores/run.js';
 	import { summarizeRun } from './info';
 	import { contextDetails } from '#lib/timeline/compaction.js';
+	import { dilChatContext, type DilChatDetail } from '#lib/timeline/dilGate.js';
 	import ExportActions from './ExportActions.svelte';
 	import Sheet from '#lib/ui/Sheet.svelte';
 	import Button from '#lib/ui/Button.svelte';
@@ -40,6 +41,8 @@
 			(chat.detail as { model?: string } | null)?.model) ?? null
 	);
 	const summary = $derived(info ? summarizeRun(info, chat.detail?.harness as { title?: string; provider?: string } | undefined, sessionModel) : null);
+	// Лист открывается только из основной ленты ChatScreen; контекст беседы проверяет общий допуск DIL.
+	const dilContextOk = $derived(dilChatContext(chat.detail as DilChatDetail | null, false));
 
 	type McpServer = { name: string; status: string };
 	const mcpServers = $derived(
@@ -318,7 +321,7 @@
 				{/if}
 			{/if}
 
-			<ExportActions blocks={runBlocks} />
+			<ExportActions blocks={runBlocks} {dilContextOk} />
 		{/if}
 
 		{#if !projectHidden}

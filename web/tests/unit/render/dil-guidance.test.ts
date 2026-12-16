@@ -63,6 +63,49 @@ describe('DIL guidance asset', () => {
     }
   });
 
+  test('teaches_the_canonical_subset_and_void_tags_without_root_dimensions_or_aliases', () => {
+    // Канонические размеры текста и синтаксис должны быть в самом руководстве,
+    // без требования перечислять все периферийные значения в 2048 байтах.
+    for (const size of ['xs', 'sm', 'md', 'lg', 'xl']) {
+      expect(ASSET, size).toMatch(new RegExp(`\\b${size}\\b`));
+    }
+    // 2xl — совместимое расширение, а не рекомендация старому клиенту.
+    expect(ASSET).not.toMatch(/\b2xl\b/);
+    expect(ASSET).toMatch(/self-close/i);
+    expect(ASSET).toMatch(/numbers?\s+\{\.\.\}/i);
+
+    // Корневые размеры SVG не рекламируются: отзывчивую ширину задаёт
+    // представление, а не атрибуты корня в примерах руководства.
+    expect(ASSET).toMatch(/viewBox/);
+    expect(ASSET).not.toMatch(/viewBox\s+width\s+height/i);
+    expect(ASSET).not.toContain('width="100%"');
+    expect(ASSET).not.toMatch(/strokeWidth|fontSize|textAnchor|viewbox|currentColor/);
+    expect(ASSET).not.toMatch(/#[0-9a-fA-F]{3,6}\b/);
+
+    // Читаемость подписей и вывод в прозе — часть канонического контракта.
+    expect(ASSET).toMatch(/readable labels/i);
+    expect(ASSET).toMatch(/prose/i);
+    expect(ASSET).toMatch(/key conclusion/i);
+
+    const diagram = samples(ASSET).get('diagram')!;
+    const part = cards(diagram)[0]!;
+    const svg = findElement(part.card.root, 'svg')!;
+    expect(svg.attrs.map((attr) => attr.name)).toEqual(['viewBox']);
+    const labels = findElement(part.card.root, 'text');
+    expect(labels).toBeDefined();
+    expect(labels!.children.some((child) => child.kind === 'text' && child.text.trim() !== '')).toBe(true);
+  });
+
+  test('samples_use_only_canonical_values_and_no_compatibility_spelling', () => {
+    for (const [name, sample] of samples(ASSET)) {
+      expect(sample, name).not.toMatch(/strokeWidth|fontSize|textAnchor|viewbox|currentColor/);
+      expect(sample, name).not.toContain('width="100%"');
+      expect(sample, name).not.toMatch(/#[0-9a-fA-F]{3,6}\b/);
+      expect(sample, name).not.toMatch(/\b(?:width|height|x|y|r)="\d+"/);
+      expect(sample, name).not.toMatch(/\b2xl\b/);
+    }
+  });
+
   test('the_choice_sample_is_a_scalar_preview_with_a_suggestion_button', () => {
     const sample = samples(ASSET).get('choice')!;
     const [part] = cards(sample);

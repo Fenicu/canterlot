@@ -68,7 +68,9 @@ export type DilRejectReason =
   | 'invalid-declaration'
   | 'invalid-tree'
   | 'unclosed'
-  | 'unexpected';
+  | 'unexpected'
+  | 'compatibility-control'
+  | 'incomplete-diagram';
 
 export interface DilCard {
   readonly root: DilElement;
@@ -116,7 +118,10 @@ export type DilAttributeValue =
   | { readonly kind: 'boolean'; readonly value: true }
   | { readonly kind: 'variable'; readonly name: string }
   | { readonly kind: 'handler'; readonly name: string }
-  | { readonly kind: 'suggestion'; readonly template: DilTemplate };
+  | { readonly kind: 'suggestion'; readonly template: DilTemplate }
+  /** Проверенный RGB как целое 0…0xffffff; в CSS попадает только через renderer. */
+  | { readonly kind: 'rgb'; readonly value: number }
+  | { readonly kind: 'currentColor' };
 
 export interface DilAttribute {
   readonly name: string;

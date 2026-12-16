@@ -6,13 +6,17 @@
 	import { answerToMarkdown } from '#lib/export/markdown.js';
 	import { renderAnswerPages } from '#lib/export/image.js';
 	import { deliverImage, type Delivery } from '#lib/export/deliver.js';
+	import { staticDilBlockProjection } from '#lib/export/dil.js';
 
 	let {
 		blocks = [],
-		answerElement = null
+		answerElement = null,
+		dilContextOk = false
 	}: {
 		blocks?: BlockModel[];
 		answerElement?: HTMLElement | null;
+		/** Доверенный вызывающий подтвердил основной чат; без явного true DIL в резервном пути не разбирается. */
+		dilContextOk?: boolean;
 	} = $props();
 
 	let canShareFiles = $state(false);
@@ -79,17 +83,22 @@
 		exportingImage = true;
 		imageStatus = null;
 		readyPages = null;
+		let tempTarget: HTMLElement | null = null;
 
 		try {
 			// Find element to render
-			// Карточка ответа из ленты даёт картинку как на экране; если окно ленты её уже убрало, собираем текст блоков.
+			// Карточка ответа из ленты даёт картинку как на экране; если окно ленты её уже убрало, собираем блоки.
 			let target = answerElement ?? findAnswerCard(blocks);
-			let createdTemp = false;
 
 			if (!target) {
 				target = document.createElement('div');
-				createdTemp = true;
+				tempTarget = target;
 				for (const b of blocks) {
+					const projected = staticDilBlockProjection(b, dilContextOk);
+					if (projected) {
+						target.appendChild(projected);
+						continue;
+					}
 					const text = b.text || b.summary || '';
 					if (!text) continue;
 					const div = document.createElement('div');
@@ -103,9 +112,8 @@
 			// Блоки нужны экспорту картинки как источник статичной проекции DIL:
 			// живой DOM с несохранённой формой в файл попадать не должен.
 			const pages = await renderAnswerPages(target, { blocks });
-			if (createdTemp && target.parentNode) {
-				target.parentNode.removeChild(target);
-			}
+			if (tempTarget && tempTarget.parentNode) tempTarget.parentNode.removeChild(tempTarget);
+			tempTarget = null;
 
 			const outcome = await deliverImage(pages, {
 				share: navigator.share ? (data) => navigator.share(data) : undefined,
@@ -118,6 +126,7 @@
 		} catch (err: unknown) {
 			imageStatus = errorText(err, 'Не удалось экспортировать изображение');
 		} finally {
+			if (tempTarget && tempTarget.parentNode) tempTarget.parentNode.removeChild(tempTarget);
 			exportingImage = false;
 		}
 	}

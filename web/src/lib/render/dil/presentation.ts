@@ -13,7 +13,7 @@ export const FORM_PREVIEW_NOTE = 'Предпросмотр формы: без о
 
 const ALIGNS = new Set(['start', 'center', 'end']);
 const JUSTIFIES = new Set(['start', 'center', 'end', 'between', 'around']);
-const SIZES = new Set(['xs', 'sm', 'md', 'lg', 'xl']);
+const SIZES = new Set(['xs', 'sm', 'md', 'lg', 'xl', '2xl']);
 const WEIGHTS = new Set(['normal', 'medium', 'semibold', 'bold']);
 const COLORS = new Set([
   'default',
@@ -187,11 +187,104 @@ export function svgNumber(
   return Math.min(max, Math.max(min, value));
 }
 
-export function svgPaint(element: DilElement, name: 'fill' | 'stroke'): string | null {
-  const value = stringAttr(element, name);
+export type SvgPaint =
+  | { readonly kind: 'token'; readonly token: string }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'currentColor' }
+  | { readonly kind: 'rgb'; readonly css: string };
+
+export function svgPaint(element: DilElement, name: 'fill' | 'stroke'): SvgPaint | null {
+  const value = attrValue(element, name);
   if (!value) return null;
-  if (value === 'none') return 'none';
-  return COLORS.has(value) ? value : null;
+  if (value.kind === 'string') {
+    if (value.value === 'none') return { kind: 'none' };
+    return COLORS.has(value.value) ? { kind: 'token', token: value.value } : null;
+  }
+  if (value.kind === 'currentColor') return { kind: 'currentColor' };
+  if (value.kind === 'rgb') {
+    const rgb = value.value;
+    if (!Number.isInteger(rgb) || rgb < 0 || rgb > 0xffffff) return null;
+    return { kind: 'rgb', css: `#${rgb.toString(16).padStart(6, '0')}` };
+  }
+  return null;
+}
+
+export function svgPaintClass(
+  paint: SvgPaint | null,
+  property: 'fill' | 'stroke'
+): string {
+  if (!paint) return '';
+  if (paint.kind === 'none') return `${property}-none`;
+  if (paint.kind === 'currentColor') return `${property}-current`;
+  if (paint.kind === 'rgb') return `${property}-rgb`;
+  return `${property}-${paint.token}`;
+}
+
+export function svgPaintStyle(
+  fill: SvgPaint | null,
+  stroke: SvgPaint | null = null
+): string | undefined {
+  const parts: string[] = [];
+  if (fill?.kind === 'rgb') parts.push(`--dil-fill: ${fill.css}`);
+  if (stroke?.kind === 'rgb') parts.push(`--dil-stroke: ${stroke.css}`);
+  return parts.length > 0 ? parts.join('; ') : undefined;
+}
+
+export function svgTextStyle(
+  fill: SvgPaint | null,
+  fontSize: number | undefined
+): string | undefined {
+  const parts: string[] = [];
+  if (fill?.kind === 'rgb') parts.push(`--dil-fill: ${fill.css}`);
+  if (
+    fontSize !== undefined &&
+    Number.isInteger(fontSize) &&
+    fontSize >= 1 &&
+    fontSize <= 256
+  ) {
+    parts.push(`font-size: ${fontSize}px`);
+  }
+  return parts.length > 0 ? parts.join('; ') : undefined;
+}
+
+export function svgHasLiteralColor(element: DilElement): boolean {
+  const visit = (node: DilNode): boolean => {
+    if (node.kind === 'text') return false;
+    if (node.kind === 'conditional') {
+      return (
+        node.consequent.some(visit) ||
+        node.alternate.some(visit)
+      );
+    }
+    if (
+      svgPaint(node, 'fill')?.kind === 'rgb' ||
+      svgPaint(node, 'stroke')?.kind === 'rgb'
+    ) {
+      return true;
+    }
+    return node.children.some(visit);
+  };
+  return element.children.some(visit);
+}
+
+export function svgAccessibleLabel(element: DilElement): string {
+  const labels: string[] = [];
+  const visit = (node: DilNode): void => {
+    if (node.kind === 'text') return;
+    if (node.kind === 'conditional') {
+      for (const child of node.consequent) visit(child);
+      for (const child of node.alternate) visit(child);
+      return;
+    }
+    if (node.tag === 'text') {
+      const label = plainText(node.children).trim();
+      if (label) labels.push(label);
+      return;
+    }
+    for (const child of node.children) visit(child);
+  };
+  for (const child of element.children) visit(child);
+  return labels.length > 0 ? `Схема: ${labels.join(' · ')}` : 'Схема';
 }
 
 export function svgTextAnchor(element: DilElement): string | undefined {
@@ -213,6 +306,11 @@ export function svgPoints(element: DilElement): string | null {
 
 export function svgMaxWidth(element: DilElement): string | undefined {
   const value = svgNumber(element, 'width', 1, 4096);
+  return value === undefined ? undefined : `${value}px`;
+}
+
+export function svgMaxHeight(element: DilElement): string | undefined {
+  const value = svgNumber(element, 'height', 1, 4096);
   return value === undefined ? undefined : `${value}px`;
 }
 

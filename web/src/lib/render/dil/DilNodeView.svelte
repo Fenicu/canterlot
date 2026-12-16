@@ -23,11 +23,17 @@
     sizeClass,
     spacing,
     stringAttr,
+    svgAccessibleLabel,
+    svgHasLiteralColor,
+    svgMaxHeight,
     svgMaxWidth,
     svgNumber,
     svgPaint,
+    svgPaintClass,
+    svgPaintStyle,
     svgPoints,
     svgTextAnchor,
+    svgTextStyle,
     weightClass
   } from './presentation.js';
   import type { DilControls } from '../../timeline/dilSession.svelte.js';
@@ -35,7 +41,7 @@
 
   let {
     node,
-    state,
+    state: stateValues,
     controls = null,
     depth = 0,
     groupValue = null,
@@ -63,16 +69,23 @@
   } = $props();
   const uid = $props.id();
   const interactive = $derived(controls?.interactive ?? false);
+  let expanded = $state(false);
+
+  // Замена узла в той же позиции не должна переносить раскрытие схемы.
+  $effect(() => {
+    void node;
+    expanded = false;
+  });
 </script>
 
 {#if node.kind === 'conditional'}
-  {#if conditionHolds(node.condition, state)}
+  {#if conditionHolds(node.condition, stateValues)}
     {#each node.consequent as child, index (index)}
-      <DilNodeView controls={controls} node={child} {state} depth={depth} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} {parentColumns} />
+      <DilNodeView controls={controls} node={child} state={stateValues} depth={depth} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} {parentColumns} />
     {/each}
   {:else}
     {#each node.alternate as child, index (index)}
-      <DilNodeView controls={controls} node={child} {state} depth={depth} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} {parentColumns} />
+      <DilNodeView controls={controls} node={child} state={stateValues} depth={depth} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} {parentColumns} />
     {/each}
   {/if}
 {:else if node.kind === 'text'}
@@ -88,7 +101,7 @@
       style:--dil-pad={padding(numberAttr(element, 'padding'), depth)}
     >
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </div>
   {:else if element.tag === 'row'}
@@ -99,7 +112,7 @@
       style:--dil-pad={padding(numberAttr(element, 'padding'), depth)}
     >
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </div>
   {:else if element.tag === 'col'}
@@ -110,7 +123,7 @@
       style:--dil-pad={padding(numberAttr(element, 'padding'), depth)}
     >
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </div>
   {:else if element.tag === 'grid'}
@@ -125,7 +138,7 @@
       style:--dil-cols-tight="1"
     >
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} parentColumns={columns} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} parentColumns={columns} />
       {/each}
     </div>
   {:else if element.tag === 'grid-item'}
@@ -138,7 +151,7 @@
       style:--dil-span-tight="1"
     >
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </div>
   {:else if element.tag === 'divider'}
@@ -153,14 +166,15 @@
       data-dil="title"
     >
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </h3>
   {:else if element.tag === 'text'}
     {#if inSvg}
       {@const fill = svgPaint(element, 'fill')}
+      {@const fontSize = svgNumber(element, 'font-size', 1, 256)}
       <text
-        class="svg-text {fill === null ? '' : `fill-${fill}`}"
+        class="svg-text {svgPaintClass(fill, 'fill')}"
         class:numeric={boolAttr(element, 'tabularNums')}
         data-dil="svg-text"
         x={svgNumber(element, 'x')}
@@ -168,7 +182,8 @@
         dx={svgNumber(element, 'dx', -128, 128)}
         dy={svgNumber(element, 'dy', -128, 128)}
         text-anchor={svgTextAnchor(element)}
-        font-size={svgNumber(element, 'font-size', 1, 256)}
+        font-size={fontSize}
+        style={svgTextStyle(fill, fontSize)}
       >{plainText(element.children)}</text>
     {:else}
       <span
@@ -178,7 +193,7 @@
         data-dil="text"
       >
         {#each element.children as child, index (index)}
-          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+          <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
         {/each}
       </span>
     {/if}
@@ -188,7 +203,7 @@
       data-dil="caption"
     >
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </small>
   {:else if element.tag === 'badge'}
@@ -201,7 +216,7 @@
       data-numeric={numericText(text) ? 'true' : undefined}
     >
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </span>
   {:else if element.tag === 'icon'}
@@ -226,26 +241,26 @@
   {:else if element.tag === 'bold'}
     <strong class="bold" data-dil="bold">
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </strong>
   {:else if element.tag === 'italic'}
     <em class="italic" data-dil="italic">
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </em>
   {:else if element.tag === 'code'}
     <code class="inline-code" data-dil="code">
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </code>
   {:else if element.tag === 'CodeBlock'}
     <pre class="code-block" data-dil="code-block" data-language={stringAttr(element, 'language')}><code>{plainText(element.children)}</code></pre>
   {:else if element.tag === 'radio-group'}
     {@const bound = attrValue(element, 'value')}
-    {@const current = bound?.kind === 'variable' ? (state.get(bound.name) ?? '') : ''}
+    {@const current = bound?.kind === 'variable' ? (stateValues.get(bound.name) ?? '') : ''}
     <div
       class="radio-group"
       class:horizontal={stringAttr(element, 'direction') === 'row'}
@@ -256,7 +271,7 @@
     >
       {#each element.children as child, index (index)}
         {@const change = attrValue(element, 'onChange')}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} groupValue={current} groupName={interactive ? `dil-${uid}` : undefined} groupVar={bound?.kind === 'variable' ? bound.name : null} groupEditable={interactive && bound?.kind === 'variable' && change?.kind === 'handler' && (controls?.setters.get(bound.name) === change.name)} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} groupValue={current} groupName={interactive ? `dil-${uid}` : undefined} groupVar={bound?.kind === 'variable' ? bound.name : null} groupEditable={interactive && bound?.kind === 'variable' && change?.kind === 'handler' && (controls?.setters.get(bound.name) === change.name)} {inSvg} />
       {/each}
     </div>
   {:else if element.tag === 'radio'}
@@ -274,21 +289,21 @@
       />
       <span class="radio-label">
         {#each element.children as child, index (index)}
-          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} />
+          <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {groupName} {groupVar} {groupEditable} {inSvg} />
         {/each}
       </span>
     </label>
   {:else if element.tag === 'label'}
     <span class="field-label" data-dil="label">
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
       {/each}
     </span>
   {:else if element.tag === 'textarea'}
     {@const bound = attrValue(element, 'value')}
     {@const ownChange = attrValue(element, 'onChange')}
     {@const editable = interactive && controls !== null && bound?.kind === 'variable' && ownChange?.kind === 'handler' && controls.setters.get(bound.name) === ownChange.name}
-    {@const value = bound?.kind === 'variable' ? (state.get(bound.name) ?? '') : ''}
+    {@const value = bound?.kind === 'variable' ? (stateValues.get(bound.name) ?? '') : ''}
     {@const rows = numberAttr(element, 'rows') ?? 3}
     <textarea
       class="preview-area"
@@ -318,7 +333,7 @@
         onclick={() => controls.onShowPreview(template)}
       >
         {#each element.children as child, index (index)}
-          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+          <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
         {/each}
       </button>
     {:else}
@@ -330,49 +345,76 @@
         title="Действие появится позже"
       >
         {#each element.children as child, index (index)}
-          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} {inSvg} />
+          <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} {inSvg} />
         {/each}
       </span>
     {/if}
   {:else if element.tag === 'svg'}
     {@const viewBox = safeViewBox(element)}
     {#if viewBox}
-      <svg
-        class="svg"
-        data-dil="svg"
-        {viewBox}
-        role="img"
-        aria-label="Схема"
-        preserveAspectRatio="xMidYMid meet"
-        style:--dil-svg-max={svgMaxWidth(element)}
-      >
-        {#each element.children as child, index (index)}
-          <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} inSvg={true} />
-        {/each}
-      </svg>
+      <div class="svg-frame" data-dil="svg-frame">
+        <!-- Прокручиваемая схема должна получать фокус: с клавиатуры её листают стрелками. -->
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <div
+          class="svg-scroll"
+          class:expanded={expanded}
+          data-dil="svg-scroll"
+          role="region"
+          aria-label="Прокрутка схемы"
+          tabindex="0"
+        >
+          <svg
+            class="svg"
+            data-dil="svg"
+            {viewBox}
+            role="img"
+            aria-label={svgAccessibleLabel(element)}
+            preserveAspectRatio="xMidYMid meet"
+            style:--dil-svg-max={svgMaxWidth(element)}
+            style:--dil-svg-max-height={svgMaxHeight(element)}
+          >
+            {#each element.children as child, index (index)}
+              <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} inSvg={true} />
+            {/each}
+          </svg>
+        </div>
+        <button
+          type="button"
+          class="svg-expand"
+          data-dil="svg-expand"
+          aria-expanded={expanded}
+          onclick={() => {
+            expanded = !expanded;
+          }}
+        >{expanded ? 'Свернуть схему' : 'Увеличить схему'}</button>
+        {#if svgHasLiteralColor(element)}
+          <p class="svg-color-note" data-dil="svg-color-note">Цвета схемы фиксированные и не следуют теме — детали могут сливаться с фоном.</p>
+        {/if}
+      </div>
     {/if}
   {:else if element.tag === 'g'}
     <g data-dil="g">
       {#each element.children as child, index (index)}
-        <DilNodeView controls={controls} node={child} {state} depth={depth + 1} {groupValue} inSvg={true} />
+        <DilNodeView controls={controls} node={child} state={stateValues} depth={depth + 1} {groupValue} inSvg={true} />
       {/each}
     </g>
   {:else if element.tag === 'circle'}
     {@const fill = svgPaint(element, 'fill')}
     {@const stroke = svgPaint(element, 'stroke')}
     <circle
-      class="shape {fill === null ? '' : `fill-${fill}`} {stroke === null ? '' : `stroke-${stroke}`}"
+      class="shape {svgPaintClass(fill, 'fill')} {svgPaintClass(stroke, 'stroke')}"
       data-dil="circle"
       cx={svgNumber(element, 'cx')}
       cy={svgNumber(element, 'cy')}
       r={svgNumber(element, 'r', 0, 4096)}
       stroke-width={svgNumber(element, 'stroke-width', 0, 32)}
+      style={svgPaintStyle(fill, stroke)}
     ></circle>
   {:else if element.tag === 'rect'}
     {@const fill = svgPaint(element, 'fill')}
     {@const stroke = svgPaint(element, 'stroke')}
     <rect
-      class="shape {fill === null ? '' : `fill-${fill}`} {stroke === null ? '' : `stroke-${stroke}`}"
+      class="shape {svgPaintClass(fill, 'fill')} {svgPaintClass(stroke, 'stroke')}"
       data-dil="rect"
       x={svgNumber(element, 'x')}
       y={svgNumber(element, 'y')}
@@ -381,17 +423,19 @@
       rx={svgNumber(element, 'rx', 0, 4096)}
       ry={svgNumber(element, 'ry', 0, 4096)}
       stroke-width={svgNumber(element, 'stroke-width', 0, 32)}
+      style={svgPaintStyle(fill, stroke)}
     ></rect>
   {:else if element.tag === 'line'}
     {@const stroke = svgPaint(element, 'stroke')}
     <line
-      class="shape line-shape {stroke === null ? '' : `stroke-${stroke}`}"
+      class="shape line-shape {svgPaintClass(stroke, 'stroke')}"
       data-dil="line"
       x1={svgNumber(element, 'x1')}
       y1={svgNumber(element, 'y1')}
       x2={svgNumber(element, 'x2')}
       y2={svgNumber(element, 'y2')}
       stroke-width={svgNumber(element, 'stroke-width', 0, 32)}
+      style={svgPaintStyle(null, stroke)}
     ></line>
   {:else if element.tag === 'polyline'}
     {@const fill = svgPaint(element, 'fill')}
@@ -399,10 +443,11 @@
     {@const points = svgPoints(element)}
     {#if points}
       <polyline
-        class="shape line-shape {fill === null ? '' : `fill-${fill}`} {stroke === null ? '' : `stroke-${stroke}`}"
+        class="shape line-shape {svgPaintClass(fill, 'fill')} {svgPaintClass(stroke, 'stroke')}"
         data-dil="polyline"
         {points}
         stroke-width={svgNumber(element, 'stroke-width', 0, 32)}
+        style={svgPaintStyle(fill, stroke)}
       ></polyline>
     {/if}
   {:else if element.tag === 'polygon'}
@@ -411,10 +456,11 @@
     {@const points = svgPoints(element)}
     {#if points}
       <polygon
-        class="shape {fill === null ? '' : `fill-${fill}`} {stroke === null ? '' : `stroke-${stroke}`}"
+        class="shape {svgPaintClass(fill, 'fill')} {svgPaintClass(stroke, 'stroke')}"
         data-dil="polygon"
         {points}
         stroke-width={svgNumber(element, 'stroke-width', 0, 32)}
+        style={svgPaintStyle(fill, stroke)}
       ></polygon>
     {/if}
   {/if}
@@ -542,6 +588,7 @@
   .size-md { font-size: var(--fs-body); }
   .size-lg { font-size: var(--fs-title); }
   .size-xl { font-size: var(--fs-symbol); }
+  .size-2xl { font-size: var(--fs-heading); }
   .weight-normal { font-weight: var(--weight-normal); }
   .weight-medium { font-weight: var(--weight-medium); }
   .weight-semibold { font-weight: var(--weight-semibold); }
@@ -727,18 +774,70 @@
   }
   button.preview-button { cursor: pointer; }
 
+  .svg-frame {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+    min-width: 0;
+    max-width: 100%;
+  }
+  .svg-scroll {
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .svg-scroll:focus-visible {
+    outline: var(--focus-width) solid var(--accent);
+    outline-offset: var(--s1);
+  }
+  .svg-scroll.expanded {
+    max-height: min(70dvh, calc(var(--preview-height) * 3));
+    overflow: auto;
+  }
   .svg {
     display: block;
     width: 100%;
     max-width: var(--dil-svg-max, 100%);
     height: auto;
-    max-height: var(--preview-height);
+    max-height: min(var(--dil-svg-max-height, 60dvh), 60dvh);
     overflow: hidden;
     color: var(--text);
+  }
+  .svg-scroll.expanded .svg {
+    width: 200%;
+    max-width: var(--dil-svg-max, none);
+    max-height: var(--dil-svg-max-height, none);
+  }
+  .svg-expand {
+    align-self: flex-start;
+    min-height: var(--target);
+    padding-inline: var(--s6);
+    border: var(--hairline) solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--raised);
+    color: var(--secondary);
+    font: inherit;
+    font-size: var(--fs-sm);
+    font-weight: var(--weight-medium);
+    cursor: pointer;
+  }
+  .svg-expand:focus-visible {
+    outline: var(--focus-width) solid var(--accent);
+    outline-offset: var(--s1);
+  }
+  .svg-color-note {
+    margin: var(--s0);
+    color: var(--muted);
+    font-size: var(--fs-xs);
+    line-height: var(--lh-body);
+    overflow-wrap: anywhere;
   }
   .svg-text {
     fill: var(--text);
     font-family: var(--font-sans);
+  }
+  .svg-text:not([font-size]) {
     font-size: var(--fs-sm);
   }
   .shape { fill: var(--text); stroke: none; }
@@ -752,6 +851,8 @@
   .fill-danger { fill: var(--danger); }
   .fill-info { fill: var(--blue); }
   .fill-none { fill: none; }
+  .fill-current { fill: currentColor; }
+  .fill-rgb { --dil-fill: currentColor; fill: var(--dil-fill); }
   .stroke-default { stroke: var(--text); }
   .stroke-muted { stroke: var(--muted); }
   .stroke-subtle { stroke: var(--secondary); }
@@ -761,4 +862,6 @@
   .stroke-danger { stroke: var(--danger); }
   .stroke-info { stroke: var(--blue); }
   .stroke-none { stroke: none; }
+  .stroke-current { stroke: currentColor; }
+  .stroke-rgb { --dil-stroke: currentColor; stroke: var(--dil-stroke); }
 </style>

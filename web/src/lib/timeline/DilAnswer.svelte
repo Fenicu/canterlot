@@ -5,12 +5,12 @@
   import { highlightWithin } from '#lib/render/highlight.js';
   import { mermaidWithin } from '#lib/render/mermaidBlock.js';
   import Html from '#lib/render/Html.svelte';
-  import { tryDilDocument, type DilDocument } from '#lib/render/dil/index.js';
+  import { tryDilDocument, type DilDocument, type DilRejectReason } from '#lib/render/dil/index.js';
   import { hasDilCandidate } from '#lib/render/dil/parser.js';
   import DilCardView from '#lib/render/dil/DilCardView.svelte';
   import { dilSession } from '#lib/timeline/dilContext.js';
+  import { dilBlockEligible } from '#lib/timeline/dilGate.js';
   import { theme } from '#lib/theme.js';
-  import { isMainAgent } from '#lib/timeline/present.js';
   import type { BlockModel } from '#lib/stores/blocks.js';
   import type { InlineProjection } from '#lib/composer/inlineSuggestion.js';
   import TextBlock from '#lib/timeline/TextBlock.svelte';
@@ -48,24 +48,57 @@
    * промежуточного состояния, пропуска, отсечения и отката.
    */
   function eligibleNow(): boolean {
-    return (
-      contextOk &&
-      block.mainAssistantText === true &&
-      block.kind === 'text' &&
-      block.parentId === null &&
-      isMainAgent(block.agent) &&
-      !block.provisional &&
-      !block.truncated &&
-      !block.sawGap &&
-      !block.revisionGap &&
-      block.rewoundBy === null &&
-      // Закрытый список: любое состояние кроме подтверждённого потока/финала карточку не показывает.
-      (block.state === 'streaming' || block.state === 'final')
-    );
+    return dilBlockEligible(block, contextOk);
   }
 
   const eligible = $derived(eligibleNow());
   const themeKey = $derived(`${theme.effective}:${theme.palette}`);
+
+  const LONG_LITERAL_CHARS = 600;
+  const LITERAL_REASONS: Readonly<Record<DilRejectReason, string>> = {
+    'too-many-cards': 'Слишком много карточек в ответе',
+    'too-many-nodes': 'Слишком много элементов в карточке',
+    'too-deep': 'Слишком глубокая вложенность',
+    'too-many-attributes': 'Слишком много атрибутов',
+    'too-many-fields': 'Слишком много полей',
+    'too-many-points': 'Слишком много точек в схеме',
+    'unknown-tag': 'Неизвестный элемент карточки',
+    'unknown-attribute': 'Неизвестный атрибут карточки',
+    'invalid-attribute': 'Недопустимое значение атрибута',
+    'duplicate-attribute': 'Повторяющийся атрибут',
+    'duplicate-name': 'Повторяющееся имя поля',
+    'duplicate-value': 'Повторяющееся значение выбора',
+    'unknown-condition': 'Неподдерживаемое условие',
+    'invalid-declaration': 'Не удалось разобрать объявление формы',
+    'invalid-tree': 'Нарушена структура карточки',
+    unclosed: 'Карточка не закрыта',
+    unexpected: 'Не удалось разобрать участок карточки',
+    'compatibility-control': 'Совместимый синтаксис не поддерживается в формах и условиях',
+    'incomplete-diagram': 'В схеме не хватает обязательных размеров или точек'
+  };
+  const AMBIGUOUS_LITERAL_REASONS = new Set<DilRejectReason>([
+    'too-many-cards',
+    'unclosed',
+    'unexpected'
+  ]);
+
+  const CARD_ROOT_RE = /^<(box|row|col|grid)(?=[\s>/])/;
+
+  function isClosedStandaloneCardSource(source: string): boolean {
+    const trimmed = source.trim();
+    const match = CARD_ROOT_RE.exec(trimmed);
+    if (!match) return false;
+    const close = `</${match[1]!}>`;
+    return trimmed.endsWith(close) && trimmed.indexOf(close) === trimmed.length - close.length;
+  }
+
+  function boundedLiteralPreview(reason: DilRejectReason, source: string): boolean {
+    return (
+      source.length > LONG_LITERAL_CHARS &&
+      !AMBIGUOUS_LITERAL_REASONS.has(reason) &&
+      isClosedStandaloneCardSource(source)
+    );
+  }
 
   // Первый разбор — синхронно при появлении: уже готовый ответ не мигает обычным Markdown.
   let doc = $state<DilDocument | null>(
@@ -77,6 +110,38 @@
   // Просмотренный кандидатами хвост потока: обычная проза проверяется только по новому суффиксу.
   let prevText = untrack(() => text);
   let scannedUpTo = prevText.length;
+  let prevEligible = untrack(() => eligibleNow());
+  // Ключ раскрытия — блок, смещение и точный текст именно этой карточки или участка:
+  // замена документа с другим источником на том же месте состояние не переносит.
+  const openSources = new SvelteSet<string>();
+  const openLiterals = new SvelteSet<string>();
+
+  function toggleKey(set: SvelteSet<string>, key: string): void {
+    if (set.has(key)) set.delete(key);
+    else set.add(key);
+  }
+
+  function pruneDisclosures(current: DilDocument | null): void {
+    const valid: string[] = [];
+    if (current) {
+      for (const part of current.parts) {
+        if (part.kind !== 'card' && part.kind !== 'literal') continue;
+        const src = current.source.slice(part.start, part.end);
+        valid.push(`${block.id}\u0000${part.start}\u0000${src}`);
+      }
+    }
+    for (const key of [...openSources]) {
+      if (!valid.includes(key)) openSources.delete(key);
+    }
+    for (const key of [...openLiterals]) {
+      if (!valid.includes(key)) openLiterals.delete(key);
+    }
+  }
+
+  function clearDisclosures(): void {
+    openSources.clear();
+    openLiterals.clear();
+  }
 
   function cancelTimer(): void {
     if (timer !== null) {
@@ -93,11 +158,15 @@
     if (!ok) {
       // Потеря доверия (откат, пробел, отсечение, смена контекста) отзывает
       // локальное состояние блока, даже если строка затем виртуализируется.
+      prevEligible = false;
       if (session) untrack(() => session.revokeBlock(block.id));
       cancelTimer();
       doc = null;
+      untrack(() => clearDisclosures());
       return;
     }
+    const recovered = !prevEligible;
+    prevEligible = true;
     if (state === 'final') {
       // Канонический снимок разбирается сразу — даже той же длины, что промежуточный.
       cancelTimer();
@@ -115,6 +184,7 @@
         );
         untrack(() => session.reconcileBlock(block.id, current));
       }
+      untrack(() => pruneDisclosures(parsed));
       lastParseAt = Date.now();
       prevText = currentText;
       scannedUpTo = currentText.length;
@@ -123,9 +193,25 @@
     // Поток после финала: прежнее согласие и правки отзываются в момент перехода,
     // даже пока снимок карточки ещё не пересобран.
     if (session) untrack(() => session.revokeBlock(block.id));
+    if (recovered) {
+      // Возврат доверия при том же длинном тексте: сбрасываем просмотренный суффикс
+      // и один раз оцениваем текущее содержимое заново.
+      cancelTimer();
+      prevText = currentText;
+      scannedUpTo = currentText.length;
+      doc = hasDilCandidate(currentText) ? tryDilDocument(currentText, false) : null;
+      untrack(() => pruneDisclosures(doc));
+      lastParseAt = Date.now();
+      return;
+    }
     // Поток: кандидата ищем только в новом суффиксе (с заходом на границу дельт),
     // обычного текста разбора не навязываем вовсе.
     const appended = currentText.startsWith(prevText);
+    if (!appended) {
+      // Замена снимка: старый таймер и раскрытия к новому тексту не относятся.
+      cancelTimer();
+      untrack(() => clearDisclosures());
+    }
     const from = appended ? Math.max(0, scannedUpTo - 8) : 0;
     const found = hasDilCandidate(currentText.slice(from));
     prevText = currentText;
@@ -141,6 +227,7 @@
       // дальнейшие обновления идут укрупнённо ниже.
       cancelTimer();
       doc = tryDilDocument(currentText, false);
+      untrack(() => pruneDisclosures(doc));
       lastParseAt = Date.now();
       return;
     }
@@ -155,6 +242,7 @@
         if (!eligibleNow() || block.state !== 'streaming') return;
         const current = text;
         doc = tryDilDocument(current, false);
+        pruneDisclosures(doc);
         lastParseAt = Date.now();
         prevText = current;
         scannedUpTo = current.length;
@@ -167,12 +255,12 @@
     cancelTimer();
   });
 
-  // Ключ раскрытия — блок, смещение и точный текст именно этой карточки:
-  // замена документа с другой карточкой на том же месте состояние молча не переносит.
-  const openSources = new SvelteSet<string>();
   function toggleSource(key: string): void {
-    if (openSources.has(key)) openSources.delete(key);
-    else openSources.add(key);
+    toggleKey(openSources, key);
+  }
+
+  function toggleLiteral(key: string): void {
+    toggleKey(openLiterals, key);
   }
 
   /** Подсветка — только в завершённых Markdown-островах, как у обычного TextBlock. */
@@ -221,7 +309,36 @@
           {/if}
         </div>
       {:else if part.kind === 'literal'}
-        <pre class="dil-literal" data-dil="literal"><code>{doc.source.slice(part.start, part.end)}</code></pre>
+        {@const src = doc.source.slice(part.start, part.end)}
+        {@const srcKey = `${block.id}\u0000${part.start}\u0000${src}`}
+        {@const bounded = boundedLiteralPreview(part.reason, src)}
+        {@const expanded = openLiterals.has(srcKey)}
+        <div class="dil-literal" data-dil="literal" data-reason={part.reason}>
+          <p class="dil-literal-reason" data-dil="literal-reason">{LITERAL_REASONS[part.reason]}</p>
+          {#if bounded}
+            <!-- Длинный исходник прокручивается и должен листаться с клавиатуры. -->
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <div
+              class="dil-literal-preview"
+              class:expanded
+              data-dil="literal-preview"
+              role="region"
+              aria-label="Исходник карточки"
+              tabindex="0"
+            >
+              <pre><code>{src}</code></pre>
+            </div>
+            <button
+              type="button"
+              class="dil-literal-toggle"
+              data-dil="literal-toggle"
+              aria-expanded={expanded}
+              onclick={() => toggleLiteral(srcKey)}
+            >{expanded ? 'Свернуть исходник' : 'Показать весь исходник'}</button>
+          {:else}
+            <pre class="dil-literal-source" data-dil="literal-source"><code>{src}</code></pre>
+          {/if}
+        </div>
       {:else}
         <div class="dil-pending" data-dil="pending">
           <span class="dil-pending-mark" aria-hidden="true"></span>
@@ -257,11 +374,62 @@
     font-weight: var(--weight-medium);
   }
   .dil-source-toggle:focus-visible { outline: var(--focus-width) solid var(--accent); outline-offset: var(--s1); }
-  .dil-source, .dil-literal {
+  .dil-source, .dil-literal-source, .dil-literal-preview pre {
     width: 100%;
     box-sizing: border-box;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .dil-literal {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+    min-width: 0;
+    max-width: 100%;
+  }
+  .dil-literal-reason {
+    margin: 0;
+    color: var(--muted);
+    font-size: var(--fs-sm);
+    line-height: var(--lh-body);
+    overflow-wrap: anywhere;
+  }
+  .dil-literal-preview {
+    width: 100%;
+    max-width: 100%;
+    max-height: var(--preview-height);
+    overflow: auto;
+    box-sizing: border-box;
+    border: var(--hairline) solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--code);
+  }
+  .dil-literal-preview.expanded { max-height: none; }
+  .dil-literal-preview:focus-visible {
+    outline: var(--focus-width) solid var(--accent);
+    outline-offset: var(--s1);
+  }
+  .dil-literal-preview pre {
+    margin: 0;
+    background: var(--transparent);
+  }
+  .dil-literal-source { margin: 0; }
+  .dil-literal-toggle {
+    align-self: flex-start;
+    min-height: var(--target);
+    padding-inline: var(--s6);
+    border: var(--hairline) solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--raised);
+    color: var(--secondary);
+    font: inherit;
+    font-size: var(--fs-sm);
+    font-weight: var(--weight-medium);
+    cursor: pointer;
+  }
+  .dil-literal-toggle:focus-visible {
+    outline: var(--focus-width) solid var(--accent);
+    outline-offset: var(--s1);
   }
   .dil-pending {
     display: flex;
