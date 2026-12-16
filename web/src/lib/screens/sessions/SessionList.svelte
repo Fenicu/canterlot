@@ -21,6 +21,7 @@
   import { connectionStale } from '#lib/sync/stale.svelte.js';
   import { ticker } from '#lib/ticker.svelte.js';
   import { browserRuntime } from '#lib/app/browser.js';
+  import Button from '#lib/ui/Button.svelte';
   import Icon from '#lib/ui/Icon.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
   import Menu from '#lib/ui/Menu.svelte';
@@ -82,6 +83,8 @@
   let searchOpen = $state(false);
   let results = $state<ListRow[] | null>(null);
   let searchError = $state('');
+  let searchAttempt = $state(0);
+  const searchText = $derived(query.trim());
   let sheetId = $state('');
   let sheetRow = $state({ top: 0, bottom: 0 });
   let sheetOrigin = $state.raw<HTMLElement | null>(null);
@@ -162,23 +165,27 @@
     runtime?.updates.observePhase(runtime.connection.status.phase);
   });
 
-  $effect(() => {
-    const text = query.trim();
+  $effect.pre(() => {
+    const text = searchText;
+    void searchAttempt;
+    results = null;
     searchError = '';
-    if (!text) {
-      results = null;
-      return;
-    }
+    if (!text) return;
+    // После сброса тот же текст может относиться уже к другому запросу.
+    let active = true;
     const timer = window.setTimeout(() => {
       void listConversations({ q: text, limit: 50 }).then((response) => {
-        if (query.trim() !== text) return;
+        if (!active) return;
         results = response.data.items as unknown as ListRow[];
       }).catch((err: unknown) => {
         // Сбой поиска не должен выглядеть как «ничего не найдено».
-        if (query.trim() === text) searchError = errorText(err, 'Поиск не удался');
+        if (active) searchError = errorText(err, 'Поиск не удался');
       });
     }, 250);
-    return () => window.clearTimeout(timer);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   });
 
   const showTrash = $derived(tab.kind === 'trash');
@@ -200,13 +207,13 @@
   const sections = $derived(
     found
       ? [{ id: 'search', title: 'Результаты', count: found.length, items: found, collapsed: false }]
-      : buildSections(rows, groups, tab, collapsedSet(collapsed), kids, now)
+      : searchText ? [] : buildSections(rows, groups, tab, collapsedSet(collapsed), kids, now)
   );
-  const view = $derived(results ? `search:${query.trim()}` : JSON.stringify(tab));
+  const view = $derived(results ? `search:${searchText}` : JSON.stringify(tab));
   // Ждущие владельца во «Все»: янтарный счёт полосы групп говорит о них и без раздела.
   const waitingAll = $derived(waitingRows(rows, { kind: 'all' }, now).length);
   const emptyTab = $derived.by(() => {
-    if (results || !ready || rows.length === 0 || sections.some((section) => section.items.length > 0)) return '';
+    if (searchText || !ready || rows.length === 0 || sections.some((section) => section.items.length > 0)) return '';
     if (tab.kind === 'archive') return 'В архиве пока пусто';
     if (tab.kind === 'trash') return 'В корзине пусто';
     if (tab.kind === 'pinned') return 'Закреплённых сессий нет';
@@ -367,7 +374,16 @@
 
   function resetSearch() {
     query = '';
-    results = null;
+  }
+
+  function closeSearch() {
+    resetSearch();
+    searchOpen = false;
+  }
+
+  function selectTab(next: Tab) {
+    closeSearch();
+    tab = next;
   }
 
   async function loadTrash(reset: boolean) {
@@ -395,7 +411,7 @@
 
   $effect(() => {
     const store = runtime;
-    if (!store || tab.kind !== 'trash' || results) return;
+    if (!store || tab.kind !== 'trash' || searchText) return;
     // Живые события меняют счётчик корзины — перечитываем страницу с сервера.
     const stamp = store.list.counts.trashed;
     void stamp;
@@ -442,14 +458,14 @@
       counted={counted}
       waiting={waitingAll}
       {section}
-      onselect={(next) => tab = next}
+      onselect={selectTab}
     />
   {/if}
   <div class="column">
   <h1 class="sr-only">Сессии</h1>
   <div class="bar" data-top-chrome>
     {#if rail && searchOpen}
-      <SearchBar bind:value={query} onreset={resetSearch} inline onclose={() => { resetSearch(); searchOpen = false; }} />
+      <SearchBar bind:value={query} onreset={resetSearch} inline onclose={closeSearch} />
     {:else if rail}
       <!-- Стол: поле-кнопка открывает тот же поиск, что значок на телефоне. -->
       <button type="button" class="search-field" data-search-field onclick={() => searchOpen = true}>
@@ -461,7 +477,7 @@
       <IconButton
         icon="search"
         label="Поиск"
-        onclick={() => searchOpen = !searchOpen}
+        onclick={() => { if (searchOpen) closeSearch(); else searchOpen = true; }}
       />
     {/if}
 
@@ -485,7 +501,7 @@
           <MenuItem icon="brain" href={resolve('/model-usage')} onclick={() => { menu = false; }}>Использование моделей</MenuItem>
           <MenuItem icon={theme.effective === 'dark' ? 'sun' : 'moon'} onclick={() => { theme.toggle(); menu = false; }}>{theme.effective === 'dark' ? 'Светлая тема' : 'Тёмная тема'}</MenuItem>
           <MenuItem icon="folder" onclick={() => { groupsOpen = true; menu = false; }}>Группы</MenuItem>
-          <MenuItem icon="archive" onclick={() => { tab = { kind: 'archive' }; menu = false; }}>Архив</MenuItem>
+          <MenuItem icon="archive" onclick={() => { selectTab({ kind: 'archive' }); menu = false; }}>Архив</MenuItem>
           {#if runtime && runtime.list.plan.tasks.size > 0}<MenuItem icon="list" href={resolve('/plan')} onclick={() => { menu = false; }}>Планы</MenuItem>{/if}
           <MenuItem icon="retry" onclick={() => { menu = false; void reloadApp(); }}>Обновить страницу</MenuItem>
           {#if canInstall}<MenuItem icon="download" onclick={() => { menu = false; void installation().prompt(); }}>Установить</MenuItem>{/if}
@@ -510,7 +526,7 @@
         tabs={tabs}
         current={tab}
         counted={counted}
-        onselect={(next) => tab = next}
+        onselect={selectTab}
       />
     {/if}
   {:else}
@@ -520,8 +536,14 @@
     {#if runtime && runtime.machines.items.size === 0 && ready}
       <EmptyState kind="machines" />
     {/if}
-    {#if searchError}<p class="search-error" role="alert">{searchError}</p>{/if}
-    {#if results && results.length === 0}
+    {#if searchError}
+      <div class="search-error">
+        <p role="alert">{searchError}</p>
+        <Button onclick={() => searchAttempt += 1}>Повторить поиск</Button>
+      </div>
+    {:else if searchText && !results}
+      <p class="loading" role="status">Ищу сессии…</p>
+    {:else if found && found.length === 0}
       <EmptyState kind="search" />
     {:else if ready && rows.length === 0 && !results && (runtime?.machines.items.size ?? 0) > 0}
       <EmptyState kind="sessions" />
@@ -534,7 +556,7 @@
     {:else if showTrash && !results}
       {#if trashLoadError}<p class="search-error" role="alert">{trashLoadError}</p>{/if}
       {#if trashLoading && trashRows.length === 0}
-        <p class="trash-loading" role="status">Загружаю корзину</p>
+        <p class="loading" role="status">Загружаю корзину</p>
       {:else if trashRows.length === 0}
         <EmptyState kind="tab" text="В корзине пусто" />
       {:else}
@@ -574,11 +596,11 @@
       {/each}
       {/key}
     {/if}
-    {#if query.trim() && (results !== null || searchError)}
+    {#if searchText && (results !== null || searchError)}
       <!-- Поиск по названиям остаётся здесь; текст ответов и сообщений ищет отдельный экран. -->
-      <button type="button" class="deep-search" data-deep-search onclick={() => openSearch(query.trim())}>
+      <button type="button" class="deep-search" data-deep-search onclick={() => openSearch(searchText)}>
         <Icon name="search" />
-        <span class="deep-text">Искать в сообщениях: “{query.trim()}”</span>
+        <span class="deep-text">Искать в сообщениях: “{searchText}”</span>
       </button>
     {/if}
   </div>
@@ -620,7 +642,7 @@
   .disk-notice { margin: var(--s0) var(--gutter) var(--s2); color: var(--warning); font-size: var(--fs-sm); }
   .disk-notice[data-tone='danger'] { color: var(--danger); }
   .trash-error { position: fixed; z-index: 6; left: 50%; bottom: calc(var(--target) + var(--s6)); transform: translateX(-50%); margin: 0; color: var(--danger); font-size: var(--fs-sm); }
-  .trash-loading { margin: var(--s4) var(--gutter); color: var(--secondary); font-size: var(--fs-sm); }
+  .loading { margin: var(--s4) var(--gutter); color: var(--secondary); font-size: var(--fs-sm); }
   .list { --list-bg: var(--bg); position: relative; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
   :global([data-pane='list']) .list { --list-bg: var(--chat-bg); }
   .list.railed { flex-direction: row; }

@@ -148,6 +148,28 @@ afterEach(() => {
 });
 
 describe("sessions/new «Авто»", () => {
+  it("requires a harness before choosing a model or effort and never submits the empty form", async () => {
+    const target = await open();
+    const create = button(target, "Создать");
+    expect(selectOf(target, "Модель")!.disabled).toBe(true);
+    expect(selectOf(target, "Усилие")!.disabled).toBe(true);
+    expect(selectOf(target, "Инструкции")!.disabled).toBe(false);
+    expect(create.disabled).toBe(true);
+    expect(document.getElementById(create.getAttribute("aria-describedby")!)?.textContent).toBe("Выберите агента");
+    create.click();
+    await settle();
+    expect(mocks.bodies).toEqual([]);
+
+    await pick(target, "claude_code");
+    expect(selectOf(target, "Модель")!.disabled).toBe(false);
+    expect(selectOf(target, "Модель")!.value).toBe("opus");
+    expect(selectOf(target, "Усилие")!.disabled).toBe(false);
+    expect(target.textContent).not.toContain("Выберите агента");
+    await choose(selectOf(target, "Усилие")!, "high");
+    expect(button(target, "Создать").disabled).toBe(false);
+    expect(mocks.bodies).toEqual([]);
+  });
+
   it("auto_swaps_the_pickers_for_the_policy_preview", async () => {
     const target = await open();
     const harnesses = [...target.querySelectorAll<HTMLInputElement>('input[type="radio"]')].map((item) => item.value);

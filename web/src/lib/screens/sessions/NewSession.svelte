@@ -351,7 +351,12 @@
         </div>
       {/if}
       <WorkdirField {machineId} bind:value={path} />
-      <Segmented name="harness" label="Агент" options={harnessOptions} bind:value={harness} />
+      {#if harnessOptions.length > 0}
+        <div class="agent">
+          <p class="hint">Агент (обязательно)</p>
+          <Segmented name="harness" label="Агент" options={harnessOptions} bind:value={harness} />
+        </div>
+      {/if}
       {#if canResume}
         <details class="resume" bind:open={resumeOpen} data-role="claude-history">
           <summary>Продолжить историю Claude Code</summary>
@@ -385,7 +390,7 @@
       {#if auto}
         <AutoRoute {machineId} workdir={path} permission={permission} revision={runtime?.list.routingRevision} refresh={routeCheck} titles={modelTitles} bind:taskType bind:level />
       {:else}
-        <ModelPickers {models} {harness} bind:modelId bind:effort />
+        <ModelPickers {models} {harness} disabled={!selectedHarness} bind:modelId bind:effort />
       {/if}
     {/if}
     {#if permissionOptions.length > 0}
@@ -406,7 +411,9 @@
     {:else if gate.ok}
       <Button variant="primary" full onclick={send}>Создать</Button>
     {:else}
-      <Button variant="primary" full disabled reason={gate.reason} onclick={send}>Создать</Button>
+      <div class="blocked">
+        <Button variant="primary" full disabled reason={gate.reason}>Создать</Button>
+      </div>
     {/if}
     {#if !touch}<Button variant="text" full onclick={() => goto(resolve('sessions'))}>Отмена</Button>{/if}
   </div>
@@ -444,6 +451,10 @@
   }
   h2:focus { outline: none; }
   .fields { display: flex; flex-direction: column; gap: var(--s6); }
+  .agent { display: grid; gap: var(--s2); }
+  /* Под кнопкой причина может оказаться за нижней границей листа. */
+  .blocked { display: flex; flex-direction: column-reverse; gap: var(--s2); }
+  .blocked :global(.reason) { margin: 0; }
   .summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); }
   .summary-line { flex: 1 1 0; min-width: 0; margin: 0; color: var(--muted); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   .error { margin: 0; color: var(--danger); }

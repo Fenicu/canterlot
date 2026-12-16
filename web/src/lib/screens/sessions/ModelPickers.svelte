@@ -10,24 +10,27 @@
   let {
     models,
     harness,
+    disabled = false,
     modelId = $bindable(''),
     effort = $bindable('')
   }: {
     models: MachineRecord['harnesses'][number]['models'];
     harness: string;
+    disabled?: boolean;
     modelId?: string;
     effort?: string;
   } = $props();
 
   const entry = $derived(models.find((item) => item.id === modelId));
-  const modelOptions = $derived([{ value: '', label: 'Выбрать' }, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item), free: item.free, benchmarks: item.benchmarks }))]);
-  const effortOptions = $derived([{ value: '', label: 'Выбрать' }, ...(entry?.efforts ?? []).map((item) => ({ value: item, label: effortLabel(item) }))]);
+  const placeholder = $derived({ value: '', label: disabled ? '—' : 'Выбрать' });
+  const modelOptions = $derived([placeholder, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item), free: item.free, benchmarks: item.benchmarks }))]);
+  const effortOptions = $derived([placeholder, ...(entry?.efforts ?? []).map((item) => ({ value: item, label: effortLabel(item) }))]);
   const imagesNote = $derived(modelImagesNote(entry?.images));
 </script>
 
 <div class="pair">
-  <ModelPicker label="Модель" {harness} options={modelOptions} bind:value={modelId} />
-  <Select label="Усилие" options={effortOptions} bind:value={effort} />
+  <ModelPicker label="Модель" {harness} {disabled} options={modelOptions} bind:value={modelId} />
+  <Select label="Усилие" {disabled} options={effortOptions} bind:value={effort} />
 </div>
 <ModelResolutionNote {entry} />
 {#if harness && models.length === 0}<p class="hint">{NO_MODELS_HINT}</p>{/if}
