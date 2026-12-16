@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { flushSync, onMount, tick, untrack } from 'svelte';
+  import { flushSync, onMount, setContext, tick, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { announce } from '#lib/a11y/announce.js';
   import RequestCard from '#lib/requests/RequestCard.svelte';
@@ -8,7 +8,7 @@
   import { clock } from '#lib/clock.js';
   import { durationMs } from '#lib/motion.js';
   import { probe } from '#lib/perf/probe.js';
-  import type { BlockPage } from '#lib/stores/blocks.js';
+  import type { BlockModel, BlockPage } from '#lib/stores/blocks.js';
   import type { ChatStore } from '#lib/stores/chat.svelte.js';
   import type { ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
   import type { TimelineSource } from '#lib/stores/timeline.js';
@@ -39,6 +39,8 @@
   import { feedEvents, listSession, memorySubject, planBefore, previousCall, setFeedCards } from '#lib/timeline/cards/context.js';
   import {
     HeightIndex,
+    OUTPUT_SCROLL,
+    type OutputScroll,
     captureAnchor,
     liveTailKey,
     restoreAnchor,
@@ -354,6 +356,20 @@
   function hold(): void {
     held = host && !controller?.pinned ? viewAnchor(host) : null;
   }
+
+  setContext<OutputScroll>(OUTPUT_SCROLL, {
+    get host() { return host; },
+    moveBy(node, delta) {
+      const row = node.closest<HTMLElement>('[data-row]');
+      if (!host || !controller || !row?.dataset.key || !host.contains(row) || row.closest('.tail-measure')) return;
+      scrollTo(host.scrollTop + delta);
+      // У низа не меняем состав окна: удаление и возврат последнего ввода подожмут scrollTop.
+      if (host.scrollHeight - host.clientHeight - host.scrollTop > PIN_PX) controller.release();
+      hold();
+      // Без нового размера ближайший scroll по старому индексу размонтирует раскрытую строку.
+      applyHeights([{ key: row.dataset.key, height: row.getBoundingClientRect().height }]);
+    }
+  });
 
   function keepInPlace(closing: boolean, auto = false): void {
     // Прижатая лента сама держится хвоста: автоматическое сворачивание не должно отрывать её от низа.
@@ -683,6 +699,25 @@
     if (next === 'streaming') announce('Агент отвечает');
     else if (next === 'done') announce('Ответ завершён');
     else if (next === 'error') announce('Ошибка в ответе');
+  });
+
+  // Ключ строки у дописываемого ответа тот же. Сверяем рост с живой дельтой:
+  // ни домер окна, ни перечитывание истории не означают нового текста.
+  let seenStream: { block: BlockModel; length: number; serial: number } | null = null;
+  $effect(() => {
+    const entry = rows.at(-1)?.entries.at(-1);
+    if (entry?.kind !== 'block' || entry.block.kind !== 'text' || (!feed && chat.timeline.tailDetached)) {
+      seenStream = null;
+      return;
+    }
+    const { block } = entry;
+    const serial = chat.deltaSerial;
+    const length = block.text.length;
+    const previous = seenStream;
+    seenStream = block.state === 'streaming' ? { block, length, serial } : null;
+    if (previous?.block === block && previous.serial !== serial && length > previous.length) {
+      untrack(() => controller?.onStreamGrowth());
+    }
   });
 
   $effect(() => {

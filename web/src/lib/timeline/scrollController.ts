@@ -116,6 +116,11 @@ export class ScrollController {
     else this.#showJump.set(true);
   }
 
+  /** За низом уже следят замеры. Дельта не должна прижимать ленту под пальцем. */
+  onStreamGrowth(): void {
+    if (!this.pinned && !this.showJump && this.#gap() > PIN_PX) this.#showJump.set(true);
+  }
+
   ownScroll(top: number): void {
     this.#target = top;
     this.#el.scrollTop = top;
@@ -221,8 +226,8 @@ export class ScrollController {
     this.#last = top;
     this.#remember();
     if (owner) {
+      // Продолжение жеста не отменяет уже пришедшие сообщения.
       this.#pinned.set(false);
-      this.#showJump.set(false);
       return;
     }
     if (this.#gap() <= PIN_PX) {

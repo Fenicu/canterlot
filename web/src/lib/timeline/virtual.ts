@@ -109,6 +109,13 @@ export interface Anchor {
   offsetWithin: number;
 }
 
+/** Раскрытие внутри строки согласует прокрутку с окном ленты до следующего замера. */
+export const OUTPUT_SCROLL = Symbol('output-scroll');
+export interface OutputScroll {
+  readonly host: HTMLElement | null;
+  moveBy(node: HTMLElement, delta: number): void;
+}
+
 export interface ViewAnchor {
   /** Самая глубокая строка, которую пересекает верхний край окна. */
   key: string;

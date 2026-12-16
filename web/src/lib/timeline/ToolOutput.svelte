@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { flushSync, getContext } from 'svelte';
+  import { OUTPUT_SCROLL, type OutputScroll } from '#lib/timeline/virtual.js';
   import { fmt } from '#lib/format/ru.js';
   import { stripAnsi } from '#lib/render/ansi.js';
   import type { BlockModel, BlockPage } from '#lib/stores/blocks.js';
@@ -15,7 +17,15 @@
     running?: boolean;
     load: (blockId: string, offset: number) => Promise<BlockPage>;
   } = $props();
+  const scroll = getContext<OutputScroll | undefined>(OUTPUT_SCROLL);
+  let out: HTMLDivElement;
+  let marker = $state<HTMLSpanElement>();
+  let start = $state<HTMLButtonElement>();
+  let end = $state<HTMLButtonElement>();
   let full = $state('');
+  let partial = $state(false);
+  let split = $state(0);
+  let failed = $state(false);
   let capped = $state(false);
   let offset = $state(0);
   let busy = $state(false);
@@ -24,21 +34,62 @@
   const shownLines = $derived(clean.split('\n'));
   const tail = $derived(shownLines.slice(-TAIL_LINES).join('\n'));
   const lines = $derived(block.lineCount ?? 0);
-  const more = $derived(!full && (block.truncated || shownLines.length > TAIL_LINES));
+  const more = $derived(!capped && (partial || (!full && (block.truncated || shownLines.length > TAIL_LINES))));
+  const formatted = $derived(prettyToolOutput(cleanToolOutput(full)));
+  const complete = $derived(Boolean(full) && !partial);
 
-  async function loadMore(): Promise<void> {
+  function navigate(target: HTMLButtonElement | undefined): void {
+    if (!scroll?.host || !target) return;
+    const host = scroll.host;
+    const view = host.getBoundingClientRect();
+    const button = target.getBoundingClientRect();
+    const inset = Number.parseFloat(getComputedStyle(host).paddingTop) || 0;
+    const top = target === end ? inset : (view.height - button.height) / 2;
+    scroll.moveBy(out, button.top - view.top - top);
+    target.focus({ preventScroll: true });
+  }
+
+  async function loadMore(event: MouseEvent & { currentTarget: HTMLButtonElement }): Promise<void> {
     if (busy || capped) return;
+    const trigger = event.currentTarget;
+    const source = block;
     busy = true;
+    let page: BlockPage;
     try {
-      const page = await load(block.id, offset);
-      const next = takeToolPage(full, page.content);
-      full = next.text;
-      capped = next.capped;
-      offset = page.next_offset ?? offset + page.content.length;
-      if (page.next_offset == null) offset = page.total_bytes;
+      page = await load(source.id, offset);
+    } catch {
+      failed = true;
+      return;
     } finally {
       busy = false;
     }
+    if (source !== block || !marker || !trigger.isConnected || trigger.closest('[inert]')) return;
+    const next = takeToolPage(full, page.content);
+    // Место чтения важно в момент прихода страницы: за время запроса можно уйти от кнопки.
+    const view = scroll?.host?.getBoundingClientRect();
+    const old = marker.getBoundingClientRect();
+    const below = view && old.bottom <= view.top;
+    const button = trigger.getBoundingClientRect();
+    const visible = view && button.bottom > view.top && button.top < view.bottom;
+    const reading = view && (old.top <= view.top || visible);
+    const bottom = out.getBoundingClientRect().bottom;
+    const focused = document.activeElement === trigger;
+    flushSync(() => {
+      failed = false;
+      full = next.text;
+      capped = next.capped;
+      offset = page.next_offset ?? page.total_bytes;
+      partial = offset < page.total_bytes || capped;
+      // Если пришло продолжение, старый хвост уже не в самом конце вывода.
+      split = complete ? formatted.lastIndexOf(tail) : 0;
+    });
+    if (!marker || !out?.isConnected) return;
+    if (below) scroll?.moveBy(out, out.getBoundingClientRect().bottom - bottom);
+    else if (reading) {
+      const current = marker.getBoundingClientRect();
+      scroll?.moveBy(out, split < 0 ? current.bottom - old.bottom : current.top - old.top);
+    }
+    if (focused && visible && !trigger.isConnected) start?.focus({ preventScroll: true });
   }
 
   function save(): void {
@@ -52,16 +103,26 @@
   }
 </script>
 
-<div class="out">
+<div class="out" bind:this={out}>
   {#if caption}<p class="caption">{caption}</p>{/if}
   {#if clean.trim() || full}
-    <pre>{full ? prettyToolOutput(cleanToolOutput(full)) : tail}</pre>
+    {#if full && scroll}
+      <button type="button" bind:this={end} onclick={() => navigate(start)}>К концу вывода</button>
+    {/if}
+    {#if partial}
+      <pre>{formatted}</pre>
+      <p class="caption">Последние строки</p>
+    {/if}
+    <pre>{complete && split > 0 ? formatted.slice(0, split) : ''}<span bind:this={marker}>{complete ? formatted.slice(Math.max(0, split)) : tail}</span></pre>
     {#if more}
-      <button type="button" onclick={loadMore} aria-busy={busy}>Показать полностью{#if lines > 0}{` · ${lines} ${fmt.plural(lines, ['строка', 'строки', 'строк'])}`}{/if}</button>
+      <button type="button" onclick={loadMore} aria-busy={busy}>
+        {#if partial}Показать ещё{:else}Показать полностью{#if lines > 0}{` · ${lines} ${fmt.plural(lines, ['строка', 'строки', 'строк'])}`}{/if}{/if}
+      </button>
     {/if}
-    {#if full && offset < (block.contentBytes ?? Number.MAX_SAFE_INTEGER)}
-      <button type="button" onclick={loadMore}>Показать ещё</button>
+    {#if full && scroll}
+      <button type="button" bind:this={start} onclick={() => navigate(end)}>К началу вывода</button>
     {/if}
+    {#if failed}<p class="caption" role="status">Не удалось загрузить вывод. Повторите попытку.</p>{/if}
     {#if capped}<button type="button" onclick={save}>Сохранить файлом</button>{/if}
   {:else}
     <p class="none">{running ? 'Вывод ещё не пришёл' : 'Вывода нет'}</p>
