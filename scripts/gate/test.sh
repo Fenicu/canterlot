@@ -1735,6 +1735,7 @@ if grep -q '^tmp ' "$FAKE_DOCKER_CALLS"; then fail 'gate-remote --local: на /t
 [[ -z "$(ls -A "$shm")" ]] || { ls -la "$shm" >&2; fail "в корне каталогов в памяти остались каталоги гейтов"; }
 
 # --- быстрый прогон ветки: scripts/gate/fast-job.sh и runner-fast.sh ---
+bash scripts/gate/test-fast-output.sh
 # Синтетические git-репозитории во временном каталоге и fake docker: настоящих
 # машин, сети и контейнера нет. Seed с тремя коммитами: base, head (обычный файл),
 # dockerhead (файл в docker/compose/web).
@@ -2262,7 +2263,7 @@ grep -q 'ls-files' "$out" || fail 'нет отказа для упавшего �
 if command -v shellcheck >/dev/null 2>&1; then
     shellcheck scripts/gate.sh scripts/gate-coverage.sh scripts/gate-remote.sh \
         scripts/gate/in-container.sh scripts/gate/runner-gate.sh scripts/gate/test.sh \
-        scripts/gate/fast-job.sh scripts/gate/runner-fast.sh \
+        scripts/gate/fast-job.sh scripts/gate/runner-fast.sh scripts/gate/test-fast-output.sh \
         scripts/gate/fake-check-web.sh scripts/gate/fake-worker scripts/gate/fake-docker \
         || fail "shellcheck"
 fi

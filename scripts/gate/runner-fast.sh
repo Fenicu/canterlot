@@ -264,6 +264,53 @@ if ((gate_code == 0)); then
     run_pid=$!
     wait "$run_pid" || gate_code=$?
 fi
+# Даже если контейнер оборвался до записи result.txt, показываем уцелевший
+# журнал. Как и при сверке ниже, не читаем ссылку или специальный файл.
+if [[ -f "$out/check.log" && ! -L "$out/check.log" ]]; then
+    tail_lines=80
+    tail -n "$tail_lines" "$out/check.log" || true
+    if ((gate_code)); then
+        # При двух сбоях check.sh дописывает до 80 строк линта после nextest.
+        # Вернём в конец сообщения первые признаки сбоя из непоказанной части.
+        # nextest повторяет падения после Summary. В выдержке сравниваем
+        # только блоки целиком (заголовок и контекст), не отдельные строки.
+        head -n "-$tail_lines" "$out/check.log" | awk '
+            function emit(line) {
+                if (count >= 12) return
+                if (++count == 1) print "\n--- earlier in .fast-out/check.log ---"
+                print line
+            }
+            function flush(    i) {
+                if (n && !(block in seen)) {
+                    seen[block] = 1
+                    for (i = 1; i <= n; i++) emit(lines[i])
+                }
+                n = 0
+                block = ""
+            }
+            count >= 12 { next }
+            /^[[:space:]]*(FAIL|LEAK-FAIL|TIMEOUT|EXEC-FAIL|ABORT|SIG[A-Z0-9]+) \[/ {
+                flush()
+                lines[++n] = $0
+                block = $0
+                show = NR
+                next
+            }
+            /^[[:space:]]*Summary \[/ { flush(); show = 0; next }
+            /^error(\[.*\])?:/ { flush(); show = NR + 3 }
+            /panicked at/ { show = NR + 3 }
+            NR <= show && n < 12 {
+                if (!n) emit($0)
+                else {
+                    lines[++n] = $0
+                    block = block "\n" $0
+                }
+            }
+            END { flush() }
+        ' || true
+    fi
+    printf '\n'
+fi
 log "fast завершился с кодом $gate_code"
 
 # Результат сверяется с задачей: обе SHA и код в result.txt обязаны совпасть с
@@ -286,5 +333,4 @@ result_exit=$(awk -F '=' '$1=="exit"{print $2; exit}' "$out/result.txt")
 [[ "$result_exit" == "$gate_code" ]] \
     || die "result.txt называет exit «${result_exit:-пусто}», а контейнер дал $gate_code"
 printf 'runner=%s\n' "${CANTERLOT_RUNNER_NAME:-${HOSTNAME%%.*}}" >>"$out/result.txt"
-tail -n 80 "$out/check.log" || true
 ((gate_code == 0)) || exit "$gate_code"

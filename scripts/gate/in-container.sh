@@ -364,7 +364,7 @@ if ((fast)); then
         printf 'exit=%s\n' "$g"
         printf 'duration_s=%s\n' $((SECONDS - started))
     } >"$out/result.txt"
-    tail -n 80 "$out/check.log" || true
+    # Хвост печатает только раннер: он видит и незавершённый прогон.
     printf '\nfast %s base %s за %ds, код %s\n' "${fast_head:0:12}" "${fast_base:0:12}" $((SECONDS - started)) "$g"
     exit "$g"
 fi
