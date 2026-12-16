@@ -8,6 +8,8 @@ import { RowsCache } from "#lib/timeline/rows.js";
 
 const NOW = Date.parse("2026-12-04T07:43:00.000Z");
 const SCRIPT = "const r = await tools.mcp__canterlot__memory_update({});\ntext(r);";
+const LOOKUP = 'return await api("mcp__taiga__taiga_project_schema","mcp__taiga__taiga_task_list","mcp__taiga__taiga_epic_list","mcp__taiga__taiga_comment_list")';
+const LOOKUP_OUTPUT = "Tool documentation and TypeScript signatures:\n" + "interface ProjectSchema { id: number; slug: string; }\n".repeat(80) + "LOOKUP_TAIL";
 let seq = 0;
 
 function block(
@@ -304,6 +306,137 @@ describe("codemode script card", () => {
     expect(target.querySelector("[data-card]")).toBeNull();
     expect(target.querySelector(".tool")!.textContent).toContain("codemode");
     expect(target.textContent).not.toContain("Скрипт:");
+  });
+
+  it("a_pure_literal_lookup_without_children_is_a_compact_discovery_card", () => {
+    const target = render(step("codemode", { code: LOOKUP }, LOOKUP_OUTPUT));
+    expect(cards(target)).toEqual(["script.run"]);
+    const card = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
+    expect(card.textContent).toContain("Изучение инструментов Taiga · 4");
+    const names = card.querySelector<HTMLElement>('[data-role="script-lookups"]')!.textContent;
+    expect(names).toBe("Схема проекта · Список задач · Список эпиков · Комментарии");
+    // Ни сырого кода, ни длинного ответа в закрытой карточке нет.
+    expect(card.textContent).not.toContain("api(");
+    expect(card.textContent).not.toContain("LOOKUP_TAIL");
+    expect(card.textContent).not.toContain("TypeScript signatures");
+    expect(target.querySelector("pre")).toBeNull();
+
+    card.querySelector<HTMLButtonElement>("button.hit")!.click();
+    flushSync();
+    const open = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
+    expect(open.textContent).toContain(LOOKUP);
+    expect(open.textContent).toContain("interface ProjectSchema");
+    expect(open.textContent).toContain("LOOKUP_TAIL");
+    expect(open.textContent).toContain("Показать полностью");
+  });
+
+  it("a_lookup_shape_with_a_different_long_answer_keeps_the_answer_only_in_details", () => {
+    const [call, result] = step("codemode", { code: LOOKUP }, LOOKUP_OUTPUT);
+    const target = render([call!, result!]);
+    const card = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
+    expect(card.textContent).toContain("Изучение инструментов Taiga · 4");
+    expect(card.textContent).not.toContain("LOOKUP_TAIL");
+    expect(card.textContent).not.toContain("api(");
+  });
+
+  it("a_failed_lookup_keeps_the_error_visible_and_shows_the_response", () => {
+    const [call, result] = step("codemode", { code: LOOKUP }, "boom: tool lookup failed", { failed: true });
+    const target = render([call!, result!]);
+    const card = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
+    expect(card.dataset.state).toBe("error");
+    expect(card.textContent).toContain("ошибка");
+    expect(card.textContent).toContain("Изучение инструментов Taiga · 4");
+    card.querySelector<HTMLButtonElement>("button.hit")!.click();
+    flushSync();
+    expect(card.textContent).toContain("boom: tool lookup failed");
+  });
+
+  it("a_streaming_lookup_with_a_real_child_renders_the_child_without_a_parent_card", () => {
+    const [call] = step("codemode", { code: LOOKUP }, "");
+    if (call!.kind !== "block") throw new Error("expected block");
+    call!.block.state = "streaming";
+    call!.block.finishedAt = null;
+    const child = block("tool_call", { tool: "read", text: JSON.stringify({ path: "/srv/real-child.rs" }), summary: "read, completed", parent: idOf(call!) });
+    if (child.kind !== "block") throw new Error("expected block");
+    child.block.state = "final";
+    const target = render([call!, child]);
+
+    expect(cards(target)).toEqual(["file.read"]);
+    expect(target.textContent).toContain("real-child.rs");
+    expect(target.querySelector('[data-card="script.run"]')).toBeNull();
+  });
+
+  it("non_lookup_codemode_scripts_without_children_stay_generic_when_mounted", () => {
+    const [call, result] = step("codemode", { code: 'const names = ["mcp__taiga__taiga_task_list"];\nreturn await api(...names);' }, "docs");
+    const target = render([call!, result!]);
+    expect(target.querySelector("[data-card]")).toBeNull();
+    expect(target.querySelector(".tool")!.textContent).toContain("codemode");
+  });
+
+  function lookupCode(names: string[]): string {
+    return `return await api(${names.map((name) => JSON.stringify(name)).join(", ")})`;
+  }
+
+  it("bounds_many_short_names_and_keeps_the_rest_reachable_on_expand", () => {
+    const names = Array.from({ length: 10 }, (_, index) => `mcp__taiga__taiga_${index}`);
+    const code = lookupCode(names);
+    const target = render(step("codemode", { code }, "docs"));
+    const card = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
+    const preview = card.querySelector<HTMLElement>('[data-role="script-lookups"]')!;
+    expect(preview.querySelectorAll(".name")).toHaveLength(3);
+    expect(preview.textContent).toContain("и ещё 7");
+    expect(preview.textContent).toContain(names[0]!);
+    expect(preview.textContent).not.toContain(names[3]!);
+    expect(card.textContent).not.toContain(names[9]!);
+
+    card.querySelector<HTMLButtonElement>("button.hit")!.click();
+    flushSync();
+    const all = card.querySelector<HTMLElement>('[data-role="script-lookup-all"]')!;
+    for (const name of names) expect(all.textContent).toContain(name);
+    expect(card.textContent).toContain(code);
+  });
+
+  it("bounds_many_long_names_and_one_extreme_identifier_honestly", () => {
+    const many = Array.from({ length: 20 }, (_, index) => `mcp__taiga__taiga_${index}_${"x".repeat(70)}`);
+    const first = render(step("codemode", { code: lookupCode(many) }, "docs"));
+    const card = first.querySelector<HTMLElement>('[data-card="script.run"]')!;
+    const preview = card.querySelector<HTMLElement>('[data-role="script-lookups"]')!;
+    expect(preview.textContent!.length).toBeLessThan(120);
+    expect(preview.querySelectorAll(".name").length).toBeLessThan(many.length);
+    expect(preview.textContent).toContain("…");
+    expect(preview.textContent).toContain("и ещё");
+    expect(card.textContent).not.toContain(many[0]!);
+    card.querySelector<HTMLButtonElement>("button.hit")!.click();
+    flushSync();
+    const all = card.querySelector<HTMLElement>('[data-role="script-lookup-all"]')!;
+    expect(all.textContent).toContain(many[0]!);
+    expect(all.textContent).toContain(many[19]!);
+
+    if (instance) void unmount(instance);
+    document.body.textContent = "";
+    const extreme = `mcp__taiga__taiga_${"a".repeat(160)}`;
+    const second = render(step("codemode", { code: lookupCode([extreme]) }, "docs"));
+    const secondCard = second.querySelector<HTMLElement>('[data-card="script.run"]')!;
+    const shortPreview = secondCard.querySelector<HTMLElement>('[data-role="script-lookups"]')!;
+    expect(shortPreview.textContent!.length).toBeLessThan(60);
+    expect(shortPreview.textContent).toContain("…");
+    expect(secondCard.textContent).not.toContain(extreme);
+    secondCard.querySelector<HTMLButtonElement>("button.hit")!.click();
+    flushSync();
+    expect(secondCard.querySelector<HTMLElement>('[data-role="script-lookup-all"]')!.textContent).toContain(extreme);
+  });
+
+  it("bounds_a_long_provider_label_and_reveals_the_full_tool_on_expand", () => {
+    const server = "s".repeat(90);
+    const raw = `mcp__${server}__probe`;
+    const target = render(step("codemode", { code: lookupCode([raw]) }, "docs"));
+    const card = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
+    expect(card.textContent).toContain("…");
+    expect(card.textContent).toContain("· 1");
+    expect(card.textContent).not.toContain(server);
+    card.querySelector<HTMLButtonElement>("button.hit")!.click();
+    flushSync();
+    expect(card.querySelector<HTMLElement>('[data-role="script-lookup-all"]')!.textContent).toContain(raw);
   });
 });
 

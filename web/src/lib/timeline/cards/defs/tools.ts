@@ -783,8 +783,26 @@ const QUIET_NAMES: Record<string, string> = {
   'taiga.stats': 'Статистика Taiga'
 };
 
+/** Известное имя служебного вызова; `null` — такого имени в карточках нет. */
+export function knownQuietName(id: string): string | null {
+  return Object.hasOwn(QUIET_NAMES, id) ? QUIET_NAMES[id]! : null;
+}
+
 export function quietName(id: string): string {
-  return QUIET_NAMES[id] ?? 'Служебный вызов';
+  return knownQuietName(id) ?? 'Служебный вызов';
+}
+
+/** Читаемое имя операции для поиска инструментов: только доказанные карточки и списки Taiga. */
+export function lookupOperationName(id: string): string | null {
+  const quiet = knownQuietName(id);
+  if (quiet) return quiet;
+  const list = /^taiga\.([a-z]+)_list$/.exec(id);
+  if (!list) return null;
+  const entity = taigaEntity(list[1] ?? '');
+  if (!entity) return null;
+  if (entity === 'comment') return 'Комментарии';
+  const forms = ENTITIES[entity];
+  return forms ? `Список ${forms[3]}` : null;
 }
 
 function quietDetail(call: CardCall): string {
