@@ -101,6 +101,122 @@ describe("TextReveal", () => {
     reveal.tick(64);
     expect("уже пришло и ещё".startsWith(reveal.text)).toBe(true);
   });
+
+  it("does_not_spend_idle_time_as_credit_after_catching_up", () => {
+    const reveal = new TextReveal();
+    const first = words(4);
+    reveal.update(first, { final: false, now: 0, instant: false });
+    let now = 0;
+    for (let step = 0; step < 100 && !reveal.done; step++) {
+      now += 16;
+      reveal.tick(now);
+    }
+    expect(reveal.done).toBe(true);
+    expect(reveal.text).toBe(first);
+
+    now += 1100;
+    const batch = Array.from({ length: 16 }, (_, index) => `новое${index}`).join(" ");
+    const full = `${first} ${batch}`;
+    reveal.update(full, { final: false, now, instant: false });
+    expect(reveal.shownWords).toBe(4);
+
+    now += 16;
+    reveal.tick(now);
+    expect(reveal.shownWords).toBeLessThan(8);
+    expect(reveal.shownWords).toBeGreaterThanOrEqual(4);
+
+    for (let step = 0; step < 80 && !reveal.done; step++) {
+      now += 16;
+      reveal.tick(now);
+    }
+    expect(reveal.done).toBe(true);
+    expect(reveal.text).toBe(full);
+  });
+
+  it("keeps_revealing_during_repeated_updates_while_backlogged", () => {
+    const reveal = new TextReveal(32, 0.6);
+    let full = words(20);
+    reveal.update(full, { final: false, now: 0, instant: false });
+    let now = 0;
+    for (let step = 0; step < 60; step++) {
+      now += 16;
+      full += ` следующее${step}`;
+      // Дельта приходит в тот же момент кадра: ожидающий хвост не должен замирать.
+      reveal.update(full, { final: false, now, instant: false });
+      reveal.tick(now);
+      expect(reveal.lagSeconds).toBeLessThanOrEqual(0.6 + 1e-9);
+    }
+    expect(reveal.shownWords).toBeGreaterThan(20);
+    for (let step = 0; step < 300 && !reveal.done; step++) {
+      now += 16;
+      reveal.tick(now);
+    }
+    expect(reveal.done).toBe(true);
+    expect(reveal.text).toBe(full);
+  });
+
+  it("drains_a_final_burst_after_idle_over_the_finish_window", () => {
+    const reveal = new TextReveal();
+    const first = words(4);
+    reveal.update(first, { final: false, now: 0, instant: false });
+    let now = 0;
+    for (let step = 0; step < 100 && !reveal.done; step++) {
+      now += 16;
+      reveal.tick(now);
+    }
+    expect(reveal.done).toBe(true);
+
+    now += 1100;
+    const full = `${first} ${words(20)}`;
+    const finalAt = now;
+    reveal.update(full, { final: true, now: finalAt, instant: false, finishMs: 180 });
+    reveal.tick(finalAt + 16);
+    expect(reveal.shownWords).toBeGreaterThan(4);
+    expect(reveal.shownWords).toBeLessThan(24);
+    expect(reveal.done).toBe(false);
+
+    reveal.tick(finalAt + 180);
+    expect(reveal.done).toBe(true);
+    expect(reveal.text).toBe(full);
+  });
+
+  it("keeps_old_content_immediate_when_instant_turns_off", () => {
+    const reveal = new TextReveal();
+    const first = words(12);
+    reveal.update(first, { final: false, now: 0, instant: true });
+    expect(reveal.text).toBe(first);
+
+    reveal.update(first, { final: false, now: 10_000, instant: false });
+    expect(reveal.text).toBe(first);
+    const more = `${first} ${words(16)}`;
+    reveal.update(more, { final: false, now: 11_100, instant: false });
+    expect(reveal.text).toBe(first);
+    reveal.tick(11_116);
+    expect(reveal.shownWords).toBeLessThan(24);
+    expect(reveal.text.length).toBeGreaterThanOrEqual(first.length);
+  });
+
+  it("shows_replaced_old_content_immediately", () => {
+    const reveal = new TextReveal();
+    reveal.update(words(10), { final: false, now: 0, instant: false });
+    expect(reveal.text).toBe("слово0");
+    const other = "совсем другой текст без повтора";
+    reveal.update(other, { final: false, now: 10, instant: false });
+    expect(reveal.text).toBe(other);
+    expect(reveal.done).toBe(true);
+  });
+
+  it("reports_the_shown_source_end_for_the_live_window", () => {
+    const reveal = new TextReveal();
+    const full = words(5);
+    reveal.update(full, { final: false, now: 0, instant: false });
+    expect(reveal.text).toBe("слово0");
+    expect(reveal.shownLength).toBe("слово0".length);
+    const tail = full + " хвост";
+    reveal.update(tail, { final: false, now: 1100, instant: false });
+    expect(reveal.text).toBe("слово0");
+    expect(reveal.shownLength).toBe("слово0".length);
+  });
 });
 
 describe("markRevealWords", () => {

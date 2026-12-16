@@ -11,7 +11,8 @@ export type ReasoningChoice = "open" | "closed" | null;
 export const SHORT_REASONING_WORDS = 40;
 
 const PREVIEW_CHARS = 120;
-const TAIL_CHARS = 2000;
+/** Предел исходника в живом окне: хвост длиннее обрезается по целым строкам. */
+export const REASONING_TAIL_CHARS = 2000;
 const LIST_MARKER = /^(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s*)+/;
 const FENCE = /^(?:`{3,}|~{3,})/;
 const RULE = /^(?:[-*_]\s*){3,}$/;
@@ -73,30 +74,70 @@ export function reasoningPreview(
   return line ? [...line].slice(0, PREVIEW_CHARS).join("") : "";
 }
 
-/** Хвост для живого окна: весь поток не нужен, окно всё равно показывает последние строки. */
-export function reasoningTail(text: string): string {
+export interface ReasoningTailRange {
+  start: number;
+  end: number;
+}
+
+/** Границы хвоста живого окна: последние 2000 знаков, по возможности с начала целой строки. */
+export function reasoningTailRange(text: string, limit = text.length): ReasoningTailRange {
   // Хвостовые переводы строк не занимают шесть строк окна пустотой: Pi закрывает сводку двумя.
-  let end = text.length;
+  let end = Math.max(0, Math.min(limit, text.length));
+  if (end > 0 && end < text.length) {
+    const before = text.charCodeAt(end - 1);
+    const after = text.charCodeAt(end);
+    // Предел показа не режет суррогатную пару пополам.
+    if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) end -= 1;
+  }
   while (end > 0) {
     const code = text.charCodeAt(end - 1);
     if (code !== 10 && code !== 13) break;
     end -= 1;
   }
-  if (end === 0) return "";
-  let start = end > TAIL_CHARS ? end - TAIL_CHARS : 0;
+  if (end === 0) return { start: 0, end: 0 };
+  let start = end > REASONING_TAIL_CHARS ? end - REASONING_TAIL_CHARS : 0;
   if (start > 0) {
     // Окно не начинается с младшего суррогата: половина пары — не текст.
     const code = text.charCodeAt(start);
     if (code >= 0xdc00 && code <= 0xdfff) start += 1;
-    const line = text.indexOf("\n", start);
+    const relative = text.slice(start, end).indexOf("\n");
+    const line = relative < 0 ? -1 : start + relative;
     // Длинный абзац не отдаём одним хвостом после последнего перевода строки: если целая
     // строка заняла почти всё окно, оставляем и её начало, а не пустоту или обрывок.
-    if (line >= 0 && line < end && end - (line + 1) >= TAIL_CHARS / 2) {
+    if (line >= 0 && end - (line + 1) >= REASONING_TAIL_CHARS / 2) {
       start = line + 1;
       while (start < end && (text[start] === "\n" || text[start] === "\r")) start += 1;
     }
   }
+  return { start, end };
+}
+
+/** Хвост для живого окна: весь поток не нужен, окно всё равно показывает последние строки. */
+export function reasoningTail(text: string, limit = text.length): string {
+  const { start, end } = reasoningTailRange(text, limit);
   return text.slice(start, end);
+}
+
+/** Видимое окно от устойчивого начала исходника до показанного предела, без хвостовых пустых строк. */
+export function reasoningWindow(text: string, start: number, limit = text.length): string {
+  let begin = Math.max(0, Math.min(start, text.length));
+  let end = Math.max(0, Math.min(limit, text.length));
+  if (end <= begin) return "";
+  if (end < text.length) {
+    const before = text.charCodeAt(end - 1);
+    const after = text.charCodeAt(end);
+    if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) end -= 1;
+  }
+  if (begin > 0) {
+    const code = text.charCodeAt(begin);
+    if (code >= 0xdc00 && code <= 0xdfff) begin += 1;
+  }
+  while (end > begin) {
+    const code = text.charCodeAt(end - 1);
+    if (code !== 10 && code !== 13) break;
+    end -= 1;
+  }
+  return end > begin ? text.slice(begin, end) : "";
 }
 
 /** Куски живой строки: обычный текст, жирный, код и строка-заголовок. */
@@ -110,6 +151,75 @@ export interface ReasoningLiveSpan {
 export interface ReasoningLiveLine {
   heading: boolean;
   spans: ReasoningLiveSpan[];
+}
+
+export interface ReasoningMarkedSpan extends ReasoningLiveSpan {
+  /** Слово только что проявилось: получает короткий вход прозрачности. */
+  reveal?: boolean;
+}
+
+export interface ReasoningMarkedLine {
+  heading: boolean;
+  spans: ReasoningMarkedSpan[];
+}
+
+/**
+ * Самый длинный суффикс прошлой разметки, который совпадает с началом новой:
+ * скользящее окно не считается заменой, а старые слова не переигрываются.
+ */
+export function suffixPrefixOverlap(previous: string, next: string): number {
+  if (!previous || !next) return 0;
+  const pattern = next;
+  const lps = new Int32Array(pattern.length);
+  for (let index = 1, matched = 0; index < pattern.length; index++) {
+    while (matched > 0 && pattern[index] !== pattern[matched]) matched = lps[matched - 1]!;
+    if (pattern[index] === pattern[matched]) matched += 1;
+    lps[index] = matched;
+  }
+  let matched = 0;
+  for (let index = 0; index < previous.length; index++) {
+    const code = previous[index]!;
+    while (matched > 0 && code !== pattern[matched]) matched = lps[matched - 1]!;
+    if (code === pattern[matched]) matched += 1;
+    if (matched === pattern.length && index === previous.length - 1) return matched;
+    if (matched === pattern.length) matched = lps[matched - 1]!;
+  }
+  return matched;
+}
+
+/** Помечает только последние новые слова живой разметки, не трогая старый текст. */
+export function markLiveWords(lines: ReasoningLiveLine[], count: number): ReasoningMarkedLine[] {
+  if (count <= 0) return lines;
+  let total = 0;
+  for (const line of lines)
+    for (const span of line.spans) total += span.text.match(/\S+/g)?.length ?? 0;
+  const skip = Math.max(0, total - Math.min(count, total));
+  let seen = 0;
+  const out: ReasoningMarkedLine[] = [];
+  for (const line of lines) {
+    const spans: ReasoningMarkedSpan[] = [];
+    const pushPlain = (text: string, style: ReasoningLiveStyle): void => {
+      if (!text) return;
+      const last = spans[spans.length - 1];
+      if (last && !last.reveal && last.style === style) last.text += text;
+      else spans.push({ text, style });
+    };
+    for (const span of line.spans) {
+      let cursor = 0;
+      for (const match of span.text.matchAll(/\S+/g)) {
+        const index = match.index ?? 0;
+        pushPlain(span.text.slice(cursor, index), span.style);
+        const word = match[0];
+        if (seen >= skip) spans.push({ text: word, style: span.style, reveal: true });
+        else pushPlain(word, span.style);
+        seen++;
+        cursor = index + word.length;
+      }
+      pushPlain(span.text.slice(cursor), span.style);
+    }
+    out.push({ heading: line.heading, spans });
+  }
+  return out;
 }
 
 function pushSpan(spans: ReasoningLiveSpan[], text: string, style: ReasoningLiveStyle): void {

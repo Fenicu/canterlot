@@ -46,8 +46,12 @@
 
   /** Кадр проявления: его смена перерисовывает показанный префикс. */
   let clock = $state(0);
+  function bumpClock(): void {
+    clock = untrack(() => clock) + 1;
+  }
   let frame = 0;
   let animate = $state(false);
+  let hidden = $state(typeof document !== "undefined" && document.hidden);
   let shownBefore = '';
 
   const shown = $derived.by(() => {
@@ -101,20 +105,30 @@
 
   // Дельты не перерисовывают текст сами: один показ на кадр, а не на событие.
   function ensureFrame(): void {
-    if (frame) return;
+    if (frame || hidden) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
+      if (hidden) return;
       reveal.tick(wallNow());
       unwrapFinished();
-      clock = wallNow();
+      bumpClock();
       if (!reveal.done) ensureFrame();
     });
   }
 
   $effect(() => {
+    const onChange = (): void => {
+      hidden = document.hidden;
+    };
+    document.addEventListener("visibilitychange", onChange);
+    return () => document.removeEventListener("visibilitychange", onChange);
+  });
+
+  $effect(() => {
     const text = shownText;
     const live = block.state === 'streaming' || block.state === 'stale';
-    const instant = prefersReducedMotion() || motionScale() === 0;
+    const isHidden = hidden;
+    const instant = isHidden || prefersReducedMotion() || motionScale() === 0;
     animate = !instant;
     reveal.update(text, {
       final: !live,
@@ -123,6 +137,14 @@
       scale: instant ? 0 : motionScale(),
       finishMs: durationMs('--duration-text-reveal')
     });
+    if (isHidden) {
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
+      bumpClock();
+      return;
+    }
     if (instant || !reveal.done || reveal.text !== shownBefore || !live)
       ensureFrame();
   });

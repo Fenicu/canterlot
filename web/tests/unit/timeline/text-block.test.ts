@@ -5,14 +5,14 @@ import { BlockModel } from "#lib/stores/blocks.js";
 
 /** Кадры под рукой: контроллер проявляет текст только по requestAnimationFrame. */
 function ticker() {
-  let queue: FrameRequestCallback[] = [];
+  const queue: FrameRequestCallback[] = [];
   let now = 0;
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
     queue.push(callback);
     return queue.length;
   });
   vi.stubGlobal("cancelAnimationFrame", () => {
-    queue = [];
+    queue.length = 0;
   });
   const clock = vi
     .spyOn(performance, "now")
@@ -20,10 +20,12 @@ function ticker() {
   return {
     advance(ms = 16): void {
       now += ms;
-      const pending = queue;
-      queue = [];
+      const pending = queue.splice(0);
       for (const callback of pending) callback(now);
       flushSync();
+    },
+    pending(): number {
+      return queue.length;
     },
     dispose(): void {
       clock.mockRestore();
@@ -42,6 +44,7 @@ describe("TextBlock", () => {
 
   afterEach(() => {
     frames.dispose();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     document.documentElement.style.removeProperty("--motion-scale");
     document.body.textContent = "";
@@ -82,6 +85,30 @@ describe("TextBlock", () => {
     expect(tail.firstElementChild!.firstChild).toBe(node);
     expect(target.textContent).toContain("(хвост)");
     expect(tail.querySelector(".reveal-word")?.textContent).toBe("(хвост)");
+    unmount(view);
+  });
+
+  it("does_not_reveal_a_burst_on_one_frame_after_idle", () => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const block = new BlockModel("b-idle", "text");
+    block.text = "первое слово";
+    const view = mount(TextBlock, { target, props: { block } });
+    flushSync();
+    expect(target.textContent).toContain("первое слово");
+
+    frames.advance(1100);
+    const batch = Array.from({ length: 16 }, (_, index) => `новое${index}`).join(" ");
+    block.text = `первое слово ${batch}`;
+    flushSync();
+    frames.advance(16);
+    const shown = target.textContent ?? "";
+    const count = shown.match(/новое\d+/g)?.length ?? 0;
+    expect(count).toBeLessThan(16);
+
+    for (let step = 0; step < 80; step++) frames.advance(16);
+    const finalCount = (target.textContent ?? "").match(/новое\d+/g)?.length ?? 0;
+    expect(finalCount).toBe(16);
     unmount(view);
   });
 
@@ -169,6 +196,44 @@ describe("TextBlock", () => {
     flushSync();
     const button = target.querySelector('button[aria-label="Скопировать цитату"]');
     expect(button).not.toBeNull();
+    unmount(view);
+  });
+
+  it("hidden_updates_appear_without_queued_animation_and_resume_cleanly", () => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const block = new BlockModel("b-hidden", "text");
+    block.text = "первое слово";
+    const view = mount(TextBlock, { target, props: { block } });
+    flushSync();
+    expect(target.textContent).toContain("первое слово");
+
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    flushSync();
+    const batch = Array.from({ length: 16 }, (_, index) => `скрытое${index}`).join(" ");
+    block.text = `первое слово ${batch}`;
+    flushSync();
+    const count = (pattern: RegExp): number =>
+      (target.textContent ?? "").match(pattern)?.length ?? 0;
+    expect(count(/скрытое\d+/g)).toBe(16);
+    expect(target.querySelectorAll(".reveal-word")).toHaveLength(0);
+    expect(frames.pending()).toBe(0);
+
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    flushSync();
+    expect(frames.pending()).toBe(0);
+    expect(count(/скрытое\d+/g)).toBe(16);
+
+    frames.advance(1100);
+    const next = Array.from({ length: 16 }, (_, index) => `новое${index}`).join(" ");
+    block.text += ` ${next}`;
+    flushSync();
+    frames.advance(16);
+    expect(count(/новое\d+/g)).toBeLessThan(16);
+    for (let step = 0; step < 80; step++) frames.advance(16);
+    expect(count(/новое\d+/g)).toBe(16);
     unmount(view);
   });
 });

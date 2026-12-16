@@ -46,7 +46,6 @@ export class TextReveal {
   #open = false;
   #shownUnits = 0;
   #shownEnd = 0;
-  #shown = "";
   #carry = 0;
   #last = -1;
   #instant = false;
@@ -60,7 +59,16 @@ export class TextReveal {
   ) {}
 
   get text(): string {
-    return this.#shown;
+    return this.#target.slice(0, this.#shownLength());
+  }
+
+  /** Длина показанного префикса в исходнике: по ней живёт движущееся окно рассуждения. */
+  get shownLength(): number {
+    return this.#shownLength();
+  }
+
+  #shownLength(): number {
+    return Math.min(this.#shownEnd, this.#target.length);
   }
 
   get shownWords(): number {
@@ -100,7 +108,6 @@ export class TextReveal {
       this.#scan(text);
       this.#shownUnits = this.#units.length;
       this.#shownEnd = text.length;
-      this.#sync();
       this.#finish(update);
       if (instant) {
         this.#instant = true;
@@ -111,6 +118,7 @@ export class TextReveal {
       return;
     }
 
+    const wasCaughtUp = this.#shownUnits >= this.#units.length;
     if (text !== this.#target) {
       this.#target = text;
       this.#scan(text);
@@ -121,6 +129,11 @@ export class TextReveal {
     if (update.final && this.#shownUnits >= this.#units.length)
       this.#shownEnd = text.length;
     this.#finish(update);
+    // Простой после догнанного хвоста не становится запасом времени: новый рывок идёт своим темпом.
+    if (wasCaughtUp) {
+      this.#last = update.now;
+      this.#carry = 0;
+    }
     if (instant) {
       this.#revealAll();
       return;
@@ -130,8 +143,6 @@ export class TextReveal {
       this.#shownUnits = 1;
       this.#shownEnd = this.#units[0]!;
     }
-    this.#sync();
-    if (this.#last < 0) this.#last = update.now;
   }
 
   tick(now: number): boolean {
@@ -190,20 +201,11 @@ export class TextReveal {
       this.#shownEnd,
       this.#units[next - 1] ?? this.#shownEnd,
     );
-    this.#sync();
   }
 
   #revealAll(): void {
     this.#shownUnits = this.#units.length;
     this.#shownEnd = this.#target.length;
-    this.#sync();
-  }
-
-  #sync(): void {
-    this.#shown = this.#target.slice(
-      0,
-      Math.min(this.#shownEnd, this.#target.length),
-    );
   }
 
   #reset(text: string): void {
@@ -214,7 +216,6 @@ export class TextReveal {
     this.#open = false;
     this.#shownUnits = 0;
     this.#shownEnd = 0;
-    this.#shown = "";
     this.#carry = 0;
     this.#last = -1;
     this.#instant = false;

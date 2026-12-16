@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+  REASONING_TAIL_CHARS,
   SHORT_REASONING_WORDS,
   liveLineQuiet,
+  markLiveWords,
   reasoningDuration,
   reasoningLiveLines,
   reasoningPresentation,
   reasoningPreview,
   reasoningTail,
+  reasoningTailRange,
+  reasoningWindow,
   reasoningWordCount,
+  suffixPrefixOverlap,
   type ReasoningChoice,
   type ReasoningPref,
   type ReasoningPresentation,
@@ -167,6 +172,26 @@ describe("reasoning tail", () => {
     expect(tail.endsWith("строка 199")).toBe(true);
     expect(tail).not.toMatch(/\n$/);
   });
+
+  it("keeps_the_same_tail_with_an_explicit_revealed_limit", () => {
+    const full = "старое\n" + "новое ".repeat(500);
+    for (const limit of [0, 7, 111, 1000, full.length]) {
+      expect(reasoningTail(full, limit)).toBe(reasoningTail(full.slice(0, limit)));
+      expect(reasoningTail(full, limit).length).toBeLessThanOrEqual(REASONING_TAIL_CHARS);
+      const range = reasoningTailRange(full, limit);
+      expect(full.slice(range.start, range.end)).toBe(reasoningTail(full, limit));
+    }
+  });
+
+  it("slices_a_stable_origin_without_trimming_trailing_blank_lines_into_view", () => {
+    const full = "начало\nсередина хвост 😀\n\n";
+    expect(reasoningWindow(full, 7, full.length)).toBe("середина хвост 😀");
+    expect(reasoningWindow(full, full.length, full.length)).toBe("");
+    // Граница показа не режет суррогатную пару пополам.
+    const emoji = "абв😀где";
+    const cut = emoji.indexOf("😀") + 1;
+    expect(reasoningWindow(emoji, 0, cut)).toBe("абв");
+  });
 });
 
 describe("live reasoning markup", () => {
@@ -236,6 +261,30 @@ describe("live reasoning markup", () => {
     expect(textOf(reasoningLiveLines(reasoningTail(text)))).toBe(
       "2 * 3 = 6, snake_case v1.2.3 https://example.com/a_b?x=1",
     );
+  });
+
+  it("finds_the_old_suffix_that_survives_a_sliding_window", () => {
+    expect(suffixPrefixOverlap("первое второе", "первое второе третье")).toBe(
+      "первое второе".length,
+    );
+    expect(suffixPrefixOverlap("строка0\nстрока1\nМетка", "строка1\nМетка\nC01")).toBe(
+      "строка1\nМетка".length,
+    );
+    expect(suffixPrefixOverlap("сло", "слово")).toBe("сло".length);
+    expect(suffixPrefixOverlap("старое", "новое")).toBe(0);
+    expect(suffixPrefixOverlap("", "новое")).toBe(0);
+  });
+
+  it("marks_only_new_words_and_keeps_styles", () => {
+    const marked = markLiveWords(reasoningLiveLines("## План\n**Важно** и ещё"), 2);
+    expect(textOf(marked)).toBe("План\nВажно и ещё");
+    const revealed = marked
+      .flatMap((line) => line.spans)
+      .filter((span) => span.reveal)
+      .map((span) => span.text);
+    expect(revealed).toEqual(["и", "ещё"]);
+    expect(marked[1]!.spans.find((span) => span.reveal && span.text === "и")?.style).toBe("plain");
+    expect(marked[1]!.spans.find((span) => span.text === "Важно")?.style).toBe("bold");
   });
 });
 

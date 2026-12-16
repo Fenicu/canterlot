@@ -1,5 +1,5 @@
 .prose { line-height: var(--lh-body); overflow-wrap: anywhere; }
-.prose .reveal-word { animation: text-reveal var(--duration-text-reveal) var(--ease) both; }
+.prose .reveal-word, .reasoning .live-line .reveal-word { animation: text-reveal var(--duration-text-reveal) var(--ease) both; }
 /* Каретка не занимает места в строке: отрицательное правое поле гасит её ширину
    с отступом, иначе даже 4px в конце полной строки переносили каретку на новую,
    а готовый ответ при замене хвоста прыгал вверх на высоту строки. */
