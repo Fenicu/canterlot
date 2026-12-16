@@ -17,9 +17,12 @@ export function dismissable(node: HTMLElement, options: DismissOptions) {
     current.onclose('outside');
   };
   const key = (event: KeyboardEvent): void => {
-    if (event.key !== 'Escape' || event.defaultPrevented) return;
-    const modal = document.querySelector('dialog[open]');
+    if (event.key !== 'Escape' || event.defaultPrevented || node.inert) return;
+    const modal = (event.target instanceof Element && event.target.closest('dialog[open]')) ||
+      document.querySelector('dialog[open]');
     if (modal && !modal.contains(node)) return;
+    // Escape у всплывающего окна не должен заодно закрыть родительский лист.
+    if (modal) event.preventDefault();
     current.onclose('escape');
   };
   window.addEventListener('pointerdown', press, true);

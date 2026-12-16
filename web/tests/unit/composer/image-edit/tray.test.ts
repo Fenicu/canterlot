@@ -31,6 +31,30 @@ describe('composer/attachment tray pencil', () => {
     vi.unstubAllGlobals();
   });
 
+  it('shows zero only for a known empty file and names the removal action', () => {
+    const items: Upload[] = [
+      { ...upload('u-1', 'Вложение', ''), size: 0, phase: 'ready', metadata: 'pending' },
+      { ...upload('u-2', 'Вложение', ''), size: 0, phase: 'ready', metadata: 'unavailable' },
+      { ...upload('u-3', 'пустой.txt', 'text/plain'), size: 0, phase: 'ready' }
+    ];
+    const cancel = vi.fn();
+    instance = mount(AttachmentTray, {
+      target: document.body,
+      props: {
+        uploads: { list: () => items, cancel } as unknown as UploadManager,
+        conversationId: 'conv-1'
+      }
+    });
+    flushSync();
+    const rows = [...document.querySelectorAll('li')];
+    expect(rows[0]!.textContent).toContain('Уточняем');
+    expect(rows[1]!.textContent).toContain('Данные недоступны');
+    expect(rows.slice(0, 2).some((row) => row.textContent?.includes('0 Б'))).toBe(false);
+    expect(rows[2]!.textContent).toContain('0 Б');
+    rows[2]!.querySelector<HTMLButtonElement>('button[aria-label="Убрать: пустой.txt"]')!.click();
+    expect(cancel).toHaveBeenCalledExactlyOnceWith('u-3');
+  });
+
   it('shows the pencil on an editable image only and opens the editor for that item', () => {
     const items = [upload('u-1', 'shot.png', 'image/png'), upload('u-2', 'report.pdf', 'application/pdf')];
     const onedit = vi.fn();

@@ -7,7 +7,7 @@ import {
 import type { InputView } from "#lib/stores/inputs.js";
 import type { Op, OpJournal, OpKind } from "#lib/ops/journal.js";
 import type { DraftStore } from "#lib/drafts/store.js";
-import type { UploadManager, Upload } from "#lib/uploads/manager.js";
+import { UploadManager, type Upload } from "#lib/uploads/manager.js";
 import type { ConnectionStatus } from "#lib/sync/connection.js";
 import type { ChatStore } from "#lib/stores/chat.svelte.js";
 
@@ -144,6 +144,107 @@ function createMockDeps(overrides?: Partial<ComposerDeps>): {
 }
 
 describe("composer/model", () => {
+  function restoredDraft(deleteAttachment = async () => {}) {
+    type Info = { id: string; name: string; size: number };
+    const pending = new Map<string, ReturnType<typeof Promise.withResolvers<Info>>>();
+    const uploads = new UploadManager({
+      db: { delete: vi.fn(async () => undefined) } as unknown as UploadManager["db"],
+      api: { deleteAttachment } as unknown as import("#lib/uploads/uploader.js").AttachmentApi,
+    });
+    const put = vi.fn(async (text: string, attachment_ids: string[], base: number) => ({
+      text, attachment_ids, revision: base + 1,
+    }));
+    const { deps, draftsMap } = createMockDeps({
+      uploads, serverDrafts: { put },
+      attachmentInfo: (id) => {
+        const reply = Promise.withResolvers<Info>();
+        pending.set(id, reply);
+        return reply.promise;
+      },
+      schedule: () => () => undefined,
+    });
+    draftsMap.set("conv-1", { text: "текст", attachments: [{ id: "b" }, { id: "a" }] });
+    const model = new ComposerModel(deps);
+    const rows = () => uploads.list("conv-1").filter((u) => u.phase === "ready");
+    return { deps, model, pending, put, rows, uploads };
+  }
+
+  it("does not keep a row when metadata wins the race against removal", async () => {
+    const deletion = Promise.withResolvers<void>();
+    const { model, rows, pending, uploads } = restoredDraft(() => deletion.promise);
+    await model.startDraft({ text: "текст", revision: 1, attachment_ids: ["a"] });
+    const removing = uploads.cancel(rows()[0]!.id);
+    pending.get("a")!.resolve({ id: "a", name: "запад.txt", size: 16 });
+    await pending.get("a")!.promise;
+    deletion.resolve();
+    await removing;
+    expect(rows()).toEqual([]);
+    await model.leaveDraft();
+  });
+
+  it("rechecks the placeholder saved by an earlier reload without mistaking zero for missing", async () => {
+    const { model, deps, rows, pending } = restoredDraft();
+    deps.drafts.set("conv-1", {
+      attachments: [{ id: "a", name: "Вложение", size: 0 }, { id: "b", name: "пустой.txt", size: 0 }],
+    });
+    await model.startDraft({ text: "текст", revision: 1, attachment_ids: ["a", "b"] });
+    expect([...pending.keys()]).toEqual(["a"]);
+    pending.get("a")!.resolve({ id: "a", name: "отчёт.txt", size: 6 });
+    await vi.waitFor(() => expect(rows()[0]?.name).toBe("отчёт.txt"));
+    expect(rows()[1]).toMatchObject({ name: "пустой.txt", size: 0 });
+    await model.leaveDraft();
+  });
+
+  it("hydrates restored rows by id independently, including a real empty file", async () => {
+    const { deps, model, pending, put, rows } = restoredDraft();
+    await model.startDraft({ text: "текст", revision: 1, attachment_ids: ["a", "b", "c"] });
+    const keys = rows().map((row) => row.id);
+    pending.get("b")!.resolve({ id: "b", name: "запад.txt", size: 16 });
+    await vi.waitFor(() => expect(rows().find((u) => u.attachmentId === "b")?.name).toBe("запад.txt"));
+    expect(rows()[0]?.metadata).toBe("pending");
+    pending.get("c")!.reject(new Error("offline"));
+    pending.get("a")!.resolve({ id: "a", name: "север.txt", size: 0 });
+    await vi.waitFor(() => expect(rows().map((row) => [row.attachmentId, row.name, row.metadata])).toEqual([
+      ["a", "север.txt", undefined], ["b", "запад.txt", undefined], ["c", "Вложение", "unavailable"],
+    ]));
+    expect(rows().map((row) => row.id)).toEqual(keys);
+    expect(rows().slice(0, 2).map((u) => u.size)).toEqual([0, 16]);
+    model.attachmentsChanged();
+    await model.flushDraft();
+    expect(put).not.toHaveBeenCalled();
+    await model.send();
+    expect(deps.ops.begin).toHaveBeenCalledTimes(1);
+    expect(deps.ops.begin).toHaveBeenCalledWith("input", expect.objectContaining({
+      attachment_ids: ["a", "b", "c"],
+    }), expect.anything());
+    await model.leaveDraft();
+  });
+
+  it("ignores replies after reorder, local removal and reopening the same conversation", async () => {
+    const { model, deps, pending, put, rows, uploads } = restoredDraft();
+    await model.startDraft({ text: "текст", revision: 1, attachment_ids: ["a", "b"] });
+    const old = pending.get("a")!;
+    model.remoteDraft({ text: "новый", revision: 2, attachment_ids: ["b", "a", "c"] });
+    expect(rows().map((row) => row.attachmentId)).toEqual(["b", "a", "c"]);
+    await uploads.cancel(rows()[0]!.id);
+    model.attachmentsChanged();
+    await model.flushDraft();
+    expect(put).toHaveBeenCalledWith("новый", ["a", "c"], 2);
+    const late = new Map(pending);
+    await model.leaveDraft();
+    const next = new ComposerModel(deps);
+    await next.startDraft({ text: "другой", revision: 4, attachment_ids: ["a", "c"] });
+    pending.get("a")!.resolve({ id: "a", name: "текущий.txt", size: 1 });
+    pending.get("c")!.resolve({ id: "a", name: "не тот.txt", size: 100 });
+    await vi.waitFor(() => expect(rows()[0]?.name).toBe("текущий.txt"));
+    old.resolve({ id: "a", name: "старый.txt", size: 1 });
+    for (const [id, reply] of late) reply.resolve({ id, name: "поздний.txt", size: 2 });
+    await Promise.all([...late.values()].map((reply) => reply.promise));
+    expect(rows().map((u) => [u.attachmentId, u.name])).toEqual([["a", "текущий.txt"], ["c", "Вложение"]]);
+    expect(next.text).toBe("другой");
+    await next.leaveDraft();
+  });
+
   it("an_explicit_empty_snapshot_clears_a_mounted_composer", async () => {
     const { deps } = createMockDeps({
       deviceId: "device-a",
@@ -171,7 +272,8 @@ describe("composer/model", () => {
     expect(model.text).toBe("");
   });
 
-  it("typing_before_remote_attachment_metadata_arrives_keeps_the_attachment", async () => {    const put = vi.fn(
+  it("typing_before_remote_attachment_metadata_arrives_keeps_the_attachment", async () => {
+    const put = vi.fn(
       async (text: string, attachmentIds: string[], base: number) => ({
         text,
         attachment_ids: attachmentIds,
@@ -181,6 +283,7 @@ describe("composer/model", () => {
     const { deps } = createMockDeps({
       deviceId: "device-a",
       serverDrafts: { put },
+      uploads: new UploadManager({ db: {} as UploadManager["db"] }),
       attachmentInfo: () => new Promise(() => undefined),
       now: () => 0,
       schedule: () => () => undefined,

@@ -554,6 +554,7 @@
 						onclick={() => {
 							if (sideHint) return;
 							menuOpen = false;
+							menuButton?.focus({ preventScroll: true });
 							onOpenSide();
 						}}>Спросить в стороне</MenuItem
 					>

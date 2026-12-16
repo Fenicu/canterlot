@@ -49,6 +49,8 @@
   }
 
   function statusOf(item: Upload): string {
+    if (item.metadata === 'pending') return 'Уточняем…';
+    if (item.metadata === 'unavailable') return 'Данные недоступны';
     if (item.phase === 'ready') return 'Загружено';
     if (item.phase === 'failed') return 'сбой загрузки';
     return `Загрузка · ${percent(item)}%`;
@@ -88,7 +90,7 @@
       onscroll={measure}
     >
       {#each items as item (item.id)}
-        <li data-phase={item.phase}>
+        <li data-phase={item.phase} data-unknown={item.metadata}>
           <span class="thumb">
             <span class="tile" aria-hidden="true">{extension(item.name)}</span>
             {#if onedit && canEdit(item.id)}
@@ -97,14 +99,14 @@
           </span>
           <div class="info">
             <span class="name">{item.name}</span>
-            <span class="meta">{`${sizeLabel(item.size)} · `}<span class="status">{statusOf(item)}</span></span>
+            <span class="meta">{item.metadata ? '' : `${sizeLabel(item.size)} · `}<span class="status">{statusOf(item)}</span></span>
             <span class="bar" role="progressbar" aria-valuemin={0} aria-valuenow={item.phase === 'ready' || item.size === 0 ? Math.max(item.size, 1) : item.sent} aria-valuemax={Math.max(item.size, 1)} aria-label={item.name}><span class="fill" style:width={`${percent(item)}%`}></span></span>
             {#if item.error}<p class="error">{item.error.message}</p>{:else if item.note && item.phase !== 'ready'}<p class="note">{item.note}</p>{/if}
             {#if item.phase === 'failed'}
               <span class="retry"><Button onclick={() => uploads.retry(item.id)}>Повторить</Button></span>
             {/if}
           </div>
-          <span class="remove"><IconButton icon="close" label="Убрать" onclick={() => uploads.cancel(item.id)} /></span>
+          <span class="remove"><IconButton icon="close" label={`Убрать: ${item.name}`} onclick={() => uploads.cancel(item.id)} /></span>
         </li>
       {/each}
     </ul>
@@ -133,7 +135,7 @@
   .name { overflow: hidden; font-size: var(--fs-meta); text-overflow: ellipsis; white-space: nowrap; }
   .meta { color: var(--secondary); font-size: var(--fs-sm); }
   .note { margin: 0; color: var(--secondary); font-size: var(--fs-sm); }
-  [data-phase='ready'] .status { color: var(--success); }
+  [data-phase='ready']:not([data-unknown]) .status { color: var(--success); }
   [data-phase='failed'] .status, .error { color: var(--danger); }
   .bar { display: block; height: var(--s1); overflow: hidden; border-radius: var(--radius-pill); background: var(--control-line); }
   .fill { display: block; height: 100%; border-radius: var(--radius-pill); background: var(--accent); }

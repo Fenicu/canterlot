@@ -63,11 +63,11 @@
     onclose(release());
   }
   function keydown(event: KeyboardEvent) {
-    if (event.key !== 'Tab') return;
+    if (event.key !== 'Tab' || event.defaultPrevented || !isTopLayer(layer)) return;
 
     const items = [
       ...dialog.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]')
-    ].filter((node) => node.getClientRects().length > 0);
+    ].filter((node) => node.closest('dialog') === dialog && node.tabIndex >= 0 && node.getClientRects().length > 0);
 
     const first = items[0];
     const last = items.at(-1);
@@ -173,6 +173,16 @@
   .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .marker { flex: none; color: var(--muted); font-size: var(--fs-meta); font-weight: var(--weight-normal); }
   .feed-sheet { padding-inline: var(--s0); background: var(--chat-bg); }
+  /* Боковой чат на столе занимает правую часть окна, но остаётся тем же модальным листом. */
+  :global([data-layout='desktop']) dialog.feed-sheet {
+    inset: var(--s0) var(--s0) var(--s0) auto;
+    width: min(100%, var(--feed-max));
+    height: 100%;
+    max-height: 100%;
+    margin: var(--s0);
+    border-radius: var(--s0);
+    border-left: var(--s1) solid var(--line);
+  }
   .feed-sheet header { min-height: var(--target); padding-inline: var(--s8) var(--s4); }
   .feed-sheet .body { display: flex; flex-direction: column; padding: var(--s0); margin: var(--s0); overflow: hidden; mask-image: none; }
   /*

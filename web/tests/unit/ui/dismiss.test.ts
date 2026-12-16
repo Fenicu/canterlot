@@ -53,6 +53,26 @@ describe("ui/dismissable", () => {
     action.destroy();
   });
 
+  it("escape closes a popover inside a dialog without cancelling that dialog", () => {
+    const { panel, inner, onclose, action } = setup();
+    const modal = document.createElement("dialog");
+    modal.open = true;
+    modal.append(panel);
+    document.body.append(modal);
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    inner.dispatchEvent(escape);
+    expect(onclose).toHaveBeenCalledWith("escape");
+    expect(escape.defaultPrevented).toBe(true);
+
+    // Анимация ухода ещё держит узел в дереве, но следующий Escape уже принадлежит листу.
+    panel.inert = true;
+    const second = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    modal.dispatchEvent(second);
+    action.destroy();
+    expect(second.defaultPrevented).toBe(false);
+    expect(onclose).toHaveBeenCalledTimes(1);
+  });
+
   it("stops_listening_when_gone", () => {
     const { outside, onclose, action } = setup();
     action.destroy();

@@ -55,7 +55,7 @@ export interface DraftSyncOptions {
   local: DraftSyncLocal;
   current(): string;
   currentAttachments(): string[];
-  apply(text: string, attachmentIds: string[]): void;
+  apply(text: string, attachmentIds: string[], cached?: DraftLocalRecord["attachments"]): void;
   now(): number;
   schedule(fn: () => void, ms: number): () => void;
   online(): boolean;
@@ -160,7 +160,7 @@ export class DraftSync {
       this.#savedText = server?.text ?? "";
       this.#savedAttachments = server?.attachment_ids ?? [];
       this.#lastEditAt = this.#options.now();
-      this.#applyLocal(localText, localIds, base);
+      this.#applyLocal(localText, localIds, base, attachments);
       this.#hydrated = true;
       return attachments;
     }
@@ -177,7 +177,7 @@ export class DraftSync {
           this.#revision = local.baseRevision ?? 0;
           this.#savedText = localText;
           this.#savedAttachments = localIds;
-          this.#options.apply(localText, localIds);
+          this.#options.apply(localText, localIds, attachments);
           this.#options.local.set(localText, {
             baseRevision: this.#revision,
             unsynced: false,
@@ -195,11 +195,10 @@ export class DraftSync {
 
     // Старый буфер без правок не воскрешает удалённый черновик: берём сервер,
     // в том числе пустой, и стираем давний текст в локальном хранилище.
-    // Метаданные лотка берём из локального буфера: новые вложения дотянет
-    // `#reconcileAttachments` через `attachmentInfo`, а не пустой объект.
-    const restored = attachments.filter((item) => serverIds.includes(item.id));
+    // Сохраняем порядок сервера и не теряем новые идентификаторы до ответа с именами.
+    const restored = serverIds.map((id) => attachments.find((item) => item.id === id) ?? { id });
     this.#revision = serverRevision;
-    this.#options.apply(serverText, serverIds);
+    this.#options.apply(serverText, serverIds, restored);
     this.#savedText = serverText;
     this.#savedAttachments = serverIds;
     this.#dirty = false;
@@ -439,9 +438,9 @@ export class DraftSync {
     this.#options.local.clear();
   }
 
-  #applyLocal(text: string, attachmentIds: string[], baseRevision: number): void {
+  #applyLocal(text: string, attachmentIds: string[], baseRevision: number, cached: DraftLocalRecord["attachments"]): void {
     this.#revision = baseRevision;
-    this.#options.apply(text, attachmentIds);
+    this.#options.apply(text, attachmentIds, cached);
     this.#dirty =
       text !== this.#savedText ||
       !sameIds(attachmentIds, this.#savedAttachments);

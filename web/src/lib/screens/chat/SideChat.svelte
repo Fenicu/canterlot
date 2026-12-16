@@ -9,7 +9,6 @@
 	import Timeline from '#lib/timeline/Timeline.svelte';
 	import StateChip from './StateChip.svelte';
 	import type { Activity } from '#lib/screens/sessions/activityText.js';
-	import { pane } from '#lib/shell/pane.svelte.js';
 	import IconButton from '#lib/ui/IconButton.svelte';
 	import Sheet from '#lib/ui/Sheet.svelte';
 	import { onDestroy, onMount } from 'svelte';
@@ -184,22 +183,10 @@
 	</div>
 {/snippet}
 
-{#if pane.desktop}
-	<aside class="side-panel" aria-labelledby="side-panel-title">
-		<header>
-			<h2 id="side-panel-title"><span class="name">{title}</span> <span class="marker">· в стороне</span></h2>
-			<div class="actions">
-				{@render restartAction()}
-				<IconButton icon="close" label="Закрыть боковой чат" onclick={onclose} />
-			</div>
-		</header>
-		{@render body()}
-	</aside>
-{:else}
-	<Sheet open {title} marker="в стороне" feed {onclose} actions={restartAction}>
-		{@render body()}
-	</Sheet>
-{/if}
+<!-- При повороте меняется только раскладка листа: фокус, лента и редактор остаются на месте. -->
+<Sheet open {title} marker="в стороне" feed {onclose} actions={restartAction}>
+	{@render body()}
+</Sheet>
 
 <style>
 	/* Лента и поле стоят как в основном чате: прокручивается сама лента, поле прижато к ней снизу. */
@@ -214,7 +201,7 @@
 		min-height: var(--s15);
 	}
 	/* Панель на всю высоту окна: поле внизу, как у основной ленты. */
-	.side-panel .side-body > :global(.feed-wrap) {
+	:global([data-layout='desktop']) .side-body > :global(.feed-wrap) {
 		flex: 1 1 auto;
 	}
 	/* В основном чате между лентой и полем стоит полоса очереди с отступами: копия держит тот же зазор. */
@@ -230,50 +217,6 @@
 	}
 	.side-notes:empty {
 		display: none;
-	}
-	.side-panel {
-		position: fixed;
-		inset: 0 0 0 auto;
-		width: var(--sidebar-width);
-		display: flex;
-		flex-direction: column;
-		background: var(--chat-bg);
-		border-left: var(--s1) solid var(--line);
-		z-index: 30;
-	}
-	.side-panel header {
-		flex: none;
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--s4);
-		padding: var(--s4) var(--s4) var(--s2) var(--s8);
-	}
-	.side-panel h2 {
-		display: flex;
-		align-items: baseline;
-		gap: var(--s1);
-		min-width: 0;
-		margin: 0;
-		font-size: var(--fs-title);
-		white-space: nowrap;
-	}
-	.name {
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-	.marker {
-		flex: none;
-		color: var(--muted);
-		font-size: var(--fs-meta);
-		font-weight: var(--weight-normal);
-	}
-	.actions {
-		display: flex;
-		align-items: center;
-		gap: var(--s2);
-		flex: none;
 	}
 	.opening,
 	.service {

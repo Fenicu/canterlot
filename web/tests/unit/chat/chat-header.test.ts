@@ -82,6 +82,19 @@ describe("chat/ChatHeader", () => {
     return target.querySelector<HTMLElement>('[role="menu"]')!;
   }
 
+  it("hands off the persistent menu button as the native chat opener", () => {
+    const onOpenSide = vi.fn(() => document.activeElement);
+    const target = show(chatWith(), { onOpenSide });
+    const opener = target.querySelector<HTMLButtonElement>('[aria-label="Меню сессии"]')!;
+    openMenu(target);
+    const item = [...target.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) =>
+      item.textContent?.includes("Спросить в стороне")
+    )!;
+    item.focus();
+    item.click();
+    expect(onOpenSide).toHaveReturnedWith(opener);
+  });
+
   const delegated = () =>
     chatWith(
       { nudge: { enabled: true, state: "watching" } },

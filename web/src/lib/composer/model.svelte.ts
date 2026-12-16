@@ -96,9 +96,8 @@ export class ComposerModel {
   /** Поколение содержимого поля: растёт на каждой локальной или чужой правке, но не на записи без изменений. */
   draftMutation = $state(0);
   #draft: DraftSync | null = null;
-  #attachmentsInFlight = 0;
   #draftAttachmentIds: string[] = [];
-  #reconcileToken = 0;
+  #left = false;
   /** Поколение адресата для штампа DIL: растёт на каждой правке, штамп не воскресает.
    * Реактивно: карточка, прочитавшая его, сразу видит устаревание предпросмотра. */
   dilGeneration = $state(0);
@@ -113,12 +112,16 @@ export class ComposerModel {
         api: deps.serverDrafts,
         current: () => this.text,
         currentAttachments: () => this.#draftAttachmentIds,
-        apply: (text, attachmentIds) => {
+        apply: (text, attachmentIds, cached) => {
+          if (this.#left) return;
           this.dilGeneration += 1;
           this.text = text;
           this.#draftAttachmentIds = [...attachmentIds];
           this.draftApplied += 1;
-          void this.#reconcileAttachments(attachmentIds);
+          if (attachmentIds.length || this.#readyAttachmentIds().length) {
+            deps.uploads.alignDraft(deps.conversationId, cached ?? attachmentIds.map((id) => ({ id })));
+            this.#resolveMetadata();
+          }
         },
         local: {
           load: () => deps.drafts.load(deps.conversationId),
@@ -157,16 +160,12 @@ export class ComposerModel {
       .map((item) => item.attachmentId!);
   }
 
-  /** Загружает общий черновик и локальный буфер; возвращённые вложения встают в лоток. */
+  /** Загружает общий черновик и локальный буфер вместе с вложениями. */
   async startDraft(server: DraftRecord | null): Promise<void> {
     if (!this.#draft) return;
-    const attachments = await this.#draft.start(server);
+    await this.#draft.start(server);
     this.draftEpoch += 1;
     this.draftMutation += 1;
-    if (attachments.length > 0) {
-      this.deps.uploads.restore(this.deps.conversationId, attachments);
-      this.deps.drafts.set(this.deps.conversationId, { attachments: [] });
-    }
   }
 
   typed(): void {
@@ -185,7 +184,7 @@ export class ComposerModel {
   dilDraftSnapshot(): string | null {
     const draft = this.#draft;
     if (!draft || !draft.hydrated || draft.hasPendingRemote || draft.saving) return null;
-    if (this.sending || this.#attachmentsInFlight > 0) return null;
+    if (this.sending || this.deps.uploads.list(this.deps.conversationId).some((u) => u.phase === "ready" && u.metadata === "pending")) return null;
     if (this.deps.chat.rewinding || this.deps.chat.deleted) return null;
     return JSON.stringify({
       generation: this.dilGeneration,
@@ -271,6 +270,7 @@ export class ComposerModel {
   }
 
   leaveDraft(): Promise<void> {
+    this.#left = true;
     const leaving = this.#draft?.leave() ?? Promise.resolve();
     return leaving.finally(() => {
       this.draftEpoch += 1;
@@ -279,56 +279,19 @@ export class ComposerModel {
 
   /** Смена лотка: готовые вложения и удаление должны попасть в общий черновик. */
   attachmentsChanged(): void {
-    if (this.#attachmentsInFlight > 0) return;
-    this.#draftAttachmentIds = this.#readyAttachmentIds();
+    const ids = this.#readyAttachmentIds();
+    if (ids.length === this.#draftAttachmentIds.length &&
+      ids.every((id, i) => this.#draftAttachmentIds[i] === id)) return;
+    this.#draftAttachmentIds = ids;
     this.typed();
   }
 
-  async #reconcileAttachments(ids: string[]): Promise<void> {
-    const token = ++this.#reconcileToken;
-    this.#attachmentsInFlight += 1;
-    try {
-      const ready = this.deps.uploads
-        .list(this.deps.conversationId)
-        .filter((item) => item.phase === "ready" && item.attachmentId);
-      for (const item of ready) {
-        if (!ids.includes(item.attachmentId!)) {
-          await this.deps.uploads.cancel(item.id).catch(() => undefined);
-        }
-      }
-      const known = this.deps.uploads
-        .list(this.deps.conversationId)
-        .filter((item) => item.phase === "ready" && item.attachmentId)
-        .map((item) => item.attachmentId!);
-      const missing = ids.filter((id) => !known.includes(id));
-      if (missing.length > 0 && this.deps.attachmentInfo) {
-        const found = await Promise.all(
-          missing.map((id) =>
-            this.deps.attachmentInfo!(id).catch(() => null),
-          ),
-        );
-        this.deps.uploads.restore(
-          this.deps.conversationId,
-          found.filter(
-            (item): item is { id: string; name: string; size: number } =>
-              item !== null,
-          ),
-        );
-      }
-      if (token !== this.#reconcileToken) return;
-      this.#draftAttachmentIds = this.#readyAttachmentIds();
-      this.deps.drafts.set(this.deps.conversationId, {
-        attachments: this.deps.uploads
-          .list(this.deps.conversationId)
-          .filter((item) => item.phase === "ready" && item.attachmentId)
-          .map((item) => ({
-            id: item.attachmentId!,
-            name: item.name,
-            size: item.size,
-          })),
-      });
-    } finally {
-      this.#attachmentsInFlight -= 1;
+  #resolveMetadata(): void {
+    const { uploads, conversationId, attachmentInfo } = this.deps;
+    if (!attachmentInfo) return;
+    for (const row of uploads.list(conversationId)) {
+      if (row.phase !== "ready" || !row.metadata) continue;
+      void uploads.resolveMetadata(row, attachmentInfo, () => !this.#left);
     }
   }
 
@@ -565,6 +528,7 @@ export class ComposerModel {
     this.deps.drafts.set(this.deps.conversationId, { text: this.text });
     this.typed();
     this.deps.uploads.restore(this.deps.conversationId, attachments);
+    this.#resolveMetadata();
     if (notice) this.errorMessage = notice;
   }
 

@@ -35,6 +35,8 @@ export interface Upload {
   phase: UploadPhase;
   sent: number;
   attachmentId?: string;
+  /** У восстановленного файла размер пока неизвестен, даже если в строке стоит ноль. */
+  metadata?: "pending" | "unavailable";
   error?: { code: string; message: string; retryable: boolean };
   /** Предупреждение, которое не мешает отправке: например, загрузку не записать на устройство. */
   note?: string;
@@ -208,22 +210,61 @@ export class UploadManager {
   ): void {
     if (this.#disposed) return;
     const known = new Set(
-      [...this.#views.values()].map((view) => view.attachmentId),
+      this.list(conversationId).filter((view) => view.phase !== "cancelled").map((view) => view.attachmentId),
     );
-    for (const { id, name, size = 0 } of attachments) {
+    for (const { id, name, size } of attachments) {
       if (known.has(id)) continue;
       known.add(id);
       const upload: Upload = {
         id: crypto.randomUUID(),
         conversationId,
         name: name || "Вложение",
-        size,
+        size: size ?? 0,
+        // Старый лоток мог записать заглушку в сам черновик как настоящее имя и размер.
+        metadata: !name || size === undefined || (name === "Вложение" && size === 0)
+          ? "unavailable" : undefined,
         phase: "ready",
-        sent: size,
+        sent: size ?? 0,
         attachmentId: id,
       };
       this.#views.set(upload.id, upload);
     }
+  }
+
+  /** Снимок меняет только готовые строки. Отсутствие файла в нём не повод удалять файл на хабе. */
+  alignDraft(conversationId: string, attachments: DraftAttachment[]): void {
+    this.restore(conversationId, attachments);
+    const ready = this.list(conversationId).filter((view) => view.phase === "ready");
+    const byId = new Map(ready.map((view) => [view.attachmentId, view]));
+    const ordered = attachments.flatMap(({ id }) => {
+      const row = byId.get(id);
+      byId.delete(id);
+      return row ? [row] : [];
+    });
+    let index = 0;
+    const views = new Map<string, Upload>();
+    for (const view of this.#views.values()) {
+      const row = view.conversationId === conversationId && view.phase === "ready"
+        ? ordered[index++] : view;
+      if (row) views.set(row.id, row);
+    }
+    this.#views = views;
+  }
+
+  async resolveMetadata(
+    row: Upload,
+    fetchInfo: (id: string) => Promise<{ id: string; name: string; size: number }>,
+    current: () => boolean,
+  ): Promise<void> {
+    if (!row.metadata || !row.attachmentId || this.#views.get(row.id) !== row) return;
+    const pending: Upload = { ...row, metadata: "pending" };
+    this.#views.set(row.id, pending);
+    const info = await fetchInfo(row.attachmentId).catch(() => null);
+    // Новая сверка, отмена или отправка уже могли заменить либо забрать эту строку.
+    if (!current() || this.#views.get(row.id) !== pending || pending.phase !== "ready") return;
+    this.#views.set(row.id, info?.id === row.attachmentId
+      ? { ...row, name: info.name, size: info.size, sent: info.size, metadata: undefined }
+      : { ...row, metadata: "unavailable" });
   }
 
   resumePending(): Promise<void> {
@@ -244,6 +285,8 @@ export class UploadManager {
     const record = this.#records.get(id);
     this.#queue = this.#queue.filter((item) => item.id !== id);
     this.#controllers.get(id)?.abort();
+    // Ответ с именем файла может прийти до ответа на удаление и заменить строку.
+    if (upload) upload.phase = "cancelled";
     const remote = upload?.attachmentId ?? record?.attachmentId;
     if (remote) {
       try {
@@ -252,7 +295,6 @@ export class UploadManager {
         // Удаление на сервере не должно оставлять локальную строку.
       }
     }
-    if (upload) upload.phase = "cancelled";
     this.#records.delete(id);
     this.#controllers.delete(id);
     await this.db.delete("uploads", id);

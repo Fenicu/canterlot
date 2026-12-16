@@ -25,6 +25,7 @@
 	import MobileChatDock from './MobileChatDock.svelte';
 	import SpawnQueueStrip from './SpawnQueueStrip.svelte';
 	import PlanStrip from '#lib/screens/plan/PlanStrip.svelte';
+	import RequestDock from '#lib/requests/RequestDock.svelte';
 	import RequestCard from '#lib/requests/RequestCard.svelte';
 	import SecretRequestCard from '#lib/requests/SecretRequestCard.svelte';
 	import { isDocked } from '#lib/stores/requests.svelte.js';
@@ -528,7 +529,10 @@
 	{#if TodoPanel && !phoneLayout}<TodoPanel {chat} />{/if}
 
 	{#if docked.length > 0 || dockedSecrets.length > 0}
-		<div class="request-cards-slot">
+		<RequestDock
+			group={[...docked, ...dockedSecrets].map((item) => item.id).join('|')}
+			question={phoneLayout && docked.some((item) => item.kind === 'question')}
+		>
 			{#each docked as req (req.id)}
 				<RequestCard
 					request={req}
@@ -557,7 +561,7 @@
 					}}
 				/>
 			{/each}
-		</div>
+		</RequestDock>
 	{:else if waitingQuestion}
 		<div class="request-card-slot">
 			<section class="waiting-notice" aria-labelledby={waitingId}>
@@ -790,8 +794,13 @@
 	}
 
 	/* Открытый запрос важнее ленты: на сжатой клавиатурой высоте место отдаётся карточке. */
-	.screen:has(> .request-cards-slot) > :global(.feed-wrap) {
+	.screen:has(> :global(.request-dock)) > :global(.feed-wrap) {
 		min-height: 0;
+	}
+
+	/* При явной проверке освобождаем место редактора, не пересоздавая его и лоток. */
+	.screen:has(> :global(.request-dock[data-review])) > :global(.composer) {
+		display: none;
 	}
 
 	/* Нижняя панель стола стоя: треть колонки чата со своей прокруткой, лента над ней сжимается. */
@@ -842,7 +851,6 @@
 		font-size: var(--fs-meta);
 		color: var(--danger);
 	}
-	.request-cards-slot,
 	.request-card-slot {
 		padding: var(--s3) var(--gutter);
 		box-sizing: border-box;
@@ -852,37 +860,10 @@
 		gap: var(--s3);
 	}
 
-	/* Слот ограничивает высоту карточек, а прокручивается каждая карточка сама: так
-	   закреплённая кнопка ответа ложится на её скруглённый низ. 60dvh ограничивает
-	   слот на обычном экране, calc оставляет место шапке и полю ввода, когда
-	   клавиатура сжимает видимую область. */
-	.request-cards-slot {
-		flex: 0 1 auto;
-		min-height: 0;
-		max-height: var(--request-card-max);
-	}
-
-	/* Две карточки делят слот, а не давят друг друга: у каждой остаётся высота хотя бы
-	   под один вариант ответа, и прокручивается она сама. Слот становится скроллером
-	   только когда обе не помещаются, чтобы вторая карточка не уехала за край.
-	   Пол карточки не выше видимой части слота, а сам слот сжимается вместе с экраном:
-	   поле ввода важнее второй карточки. Колесо и касание на пределе карточки продолжают
-	   прокрутку слота (auto), иначе до второй карточки не добраться: жест остаётся в первой. */
-	.request-cards-slot:global(:has(> :nth-child(2))) {
-		overflow-x: hidden;
-		overflow-y: auto;
-		overscroll-behavior: contain;
-	}
-
-	.request-cards-slot:global(:has(> :nth-child(2))) > :global(.card-root) {
-		min-height: min(calc(var(--s15) * 4), 100%);
-		overscroll-behavior-y: auto;
-	}
-
 	/* Телефон боком: высоты не хватает и карточке, и ленте, поэтому карточка прокручивается
 	   внутри себя, а над ней остаётся полоса ленты — как в портретной ориентации. */
 	@media (max-height: 30rem) {
-		.screen:has(> .request-cards-slot) > :global(.feed-wrap) {
+		.screen:has(> :global(.request-dock:not([data-review]))) > :global(.feed-wrap) {
 			flex: 1 1 auto;
 			min-height: var(--s14);
 		}
