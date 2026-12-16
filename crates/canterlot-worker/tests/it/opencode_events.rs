@@ -1640,6 +1640,27 @@ fn only_work(translated: Vec<Translated>) -> Work {
     lists.remove(0)
 }
 
+fn task_states(tasks: &[BackgroundTask]) -> Vec<(&str, BackgroundState)> {
+    tasks
+        .iter()
+        .map(|task| (task.task_id.as_str(), task.state))
+        .collect()
+}
+
+fn background_child_at_turn_end() -> (Translator, Uuid) {
+    let mut translator = Translator::new(ROOT, HashMap::new());
+    let first = Uuid::now_v7();
+    translator.begin_run(Some(first));
+    child(&mut translator, ROOT, "ses_a", "general");
+    translator.feed(&execution("started", "ses_a"));
+    translator.feed(&execution("succeeded", ROOT));
+    let _ = translator.finish_run(first, canterlot_worker::adapter::RunEnd::Completed);
+    let (wake, tasks) = only_work(translator.background_events());
+    assert!(!wake);
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Running)]);
+    (translator, Uuid::now_v7())
+}
+
 #[test]
 fn child_working_after_the_parent_turn_reports_background_work() {
     let mut translator = Translator::new(ROOT, HashMap::new());
@@ -1726,7 +1747,7 @@ fn child_activity_during_a_parent_turn_reports_no_background_work() {
 }
 
 #[test]
-fn a_new_parent_turn_hides_background_work_until_it_ends() {
+fn a_new_parent_turn_keeps_background_work_in_the_full_list() {
     let mut translator = Translator::new(ROOT, HashMap::new());
     let first = Uuid::now_v7();
     translator.begin_run(Some(first));
@@ -1738,7 +1759,11 @@ fn a_new_parent_turn_hides_background_work_until_it_ends() {
     let second = Uuid::now_v7();
     let (wake, tasks) = only_work(translator.begin_run(Some(second)));
     assert!(!wake);
-    assert!(tasks.is_empty(), "the child is inside the new turn now");
+    assert_eq!(
+        task_states(&tasks),
+        [("ses_a", BackgroundState::Running)],
+        "a previously reported live child stays in the full inventory during the new turn"
+    );
     assert!(
         background(
             translator.feed(&json!({"type": "session.text.started", "data": {
@@ -1749,9 +1774,296 @@ fn a_new_parent_turn_hides_background_work_until_it_ends() {
     );
     translator.feed(&execution("succeeded", ROOT));
     let _ = translator.finish_run(second, canterlot_worker::adapter::RunEnd::Completed);
+    let (wake, tasks) = only_work(translator.background_events());
+    assert!(!wake);
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Running)]);
+}
+
+#[test]
+fn matched_child_outcomes_during_the_next_parent_turn_reach_background_work() {
+    for (kind, expected) in [
+        ("succeeded", BackgroundState::Completed),
+        ("failed", BackgroundState::Failed),
+        ("interrupted", BackgroundState::Stopped),
+    ] {
+        let (mut translator, second) = background_child_at_turn_end();
+        let (wake, tasks) = only_work(translator.begin_run(Some(second)));
+        assert!(!wake, "{kind}");
+        assert_eq!(
+            task_states(&tasks),
+            [("ses_a", BackgroundState::Running)],
+            "{kind}"
+        );
+        let (wake, tasks) = only_work(translator.feed(&execution(kind, "ses_a")));
+        assert!(!wake, "{kind}");
+        assert_eq!(task_states(&tasks), [("ses_a", expected)], "{kind}");
+        assert!(
+            background(translator.feed(&execution(kind, "ses_a"))).is_empty(),
+            "a repeated {kind} frame reports nothing new"
+        );
+        let _ = translator.finish_run(second, canterlot_worker::adapter::RunEnd::Completed);
+        assert!(
+            background(translator.background_events()).is_empty(),
+            "the already reported {kind} outcome is not repeated at the end of the turn"
+        );
+    }
+}
+
+#[test]
+fn conflicting_child_terminal_without_a_new_start_never_replaces_an_established_outcome() {
+    let (mut translator, second) = background_child_at_turn_end();
+    let (_, tasks) = only_work(translator.begin_run(Some(second)));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Running)]);
+    let (_, tasks) = only_work(translator.feed(&execution("failed", "ses_a")));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Failed)]);
+    for kind in ["succeeded", "failed", "interrupted"] {
+        assert!(
+            background(translator.feed(&execution(kind, "ses_a"))).is_empty(),
+            "{kind} during the active turn must not replace the established outcome"
+        );
+    }
+    assert!(background(translator.background_events()).is_empty());
+    let _ = translator.finish_run(second, canterlot_worker::adapter::RunEnd::Completed);
+    assert!(background(translator.background_events()).is_empty());
+    for kind in ["succeeded", "failed", "interrupted"] {
+        assert!(
+            background(translator.feed(&execution(kind, "ses_a"))).is_empty(),
+            "{kind} after the turn must not replace the established outcome"
+        );
+    }
+    assert!(background(translator.background_events()).is_empty());
+}
+
+#[test]
+fn new_run_after_an_established_outcome_inside_the_turn_stays_out_of_background() {
+    let (mut translator, second) = background_child_at_turn_end();
+    let _ = only_work(translator.begin_run(Some(second)));
+    let (_, tasks) = only_work(translator.feed(&execution("failed", "ses_a")));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Failed)]);
+    assert!(
+        background(translator.feed(&execution("started", "ses_a"))).is_empty(),
+        "a new run inside the turn is not a background report"
+    );
+    for kind in ["succeeded", "failed", "interrupted"] {
+        assert!(
+            background(translator.feed(&execution(kind, "ses_a"))).is_empty(),
+            "an in-turn run terminal {kind} is not promoted"
+        );
+    }
+    assert!(background(translator.background_events()).is_empty());
+    let _ = translator.finish_run(second, canterlot_worker::adapter::RunEnd::Completed);
+    assert!(background(translator.background_events()).is_empty());
+    for kind in ["succeeded", "failed"] {
+        assert!(
+            background(translator.feed(&execution(kind, "ses_a"))).is_empty(),
+            "a terminal {kind} after the turn does not resurrect the in-turn run"
+        );
+    }
+}
+
+#[test]
+fn new_run_after_an_established_outcome_outliving_the_turn_is_reported_normally() {
+    let (mut translator, second) = background_child_at_turn_end();
+    let _ = only_work(translator.begin_run(Some(second)));
+    let (_, tasks) = only_work(translator.feed(&execution("failed", "ses_a")));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Failed)]);
+    assert!(background(translator.feed(&execution("started", "ses_a"))).is_empty());
+    translator.feed(&execution("succeeded", ROOT));
+    let _ = translator.finish_run(second, canterlot_worker::adapter::RunEnd::Completed);
+    let (wake, tasks) = only_work(translator.background_events());
+    assert!(!wake);
+    assert_eq!(
+        task_states(&tasks),
+        [("ses_a", BackgroundState::Running)],
+        "the new run outliving the turn becomes background normally"
+    );
+    let third = Uuid::now_v7();
+    let (_, tasks) = only_work(translator.begin_run(Some(third)));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Running)]);
+    let (_, tasks) = only_work(translator.feed(&execution("succeeded", "ses_a")));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Completed)]);
+    let _ = translator.finish_run(third, canterlot_worker::adapter::RunEnd::Completed);
+    assert!(background(translator.background_events()).is_empty());
+}
+
+#[test]
+fn duplicate_started_while_the_tracked_child_is_running_keeps_background_eligibility() {
+    let (mut translator, second) = background_child_at_turn_end();
+    let (_, tasks) = only_work(translator.begin_run(Some(second)));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Running)]);
+    assert!(background(translator.feed(&execution("started", "ses_a"))).is_empty());
+    let (_, tasks) = only_work(translator.feed(&execution("succeeded", "ses_a")));
+    assert_eq!(
+        task_states(&tasks),
+        [("ses_a", BackgroundState::Completed)],
+        "a duplicate started frame does not reset an already running background child"
+    );
+    let _ = translator.finish_run(second, canterlot_worker::adapter::RunEnd::Completed);
+    assert!(background(translator.background_events()).is_empty());
+}
+
+#[test]
+fn sibling_background_children_keep_the_full_inventory_as_they_end_during_the_next_turn() {
+    let mut translator = Translator::new(ROOT, HashMap::new());
+    let first = Uuid::now_v7();
+    translator.begin_run(Some(first));
+    child(&mut translator, ROOT, "ses_a", "general");
+    child(&mut translator, ROOT, "ses_b", "explore");
+    translator.feed(&execution("started", "ses_a"));
+    translator.feed(&execution("started", "ses_b"));
+    translator.feed(&execution("succeeded", ROOT));
+    let _ = translator.finish_run(first, canterlot_worker::adapter::RunEnd::Completed);
+    let (wake, tasks) = only_work(translator.background_events());
+    assert!(!wake);
+    assert_eq!(
+        task_states(&tasks),
+        [
+            ("ses_a", BackgroundState::Running),
+            ("ses_b", BackgroundState::Running),
+        ]
+    );
+    let second = Uuid::now_v7();
+    let (_, tasks) = only_work(translator.begin_run(Some(second)));
+    assert_eq!(
+        task_states(&tasks),
+        [
+            ("ses_a", BackgroundState::Running),
+            ("ses_b", BackgroundState::Running),
+        ]
+    );
+    let (_, tasks) = only_work(translator.feed(&execution("succeeded", "ses_a")));
+    assert_eq!(
+        task_states(&tasks),
+        [
+            ("ses_a", BackgroundState::Completed),
+            ("ses_b", BackgroundState::Running),
+        ],
+        "the full list still carries the live sibling"
+    );
+    assert!(
+        background(translator.feed(&execution("succeeded", "ses_a"))).is_empty(),
+        "a repeated terminal for the first sibling reports nothing new"
+    );
+    let (_, tasks) = only_work(translator.feed(&execution("failed", "ses_b")));
+    assert_eq!(task_states(&tasks), [("ses_b", BackgroundState::Failed)]);
+    assert!(
+        background(translator.feed(&execution("succeeded", "ses_a"))).is_empty(),
+        "an already reported sibling terminal stays quiet"
+    );
+    let _ = translator.finish_run(second, canterlot_worker::adapter::RunEnd::Completed);
+    assert!(background(translator.background_events()).is_empty());
+}
+
+#[test]
+fn background_child_survives_repeated_parent_turns_until_its_terminal_frame() {
+    let (mut translator, second) = background_child_at_turn_end();
+    for round in 0..3 {
+        let (wake, tasks) = only_work(translator.begin_run(Some(second)));
+        assert!(!wake);
+        assert_eq!(
+            task_states(&tasks),
+            [("ses_a", BackgroundState::Running)],
+            "round {round}"
+        );
+        translator.feed(&execution("succeeded", ROOT));
+        let _ = translator.finish_run(second, canterlot_worker::adapter::RunEnd::Completed);
+        let (wake, tasks) = only_work(translator.background_events());
+        assert!(!wake);
+        assert_eq!(
+            task_states(&tasks),
+            [("ses_a", BackgroundState::Running)],
+            "round {round} end"
+        );
+    }
+    let last = Uuid::now_v7();
+    let (_, tasks) = only_work(translator.begin_run(Some(last)));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Running)]);
+    let (_, tasks) = only_work(translator.feed(&execution("interrupted", "ses_a")));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Stopped)]);
+    let _ = translator.finish_run(last, canterlot_worker::adapter::RunEnd::Interrupted);
+    assert!(background(translator.background_events()).is_empty());
+}
+
+#[test]
+fn child_born_and_finished_inside_a_later_parent_turn_stays_out_of_background() {
+    let mut translator = Translator::new(ROOT, HashMap::new());
+    let first = Uuid::now_v7();
+    translator.begin_run(Some(first));
+    translator.feed(&execution("succeeded", ROOT));
+    let _ = translator.finish_run(first, canterlot_worker::adapter::RunEnd::Completed);
+    assert!(background(translator.background_events()).is_empty());
+    let second = Uuid::now_v7();
+    assert!(background(translator.begin_run(Some(second))).is_empty());
+    child(&mut translator, ROOT, "ses_b", "general");
+    assert!(background(translator.feed(&execution("started", "ses_b"))).is_empty());
+    assert!(background(translator.feed(&execution("succeeded", "ses_b"))).is_empty());
+    assert!(
+        background(translator.feed(&execution("succeeded", "ses_b"))).is_empty(),
+        "a repeated terminal does not resurrect an in-turn child"
+    );
+    translator.feed(&execution("succeeded", ROOT));
+    let _ = translator.finish_run(second, canterlot_worker::adapter::RunEnd::Completed);
+    assert!(background(translator.background_events()).is_empty());
+    assert!(
+        background(translator.feed(&execution("failed", "ses_b"))).is_empty(),
+        "a conflicting terminal after the turn does not resurrect an in-turn child"
+    );
+}
+
+#[test]
+fn missing_and_foreign_child_execution_events_change_nothing() {
+    let (mut translator, second) = background_child_at_turn_end();
+    let (_, tasks) = only_work(translator.begin_run(Some(second)));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Running)]);
+    let missing = translator.feed(&json!({
+        "type": "session.execution.succeeded", "data": {}
+    }));
+    assert!(background(missing).is_empty());
+    for kind in ["succeeded", "failed", "interrupted"] {
+        let foreign = translator.feed(&json!({
+            "type": format!("session.execution.{kind}"),
+            "data": {"sessionID": "ses_foreign"}
+        }));
+        assert!(background(foreign).is_empty(), "{kind}");
+    }
+    assert!(background(translator.background_events()).is_empty());
+    let _ = translator.finish_run(second, canterlot_worker::adapter::RunEnd::Interrupted);
     let (_, tasks) = only_work(translator.background_events());
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].state, BackgroundState::Running);
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Running)]);
+    let (_, tasks) = only_work(translator.feed(&execution("succeeded", "ses_a")));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Completed)]);
+}
+
+#[test]
+fn parent_failure_and_interrupt_leave_a_running_child_in_background() {
+    for end in [
+        canterlot_worker::adapter::RunEnd::Failed,
+        canterlot_worker::adapter::RunEnd::Interrupted,
+    ] {
+        let (mut translator, second) = background_child_at_turn_end();
+        let (_, tasks) = only_work(translator.begin_run(Some(second)));
+        assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Running)]);
+        let _ = translator.finish_run(second, end);
+        let (wake, tasks) = only_work(translator.background_events());
+        assert!(!wake, "{end:?}");
+        assert_eq!(
+            task_states(&tasks),
+            [("ses_a", BackgroundState::Running)],
+            "{end:?}"
+        );
+    }
+}
+
+#[test]
+fn reconnect_snapshot_keeps_known_child_and_does_not_promote_new_discovery() {
+    let (mut translator, second) = background_child_at_turn_end();
+    translator.add_child("ses_a".to_owned());
+    let (_, tasks) = only_work(translator.begin_run(Some(second)));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Running)]);
+    translator.add_child("ses_new".to_owned());
+    assert!(background(translator.feed(&execution("started", "ses_new"))).is_empty());
+    let (_, tasks) = only_work(translator.feed(&execution("succeeded", "ses_a")));
+    assert_eq!(task_states(&tasks), [("ses_a", BackgroundState::Completed)]);
 }
 
 type Lists = Vec<(Option<Uuid>, Vec<TodoItem>)>;

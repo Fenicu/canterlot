@@ -73,6 +73,13 @@ fn git(dir: &Path, arguments: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn assert_line(text: &str, expected: &str) {
+    assert!(
+        text.lines().any(|line| line == expected),
+        "{expected:?} is not a line in:\n{text}"
+    );
+}
+
 /// Сценарий следующего хода: короткий текст со ссылкой на файл шагов, чтобы цепочку из
 /// многих ходов не приходилось вкладывать одну в другую.
 fn hop(path: &Path) -> String {
@@ -338,6 +345,26 @@ impl Bench {
         found
     }
 
+    /// Полный итог через ожидание уже осевшей цели. Вызывать после события в очереди:
+    /// ожидание не должно забрать доставку у подписки.
+    async fn full_report(&self, caller: Uuid, target: Uuid, state: &str) -> String {
+        let waited = self
+            .tool(
+                caller,
+                "sessions.wait",
+                json!({"session_id": target, "timeout_seconds": 20}),
+            )
+            .await
+            .expect("wait answers");
+        assert_eq!(waited["state"], state, "{waited}");
+        assert_eq!(waited["timed_out"], false, "{waited}");
+        assert_eq!(waited["event_suppressed"], false, "{waited}");
+        waited["summary"]
+            .as_str()
+            .expect("full report text")
+            .to_owned()
+    }
+
     async fn event_with(&self, id: Uuid, needle: &str) -> String {
         let mut found = String::new();
         until("event arrives", async || {
@@ -460,16 +487,40 @@ async fn spawn_isolated_commit_summary_accept_cleanup() {
     let path = PathBuf::from(started["worktree"]["path"].as_str().unwrap());
 
     let report = b.report_with(orchestrator, "is now idle").await;
-    for needle in [
-        "Исполнитель",
-        "Turns: 1",
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    let short: String = head.trim().chars().take(7).collect();
+    let header = format!(
+        "[canterlot] Session \"Исполнитель\" (id {child}, synthetic, model synthetic-small) is now idle."
+    );
+    assert!(report.len() <= 2048, "{}", report.len());
+    assert_line(&report, &header);
+    assert_line(
+        &report,
+        &format!("HEAD {short}, commits: 1, files: 1, clean"),
+    );
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("Turns: 1, ") && line.ends_with('.')),
+        "{report}"
+    );
+    assert!(report.contains("Answer:\nРабота сделана\n"), "{report}");
+    assert_line(
+        &report,
+        "Next: review; session_send to continue, session_accept only after all work ends.",
+    );
+    for verbose in [
         "Добавить итог",
         "result.txt",
-        "Работа сделана",
-        &branch,
-        "session_accept",
+        branch.as_str(),
+        "Changed files",
+        "Worktree:",
+        "Final answer",
     ] {
-        assert!(report.contains(needle), "{needle} is not in the summary");
+        assert!(
+            !report.contains(verbose),
+            "{verbose} is in the compact notice:\n{report}"
+        );
     }
     assert_eq!(
         git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
@@ -479,6 +530,23 @@ async fn spawn_isolated_commit_summary_accept_cleanup() {
     assert!(
         !repo.join("result.txt").exists(),
         "source tree is untouched"
+    );
+    let full = b.full_report(orchestrator, child, "idle").await;
+    assert_eq!(full.lines().next(), Some(header.as_str()));
+    assert!(full.contains("Turns: 1, duration "), "{full}");
+    assert_line(&full, &format!("- {short} Добавить итог"));
+    assert_line(&full, "A result.txt");
+    assert_line(&full, "Uncommitted changes: no");
+    assert!(full.contains("Final answer:\nРабота сделана\n"), "{full}");
+    assert_line(
+        &full,
+        &format!("Worktree: {}, branch {branch}.", path.display()),
+    );
+    assert!(full.len() > report.len(), "{full}\n{report}");
+    assert_eq!(
+        b.reports(orchestrator).await.len(),
+        1,
+        "the full report is not another notification"
     );
 
     let (input, _) = b.input_of_event(orchestrator, "is now idle").await;
@@ -553,27 +621,91 @@ async fn crashed_child_reports_the_git_facts_of_its_interrupted_turn() {
         {"write_file": {"path": "draft.txt", "content": "черновик\n"}},
         {"exit": 3}
     ]));
-    let (_child, _) = b
+    let (child, started) = b
         .spawn_child(
             orchestrator,
             json!({"harness": "synthetic", "model": "synthetic-small", "brief": brief,
                    "title": "Исполнитель", "isolated": true}),
         )
         .await;
+    let branch = started["worktree"]["branch"].as_str().unwrap().to_owned();
+    let path = PathBuf::from(started["worktree"]["path"].as_str().unwrap());
     let report = b.report_with(orchestrator, "is now failed").await;
-    for needle in [
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    let short: String = head.trim().chars().take(7).collect();
+    let header = format!(
+        "[canterlot] Session \"Исполнитель\" (id {child}, synthetic, model synthetic-small) is now failed."
+    );
+    assert!(report.len() <= 2048, "{}", report.len());
+    assert_line(&report, &header);
+    assert_line(&report, "Reason: crashed.");
+    assert_line(&report, "Last turn: interrupted.");
+    assert_line(
+        &report,
+        &format!("HEAD {short}, commits: 1, files: 1, dirty; includes interrupted turn"),
+    );
+    assert!(report.contains("Last message:\nНачинаю\n"), "{report}");
+    assert_line(
+        &report,
+        "Next: session_inspect for details, or session_accept to clean up. It runs again only when the owner resumes it: session_send just queues a message until then.",
+    );
+    for verbose in [
         "1 interrupted",
         "1 commit:",
         "Сделать половину",
         "half.txt",
-        "Uncommitted changes: yes",
-        "Git facts include the interrupted turn",
+        branch.as_str(),
+        "Changed files",
+        "Uncommitted changes",
+        "Git facts include",
+        "Worktree:",
+        "Final answer",
+        "never reported git facts",
     ] {
-        assert!(report.contains(needle), "{needle} is not in: {report}");
+        assert!(
+            !report.contains(verbose),
+            "{verbose} is in the compact notice:\n{report}"
+        );
     }
+    let full = b.full_report(orchestrator, child, "failed").await;
+    assert_eq!(full.lines().next(), Some(header.as_str()));
+    assert_line(&full, "Reason: crashed.");
     assert!(
-        !report.contains("never reported git facts"),
-        "facts replace the unknown line: {report}"
+        full.lines().any(|line| {
+            line.starts_with("Turns: 0 finished, 1 interrupted after ")
+                && line.ends_with("; tokens in/out unknown.")
+        }),
+        "{full}"
+    );
+    assert!(
+        full.lines()
+            .any(|line| line.ends_with(&format!(" -> {short}, 1 commit:"))),
+        "{full}"
+    );
+    assert_line(&full, &format!("- {short} Сделать половину"));
+    assert_line(&full, "A half.txt");
+    assert_line(&full, "Uncommitted changes: yes");
+    assert_line(
+        &full,
+        "Git facts include the interrupted turn, read after its CLI stopped.",
+    );
+    assert_line(
+        &full,
+        &format!("Worktree: {}, branch {branch}.", path.display()),
+    );
+    assert!(full.contains("Final answer:\nНачинаю\n"), "{full}");
+    assert!(!full.contains("never reported git facts"), "{full}");
+    assert!(
+        !full.contains("Git facts are from the last finished turn"),
+        "{full}"
+    );
+    assert!(!full.contains("Git: unknown"), "{full}");
+    assert!(full.len() > report.len(), "{full}\n{report}");
+    b.quiet(&[orchestrator, child]).await;
+    assert_eq!(
+        b.reports(orchestrator).await.len(),
+        1,
+        "the full report is not another notification"
     );
     b.finish().await;
 }
@@ -593,14 +725,65 @@ async fn dirty_worktree_waits_for_force_and_keeps_unmerged_commits() {
         .spawn_child(
             orchestrator,
             json!({"harness": "synthetic", "model": "synthetic-small", "brief": brief,
-                   "isolated": true}),
+                   "title": "Исполнитель", "isolated": true}),
         )
         .await;
     let branch = started["worktree"]["branch"].as_str().unwrap().to_owned();
     let path = PathBuf::from(started["worktree"]["path"].as_str().unwrap());
     let report = b.report_with(orchestrator, "is now idle").await;
-    assert!(report.contains("Uncommitted changes: yes"), "{report}");
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    let short: String = head.trim().chars().take(7).collect();
+    let header = format!(
+        "[canterlot] Session \"Исполнитель\" (id {child}, synthetic, model synthetic-small) is now idle."
+    );
+    assert!(report.len() <= 2048, "{}", report.len());
+    assert_line(&report, &header);
+    assert_line(
+        &report,
+        &format!("HEAD {short}, commits: 1, files: 1, dirty"),
+    );
+    assert!(report.contains("Answer:\nЧерновик остался\n"), "{report}");
+    assert_line(
+        &report,
+        "Next: review; session_send to continue, session_accept only after all work ends.",
+    );
+    for verbose in [
+        "Сделать часть",
+        "done.txt",
+        "draft.txt",
+        branch.as_str(),
+        "Changed files",
+        "Uncommitted changes",
+        "Worktree:",
+        "Final answer",
+    ] {
+        assert!(
+            !report.contains(verbose),
+            "{verbose} is in the compact notice:\n{report}"
+        );
+    }
+    let full = b.full_report(orchestrator, child, "idle").await;
+    assert_eq!(full.lines().next(), Some(header.as_str()));
+    assert!(
+        full.lines()
+            .any(|line| line.ends_with(&format!(" -> {short}, 1 commit:"))),
+        "{full}"
+    );
+    assert_line(&full, &format!("- {short} Сделать часть"));
+    assert_line(&full, "A done.txt");
+    assert_line(&full, "Uncommitted changes: yes");
+    assert_line(
+        &full,
+        &format!("Worktree: {}, branch {branch}.", path.display()),
+    );
+    assert!(full.contains("Final answer:\nЧерновик остался\n"), "{full}");
+    assert!(full.len() > report.len(), "{full}\n{report}");
     b.quiet(&[orchestrator, child]).await;
+    assert_eq!(
+        b.reports(orchestrator).await.len(),
+        1,
+        "the full report is not another notification"
+    );
 
     let accepted = b
         .tool(

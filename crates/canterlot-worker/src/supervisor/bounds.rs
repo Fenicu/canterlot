@@ -248,6 +248,25 @@ mod tests {
     }
 
     #[test]
+    fn background_limit_keeps_the_leading_order_and_counts_omitted() {
+        let tasks: Vec<BackgroundTask> = (0..MAX_BACKGROUND_TASKS + 2)
+            .map(|index| BackgroundTask {
+                task_id: format!("ses_{index:03}"),
+                kind: canterlot_proto::worker::v1::BackgroundTaskKind::Agent as i32,
+                block_id: String::new(),
+                parent_task_id: String::new(),
+                description: "general".into(),
+                state: canterlot_proto::worker::v1::BackgroundTaskState::Running as i32,
+            })
+            .collect();
+        let (tasks, omitted) = bounded_background(tasks);
+        assert_eq!(tasks.len(), MAX_BACKGROUND_TASKS);
+        assert_eq!(omitted, 2);
+        assert_eq!(tasks[0].task_id, "ses_000");
+        assert_eq!(tasks[MAX_BACKGROUND_TASKS - 1].task_id, "ses_127");
+    }
+
+    #[test]
     fn long_text_is_cut_on_a_character_boundary_with_an_ellipsis() {
         let (items, omitted) = bounded_todo(vec![todo(&"щ".repeat(MAX_TODO_TEXT_BYTES))]);
         assert_eq!(omitted, 0);

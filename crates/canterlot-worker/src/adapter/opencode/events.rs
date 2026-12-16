@@ -269,7 +269,11 @@ struct Child {
     agent: String,
     /// Своё исполнение потомка идёт: сервер шлёт `session.execution.*` его сессии.
     running: bool,
-    /// Потомок кончился после конца хода родителя и ещё не назван в фоне.
+    /// Потомок уже был назван фоновой работой: его нельзя скрывать новым ходом родителя.
+    background: bool,
+    /// Последний точный итог исполнения: повтор того же кадра не новый итог.
+    outcome: Option<BackgroundState>,
+    /// Итог ещё не назван в полном списке фоновой работы.
     ended: Option<BackgroundState>,
 }
 
@@ -659,6 +663,8 @@ impl Translator {
             lane: None,
             agent: UNNAMED_CHILD.to_owned(),
             running: false,
+            background: false,
+            outcome: None,
             ended: None,
         });
     }
@@ -838,8 +844,8 @@ impl Translator {
     }
 
     /// Команда следующих блоков. Расход не сбрасывается: запуск без ввода, в который влился
-    /// ввод, считается вместе с ним. Возвращает переход фона: новый ход скрывает потомков,
-    /// работавших между ходами.
+    /// ввод, считается вместе с ним. Возвращает переход фона: уже показанные потомки
+    /// остаются в полном списке и во время нового хода родителя.
     pub fn begin_run(&mut self, command: Option<Uuid>) -> Vec<Translated> {
         self.command = command;
         self.last_command = command.or(self.last_command);
@@ -862,31 +868,56 @@ impl Translator {
             state: if child.running {
                 BackgroundState::Running
             } else {
-                child.ended.unwrap_or(BackgroundState::Stopped)
+                child
+                    .ended
+                    .or(child.outcome)
+                    .unwrap_or(BackgroundState::Stopped)
             },
         }
     }
 
-    /// Фон — работающие потомки вне хода родителя. Во время хода сигнала нет: его работу
-    /// показывает фаза, а повтор после `begin_run` не нужен. Список полный: закончившийся
-    /// потомок уходит в нём со своим состоянием один раз.
+    /// Фон — уже показанные работающие потомки. Во время следующего хода родителя они
+    /// остаются в полном списке: пустой список хаб понял бы как остановку живой задачи.
+    /// Список полный: закончившийся потомок уходит в нём со своим состоянием один раз.
     fn report_background(&mut self) -> Vec<Translated> {
         let idle = self.command.is_none();
-        let mut tasks: Vec<BackgroundTask> = Vec::new();
-        if idle {
-            tasks = self
-                .children
-                .iter()
-                .filter(|(_, child)| child.running || child.ended.is_some())
-                .map(|(session, child)| self.child_view(session, child))
-                .collect();
-            tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        let mut tasks: Vec<BackgroundTask> = self
+            .children
+            .iter()
+            .filter(|(_, child)| {
+                (idle || child.background) && (child.running || child.ended.is_some())
+            })
+            .map(|(session, child)| self.child_view(session, child))
+            .collect();
+        tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        // Задача, попавшая в полный список, уже известна хабу: во время следующего
+        // хода родителя её нельзя скрывать, иначе хаб остановит живую задачу.
+        for child in self.children.values_mut() {
+            if (idle || child.background) && (child.running || child.ended.is_some()) {
+                child.background = true;
+            }
         }
         let on = idle
             && tasks
                 .iter()
                 .any(|task| task.state == BackgroundState::Running);
         if self.background_sent == tasks && self.background_on == on {
+            for child in self.children.values_mut() {
+                child.ended = None;
+            }
+            return Vec::new();
+        }
+        if tasks.is_empty()
+            && !self
+                .background_sent
+                .iter()
+                .any(|task| task.state == BackgroundState::Running)
+        {
+            // Прошлый список уже не содержал работающих задач: пустой полный
+            // список ничего не остановит и не должен множить записи.
+            for child in self.children.values_mut() {
+                child.ended = None;
+            }
             return Vec::new();
         }
         self.background_sent = tasks.clone();
@@ -906,24 +937,34 @@ impl Translator {
         let Some(child) = self.children.get_mut(string_field(data, "sessionID")) else {
             return Vec::new();
         };
-        match kind {
+        let terminal = match kind {
             "session.execution.started" => {
+                if !child.running {
+                    // Новый запуск той же сессии заново решает, станет ли он
+                    // фоновым: иначе работа целиком внутри хода унаследует старую.
+                    child.background = false;
+                    child.outcome = None;
+                }
                 child.running = true;
                 child.ended = None;
+                None
             }
-            "session.execution.succeeded" => {
-                child.running = false;
-                child.ended = idle.then_some(BackgroundState::Completed);
-            }
-            "session.execution.failed" => {
-                child.running = false;
-                child.ended = idle.then_some(BackgroundState::Failed);
-            }
-            "session.execution.interrupted" => {
-                child.running = false;
-                child.ended = idle.then_some(BackgroundState::Stopped);
-            }
+            "session.execution.succeeded" => Some(BackgroundState::Completed),
+            "session.execution.failed" => Some(BackgroundState::Failed),
+            "session.execution.interrupted" => Some(BackgroundState::Stopped),
             _ => return Vec::new(),
+        };
+        if let Some(state) = terminal {
+            // Установленный итог исполнения окончателен до нового `started`: повтор
+            // или другой терминальный кадр без запуска не даёт нового исхода.
+            if !child.running && child.outcome.is_some() {
+                return Vec::new();
+            }
+            child.running = false;
+            child.outcome = Some(state);
+            // Итог потомка целиком внутри хода родителя фоном не становится; уже
+            // показанный фоновый потомок сохраняет свой итог и во время хода.
+            child.ended = (idle || child.background).then_some(state);
         }
         self.report_background()
     }

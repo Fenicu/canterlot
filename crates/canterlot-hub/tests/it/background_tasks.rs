@@ -77,13 +77,23 @@ fn fact(
     tasks: Vec<BackgroundTask>,
     wake_turn: bool,
 ) -> Body {
+    partial_fact(execution, revision, tasks, 0, wake_turn)
+}
+
+fn partial_fact(
+    execution: &executions::StartedExecution,
+    revision: u64,
+    tasks: Vec<BackgroundTask>,
+    omitted: u32,
+    wake_turn: bool,
+) -> Body {
     Body::BackgroundWorkChanged(BackgroundWorkChanged {
         execution_id: execution.execution_id.to_string(),
         generation: execution.generation as u64,
         revision,
         machine_time_ms: 1_793_000_000_000 + revision,
         tasks,
-        omitted: 0,
+        omitted,
         wake_turn,
     })
 }
@@ -230,4 +240,192 @@ async fn delegation_state_is_running_for_launched_background_agent() {
     ));
     apply(&pool, &seed, &records(journal, 1, bodies)).await;
     assert_eq!(node(&pool, &seed, call).await, ("running".into(), false));
+}
+
+#[tokio::test]
+async fn full_inventory_across_a_parent_turn_preserves_the_child_outcome() {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let run = running(&pool, &seed).await;
+    let journal = Uuid::now_v7();
+    let block = Uuid::now_v7();
+    apply(
+        &pool,
+        &seed,
+        &records(
+            journal,
+            1,
+            vec![
+                opened(&run),
+                fact(
+                    &run,
+                    2,
+                    vec![task("a1", Some(block), BackgroundTaskState::Running)],
+                    false,
+                ),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(events(&pool, seed.conversation_id).await.len(), 1);
+
+    apply(
+        &pool,
+        &seed,
+        &records(
+            journal,
+            3,
+            vec![fact(
+                &run,
+                3,
+                vec![task("a1", Some(block), BackgroundTaskState::Running)],
+                false,
+            )],
+        ),
+    )
+    .await;
+    let tasks = background(&pool, &seed).await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, "running");
+    assert_eq!(
+        events(&pool, seed.conversation_id).await.len(),
+        1,
+        "a full inventory that still lists the live child changes nothing"
+    );
+
+    apply(
+        &pool,
+        &seed,
+        &records(
+            journal,
+            4,
+            vec![fact(
+                &run,
+                4,
+                vec![task("a1", None, BackgroundTaskState::Completed)],
+                false,
+            )],
+        ),
+    )
+    .await;
+    let tasks = background(&pool, &seed).await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, "completed");
+    assert_eq!(tasks[0].block_id, Some(block));
+    assert!(tasks[0].ended_at.is_some());
+    let emitted = events(&pool, seed.conversation_id).await;
+    assert_eq!(emitted.len(), 2);
+    assert_eq!(emitted[1].payload["tasks"][0]["task_id"], "a1");
+    assert_eq!(emitted[1].payload["tasks"][0]["state"], "completed");
+
+    apply(
+        &pool,
+        &seed,
+        &records(
+            journal,
+            5,
+            vec![fact(
+                &run,
+                4,
+                vec![task("a1", None, BackgroundTaskState::Completed)],
+                false,
+            )],
+        ),
+    )
+    .await;
+    assert_eq!(
+        events(&pool, seed.conversation_id).await.len(),
+        2,
+        "replaying the same terminal fact is idempotent"
+    );
+    assert_eq!(background(&pool, &seed).await[0].state, "completed");
+}
+
+#[tokio::test]
+async fn partial_inventory_never_sweeps_missing_running_tasks() {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let run = running(&pool, &seed).await;
+    let journal = Uuid::now_v7();
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    apply(
+        &pool,
+        &seed,
+        &records(
+            journal,
+            1,
+            vec![
+                opened(&run),
+                fact(
+                    &run,
+                    2,
+                    vec![
+                        task("a1", Some(a), BackgroundTaskState::Running),
+                        task("b2", Some(b), BackgroundTaskState::Running),
+                    ],
+                    false,
+                ),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(events(&pool, seed.conversation_id).await.len(), 1);
+
+    apply(
+        &pool,
+        &seed,
+        &records(
+            journal,
+            3,
+            vec![partial_fact(
+                &run,
+                3,
+                vec![task("a1", Some(a), BackgroundTaskState::Completed)],
+                1,
+                false,
+            )],
+        ),
+    )
+    .await;
+    let tasks = background(&pool, &seed).await;
+    let by_id: std::collections::HashMap<_, _> = tasks
+        .iter()
+        .map(|task| (task.task_id.as_str(), task))
+        .collect();
+    assert_eq!(by_id["a1"].state, "completed");
+    assert_eq!(
+        by_id["b2"].state, "running",
+        "omitted == 0 is the only authoritative sweep marker"
+    );
+    let emitted = events(&pool, seed.conversation_id).await;
+    assert_eq!(emitted.len(), 2);
+    assert_eq!(emitted[1].payload["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(emitted[1].payload["tasks"][0]["task_id"], "a1");
+    assert_eq!(emitted[1].payload["tasks"][0]["state"], "completed");
+}
+
+#[tokio::test]
+async fn delegation_state_is_done_for_completed_background_agent() {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    claude_session(&pool, &seed).await;
+    let run = running(&pool, &seed).await;
+    let (call, journal) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut bodies = vec![opened(&run)];
+    bodies.extend(block(call, None, "tool_call", "Agent", "Agent: bg"));
+    bodies.extend(block(
+        Uuid::now_v7(),
+        Some(call),
+        "tool_result",
+        "",
+        "async_launched",
+    ));
+    bodies.push(fact(
+        &run,
+        6,
+        vec![task("a1", Some(call), BackgroundTaskState::Completed)],
+        false,
+    ));
+    apply(&pool, &seed, &records(journal, 1, bodies)).await;
+    assert_eq!(node(&pool, &seed, call).await, ("done".into(), true));
 }
