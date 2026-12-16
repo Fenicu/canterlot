@@ -198,7 +198,26 @@ function fromServer(server: string, tool: string): string | null {
   if (name === 'gitlab') return `gitlab.${tool}`;
   if (name === 'wiki') return `wiki.${tool}`;
   if (name === 'meeting-pipeline' || name === 'meeting_pipeline') return `meeting.${tool}`;
+  if (name === 'solidcraft' || name === 'solidcraft-live' || name === 'solidcraft_live') return `solidcraft.${tool}`;
+  if (name === 'orcaslicer') return `orcaslicer.${tool}`;
   if (isAgentFServer(name)) return `browser.${tool}`;
+  return null;
+}
+
+/**
+ * OpenCode склеивает сервер и инструмент через `_`. У SolidCraft есть несколько
+ * допустимых имён сервера, поэтому длинные префиксы проверяются первыми, а точечная
+ * форма и чужие серверы вроде `solidcraftx` или `orcaslicer_extra.slice` сюда не попадают.
+ */
+function openCodeVendor(raw: string): string | null {
+  if (raw.includes('.')) return null;
+  for (const server of ['solidcraft_live', 'solidcraft-live', 'solidcraft', 'orcaslicer']) {
+    if (!raw.startsWith(`${server}_`)) continue;
+    const tool = raw.slice(server.length + 1);
+    if (!tool) return null;
+    const known = fromServer(server, tool);
+    if (known) return known;
+  }
   return null;
 }
 
@@ -219,6 +238,8 @@ export function toolId(toolName: string | null | undefined): string {
     const known = fromServer(agentF.server, agentF.tool);
     if (known) return known;
   }
+  const vendor = openCodeVendor(raw);
+  if (vendor) return vendor;
   for (const server of OPENCODE_SERVERS) {
     if (!raw.startsWith(`${server}_`)) continue;
     const known = fromServer(server, raw.slice(server.length + 1));

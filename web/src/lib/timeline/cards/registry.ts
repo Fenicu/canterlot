@@ -16,6 +16,8 @@ import WaitCard from './WaitCard.svelte';
 import ImageCard from './ImageCard.svelte';
 import ScriptCard from './ScriptCard.svelte';
 import ScriptRunCard from './ScriptRunCard.svelte';
+import SolidcraftCard from './SolidcraftCard.svelte';
+import OrcaslicerCard from './OrcaslicerCard.svelte';
 import SecretCard from './SecretCard.svelte';
 import FindCard from './FindCard.svelte';
 import JobLogCard from './JobLogCard.svelte';
@@ -60,7 +62,10 @@ import { forgejo } from './defs/forgejo';
 import { gitlab } from './defs/gitlab';
 import { historySearch } from './defs/history';
 import { image } from './defs/image';
+import { ORCASLICER_LABELS, SOLIDCRAFT_LABELS, type OrcaslicerOp, type SolidcraftOp } from './defs/mcpOps';
+import { orcaslicerLogic } from './defs/orcaslicer';
 import { script, execute } from './defs/script';
+import { solidcraftLogic } from './defs/solidcraft';
 import { secretRequest } from './defs/secret';
 import { opencodeCatalog, routingPolicy, settingsProposal, settingsRead, spawnWhitelist } from './defs/settings';
 import { share } from './defs/share';
@@ -147,6 +152,22 @@ function browserCards(): Record<string, AnyCard> {
   return Object.fromEntries([...actions, ...reads]);
 }
 
+/** SolidCraft: одна карточка семейства и своя строка на каждую операцию. */
+function solidcraftCards(): Record<string, AnyCard> {
+  const entries = (Object.keys(SOLIDCRAFT_LABELS) as SolidcraftOp[]).map(
+    (op) => [`solidcraft.${op}`, card(marked('wrench', solidcraftLogic(op)), SolidcraftCard)] as const
+  );
+  return Object.fromEntries(entries);
+}
+
+/** OrcaSlicer: одна карточка семейства на все 70 операций. */
+function orcaslicerCards(): Record<string, AnyCard> {
+  const entries = (Object.keys(ORCASLICER_LABELS) as OrcaslicerOp[]).map(
+    (op) => [`orcaslicer.${op}`, card(marked('sliders', orcaslicerLogic(op)), OrcaslicerCard)] as const
+  );
+  return Object.fromEntries(entries);
+}
+
 /** Ссылка на сессию по полю `session_id` входа. */
 function bySession<D>(logic: CardLogic<D>, pick: (call: CardCall, data: D) => string = (call) => String(call.input.session_id ?? '')): CardLogic<D> {
   return { ...logic, link: logic.link ?? ((call, data) => sessionLink(call, pick(call, data))) };
@@ -188,6 +209,8 @@ function jobbed(logic: CardLogic<jobs.JobCallData>): CardLogic<jobs.JobCallData>
 
 const REGISTRY: Record<string, AnyCard> = {
   ...browserCards(),
+  ...solidcraftCards(),
+  ...orcaslicerCards(),
   'canterlot.memory_search': card(marked(family.memory, remembered(memory.memorySearch, (data) => (data.refusal ? null : memory.searchWord(data)))), MemorySearchCard),
   'canterlot.memory_get': card(marked(family.memory, memory.memoryGet), MemoryGetCard),
   'canterlot.memory_write': card(marked(family.memory, memory.memoryWrite), MemoryWriteCard),

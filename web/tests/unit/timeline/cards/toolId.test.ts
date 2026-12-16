@@ -118,3 +118,148 @@ describe('toolId', () => {
     expect(toolFamily('skill')).toBe('skill');
   });
 });
+
+const SOLIDCRAFT_OPS = [
+  'find_commands',
+  'call_command',
+  'batch',
+  'inspect_design',
+  'measure',
+  'body_topology',
+  'screenshot',
+  'pending',
+  'skill_reference'
+] as const;
+
+const ORCASLICER_OPS = [
+  'get_status',
+  'get_config',
+  'set_config',
+  'slice',
+  'get_slice_status',
+  'get_slice_warnings',
+  'get_slice_breakdown',
+  'cancel_slice',
+  'slice_and_wait',
+  'apply_and_slice',
+  'compare_settings',
+  'compare_slices',
+  'list_objects',
+  'set_object_config',
+  'duplicate_object',
+  'delete_object',
+  'transform_object',
+  'arrange_plate',
+  'auto_orient',
+  'list_plates',
+  'get_printer_slots',
+  'get_filament_slot_mapping',
+  'set_filament_slot_mapping',
+  'list_printers',
+  'select_printer',
+  'add_plate',
+  'select_plate',
+  'delete_plate',
+  'move_object_to_plate',
+  'get_project',
+  'save_project',
+  'open_project',
+  'open_recent_project',
+  'new_project',
+  'list_recent_projects',
+  'forget_recent_project',
+  'browse_projects',
+  'move_project_file',
+  'delete_project_file',
+  'get_job_status',
+  'watch_events',
+  'find_config_keys',
+  'diagnose_plate',
+  'check_placement',
+  'consult',
+  'check_profile_physics',
+  'remember',
+  'describe_setting',
+  'search_settings',
+  'load_model',
+  'select_preset',
+  'save_preset',
+  'get_filament_slots',
+  'set_filament_slot_preset',
+  'list_presets',
+  'set_layer_height',
+  'set_height_range',
+  'get_preset_config',
+  'delete_preset',
+  'edit_preset',
+  'rename_preset',
+  'get_gcode',
+  'describe_plate',
+  'save_gcode',
+  'recall_prints',
+  'render_plate',
+  'get_printer_status',
+  'wait_for_printer',
+  'list_print_history',
+  'check_printer_match'
+] as const;
+
+describe('SolidCraft and OrcaSlicer tool ids', () => {
+  it('every_solidcraft_operation_is_recognized_in_all_harness_and_plugin_forms', () => {
+    for (const op of SOLIDCRAFT_OPS) {
+      const id = `solidcraft.${op}`;
+      const forms = [
+        `mcp__solidcraft__${op}`,
+        `mcp__solidcraft-live__${op}`,
+        `mcp__solidcraft_live__${op}`,
+        `mcp__plugin_sample7_solidcraft__${op}`,
+        `mcp__plugin_sample7_solidcraft-live__${op}`,
+        `solidcraft.${op}`,
+        `solidcraft-live.${op}`,
+        `solidcraft_live.${op}`,
+        `solidcraft_${op}`,
+        `solidcraft-live_${op}`,
+        `solidcraft_live_${op}`
+      ];
+      for (const raw of forms) expect(toolId(raw), raw).toBe(id);
+    }
+  });
+
+  it('every_orcaslicer_operation_is_recognized_in_all_harness_and_plugin_forms', () => {
+    for (const op of ORCASLICER_OPS) {
+      const id = `orcaslicer.${op}`;
+      const forms = [
+        `mcp__orcaslicer__${op}`,
+        `mcp__plugin_sample7_orcaslicer__${op}`,
+        `orcaslicer.${op}`,
+        `orcaslicer_${op}`
+      ];
+      for (const raw of forms) expect(toolId(raw), raw).toBe(id);
+    }
+  });
+
+  it('keeps_lookalikes_bare_names_and_other_mcp_providers_unchanged', () => {
+    const unchanged: [string, string][] = [
+      ['solid_craft.find_commands', 'other.solid_craft.find_commands'],
+      ['find_commands', 'other.find_commands'],
+      ['slice', 'other.slice'],
+      ['solidcraftx.find_commands', 'other.solidcraftx.find_commands'],
+      ['my_solidcraft.find_commands', 'other.my_solidcraft.find_commands'],
+      ['solidcraft-extra.find_commands', 'other.solidcraft-extra.find_commands'],
+      ['mcp__solidcraftx__find_commands', 'mcp.solidcraftx.find_commands'],
+      ['mcp__solidcraft_live_extra__find_commands', 'mcp.solidcraft_live_extra.find_commands'],
+      ['mcp__plugin_sample7_solid_craft__find_commands', 'mcp.craft.find_commands'],
+      ['orcaslicer_extra.slice', 'other.orcaslicer_extra.slice'],
+      ['orcaslicer-extra.slice', 'other.orcaslicer-extra.slice'],
+      ['mcp__orcaslicer_fake__slice', 'mcp.orcaslicer_fake.slice'],
+      ['meeting_pipeline.list_runs', 'meeting.list_runs'],
+      ['agent_f_blue7.click', 'browser.click'],
+      ['mcp__plugin_context7_context7__query-docs', 'context7.query-docs'],
+      ['mcp__taiga__taiga_task_get', 'taiga.task_get'],
+      ['my_server.click', 'other.my_server.click']
+    ];
+    for (const [raw, id] of unchanged) expect(toolId(raw), raw).toBe(id);
+    // Плагинная форма с подчёркиванием неоднозначна: это плагин sample7_solidcraft и сервер live.
+    expect(toolId('mcp__plugin_sample7_solidcraft_live__find_commands').startsWith('solidcraft.')).toBe(false);
+  });
+});

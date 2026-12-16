@@ -12,6 +12,7 @@
   const preview = $derived(lookupPreview(lookup?.names ?? []));
   const bounded = $derived(preview.hidden > 0 || preview.items.some((item) => item.text !== item.full));
   const rows = $derived(lookup ? lookup.code.split('\n').map((text) => ({ text })) : []);
+  const storedRows = $derived(data.stored ? data.stored.code.split('\n').map((text) => ({ text })) : []);
 </script>
 
 <!-- Скрипт Pi (codemode): чистый поиск инструментов показывает имена компактно, а код и ответ
@@ -29,6 +30,18 @@
       {/if}
       {#if bounded}
         <ul class="all" data-role="script-lookup-all" aria-label="Инструменты">{#each lookup.names as name, index (index)}<li>{name}</li>{/each}</ul>
+      {/if}
+    {/snippet}
+  </CardShell>
+{:else if data.stored}
+  <CardShell {call} {env} {line} {grows} {quiet} status={word?.word ?? ''} tone={word?.tone ?? 'muted'} reveal="код и ответ">
+    {#snippet head()}<CardLine {line} {link} />{/snippet}
+    {#snippet fold()}
+      <CodeLines lines={storedRows} lang="javascript" label="Скрипт" />
+      {#if call.result}
+        <ToolOutput block={call.result} caption="Ответ" running={call.state === 'running'} load={env.load} />
+      {:else if call.state === 'running'}
+        <p class="note">Ответ ещё не пришёл</p>
       {/if}
     {/snippet}
   </CardShell>

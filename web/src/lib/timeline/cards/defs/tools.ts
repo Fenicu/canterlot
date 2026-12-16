@@ -1,6 +1,7 @@
 // Навыки, Taiga, Context7, вопрос владельцу, субагент и служебные вызовы.
 import { bool, isObject, list, num, obj, str, strings, type Json, type JsonObject } from '../json';
 import { clip, say } from '../copy';
+import { mcpOperationName } from './mcpOps';
 import type { CardCall, CardLogic } from '../types';
 
 /* ------------------------------------------------------------------ навык */
@@ -796,6 +797,8 @@ export function quietName(id: string): string {
 export function lookupOperationName(id: string): string | null {
   const quiet = knownQuietName(id);
   if (quiet) return quiet;
+  const mcp = mcpOperationName(id);
+  if (mcp) return mcp;
   const list = /^taiga\.([a-z]+)_list$/.exec(id);
   if (!list) return null;
   const entity = taigaEntity(list[1] ?? '');

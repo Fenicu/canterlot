@@ -27,7 +27,9 @@ const PROVIDERS: Record<string, string> = {
   gitlab: 'GitLab',
   wiki: 'Вики',
   meeting: 'Встречи',
-  browser: 'Браузер'
+  browser: 'Браузер',
+  solidcraft: 'SolidCraft',
+  orcaslicer: 'OrcaSlicer'
 };
 
 export interface LookupData {
@@ -37,10 +39,17 @@ export interface LookupData {
   provider: string;
 }
 
+export interface StoredReadData {
+  code: string;
+  fragments: number;
+}
+
 export interface ScriptData {
   calls: number;
   /** Разобранный чистый поиск инструментов; у скрипта с вызовами `null`. */
   lookup: LookupData | null;
+  /** Разобранное чистое чтение сохранённых значений; иначе `null`. */
+  stored: StoredReadData | null;
 }
 
 export interface LookupPreviewItem {
@@ -170,6 +179,103 @@ export function parseLookupScript(code: string): { code: string; names: string[]
   return { code, names };
 }
 
+function readIdent(code: string, at: number): { value: string; next: number } | null {
+  const match = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(code.slice(at));
+  if (!match) return null;
+  return { value: match[0], next: at + match[0].length };
+}
+
+function readInt(code: string, at: number): { value: number; next: number } | null {
+  let end = at;
+  while (end < code.length && code[end]! >= '0' && code[end]! <= '9') end += 1;
+  if (end === at || end - at > 9) return null;
+  return { value: Number(code.slice(at, end)), next: end };
+}
+
+/**
+ * Узкий разбор чистого чтения сохранённых значений Pi codemode:
+ * только последовательность `text(load("ключ")<селекторы>);`, без вызовов,
+ * присваиваний и исполнения кода. Скрипт читается как текст и не вычисляется.
+ */
+export function parseStoredReadScript(code: string): StoredReadData | null {
+  if (code.length === 0 || code.length > MAX_CODE) return null;
+  let at = skipSpace(code, 0);
+  if (at >= code.length) return null;
+  let fragments = 0;
+  while (at < code.length) {
+    const textKw = keyword(code, at, 'text');
+    if (textKw === null) return null;
+    at = skipSpace(code, textKw);
+    if (code[at] !== '(') return null;
+    at = skipSpace(code, at + 1);
+    const loadKw = keyword(code, at, 'load');
+    if (loadKw === null) return null;
+    at = skipSpace(code, loadKw);
+    if (code[at] !== '(') return null;
+    at = skipSpace(code, at + 1);
+    const name = literal(code, at);
+    if (!name) return null;
+    at = skipSpace(code, name.next);
+    if (code[at] !== ')') return null;
+    at += 1;
+    for (;;) {
+      at = skipSpace(code, at);
+      if (code[at] === '.') {
+        const prop = readIdent(code, at + 1);
+        if (!prop) return null;
+        at = prop.next;
+        const before = at;
+        at = skipSpace(code, at);
+        if (prop.value === 'slice' && code[at] === '(') {
+          at = skipSpace(code, at + 1);
+          const first = readInt(code, at);
+          if (!first) return null;
+          at = first.next;
+          at = skipSpace(code, at);
+          if (code[at] === ',') {
+            at = skipSpace(code, at + 1);
+            const second = readInt(code, at);
+            if (!second) return null;
+            at = second.next;
+            at = skipSpace(code, at);
+          }
+          if (code[at] !== ')') return null;
+          at += 1;
+        } else {
+          at = before;
+        }
+      } else if (code[at] === '[') {
+        at = skipSpace(code, at + 1);
+        if (code[at] === '"' || code[at] === "'") {
+          const key = literal(code, at);
+          if (!key) return null;
+          at = key.next;
+        } else {
+          const index = readInt(code, at);
+          if (!index) return null;
+          at = index.next;
+        }
+        at = skipSpace(code, at);
+        if (code[at] !== ']') return null;
+        at += 1;
+      } else {
+        break;
+      }
+    }
+    at = skipSpace(code, at);
+    if (code[at] !== ')') return null;
+    at = skipSpace(code, at + 1);
+    fragments += 1;
+    if (fragments > MAX_LOOKUPS) return null;
+    if (at < code.length) {
+      if (code[at] !== ';') return null;
+      at = skipSpace(code, at + 1);
+      if (at >= code.length) break;
+    }
+  }
+  return fragments > 0 ? { code, fragments } : null;
+}
+
 function providerOf(raw: string): { key: string; label: string } {
   const id = toolId(raw);
   const family = toolFamily(id);
@@ -214,17 +320,22 @@ export const script: CardLogic<ScriptData> = {
   // Скрипт без вызовов остаётся обычным блоком инструмента и сворачивается вместе с соседним шумом.
   noise: true,
   parse: (call) => {
-    if (call.nested > 0) return { calls: call.nested, lookup: null };
+    if (call.nested > 0) return { calls: call.nested, lookup: null, stored: null };
     if (call.partial || call.block.truncated) return null;
     if (!call.hasInput || Object.keys(call.input).some((key) => key !== 'code')) return null;
     const code = str(call.input.code);
     if (!code.trim()) return null;
     const parsed = parseLookupScript(code);
-    if (!parsed) return null;
-    return { calls: 0, lookup: lookupData(parsed.code, parsed.names) };
+    if (parsed) return { calls: 0, lookup: lookupData(parsed.code, parsed.names), stored: null };
+    const stored = parseStoredReadScript(code);
+    if (stored) return { calls: 0, lookup: null, stored };
+    return null;
   },
   summary: (call, data) => {
     if (data.lookup) return lookupLine(call, data.lookup);
+    if (data.stored) {
+      return `Чтение сохранённых данных · ${data.stored.fragments} ${fmt.plural(data.stored.fragments, ['фрагмент', 'фрагмента', 'фрагментов'])}`;
+    }
     return `Скрипт: ${data.calls} ${fmt.plural(data.calls, ['вызов', 'вызова', 'вызовов'])}`;
   }
 };
