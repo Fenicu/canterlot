@@ -41,6 +41,8 @@ mod machine_disk;
 mod machine_info;
 #[path = "it/machine_lease.rs"]
 mod machine_lease;
+#[path = "it/machine_management.rs"]
+mod machine_management;
 #[path = "it/machine_outage.rs"]
 mod machine_outage;
 #[path = "it/machine_updates.rs"]

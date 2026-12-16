@@ -14,6 +14,10 @@ use std::time::Duration;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
+
+mod management;
+pub use management::MachineManagement;
+
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list))
@@ -31,6 +35,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(remove_mcp_server))
         .routes(routes!(set_mcp_server_enabled))
         .routes(routes!(set_remote_work))
+        .merge(management::routes())
 }
 
 /// Выключатель удалённой работы: принимает ли машина делегатов и команды других машин.
@@ -98,6 +103,7 @@ const HISTORY_WAIT: Duration = Duration::from_secs(4);
 #[derive(Serialize, ToSchema)]
 pub struct MachineView {
     pub id: Uuid,
+    pub management: MachineManagement,
     pub name: String,
     /// Обычная машина: `available`, `degraded` или `unavailable` по связи её воркера. Раннер
     /// (`role = "runner"`): `online`, `offline` или `unknown` по правилу доступности раннера
@@ -279,7 +285,7 @@ pub(crate) async fn load_stored(
     owner: Uuid,
     id: Uuid,
 ) -> Result<MachineView, sqlx::Error> {
-    let r = sqlx::query("select * from machines where id=$1 and owner_id=$2")
+    let r = sqlx::query(management::MACHINE_WITH_ACCESS)
         .bind(id)
         .bind(owner)
         .fetch_optional(&mut *conn)
@@ -445,6 +451,7 @@ pub(crate) async fn load_stored(
     };
     Ok(MachineView {
         id,
+        management: MachineManagement::from_machine(&r)?,
         name: r.try_get("name")?,
         availability,
         availability_since: r

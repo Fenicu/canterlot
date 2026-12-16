@@ -137,6 +137,7 @@ export function seedMockupSessions(api: FakeHubApi): MockupSessions {
 	];
 	api.limits = limits;
 	const record: MachineRecord = {
+		management: { archived: false, access: 'active', revision: 1, revoke_supported: true },
 		id: machine,
 		name: 'workstation',
 		availability: 'ready',

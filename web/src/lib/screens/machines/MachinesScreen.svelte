@@ -6,7 +6,9 @@
   import { browserRuntime } from '#lib/app/browser.js';
   import type { Runtime } from '#lib/app/runtime.js';
   import { loadConfig } from '#lib/api/config.js';
-  import { pendingMachines, putMachineRemoteWork, revokePending } from '#lib/api/client.js';
+  import type { MachineRecord } from '#lib/stores/machines.svelte.js';
+  import { ApiError } from '#lib/api/http.js';
+  import { pendingMachines, putMachineArchive, putMachineRemoteWork, revokeMachineAccess, revokePending } from '#lib/api/client.js';
   import { errorText } from '#lib/api/errors.js';
   import { authApi } from '#lib/auth/api.js';
   import { stepUp, StepUpCancelled } from '#lib/auth/stepup.svelte.js';
@@ -22,6 +24,7 @@
   import Segmented from '#lib/ui/Segmented.svelte';
   import { swapOn } from '#lib/ui/swap.js';
   import SecondaryHeader from '../SecondaryHeader.svelte';
+  import MachineManagement from './MachineManagement.svelte';
   import AddMachineSheet from './AddMachineSheet.svelte';
   import MetricCard from './MetricCard.svelte';
   import { diskLimits, diskView, generalWarnings, hotspotRows, journalStops, leakedSummary, machineStatus, memoryLowText, unleasedText } from './model.js';
@@ -49,7 +52,15 @@
   let addOpen = $state(false); let reissue = $state<PendingMachine | null>(null);
   let lastPendingMinute = -1;
   const pendingIds = $derived(new Set(pending.map((item) => item.machine_id)));
-  const machines = $derived(runtime ? [...runtime.machines.items.values()].filter((m) => !pendingIds.has(m.id)) : []);
+  let archiveOpen = $state(false);
+  let managementBusy = $state(false);
+  let managementError = $state('');
+  let managementNotice = $state('');
+  const enrolled = $derived(runtime ? [...runtime.machines.items.values()].filter(m =>
+    m.management ? m.management.access !== 'pending' : !pendingIds.has(m.id)
+  ) : []);
+  const archiveSize = $derived(enrolled.filter(m => m.management?.archived).length);
+  const machines = $derived(enrolled.filter(m => Boolean(m.management?.archived) === archiveOpen));
   const sortedPending = $derived(sortPending(pending));
   const pendingNow = $derived.by(() => { void ticker.second; return connectionStale.now() + clock.offset; });
   $effect(() => { if (!machines.some(m => m.id === selected)) selected = machines[0]?.id ?? ''; });
@@ -72,8 +83,8 @@
   const titleOf = (id: string) => runtime?.list.items.get(id)?.title ?? machine?.sessions?.find(session => session.conversation_id === id)?.title;
   const runner = $derived(machine ? isRunner(machine) : false);
   const runnerState = $derived(machine && runner ? runnerAvailability(machine, now) : null);
-  const parent = $derived(machine?.parent_machine_id ? machines.find(m => m.id === machine.parent_machine_id) : undefined);
-  const carrier = $derived(machine ? carrierLine(machine, machines) : null);
+  const parent = $derived(machine?.parent_machine_id ? enrolled.find(m => m.id === machine.parent_machine_id) : undefined);
+  const carrier = $derived(machine ? carrierLine(machine, enrolled) : null);
   const remoteText = $derived(remoteWorkText(machine ?? {}));
   const heartbeat = $derived(machine?.heartbeat_age_ms != null ? (machine.heartbeat_received_at === undefined ? now : machine.heartbeat_received_at + clock.offset) - machine.heartbeat_age_ms : metrics ? Date.parse(metrics.observed_at) : null);
 
@@ -84,25 +95,62 @@
     const id = linkedJob;
     if (id) untrack(() => { openJob = id; });
   });
+  function selectMachine(target: MachineRecord) {
+    archiveOpen = target.management?.archived === true;
+    selected = target.id;
+  }
+  // Одну ссылку обрабатываем один раз: поздний снимок не должен вернуть владельца из архива.
+  let followed = $state<string | null>(null);
   $effect(() => {
-    const machineId = openJob ? runtime?.machines.jobs.get(openJob)?.machine_id : undefined;
-    if (machineId && untrack(() => selected) !== machineId && machines.some(m => m.id === machineId)) selected = machineId;
-  });
-  // Ссылка на карточку другой машины `?machine=<id>`: родитель раннера и раннеры несущей.
-  const linkedMachine = $derived(page.url.searchParams.get('machine'));
-  $effect(() => {
-    const id = linkedMachine;
-    if (id && machines.some(m => m.id === id)) untrack(() => { selected = id; });
+    const id = openJob ? runtime?.machines.jobs.get(openJob)?.machine_id : page.url.searchParams.get('machine');
+    if (!id) { followed = null; return; }
+    if (id === followed) return;
+    const target = enrolled.find(m => m.id === id);
+    if (target) { followed = id; selectMachine(target); }
   });
   function openMachine(event: MouseEvent, id: string) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
     event.preventDefault();
-    selected = id;
+    const target = enrolled.find(m => m.id === id);
+    if (target) selectMachine(target);
   }
   function closeJob() {
     openJob = null;
     // Ссылка снимается: тот же переход из карточки ленты откроет лист снова.
     if (page.url.searchParams.has('job')) void goto(resolve('/machines'), { replaceState: true });
+  }
+
+  async function manage(target: MachineRecord, action: 'archive' | 'restore' | 'revoke') {
+    const store = runtime?.machines;
+    if (!store || !target.management || managementBusy) return;
+    const { id, name, management: { revision } } = target;
+    managementBusy = true;
+    managementError = '';
+    managementNotice = '';
+    try {
+      const key = crypto.randomUUID();
+      const { data } = action === 'revoke'
+        ? await stepUp.run(() => revokeMachineAccess(id, { confirm_machine_id: id, confirm_disconnect: true, revision }, key))
+        : await putMachineArchive(id, { archived: action === 'archive', revision }, key);
+      store.mergeManagement(id, data);
+      const current = store.items.get(id);
+      if (!current || current.management?.revision !== data.revision) {
+        managementError = 'Карточка машины изменилась. Проверьте её перед повтором.';
+        return;
+      }
+      if (action === 'restore' && selected === id) selectMachine(current);
+      const result = action === 'revoke' ? 'доступ отозван' : action === 'archive' ? 'машина в архиве' : 'машина возвращена в список';
+      managementNotice = `${name}: ${result}.`;
+    } catch (err) {
+      if (err instanceof StepUpCancelled) return;
+      const code = err instanceof ApiError ? err.code : '';
+      const reason = code === 'machine_busy' ? 'Дождитесь конца задач и остановите сессии перед отзывом.'
+        : code === 'version_conflict' || code === 'invalid_state' ? 'Состояние машины изменилось. Проверьте карточку перед повтором.'
+        : code === 'reauth_required' ? 'Подтвердите вход и повторите действие.'
+        : 'Не удалось подтвердить результат. Проверьте связь и состояние машины перед повтором.';
+      managementError = `${name}: ${reason}`;
+      store.resync(true);
+    } finally { managementBusy = false; }
   }
 
   // Выключатель удалённой работы: пока ответ не пришёл, переключатель занят; отказ возвращает прежнее значение.
@@ -122,8 +170,13 @@
   }
   async function load() {
     error = '';
-    try { const [value, cfg] = await Promise.all([browserRuntime(), loadConfig()]); runtime = value; config = cfg.machines; }
-    catch { error = 'Не удалось загрузить машины. Повторите при восстановлении связи'; }
+    try {
+      const [value, cfg] = await Promise.all([browserRuntime(), loadConfig()]);
+      runtime = value;
+      config = cfg.machines;
+      // Архив и отзыв с другого устройства не обязательно меняют доступность воркера.
+      if (value.machines.items.size) value.machines.resync(true);
+    } catch { error = 'Не удалось загрузить машины. Повторите при восстановлении связи'; }
   }
   async function loadPending() {
     try { pending = (await pendingMachines()).data.items; pendingError = ''; }
@@ -185,13 +238,23 @@
         </section>
       {/if}
       {#if pendingNotice}<p class="error" role="alert">{pendingNotice}</p>{/if}
+      {#if archiveSize || archiveOpen}
+        <Button onclick={() => (archiveOpen = !archiveOpen)}>{archiveOpen ? 'К основным машинам' : `Архив машин (${archiveSize})`}</Button>
+      {/if}
+      {#if archiveOpen}<h2>Архив машин</h2>{/if}
+      {#if managementError}<p class="error" role="alert">{managementError}</p>{/if}
+      {#if managementNotice}<p class="note" role="status">{managementNotice}</p>{/if}
       {#if !runtime || runtime.machines.status === 'idle' || runtime.machines.status === 'loading_snapshot'}<p>Загружаю машины…</p>
-      {:else if !machine}<p>Машины ещё не подключены. Подключите воркер к хабу</p>
+      {:else if !machine}
+        <p>{archiveOpen ? 'Архив пуст' : archiveSize ? 'Все машины в архиве' : 'Машины ещё не подключены. Подключите воркер к хабу'}</p>
       {:else}
       {#if machines.length > 1}<Segmented name="machine" label="Машина" options={machines.map(m => ({ value: m.id, label: m.availability === 'degraded' ? `${m.name} · нестабильно` : m.availability === 'unavailable' ? `${m.name} · не в сети` : m.availability === 'offline' && isRunner(m) ? `${m.name} · недоступен` : m.name }))} bind:value={selected} />{/if}
       <div class="heading"><h2>{machine.name}</h2>{#if machine.containment === 'container'}<Pill>контейнер</Pill>{/if}{#key machine.id}
         {#if runnerState}<span class="availability" data-availability={machine.availability} data-tone={runnerState.tone} data-runner-availability use:swapOn={{ text: runnerState.text, key: machine.availability }}></span>
         {:else}<span class="availability" data-availability={machine.availability} use:swapOn={{ text: machineStatus(machine.availability), key: machine.availability }}></span>{/if}{/key}</div>
+      {#key `${machine.id}:${machine.management?.revision}`}
+        <MachineManagement {machine} busy={managementBusy} onaction={manage} />
+      {/key}
       {#if authMark.required}
         <OpenCodeLoginBanner machineName={machine.name} sso={authMark.sso} onclick={() => (loginOpen = true)} />
       {/if}
@@ -313,7 +376,7 @@
   .pending-actions { display: flex; flex-wrap: wrap; gap: var(--s3); margin-inline-start: auto; }
   .pending-actions button { min-height: var(--target); padding: var(--s0) var(--s3); background: var(--transparent); color: var(--accent-link); font-size: var(--fs-meta); }
   .heading { display: flex; flex-wrap: wrap; gap: var(--s4); justify-content: space-between; align-items: center; margin-top: var(--s8); }
-  .heading h2 { margin: 0; font-size: var(--fs-heading); }
+  .heading h2 { margin: 0; font-size: var(--fs-heading); overflow-wrap: anywhere; }
   /* Состояние — подпись цветом, а не заливная капсула, которую легко принять за кнопку. */
   .availability { color: var(--success); font-size: var(--fs-meta); font-weight: var(--weight-medium); }
   [data-availability='degraded'], .notice { color: var(--warning); }

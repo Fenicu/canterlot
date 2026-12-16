@@ -993,6 +993,17 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         .await
         .unwrap();
     testkit::seed_catalog(&pool, limit_machine).await;
+    // Отзыв не должен затронуть машину, на которой работают другие сценарии. Её строка
+    // входит в снимок владельца и меняет хеш предпросмотра, поэтому заводим её до него.
+    let managed = canterlot_hub::machines::add(&pool, owner, "workstation")
+        .await
+        .unwrap()
+        .machine_id;
+    let revision: i64 = sqlx::query_scalar("select management_revision from machines where id=$1")
+        .bind(managed)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let limit_sources_key = json!({
         "machine_id": limit_machine,
         "harness": "synthetic",
@@ -1024,6 +1035,24 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         "action": {"kind": "auto"},
     });
     let cases = vec![
+        case(
+            Method::POST,
+            "/api/v1/machines/{id}/revoke",
+            format!("/api/v1/machines/{managed}/revoke"),
+            Some(
+                json!({"confirm_machine_id":managed,"confirm_disconnect":true,"revision":revision}),
+            ),
+            Some(
+                json!({"confirm_machine_id":managed,"confirm_disconnect":true,"revision":revision+1}),
+            ),
+        ),
+        case(
+            Method::PUT,
+            "/api/v1/machines/{id}/archive",
+            format!("/api/v1/machines/{managed}/archive"),
+            Some(json!({"archived":true,"revision":revision+1})),
+            Some(json!({"archived":false,"revision":revision+1})),
+        ),
         case(
             Method::POST,
             "/api/v1/conversations",

@@ -1588,6 +1588,39 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     await route.fulfill({ headers: headers(), status: 204, body: '' });
   });
 
+  const managementReplies = new Map<string, { request: string; result: unknown }>();
+  await page.route(/\/api\/v1\/machines\/[^/]+\/(archive|revoke)$/, async (route) => {
+    const req = route.request();
+    const parts = new URL(req.url()).pathname.split('/');
+    const machine = parts[4]!;
+    const action = parts[5]!;
+    if (req.method() !== (action === 'archive' ? 'PUT' : 'POST')) return route.fallback();
+    const key = req.headers()['idempotency-key'];
+    const fail = (status: number, code: string) => route.fulfill({ status, headers: headers(), json: errorBody(code, 'Запрос отклонён') });
+    if (!key) return fail(400, 'invalid_request');
+    const body = req.postDataJSON() as Record<string, unknown>;
+    api.machineManagementCalls.push({ machine, action, key, body });
+    if (api.machineManagementFailure) return fail(api.machineManagementFailure === 'reauth_required' ? 403 : 409, api.machineManagementFailure);
+    const request = JSON.stringify([machine, action, body]);
+    const replay = managementReplies.get(key);
+    if (replay) return replay.request === request ? route.fulfill({ headers: headers(), json: replay.result }) : fail(409, 'idempotency_conflict');
+    const item = api.machines.get(machine);
+    const card = item?.management;
+    if (!item || !card) return fail(404, 'machine_not_found');
+    if (card.access === 'pending') return fail(409, 'invalid_state');
+    if (body.revision !== card.revision) return fail(409, 'version_conflict');
+    if (action === 'archive') {
+      if (typeof body.archived !== 'boolean') return fail(400, 'invalid_request');
+      if (body.archived !== card.archived) item.management = { ...card, archived: body.archived, revision: card.revision + 1 };
+    } else {
+      if (body.confirm_machine_id !== machine || body.confirm_disconnect !== true) return fail(400, 'invalid_request');
+      if (!card.revoke_supported) return fail(409, 'invalid_state');
+      if (card.access === 'active') item.management = { ...card, access: 'revoked', revision: card.revision + 1 };
+    }
+    managementReplies.set(key, { request, result: item.management });
+    await route.fulfill({ headers: headers(), json: item.management });
+  });
+
   await page.route(/\/api\/v1\/machines\/[^/]+\/remote-work$/, async (route) => {
     if (route.request().method() !== 'PUT') return route.fallback();
     const key = route.request().headers()['idempotency-key'];

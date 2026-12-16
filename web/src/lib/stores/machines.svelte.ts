@@ -9,7 +9,11 @@ export type MachineMetrics = Pick<components['schemas']['MetricsView'], 'observe
 
 export type MachineWatch = components['schemas']['WatchView'];
 
+export type MachineManagement = components['schemas']['MachineManagement'];
+
 export interface MachineRecord {
+	/** Старый хаб не сообщает состояние доступа: не выводим его из доступности воркера. */
+	management?: MachineManagement;
 	id: string;
 	name: string;
 	availability: string;
@@ -117,8 +121,15 @@ export class MachinesStore {
 			},
 			applySnapshot: (data) => {
 				const items = (data as { items?: MachineRecord[] }).items ?? [];
+				// Снимок мог уйти до ответа об архиве или отзыве. Остальные поля всё равно обновляем.
+				const next = items.map(item => {
+					const previous = this.items.get(item.id)?.management;
+					const management = previous && item.management && previous.revision > item.management.revision
+						? previous : item.management;
+					return { ...item, management, heartbeat_received_at: this.deps.clock.now() };
+				});
 				this.items.clear();
-				for (const item of items) this.items.set(item.id, { ...item, heartbeat_received_at: this.deps.clock.now() });
+				for (const item of next) this.items.set(item.id, item);
 				this.jobsEpoch += 1;
 			},
 			applyEvents: (batch) => {
@@ -140,6 +151,13 @@ export class MachinesStore {
 	/** Перечитать снимок: после ручного обновления справочных данных. */
 	resync(quiet = false): void {
 		this.#sub?.resync(quiet);
+	}
+
+	/** Повтор ключа возвращает давний ответ даже после ротации или восстановления. */
+	mergeManagement(id: string, management: MachineManagement): void {
+		const item = this.items.get(id);
+		if (!item || (item.management && item.management.revision >= management.revision)) return;
+		this.items.set(id, { ...item, management });
 	}
 
 	/** Принять задачи из ответа хаба; то, что событие уже довело дальше, остаётся как есть. */

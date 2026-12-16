@@ -45,7 +45,7 @@ impl fmt::Display for UninstallReport {
         if let Some(hint) = &self.revoke_hint {
             writeln!(
                 f,
-                "Revoke the machine on the hub: PWA «Машины», or on the hub host `{hint}`."
+                "Revoke the machine only if retiring it: use PWA «Машины» → «Отозвать доступ» if available, or on the hub host `{hint}`."
             )?;
         }
         for note in &self.notes {

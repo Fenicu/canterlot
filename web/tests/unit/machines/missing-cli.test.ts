@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { FakeClock, FakeHub, FakeHubApi, seedMachine } from '../../../testing/fake-hub';
-import { MachinesStore, type MachineRecord } from '#lib/stores/machines.svelte.js';
+import { MachinesStore, type MachineManagement, type MachineRecord } from '#lib/stores/machines.svelte.js';
 import type { ConnectionManager } from '#lib/sync/connection.js';
 
 const ERROR = 'npm install: exit status: 1: npm error network request failed';
 
-const state = vi.hoisted(() => ({ machines: [] as unknown[] }));
+const state = vi.hoisted(() => ({
+  machines: [] as unknown[],
+  resync: vi.fn(),
+  mergeManagement: vi.fn(),
+  putMachineArchive: vi.fn()
+}));
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn(async () => undefined) }));
 vi.mock('$app/paths', () => ({ resolve: (path: string) => path }));
@@ -15,23 +20,34 @@ vi.mock('#lib/api/client.js', async (original) => ({
   ...(await original<typeof import('#lib/api/client.js')>()),
   pendingMachines: vi.fn(async () => ({ data: { items: [] } })),
   listJobs: vi.fn(async () => ({ data: { items: [] } })),
-  getCloudWindows: vi.fn(async () => ({ data: { items: [], enabled: false } }))
+  getCloudWindows: vi.fn(async () => ({ data: { items: [], enabled: false } })),
+  putMachineArchive: state.putMachineArchive
 }));
 vi.mock('#lib/api/config.js', () => ({
   loadConfig: vi.fn(async () => ({ machines: { disk_warn_pct: 85, disk_warn_free_gb: 30, disk_critical_free_gb: 10, metrics_stale_after_secs: 90 } }))
 }));
 vi.mock('#lib/auth/api.js', () => ({ authApi: { methods: async () => ({ password: false, passkey: false }) } }));
 vi.mock('#lib/app/browser.js', () => ({
-  browserRuntime: async () => ({
-    machines: {
-      items: new Map((state.machines as MachineRecord[]).map((machine) => [machine.id, machine])),
-      jobs: new Map(),
-      jobsEpoch: 0,
-      status: 'live',
-      mergeJobs() {}
-    },
-    list: { items: new Map() }
-  })
+  browserRuntime: async () => {
+    const items = new Map((state.machines as MachineRecord[]).map((machine) => [machine.id, machine]));
+    state.mergeManagement.mockImplementation((id: string, management: MachineManagement) => {
+      const item = items.get(id);
+      if (!item || (item.management && item.management.revision >= management.revision)) return;
+      items.set(id, { ...item, management });
+    });
+    return {
+      machines: {
+        items,
+        jobs: new Map(),
+        jobsEpoch: 0,
+        status: 'live',
+        mergeJobs() {},
+        mergeManagement: state.mergeManagement,
+        resync: state.resync
+      },
+      list: { items: new Map() }
+    };
+  }
 }));
 
 const { default: MachinesScreen } = await import('#lib/screens/machines/MachinesScreen.svelte');
@@ -45,6 +61,7 @@ describe('machines screen: CLI that the container image promises and the worker 
 
   beforeEach(() => {
     Element.prototype.getAnimations = () => [];
+    state.resync.mockClear();
   });
 
   afterEach(async () => {
@@ -58,6 +75,7 @@ describe('machines screen: CLI that the container image promises and the worker 
     instance = mount(MachinesScreen, { target: document.body });
     flushSync();
     await vi.waitFor(() => expect(document.querySelector('.heading h2')?.textContent).toBe('compose'));
+    expect(state.resync).toHaveBeenCalledWith(true);
   }
 
   const section = () => document.querySelector('[data-missing-harnesses]');
@@ -105,5 +123,56 @@ describe('machines store: missing CLIs in a report event', () => {
     // Событие старого хаба поля не несёт.
     report(undefined);
     expect(store.items.get(record.id)!.missing_harnesses).toEqual([]);
+  });
+});
+
+describe('machines screen: management action while pending', () => {
+  let instance: ReturnType<typeof mount> | undefined;
+
+  beforeEach(() => {
+    Element.prototype.getAnimations = () => [];
+    state.resync.mockClear();
+    state.mergeManagement.mockClear();
+    state.putMachineArchive.mockReset();
+  });
+
+  afterEach(async () => {
+    if (instance) await unmount(instance);
+    instance = undefined;
+    document.body.textContent = '';
+  });
+
+  it('disables duplicate actions with a reason until the archive request finishes', async () => {
+    let resolveArchive!: (value: unknown) => void;
+    const pending = new Promise((resolve) => { resolveArchive = resolve; });
+    state.putMachineArchive.mockImplementationOnce(() => pending);
+    const record = machine({
+      management: { access: 'active', archived: false, revision: 1, revoke_supported: true },
+      missing_harnesses: []
+    });
+    state.machines = [record];
+    instance = mount(MachinesScreen, { target: document.body });
+    flushSync();
+    await vi.waitFor(() => expect(document.querySelector('.heading h2')?.textContent).toBe('compose'));
+    const archive = () =>
+      [...document.querySelectorAll('button')].find((node) => node.textContent?.trim() === 'Архивировать машину') as HTMLButtonElement | undefined;
+
+    archive()!.click();
+    flushSync();
+    expect(state.putMachineArchive).toHaveBeenCalledTimes(1);
+    const pendingArchive = archive()!;
+    expect(pendingArchive.disabled).toBe(true);
+    const reasonId = pendingArchive.getAttribute('aria-describedby');
+    expect(reasonId).not.toBeNull();
+    expect(document.getElementById(reasonId!)?.textContent).toBe('Выполняю действие…');
+    pendingArchive.click();
+    pendingArchive.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    flushSync();
+    expect(state.putMachineArchive).toHaveBeenCalledTimes(1);
+
+    resolveArchive({ data: { access: 'active', archived: true, revision: 2, revoke_supported: true } });
+    await vi.waitFor(() => expect(document.body.textContent).toContain('машина в архиве'));
+    expect(state.mergeManagement).toHaveBeenCalledWith(record.id, { access: 'active', archived: true, revision: 2, revoke_supported: true });
+    expect(state.putMachineArchive).toHaveBeenCalledTimes(1);
   });
 });

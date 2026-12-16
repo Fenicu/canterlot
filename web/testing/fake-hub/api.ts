@@ -466,6 +466,8 @@ export class FakeHubApi {
 	limitSourcesSaveApplied = 0;
 	/** Первый ответ на сохранение привязки теряется после применения: повтор тем же ключом возвращает сохранённый вид. */
 	limitSourcesDropPutResponseOnce = false;
+	readonly machineManagementCalls: { machine: string; action: string; key: string; body: Record<string, unknown> }[] = [];
+	machineManagementFailure: 'machine_busy' | 'version_conflict' | 'reauth_required' | null = null;
 	/** Запросы выключателя удалённой работы: машина, значение и ключ идемпотентности. */
 	readonly remoteWorkCalls: { machine: string; accepts: boolean; key: string }[] = [];
 	/** Код отказа выключателя; `null` — запрос проходит. */

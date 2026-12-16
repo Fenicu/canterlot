@@ -137,6 +137,7 @@ export async function streamAnswer(
 export function seedMachine(api: FakeHubApi, patch: Partial<MachineRecord> = {}): MachineRecord {
 	const machine: MachineRecord = {
 		id: patch.id ?? api.id(),
+		management: patch.management ?? { archived: false, access: 'active', revision: 1, revoke_supported: patch.role !== 'runner' && !patch.is_carrier },
 		name: patch.name ?? 'dev',
 		availability: patch.availability ?? 'available',
 		os: patch.os ?? 'linux',

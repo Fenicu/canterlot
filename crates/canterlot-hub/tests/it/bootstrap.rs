@@ -2171,25 +2171,82 @@ async fn start_is_not_recorded_when_grpc_cannot_serve() -> TestResult {
     Ok(())
 }
 
-/// Возвращает базу на схему до миграции с местом машины, как будто выпуск ещё не обновляли.
-async fn forget_machine_slot(pool: &PgPool) {
+/// Убирает из базы только миграцию 0196 «управление машинами»: снимает созданные
+/// ею триггеры, функции и колонки и затем её запись в журнале, оставляя прочие
+/// применённые миграции, в том числе более поздние независимые, на месте.
+/// Без CASCADE и без остатка применённой миграции, иначе это была бы полуснятая
+/// схема, а не настоящее ожидающее обновление.
+async fn forget_machine_management(pool: &PgPool) {
     sqlx::raw_sql(
-        "alter table machines drop column slot;
-         delete from _sqlx_migrations where description = 'machine slot';",
+        "drop trigger machine_access_revision on machine_credentials;
+         drop trigger machine_card_revision on machines;
+         drop function bump_machine_access_revision();
+         drop function bump_machine_card_revision();
+         alter table machines
+             drop column archived,
+             drop column management_revision;
+         delete from _sqlx_migrations
+             where version = 196 and description = 'machine management';",
     )
     .execute(pool)
     .await
     .unwrap();
 }
 
-async fn has_machine_slot(pool: &PgPool) -> bool {
-    sqlx::query_scalar(
-        "select exists(select 1 from information_schema.columns
-          where table_name = 'machines' and column_name = 'slot')",
+/// Объекты миграции 0196 и её строка в журнале: по ним видно и полное применение,
+/// и полный откат перед ожидающим запуском.
+async fn machine_management_objects(pool: &PgPool) -> Vec<(&'static str, bool)> {
+    let present: (bool, bool, bool, bool, bool, bool, bool) = sqlx::query_as(
+        "select
+            exists(select 1 from information_schema.columns
+              where table_schema = current_schema() and table_name = 'machines'
+                and column_name = 'archived'),
+            exists(select 1 from information_schema.columns
+              where table_schema = current_schema() and table_name = 'machines'
+                and column_name = 'management_revision'),
+            exists(select 1 from pg_trigger t
+              join pg_class c on c.oid = t.tgrelid
+              join pg_namespace n on n.oid = c.relnamespace
+              where n.nspname = current_schema() and c.relname = 'machines'
+                and t.tgname = 'machine_card_revision' and not t.tgisinternal),
+            exists(select 1 from pg_trigger t
+              join pg_class c on c.oid = t.tgrelid
+              join pg_namespace n on n.oid = c.relnamespace
+              where n.nspname = current_schema() and c.relname = 'machine_credentials'
+                and t.tgname = 'machine_access_revision' and not t.tgisinternal),
+            to_regprocedure('bump_machine_card_revision()') is not null,
+            to_regprocedure('bump_machine_access_revision()') is not null,
+            exists(select 1 from _sqlx_migrations
+              where version = 196 and description = 'machine management' and success)",
     )
     .fetch_one(pool)
     .await
-    .unwrap()
+    .unwrap();
+    vec![
+        ("machines.archived", present.0),
+        ("machines.management_revision", present.1),
+        ("trigger machine_card_revision", present.2),
+        ("trigger machine_access_revision", present.3),
+        ("function bump_machine_card_revision", present.4),
+        ("function bump_machine_access_revision", present.5),
+        ("migration 196 machine management", present.6),
+    ]
+}
+
+async fn assert_machine_management(pool: &PgPool, applied: bool, context: &str) {
+    let state = machine_management_objects(pool).await;
+    let expected: Vec<(&'static str, bool)> =
+        state.iter().map(|(name, _)| (*name, applied)).collect();
+    assert_eq!(state, expected, "{context}");
+    let rows: i64 = sqlx::query_scalar("select count(*) from _sqlx_migrations where version = 196")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        i64::from(applied),
+        "{context}: migration 196 row must exist only as one applied row"
+    );
 }
 
 /// В compose миграции делает только `init`: он сначала снимает и проверяет дамп. Хаб,
@@ -2198,16 +2255,26 @@ async fn has_machine_slot(pool: &PgPool) -> bool {
 #[tokio::test]
 async fn compose_serve_leaves_pending_migrations_to_init() -> TestResult {
     let (pool, fx) = installed().await;
-    forget_machine_slot(&pool).await;
+    assert_machine_management(&pool, true, "after installation").await;
+    forget_machine_management(&pool).await;
+    assert_machine_management(&pool, false, "before compose serve").await;
     let from: i64 = sqlx::query_scalar("select max(version) from _sqlx_migrations")
         .fetch_one(&pool)
         .await?;
+    let rows: i64 = sqlx::query_scalar("select count(*) from _sqlx_migrations where version = 196")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(rows, 0, "migration 196 row must be absent entirely");
+    let schema = canterlot_hub::db::schema_state(&pool, &MIGRATOR).await?;
+    assert!(schema.pending, "migration 196 must be pending: {schema:?}");
+    assert_eq!(
+        (schema.from, schema.to),
+        (from, schema_of_binary()),
+        "pending diagnostic must use the applied bounds"
+    );
     let compose = serving_config(&fx);
     let (seen, mut hub) = serve_until(&compose, "migrations_applied").await?;
-    assert!(
-        !has_machine_slot(&pool).await,
-        "serve migrated a compose database: {seen:?}"
-    );
+    assert_machine_management(&pool, false, "after compose serve refusal").await;
     assert!(!hub.wait().await?.success());
     assert_eq!(
         seen.last().map(String::as_str),
@@ -2231,9 +2298,12 @@ async fn compose_serve_leaves_pending_migrations_to_init() -> TestResult {
         let config = fx._dir.path().join(format!("{kind}.toml"));
         fs::write(&config, text)?;
         let (seen, mut hub) = serve_until(&config, "migrations_applied").await?;
-        assert!(has_machine_slot(&pool).await, "{kind}: {seen:?}");
+        let applied = format!("{kind}: {seen:?}");
+        assert_machine_management(&pool, true, &applied).await;
         hub.kill().await?;
-        forget_machine_slot(&pool).await;
+        forget_machine_management(&pool).await;
+        let reset = format!("after resetting {kind}");
+        assert_machine_management(&pool, false, &reset).await;
     }
     Ok(())
 }

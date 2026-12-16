@@ -226,6 +226,7 @@ async fn worker_uninstall_prints_a_revoke_command_for_the_compose_hub() {
          --config /etc/canterlot/hub/hub.toml --machine-id {MACHINE}"
     );
     assert!(text.contains(&want), "{text}");
+    assert!(text.contains("«Машины» → «Отозвать доступ»"), "{text}");
     assert!(!text.contains("`canterlot-hub machine revoke"), "{text}");
 }
 

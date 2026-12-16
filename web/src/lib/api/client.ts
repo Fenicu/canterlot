@@ -314,6 +314,24 @@ export function cancelJob(
   return http("POST", `/api/v1/jobs/${id(jobId)}/cancel`, undefined, keyed(key, opts));
 }
 
+export function putMachineArchive(
+  machineId: string,
+  body: Body<operations["put__api_v1_machines__id__archive"]>,
+  key: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["put__api_v1_machines__id__archive"]>>> {
+  return http("PUT", `/api/v1/machines/${id(machineId)}/archive`, body, keyed(key, opts));
+}
+
+export function revokeMachineAccess(
+  machineId: string,
+  body: Body<operations["post__api_v1_machines__id__revoke"]>,
+  key: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["post__api_v1_machines__id__revoke"]>>> {
+  return http("POST", `/api/v1/machines/${id(machineId)}/revoke`, body, keyed(key, opts));
+}
+
 // Выключатель удалённой работы машины: принимает ли она делегатов и команды других машин.
 export function putMachineRemoteWork(
   machineId: string,

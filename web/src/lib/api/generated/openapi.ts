@@ -2103,6 +2103,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/machines/{id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["put__api_v1_machines__id__archive"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/machines/{id}/claude-histories": {
         parameters: {
             query?: never;
@@ -2312,6 +2328,26 @@ export interface paths {
          */
         put: operations["put__api_v1_machines__id__remote_work"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/machines/{id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Сеанс браузера не привязан к машине. Не даём из него оборвать собственное исполнение,
+         *     работу несущей или управляемый раннер, которому облачное окно может выдать новый токен.
+         */
+        post: operations["post__api_v1_machines__id__revoke"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5530,6 +5566,13 @@ export interface components {
             /** @description Только у `pending`: код со страницы, если он есть в ссылке. */
             user_code?: string | null;
         };
+        /** @enum {string} */
+        MachineAccess: "pending" | "active" | "revoked";
+        MachineArchiveBody: {
+            archived: boolean;
+            /** Format: int64 */
+            revision: number;
+        };
         /** @description Вход провайдера на одной машине учётной записи. */
         MachineCredentialView: {
             /** @description `null` — дата неизвестна (API-ключ, старый CLI). */
@@ -5559,6 +5602,14 @@ export interface components {
             observed_at?: string | null;
             stale: boolean;
         };
+        MachineManagement: {
+            access: components["schemas"]["MachineAccess"];
+            archived: boolean;
+            /** Format: int64 */
+            revision: number;
+            /** @description Возможность отзыва из веба по типу машины. Занятость проверяется при подтверждении. */
+            revoke_supported: boolean;
+        };
         MachineMcpServersView: {
             clis: components["schemas"]["McpCliView"][];
             /** @description Действующие значения worker.toml, пока список не задан. */
@@ -5570,6 +5621,13 @@ export interface components {
             /** Format: uuid */
             id: string;
             name: string;
+        };
+        MachineRevokeBody: {
+            confirm_disconnect: boolean;
+            /** Format: uuid */
+            confirm_machine_id: string;
+            /** Format: int64 */
+            revision: number;
         };
         MachineView: {
             /** @description Принимает ли машина делегатов и команды сессий других машин; включает владелец. */
@@ -5599,6 +5657,7 @@ export interface components {
             labels: string[];
             lease?: components["schemas"]["LeaseStateView"] | null;
             limits_ok: boolean;
+            management: components["schemas"]["MachineManagement"];
             metrics?: components["schemas"]["MetricsView"] | null;
             /**
              * @description CLI, обещанные образом контейнера и не установленные (`cli_missing_v1`): ни сессий, ни
@@ -15693,6 +15752,65 @@ export interface operations {
             };
         };
     };
+    put__api_v1_machines__id__archive: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MachineArchiveBody"];
+            };
+        };
+        responses: {
+            /** @description Видимость машины в основном списке */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MachineManagement"];
+                };
+            };
+            /** @description Машины нет у владельца */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Машина ожидает подключения, карточка изменилась или ключ занят */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get__api_v1_machines__id__claude_histories: {
         parameters: {
             query: {
@@ -16738,6 +16856,83 @@ export interface operations {
             };
             /** @description Машины нет у владельца */
             404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_machines__id__revoke: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MachineRevokeBody"];
+            };
+        };
+        responses: {
+            /** @description Доступ отозван, видимость не меняется */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MachineManagement"];
+                };
+            };
+            /** @description Нет подтверждения отключения этой машины */
+            400: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Нужен недавний вход владельца */
+            403: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Машины нет у владельца */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Машина защищена или занята, карточка изменилась или ключ занят */
+            409: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */
                     "X-Server-Time-Ms"?: number;
