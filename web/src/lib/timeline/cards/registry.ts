@@ -10,6 +10,9 @@ import AlarmListCard from './AlarmListCard.svelte';
 import BrowserCard from './BrowserCard.svelte';
 import GitlabCard from './GitlabCard.svelte';
 import HistoryCard from './HistoryCard.svelte';
+import InspectCard from './InspectCard.svelte';
+import RoutePreviewCard from './RoutePreviewCard.svelte';
+import WaitCard from './WaitCard.svelte';
 import ImageCard from './ImageCard.svelte';
 import ScriptCard from './ScriptCard.svelte';
 import ScriptRunCard from './ScriptRunCard.svelte';
@@ -195,9 +198,9 @@ const REGISTRY: Record<string, AnyCard> = {
   'canterlot.session_spawn': card<sessions.SpawnData>({ ...sessions.spawn, icon: family.delegates, grows: true, link: (call, data) => sessionLink(call, data.sessionId, data.title) }, SpawnCard),
   'canterlot.session_accept': card(marked(family.delegates, bySession(sessions.accept)), AcceptCard),
   'canterlot.session_send': card(marked(family.delegates, bySession(sessions.send)), SendCard),
-  'canterlot.session_inspect': card(marked(family.delegates, bySession(sessions.inspect, (_call, data) => data.sessionId))),
+  'canterlot.session_inspect': card(marked(family.delegates, { ...bySession(sessions.inspect, (_call, data) => data.sessionId), link: (call, data) => sessionLink(call, data.sessionId, data.title) }), InspectCard),
   'canterlot.sessions_list': card(marked(family.sessions, sessions.sessionsList), SessionsCard),
-  'canterlot.session_wait': card(marked(family.delegates, bySession(sessions.wait))),
+  'canterlot.session_wait': card(marked(family.delegates, bySession(sessions.wait)), WaitCard),
   'canterlot.session_stop': card(marked(family.delegates, lined(sessions.stop))),
   'canterlot.session_interrupt': card(marked(family.delegates, lined(sessions.interrupt))),
   'canterlot.session_subscribe': card(marked(family.delegates, lined(sessions.subscribe))),
@@ -205,7 +208,7 @@ const REGISTRY: Record<string, AnyCard> = {
   'canterlot.nudge_set': card(marked(family.alarms, lined(sessions.nudgeSet))),
   'canterlot.nudge_clear': card(marked(family.alarms, lined(sessions.nudgeClear))),
   'canterlot.spawn_cancel': card(marked(family.delegates, lined(sessions.spawnCancel))),
-  'canterlot.route_preview': card(lined(sessions.routePreview)),
+  'canterlot.route_preview': card(sessions.routePreview, RoutePreviewCard),
   'canterlot.presets_list': card(lined(sessions.presetsList)),
   'canterlot.preset_save': card(lined(sessions.presetSave)),
   'canterlot.preset_apply': card(lined(sessions.presetApply)),

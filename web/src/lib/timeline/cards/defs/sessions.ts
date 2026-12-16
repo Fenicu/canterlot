@@ -7,6 +7,7 @@ import { bool, isObject, list, num, obj, str, type JsonObject } from '../json';
 import { hubError, quoted, say, sessionWord, stateCountWord, type SessionWord, type Tone } from '../copy';
 import type { CardCall, CardLogic, SessionFacts } from '../types';
 import { planError, spawnPlanTask, type SpawnPlanTask } from './plan';
+import { commitsFromInspectGit, commitsFromResult, resultElapsedMs, shortLine, type ProfileCommits } from '../sessionProfile';
 
 /** Заголовок сессии: из списка владельца, иначе из ответа, иначе начало id. */
 export function sessionTitle(call: CardCall, id: string, fallback = ''): string {
@@ -135,7 +136,7 @@ export const spawn: CardLogic<SpawnData> = {
     };
   },
   summary(call, data) {
-    const title = data.title || (data.sessionId ? sessionTitle(call, data.sessionId) : '');
+    const title = data.sessionId ? sessionTitle(call, data.sessionId, data.title) : data.title;
     const named = title ? quoted(title) : '';
     switch (data.status) {
       case 'running':
@@ -203,11 +204,17 @@ export interface AcceptData {
   branch: string;
   branchKept: boolean | null;
   commits: number | null;
+  /** Коммиты и файлы последнего итога той же сессии: короткие темы для раскрытия. */
+  commitsInfo: ProfileCommits | null;
+  /** Надёжное время последнего хода из события итога, если оно пришло. */
+  resultElapsedMs: number | null;
 }
 
 /** Последнее событие нужного вида о сессии. */
 function lastEvent(call: CardCall, sessionId: string, kind: string): HubEvent | null {
-  return call.events(sessionId).findLast((event) => event.kind === kind) ?? null;
+  return (
+    call.events(sessionId).findLast((event) => event.kind === kind && event.session_id === sessionId) ?? null
+  );
 }
 
 export const accept: CardLogic<AcceptData> = {
@@ -224,7 +231,9 @@ export const accept: CardLogic<AcceptData> = {
       worktree: accepted?.worktree ?? '',
       branch: accepted?.branch ?? '',
       branchKept: accepted?.branch_kept ?? null,
-      commits: result?.commits ? result.commits.length : null
+      commits: result?.commits ? result.commits.length : null,
+      commitsInfo: commitsFromResult(result),
+      resultElapsedMs: resultElapsedMs(result)
     };
   },
   summary(call, data) {
@@ -306,6 +315,22 @@ export interface InspectData {
   state: string;
   /** Читалась страница одного ответа, а не обзор. */
   page: boolean;
+  harness: string;
+  model: string;
+  /** Снимок активности из ответа обзора; `null` у страницы и испорченного ответа. */
+  activity: { state: string; evidence: JsonObject | null } | null;
+  /** Ветка рабочей копии из ответа; путь не показываем. */
+  worktreeBranch: string;
+  /** Время последнего хода из ответа: только явное число, не вывод из отметок. */
+  durationMs: number | null;
+  /** Числа коммитов и изменённых файлов из last_run.git. */
+  git: ProfileCommits | null;
+  messagesOmitted: number;
+  messagesTruncated: number;
+  blockKind: string;
+  hasNextPage: boolean;
+  /** Ответ не принадлежит запрошенной сессии или личность не читается: детали не прикреплены. */
+  identityError: boolean;
 }
 
 export const inspect: CardLogic<InspectData> = {
@@ -313,13 +338,89 @@ export const inspect: CardLogic<InspectData> = {
   parse(call) {
     const answer = call.answer ?? {};
     const session = obj(answer.session);
-    const sessionId = str(call.input.session_id) || str(answer.session_id) || str(session.id);
+    const block = isObject(answer.block) ? answer.block : null;
+    const page = Boolean(str(call.input.block_id).trim()) || block !== null;
+    // Личность ответа: обзор — session.id, страница блока — session_id (как в read.rs).
+    const rawBlock = call.input.block_id;
+    const inputBlockMalformed = rawBlock !== undefined && typeof rawBlock !== 'string';
+    const requestedBlock = typeof rawBlock === 'string' ? rawBlock.trim() : '';
+    const blockIdRaw = block ? block.id : undefined;
+    const blockIdMalformed = block !== null && blockIdRaw !== undefined && typeof blockIdRaw !== 'string';
+    const responseBlockId = typeof blockIdRaw === 'string' ? blockIdRaw.trim() : '';
+    const rawInput = call.input.session_id;
+    const inputMalformed = rawInput !== undefined && typeof rawInput !== 'string';
+    const requested = typeof rawInput === 'string' ? rawInput.trim() : '';
+    const topRaw = answer.session_id;
+    const topMalformed = topRaw !== undefined && typeof topRaw !== 'string';
+    const topId = typeof topRaw === 'string' ? topRaw.trim() : '';
+    const sessionRaw = session.id;
+    const sessionMalformed = sessionRaw !== undefined && typeof sessionRaw !== 'string';
+    const sessionObjId = typeof sessionRaw === 'string' ? sessionRaw.trim() : '';
+    let mismatch = inputMalformed || topMalformed || sessionMalformed;
+    if (page) {
+      if (inputBlockMalformed || requestedBlock === '') mismatch = true;
+      if (block === null || blockIdRaw === undefined || blockIdMalformed || responseBlockId === '') mismatch = true;
+      if (block === null || str(block.block_kind).trim() === '') mismatch = true;
+      if (requestedBlock !== '' && responseBlockId !== '' && requestedBlock !== responseBlockId) mismatch = true;
+      if (topId === '') mismatch = true;
+      if (topRaw !== undefined && topId === '') mismatch = true;
+      if (sessionObjId !== '' && sessionObjId !== topId) mismatch = true;
+      if (requested !== '' && topId === '') mismatch = true;
+    } else {
+      if (sessionObjId === '') mismatch = true;
+      if (sessionRaw !== undefined && sessionObjId === '') mismatch = true;
+      if (topRaw !== undefined && topId === '') mismatch = true;
+      if (topId !== '' && topId !== sessionObjId) mismatch = true;
+      if (requested !== '' && sessionObjId === '') mismatch = true;
+    }
+    const supplied = [requested, topId, sessionObjId].filter((id) => id !== '');
+    if (new Set(supplied).size > 1) mismatch = true;
+    const responseId = page ? topId : sessionObjId;
+    const sessionId = requested || (mismatch ? '' : responseId);
     if (!sessionId) return null;
+    if (mismatch) {
+      return {
+        sessionId,
+        title: '',
+        state: '',
+        page,
+        harness: '',
+        model: '',
+        activity: null,
+        worktreeBranch: '',
+        durationMs: null,
+        git: null,
+        messagesOmitted: 0,
+        messagesTruncated: 0,
+        blockKind: '',
+        hasNextPage: false,
+        identityError: true
+      };
+    }
+    const activityObj = isObject(answer.activity) ? answer.activity : null;
+    const activityState = activityObj ? str(activityObj.state) : '';
+    const lastRun = isObject(answer.last_run) ? answer.last_run : null;
+    const durationRaw = lastRun ? num(lastRun.duration_ms) : null;
+    const omittedRaw = num(answer.messages_omitted);
     return {
       sessionId,
       title: str(session.title),
-      state: str(obj(answer.activity).state),
-      page: Boolean(str(call.input.block_id)) || isObject(answer.block)
+      state: activityState,
+      page,
+      harness: str(session.harness),
+      model: str(session.model),
+      activity:
+        activityObj && activityState
+          ? { state: activityState, evidence: isObject(activityObj.evidence) ? activityObj.evidence : null }
+          : null,
+      worktreeBranch: isObject(answer.worktree) ? str(answer.worktree.branch) : '',
+      durationMs: durationRaw !== null && durationRaw > 0 ? durationRaw : null,
+      git: commitsFromInspectGit(lastRun?.git),
+      messagesOmitted: omittedRaw !== null && omittedRaw > 0 ? Math.trunc(omittedRaw) : 0,
+      messagesTruncated: list(answer.messages).filter((item) => isObject(item) && item.truncated === true).length,
+      blockKind: block ? str(block.block_kind) : '',
+      hasNextPage: block ? num(block.next_offset) !== null : false,
+      identityError: false
     };
   },
   summary(call, data) {
@@ -339,6 +440,11 @@ export const inspect: CardLogic<InspectData> = {
     }
     // Без ответа хаба прошлое время было бы догадкой.
     if (!call.answer) return data.page ? `Ответ ${title}` : `Просмотр ${title}`;
+    if (data.identityError) {
+      return data.page
+        ? say(call.voice, `Ответ ${title} не прочитан: ответ не совпал с запросом`, `Ответ ${title}: ответ не совпал с запросом`)
+        : say(call.voice, `Не посмотрела ${title}: ответ не совпал с запросом`, `Просмотр ${title}: ответ не совпал с запросом`);
+    }
     if (data.page) return say(call.voice, `Прочитала ответ ${title}`, `Ответ ${title}`);
     const word = data.state ? ` · ${sessionWord(data.state).word}` : '';
     return say(call.voice, `Посмотрела ${title}${word}`, `Просмотр ${title}${word}`);
@@ -349,6 +455,10 @@ export interface ListedSession {
   id: string;
   title: string;
   state: string;
+  harness: string;
+  model: string;
+  activity: { state: string; evidence: JsonObject | null; since: string };
+  branch: string;
 }
 
 export interface ListData {
@@ -370,7 +480,25 @@ export const sessionsList: CardLogic<ListData> = {
     const sessions = list(call.answer.sessions)
       .filter(isObject)
       .filter((row) => bool(row.is_self) !== true)
-      .map((row) => ({ id: str(row.id), title: str(row.title), state: str(obj(row.activity).state) }));
+      .map((row) => {
+        const activity = isObject(row.activity) ? row.activity : {};
+        const state = str(activity.state);
+        const worktree = isObject(row.worktree) ? row.worktree : {};
+        return {
+          id: str(row.id),
+          title: str(row.title),
+          state,
+          harness: str(row.harness),
+          model: str(row.model),
+          activity: {
+            state,
+            evidence: isObject(activity.evidence) ? activity.evidence : null,
+            since: str(activity.since)
+          },
+          branch: str(worktree.branch)
+        };
+      })
+      .filter((row) => row.id !== '');
     const tally = new Map<string, number>();
     for (const row of sessions) tally.set(row.state, (tally.get(row.state) ?? 0) + 1);
     const counts = [...tally]
@@ -547,16 +675,111 @@ export const spawnCancel = control(
   (call) => line(say(call.voice, 'Отменяет запуск из очереди', 'Отмена запуска из очереди'))
 );
 
-export const routePreview = control((call) => {
-  const task = str(call.input.task_type);
-  const decision = obj(call.answer?.decision);
-  if (!task) {
-    const types = list(call.answer?.task_types).length;
-    return line(types ? `Маршруты: ${types} ${fmt.plural(types, ['тип задачи', 'типа задач', 'типов задач'])}` : 'Маршруты');
+export interface RouteCandidateData {
+  harness: string;
+  model: string;
+  verdict: string;
+  reason: string;
+}
+
+export interface RoutePreviewData {
+  task: string;
+  level: string;
+  chosen: { harness: string; model: string; effort: string; policyRevision: number | null } | null;
+  candidates: RouteCandidateData[];
+  guard: { stale: boolean; blocked: boolean; violations: string[]; detail: string } | null;
+  machineStale: boolean;
+  types: { key: string; title: string }[];
+  typesCount: number;
+  error: { code: string; text: string } | null;
+}
+
+export const routePreview: CardLogic<RoutePreviewData> = {
+  label: 'Маршрут',
+  parse(call) {
+    const answer = call.answer ?? {};
+    const decision = isObject(answer.decision) ? answer.decision : {};
+    const task = str(call.input.task_type);
+    const decisionTask = shortLine(str(decision.task_type), 80);
+    const taskMismatch = task !== '' && decisionTask !== '' && task !== decisionTask;
+    const harness = str(decision.harness);
+    const model = str(decision.model);
+    const effort = str(decision.effort);
+    const chosen =
+      !taskMismatch && (harness || model || effort)
+        ? {
+            harness: shortLine(harness, 80),
+            model: shortLine(model, 120),
+            effort: shortLine(effort, 40),
+            policyRevision: num(decision.policy_revision)
+          }
+        : null;
+    const candidates = (taskMismatch ? [] : list(decision.considered))
+      .filter(isObject)
+      .slice(0, 50)
+      .map((entry) => ({
+        harness: shortLine(str(entry.harness), 80),
+        model: shortLine(str(entry.model), 120),
+        verdict: shortLine(str(entry.verdict), 60),
+        reason: shortLine(str(entry.reason), 240)
+      }))
+      .filter((entry) => entry.harness !== '' || entry.model !== '');
+    const guardRaw = !taskMismatch && isObject(answer.guard) ? answer.guard : null;
+    const guard = guardRaw
+      ? {
+          stale: bool(guardRaw.stale) === true,
+          blocked: bool(guardRaw.blocked) === true,
+          violations: list(guardRaw.violations)
+            .filter((item): item is string => typeof item === 'string')
+            .slice(0, 20)
+            .map((item) => shortLine(item, 200)),
+          detail: shortLine(str(guardRaw.detail), 240)
+        }
+      : null;
+    const machine = !taskMismatch && isObject(answer.machine) ? answer.machine : null;
+    const rawTypes = list(answer.task_types);
+    const types = rawTypes
+      .filter(isObject)
+      .slice(0, 50)
+      .map((item) => ({ key: shortLine(str(item.key), 80), title: shortLine(str(item.title), 120) }))
+      .filter((item) => item.key !== '' || item.title !== '');
+    let error: { code: string; text: string } | null = taskMismatch
+      ? { code: 'task_type_mismatch', text: 'Маршрут не проверен: ответ относится к другому типу задачи' }
+      : null;
+    if (call.state === 'error') {
+      const first = call.output.slice(0, 1024).split('\n').find((part) => part.trim())?.trim() ?? '';
+      const code = /^([a-z_]+):/.exec(first)?.[1] ?? '';
+      const label =
+        code === 'no_executor_available'
+          ? 'Нет доступного исполнителя'
+          : code === 'task_type_unknown'
+            ? 'Неизвестный тип задачи'
+            : 'Маршрут не проверен';
+      error = { code, text: `${label}: ${shortLine(hubError(call.output) || 'ошибка', 300)}` };
+    }
+    return {
+      task,
+      level: shortLine(str(decision.level) || str(call.input.level), 40),
+      chosen,
+      candidates,
+      guard,
+      machineStale: machine ? bool(machine.stale) === true : false,
+      types,
+      typesCount: rawTypes.length,
+      error
+    };
+  },
+  summary(call, data) {
+    if (call.state === 'error') return `Маршрут: ${hubError(call.output) || 'ошибка'}`;
+    if (call.state === 'interrupted') return 'Маршрут: прервано';
+    if (!data.task) {
+      const types = data.typesCount;
+      return types ? `Маршруты: ${types} ${fmt.plural(types, ['тип задачи', 'типа задач', 'типов задач'])}` : 'Маршруты';
+    }
+    const executor = spawnExecutor(data.chosen?.harness ?? '', data.chosen?.model ?? '', data.chosen?.effort ?? '');
+    return `Маршрут «${data.task}»${executor ? `: ${executor}` : ''}`;
   }
-  const executor = spawnExecutor(str(decision.harness), str(decision.model), str(decision.effort));
-  return line(`Маршрут «${task}»${executor ? `: ${executor}` : ''}`);
-}, 'Маршрут');
+};
 
 /* ------------------------------------------------------------------ пресеты */
 

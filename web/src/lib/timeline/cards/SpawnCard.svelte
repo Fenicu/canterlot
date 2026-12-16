@@ -7,9 +7,11 @@
   import { firstLine } from './copy';
   import { placeLine, queueLine, spawnExecutor, spawnWord, type SpawnData } from './defs/sessions';
   import { planTaskName } from './defs/plan';
-  import { livePlan, liveTask } from './plan/livePlan';
+  import { livePlan } from './plan/livePlan';
   import PlanLink from './plan/PlanLink.svelte';
   import PlanStateWord from './plan/PlanStateWord.svelte';
+  import SessionProfile from './SessionProfile.svelte';
+  import { activityText, commitsFromPlanTask, commitsSummaryText, elapsedText, executorText, liveSession, planTaskAt, runtimeModelTitles, type SessionProfileModel } from './sessionProfile';
   import type { CardProps } from './types';
 
   let { call, data, line, link, grows, env }: CardProps<SpawnData> = $props();
@@ -31,7 +33,11 @@
   const route = $derived.by(() => {
     if (!routed) return '';
     const row = data.sessionId ? runtime?.list.items.get(data.sessionId) : undefined;
-    const decision = asDecision(row?.routing) ?? asDecision({ considered: [], ...routed });
+    const expectedTask = typeof routed.task_type === 'string' ? routed.task_type : data.route;
+    const stored = asDecision(row?.routing);
+    const matchingStored =
+      stored && (!expectedTask || !stored.task_type || stored.task_type === expectedTask) ? stored : null;
+    const decision = matchingStored ?? asDecision({ considered: [], ...routed });
     if (!decision) return '';
     const titles = catalogTitles(runtime?.machines.items.values() ?? []);
     return routeLine(decision, routingTitles.title(decision.task_type), titles);
@@ -46,21 +52,64 @@
   const more = $derived(data.brief.trim() !== lead || data.briefCut);
   // Задача плана живая: делегат закончил — «на проверке», приёмка — «готова».
   const plan = livePlan();
-  const planTask = $derived(data.planTask ? liveTask(plan, call.conversationId, { number: data.planTask.number }) : null);
-  const planName = $derived(data.planTask ? planTaskName({ number: data.planTask.number, title: planTask?.title ?? call.planBefore(data.planTask.number)?.title ?? '' }) : '');
+  const currentPlanTask = $derived(
+    data.planTask && call.conversationId ? planTaskAt(plan, call.conversationId, data.planTask.number) : null
+  );
+  const linkedPlanTask = $derived(
+    data.planTask && data.planTask.linked === true && data.sessionId && currentPlanTask && currentPlanTask.executor_id === data.sessionId
+      ? currentPlanTask
+      : null
+  );
+  const reassignedPlanTask = $derived(
+    data.planTask &&
+      data.planTask.linked === true &&
+      data.sessionId &&
+      currentPlanTask &&
+      currentPlanTask.executor_id !== null &&
+      currentPlanTask.executor_id !== data.sessionId
+      ? currentPlanTask
+      : null
+  );
+  const planName = $derived(data.planTask ? planTaskName({ number: data.planTask.number, title: linkedPlanTask?.title ?? call.planBefore(data.planTask.number)?.title ?? '' }) : '');
+  const titles = $derived(runtimeModelTitles());
+  const profile = $derived.by((): SessionProfileModel => {
+    const live = liveSession(data.sessionId);
+    const harness = data.harness || live?.harness?.id || '';
+    const model = data.model || live?.model || '';
+    const effort = data.effort || live?.effort || '';
+    const activity = live?.activity ? activityText(live.activity, { accepted: live.accepted === true }) : null;
+    const elapsed = elapsedText(live?.working_ms);
+    const commits = linkedPlanTask ? commitsFromPlanTask(linkedPlanTask) : null;
+    return {
+      executor: executorText(harness, model, effort, titles),
+      plan: null,
+      activity,
+      elapsed,
+      branch: '',
+      commits,
+      commitsSummary: commitsSummaryText(commits),
+      showPlan: false,
+      showBranch: false
+    };
+  });
 </script>
 
 <CardShell {call} {env} {line} {grows} status={word.word} tone={word.tone} dot={data.status === 'started' || data.status === 'running'} live={word.live}>
   {#snippet head()}<CardLine {line} {link} />{/snippet}
+  <SessionProfile {call} {env} {profile} identity={data.sessionId} />
   {#if route}<p class="meta" data-role="spawn-route-line">{route}</p>{/if}
   {#if meta}<p class="meta" data-role="spawn-meta">{meta}</p>{/if}
   {#if queued}<p class="meta" data-role="spawn-queued-line">{queued}</p>{/if}
-  {#if data.planTask && data.status !== 'error'}
+  {#if data.planTask && data.planTask.linked !== null && data.status !== 'error'}
     <p class="meta plan" data-role="spawn-plan-task">
       {#if data.planTask.linked === false}
         <span>задача {planName} не связана: её закрыли или перенесли</span>
+      {:else if linkedPlanTask}
+        <span class="plan-label">задача</span><PlanLink orchestratorId={call.conversationId} number={data.planTask.number}>{planName}</PlanLink>{#if data.status === 'started'}<PlanStateWord state={linkedPlanTask.state} />{/if}
+      {:else if reassignedPlanTask}
+        <span class="plan-label">задача</span><PlanLink orchestratorId={call.conversationId} number={data.planTask.number}>{planName}</PlanLink> <span>сейчас назначена другой сессии</span>
       {:else}
-        <span class="plan-label">задача</span><PlanLink orchestratorId={call.conversationId} number={data.planTask.number}>{planName}</PlanLink>{#if planTask && data.status === 'started'}<PlanStateWord state={planTask.state} />{/if}
+        <span class="plan-label">задача</span><PlanLink orchestratorId={call.conversationId} number={data.planTask.number}>{planName}</PlanLink>
       {/if}
     </p>
   {/if}
