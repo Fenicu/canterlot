@@ -123,6 +123,10 @@ describe('settingsGroups', () => {
     }
   });
 
+  it.each(['QR', 'Сканировать код', 'сеансы'])('finds the sign-in section by «%s»', (query) => {
+    expect(ids(query)).toEqual(['security']);
+  });
+
   it('ignores case, extra spaces and ё when matching', () => {
     expect(ids('  ОПЛАТА  ')).toContain('limits');
     expect(ids('тёмная   тема')).toContain('appearance');

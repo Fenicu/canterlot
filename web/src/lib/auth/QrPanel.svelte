@@ -71,7 +71,7 @@
 
 <section class="qr" aria-labelledby="qr-title" data-qr-state={shown}>
   <h2 id="qr-title">Вход по QR</h2>
-  <p class="note">Отсканируйте код на устройстве, где вы уже вошли: Настройки → Сеансы и вход → Сканировать код</p>
+  <p class="note">Отсканируйте код на устройстве, где вы уже вошли: Настройки → Вход и безопасность → Сканировать код</p>
   {#if url && shown !== 'denied'}
     <div class="frame" class:dim={shown === 'scanned'}><QrCode value={url} label="Код входа в canterlot" /></div>
   {/if}

@@ -1,7 +1,11 @@
 <script lang="ts">
   /** Встроен в раздел экрана настроек: без своей шапки и без `main`. */
-  let { embedded = false }: { embedded?: boolean } = $props();
-  import { onMount } from 'svelte';
+  let { embedded = false, active = true, onpending }: {
+    embedded?: boolean;
+    active?: boolean;
+    onpending?: (pending: boolean) => void;
+  } = $props();
+  import { onMount, untrack } from 'svelte';
   import { flip } from 'svelte/animate';
   import { browserRuntime } from '#lib/app/browser.js';
   import type { Runtime } from '#lib/app/runtime.js';
@@ -45,6 +49,7 @@
   let busy = $state(false);
   let conflict = $state(false);
   let confirmingReset = $state(false);
+  let status = $state<HTMLParagraphElement>();
   let addErrors = $state<Record<string, string>>({});
   let picks = $state<Record<string, { harness: string; model: string }>>({});
   let excludeInput = $state<Record<string, string>>({});
@@ -71,7 +76,10 @@
     saveError = '';
   }
 
-  async function load() {
+  // При возврате обновляем и белый список, но не подменяем исходную ревизию правок.
+  let loadId = 0;
+  async function load(discard = false) {
+    const id = ++loadId;
     loadError = '';
     try {
       const [policy, list, machineList] = await Promise.all([
@@ -81,39 +89,60 @@
         // Подписи и окна подписок — из реестра; запасной реестр тоже годится.
         limitDisplay.loaded ? Promise.resolve() : loadLimitDisplay()
       ]);
+      if (id !== loadId) return;
       catalog = mergeCatalog(machineList.data);
       machines = machineList.data;
       whitelist = list.data.entries;
-      accept(policy.data as View);
+      const next = policy.data as View;
+      if (busy || (view && next.revision < view.revision)) return;
+      if (dirty && !discard) {
+        if (view && next.revision !== view.revision) conflict = true;
+      } else accept(next);
     } catch {
+      if (id !== loadId) return;
       loadError = 'Не удалось загрузить политику маршрутизации. Повторите при восстановлении связи';
     }
   }
 
+  $effect(() => { onpending?.(dirty || busy); });
+  $effect(() => {
+    if (active) untrack(() => void load());
+    else confirmingReset = false;
+  });
+
   onMount(() => {
-    void load();
     browserRuntime().then((rt) => (runtime = rt)).catch(() => undefined);
   });
 
   // Политику сохранили в другом окне: чистый черновик перечитывается, правки ждут решения владельца.
   $effect(() => {
     const revision = runtime?.list.routingRevision ?? null;
-    if (revision === null || !view || revision === view.revision || busy) return;
+    if (!active || revision === null || !view || revision <= view.revision || busy) return;
     if (dirty) conflict = true;
     else void reloadQuietly();
   });
 
   async function reloadQuietly() {
     try {
-      accept((await getRoutingPolicy()).data as View);
+      const next = (await getRoutingPolicy()).data as View;
+      if (!view || next.revision <= view.revision || busy) return;
+      if (dirty) { conflict = true; return; }
+      accept(next);
       notice = 'Политика обновлена из другого окна';
     } catch {
       // останется прежняя ревизия; сохранение ответит конфликтом
     }
   }
 
+  function cancelEdits() {
+    if (conflict) void load(true);
+    else if (view) accept(view);
+    // Кнопка отмены исчезнет вместе с панелью.
+    status?.focus();
+  }
+
   async function send(policy: Policy | null) {
-    if (!view || busy) return;
+    if (!view || busy || conflict) return;
     busy = true;
     saveError = '';
     notice = '';
@@ -197,6 +226,27 @@
     unlimitedInput = '';
   }
 
+  // Браузер может оставить видимой только часть кнопки. Прокручиваем и подпись,
+  // в том числе когда панель появилась или перенеслась на дополнительную строку.
+  function keepFocusVisible(body: HTMLElement) {
+    function reveal() {
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || !body.contains(active) || !active.matches(':focus-visible')) return;
+      const group = active.closest<HTMLElement>('.row, .field, label');
+      const target = group && group.offsetHeight < body.clientHeight ? group : active;
+      target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(reveal);
+    observer?.observe(body);
+    body.addEventListener('focusin', reveal);
+    return {
+      destroy() {
+        observer?.disconnect();
+        body.removeEventListener('focusin', reveal);
+      }
+    };
+  }
+
   function numberOrNull(value: string): number | null {
     if (value.trim() === '') return null;
     const parsed = Number(value.replace(',', '.'));
@@ -207,18 +257,47 @@
 
 <svelte:element this={embedded ? 'div' : 'main'} id={embedded ? undefined : 'main'} tabindex={embedded ? undefined : -1} data-secondary-ready={!embedded && view ? '' : undefined} data-embedded={embedded ? '' : undefined} data-routing-editor>
   {#if !embedded}<SecondaryHeader title="Маршрутизация" subtitle="Делегирование" back={{ path: '/settings', label: 'К настройкам' }} />{/if}
-  <div class="secondary-body"><div class="secondary-content">
-    {#if loadError}<p class="error" role="alert">{loadError}</p><button type="button" onclick={load}>Повторить</button>{/if}
+  {#snippet policyActions()}
+    <div class="actions" data-role="policy-actions">
+      {#if saveError}<p class="error" role="alert">{saveError}</p>{/if}
+      {#if notice && !dirty}<p class="note" role="status">{notice}</p>{/if}
+      <span class="action">
+        {#if busy}
+          <Button variant="primary" disabled reason="Сохраняю…">Сохранить</Button>
+        {:else if conflict}
+          <Button variant="primary" disabled reason="Загрузите политику заново">Сохранить</Button>
+        {:else if !dirty}
+          <Button variant="primary" disabled reason="Нет изменений">Сохранить</Button>
+        {:else if issues.length > 0}
+          <Button variant="primary" disabled reason="Исправьте ошибки выше: {issues.length}">Сохранить</Button>
+        {:else}
+          <Button variant="primary" onclick={() => void send(toPolicy(draft!))}>Сохранить</Button>
+        {/if}
+      </span>
+      {#if dirty && !busy}<span class="action"><Button onclick={cancelEdits}>Отменить правки</Button></span>{/if}
+      <span class="action">
+        {#if conflict && !builtinActive}
+          <Button disabled reason="Загрузите политику заново">Сбросить к встроенной</Button>
+        {:else if builtinActive}
+          <Button disabled reason="Уже действует встроенная политика">Сбросить к встроенной</Button>
+        {:else}
+          <Button onclick={() => (confirmingReset = true)}>Сбросить к встроенной</Button>
+        {/if}
+      </span>
+    </div>
+  {/snippet}
+  <div class="secondary-body" use:keepFocusVisible><div class="secondary-content">
+    {#if loadError}<p class="error" role="alert">{loadError}</p><button type="button" onclick={() => void load()}>Повторить</button>{/if}
     {#if !draft && !loadError}<p>Загружаю политику…</p>{/if}
     {#if draft && view}
       <p class="lead">Какой исполнитель берёт задачу каждого типа. Хаб идёт по кандидатам сверху вниз и берёт первого, кому хватает лимитов и свободных мест.</p>
-      <p class="status" data-role="policy-status">
+      <p class="status" data-role="policy-status" tabindex="-1" bind:this={status}>
         {#if builtinActive}<Pill color="accent">Действует встроенная политика</Pill> Правки сохранятся как своя политика{:else}Своя политика · ревизия {view.revision}{/if}
       </p>
       {#if conflict}
         <div class="conflict" role="alert" data-role="policy-conflict">
           <p>Политику изменили в другом окне</p>
-          <Button variant="primary" onclick={load}>Загрузить заново</Button>
+          <Button variant="primary" onclick={() => void load(true)}>Загрузить заново</Button>
           <p class="note">Ваши несохранённые правки пропадут</p>
         </div>
       {/if}
@@ -392,33 +471,12 @@
         <p class="note" data-role="guard-note">Пороги стража (свободный диск, нагрузка, память) задаются в hub.toml и здесь не меняются; хаб их не отдаёт. Вердикт стража по текущим метрикам показывает проверка ниже</p>
       </section>
 
-      <div class="actions" class:sticky={dirty} data-role="policy-actions">
-        {#if saveError}<p class="error" role="alert">{saveError}</p>{/if}
-        {#if notice && !dirty}<p class="note" role="status">{notice}</p>{/if}
-        <span class="action">
-          {#if busy}
-            <Button variant="primary" disabled reason="Сохраняю…">Сохранить</Button>
-          {:else if !dirty}
-            <Button variant="primary" disabled reason="Нет изменений">Сохранить</Button>
-          {:else if issues.length > 0}
-            <Button variant="primary" disabled reason="Исправьте ошибки выше: {issues.length}">Сохранить</Button>
-          {:else}
-            <Button variant="primary" onclick={() => void send(toPolicy(draft!))}>Сохранить</Button>
-          {/if}
-        </span>
-        {#if dirty && !busy}<span class="action"><Button onclick={() => saved && (draft = fromPolicy(saved))}>Отменить правки</Button></span>{/if}
-        <span class="action">
-          {#if builtinActive}
-            <Button disabled reason="Уже действует встроенная политика">Сбросить к встроенной</Button>
-          {:else}
-            <Button onclick={() => (confirmingReset = true)}>Сбросить к встроенной</Button>
-          {/if}
-        </span>
-      </div>
+      {#if !dirty}{@render policyActions()}{/if}
 
       <RoutingPreview types={Object.entries(saved?.task_types ?? {}).map(([key, task]) => ({ key, title: task.title }))} {titles} stale={dirty} />
     {/if}
   </div></div>
+  {#if dirty}<div class="dock secondary-content">{@render policyActions()}</div>{/if}
 </svelte:element>
 
 {#if confirmingReset}
@@ -433,6 +491,9 @@
 {/if}
 
 <style>
+  [data-embedded] { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+  .secondary-body { scroll-padding-block: var(--s4); }
+  [data-embedded] .secondary-body { margin-inline: calc(-1 * var(--s3)); padding: var(--s3); }
   section { margin-bottom: var(--s10); }
   .lead { color: var(--secondary); }
   .status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s4); color: var(--secondary); font-size: var(--fs-meta); }
@@ -485,11 +546,12 @@
   .action { display: inline-flex; align-items: center; gap: var(--s4); min-width: 0; }
   /* Кнопка не сжимается вслед за причиной: иначе её подпись ломается на две строки. */
   .action :global(button) { flex: none; }
-  /* С правками кнопка сохранения всегда под рукой: панель липнет к низу и закрывает отступ прокрутки. */
-  .actions.sticky { position: sticky; bottom: calc(-1 * var(--s8)); z-index: 1; padding-bottom: calc(var(--s6) + var(--s8)); }
-  /* Встроенный в настройки редактор живёт без полей страницы: панель кнопок не выходит за край, её фон — фон панели настроек. */
+  /* Панель с правками занимает свою высоту вне прокрутки. Даже в низком
+     окне с крупным шрифтом остаётся место для формы. */
+  .dock { flex: none; max-height: 50%; overflow: auto; scroll-padding-block: var(--s4); padding-inline: var(--s8); }
+  .dock .actions { margin-block: var(--s0); }
+  [data-embedded] .dock { padding-inline: var(--s3); }
   [data-embedded] .actions { margin-inline: var(--s0); padding-inline: var(--s0); background: var(--settings-bg, var(--bg)); }
-  [data-embedded] .actions.sticky { bottom: calc(-1 * var(--s12)); padding-bottom: calc(var(--s6) + var(--s12)); }
   .actions .error, .actions .note { flex-basis: 100%; margin: var(--s0); }
   .actions :global(.reason) { margin-block: var(--s0); }
   @media (min-width: 700px) { .row { display: flex; } .moves { margin-left: auto; } .add { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; } .grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .levels, .exclude, .nudge { grid-column: 1 / -1; } }

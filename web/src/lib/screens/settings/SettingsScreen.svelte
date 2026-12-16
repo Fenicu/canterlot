@@ -64,6 +64,8 @@
   let query = $state('');
   const groups = $derived(settingsGroups(query));
 
+  // Черновик живёт только на экране настроек, до отмены, сохранения или смены владельца.
+  let routingPending = $state(false);
   let ready = $state(false);
   let runtime = $state<Runtime | null>(null); let config = $state<components['schemas']['ConfigView'] | null>(null);
   let login = $state(''); let error = $state(''); let busy = $state(false); let purged = $state(false); let logoutFailed = $state(false);
@@ -245,7 +247,14 @@
         {#if !desktop}<p class="foot">{[`Canterlot ${APP_VERSION}`, hubVersion ? `хаб ${hubVersion}` : '', login].filter(Boolean).join(' · ')}</p>{/if}
       </div>
     {/if}
-    {#if category}
+    {#if config && !purged && (category === 'routing' || routingPending)}
+      {#key runtime?.ownerId}
+        <div class="pane secondary-content" hidden={category !== 'routing'} data-settings-pane={category === 'routing' ? category : undefined}>
+          <RoutingScreen embedded active={category === 'routing'} onpending={(pending) => (routingPending = pending)} />
+        </div>
+      {/key}
+    {/if}
+    {#if category && (category !== 'routing' || !config || purged)}
       <div class="pane secondary-content" data-settings-pane={category}>
         {#if error}<p class="error" role="alert">{error}</p>{#if !runtime}<button type="button" onclick={load}>Повторить</button>{/if}{/if}
         {#if purged}<p role="status">Данные на устройстве удалены</p>{#if logoutFailed}<p class="error" role="alert">Данные удалены, но сеанс на сервере не завершён: завершите его с другого устройства</p>{/if}
@@ -282,8 +291,6 @@
           <SpawnWhitelist routing={href('routing')} />
         {:else if category === 'cloud'}
           <CloudSettings />
-        {:else if category === 'routing'}
-          <div class="embed"><RoutingScreen embedded /></div>
         {:else if category === 'schedules'}
           <SchedulesScreen />
         {:else if category === 'memory'}
@@ -382,6 +389,11 @@
   .empty-note { color: var(--muted); font-size: var(--fs-sm); }
   .empty-clear { min-height: var(--target); padding: var(--s4) var(--s8); border-radius: var(--radius-pill); white-space: nowrap; }
   .foot { margin: var(--s6) var(--s6) var(--s2); color: var(--muted); font-size: var(--fs-sm); }
+  /* У редактора своя прокрутка над кнопками сохранения. */
+  [data-settings="routing"] .frame { padding-bottom: var(--s0); }
+  .desktop[data-settings="routing"] .frame { grid-template-rows: auto minmax(0, 1fr); }
+  .desktop[data-settings="routing"] .index { max-height: 100%; }
+  .pane[data-settings-pane="routing"] { display: flex; flex-direction: column; height: 100%; min-height: 0; }
   .pane { margin-block: var(--s0); }
   .desktop .pane { max-width: none; margin: var(--s0); }
   .group-title { margin: var(--s10) var(--s6) var(--s4); color: var(--secondary); font-size: var(--fs-sm); font-weight: var(--weight-semibold); }
