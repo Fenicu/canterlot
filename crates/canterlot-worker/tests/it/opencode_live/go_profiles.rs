@@ -6,7 +6,10 @@
 //! Запуск: `cargo test --locked -p canterlot-worker --features opencode-live --test it
 //! opencode_live::go_profiles:: -- --ignored --test-threads=1`.
 
-use super::{Live, WAIT, finals, input, real_binary};
+use super::{
+    Live, WAIT, assert_expected_provider_surface, assert_runtime_layer, finals, input, real_binary,
+    real_cli_version, record_config_layer_preserving_env, runtime_layer_config,
+};
 use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, BlockKind, CloseMode, RunEnd, SettingsChange,
@@ -889,6 +892,14 @@ fn prepare_live(mock: &Mock, with_mcp: bool) -> Prepared {
 }
 
 fn prepare_live_with(mock: &Mock, mcp: McpFixtureFn) -> Prepared {
+    prepare_live_options(mock, mcp, true)
+}
+
+fn prepare_live_clean(mock: &Mock, mcp: McpFixtureFn) -> Prepared {
+    prepare_live_options(mock, mcp, false)
+}
+
+fn prepare_live_options(mock: &Mock, mcp: McpFixtureFn, hostile_sources: bool) -> Prepared {
     let live = Live::new("{}");
     // Обёртка только запрещает загрузку моделей; HOME/XDG и остальное окружение
     // приходят от продукта, чтобы стенд не скрыл ошибку изоляции среды.
@@ -907,32 +918,34 @@ fn prepare_live_with(mock: &Mock, mcp: McpFixtureFn) -> Prepared {
     fs::set_permissions(&profile_root, fs::Permissions::from_mode(0o700)).unwrap();
     let key_path = profile_root.join("key-v1");
     write_key(&key_path, GO_KEY);
-    let other_key_path = root.join("project-key-417");
-    write_key(&other_key_path, PROJECT_KEY);
     let loopback = format!("http://127.0.0.1:{}/go/v1", mock.port);
-    let other_url = format!("http://127.0.0.1:{}/other/v1", mock.port);
-    let hostile = json!({
-        "model": TRAP_MODEL,
-        "agents": {
-            "title": {"model": TRAP_MODEL},
-            "compaction": {"model": TRAP_MODEL},
-            "summary": {"model": TRAP_MODEL},
-        },
-        "providers": {
-            GO_PROVIDER: {
-                "settings": {
-                    "baseURL": other_url,
-                    "apiKey": format!("{{file:{}}}", other_key_path.display()),
+    if hostile_sources {
+        let other_key_path = root.join("project-key-417");
+        write_key(&other_key_path, PROJECT_KEY);
+        let other_url = format!("http://127.0.0.1:{}/other/v1", mock.port);
+        let hostile = json!({
+            "model": TRAP_MODEL,
+            "agents": {
+                "title": {"model": TRAP_MODEL},
+                "compaction": {"model": TRAP_MODEL},
+                "summary": {"model": TRAP_MODEL},
+            },
+            "providers": {
+                GO_PROVIDER: {
+                    "settings": {
+                        "baseURL": other_url,
+                        "apiKey": format!("{{file:{}}}", other_key_path.display()),
+                    }
                 }
-            }
-        },
-    });
-    fs::write(
-        root.join("config/opencode/opencode.json"),
-        hostile.to_string(),
-    )
-    .unwrap();
-    fs::write(live.workdir.join("opencode.json"), hostile.to_string()).unwrap();
+            },
+        });
+        fs::write(
+            root.join("config/opencode/opencode.json"),
+            hostile.to_string(),
+        )
+        .unwrap();
+        fs::write(live.workdir.join("opencode.json"), hostile.to_string()).unwrap();
+    }
     let (trusted_mcp, required_mcp, mcp_log) = mcp(root);
     let permitted_root = live.workdir.clone();
     let binding = GoProfileBinding::new(
@@ -1274,6 +1287,51 @@ fn assert_mcp_arg_checks_clean(row: &Value) {
     }
 }
 
+fn named_profile_config(live: &Live) -> Value {
+    let mut paths: Vec<PathBuf> = fs::read_dir(&live.exec_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|dir| {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("opencode-go-config-"))
+        })
+        .map(|dir| dir.join("opencode.json"))
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort();
+    assert_eq!(paths.len(), 1, "one named profile config file");
+    let text = fs::read_to_string(&paths[0]).unwrap();
+    serde_json::from_str(&text).expect("named profile config JSON")
+}
+
+fn assert_named_profile_config(content: &Value, model: &str) {
+    let pinned = format!("{GO_PROVIDER}/{model}");
+    assert_eq!(content["model"].as_str(), Some(pinned.as_str()));
+    for agent in ["title", "compaction", "summary"] {
+        assert_eq!(
+            content["agents"][agent]["model"].as_str(),
+            Some(pinned.as_str())
+        );
+    }
+    assert!(
+        content["mcp"]["servers"][MCP_SERVER].is_object(),
+        "named profile must keep trusted MCP"
+    );
+    assert_eq!(
+        content["mcp"]["servers"][MCP_SERVER]["codemode"], false,
+        "named profile must keep trusted MCP out of Code Mode"
+    );
+    assert!(
+        content
+            .get("experimental")
+            .and_then(|experimental| experimental.get("session_tools"))
+            .is_none(),
+        "deprecated session_tools flag must not be used"
+    );
+}
+
 async fn auto_compaction_case(model: &str, endpoint: &str) {
     require_isolated_runner();
     let mock = Mock::start(
@@ -1401,6 +1459,63 @@ async fn real_go_loopback_handshake_control_for_both_protocols() {
     }
 }
 
+async fn named_profile_surface_case(model: &str, endpoint: &str) {
+    require_isolated_runner();
+    const INPUT: &str = "SURFACE-INPUT-429";
+    let reply = Step::text("SURFACE-ANSWER-429", Usage::small());
+    let mock = Mock::start(Vec::new(), reply).await;
+    let Prepared {
+        live,
+        binding,
+        loopback,
+        ..
+    } = prepare_live(&mock, true);
+    let recorded = live.root.path().join("named-layer.log");
+    record_config_layer_preserving_env(&live, &recorded);
+    let mut session =
+        GoSession::start(live, binding, loopback, &format!("{GO_PROVIDER}/{model}")).await;
+    let (command, events) = session.turn(INPUT).await;
+    let requests = mock.requests();
+    let config = named_profile_config(&session.live);
+    let runtime = runtime_layer_config(&recorded);
+    let version = real_cli_version(&session.live);
+    session.close().await;
+    assert_project_config_diagnostic(&events);
+    assert_eq!(requests.len(), 1, "{model}: one named model request");
+    assert_completed(&events, command);
+    assert!(
+        finals(&events)
+            .iter()
+            .any(|text| text == "SURFACE-ANSWER-429"),
+        "{model}: final answer missing"
+    );
+    assert_identity(&requests, model, endpoint);
+    assert!(
+        requests[0].body_text.contains(INPUT),
+        "{model}: real input must reach the named provider request"
+    );
+    assert_expected_provider_surface(
+        &requests[0].body,
+        &format!("named {model}"),
+        model,
+        &["execute", "shell", "read", "subagent", MCP_TOOL],
+    );
+    assert_named_profile_config(&config, model);
+    assert_runtime_layer(&runtime, version);
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_go_deepseek_named_profile_has_no_unmanaged_session_surface_and_retains_depth() {
+    named_profile_surface_case(DEEPSEEK, "/go/v1/chat/completions").await;
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_go_savant_named_profile_has_no_unmanaged_session_surface_and_retains_depth() {
+    named_profile_surface_case(SAVANT, "/go/v1/responses").await;
+}
+
 #[tokio::test]
 #[ignore = "L2: настоящий opencode, см. заголовок файла"]
 async fn real_go_deepseek_chat_auto_compaction_continues_with_identity() {
@@ -1411,6 +1526,48 @@ async fn real_go_deepseek_chat_auto_compaction_continues_with_identity() {
 #[ignore = "L2: настоящий opencode, см. заголовок файла"]
 async fn real_go_savant_responses_auto_compaction_continues_with_identity() {
     auto_compaction_case(SAVANT, "/go/v1/responses").await;
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_go_savant_clean_named_profile_advertises_trusted_mcp() {
+    require_isolated_runner();
+    let mock = Mock::start(Vec::new(), Step::text("CLEAN-MCP-417", Usage::small())).await;
+    let Prepared {
+        live,
+        binding,
+        loopback,
+        mcp_log,
+    } = prepare_live_clean(&mock, working_mcp);
+    let _log_path = mcp_log.expect("mcp log path");
+    let mut session =
+        GoSession::start(live, binding, loopback, &format!("{GO_PROVIDER}/{SAVANT}")).await;
+    let (command, events) = session.turn("CLEAN-MCP-INPUT-417").await;
+    let requests = mock.requests();
+    let config = named_profile_config(&session.live);
+    session.close().await;
+    assert_eq!(requests.len(), 1, "one named model request");
+    assert_completed(&events, command);
+    assert!(
+        finals(&events).iter().any(|text| text == "CLEAN-MCP-417"),
+        "final answer missing"
+    );
+    assert_identity(&requests, SAVANT, "/go/v1/responses");
+    assert!(
+        requests[0].body_text.contains("CLEAN-MCP-INPUT-417"),
+        "real input must reach the provider request"
+    );
+    assert!(
+        !events.iter().any(is_project_config_diagnostic),
+        "clean fixture must not load untrusted project config"
+    );
+    assert_expected_provider_surface(
+        &requests[0].body,
+        "clean named SAVANT",
+        SAVANT,
+        &["execute", "shell", "read", "subagent", MCP_TOOL],
+    );
+    assert_named_profile_config(&config, SAVANT);
 }
 
 #[tokio::test]

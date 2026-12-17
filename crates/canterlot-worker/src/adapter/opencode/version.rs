@@ -16,7 +16,14 @@ const OUTPUT_CAP: u64 = 64 * 1024;
 
 // Ветка 1.x другая программа с другим протоколом, поддержки нет.
 pub const MIN_SUPPORTED_VERSION: Triple = (2, 1, 4);
-pub const VERIFIED_VERSIONS: &[Triple] = &[(2, 1, 4), (2, 2, 5), (2, 2, 6), (2, 4, 1), (2, 4, 6)];
+pub const VERIFIED_VERSIONS: &[Triple] = &[
+    (2, 1, 4),
+    (2, 2, 5),
+    (2, 2, 6),
+    (2, 4, 1),
+    (2, 4, 6),
+    (2, 6, 0),
+];
 
 const POLICY: VersionPolicy = VersionPolicy {
     prefix: "opencode v",
@@ -28,10 +35,42 @@ pub fn parse_version(output: &str) -> Result<Triple, VersionError> {
     POLICY.parse(output)
 }
 
-/// Плагины, от которых исходят побочные ходы на общей базе, появились в 2.4.1.
-/// На более старых версиях слой `plugins` не добавляется: там проверено другое поведение.
-pub fn suppresses_side_effect_plugins(version: &CliVersion) -> bool {
-    parse_version(version.label()).is_ok_and(|number| number >= (2, 4, 1))
+/// Политика слоя конфигурации по версии CLI: одна точка решения для запусков,
+/// перезапусков, проб каталога, команд и входа.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerPolicy {
+    /// До 2.4.1: слой `plugins` и новые ключи не добавляются.
+    Pre241,
+    /// 2.4.1–2.5.x: выключаются только побочные плагины `fork-notice` и `goal`.
+    SideEffects,
+    /// С 2.6.0: дополнительно выключается встроенный cross-session и сохраняется глубина 1.
+    CrossSession,
+}
+
+impl LayerPolicy {
+    pub fn for_version(version: &CliVersion) -> Self {
+        Self::for_label(version.label())
+    }
+
+    pub fn for_label(label: &str) -> Self {
+        match parse_version(label) {
+            Ok(number) if number >= (2, 6, 0) => Self::CrossSession,
+            Ok(number) if number >= (2, 4, 1) => Self::SideEffects,
+            _ => Self::Pre241,
+        }
+    }
+
+    pub fn suppresses_side_effect_plugins(self) -> bool {
+        matches!(self, Self::SideEffects | Self::CrossSession)
+    }
+
+    pub fn suppresses_cross_session(self) -> bool {
+        matches!(self, Self::CrossSession)
+    }
+
+    pub fn lazy_models(self) -> bool {
+        self.suppresses_side_effect_plugins()
+    }
 }
 
 pub async fn check(
@@ -116,4 +155,81 @@ pub async fn check_within(
         return Err(VersionError::Failed);
     }
     POLICY.classify(&String::from_utf8_lossy(&output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_policy_follows_version_boundaries_for_verified_and_untested() {
+        for (version, policy) in [
+            (CliVersion::Verified("2.1.4".into()), LayerPolicy::Pre241),
+            (CliVersion::Verified("2.2.6".into()), LayerPolicy::Pre241),
+            (
+                CliVersion::Verified("2.4.1".into()),
+                LayerPolicy::SideEffects,
+            ),
+            (
+                CliVersion::Verified("2.4.6".into()),
+                LayerPolicy::SideEffects,
+            ),
+            (
+                CliVersion::UntestedNewer("2.5.0".into()),
+                LayerPolicy::SideEffects,
+            ),
+            (
+                CliVersion::Verified("2.6.0".into()),
+                LayerPolicy::CrossSession,
+            ),
+            (
+                CliVersion::UntestedNewer("2.7.0".into()),
+                LayerPolicy::CrossSession,
+            ),
+        ] {
+            assert_eq!(LayerPolicy::for_version(&version), policy, "{version:?}");
+            assert_eq!(
+                LayerPolicy::for_label(version.label()),
+                policy,
+                "{version:?}"
+            );
+        }
+        assert_eq!(
+            LayerPolicy::for_label("opencode v2.6.0"),
+            LayerPolicy::CrossSession
+        );
+        assert_eq!(LayerPolicy::for_label("bad"), LayerPolicy::Pre241);
+    }
+
+    #[test]
+    fn opencode_2_6_is_a_verified_release() {
+        assert_eq!(
+            POLICY.classify("opencode v2.6.0"),
+            Ok(CliVersion::Verified("2.6.0".into()))
+        );
+        assert_eq!(
+            POLICY.classify("opencode v2.7.0"),
+            Ok(CliVersion::UntestedNewer("2.7.0".into()))
+        );
+        for label in ["2.4.1", "2.4.6"] {
+            assert_eq!(
+                POLICY.classify(&format!("opencode v{label}")),
+                Ok(CliVersion::Verified(label.into())),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn layer_policy_capabilities_match_their_versions() {
+        assert!(!LayerPolicy::Pre241.suppresses_side_effect_plugins());
+        assert!(!LayerPolicy::Pre241.suppresses_cross_session());
+        assert!(!LayerPolicy::Pre241.lazy_models());
+        assert!(LayerPolicy::SideEffects.suppresses_side_effect_plugins());
+        assert!(!LayerPolicy::SideEffects.suppresses_cross_session());
+        assert!(LayerPolicy::SideEffects.lazy_models());
+        assert!(LayerPolicy::CrossSession.suppresses_side_effect_plugins());
+        assert!(LayerPolicy::CrossSession.suppresses_cross_session());
+        assert!(LayerPolicy::CrossSession.lazy_models());
+    }
 }

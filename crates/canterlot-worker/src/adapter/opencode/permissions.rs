@@ -187,6 +187,20 @@ mod tests {
             assert!(allowed(mode, "canterlot_history_search"), "{mode:?}");
         }
     }
+
+    #[test]
+    fn skill_permission_follows_the_mode() {
+        assert_eq!(effect(PermissionMode::Ask, "skill").as_deref(), Some("ask"));
+        assert_eq!(
+            effect(PermissionMode::ReadOnly, "skill").as_deref(),
+            Some("deny")
+        );
+        assert_eq!(
+            effect(PermissionMode::Bypass, "skill").as_deref(),
+            Some("allow")
+        );
+        assert_eq!(PermissionMode::Owner.ruleset(), None);
+    }
 }
 
 #[cfg(test)]
@@ -208,6 +222,10 @@ mod side_tests {
     fn side_read_only_denies_subagents_and_keeps_reading_and_todowrite() {
         assert_eq!(
             effect_side(PermissionMode::ReadOnly, "subagent").as_deref(),
+            Some("deny")
+        );
+        assert_eq!(
+            effect_side(PermissionMode::ReadOnly, "skill").as_deref(),
             Some("deny")
         );
         assert_eq!(

@@ -1361,6 +1361,113 @@ mod tests {
     }
 
     #[test]
+    fn named_env_drops_inherited_flags_credentials_and_mcp_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = DataLayout::for_profile(tmp.path().join("profile"));
+        let home = tmp.path().join("home");
+        let xdg = tmp.path().join("xdg");
+        let parent: Vec<(OsString, OsString)> = [
+            ("PATH", "/usr/bin:/bin"),
+            ("LANG", "C.UTF-8"),
+            ("HOME", "/srv/owner-home"),
+            ("XDG_CONFIG_HOME", "/srv/owner-config"),
+            ("OPENCODE_FLAGS", "all,console_watches,mcp_apps"),
+            ("OPENCODE_API_KEY", "SYNTHETIC-OWNER-KEY"),
+            ("OPENCODE_PASSWORD", "SYNTHETIC-OWNER-PASSWORD"),
+            (
+                "OPENCODE_CONFIG_CONTENT",
+                r#"{"mcp":{"servers":{"owner":{"type":"local","command":["/bin/true"]}}}}"#,
+            ),
+            ("OPENCODE_CONFIG_DIR", "/srv/owner-opencode"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+        let env = clean_env(&parent, &layout, &home, &xdg);
+        assert_eq!(env_text(&env, "PATH").as_deref(), Some("/usr/bin:/bin"));
+        assert_eq!(env_text(&env, "HOME"), Some(home.display().to_string()));
+        assert_eq!(
+            env_text(&env, "XDG_CONFIG_HOME"),
+            Some(xdg.display().to_string())
+        );
+        assert_eq!(
+            env_text(&env, "XDG_DATA_HOME"),
+            Some(layout.data_home().display().to_string())
+        );
+        assert_eq!(
+            env_text(&env, "OPENCODE_DISABLE_PROJECT_CONFIG").as_deref(),
+            Some("1")
+        );
+        for forbidden in [
+            "OPENCODE_FLAGS",
+            "OPENCODE_API_KEY",
+            "OPENCODE_PASSWORD",
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_CONFIG_DIR",
+        ] {
+            assert!(
+                env_text(&env, forbidden).is_none(),
+                "named process must not inherit {forbidden}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn named_profile_isolates_owner_and_console_sources_but_keeps_trusted_mcp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = profile_root(tmp.path());
+        let key = key_file(&profile, "SYNTHETIC-KEY");
+        let model = "opencode-go/deepseek-v4.1-flash";
+        let binding = GoProfileBinding::new(
+            profile.clone(),
+            key,
+            1,
+            vec![model.into()],
+            vec![mcp("trusted")],
+            vec!["trusted".into()],
+        )
+        .unwrap();
+        let owner = tmp.path().join("owner");
+        fs::create_dir_all(&owner).unwrap();
+        fs::write(
+            owner.join("opencode.json"),
+            json!({"mcp": {"servers": {"owner": {"type": "local", "command": ["/bin/true"]}}}})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(owner.join("AGENTS.md"), "OWNER INSTRUCTIONS").unwrap();
+        let (config, kept) = binding.build_config(model, false, &[], None).unwrap();
+        assert_eq!(kept, vec!["trusted".to_owned()]);
+        let servers = config["mcp"]["servers"]
+            .as_object()
+            .expect("trusted servers");
+        assert_eq!(servers.keys().collect::<Vec<_>>(), vec!["trusted"]);
+        assert!(config.get("experimental").is_none());
+        let exec = tmp.path().join("exec");
+        fs::create_dir_all(&exec).unwrap();
+        let prepared =
+            prepare_profile_env_sync(&OpenCodeConfig::default(), &binding, &exec).unwrap();
+        assert!(!prepared.config_dir.join("opencode.json").exists());
+        let owner_spec = InstructionSpec {
+            mode: InstructionMode::Owner,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        };
+        crate::adapter::opencode::instructions::prepare_go_profile_agents(
+            &prepared.config_dir,
+            Some(&owner),
+            &owner_spec,
+        )
+        .await
+        .unwrap();
+        assert!(prepared.config_dir.join("AGENTS.md").is_symlink());
+        assert!(!prepared.config_dir.join("opencode.json").exists());
+        assert!(!prepared.config_dir.join("opencode.jsonc").exists());
+    }
+
+    #[test]
     fn profile_version_probe_env_disables_project_config() {
         let tmp = tempfile::tempdir().unwrap();
         let (binding, _) = binding(tmp.path(), &["opencode-go/deepseek-v4.1-flash"]);

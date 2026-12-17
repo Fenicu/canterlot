@@ -21,7 +21,9 @@ use crate::{
     adapter::opencode::{
         auth, auth_cli,
         http::Http,
+        mcp,
         process::{DataLayout, LayoutError, ServerProcess},
+        version::{self, LayerPolicy},
     },
     config::OpenCodeConfig,
 };
@@ -638,15 +640,22 @@ async fn attempt(
             return LoginState::terminal("failed", "server_error");
         }
     };
+    let cli_version = match crate::adapter::cli_version::remembered(&cfg.executable) {
+        Some(version) => version,
+        None => match version::check(&cfg.executable, &env).await {
+            Ok(version) => version,
+            Err(_) => return LoginState::terminal("failed", "server_error"),
+        },
+    };
+    let policy = LayerPolicy::for_version(&cli_version);
     let password = format!("opencode-login-{}", uuid::Uuid::now_v7());
     let mut env = env;
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
-    // Вход открыт только на проверенных 2.4.1 и 2.4.6: сервер на общей базе не должен
-    // ставить на паузу активную цель владельца из живого процесса.
-    env.push((
-        "OPENCODE_CONFIG_CONTENT".into(),
-        crate::adapter::opencode::mcp::probe_config_content().into(),
-    ));
+    // Вход открыт только на проверенных версиях: слой пробы по политике версии не даёт
+    // серверу на общей базе ставить на паузу цель владельца из живого процесса.
+    if let Some(content) = mcp::probe_config_content(policy) {
+        env.push(("OPENCODE_CONFIG_CONTENT".into(), content.into()));
+    }
     let mut proc = match ServerProcess::spawn_probe(&cfg.executable, &layout.tmp(), &env).await {
         Ok(proc) => proc,
         Err(_) => return LoginState::terminal("failed", "server_error"),

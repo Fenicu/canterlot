@@ -1,5 +1,6 @@
 //! MCP canterlot для OpenCode: слой конфигурации и ожидание готовности.
 
+use super::version::LayerPolicy;
 use crate::adapter::canterlot_mcp;
 use crate::machine::mcp_config;
 use canterlot_proto::worker::v1::McpServerStatus;
@@ -21,28 +22,39 @@ pub const MAX_STATUS_NAME_CHARS: usize = 128;
 /// директивой `plugins` в слое конфигурации; проверено на 2.4.1 и 2.4.6.
 pub const SIDE_EFFECT_PLUGINS: [&str; 2] = ["opencode.fork-notice", "opencode.goal"];
 
-fn plugin_removals() -> Vec<String> {
-    SIDE_EFFECT_PLUGINS
-        .iter()
-        .map(|id| format!("-{id}"))
-        .collect()
+/// Встроенный плагин 2.6.0: создаёт независимые сессии и шлёт в них ввод в обход
+/// диспетчера canterlot. Выключается только явным удалением в штатном слое.
+pub const CROSS_SESSION_PLUGIN: &str = "opencode.tool.cross-session";
+
+fn plugin_removals(policy: LayerPolicy) -> Vec<String> {
+    let mut ids: Vec<&str> = SIDE_EFFECT_PLUGINS.to_vec();
+    if policy.suppresses_cross_session() {
+        ids.push(CROSS_SESSION_PLUGIN);
+    }
+    ids.into_iter().map(|id| format!("-{id}")).collect()
 }
 
-/// Слой конфигурации без MCP: он нужен пробам, которые запускают сервер на той же
-/// базе, но не обслуживают исполнение.
-pub fn probe_config_content() -> String {
-    json!({"plugins": plugin_removals()}).to_string()
+/// Слой конфигурации без MCP для коротких проб. До 2.4.1 его нет; на 2.4.1–2.5.x
+/// остаётся ровно прежний список плагинов; с 2.6.0 добавляется cross-session и глубина 1.
+pub fn probe_config_content(policy: LayerPolicy) -> Option<String> {
+    if !policy.suppresses_side_effect_plugins() {
+        return None;
+    }
+    let mut content = json!({"plugins": plugin_removals(policy)});
+    if policy.suppresses_cross_session() {
+        content["experimental"] = json!({"subagent_depth": 1});
+    }
+    Some(content.to_string())
 }
 
 /// Значение `OPENCODE_CONFIG_CONTENT`. `codemode: false` обязателен: иначе инструмент
 /// доступен только изнутри `execute`. `relay_secret` уходит relay в окружении.
-/// `suppress_side_effects` добавляет выключение [`SIDE_EFFECT_PLUGINS`], не трогая
-/// остальные поля слоя.
+/// `policy` задаёт версионный слой плагинов и глубины, не трогая relay и остальные поля.
 pub fn config_content(
     relay_exe: &Path,
     exec_dir: &Path,
     relay_secret: Option<&str>,
-    suppress_side_effects: bool,
+    policy: LayerPolicy,
     dil_hint: bool,
     inline_hint: bool,
 ) -> String {
@@ -67,8 +79,11 @@ pub fn config_content(
             "codemode": false,
         }}},
     });
-    if suppress_side_effects {
-        content["plugins"] = plugin_removals().into();
+    if policy.suppresses_cross_session() {
+        content["experimental"]["subagent_depth"] = json!(1);
+    }
+    if policy.suppresses_side_effect_plugins() {
+        content["plugins"] = plugin_removals(policy).into();
     }
     if dil_hint || inline_hint {
         // Только этот ключ: остальные поля слоя и политика каталогов не тронуты,
@@ -307,7 +322,7 @@ mod tests {
             Path::new("/opt/relay"),
             Path::new("/srv/execution"),
             Some("secret"),
-            true,
+            LayerPolicy::SideEffects,
             false,
             false,
         ))
@@ -315,6 +330,11 @@ mod tests {
         assert_eq!(
             content["plugins"],
             json!(["-opencode.fork-notice", "-opencode.goal"])
+        );
+        assert_eq!(content["experimental"], json!({"todo": true}));
+        assert!(
+            content["experimental"].get("console_watches").is_none(),
+            "managed layer must not enable Console watches"
         );
         assert_eq!(
             content["mcp"]["servers"][SERVER_NAME]["environment"][canterlot_mcp::RELAY_SECRET_ENV],
@@ -329,11 +349,12 @@ mod tests {
             Path::new("/opt/relay"),
             Path::new("/srv/execution"),
             None,
-            false,
+            LayerPolicy::Pre241,
             false,
             false,
         ))
         .unwrap();
+        assert_eq!(content["experimental"], json!({"todo": true}));
         assert!(content.get("plugins").is_none());
         assert!(
             content.get("instructions").is_none(),
@@ -343,12 +364,69 @@ mod tests {
     }
 
     #[test]
+    fn execution_layer_suppresses_unmanaged_cross_session_and_retains_depth() {
+        let content: Value = serde_json::from_str(&config_content(
+            Path::new("/opt/relay"),
+            Path::new("/srv/execution"),
+            Some("secret"),
+            LayerPolicy::CrossSession,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            content["plugins"],
+            json!([
+                "-opencode.fork-notice",
+                "-opencode.goal",
+                "-opencode.tool.cross-session"
+            ])
+        );
+        assert_eq!(
+            content["experimental"],
+            json!({"todo": true, "subagent_depth": 1})
+        );
+        assert!(
+            content["experimental"].get("session_tools").is_none(),
+            "deprecated session_tools flag must not be used"
+        );
+        assert!(
+            content["experimental"].get("console_watches").is_none(),
+            "managed layer must not enable Console watches"
+        );
+        assert_eq!(
+            content["mcp"]["servers"][SERVER_NAME]["environment"][canterlot_mcp::RELAY_SECRET_ENV],
+            "secret"
+        );
+        assert_eq!(content["mcp"]["servers"][SERVER_NAME]["codemode"], false);
+    }
+
+    #[test]
+    fn old_version_layer_does_not_get_new_260_keys() {
+        let content: Value = serde_json::from_str(&config_content(
+            Path::new("/opt/relay"),
+            Path::new("/srv/execution"),
+            None,
+            LayerPolicy::Pre241,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(content.get("plugins").is_none());
+        assert_eq!(
+            content["experimental"],
+            json!({"todo": true}),
+            "pre-2.4.1 layer must keep its old shape"
+        );
+    }
+
+    #[test]
     fn execution_layer_lists_the_dil_guidance_file_when_asked() {
         let content: Value = serde_json::from_str(&config_content(
             Path::new("/opt/relay"),
             Path::new("/srv/execution"),
             None,
-            false,
+            LayerPolicy::Pre241,
             true,
             false,
         ))
@@ -361,12 +439,43 @@ mod tests {
     }
 
     #[test]
-    fn probe_layer_has_only_the_plugin_removals() {
-        let content: Value = serde_json::from_str(&probe_config_content()).unwrap();
+    fn probe_layer_keeps_exact_old_shape_on_side_effect_versions() {
+        let raw = probe_config_content(LayerPolicy::SideEffects).unwrap();
+        let content: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(
             content,
             json!({"plugins": ["-opencode.fork-notice", "-opencode.goal"]})
         );
+    }
+
+    #[test]
+    fn probe_layer_suppresses_unmanaged_cross_session_and_retains_depth() {
+        let raw = probe_config_content(LayerPolicy::CrossSession).unwrap();
+        let content: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            content,
+            json!({
+                "plugins": [
+                    "-opencode.fork-notice",
+                    "-opencode.goal",
+                    "-opencode.tool.cross-session"
+                ],
+                "experimental": {"subagent_depth": 1}
+            })
+        );
+        assert!(
+            content
+                .get("experimental")
+                .and_then(|experimental| experimental.get("session_tools"))
+                .is_none(),
+            "deprecated session_tools flag must not be used"
+        );
+        assert!(content.get("mcp").is_none(), "probe carries no MCP");
+    }
+
+    #[test]
+    fn probe_layer_is_absent_before_2_4_1() {
+        assert!(probe_config_content(LayerPolicy::Pre241).is_none());
     }
 
     #[test]
@@ -375,7 +484,7 @@ mod tests {
             Path::new("/opt/relay"),
             Path::new("/srv/execution"),
             None,
-            false,
+            LayerPolicy::Pre241,
             true,
             true,
         ))
@@ -392,7 +501,7 @@ mod tests {
             Path::new("/opt/relay"),
             Path::new("/srv/execution"),
             None,
-            false,
+            LayerPolicy::Pre241,
             false,
             false,
         );
@@ -400,7 +509,7 @@ mod tests {
             Path::new("/opt/relay"),
             Path::new("/srv/execution"),
             None,
-            false,
+            LayerPolicy::Pre241,
             true,
             false,
         );

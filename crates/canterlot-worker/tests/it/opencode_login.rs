@@ -215,6 +215,54 @@ async fn a_login_pends_completes_and_writes_the_stamp() {
     assert!(connect["body"].get("answer").is_none());
 }
 
+#[tokio::test]
+async fn login_probe_layer_guards_cross_session_on_2_6() {
+    let mut script = script(
+        device_attempt(),
+        vec![status("pending", ""), status("complete", "")],
+        "Owner Account",
+    );
+    script.version = "opencode v2.6.0".into();
+    let fake = Fake::new(script);
+    let root = tempfile::TempDir::new().unwrap();
+    let login = holder();
+    let states = run(&fake, root.path(), login, "request-2").await;
+    assert_eq!(states.last().unwrap().state, "complete");
+    let content: Value = serde_json::from_str(
+        fake.boot()["env"]["OPENCODE_CONFIG_CONTENT"]
+            .as_str()
+            .expect("login server carries the versioned layer"),
+    )
+    .unwrap();
+    assert_eq!(
+        content,
+        json!({
+            "plugins": [
+                "-opencode.fork-notice",
+                "-opencode.goal",
+                "-opencode.tool.cross-session"
+            ],
+            "experimental": {"subagent_depth": 1}
+        })
+    );
+}
+
+#[tokio::test]
+async fn login_probe_layer_is_absent_before_2_4_1() {
+    let mut script = script(
+        device_attempt(),
+        vec![status("pending", ""), status("complete", "")],
+        "Owner Account",
+    );
+    script.version = "opencode v2.1.4".into();
+    let fake = Fake::new(script);
+    let root = tempfile::TempDir::new().unwrap();
+    let login = holder();
+    let states = run(&fake, root.path(), login, "request-3").await;
+    assert_eq!(states.last().unwrap().state, "complete");
+    assert!(fake.boot()["env"].get("OPENCODE_CONFIG_CONTENT").is_none());
+}
+
 /// Доставка состояний идёт подписке соединения, а не задаче: обрыв соединения их не
 /// теряет.
 #[tokio::test]

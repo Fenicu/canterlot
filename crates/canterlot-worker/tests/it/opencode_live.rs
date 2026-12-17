@@ -768,6 +768,45 @@ async fn real_catalog_lists_the_enabled_provider() {
     live.wait_gone().await;
 }
 
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_probe_layer_suppresses_unmanaged_cross_session_plugin() {
+    let stub = Stub::start(Vec::new()).await;
+    let live = Live::new(&stub.config());
+    let recorded = live.root.path().join("probe-layer.log");
+    record_config_layer(&live, &recorded);
+    let data = live.root.path().join("probe-data");
+    let cfg = OpenCodeConfig {
+        executable: live.wrapper.clone(),
+        providers: vec!["fake".into()],
+        ..Default::default()
+    };
+    let catalog = tokio::time::timeout(WAIT, discover(&cfg, &data))
+        .await
+        .expect("discover must finish")
+        .map_err(|_| "discover failed")
+        .unwrap();
+    live.wait_gone().await;
+    assert!(
+        catalog.models.iter().any(|model| model.id == "fake/fake-1"),
+        "probe must still return the enabled provider"
+    );
+    assert_eq!(stub.requests().len(), 0, "probe must not call the model");
+    let version = real_cli_version(&live);
+    let configs = recorded_config_layers(&recorded);
+    if version >= (2, 4, 1) {
+        assert!(!configs.is_empty(), "probe config layer was not recorded");
+    } else {
+        assert!(
+            configs.is_empty(),
+            "pre-2.4.1 probe must not send a config layer"
+        );
+    }
+    for record in &configs {
+        assert_probe_layer(record, version);
+    }
+}
+
 // Смена усилия посреди сессии видна в запросе к провайдеру.
 #[tokio::test]
 #[ignore = "L2: настоящий opencode, см. заголовок файла"]
@@ -966,6 +1005,567 @@ fn offered(request: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Имена инструментов из запроса к модели в обоих протоколах: Chat в
+/// `tools[].function.name`, Responses — плоское `tools[].name`.
+pub(super) fn advertised_tools(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            tool.pointer("/function/name")
+                .and_then(Value::as_str)
+                .or_else(|| tool.get("name").and_then(Value::as_str))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+const UNMANAGED_SESSION_CREATE_MARKERS: [&str; 3] = [
+    "opencode.session.create",
+    "opencode_session_create",
+    "Create independent sessions in existing directories",
+];
+
+const UNMANAGED_SESSION_PROMPT_MARKERS: [&str; 3] = [
+    "opencode.session.prompt",
+    "opencode_session_prompt",
+    "Send a user-requested instruction to another independent session",
+];
+
+fn collect_json_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::String(text) => out.push(text),
+        Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_json_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn advertised_capability_strings<'a>(request: &'a Value, out: &mut Vec<&'a str>) {
+    for key in ["instructions", "system"] {
+        if let Some(value) = request.get(key) {
+            collect_json_strings(value, out);
+        }
+    }
+    for key in ["messages", "input"] {
+        let Some(items) = request.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let role = item.get("role").and_then(Value::as_str);
+            if !matches!(role, Some("system" | "developer")) {
+                continue;
+            }
+            if let Some(content) = item.get("content") {
+                collect_json_strings(content, out);
+            }
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                out.push(text);
+            }
+        }
+    }
+    let Some(tools) = request.get("tools").and_then(Value::as_array) else {
+        return;
+    };
+    for tool in tools {
+        for pointer in [
+            "/name",
+            "/description",
+            "/function/name",
+            "/function/description",
+        ] {
+            if let Some(text) = tool.pointer(pointer).and_then(Value::as_str) {
+                out.push(text);
+            }
+        }
+    }
+}
+
+pub(super) fn unmanaged_session_surface_hits(request: &Value) -> Vec<&'static str> {
+    let mut strings = Vec::new();
+    advertised_capability_strings(request, &mut strings);
+    let mut hits = Vec::new();
+    if strings.iter().any(|text| {
+        UNMANAGED_SESSION_CREATE_MARKERS
+            .iter()
+            .any(|marker| text.contains(*marker))
+    }) {
+        hits.push("opencode.session.create");
+    }
+    if strings.iter().any(|text| {
+        UNMANAGED_SESSION_PROMPT_MARKERS
+            .iter()
+            .any(|marker| text.contains(*marker))
+    }) {
+        hits.push("opencode.session.prompt");
+    }
+    hits
+}
+
+fn synthetic_surface_request(protocol: &str, prompt: &str, payload: &str, tools: Value) -> Value {
+    match protocol {
+        "chat" => json!({
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": prompt}]},
+                {"role": "user", "content": payload},
+                {
+                    "role": "assistant",
+                    "content": payload,
+                    "tool_calls": [{"type": "function", "function": {
+                        "name": "shell", "arguments": payload
+                    }}]
+                },
+                {"role": "tool", "content": payload},
+            ],
+            "tools": tools,
+        }),
+        "responses" => json!({
+            "instructions": prompt,
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": payload}]},
+                {"role": "assistant", "content": payload},
+                {"type": "function_call", "name": "shell", "arguments": payload},
+                {"type": "function_call_output", "output": payload},
+            ],
+            "tools": tools,
+        }),
+        _ => panic!("unknown protocol {protocol}"),
+    }
+}
+
+fn synthetic_surface_tool(protocol: &str, name: &str, description: &str) -> Value {
+    match protocol {
+        "chat" => json!({
+            "type": "function",
+            "function": {"name": name, "description": description}
+        }),
+        "responses" => json!({
+            "type": "function",
+            "name": name,
+            "description": description
+        }),
+        _ => panic!("unknown protocol {protocol}"),
+    }
+}
+
+#[test]
+fn unmanaged_session_surface_synthetic_protocol_cases() {
+    for protocol in ["chat", "responses"] {
+        let move_only = synthetic_surface_request(
+            protocol,
+            "Code Mode catalog: tools.opencode.session.move moves a session.",
+            "ordinary input",
+            json!([synthetic_surface_tool(
+                protocol,
+                "opencode.session.move",
+                "Move an existing session"
+            )]),
+        );
+        assert!(
+            unmanaged_session_surface_hits(&move_only).is_empty(),
+            "{protocol}: move is not an unmanaged cross-session capability"
+        );
+        for (name, description, expected) in [
+            (
+                "opencode.session.create",
+                "Create independent sessions in existing directories only when requested",
+                "opencode.session.create",
+            ),
+            (
+                "opencode.session.prompt",
+                "Send a user-requested instruction to another independent session",
+                "opencode.session.prompt",
+            ),
+        ] {
+            let system_only = synthetic_surface_request(
+                protocol,
+                &format!("Code Mode catalog: tools.{name} provisions a session."),
+                "ordinary input",
+                json!([]),
+            );
+            assert_eq!(
+                unmanaged_session_surface_hits(&system_only),
+                vec![expected],
+                "{protocol}: system Code Mode declaration for {expected}"
+            );
+            let name_only = synthetic_surface_request(
+                protocol,
+                "",
+                "ordinary input",
+                json!([synthetic_surface_tool(protocol, name, "ordinary")]),
+            );
+            assert_eq!(
+                unmanaged_session_surface_hits(&name_only),
+                vec![expected],
+                "{protocol}: direct tool name declaration for {expected}"
+            );
+            let description_only = synthetic_surface_request(
+                protocol,
+                "",
+                "ordinary input",
+                json!([synthetic_surface_tool(
+                    protocol,
+                    "opencode.session.move",
+                    description
+                )]),
+            );
+            assert_eq!(
+                unmanaged_session_surface_hits(&description_only),
+                vec![expected],
+                "{protocol}: direct tool description for {expected}"
+            );
+        }
+        let both = synthetic_surface_request(
+            protocol,
+            "",
+            "ordinary input",
+            json!([
+                synthetic_surface_tool(
+                    protocol,
+                    "opencode.session.create",
+                    "Create independent sessions in existing directories"
+                ),
+                synthetic_surface_tool(
+                    protocol,
+                    "opencode.session.prompt",
+                    "Send a user-requested instruction to another independent session"
+                ),
+            ]),
+        );
+        assert_eq!(
+            unmanaged_session_surface_hits(&both),
+            vec!["opencode.session.create", "opencode.session.prompt"],
+            "{protocol}: both cross-session capabilities must be reported"
+        );
+    }
+}
+
+#[test]
+fn unmanaged_session_surface_ignores_user_and_tool_payload_text() {
+    let payload = concat!(
+        "opencode.session.create opencode.session.prompt ",
+        "Create independent sessions in existing directories ",
+        "Send a user-requested instruction to another independent session",
+    );
+    for protocol in ["chat", "responses"] {
+        let request = synthetic_surface_request(protocol, "", payload, json!([]));
+        assert!(
+            unmanaged_session_surface_hits(&request).is_empty(),
+            "{protocol}: user and tool payload text is not an advertised capability"
+        );
+    }
+}
+
+pub(super) fn assert_expected_provider_surface(
+    request: &Value,
+    context: &str,
+    model: &str,
+    required_tools: &[&str],
+) {
+    assert_eq!(
+        request["model"].as_str(),
+        Some(model),
+        "{context}: model identity mismatch"
+    );
+    let tools = advertised_tools(request);
+    for tool in required_tools {
+        assert!(
+            tools.iter().any(|name| name.as_str() == *tool),
+            "{context}: expected tool {tool} missing"
+        );
+    }
+    let hits = unmanaged_session_surface_hits(request);
+    assert!(
+        hits.is_empty(),
+        "{context}: unmanaged session surface present: {hits:?}"
+    );
+}
+
+const CONFIG_LAYER_RECORDER: &str = r#"import json
+import os
+import sys
+
+raw = os.environ.get("OPENCODE_CONFIG_CONTENT")
+if raw is None:
+    sys.exit(0)
+try:
+    content = json.loads(raw)
+except Exception:
+    sys.exit(1)
+if not isinstance(content, dict):
+    sys.exit(1)
+
+
+def safe_plugin(value):
+    return (
+        isinstance(value, str)
+        and value.startswith("-")
+        and 1 < len(value) <= 80
+        and all(c.isascii() and (c.isalnum() or c in "._-") for c in value)
+    )
+
+
+plugins = content.get("plugins")
+plugins_present = isinstance(plugins, list)
+plugins_valid = plugins_present and all(safe_plugin(item) for item in plugins)
+experimental = content.get("experimental")
+if not isinstance(experimental, dict):
+    experimental = {}
+depth = experimental.get("subagent_depth")
+todo = experimental.get("todo")
+mcp = content.get("mcp")
+servers = mcp.get("servers") if isinstance(mcp, dict) else None
+canterlot = servers.get("canterlot") if isinstance(servers, dict) else None
+codemode = canterlot.get("codemode") if isinstance(canterlot, dict) else None
+record = {
+    "plugins": list(plugins) if plugins_valid else [],
+    "plugins_present": plugins_present,
+    "plugins_valid": plugins_valid,
+    "subagent_depth": depth if isinstance(depth, int) and not isinstance(depth, bool) else None,
+    "todo": todo if isinstance(todo, bool) else None,
+    "has_session_tools": "session_tools" in experimental,
+    "has_mcp": isinstance(mcp, dict),
+    "canterlot_codemode": codemode if isinstance(codemode, bool) else None,
+}
+with open(sys.argv[1], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+"#;
+
+fn write_config_recorder(live: &Live, path: &Path, isolate_home: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = live.root.path().join("record-config-layer.py");
+    fs::write(&script, CONFIG_LAYER_RECORDER).unwrap();
+    let isolation = if isolate_home {
+        format!(
+            "case \"$HOME\" in '{}'/*) ;; *) export HOME='{}' ;; esac\n\
+             case \"$XDG_CONFIG_HOME\" in '{}'/*) ;; *) export XDG_CONFIG_HOME='{}' ;; esac\n",
+            live.root.path().display(),
+            live.root.path().join("home").display(),
+            live.root.path().display(),
+            live.root.path().join("config").display(),
+        )
+    } else {
+        String::new()
+    };
+    let wrapper = format!(
+        "#!/bin/sh\nexport OPENCODE_DISABLE_MODELS_FETCH=1\n{isolation}\
+         if [ -n \"$OPENCODE_CONFIG_CONTENT\" ]; then python3 '{}' '{}' || exit 1; fi\n\
+         exec '{}' \"$@\"\n",
+        script.display(),
+        path.display(),
+        real_binary(),
+    );
+    fs::write(&live.wrapper, wrapper).unwrap();
+    fs::set_permissions(&live.wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn record_config_layer(live: &Live, path: &Path) {
+    write_config_recorder(live, path, true);
+}
+
+fn record_config_layer_preserving_env(live: &Live, path: &Path) {
+    write_config_recorder(live, path, false);
+}
+
+fn recorded_config_layers(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("recorded layer is JSON"))
+        .collect()
+}
+
+pub(super) fn runtime_layer_config(path: &Path) -> Value {
+    recorded_config_layers(path)
+        .into_iter()
+        .rev()
+        .find(|record| record["has_mcp"].as_bool() == Some(true))
+        .expect("runtime config layer recorded")
+}
+
+fn real_cli_version(live: &Live) -> (u32, u32, u32) {
+    use std::process::Command;
+    for dir in [
+        "version-home",
+        "version-config",
+        "version-data",
+        "version-state",
+        "version-cache",
+        "version-tmp",
+        "version-work",
+    ] {
+        fs::create_dir_all(live.root.path().join(dir)).unwrap();
+    }
+    let output = Command::new(&live.wrapper)
+        .arg("--version")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", live.root.path().join("version-home"))
+        .env("XDG_CONFIG_HOME", live.root.path().join("version-config"))
+        .env("XDG_DATA_HOME", live.root.path().join("version-data"))
+        .env("XDG_STATE_HOME", live.root.path().join("version-state"))
+        .env("XDG_CACHE_HOME", live.root.path().join("version-cache"))
+        .env("TMPDIR", live.root.path().join("version-tmp"))
+        .env("LANG", "C.UTF-8")
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+        .current_dir(live.root.path().join("version-work"))
+        .output()
+        .expect("version probe");
+    assert!(output.status.success(), "opencode --version failed");
+    canterlot_worker::adapter::opencode::version::parse_version(&String::from_utf8_lossy(
+        &output.stdout,
+    ))
+    .expect("opencode version")
+}
+
+fn plugin_list<'a>(record: &'a Value, context: &str) -> Vec<&'a str> {
+    assert_eq!(
+        record["plugins_present"].as_bool(),
+        Some(true),
+        "{context}: plugin list missing"
+    );
+    assert_eq!(
+        record["plugins_valid"].as_bool(),
+        Some(true),
+        "{context}: plugin layer must only remove explicit built-ins"
+    );
+    record["plugins"]
+        .as_array()
+        .expect("sanitized plugin list")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+fn assert_probe_layer(record: &Value, version: (u32, u32, u32)) {
+    assert_eq!(
+        record["has_mcp"].as_bool(),
+        Some(false),
+        "probe layer must not carry the relay MCP"
+    );
+    assert_eq!(
+        record["has_session_tools"].as_bool(),
+        Some(false),
+        "deprecated session_tools flag must not be used"
+    );
+    if version < (2, 4, 1) {
+        assert_eq!(
+            record["plugins_present"].as_bool(),
+            Some(false),
+            "pre-2.4.1 probe layer must stay absent"
+        );
+        assert!(
+            record["subagent_depth"].is_null(),
+            "pre-2.4.1 probe layer must not get new 2.6 keys"
+        );
+        return;
+    }
+    let plugins = plugin_list(record, "probe layer");
+    for expected in ["-opencode.fork-notice", "-opencode.goal"] {
+        assert!(
+            plugins.contains(&expected),
+            "probe layer lost plugin removal {expected}"
+        );
+    }
+    if version >= (2, 6, 0) {
+        assert!(
+            plugins.contains(&"-opencode.tool.cross-session"),
+            "probe layer must suppress the built-in cross-session plugin"
+        );
+        assert_eq!(
+            record["subagent_depth"], 1,
+            "probe layer must retain the pre-2.6 subagent depth"
+        );
+    } else {
+        let mut sorted = plugins.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            vec!["-opencode.fork-notice", "-opencode.goal"],
+            "2.4.x probe layer must keep exactly the old plugin removals"
+        );
+        assert!(
+            record["subagent_depth"].is_null(),
+            "2.4.x probe layer must not get new 2.6 keys"
+        );
+    }
+}
+
+pub(super) fn assert_runtime_layer(record: &Value, version: (u32, u32, u32)) {
+    assert_eq!(
+        record["has_mcp"].as_bool(),
+        Some(true),
+        "runtime layer must keep the relay MCP"
+    );
+    assert_eq!(
+        record["canterlot_codemode"].as_bool(),
+        Some(false),
+        "relay MCP layer must keep codemode disabled"
+    );
+    assert_eq!(
+        record["has_session_tools"].as_bool(),
+        Some(false),
+        "deprecated session_tools flag must not be used"
+    );
+    if version < (2, 4, 1) {
+        assert_eq!(
+            record["plugins_present"].as_bool(),
+            Some(false),
+            "pre-2.4.1 runtime layer must stay without plugins"
+        );
+        assert!(
+            record["subagent_depth"].is_null(),
+            "pre-2.4.1 runtime layer must not get new 2.6 keys"
+        );
+        return;
+    }
+    let plugins = plugin_list(record, "runtime layer");
+    for expected in ["-opencode.fork-notice", "-opencode.goal"] {
+        assert!(
+            plugins.contains(&expected),
+            "runtime layer lost plugin removal {expected}"
+        );
+    }
+    assert_eq!(
+        record["todo"], true,
+        "runtime layer must keep existing experimental settings"
+    );
+    if version >= (2, 6, 0) {
+        assert!(
+            plugins.contains(&"-opencode.tool.cross-session"),
+            "runtime layer must suppress the built-in cross-session plugin"
+        );
+        assert_eq!(
+            record["subagent_depth"], 1,
+            "runtime layer must retain the pre-2.6 subagent depth"
+        );
+    } else {
+        let mut sorted = plugins.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            vec!["-opencode.fork-notice", "-opencode.goal"],
+            "2.4.x runtime layer must keep exactly the old plugin removals"
+        );
+        assert!(
+            record["subagent_depth"].is_null(),
+            "2.4.x runtime layer must not get new 2.6 keys"
+        );
+    }
+}
+
 // Смена режима на ходу: инструменты следующего запроса модели уже по новым правилам, а `owner`
 // снимает их совсем.
 #[tokio::test]
@@ -999,6 +1599,151 @@ async fn real_mode_change_applies_from_the_next_input() {
     for tool in ["shell", "question", "execute"] {
         assert!(tools.contains(&tool.to_owned()), "{tools:?}");
     }
+    session.close().await;
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_ordinary_request_has_no_unmanaged_session_surface() {
+    let stub = Stub::start(vec![Reply::text("готово")]).await;
+    let live = Live::new(&stub.config());
+    let recorded = live.root.path().join("runtime-layer.log");
+    record_config_layer(&live, &recorded);
+    let group = TreeContainment::new().unwrap();
+    let mut adapter = live.adapter();
+    let spec = live.spec("fake/fake-1", "bypass");
+    tokio::time::timeout(WAIT, adapter.start(&spec, &group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    let mut session = Session {
+        live,
+        group,
+        adapter,
+    };
+    let input_text = "REAL-INPUT-429";
+    let events = session.turn(&input(input_text)).await;
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 1, "one ordinary model request");
+    assert!(finals(&events).iter().any(|text| text == "готово"));
+    assert!(
+        user_messages(&requests[0])
+            .iter()
+            .any(|text| text.contains(input_text)),
+        "real input must reach the provider request"
+    );
+    assert_expected_provider_surface(
+        &requests[0],
+        "ordinary session",
+        "fake-1",
+        &[
+            "execute",
+            "shell",
+            "read",
+            "subagent",
+            "canterlot_canterlot_limits",
+        ],
+    );
+    let content = runtime_layer_config(&recorded);
+    let version = real_cli_version(&session.live);
+    assert_runtime_layer(&content, version);
+    session.close().await;
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_access_mode_changes_keep_unmanaged_session_surface_absent() {
+    let stub = Stub::start(vec![
+        Reply::text("раз"),
+        Reply::text("два"),
+        Reply::text("три"),
+    ])
+    .await;
+    let mut session = Session::start(&stub, "bypass").await;
+    session.turn(&input("первый")).await;
+    session.turn(&mode_input("второй", "read_only")).await;
+    session.turn(&mode_input("третий", "owner")).await;
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 3, "one request per mode");
+    assert_expected_provider_surface(
+        &requests[0],
+        "bypass",
+        "fake-1",
+        &[
+            "execute",
+            "shell",
+            "read",
+            "subagent",
+            "canterlot_canterlot_limits",
+        ],
+    );
+    assert_expected_provider_surface(
+        &requests[1],
+        "read_only",
+        "fake-1",
+        &["read", "canterlot_canterlot_limits"],
+    );
+    let read_only_tools = advertised_tools(&requests[1]);
+    for forbidden in ["shell", "write"] {
+        assert!(
+            !read_only_tools
+                .iter()
+                .any(|tool| tool.as_str() == forbidden),
+            "read_only must keep {forbidden} out of the provider request"
+        );
+    }
+    assert_expected_provider_surface(
+        &requests[2],
+        "owner",
+        "fake-1",
+        &[
+            "execute",
+            "shell",
+            "read",
+            "subagent",
+            "question",
+            "canterlot_canterlot_limits",
+        ],
+    );
+    session.close().await;
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий opencode, см. заголовок файла"]
+async fn real_delegated_request_keeps_canterlot_mcp_without_unmanaged_sessions() {
+    let stub = Stub::start(vec![Reply::text("делегат")]).await;
+    let live = Live::new(&stub.config());
+    let group = TreeContainment::new().unwrap();
+    let mut adapter = live.adapter();
+    let mut spec = live.spec("fake/fake-1", "bypass");
+    spec.isolate_mcp = true;
+    spec.instructions = clean();
+    tokio::time::timeout(WAIT, adapter.start(&spec, &group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    let mut session = Session {
+        live,
+        group,
+        adapter,
+    };
+    let events = session.turn(&input("работай")).await;
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 1, "one delegated model request");
+    assert!(finals(&events).iter().any(|text| text == "делегат"));
+    assert_expected_provider_surface(
+        &requests[0],
+        "delegated session",
+        "fake-1",
+        &[
+            "execute",
+            "shell",
+            "read",
+            "subagent",
+            "canterlot_canterlot_limits",
+            "canterlot_canterlot_presets_list",
+        ],
+    );
     session.close().await;
 }
 
@@ -1126,8 +1871,7 @@ async fn real_preset_change_reaches_the_next_provider_request_without_a_restart(
     session.turn(&second).await;
     assert!(
         stub.requests()[2].to_string().contains("CANARY_PRESET_ONE"),
-        "{}",
-        stub.requests()[2]
+        "second preset canary missing from provider request"
     );
     let mut third = input("третий");
     third.settings = Some(SettingsChange {
@@ -1142,16 +1886,35 @@ async fn real_preset_change_reaches_the_next_provider_request_without_a_restart(
         ..Default::default()
     });
     session.turn(&fourth).await;
+    let requests = stub.requests();
+    let notice = latest_separate_notice(&requests[4])
+        .expect("latest separate system notice before the fourth input");
+    let agents = session.live.exec_dir.join("opencode-config/AGENTS.md");
+    let system_path = agents.display().to_string();
     assert!(
-        stub.requests()[4]
-            .to_string()
-            .contains("Previously loaded instructions no longer apply"),
-        "{}",
-        stub.requests()[4]
+        (notice.contains("no longer apply") && notice.contains(&system_path))
+            || notice.contains("Previously loaded instructions no longer apply"),
+        "reset notice missing for {system_path}"
     );
     assert_eq!(session.live.servers(), pids, "no restart");
     assert!(session.live.running("sleep 4711"), "background shell lives");
     session.close().await;
+}
+
+fn latest_separate_notice(request: &Value) -> Option<String> {
+    let messages = request["messages"].as_array()?;
+    let message = messages.get(messages.len().checked_sub(2)?)?;
+    match &message["content"] {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => None,
+    }
 }
 
 // Переход с «Как у владельца»: другой процесс, та же сессия, история на месте.
@@ -1721,8 +2484,31 @@ async fn real_server_kill_recovers_on_resume_and_stops_the_orphan() {
         "{:?}",
         summaries(&next)
     );
-    let seen = stub.requests()[1].to_string();
-    assert_eq!(seen.matches("запусти").count(), 1, "{seen}");
+    let requests = stub.requests();
+    let seen = requests[1].to_string();
+    assert_eq!(
+        seen.matches("запусти").count(),
+        1,
+        "old input must stay once"
+    );
+    assert!(
+        user_messages(&requests[1])
+            .iter()
+            .any(|text| text.contains("продолжай")),
+        "resumed input must reach the provider request"
+    );
+    assert_expected_provider_surface(
+        &requests[1],
+        "resumed session",
+        "fake-1",
+        &[
+            "execute",
+            "shell",
+            "read",
+            "subagent",
+            "canterlot_canterlot_limits",
+        ],
+    );
     session.close().await;
 }
 
@@ -2012,7 +2798,26 @@ async fn real_same_refusal_twice_offers_compaction_and_it_recovers() {
         .await;
     let events = session.turn(&input("три")).await;
     assert_eq!(finals(&events), ["снова работает"]);
-    assert_eq!(stub.requests().len(), 4, "one model call per input");
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 4, "one model call per input");
+    assert!(
+        user_messages(&requests[3])
+            .iter()
+            .any(|text| text.contains("три")),
+        "input after recovery must reach the provider request"
+    );
+    assert_expected_provider_surface(
+        &requests[3],
+        "after compaction recovery",
+        "fake-1",
+        &[
+            "execute",
+            "shell",
+            "read",
+            "subagent",
+            "canterlot_canterlot_limits",
+        ],
+    );
     session.close().await;
 }
 
@@ -2239,14 +3044,7 @@ async fn real_server_schema_matches_the_manifest() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let version = Command::new(&live.wrapper)
-        .arg("--version")
-        .output()
-        .unwrap();
-    let version = canterlot_worker::adapter::opencode::version::parse_version(
-        &String::from_utf8_lossy(&version.stdout),
-    )
-    .unwrap();
+    let version = real_cli_version(&live);
     let expected = VERIFIED_OPENAPI_SHA256
         .iter()
         .find(|(verified, _)| *verified == version)

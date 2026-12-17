@@ -509,17 +509,18 @@ impl Catalogs {
             state
                 .opencode
                 .as_ref()
-                .map(|catalog| catalog.version.label().to_owned())
+                .map(|catalog| catalog.version.clone())
         };
         // Проба версии идёт раньше моделей: даже упавшая проба каталога оставляет версию.
         let version = version.or_else(|| {
             let cfg = config.opencode.as_ref()?;
             crate::adapter::cli_version::remembered(&cfg.executable)
-                .map(|version| version.label().to_owned())
         });
-        version
-            .and_then(|label| opencode::version::parse_version(&label).ok())
-            .is_some_and(|version| version == (2, 4, 1) || version == (2, 4, 6))
+        let Some(CliVersion::Verified(label)) = version else {
+            return false;
+        };
+        opencode::version::parse_version(&label)
+            .is_ok_and(|version| matches!(version, (2, 4, 1) | (2, 4, 6) | (2, 6, 0)))
     }
 
     /// Хаб согласовал возможность входа. Включение сразу применяет удержание к нынешнему
@@ -1410,15 +1411,80 @@ mod tests {
             .collect()
     }
 
-    fn opencode_slot(ids: &[&str]) -> Slot {
+    fn opencode_slot_version(version: CliVersion, ids: &[&str]) -> Slot {
+        let latest = version.label().to_owned();
         Slot::OpenCode {
             catalog: OpenCodeCatalog {
-                version: CliVersion::Verified("2.4.1".into()),
+                version,
                 models: opencode_entries(ids),
                 available: opencode_entries(ids),
                 auth_required: Vec::new(),
             },
-            latest: "2.4.1".to_owned(),
+            latest,
+        }
+    }
+
+    fn opencode_slot(ids: &[&str]) -> Slot {
+        opencode_slot_version(CliVersion::Verified("2.4.1".into()), ids)
+    }
+
+    #[test]
+    fn opencode_login_capable_accepts_verified_login_versions_only() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        for (version, expected) in [
+            (CliVersion::Verified("2.4.1".into()), true),
+            (CliVersion::Verified("2.4.6".into()), true),
+            (CliVersion::Verified("2.6.0".into()), true),
+            (CliVersion::Verified("2.1.4".into()), false),
+            (CliVersion::Verified("2.2.5".into()), false),
+            (CliVersion::Verified("2.2.6".into()), false),
+            (CliVersion::Verified("2.4.2".into()), false),
+            (CliVersion::Verified("2.6.1".into()), false),
+            (CliVersion::UntestedNewer("2.4.6".into()), false),
+            (CliVersion::UntestedNewer("2.6.0".into()), false),
+            (CliVersion::UntestedNewer("2.7.0".into()), false),
+        ] {
+            let catalogs = Catalogs::new();
+            catalogs.insert(&config, opencode_slot_version(version.clone(), &[]));
+            assert_eq!(
+                catalogs.opencode_login_capable(&config),
+                expected,
+                "{version:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_login_capable_reads_remembered_version_without_catalog() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (label, expected) in [
+            ("2.4.6", true),
+            ("2.2.6", false),
+            ("2.6.0", true),
+            ("2.7.0", false),
+        ] {
+            let root = tempfile::TempDir::new().unwrap();
+            let exe = root.path().join("opencode-version");
+            std::fs::write(
+                &exe,
+                format!("#!/bin/sh\nprintf '%s\\n' 'opencode v{label}'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let version = crate::adapter::opencode::version::check(&exe, &[])
+                .await
+                .expect("version probe");
+            assert_eq!(version.label(), label);
+            let mut config = test_config(root.path());
+            config.opencode.as_mut().unwrap().executable = exe;
+            let catalogs = Catalogs::new();
+            assert_eq!(
+                catalogs.opencode_login_capable(&config),
+                expected,
+                "{label}: {version:?}"
+            );
         }
     }
 

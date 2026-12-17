@@ -767,7 +767,89 @@ async fn execution_layer_suppresses_side_effect_plugins_on_verified_versions() {
         content["plugins"],
         json!(["-opencode.fork-notice", "-opencode.goal"])
     );
+    assert_eq!(content["experimental"], json!({"todo": true}));
     assert_eq!(content["mcp"]["servers"]["canterlot"]["codemode"], false);
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn execution_layer_guards_cross_session_on_2_6() {
+    let mut script = session_only();
+    script.version = "opencode v2.6.0".into();
+    script.set_route(
+        "GET",
+        "/api/info",
+        vec![Reply {
+            body: Some(json!({"version": "2.6.0", "pid": "$PID"})),
+            ..Default::default()
+        }],
+    );
+    script.set_route(
+        "GET",
+        "/openapi.json",
+        vec![Reply {
+            body: Some(json!({"openapi": "2.6.0"})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = Bench::new(script);
+    bench.start_ok().await;
+    let content: Value =
+        serde_json::from_str(&bench.env("OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+    assert_eq!(
+        content["plugins"],
+        json!([
+            "-opencode.fork-notice",
+            "-opencode.goal",
+            "-opencode.tool.cross-session"
+        ])
+    );
+    assert_eq!(
+        content["experimental"],
+        json!({"todo": true, "subagent_depth": 1})
+    );
+    assert!(content["experimental"].get("session_tools").is_none());
+    assert_eq!(content["mcp"]["servers"]["canterlot"]["codemode"], false);
+    bench.close(CloseMode::Graceful).await;
+}
+
+#[tokio::test]
+async fn execution_layer_guards_cross_session_on_untested_newer() {
+    let mut script = session_only();
+    script.version = "opencode v2.7.0".into();
+    script.set_route(
+        "GET",
+        "/api/info",
+        vec![Reply {
+            body: Some(json!({"version": "2.7.0", "pid": "$PID"})),
+            ..Default::default()
+        }],
+    );
+    script.set_route(
+        "GET",
+        "/openapi.json",
+        vec![Reply {
+            body: Some(json!({"openapi": "2.7.0"})),
+            ..Default::default()
+        }],
+    );
+    let mut bench = Bench::new(script);
+    bench.start_ok().await;
+    let content: Value =
+        serde_json::from_str(&bench.env("OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+    assert_eq!(
+        content["plugins"],
+        json!([
+            "-opencode.fork-notice",
+            "-opencode.goal",
+            "-opencode.tool.cross-session"
+        ])
+    );
+    assert_eq!(
+        content["experimental"],
+        json!({"todo": true, "subagent_depth": 1})
+    );
+    assert!(content["experimental"].get("session_tools").is_none());
     bench.close(CloseMode::Graceful).await;
 }
 
@@ -3474,8 +3556,17 @@ async fn discovered_lazily_with(
     go: Go,
     waves: Vec<Reply>,
 ) -> (Vec<ModelEntry>, usize, usize) {
+    discovered_lazily_with_version("opencode v2.4.1", providers, go, waves).await
+}
+
+async fn discovered_lazily_with_version(
+    version: &str,
+    providers: &[&str],
+    go: Go,
+    waves: Vec<Reply>,
+) -> (Vec<ModelEntry>, usize, usize) {
     let mut script = Script {
-        version: "opencode v2.4.1".into(),
+        version: version.into(),
         ..Default::default()
     };
     script.set_route("GET", "/api/model", waves);
@@ -3614,6 +3705,41 @@ async fn lazy_discover_waits_for_go_after_a_nonempty_first_wave() {
         );
         assert_eq!(creates, 0, "a nonempty first wave needs no probe session");
         assert_eq!(polls, 2, "the second wave arrived at once");
+    }
+}
+
+// Ленивая волна моделей Go нужна и на проверенных 2.4.1/2.4.6, и на 2.6.0,
+// и на непроверенной более новой версии.
+#[tokio::test]
+async fn lazy_discover_waits_for_go_on_supported_and_untested_newer_versions() {
+    let first = [("opencode", "big-pickle")];
+    let settled = [
+        ("opencode", "big-pickle"),
+        ("opencode-go", "deepseek-v4.1-flash"),
+    ];
+    for version in [
+        "opencode v2.4.1",
+        "opencode v2.4.6",
+        "opencode v2.6.0",
+        "opencode v2.7.0",
+    ] {
+        let (models, polls, creates) = discovered_lazily_with_version(
+            version,
+            &["opencode"],
+            Go::InMemory,
+            vec![wave(&first), wave(&settled)],
+        )
+        .await;
+        assert_eq!(
+            ids(&models),
+            ["opencode-go/deepseek-v4.1-flash", "opencode/big-pickle"],
+            "{version}"
+        );
+        assert_eq!(
+            creates, 0,
+            "{version}: no probe session for a nonempty wave"
+        );
+        assert_eq!(polls, 2, "{version}: second wave accepted at once");
     }
 }
 
@@ -3869,6 +3995,85 @@ async fn slash_catalog_probe_suppresses_side_effect_plugins_on_verified_versions
         content,
         json!({"plugins": ["-opencode.fork-notice", "-opencode.goal"]})
     );
+}
+
+#[tokio::test]
+async fn slash_catalog_probe_guards_cross_session_on_2_6() {
+    let mut script = Script {
+        version: "opencode v2.6.0".into(),
+        ..Default::default()
+    };
+    script.set_route(
+        "GET",
+        "/api/command",
+        vec![Reply {
+            body: Some(json!({"data": []})),
+            ..Default::default()
+        }],
+    );
+    script.set_route(
+        "GET",
+        "/api/skill",
+        vec![Reply {
+            body: Some(json!({"data": []})),
+            ..Default::default()
+        }],
+    );
+    let fake = Fake::new(script);
+    let data = fake.dir.path().join("data");
+    let cfg = OpenCodeConfig {
+        executable: fake.exe.clone(),
+        ..Default::default()
+    };
+    assert_eq!(catalog_probe(&cfg, &data, "2.6.0").await, Some(Vec::new()));
+    fake.wait_gone().await;
+    let content: Value = serde_json::from_str(
+        fake.boot()["env"]["OPENCODE_CONFIG_CONTENT"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        content,
+        json!({
+            "plugins": [
+                "-opencode.fork-notice",
+                "-opencode.goal",
+                "-opencode.tool.cross-session"
+            ],
+            "experimental": {"subagent_depth": 1}
+        })
+    );
+}
+
+#[tokio::test]
+async fn slash_catalog_probe_leaves_pre_2_4_1_without_layer() {
+    let mut script = verified_cli();
+    script.set_route(
+        "GET",
+        "/api/command",
+        vec![Reply {
+            body: Some(json!({"data": []})),
+            ..Default::default()
+        }],
+    );
+    script.set_route(
+        "GET",
+        "/api/skill",
+        vec![Reply {
+            body: Some(json!({"data": []})),
+            ..Default::default()
+        }],
+    );
+    let fake = Fake::new(script);
+    let data = fake.dir.path().join("data");
+    let cfg = OpenCodeConfig {
+        executable: fake.exe.clone(),
+        ..Default::default()
+    };
+    assert_eq!(catalog_probe(&cfg, &data, "2.1.4").await, Some(Vec::new()));
+    fake.wait_gone().await;
+    assert!(fake.boot()["env"].get("OPENCODE_CONFIG_CONTENT").is_none());
 }
 
 fn catalog_session_only() -> Script {
@@ -4433,6 +4638,99 @@ async fn discover_suppresses_side_effect_plugins_on_verified_versions() {
     assert_eq!(
         content,
         json!({"plugins": ["-opencode.fork-notice", "-opencode.goal"]})
+    );
+}
+
+#[tokio::test]
+async fn discover_guards_cross_session_on_2_6() {
+    let mut script = Script {
+        version: "opencode v2.6.0".into(),
+        ..Default::default()
+    };
+    script.set_route("GET", "/api/model", vec![catalog_reply(json!([]))]);
+    let fake = Fake::new(script);
+    let data = fake.dir.path().join("data");
+    let cfg = OpenCodeConfig {
+        executable: fake.exe.clone(),
+        ..Default::default()
+    };
+    discover(&cfg, &data).await.unwrap();
+    fake.wait_gone().await;
+    let content: Value = serde_json::from_str(
+        fake.boot()["env"]["OPENCODE_CONFIG_CONTENT"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        content,
+        json!({
+            "plugins": [
+                "-opencode.fork-notice",
+                "-opencode.goal",
+                "-opencode.tool.cross-session"
+            ],
+            "experimental": {"subagent_depth": 1}
+        })
+    );
+}
+
+#[tokio::test]
+async fn discover_guards_cross_session_on_untested_newer() {
+    let mut script = Script {
+        version: "opencode v2.7.0".into(),
+        ..Default::default()
+    };
+    script.set_route("GET", "/api/model", vec![catalog_reply(json!([]))]);
+    let fake = Fake::new(script);
+    let data = fake.dir.path().join("data");
+    let cfg = OpenCodeConfig {
+        executable: fake.exe.clone(),
+        ..Default::default()
+    };
+    let catalog = discover(&cfg, &data).await.unwrap();
+    assert_eq!(
+        catalog.version,
+        canterlot_worker::adapter::cli_version::CliVersion::UntestedNewer("2.7.0".into())
+    );
+    fake.wait_gone().await;
+    let content: Value = serde_json::from_str(
+        fake.boot()["env"]["OPENCODE_CONFIG_CONTENT"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        content,
+        json!({
+            "plugins": [
+                "-opencode.fork-notice",
+                "-opencode.goal",
+                "-opencode.tool.cross-session"
+            ],
+            "experimental": {"subagent_depth": 1}
+        })
+    );
+}
+
+#[tokio::test]
+async fn discover_reports_2_6_0_as_verified() {
+    let mut script = Script {
+        version: "opencode v2.6.0".into(),
+        ..Default::default()
+    };
+    script.set_route("GET", "/api/model", vec![catalog_reply(json!([]))]);
+    let fake = Fake::new(script);
+    let data = fake.dir.path().join("data");
+    let cfg = OpenCodeConfig {
+        executable: fake.exe.clone(),
+        ..Default::default()
+    };
+    let catalog = discover(&cfg, &data).await.unwrap();
+    fake.wait_gone().await;
+    assert_eq!(
+        catalog.version,
+        canterlot_worker::adapter::cli_version::CliVersion::Verified("2.6.0".into())
     );
 }
 

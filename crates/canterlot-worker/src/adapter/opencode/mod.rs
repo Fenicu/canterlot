@@ -144,6 +144,10 @@ pub const VERIFIED_OPENAPI_SHA256: &[(Triple, &str)] = &[
         (2, 4, 6),
         "3a77feefcf158f87fd43973e29622a060057bb5052c133e10e4f2561fd0a6490",
     ),
+    (
+        (2, 6, 0),
+        "35340ff2bcd10b5f01e922cba2e62001db64ce0dac5fd80d5fa3e719650bea38",
+    ),
 ];
 
 /// Итог проверки при старте воркера: версия CLI и каталог моделей.
@@ -309,18 +313,10 @@ async fn discover_inner(
     )
     .await
     .map_err(DiscoverError::Version)?;
-    let lazy_models =
-        version::parse_version(version.label()).is_ok_and(|number| number >= (2, 4, 1));
-    let available = probe_models(
-        cfg,
-        env,
-        &layout.tmp(),
-        lazy_models,
-        version::suppresses_side_effect_plugins(&version),
-        expect_go,
-    )
-    .await
-    .map_err(|_| DiscoverError::Catalog)?;
+    let policy = version::LayerPolicy::for_version(&version);
+    let available = probe_models(cfg, env, &layout.tmp(), policy, expect_go)
+        .await
+        .map_err(|_| DiscoverError::Catalog)?;
     let (available, auth_required) = available;
     let models = catalog::select(&available, &catalog::Filter::from_config(cfg));
     Ok(OpenCodeCatalog {
@@ -390,19 +386,16 @@ async fn probe_models(
     cfg: &OpenCodeConfig,
     mut env: Vec<(OsString, OsString)>,
     workdir: &Path,
-    lazy_models: bool,
-    suppress_side_effects: bool,
+    policy: version::LayerPolicy,
     expect_go: bool,
 ) -> Result<(Vec<catalog::ModelEntry>, Vec<auth::AuthMark>), ()> {
+    let lazy_models = policy.lazy_models();
     let password = random_password();
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
-    if suppress_side_effects {
+    if let Some(content) = mcp::probe_config_content(policy) {
         // Проба заводит временную сессию и активирует плагины на общей базе: без слоя
         // `opencode.goal` поставил бы на паузу цель живого сервера владельца.
-        env.push((
-            "OPENCODE_CONFIG_CONTENT".into(),
-            mcp::probe_config_content().into(),
-        ));
+        env.push(("OPENCODE_CONFIG_CONTENT".into(), content.into()));
     }
     let mut proc = ServerProcess::spawn_probe(&cfg.executable, workdir, &env)
         .await
@@ -503,13 +496,11 @@ pub async fn catalog_probe(
     let mut env = prepared_env(cfg, &layout, layout.tmp()).await.ok()?;
     let password = format!("opencode-catalog-{}", uuid::Uuid::now_v7());
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
-    if version::parse_version(version).is_ok_and(|number| number >= (2, 4, 1)) {
+    let policy = version::LayerPolicy::for_label(version);
+    if let Some(content) = mcp::probe_config_content(policy) {
         // Проба поднимает сервер на общей базе и активирует плагины: без слоя цель
         // владельца в живом процессе была бы поставлена на паузу.
-        env.push((
-            "OPENCODE_CONFIG_CONTENT".into(),
-            mcp::probe_config_content().into(),
-        ));
+        env.push(("OPENCODE_CONFIG_CONTENT".into(), content.into()));
     }
     let mut proc = ServerProcess::spawn_probe(&cfg.executable, &layout.tmp(), &env)
         .await
@@ -1844,10 +1835,11 @@ impl OpenCodeAdapter {
         };
         let password = random_password();
         env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
-        let suppress_side_effects = self
+        let policy = self
             .version
             .as_ref()
-            .is_some_and(version::suppresses_side_effect_plugins);
+            .map(version::LayerPolicy::for_version)
+            .unwrap_or(version::LayerPolicy::Pre241);
         // Подсказки DIL и следующего сообщения — только обычный разговор владельца;
         // слой конфигурации тот же, что несёт MCP relay, каталоги владельца не подменяются.
         let dil_hint = !self.isolate_mcp && !self.side;
@@ -1867,7 +1859,7 @@ impl OpenCodeAdapter {
                 &relay,
                 &self.exec_dir,
                 self.broker.as_ref().map(Broker::relay_secret),
-                suppress_side_effects,
+                policy,
                 dil_hint,
                 inline_hint,
             )
