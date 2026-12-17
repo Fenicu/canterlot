@@ -109,6 +109,26 @@ fn private_work_dir(data_dir: &Path) -> Result<ProbeWork, OpenCodeCatalogError> 
     Ok(ProbeWork(path))
 }
 
+fn append_bounded_chunk(
+    line: &mut Vec<u8>,
+    available: &[u8],
+    limit: usize,
+) -> Result<(usize, bool), ()> {
+    if available.is_empty() {
+        return Err(());
+    }
+    let (take, newline) = match available.iter().position(|byte| *byte == b'\n') {
+        Some(index) => (index + 1, true),
+        None => (available.len(), false),
+    };
+    // Предел проверяется до копирования: чужой кадр не раздувает память.
+    if line.len() + take > limit {
+        return Err(());
+    }
+    line.extend_from_slice(&available[..take]);
+    Ok((take, newline))
+}
+
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     stdout: &mut R,
     limit: usize,
@@ -124,18 +144,8 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             Ok(Ok(bytes)) => bytes,
             _ => return Err(OpenCodeCatalogError::Uncertain),
         };
-        if available.is_empty() {
-            return Err(OpenCodeCatalogError::Uncertain);
-        }
-        let (take, newline) = match available.iter().position(|byte| *byte == b'\n') {
-            Some(index) => (index + 1, true),
-            None => (available.len(), false),
-        };
-        // Предел проверяется до копирования: чужой кадр не раздувает память.
-        if line.len() + take > limit {
-            return Err(OpenCodeCatalogError::Uncertain);
-        }
-        line.extend_from_slice(&available[..take]);
+        let (take, newline) = append_bounded_chunk(&mut line, available, limit)
+            .map_err(|()| OpenCodeCatalogError::Uncertain)?;
         stdout.consume(take);
         if newline {
             return Ok(line);
@@ -530,25 +540,30 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn bounded_line_rejects_oversize_and_unterminated_without_allocation() {
-        let deadline = TokioInstant::now() + Duration::from_secs(1);
-        let mut unterminated = BufReader::new(&b"no newline"[..]);
+    #[test]
+    fn bounded_line_rejects_oversize_and_unterminated_without_allocation() {
+        let mut line = Vec::new();
         assert_eq!(
-            read_bounded_line(&mut unterminated, MAX_READY_LINE, deadline).await,
-            Err(OpenCodeCatalogError::Uncertain)
+            append_bounded_chunk(&mut line, b"no newline", MAX_READY_LINE),
+            Ok((10, false))
         );
+        assert_eq!(
+            append_bounded_chunk(&mut line, b"", MAX_READY_LINE),
+            Err(())
+        );
+
+        let mut line = Vec::new();
         let oversized = vec![b'x'; MAX_READY_LINE + 1];
-        let mut oversize = BufReader::new(&oversized[..]);
         assert_eq!(
-            read_bounded_line(&mut oversize, MAX_READY_LINE, deadline).await,
-            Err(OpenCodeCatalogError::Uncertain)
+            append_bounded_chunk(&mut line, &oversized, MAX_READY_LINE),
+            Err(())
         );
-        let mut good = BufReader::new(&b"{}\n"[..]);
-        assert_eq!(
-            read_bounded_line(&mut good, MAX_READY_LINE, deadline).await,
-            Ok(b"{}\n".to_vec())
-        );
+        assert!(line.is_empty(), "oversize chunk must not be copied");
+
+        let mut line = Vec::new();
+        assert_eq!(append_bounded_chunk(&mut line, b"{}", 16), Ok((2, false)));
+        assert_eq!(append_bounded_chunk(&mut line, b"\n", 16), Ok((1, true)));
+        assert_eq!(line, b"{}\n");
     }
 
     #[tokio::test]

@@ -161,6 +161,26 @@ fn child_env(projection: &GoProfileProjection) -> Vec<(OsString, OsString)> {
     projection.clean_env(&parent)
 }
 
+fn append_bounded_chunk(
+    line: &mut Vec<u8>,
+    available: &[u8],
+    limit: usize,
+) -> Result<(usize, bool), ()> {
+    if available.is_empty() {
+        return Err(());
+    }
+    let (take, newline) = match available.iter().position(|byte| *byte == b'\n') {
+        Some(index) => (index + 1, true),
+        None => (available.len(), false),
+    };
+    // Предел проверяется до копирования: чужой кадр не раздувает память.
+    if line.len() + take > limit {
+        return Err(());
+    }
+    line.extend_from_slice(&available[..take]);
+    Ok((take, newline))
+}
+
 async fn read_line_bounded<R: AsyncBufRead + Unpin>(
     stdout: &mut R,
     deadline: Instant,
@@ -175,18 +195,8 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
             Ok(Ok(bytes)) => bytes,
             _ => return Err(PiCatalogError::Uncertain),
         };
-        if available.is_empty() {
-            return Err(PiCatalogError::Uncertain);
-        }
-        let (take, newline) = match available.iter().position(|byte| *byte == b'\n') {
-            Some(index) => (index + 1, true),
-            None => (available.len(), false),
-        };
-        // Предел проверяется до копирования: чужой кадр не раздувает память.
-        if line.len() + take > MAX_RPC_LINE {
-            return Err(PiCatalogError::Uncertain);
-        }
-        line.extend_from_slice(&available[..take]);
+        let (take, newline) = append_bounded_chunk(&mut line, available, MAX_RPC_LINE)
+            .map_err(|()| PiCatalogError::Uncertain)?;
         stdout.consume(take);
         if newline {
             return Ok(line);
@@ -419,31 +429,42 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn bounded_line_rejects_oversize_and_unterminated_without_allocation() {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut unterminated = BufReader::new(&b"no newline"[..]);
+    #[test]
+    fn bounded_line_rejects_oversize_and_unterminated_without_allocation() {
+        let mut line = Vec::new();
         assert_eq!(
-            read_line_bounded(&mut unterminated, deadline).await,
-            Err(PiCatalogError::Uncertain)
+            append_bounded_chunk(&mut line, b"no newline", MAX_RPC_LINE),
+            Ok((10, false))
         );
+        assert_eq!(append_bounded_chunk(&mut line, b"", MAX_RPC_LINE), Err(()));
+
+        let mut line = Vec::new();
         let oversized = vec![b'x'; MAX_RPC_LINE + 1];
-        let mut oversize = BufReader::new(&oversized[..]);
         assert_eq!(
-            read_line_bounded(&mut oversize, deadline).await,
-            Err(PiCatalogError::Uncertain)
+            append_bounded_chunk(&mut line, &oversized, MAX_RPC_LINE),
+            Err(())
         );
-        let exact_bytes = vec![b'x'; MAX_RPC_LINE];
-        let mut exact = BufReader::new(&exact_bytes[..]);
+        assert!(line.is_empty(), "oversize chunk must not be copied");
+        let exact = vec![b'x'; MAX_RPC_LINE];
         assert_eq!(
-            read_line_bounded(&mut exact, deadline).await,
-            Err(PiCatalogError::Uncertain)
+            append_bounded_chunk(&mut line, &exact, MAX_RPC_LINE),
+            Ok((MAX_RPC_LINE, false))
         );
-        let mut good = BufReader::new(&b"{}\n"[..]);
+        assert_eq!(append_bounded_chunk(&mut line, b"", MAX_RPC_LINE), Err(()));
+
+        let mut line = Vec::new();
+        assert_eq!(append_bounded_chunk(&mut line, b"{}", 16), Ok((2, false)));
+        assert_eq!(append_bounded_chunk(&mut line, b"\n", 16), Ok((1, true)));
+        assert_eq!(line, b"{}\n");
+
+        let mut line = Vec::new();
+        let mut terminated = vec![b'x'; MAX_RPC_LINE];
+        terminated.push(b'\n');
         assert_eq!(
-            read_line_bounded(&mut good, deadline).await,
-            Ok(b"{}\n".to_vec())
+            append_bounded_chunk(&mut line, &terminated, MAX_RPC_LINE),
+            Err(())
         );
+        assert!(line.is_empty());
     }
 
     #[tokio::test]
