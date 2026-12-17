@@ -1670,7 +1670,7 @@ exit 0
         assert!(handshake, "helper handshakes did not complete");
         assert!(holder_closed, "stdout holder did not finish after release");
         assert!(
-            matches!(early, Ok(_)),
+            early.is_ok(),
             "warmup must return without waiting for inherited stdout EOF"
         );
         assert!(outcome.is_some(), "warmup outcome missing after release");
