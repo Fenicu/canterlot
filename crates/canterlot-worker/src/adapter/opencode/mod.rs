@@ -149,6 +149,10 @@ pub const VERIFIED_OPENAPI_SHA256: &[(Triple, &str)] = &[
         (2, 6, 0),
         "35340ff2bcd10b5f01e922cba2e62001db64ce0dac5fd80d5fa3e719650bea38",
     ),
+    (
+        (2, 6, 1),
+        "35340ff2bcd10b5f01e922cba2e62001db64ce0dac5fd80d5fa3e719650bea38",
+    ),
 ];
 
 /// Итог проверки при старте воркера: версия CLI и каталог моделей.
