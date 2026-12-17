@@ -108,8 +108,14 @@
     // Сам showModal ставит фокус на «Закрыть», и без указателя на нём загорается кольцо.
     // Заголовок принимает фокус тихо, а Tab ведёт дальше по листу. Лист, открытый ради ввода,
     // помечает своё поле `data-sheet-focus`.
-    (dialog.querySelector<HTMLElement>('[data-sheet-focus]') ?? heading)?.focus({ preventScroll: true });
     layer = pushLayer();
+    const focusTarget =
+      dialog.querySelector<HTMLElement>('[data-sheet-focus]') ?? heading ?? dialog.querySelector<HTMLElement>('button');
+    focusTarget?.focus({ preventScroll: true });
+    // В Firefox закрытие меню или пометка оболочки inert успевают вернуть фокус в документ: дожимаем его в лист.
+    queueMicrotask(() => {
+      if (open && dialog.open && !dialog.contains(document.activeElement)) focusTarget?.focus({ preventScroll: true });
+    });
   }
   // Хозяин вернул лист, пока тот уходил: Svelte оживил тот же экземпляр со всем его состоянием, а `open` мог не
   // меняться, и эффект ниже молчит. `onrevive` даёт обёртке сбросить своё «закрыто» (см. `ConfirmDialog`).
