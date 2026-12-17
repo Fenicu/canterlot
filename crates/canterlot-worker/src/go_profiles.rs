@@ -1009,6 +1009,34 @@ impl GoProfiles {
         )
     }
 
+    /// Один действующий профиль под удерживаемой разделяемой арендой, если реестр
+    /// существует и содержит хотя бы одну проверенную запись с подтверждениями.
+    /// Только чтение и неблокирующие замки: пустой или отсутствующий реестр даёт
+    /// `Ok(None)`, занятый, повреждённый или непроверенный — ошибку. Реестр не создаётся.
+    pub(crate) fn verified_local_profile_nonblocking(
+        &self,
+    ) -> Result<Option<VerifiedGoProfile>, GoProfileError> {
+        let Some(registry) = self.open_registry(false)? else {
+            return Ok(None);
+        };
+        let manifest = registry.load_snapshot_mode(FlockMode::NonBlocking)?;
+        if manifest.profiles.is_empty() {
+            return Ok(None);
+        }
+        let mut last_error = None;
+        for (account, record) in &manifest.profiles {
+            match self.acquire_pinned_nonblocking(
+                account,
+                &record.profile_id,
+                &record.binding_revision,
+            ) {
+                Ok(profile) => return Ok(Some(profile)),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or(GoProfileError::NotFound))
+    }
+
     fn acquire_inner(
         &self,
         account: &str,

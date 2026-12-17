@@ -35,7 +35,7 @@ use crate::{
     media::MediaSink,
     session::WorkerError,
     session_store::StoreClient,
-    store::{Accept, StoreError, WorkerStore},
+    store::{Accept, NamedGoLocalOptIn, NamedGoLocalOptInAuthorized, StoreError, WorkerStore},
     supervisor::ipc::IpcError,
 };
 
@@ -178,6 +178,19 @@ pub(crate) fn valid_session_catalog_reply(reply: &SessionCatalogReply) -> bool {
         }
         _ => false,
     }
+}
+
+/// Безопасный исход обработки команды исполнением. Не содержит квитанций,
+/// содержимого и внутренних идентичностей; предназначен для будущей проводки хаба.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedGoOutcome {
+    NotNamed,
+    Admitted,
+    Duplicate,
+    Stale,
+    Rejected { reason: &'static str },
+    Collision,
+    DroppedInvalidId,
 }
 
 pub struct SjRelay {
@@ -516,6 +529,13 @@ pub(crate) struct Shared {
     pub fail_actor: Mutex<usize>,
     #[cfg(feature = "fault-injection")]
     pub fail_replay_reads: Mutex<usize>,
+    /// Закрытый выпуск выдачи на время локального первого перехода барьера:
+    /// новый старт берёт разделяемую аренду, переход — исключительную.
+    pub issuance: Arc<tokio::sync::RwLock<()>>,
+    /// Именованное исполнение Go включено явным тестовым рубильником.
+    pub go_execution: AtomicBool,
+    /// Возможность именованного исполнения согласована текущим соединением с хабом.
+    pub hub_go_execution: AtomicBool,
 }
 
 /// Сроки уборки сборки в рабочих копиях (`[machine].idle_cache_hours`,
@@ -1312,9 +1332,65 @@ impl ExecutionManager {
                 fail_actor: Mutex::new(0),
                 #[cfg(feature = "fault-injection")]
                 fail_replay_reads: Mutex::new(0),
+                issuance: Arc::new(tokio::sync::RwLock::new(())),
+                go_execution: AtomicBool::new(false),
+                hub_go_execution: AtomicBool::new(false),
             }),
             shutdown,
         }
+    }
+
+    /// Тестовый шов: включает именованное исполнение Go и передаёт тот же
+    /// режим новым сопровождениям через тестовое согласование.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_release_gates(&self, gates: canterlot_proto::release::ReleaseGates) {
+        self.shared
+            .go_execution
+            .store(gates.go_execution(), Ordering::SeqCst);
+    }
+
+    /// Согласование именованного Go текущим соединением с хабом: без него ни
+    /// новая команда, ни доигрывание сохранённой не доходят до сопровождения.
+    pub fn set_hub_go_execution(&self, enabled: bool) {
+        self.shared
+            .hub_go_execution
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// Локальное первое включение именованного Go под закрытым выпуском
+    /// выдачи: пока исключительная аренда удерживается, новый супервизор не
+    /// стартует между проверкой владения/журналов и записью третьего барьера.
+    #[doc(hidden)]
+    pub async fn activate_local_named_go(
+        &self,
+        authorization: NamedGoLocalOptInAuthorized,
+    ) -> Result<NamedGoLocalOptIn, ExecError> {
+        let data_dir = self.shared.data_dir().await?.clone();
+        let _closed = self.shared.issuance.clone().write_owned().await;
+        let profile = tokio::task::spawn_blocking(move || {
+            crate::go_profiles::GoProfiles::new(data_dir).verified_local_profile_nonblocking()
+        })
+        .await
+        .map_err(|_| ExecError::Shutdown)?;
+        let _profile = match profile {
+            Ok(Some(profile)) => profile,
+            Ok(None) => {
+                return Ok(NamedGoLocalOptIn::deferred(
+                    crate::store::NamedGoLocalOptInDeferral::LocalProfileRequired,
+                ));
+            }
+            Err(_) => {
+                return Ok(NamedGoLocalOptIn::deferred(
+                    crate::store::NamedGoLocalOptInDeferral::LocalProfileUnavailable,
+                ));
+            }
+        };
+        let result = self
+            .shared
+            .store
+            .call(move |slot| Ok(open(slot)?.activate_named_go_local_opt_in(authorization)?))
+            .await?;
+        Ok(result)
     }
 
     #[cfg(feature = "fault-injection")]
@@ -1859,6 +1935,14 @@ impl ExecutionManager {
             .call(|store| Ok(open(store)?.stored_commands()?))
             .await?;
         for command in commands {
+            // Именованные команды доигрываются только после рукопожатия, где
+            // согласована возможность: старый хаб не должен их исполнить.
+            if matches!(
+                command.kind,
+                Some(Kind::GoStart(_) | Kind::GoInput(_) | Kind::GoSteer(_))
+            ) {
+                continue;
+            }
             // Команды задач ждут согласованного соединения: без него `route` отклонил бы
             // годную команду. Сеанс доиграет их при подключении.
             if matches!(
@@ -1919,9 +2003,20 @@ impl ExecutionManager {
     }
 
     pub async fn handle(&self, command: Command, accept: Accept) -> Result<(), ExecError> {
+        self.handle_with_outcome(command, accept).await.map(|_| ())
+    }
+
+    /// Тот же путь команды с явным безопасным исходом для будущей проводки хаба:
+    /// наружу выходит только класс и стабильный код, без квитанций и содержимого.
+    pub async fn handle_with_outcome(
+        &self,
+        command: Command,
+        accept: Accept,
+    ) -> Result<NamedGoOutcome, ExecError> {
+        let named = crate::go_execution::named_kind(&command).is_some();
         let _route = self.shared.route_lock.lock().await;
-        match accept {
-            Accept::Stored { .. } | Accept::Redelivered { .. } => {}
+        let outcome = match accept {
+            Accept::Stored { .. } | Accept::Redelivered { .. } => NamedGoOutcome::Admitted,
             Accept::Duplicate => {
                 let id = command.command_id.clone();
                 let state = self
@@ -1930,32 +2025,83 @@ impl ExecutionManager {
                     .call(move |store| Ok(open(store)?.command_state(&id)?))
                     .await?;
                 if state.is_none_or(|state| state.terminal) {
-                    return Ok(());
+                    return Ok(if named {
+                        NamedGoOutcome::Duplicate
+                    } else {
+                        NamedGoOutcome::NotNamed
+                    });
                 }
+                NamedGoOutcome::Duplicate
             }
-            Accept::Stale
-            | Accept::DroppedInvalidId
-            | Accept::Rejected { .. }
-            | Accept::Collision => return Ok(()),
-        }
-        self.route(command).await
+            Accept::Stale => {
+                return Ok(if named {
+                    NamedGoOutcome::Stale
+                } else {
+                    NamedGoOutcome::NotNamed
+                });
+            }
+            Accept::DroppedInvalidId => {
+                return Ok(if named {
+                    NamedGoOutcome::DroppedInvalidId
+                } else {
+                    NamedGoOutcome::NotNamed
+                });
+            }
+            Accept::Rejected { reason, .. } => {
+                return Ok(if named {
+                    NamedGoOutcome::Rejected { reason }
+                } else {
+                    NamedGoOutcome::NotNamed
+                });
+            }
+            Accept::Collision => return Ok(NamedGoOutcome::Collision),
+        };
+        self.route(command).await?;
+        Ok(if named {
+            outcome
+        } else {
+            NamedGoOutcome::NotNamed
+        })
     }
 
     async fn route(&self, command: Command) -> Result<(), ExecError> {
         let Some(kind) = &command.kind else {
             return Ok(());
         };
-        // Защищённые и именованные команды сейчас не поддерживаются: сохранённую
+        // Защищённые команды сейчас не поддерживаются: сохранённую
         // или повторную копию нельзя пустить прежним путём запуска или ввода.
-        if matches!(
-            kind,
-            Kind::GuardedStart(_)
-                | Kind::GuardedInput(_)
-                | Kind::GoStart(_)
-                | Kind::GoInput(_)
-                | Kind::GoSteer(_)
-        ) {
+        if matches!(kind, Kind::GuardedStart(_) | Kind::GuardedInput(_)) {
             return manager::reject_invalid(&self.shared, &command).await;
+        }
+        if crate::go_execution::named_kind(&command).is_some()
+            && self.shared.go_execution.load(Ordering::SeqCst)
+            && !self.shared.hub_go_execution.load(Ordering::SeqCst)
+        {
+            // Без согласования с текущим хабом сохранённая команда остаётся
+            // непогашенной: её доиграет сеанс с подходящим хабом.
+            return Ok(());
+        }
+        if let Kind::GoStart(go) = kind {
+            if !self.shared.go_execution.load(Ordering::SeqCst) {
+                return manager::reject_invalid(&self.shared, &command).await;
+            }
+            if self.shared.machine_shutdown.load(Ordering::SeqCst) {
+                tracing::info!(
+                    execution_id = %command.execution_id,
+                    kind = "start_held",
+                    "machine is shutting down; start waits for the next boot"
+                );
+                let mut held = self.shared.held_starts.lock().expect("held starts lock");
+                if !held
+                    .iter()
+                    .any(|known| known.command_id == command.command_id)
+                {
+                    held.push(command);
+                }
+                return Ok(());
+            }
+            let go = go.clone();
+            return self.start_named(command, go).await;
         }
         if let Kind::StartExecution(start) = kind {
             if self.shared.machine_shutdown.load(Ordering::SeqCst) {
@@ -2156,6 +2302,115 @@ impl ExecutionManager {
                 workdir: validated.workdir,
                 source: validated.source,
                 conversation_id,
+                named: None,
+            })),
+        );
+        Ok(())
+    }
+
+    async fn start_named(
+        &self,
+        command: Command,
+        go: canterlot_proto::worker::v1::GoStart,
+    ) -> Result<(), ExecError> {
+        let shared = &self.shared;
+        let (Some(binding), Some(start)) = (go.binding.clone(), go.start.clone()) else {
+            return manager::reject(shared, &command, "unsupported_command").await;
+        };
+        if !crate::go_execution::valid_binding_shape(&binding)
+            || !canterlot_proto::limits::valid_go_start(&go)
+            || !crate::go_execution::canonical_uuid(&command.command_id)
+            || !crate::go_execution::canonical_uuid(&command.execution_id)
+            || command.execution_generation == 0
+            || command.execution_generation > i64::MAX as u64
+            || !crate::go_execution::canonical_uuid(&start.conversation_id)
+            || !start.fork_from_native.is_empty()
+            || start.fork_recipe.is_some()
+        {
+            return manager::reject(shared, &command, "unsupported_command").await;
+        }
+        let (Ok(id), Ok(conversation_id)) = (
+            Uuid::parse_str(&command.execution_id),
+            Uuid::parse_str(&start.conversation_id),
+        ) else {
+            return manager::reject(shared, &command, "unsupported_command").await;
+        };
+        let existing = shared.actors.lock().expect("actors lock").get(&id).cloned();
+        if let Some(sender) = existing {
+            let _ = sender.send(Msg::Command(command));
+            return Ok(());
+        }
+        let (known, cancelled) = shared
+            .store
+            .call(move |store| {
+                let store = open(store)?;
+                Ok((
+                    store.ownership().get(id).is_some(),
+                    store.start_cancelled(id),
+                ))
+            })
+            .await?;
+        if known || cancelled {
+            return shared
+                .cj(
+                    vec![],
+                    vec![(command.command_id.clone(), command.dispatch_attempt)],
+                )
+                .await;
+        }
+        let validated = match manager::validate(shared, &command, &start, conversation_id).await? {
+            Ok(validated) => validated,
+            Err(reason) => {
+                tracing::warn!(
+                    execution_id = %command.execution_id,
+                    kind = "start_rejected",
+                    reason,
+                    "execution start rejected"
+                );
+                return manager::reject(shared, &command, reason).await;
+            }
+        };
+        let data_dir = shared.data_dir().await?.clone();
+        let verify_binding = binding.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            crate::go_execution::verify_registry_binding(&data_dir, &verify_binding)
+        })
+        .await
+        .map_err(|_| ExecError::Shutdown)?;
+        if let Err(reason) = verified {
+            return manager::reject(shared, &command, reason).await;
+        }
+        {
+            let mut infos = shared.infos.lock().expect("infos lock");
+            infos.insert(
+                id,
+                ExecInfo {
+                    conversation_id,
+                    generation: command.execution_generation,
+                    state: "starting".into(),
+                    outcome: String::new(),
+                    attached: false,
+                    attachment_epoch: 0,
+                    sj_journal_id: None,
+                    last_seq: 0,
+                    acked_seq: 0,
+                    retired: false,
+                    cj_terminal_seq: None,
+                    native_conversation_id: (!start.native_conversation_id.is_empty())
+                        .then(|| start.native_conversation_id.clone()),
+                    lost_journal: false,
+                },
+            );
+        }
+        self.spawn_actor(
+            id,
+            Start::Spawn(Box::new(manager::SpawnRequest {
+                command,
+                start,
+                workdir: validated.workdir,
+                source: validated.source,
+                conversation_id,
+                named: Some(binding),
             })),
         );
         Ok(())

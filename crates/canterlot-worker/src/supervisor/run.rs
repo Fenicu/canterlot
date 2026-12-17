@@ -9,7 +9,7 @@ use std::{
 use canterlot_proto::{
     goals::{GoalAction, GoalState},
     limits::{
-        BLOCK_FINAL_INLINE_MAX_BYTES, IPC_CAP_SESSION_CATALOG_CODEX_V1,
+        BLOCK_FINAL_INLINE_MAX_BYTES, IPC_CAP_GO_EXECUTION_V1, IPC_CAP_SESSION_CATALOG_CODEX_V1,
         IPC_CAP_SESSION_CATALOG_OPENCODE_V1, IPC_CAP_SESSION_CATALOG_PI_V1, IPC_PROTOCOL_VERSION,
         MAX_SESSION_CATALOG_ENTRIES, MAX_SESSION_CATALOG_REPLY_BYTES, valid_session_catalog_name,
     },
@@ -24,7 +24,7 @@ use canterlot_proto::{
         v1::{
             AdapterDiagnostic, BackgroundTask as ProtoBackgroundTask, BackgroundTaskKind,
             BackgroundTaskState, BackgroundWorkChanged, BlockDelta, BlockFinal, BlockIncomplete,
-            BlockMedia, BlockStarted, CompactionEvent, CompactionState, CompactionStatus,
+            BlockMedia, BlockStarted, Command, CompactionEvent, CompactionState, CompactionStatus,
             ContextProgress, DecisionApplied, DecisionNotApplied, DecisionTransmissionStarted,
             DecisionUnconfirmed, DeliverDecision, ForkCut, GoalChanged, InputAcceptanceUnconfirmed,
             InputAccepted, InputCancelLost, InputCancelWon, InputDispatchDeferred, InputRejected,
@@ -368,6 +368,13 @@ struct Supervisor {
     unconfirmed_cleanups: BTreeSet<String>,
     /// Выпускные рубильники: в бою всегда [`ReleaseGates::RELEASE`].
     release: ReleaseGates,
+    /// Неизменяемая привязка именованного исполнения Go; у прежних запусков нет.
+    go_binding: Option<canterlot_proto::worker::v1::GoExecutionBinding>,
+    /// Команда именованного запуска для идемпотентного повтора.
+    go_start_command: Option<String>,
+    /// Этот процесс уже заявлен именованным путём: обычный запуск и ввод
+    /// в него не принимаются даже при повреждённых или подсунутых конвертах.
+    named_only: bool,
     /// Единственный принятый запрос каталога исполнения, ждущий адаптера.
     pending_catalog: Option<PendingSessionCatalog>,
     /// Срок этого запроса: в бою всегда [`SESSION_CATALOG_TIMEOUT`].
@@ -399,10 +406,11 @@ fn attached_ipc_capabilities(release: ReleaseGates) -> Vec<String> {
     canterlot_proto::limits::IPC_CAPABILITIES
         .iter()
         .filter(|capability| {
-            release.project_skills_catalog()
+            (release.project_skills_catalog()
                 || (**capability != IPC_CAP_SESSION_CATALOG_CODEX_V1
                     && **capability != IPC_CAP_SESSION_CATALOG_PI_V1
-                    && **capability != IPC_CAP_SESSION_CATALOG_OPENCODE_V1)
+                    && **capability != IPC_CAP_SESSION_CATALOG_OPENCODE_V1))
+                && (release.go_execution() || **capability != IPC_CAP_GO_EXECUTION_V1)
         })
         .map(|capability| (*capability).to_owned())
         .collect()
@@ -516,6 +524,12 @@ fn input_text(command: &canterlot_proto::worker::v1::Command) -> Option<String> 
     let content = match &command.kind {
         Some(canterlot_proto::worker::v1::command::Kind::DeliverInput(input)) => &input.content,
         Some(canterlot_proto::worker::v1::command::Kind::SteerInput(steer)) => &steer.content,
+        Some(canterlot_proto::worker::v1::command::Kind::GoInput(go)) => {
+            &go.input.as_ref()?.content
+        }
+        Some(canterlot_proto::worker::v1::command::Kind::GoSteer(go)) => {
+            &go.steer.as_ref()?.content
+        }
         _ => return None,
     };
     Some(
@@ -541,6 +555,12 @@ fn input_settings(
         }
         Some(canterlot_proto::worker::v1::command::Kind::SteerInput(steer)) => {
             steer.settings.as_ref()
+        }
+        Some(canterlot_proto::worker::v1::command::Kind::GoInput(go)) => {
+            go.input.as_ref().and_then(|input| input.settings.as_ref())
+        }
+        Some(canterlot_proto::worker::v1::command::Kind::GoSteer(go)) => {
+            go.steer.as_ref().and_then(|steer| steer.settings.as_ref())
         }
         _ => None,
     };
@@ -587,6 +607,16 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         IpcServer::bind_socket(&socket, secret.clone(), rustix::process::getuid().as_raw()).await?;
     let pid = std::process::id();
     let start_ticks = crate::containment::start_ticks(pid)?;
+    #[cfg(feature = "test-seams")]
+    let release = if std::env::var_os("CANTERLOT_TEST_SEAMS_GO_EXECUTION").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        ReleaseGates::tests_with_go_execution()
+    } else {
+        ReleaseGates::RELEASE
+    };
+    #[cfg(not(feature = "test-seams"))]
+    let release = ReleaseGates::RELEASE;
     let (media_jobs, prepared) = media_preparer(exec_dir.clone());
     let (share_jobs, share_prepared) = share_preparer(exec_dir.clone());
     let mut supervisor = Supervisor {
@@ -666,7 +696,10 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         share_jobs,
         storage_retry: None,
         unconfirmed_cleanups: BTreeSet::new(),
-        release: ReleaseGates::RELEASE,
+        release,
+        go_binding: None,
+        go_start_command: None,
+        named_only: false,
         pending_catalog: None,
         session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
         // Продуктивная привязка контекста появится с доверенным launch
@@ -1482,6 +1515,7 @@ impl Supervisor {
                     return Ok(());
                 }
                 down::Msg::Deliver(_)
+                | down::Msg::GoDeliver(_)
                 | down::Msg::ShipFrom(_)
                 | down::Msg::SjAck(_)
                 | down::Msg::DeliverDecision(_)
@@ -1503,8 +1537,27 @@ impl Supervisor {
         }
         match message {
             down::Msg::Attach(_) => self.drop_connection(id),
-            down::Msg::StartCli(start) => self.start_cli(start).await?,
+            down::Msg::StartCli(start) => {
+                // Именованный процесс не запускает обычный CLI даже подсунутым
+                // конвертом; без именованного запуска прежний путь не меняется.
+                if self.named_only || self.go_binding.is_some() {
+                    return Ok(());
+                }
+                self.start_cli(start).await?
+            }
             down::Msg::Deliver(deliver) => {
+                // В именованное исполнение обычный конверт не превращается во
+                // ввод: только явный отказ без очереди и передачи.
+                if self.named_only || self.go_binding.is_some() {
+                    if let Some(command) = deliver.command {
+                        self.send(up::Msg::DeliverAck(DeliverAck {
+                            command_id: command.command_id,
+                            dispatch_attempt: command.dispatch_attempt,
+                            result: "invalid".into(),
+                        }));
+                    }
+                    return Ok(());
+                }
                 if matches!(
                     &deliver.command,
                     Some(command)
@@ -1549,12 +1602,19 @@ impl Supervisor {
             down::Msg::ShareResult(result) => self.on_share_result(result).await?,
             down::Msg::DeliverDecision(decision) => self.on_decision(decision).await?,
             down::Msg::AgentCallResult(result) => self.on_agent_call_result(result).await,
-            // Защищённые и именованные конверты пока не поддерживаются: без запуска,
+            // Защищённые конверты пока не поддерживаются: без запуска,
             // передачи, подтверждения и распаковки в прежние сообщения.
-            down::Msg::GuardedStart(_)
-            | down::Msg::GuardedInput(_)
-            | down::Msg::GoStart(_)
-            | down::Msg::GoDeliver(_) => {}
+            down::Msg::GuardedStart(_) | down::Msg::GuardedInput(_) => {}
+            down::Msg::GoStart(go) => {
+                if self.release.go_execution() {
+                    self.on_go_start(go).await?;
+                }
+            }
+            down::Msg::GoDeliver(go) => {
+                if self.release.go_execution() {
+                    self.on_go_deliver(go).await?;
+                }
+            }
             down::Msg::RequestSessionCatalog(request) => self.on_session_catalog(id, request),
         }
         Ok(())
@@ -1587,6 +1647,15 @@ impl Supervisor {
                     decision_id: decision.decision_id,
                     result: "execution_closed".into(),
                 }));
+            }
+            down::Msg::GoDeliver(go) => {
+                if let Some(command) = go.deliver.and_then(|deliver| deliver.command) {
+                    self.send(up::Msg::DeliverAck(DeliverAck {
+                        command_id: command.command_id,
+                        dispatch_attempt: command.dispatch_attempt,
+                        result: "execution_stopped".into(),
+                    }));
+                }
             }
             _ => {}
         }
@@ -2673,9 +2742,112 @@ impl Supervisor {
         table
     }
 
+    fn fail_named_start(&mut self, reason: &'static str) -> Result<(), SupervisorError> {
+        self.fail_start(reason)?;
+        self.begin_stop(StopCause::StartFailed, false)
+    }
+
+    async fn recheck_go_binding(
+        &self,
+        binding: &canterlot_proto::worker::v1::GoExecutionBinding,
+    ) -> Result<(), &'static str> {
+        let data_dir = crate::go_execution::data_dir_from_exec_dir(&self.exec_dir)?;
+        let binding = binding.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::go_execution::verify_registry_binding(&data_dir, &binding)
+        })
+        .await
+        .map_err(|_| "go_profile_state_invalid")?
+    }
+
+    async fn on_go_start(
+        &mut self,
+        go: canterlot_proto::worker::ipc::GoStart,
+    ) -> Result<(), SupervisorError> {
+        if !self.release.go_execution() {
+            return Ok(());
+        }
+        self.named_only = true;
+        let Some(binding) = go.binding.clone() else {
+            return self.fail_named_start("go_profile_binding_invalid");
+        };
+        let Some(start) = go.start.clone() else {
+            return self.fail_named_start("go_profile_binding_invalid");
+        };
+        let Some(command) = go.command.clone() else {
+            return self.fail_named_start("go_profile_binding_invalid");
+        };
+        let Some(canterlot_proto::worker::v1::command::Kind::GoStart(inner)) =
+            command.kind.as_ref()
+        else {
+            return self.fail_named_start("go_profile_binding_invalid");
+        };
+        let Some(inner_start) = inner.start.as_ref() else {
+            return self.fail_named_start("go_profile_binding_invalid");
+        };
+        let valid = crate::go_execution::valid_binding_shape(&binding)
+            && inner.binding.as_ref() == Some(&binding)
+            && canterlot_proto::limits::valid_go_start(inner)
+            && crate::go_execution::canonical_uuid(&command.command_id)
+            && crate::go_execution::canonical_uuid(&command.execution_id)
+            && command.execution_id == self.spec.execution_id.to_string()
+            && command.execution_generation == self.spec.generation
+            && command.dispatch_attempt > 0
+            && crate::go_execution::canonical_uuid(&inner_start.conversation_id)
+            && inner_start.conversation_id == self.spec.conversation_id.to_string()
+            && inner_start.fork_from_native.is_empty()
+            && inner_start.fork_recipe.is_none()
+            && inner_start.worktree.is_none()
+            && !start.fork_at_v1
+            && start.fork_recipe.is_none()
+            && start.fork_from_native.is_empty()
+            && start.profile == binding.harness
+            && start.profile == inner_start.harness
+            && start.workdir == inner_start.workdir
+            && start.model == binding.model
+            && start.model == inner_start.model
+            && start.effort == inner_start.effort
+            && start.permission_mode == inner_start.permission_mode
+            && start.instructions == inner_start.instructions
+            && start.native_conversation_id == inner_start.native_conversation_id
+            && start.isolate_mcp == inner_start.isolate_mcp
+            && start.fork_at_v1 == inner_start.fork_at
+            && start.canterlot_mcp == inner_start.canterlot_mcp
+            && start.disable_claude_auto_memory == inner_start.disable_claude_auto_memory;
+        if !valid {
+            return self.fail_named_start("go_profile_binding_invalid");
+        }
+        if self.start_attempted || self.started.is_some() {
+            if self.go_binding.as_ref() == Some(&binding)
+                && self.go_start_command.as_deref() == Some(command.command_id.as_str())
+                && let Some(started) = self.started.clone()
+            {
+                self.send(up::Msg::CliStarted(started));
+            }
+            return Ok(());
+        }
+        if !matches!(self.lifecycle, Lifecycle::Starting) {
+            return Ok(());
+        }
+        self.go_binding = Some(binding.clone());
+        self.go_start_command = Some(command.command_id.clone());
+        self.start_cli_impl(start, Some((binding, command))).await
+    }
+
     async fn start_cli(
         &mut self,
         start: canterlot_proto::worker::ipc::StartCli,
+    ) -> Result<(), SupervisorError> {
+        self.start_cli_impl(start, None).await
+    }
+
+    async fn start_cli_impl(
+        &mut self,
+        start: canterlot_proto::worker::ipc::StartCli,
+        named: Option<(
+            canterlot_proto::worker::v1::GoExecutionBinding,
+            canterlot_proto::worker::v1::Command,
+        )>,
     ) -> Result<(), SupervisorError> {
         if self.start_attempted {
             if let Some(started) = self.started.clone() {
@@ -2698,9 +2870,30 @@ impl Supervisor {
             pi: self.spec.pi.clone(),
             delegate_mcp_servers: self.spec.delegate_mcp_servers.clone(),
         };
-        let Some(mut adapter) = registry_with(&start.profile, &context) else {
-            self.fail_start("unknown_profile")?;
-            return self.begin_stop(StopCause::StartFailed, false);
+        let mut adapter = if let Some((binding, _)) = &named {
+            let data_dir = match crate::go_execution::data_dir_from_exec_dir(&self.exec_dir) {
+                Ok(data_dir) => data_dir,
+                Err(reason) => return self.fail_named_start(reason),
+            };
+            if let Err(reason) = self.recheck_go_binding(binding).await {
+                return self.fail_named_start(reason);
+            }
+            match crate::adapter::registry_with_named_go(
+                &start.profile,
+                &context,
+                &data_dir,
+                binding,
+            ) {
+                Ok(Some(adapter)) => adapter,
+                Ok(None) => return self.fail_named_start("go_profile_harness_disabled"),
+                Err(reason) => return self.fail_named_start(reason),
+            }
+        } else {
+            let Some(adapter) = registry_with(&start.profile, &context) else {
+                self.fail_start("unknown_profile")?;
+                return self.begin_stop(StopCause::StartFailed, false);
+            };
+            adapter
         };
         adapter.set_cli_version_probe(timers.cli_version_probe);
         adapter.set_cli_version_cache(self.spec.version_cache.clone().or_else(|| {
@@ -2855,8 +3048,127 @@ impl Supervisor {
         Ok(())
     }
 
+    fn valid_named_delivery(
+        &self,
+        binding: &canterlot_proto::worker::v1::GoExecutionBinding,
+        command: &Command,
+    ) -> bool {
+        if !self.release.go_execution()
+            || !crate::go_execution::valid_binding_shape(binding)
+            || self.go_binding.as_ref() != Some(binding)
+            || !crate::go_execution::canonical_uuid(&command.command_id)
+            || !crate::go_execution::canonical_uuid(&command.execution_id)
+            || command.execution_id != self.spec.execution_id.to_string()
+            || command.execution_generation != self.spec.generation
+            || command.dispatch_attempt == 0
+        {
+            return false;
+        }
+        let conversation = self.spec.conversation_id.to_string();
+        match &command.kind {
+            Some(canterlot_proto::worker::v1::command::Kind::GoInput(go)) => {
+                go.binding
+                    .as_ref()
+                    .is_some_and(|current| current == binding)
+                    && canterlot_proto::limits::valid_go_input(go)
+                    && go.input.as_ref().is_some_and(|input| {
+                        crate::go_execution::canonical_uuid(&input.input_id)
+                            && input.conversation_id == conversation
+                    })
+            }
+            Some(canterlot_proto::worker::v1::command::Kind::GoSteer(go)) => {
+                go.binding
+                    .as_ref()
+                    .is_some_and(|current| current == binding)
+                    && canterlot_proto::limits::valid_go_steer(go)
+                    && go.steer.as_ref().is_some_and(|steer| {
+                        crate::go_execution::canonical_uuid(&steer.input_id)
+                            && steer.conversation_id == conversation
+                            && (steer.expected_running_command_id.is_empty()
+                                || crate::go_execution::canonical_uuid(
+                                    &steer.expected_running_command_id,
+                                ))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    async fn on_go_deliver(
+        &mut self,
+        go: canterlot_proto::worker::ipc::GoDeliver,
+    ) -> Result<(), SupervisorError> {
+        let Some(deliver) = go.deliver else {
+            return Ok(());
+        };
+        let Some(command) = deliver.command else {
+            return Ok(());
+        };
+        let steer = matches!(
+            &command.kind,
+            Some(canterlot_proto::worker::v1::command::Kind::GoSteer(_))
+        );
+        let ack_result = |result: &str| {
+            up::Msg::DeliverAck(DeliverAck {
+                command_id: command.command_id.clone(),
+                dispatch_attempt: command.dispatch_attempt,
+                result: result.into(),
+            })
+        };
+        let valid = go
+            .binding
+            .as_ref()
+            .is_some_and(|binding| self.valid_named_delivery(binding, &command));
+        if !valid {
+            // Обычный конверт или чужая привязка не становятся вводом и не
+            // получают записи в журнале: только явный отказ без очереди.
+            self.send(ack_result("invalid"));
+            return Ok(());
+        }
+        if matches!(self.lifecycle, Lifecycle::Draining { .. }) {
+            self.send(ack_result("execution_closed"));
+            return Ok(());
+        }
+        if matches!(self.lifecycle, Lifecycle::Stopping(_)) {
+            self.send(ack_result("execution_stopped"));
+            return Ok(());
+        }
+        let id = Uuid::parse_str(&command.command_id).map_err(|_| SupervisorError::Spec)?;
+        let key = (id, command.dispatch_attempt);
+        if self.inputs.contains_key(&key) || self.transmitted.contains(&id) {
+            self.send(ack_result(if steer {
+                "steer_duplicate"
+            } else {
+                "duplicate"
+            }));
+            return Ok(());
+        }
+        let Some(binding) = self.go_binding.clone() else {
+            self.send(ack_result("invalid"));
+            return Ok(());
+        };
+        if let Err(reason) = self.recheck_go_binding(&binding).await {
+            self.record(Body::InputRejected(InputRejected {
+                command_id: command.command_id.clone(),
+                dispatch_attempt: command.dispatch_attempt,
+                reason: reason.into(),
+            }))?;
+            self.send(ack_result(if steer {
+                "steer_rejected"
+            } else {
+                "rejected"
+            }));
+            return Ok(());
+        }
+        if steer {
+            self.on_steer_command(command, deliver.files).await
+        } else {
+            self.accept_deliver_command(command, deliver.files);
+            Ok(())
+        }
+    }
+
     fn on_deliver(&mut self, deliver: canterlot_proto::worker::ipc::Deliver) {
-        let command = deliver.command;
         let ack = |command_id: String, attempt: u32, result: &str| {
             up::Msg::DeliverAck(DeliverAck {
                 command_id,
@@ -2864,7 +3176,9 @@ impl Supervisor {
                 result: result.into(),
             })
         };
-        let Some(command) = command else { return };
+        let Some(command) = deliver.command else {
+            return;
+        };
         // Связанная именованная команда, подсунутая в прежний Deliver, не становится
         // обычным вводом даже с испорченным содержимым: только явный отказ без запуска.
         if matches!(
@@ -2877,6 +3191,21 @@ impl Supervisor {
         ) {
             return self.send(ack(command.command_id, command.dispatch_attempt, "invalid"));
         }
+        self.accept_deliver_command(command, deliver.files);
+    }
+
+    fn accept_deliver_command(
+        &mut self,
+        command: Command,
+        files: Vec<canterlot_proto::worker::ipc::LocalFile>,
+    ) {
+        let ack = |command_id: String, attempt: u32, result: &str| {
+            up::Msg::DeliverAck(DeliverAck {
+                command_id,
+                dispatch_attempt: attempt,
+                result: result.into(),
+            })
+        };
         let parsed = Uuid::parse_str(&command.command_id).ok();
         let (Some(id), Some(text)) = (parsed, input_text(&command)) else {
             return self.send(ack(command.command_id, command.dispatch_attempt, "invalid"));
@@ -2894,6 +3223,10 @@ impl Supervisor {
             Some(canterlot_proto::worker::v1::command::Kind::DeliverInput(input)) => {
                 input.direct_owner_input
             }
+            Some(canterlot_proto::worker::v1::command::Kind::GoInput(go)) => go
+                .input
+                .as_ref()
+                .is_some_and(|input| input.direct_owner_input),
             _ => false,
         };
         let attempt = command.dispatch_attempt;
@@ -2933,8 +3266,7 @@ impl Supervisor {
                     state: InputState::Queued,
                     text,
                     accepted: false,
-                    files: deliver
-                        .files
+                    files: files
                         .into_iter()
                         .map(|f| LocalFile {
                             path: f.path.into(),
@@ -2966,6 +3298,14 @@ impl Supervisor {
         let Some(command) = deliver.command else {
             return Ok(());
         };
+        self.on_steer_command(command, deliver.files).await
+    }
+
+    async fn on_steer_command(
+        &mut self,
+        command: Command,
+        files: Vec<canterlot_proto::worker::ipc::LocalFile>,
+    ) -> Result<(), SupervisorError> {
         let ack = |command_id: String, attempt: u32, result: &str| {
             up::Msg::DeliverAck(DeliverAck {
                 command_id,
@@ -2976,10 +3316,15 @@ impl Supervisor {
         // Подтверждения steer каналу управления не нужны: итог едет записью
         // журнала, хаб маршрутизирует её по виду команды. Строки здесь ни с чем
         // не пересекаются, управляющая служба их игнорирует.
-        let Some(canterlot_proto::worker::v1::command::Kind::SteerInput(steer)) =
-            command.kind.clone()
-        else {
-            return Ok(());
+        let steer = match command.kind.clone() {
+            Some(canterlot_proto::worker::v1::command::Kind::SteerInput(steer)) => steer,
+            Some(canterlot_proto::worker::v1::command::Kind::GoSteer(go)) => {
+                let Some(steer) = go.steer else {
+                    return Ok(());
+                };
+                steer
+            }
+            _ => return Ok(()),
         };
         let (Ok(sid), Ok(_input_id), Some(text)) = (
             Uuid::parse_str(&command.command_id),
@@ -3055,8 +3400,7 @@ impl Supervisor {
                 state: InputState::Queued,
                 text,
                 accepted: false,
-                files: deliver
-                    .files
+                files: files
                     .into_iter()
                     .map(|f| LocalFile {
                         path: f.path.into(),
@@ -3306,6 +3650,27 @@ impl Supervisor {
             return Ok(());
         }
         while let Some(key) = self.queue.pop_front() {
+            if let Some(binding) = self.go_binding.clone() {
+                let candidate = self.inputs.get(&key).is_some_and(|input| {
+                    input.state == InputState::Queued
+                        && !self
+                            .cancel_marks
+                            .get(&key.0)
+                            .is_some_and(|from| key.1 >= *from)
+                });
+                if candidate && let Err(reason) = self.recheck_go_binding(&binding).await {
+                    if let Some(input) = self.inputs.get_mut(&key) {
+                        input.state = InputState::Done;
+                        input.text.clear();
+                    }
+                    self.record(Body::InputRejected(InputRejected {
+                        command_id: key.0.to_string(),
+                        dispatch_attempt: key.1,
+                        reason: reason.into(),
+                    }))?;
+                    continue;
+                }
+            }
             let Some(input) = self.inputs.get_mut(&key) else {
                 continue;
             };
@@ -5955,6 +6320,9 @@ mod tests {
             storage_retry: None,
             unconfirmed_cleanups: BTreeSet::new(),
             release: ReleaseGates::tests_with_project_skills_catalog(),
+            go_binding: None,
+            go_start_command: None,
+            named_only: false,
             pending_catalog: None,
             session_catalog_timeout: SESSION_CATALOG_TIMEOUT,
             late_fork: None,

@@ -21,8 +21,8 @@ use canterlot_proto::worker::{
     },
     v1::{
         CancelInput, Command, CompactionState, ContentBlock, DeliverDecision, DeliverInput,
-        Instructions, InterruptState, RecordBody, SettingsOverride, TextBlock, TodoStatus,
-        command::Kind, content_block, record_body::Body,
+        GoInput, GoStart, Instructions, InterruptState, RecordBody, SettingsOverride,
+        StartExecution, TextBlock, TodoStatus, command::Kind, content_block, record_body::Body,
     },
 };
 use canterlot_worker::supervisor::ipc::{read_message, write_message};
@@ -184,10 +184,42 @@ impl Harness {
     }
 
     async fn start_with(extra_env: &[(&str, &str)], stop_grace: &str, extra_spec: &str) -> Harness {
+        Self::start_layout(extra_env, stop_grace, extra_spec, false).await
+    }
+
+    async fn start_named_layout(
+        extra_env: &[(&str, &str)],
+        stop_grace: &str,
+        extra_spec: &str,
+    ) -> Harness {
+        Self::start_layout(extra_env, stop_grace, extra_spec, true).await
+    }
+
+    async fn start_layout(
+        extra_env: &[(&str, &str)],
+        stop_grace: &str,
+        extra_spec: &str,
+        named_layout: bool,
+    ) -> Harness {
         let root = TempDir::new().unwrap();
-        let exec_dir = root.path().join("exec");
-        fs::create_dir(&exec_dir).unwrap();
-        fs::set_permissions(&exec_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let exec_dir = if named_layout {
+            root.path().join("data/executions/exec")
+        } else {
+            root.path().join("exec")
+        };
+        if named_layout {
+            fs::create_dir_all(&exec_dir).unwrap();
+            for dir in [
+                root.path().join("data"),
+                root.path().join("data/executions"),
+                exec_dir.clone(),
+            ] {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        } else {
+            fs::create_dir(&exec_dir).unwrap();
+            fs::set_permissions(&exec_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let secret: Vec<u8> = (0..32).map(|_| rand_byte()).collect();
         fs::write(exec_dir.join("secret"), &secret).unwrap();
         fs::set_permissions(exec_dir.join("secret"), fs::Permissions::from_mode(0o600)).unwrap();
@@ -857,6 +889,261 @@ async fn start_pi_with_script(
         .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
         .await;
     (harness, pi)
+}
+
+/// Именованный профиль Pi в настоящем сопровождении: запуск идёт только по
+/// закреплённой версии реестра, обычный конверт отклоняется, повтор не дублирует ход.
+async fn start_named_pi() -> (Harness, TempDir, TempDir) {
+    let pi = TempDir::new().unwrap();
+    let owner = pi.path().join("owner");
+    let package = pi.path().join("pi-package");
+    fs::create_dir_all(&owner).unwrap();
+    fs::create_dir_all(&package).unwrap();
+    fs::set_permissions(&owner, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&package, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        package.join("package.json"),
+        r#"{"name":"@earendil-works/pi-coding-agent","version":"1.10.0"}"#,
+    )
+    .unwrap();
+    let script = canterlot_worker::adapter::pi::events::evidence_path("turn");
+    let fake = env!("CARGO_BIN_EXE_fake-pi");
+    let node = pi.path().join("node");
+    fs::write(
+        &node,
+        format!(
+            "#!/bin/sh\nexec '{}' --script '{}' \"$@\"\n",
+            fake,
+            script.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+    let runtime = tempfile::Builder::new()
+        .prefix("cl-named-rt-")
+        .tempdir_in("/dev/shm")
+        .unwrap();
+    fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime_text = runtime.path().to_string_lossy().into_owned();
+    let extra_spec = format!(
+        "[pi]\nexecutable = \"{fake}\"\nagent_dir = \"{}\"\npackage_dir = \"{}\"\nnode = \"{}\"\n",
+        owner.display(),
+        package.display(),
+        node.display()
+    );
+    let harness = Harness::start_named_layout(
+        &[
+            ("CANTERLOT_TEST_SEAMS_GO_EXECUTION", "1"),
+            ("XDG_RUNTIME_DIR", &runtime_text),
+        ],
+        "1s",
+        &extra_spec,
+    )
+    .await;
+    (harness, pi, runtime)
+}
+
+fn named_go_binding(
+    profile: &canterlot_worker::go_profiles::PublicProfile,
+) -> canterlot_proto::worker::v1::GoExecutionBinding {
+    canterlot_proto::worker::v1::GoExecutionBinding {
+        account: profile.account.clone(),
+        profile_id: profile.profile_id.clone(),
+        binding_revision: profile.binding_revision.clone(),
+        harness: "pi".into(),
+        model: "opencode-go/deepseek-v4.1-flash".into(),
+        pricing: canterlot_proto::worker::v1::GoPricing::Paid as i32,
+    }
+}
+
+async fn create_named_profile(harness: &Harness) -> canterlot_worker::go_profiles::PublicProfile {
+    let data = harness._root.path().join("data");
+    canterlot_worker::go_profiles::GoProfiles::new(data)
+        .create(
+            "go-primary",
+            &["pi".to_owned()],
+            true,
+            true,
+            b"synthetic-named-pi-key-446",
+        )
+        .expect("create named registry profile")
+}
+
+fn named_pi_start_commands(
+    harness: &Harness,
+    binding: &canterlot_proto::worker::v1::GoExecutionBinding,
+) -> (
+    canterlot_proto::worker::v1::Command,
+    canterlot_proto::worker::ipc::GoStart,
+) {
+    let workdir = harness._root.path().to_string_lossy().into_owned();
+    let instructions = Some(Instructions {
+        mode: "clean".into(),
+        ..Default::default()
+    });
+    let start = StartExecution {
+        conversation_id: harness.conversation_id.to_string(),
+        harness: binding.harness.clone(),
+        workdir: workdir.clone(),
+        model: binding.model.clone(),
+        effort: "low".into(),
+        permission_mode: "owner".into(),
+        instructions: instructions.clone(),
+        ..Default::default()
+    };
+    let command = Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        execution_id: harness.execution_id.to_string(),
+        execution_generation: 1,
+        kind: Some(Kind::GoStart(GoStart {
+            binding: Some(binding.clone()),
+            start: Some(start),
+        })),
+    };
+    let ipc = canterlot_proto::worker::ipc::GoStart {
+        binding: Some(binding.clone()),
+        start: Some(StartCli {
+            profile: binding.harness.clone(),
+            workdir,
+            native_conversation_id: String::new(),
+            model: binding.model.clone(),
+            effort: "low".into(),
+            permission_mode: "owner".into(),
+            instructions,
+            ..Default::default()
+        }),
+        command: Some(command.clone()),
+    };
+    (command, ipc)
+}
+
+#[tokio::test]
+async fn named_pi_ipc_executes_sealed_binding_and_rejects_plain_envelope() {
+    let (mut harness, _pi, _runtime) = start_named_pi().await;
+    let attached = harness.attach_and_ship(0).await;
+    assert!(
+        attached
+            .ipc_capabilities
+            .iter()
+            .any(|cap| cap == canterlot_proto::limits::IPC_CAP_GO_EXECUTION_V1)
+    );
+    let profile = create_named_profile(&harness).await;
+    let binding = named_go_binding(&profile);
+    let (_start_command, ipc_start) = named_pi_start_commands(&harness, &binding);
+    harness.send(down::Msg::GoStart(ipc_start)).await;
+    harness
+        .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
+        .await;
+
+    // Обычный конверт на именованном исполнении не становится вводом.
+    let plain = harness.command(Uuid::now_v7(), 1, "plain must fail", 1);
+    let plain_id = plain.command_id.clone();
+    let ack = harness.deliver_command(plain).await;
+    assert_eq!(ack.result, "invalid");
+    assert!(harness.records.values().all(|body| !matches!(
+        body,
+        Body::TransmissionStarted(fact) if fact.command_id == plain_id
+    )));
+
+    let input_id = Uuid::now_v7();
+    let input = Command {
+        command_id: input_id.to_string(),
+        dispatch_attempt: 1,
+        execution_id: harness.execution_id.to_string(),
+        execution_generation: 1,
+        kind: Some(Kind::GoInput(GoInput {
+            binding: Some(binding.clone()),
+            input: Some(DeliverInput {
+                input_id: Uuid::now_v7().to_string(),
+                conversation_id: harness.conversation_id.to_string(),
+                content: vec![ContentBlock {
+                    block: Some(content_block::Block::Text(TextBlock {
+                        text: "Say hi".into(),
+                    })),
+                }],
+                ..Default::default()
+            }),
+        })),
+    };
+    let deliver = canterlot_proto::worker::ipc::GoDeliver {
+        binding: Some(binding.clone()),
+        deliver: Some(canterlot_proto::worker::ipc::Deliver {
+            command: Some(input.clone()),
+            files: Vec::new(),
+        }),
+    };
+    harness.send(down::Msg::GoDeliver(deliver.clone())).await;
+    let ack = match harness
+        .next_message(|message| matches!(message, up::Msg::DeliverAck(_)))
+        .await
+    {
+        up::Msg::DeliverAck(ack) => ack,
+        _ => unreachable!(),
+    };
+    assert_eq!(ack.result, "accepted_for_gate");
+    let bodies = harness
+        .wait_records("named turn finished", |b| run_finished(b, input_id))
+        .await;
+    assert_eq!(transmissions(&bodies, input_id), 1);
+    assert!(
+        bodies.iter().any(|body| matches!(
+            body,
+            Body::InputAccepted(fact) if fact.command_id == input_id.to_string()
+        )),
+        "{bodies:?}"
+    );
+    assert!(
+        bodies.iter().all(|body| !matches!(
+            body,
+            Body::TransmissionStarted(fact) if fact.command_id == plain_id
+        )),
+        "plain envelope never reached the adapter"
+    );
+    harness.send(down::Msg::GoDeliver(deliver)).await;
+    let duplicate = match harness
+        .next_message(|message| matches!(message, up::Msg::DeliverAck(_)))
+        .await
+    {
+        up::Msg::DeliverAck(ack) => ack,
+        _ => unreachable!(),
+    };
+    assert_eq!(duplicate.result, "duplicate");
+    assert_eq!(transmissions(&bodies, input_id), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn named_pi_start_with_stale_revision_fails_before_cli_start() {
+    let (mut harness, _pi, _runtime) = start_named_pi().await;
+    harness.attach_and_ship(0).await;
+    let profile = create_named_profile(&harness).await;
+    let mut binding = named_go_binding(&profile);
+    binding.binding_revision = Uuid::now_v7().to_string();
+    let (_command, ipc_start) = named_pi_start_commands(&harness, &binding);
+    harness.send(down::Msg::GoStart(ipc_start)).await;
+    let bodies = harness
+        .wait_records("stale named start refused", |b| {
+            b.iter().any(
+                |body| matches!(body, Body::AdapterDiagnostic(fact)
+                    if fact.kind == "start_failed" && fact.event_type == "go_profile_revision_stale"),
+            )
+        })
+        .await;
+    assert!(
+        bodies
+            .iter()
+            .all(|body| !matches!(body, Body::ExecutionState(fact) if fact.state == "running")),
+        "stale binding never reaches a running CLI: {bodies:?}"
+    );
+    assert!(
+        harness
+            .others
+            .iter()
+            .all(|message| !matches!(message.msg, Some(up::Msg::CliStarted(_)))),
+        "no positive start acknowledgement for stale binding"
+    );
+    harness.shutdown().await;
 }
 
 async fn start_pi_compaction(script: &str, flags: &str) -> (Harness, TempDir, TempDir) {

@@ -207,6 +207,7 @@ pub(super) fn spawn_supervisor(
     configured_build_jobs: Option<u32>,
     lease_socket: Option<&Path>,
     worker_bin: &Path,
+    test_go_execution: bool,
 ) -> std::io::Result<Spawned> {
     let build_jobs = build_jobs_env(
         configured_build_jobs,
@@ -244,6 +245,12 @@ pub(super) fn spawn_supervisor(
             command.env(crate::containment::LEASE_SOCKET_ENV, socket);
         }
         command.env(crate::containment::WORKER_BIN_ENV, worker_bin);
+        #[cfg(feature = "test-seams")]
+        if test_go_execution {
+            command.env("CANTERLOT_TEST_SEAMS_GO_EXECUTION", "1");
+        }
+        #[cfg(not(feature = "test-seams"))]
+        let _ = test_go_execution;
         // Сопровождение само войдёт в подcgroup агентов до запуска CLI: воркер не успевает
         // записать pid после `spawn`, а дерево CLI должно целиком попасть под предел.
         if let Some(procs) = crate::machine::cgroup_isolation::agents_procs() {
@@ -393,6 +400,7 @@ mod tests {
             Some(1),
             None,
             std::path::Path::new("/bin/true"),
+            false,
         );
         assert!(child.is_ok(), "{:?}", child.err());
         drop(child);
@@ -407,7 +415,7 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut child =
-            spawn_supervisor(&script, directory.path(), Some(1), None, &script).unwrap();
+            spawn_supervisor(&script, directory.path(), Some(1), None, &script, false).unwrap();
         let pid = child.id().expect("supervisor pid");
         let value = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).unwrap();
         assert_eq!(

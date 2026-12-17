@@ -675,16 +675,35 @@ fn clear_truncated(dir: &Path) -> Result<(), JournalError> {
     Ok(())
 }
 
-/// Свободен ли журнал: нет ли живого писателя. Замок берётся и сразу отпускается,
-/// поэтому журнал умершего владельца можно прочитать, не открывая на запись.
+/// Свободен ли журнал: нет ли живого писателя. Только чтение: файл замка не создаётся,
+/// ссылка на его месте не разыменовывается, а существующий замок пробуется неблокирующе.
+/// Так журнал умершего владельца можно прочитать, ничего не меняя на диске.
 pub fn is_unlocked(dir: &Path) -> Result<bool, JournalError> {
-    match lock_directory(dir) {
-        Ok(lock) => {
-            drop(lock);
-            Ok(true)
-        }
-        Err(JournalError::Locked) => Ok(false),
-        Err(error) => Err(error),
+    let lock_path = dir.join("lock");
+    let metadata = match fs::symlink_metadata(&lock_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.file_type().is_file() {
+        return Err(JournalError::NotAJournal);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW | O_NONBLOCK: не идти по ссылке и не ждать на FIFO.
+        #[cfg(target_os = "linux")]
+        options.custom_flags(0x20000 | 0x800);
+        #[cfg(not(target_os = "linux"))]
+        options.custom_flags(0x800);
+    }
+    let lock = options.open(&lock_path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(JournalError::Io(error)),
     }
 }
 

@@ -1633,6 +1633,59 @@ pub fn known_harness(profile: &str) -> bool {
     false
 }
 
+/// Создаёт адаптер именованного исполнения Go только из проверенной
+/// закреплённой версии реестра, а не из строки профиля. Ключ и путь профиля
+/// остаются внутри локального реестра и адаптера.
+pub(crate) fn registry_with_named_go(
+    profile: &str,
+    ctx: &AdapterContext,
+    data_dir: &std::path::Path,
+    binding: &canterlot_proto::worker::v1::GoExecutionBinding,
+) -> Result<Option<Box<dyn Adapter>>, &'static str> {
+    if !canterlot_proto::limits::valid_go_binding(binding) || profile != binding.harness {
+        return Err("go_profile_binding_invalid");
+    }
+    let allowed_models = vec![binding.model.clone()];
+    match profile {
+        "pi" => {
+            let Some(cfg) = ctx.pi.clone() else {
+                return Err("go_profile_config_missing");
+            };
+            let named = pi::go_profile::GoProfileBinding::new(
+                data_dir,
+                &binding.account,
+                &binding.profile_id,
+                &binding.binding_revision,
+                allowed_models,
+            )?;
+            let adapter = pi::PiAdapter::new(cfg, ctx.exec_dir.clone(), ctx.transmit_deadline)
+                .with_ready_wait(ctx.ready_deadline)
+                .with_delegate_mcp_servers(&ctx.delegate_mcp_servers)
+                .with_data_dir(data_dir.to_path_buf())
+                .with_go_profile(named);
+            Ok(Some(Box::new(adapter)))
+        }
+        "opencode" => {
+            let Some(cfg) = ctx.opencode.clone() else {
+                return Err("go_profile_config_missing");
+            };
+            let lease = opencode::go_warmup::GoOpenCodeLease::from_registry(
+                &crate::go_profiles::GoProfiles::new(data_dir),
+                &binding.account,
+                &binding.profile_id,
+                &binding.binding_revision,
+            )
+            .map_err(|error| error.code())?;
+            let adapter =
+                opencode::OpenCodeAdapter::new(cfg, ctx.exec_dir.clone(), ctx.transmit_deadline)
+                    .with_delegate_mcp_servers(&ctx.delegate_mcp_servers)
+                    .with_go_registry_profile(lease, allowed_models)?;
+            Ok(Some(Box::new(adapter)))
+        }
+        _ => Err("go_profile_harness_disabled"),
+    }
+}
+
 pub fn registry_with(profile: &str, ctx: &AdapterContext) -> Option<Box<dyn Adapter>> {
     if profile == "claude_code" {
         return ctx.claude_code.clone().map(|cfg| {

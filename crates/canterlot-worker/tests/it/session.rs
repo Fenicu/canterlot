@@ -2645,6 +2645,31 @@ fn remote_spawn_capability_is_advertised() {
 /// Выпуск не объявляет каталог навыков проекта даже с настроенными харнессами.
 /// Возможность остаётся в протоколе и включается только тестовым швом.
 #[test]
+fn released_worker_does_not_advertise_go_execution() {
+    let config: WorkerConfig = toml::from_str(
+        r#"
+hub_url = "https://localhost:1"
+ca_cert = "/srv/ca.pem"
+token_file = "/srv/token"
+machine_id = "00000000-0000-0000-0000-000000000001"
+installation_id = "00000000-0000-0000-0000-000000000002"
+restore_generation = "00000000-0000-0000-0000-000000000003"
+data_dir = "/srv/store"
+[pi]
+executable = "/opt/pi"
+[opencode]
+executable = "/opt/opencode"
+"#,
+    )
+    .unwrap();
+    let capabilities = canterlot_worker::session::advertised_capabilities(&config, true);
+    assert!(
+        !capabilities.iter().any(|cap| cap == "go_execution_v1"),
+        "released worker must not advertise named Go execution"
+    );
+}
+
+#[test]
 fn released_worker_does_not_advertise_project_skills_catalog() {
     let config: WorkerConfig = toml::from_str(
         r#"
@@ -2680,6 +2705,239 @@ executable = "/opt/opencode"
             .iter()
             .any(|cap| cap == "session_catalog_opencode_v1")
     );
+}
+
+fn create_synthetic_go_profile(config: &WorkerConfig) {
+    canterlot_worker::go_profiles::GoProfiles::new(config.data_dir.clone())
+        .create(
+            "alpha",
+            &["pi".to_owned()],
+            true,
+            true,
+            b"synthetic-go-profile-key-0000000000000000",
+        )
+        .expect("create synthetic named Go profile");
+}
+
+fn private_registry_file(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn write_empty_go_registry(data_dir: &Path) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let registry = data_dir.join("go-profiles");
+    fs::create_dir(&registry).unwrap();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(registry.join("registry.lock"))
+        .unwrap();
+    drop(lock);
+    private_registry_file(
+        &registry.join("manifest.json"),
+        b"{\"version\":1,\"profiles\":{}}",
+    );
+}
+
+async fn assert_legacy_without_named_go(
+    mut hub: ProtocolHub,
+    store: WorkerStore,
+    label: &'static str,
+) {
+    use canterlot_proto::worker::v1::{
+        CancelInput, Command, ControlDown, command, control_down, control_up, record_body,
+    };
+    use support::Observed;
+    let data_dir = hub.config.data_dir.clone();
+    let worker = Worker::new(hub.config.clone(), store)
+        .with_release_gates(canterlot_proto::release::ReleaseGates::tests_with_go_execution());
+    let (stop, mut state, join) = start_worker(worker, data_dir.join("runtime"));
+    wait_state(&mut state, SessionState::Live).await;
+    let hello = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Observed::Hello(hello, _) = hub.event().await
+                && hello.stream_kind == canterlot_proto::worker::v1::StreamKind::Control as i32
+            {
+                break hello;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !hello
+            .optional_capabilities
+            .iter()
+            .any(|cap| cap == "go_execution_v1"),
+        "{label}: named Go capability advertised without verified local profile"
+    );
+    let hub_toml = fs::read_to_string(data_dir.join("hub.toml")).unwrap();
+    assert!(
+        !hub_toml.contains("version = 3"),
+        "{label}: floor three promoted without verified local profile"
+    );
+    assert!(
+        !data_dir.join(".bound-reader-floor.toml").exists(),
+        "{label}: floor three witness written without verified local profile"
+    );
+    let legacy_id = Uuid::now_v7().to_string();
+    let legacy = Command {
+        command_id: legacy_id.clone(),
+        dispatch_attempt: 1,
+        execution_id: Uuid::now_v7().to_string(),
+        execution_generation: 1,
+        kind: Some(command::Kind::CancelInput(CancelInput::default())),
+    };
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::Command(legacy)),
+    })
+    .await;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            if let Observed::Control(message) = hub.event().await
+                && let Some(control_up::Msg::CjRecords(batch)) = message.msg
+                && batch.records.iter().any(|record| {
+                    matches!(
+                        record.body.as_ref().and_then(|body| body.body.as_ref()),
+                        Some(record_body::Body::CommandStored(fact))
+                            if fact.command_id == legacy_id
+                    )
+                })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
+async fn named_go_test_seam_without_local_profile_keeps_legacy_store_and_no_capability() {
+    let (hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["go_execution_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    let data_dir = hub.config.data_dir.clone();
+    assert_legacy_without_named_go(hub, store, "absent registry").await;
+    assert!(
+        !data_dir.join("go-profiles").exists(),
+        "profile check created the local registry"
+    );
+}
+
+#[tokio::test]
+async fn named_go_empty_local_registry_keeps_legacy_store() {
+    let (hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["go_execution_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    write_empty_go_registry(&hub.config.data_dir);
+    assert_legacy_without_named_go(hub, store, "empty registry").await;
+}
+
+#[tokio::test]
+async fn named_go_malformed_local_registry_keeps_legacy_store() {
+    let (hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["go_execution_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    write_empty_go_registry(&hub.config.data_dir);
+    private_registry_file(
+        &hub.config.data_dir.join("go-profiles/manifest.json"),
+        b"{\"version\":1,\"profiles\":",
+    );
+    assert_legacy_without_named_go(hub, store, "malformed registry").await;
+}
+
+#[tokio::test]
+async fn named_go_unverified_local_profile_keeps_legacy_store() {
+    let (hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["go_execution_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    create_synthetic_go_profile(&hub.config);
+    let profiles = canterlot_worker::go_profiles::GoProfiles::new(hub.config.data_dir.clone());
+    let lease = profiles.acquire("alpha").unwrap();
+    let key_file = lease.key_file().to_path_buf();
+    drop(lease);
+    fs::remove_file(key_file).unwrap();
+    assert_legacy_without_named_go(hub, store, "unverified profile").await;
+}
+
+#[tokio::test]
+async fn named_go_contended_local_profile_keeps_legacy_store_without_waiting() {
+    use rustix::fs::{FlockOperation, flock};
+    let (hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["go_execution_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    create_synthetic_go_profile(&hub.config);
+    let profiles = canterlot_worker::go_profiles::GoProfiles::new(hub.config.data_dir.clone());
+    let lease = profiles.acquire("alpha").unwrap();
+    let lock_path = lease.profile_root().join("lock");
+    drop(lease);
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    flock(&held, FlockOperation::NonBlockingLockExclusive).unwrap();
+    assert_legacy_without_named_go(hub, store, "contended profile").await;
+    drop(held);
+}
+
+#[tokio::test]
+async fn named_go_test_seam_activates_floor_three_before_advertising_capability() {
+    use crate::support::Observed;
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["go_execution_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    create_synthetic_go_profile(&hub.config);
+    let worker = Worker::new(hub.config.clone(), store)
+        .with_release_gates(canterlot_proto::release::ReleaseGates::tests_with_go_execution());
+    let (stop, mut state, join) = start_worker(worker, hub.config.data_dir.join("runtime"));
+    wait_state(&mut state, SessionState::Live).await;
+    let hello = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Observed::Hello(hello, _) = hub.event().await
+                && hello.stream_kind == canterlot_proto::worker::v1::StreamKind::Control as i32
+            {
+                break hello;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        hello
+            .optional_capabilities
+            .iter()
+            .any(|cap| cap == "go_execution_v1"),
+        "activated local opt-in advertises named Go execution"
+    );
+    let hub_toml = fs::read_to_string(hub.config.data_dir.join("hub.toml")).unwrap();
+    assert!(
+        hub_toml.contains("version = 3"),
+        "activation performed the durable floor transition: {hub_toml}"
+    );
+    assert_eq!(
+        fs::read(hub.config.data_dir.join(".bound-reader-floor.toml")).unwrap(),
+        b"version = 3\n"
+    );
+    stop_worker(stop, join).await;
 }
 
 #[tokio::test]

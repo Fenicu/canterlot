@@ -8,7 +8,7 @@ use std::{
 
 use canterlot_proto::{
     limits::{
-        IPC_CAP_COMPACT, IPC_CAP_GOALS, IPC_CAP_GUARDED_INTERRUPT,
+        IPC_CAP_COMPACT, IPC_CAP_GO_EXECUTION_V1, IPC_CAP_GOALS, IPC_CAP_GUARDED_INTERRUPT,
         IPC_CAP_SESSION_CATALOG_CODEX_V1, IPC_CAP_SESSION_CATALOG_OPENCODE_V1,
         IPC_CAP_SESSION_CATALOG_PI_V1, IPC_CAP_SHUTDOWN_STOP, IPC_CAP_STEER, IPC_MAX_MESSAGE_BYTES,
         IPC_PROTOCOL_VERSION,
@@ -23,10 +23,10 @@ use canterlot_proto::{
         v1::{
             AttachmentFailed, AttachmentReady, AttachmentRef, CancelInput, Command,
             CommandRejected, CompactionState, CompactionStatus, ContentBlock, DecisionNotApplied,
-            ExecutionState, InputCancelLost, InputCancelWon, InputDispatchDeferred, InputWithdrawn,
-            InterruptState, InterruptStatus, MediaHeader, RemoveWorktree, RequestSessionCatalog,
-            SessionCatalogReply, StartExecution, WithdrawInput, WorktreeRemoved, command::Kind,
-            content_block, record_body::Body,
+            ExecutionState, GoExecutionBinding, InputCancelLost, InputCancelWon,
+            InputDispatchDeferred, InputWithdrawn, InterruptState, InterruptStatus, MediaHeader,
+            RemoveWorktree, RequestSessionCatalog, SessionCatalogReply, StartExecution,
+            WithdrawInput, WorktreeRemoved, command::Kind, content_block, record_body::Body,
         },
     },
 };
@@ -144,6 +144,8 @@ pub(super) struct SpawnRequest {
     /// Проверенный исходный каталог, если рабочую копию надо подготовить перед запуском.
     pub source: Option<PathBuf>,
     pub conversation_id: Uuid,
+    /// Неизменяемая именованная привязка Go; `None` — прежний путь запуска.
+    pub named: Option<GoExecutionBinding>,
 }
 
 pub(super) enum Start {
@@ -1256,6 +1258,11 @@ pub(super) async fn reject(
     reason: &str,
 ) -> Result<(), ExecError> {
     let id = Uuid::parse_str(&command.execution_id).ok();
+    let reason = if crate::go_execution::named_kind(command).is_some() {
+        crate::store::normalize_named_rejection_reason(reason)
+    } else {
+        reason
+    };
     let fact = Body::CommandRejected(CommandRejected {
         command_id: command.command_id.clone(),
         dispatch_attempt: command.dispatch_attempt,
@@ -1647,6 +1654,8 @@ pub(super) struct Actor {
     pending_catalogs: HashMap<String, PendingCatalogRequest>,
     /// Номер текущей живой привязки: запрос с другим номером не уходит в IPC.
     attachment_epoch: u64,
+    /// Именованная привязка Go этого исполнения; у прежних исполнений нет.
+    go_binding: Option<GoExecutionBinding>,
 }
 
 impl Actor {
@@ -1700,6 +1709,7 @@ impl Actor {
             reconnect_at: None,
             pending_catalogs: HashMap::new(),
             attachment_epoch,
+            go_binding: None,
         }
     }
 
@@ -1886,6 +1896,7 @@ impl Actor {
                 self.supervisor = Some((record.supervisor_pid, record.supervisor_start_ticks));
                 self.cli_started = record.cli_pid != 0;
                 self.start_cli_sent = self.cli_started;
+                self.go_binding = record.go_binding.clone();
                 self.relink(linked);
             }
         }
@@ -1969,7 +1980,9 @@ impl Actor {
             workdir,
             source,
             conversation_id,
+            named,
         } = request;
+        self.go_binding = named.clone();
         self.start_command = Some(command.clone());
         self.start = Some(start.clone());
         self.validated_source = source.clone();
@@ -2104,8 +2117,10 @@ impl Actor {
             ipc_protocol_version: IPC_PROTOCOL_VERSION,
             phase: OwnershipPhase::Spawning as i32,
             native_conversation_id: start.native_conversation_id.clone(),
+            go_binding: named.clone(),
             ..Default::default()
         };
+        let issuance_guard = self.shared.issuance.clone().read_owned().await;
         self.shared
             .store
             .call(move |store| {
@@ -2137,6 +2152,7 @@ impl Actor {
             self.shared.config.build_jobs,
             lease_socket.as_deref(),
             &worker_bin,
+            self.shared.go_execution.load(Ordering::SeqCst),
         ) {
             Ok(child) => child,
             Err(_) => {
@@ -2145,6 +2161,7 @@ impl Actor {
                     .await;
             }
         };
+        drop(issuance_guard);
         let pid = child.id().ok_or(ExecError::Verify("child_pid"))?;
         // Личность процесса ложится в запись до подключения: сбой IPC при рестарте
         // не выдаст живое сопровождение за пропавшее. Загрузку запись уже несёт.
@@ -2172,6 +2189,19 @@ impl Actor {
                     .await;
             }
         };
+        if named.is_some() {
+            let advertised = linked
+                .attached
+                .ipc_capabilities
+                .iter()
+                .any(|cap| cap == IPC_CAP_GO_EXECUTION_V1);
+            if !advertised {
+                child.kill().await?;
+                return self
+                    .spawn_failed(&command, true, "capability_missing")
+                    .await;
+            }
+        }
         let (supervisor_pid, ticks, journal) = (
             linked.attached.pid,
             linked.attached.start_ticks,
@@ -2190,10 +2220,41 @@ impl Actor {
         self.drain_mailbox();
         if self.stop_pending() {
             self.mark_start_terminal().await?;
+        } else if named.is_some() {
+            self.send_go_start(&command, &start, &workdir).await?;
         } else {
             self.send_start_cli(&start, &workdir).await?;
         }
         Ok(true)
+    }
+
+    fn start_cli_message(&self, start: &StartExecution, workdir: &Path) -> StartCli {
+        StartCli {
+            profile: start.harness.clone(),
+            workdir: workdir.to_string_lossy().into_owned(),
+            native_conversation_id: start.native_conversation_id.clone(),
+            model: start.model.clone(),
+            effort: start.effort.clone(),
+            permission_mode: start.permission_mode.clone(),
+            instructions: start.instructions.clone(),
+            pilot_v1: start.capabilities.iter().any(|c| c == "pilot_v1"),
+            todo_v1: start.capabilities.iter().any(|c| c == "todo_v1"),
+            compact_v1: start.capabilities.iter().any(|c| c == "compact_v1"),
+            background_v1: start.capabilities.iter().any(|c| c == "background_v1"),
+            session_tools_v1: start.capabilities.iter().any(|c| c == "session_tools_v1"),
+            isolate_mcp: start.isolate_mcp,
+            mcp_servers_v1: start.capabilities.iter().any(|c| c == "mcp_servers_v1"),
+            send_now_v1: start.capabilities.iter().any(|c| c == "send_now_v1"),
+            prompt_suggestions: prompt_suggestions_enabled(start),
+            inline_suggestion_revision: inline_suggestion_revision(start),
+            multiple_choice_root: multiple_choice_root(start),
+            fork_from_native: start.fork_from_native.clone(),
+            fork_recipe: start.fork_recipe.clone(),
+            fork_at_v1: start.fork_at,
+            canterlot_mcp: start.canterlot_mcp.clone(),
+            disable_claude_auto_memory: start.disable_claude_auto_memory,
+            source_workdir: start_cli_source(start, self.validated_source.as_deref()),
+        }
     }
 
     async fn send_start_cli(
@@ -2201,32 +2262,29 @@ impl Actor {
         start: &StartExecution,
         workdir: &Path,
     ) -> Result<(), ExecError> {
+        let message = self.start_cli_message(start, workdir);
+        self.start_cli_sent = self.send(down::Msg::StartCli(message)).await;
+        Ok(())
+    }
+
+    async fn send_go_start(
+        &mut self,
+        command: &Command,
+        start: &StartExecution,
+        workdir: &Path,
+    ) -> Result<(), ExecError> {
+        let Some(binding) = self.go_binding.clone() else {
+            return reject(&self.shared, command, "unsupported_command").await;
+        };
+        if !self.ipc_caps.contains(IPC_CAP_GO_EXECUTION_V1) {
+            return reject(&self.shared, command, CAPABILITY_MISSING).await;
+        }
+        let start_cli = self.start_cli_message(start, workdir);
         self.start_cli_sent = self
-            .send(down::Msg::StartCli(StartCli {
-                profile: start.harness.clone(),
-                workdir: workdir.to_string_lossy().into_owned(),
-                native_conversation_id: start.native_conversation_id.clone(),
-                model: start.model.clone(),
-                effort: start.effort.clone(),
-                permission_mode: start.permission_mode.clone(),
-                instructions: start.instructions.clone(),
-                pilot_v1: start.capabilities.iter().any(|c| c == "pilot_v1"),
-                todo_v1: start.capabilities.iter().any(|c| c == "todo_v1"),
-                compact_v1: start.capabilities.iter().any(|c| c == "compact_v1"),
-                background_v1: start.capabilities.iter().any(|c| c == "background_v1"),
-                session_tools_v1: start.capabilities.iter().any(|c| c == "session_tools_v1"),
-                isolate_mcp: start.isolate_mcp,
-                mcp_servers_v1: start.capabilities.iter().any(|c| c == "mcp_servers_v1"),
-                send_now_v1: start.capabilities.iter().any(|c| c == "send_now_v1"),
-                prompt_suggestions: prompt_suggestions_enabled(start),
-                inline_suggestion_revision: inline_suggestion_revision(start),
-                multiple_choice_root: multiple_choice_root(start),
-                fork_from_native: start.fork_from_native.clone(),
-                fork_recipe: start.fork_recipe.clone(),
-                fork_at_v1: start.fork_at,
-                canterlot_mcp: start.canterlot_mcp.clone(),
-                disable_claude_auto_memory: start.disable_claude_auto_memory,
-                source_workdir: start_cli_source(start, self.validated_source.as_deref()),
+            .send(down::Msg::GoStart(canterlot_proto::worker::ipc::GoStart {
+                binding: Some(binding),
+                start: Some(start_cli),
+                command: Some(command.clone()),
             }))
             .await;
         Ok(())
@@ -2816,7 +2874,7 @@ impl Actor {
                     return Ok(());
                 };
                 match files {
-                    Ok(files) => self.deliver(fetch.command.clone(), files).await,
+                    Ok(files) => self.deliver(fetch.command.clone(), files, false).await,
                     Err(_) => reject(&self.shared, &fetch.command, "attachment_unavailable").await,
                 }
             }
@@ -3127,6 +3185,19 @@ impl Actor {
                 return Err(io::Error::other("injected actor failure").into());
             }
         }
+        if matches!(
+            command.kind,
+            Some(Kind::GoStart(_) | Kind::GoInput(_) | Kind::GoSteer(_))
+        ) {
+            if !self.shared.go_execution.load(Ordering::SeqCst) {
+                return reject(&self.shared, &command, "unsupported_command").await;
+            }
+            if !self.shared.hub_go_execution.load(Ordering::SeqCst) {
+                // Доигрывание сохранённой именованной команды без согласованной
+                // возможности оставляет её в хранилище и ничего не меняет.
+                return Ok(());
+            }
+        }
         if self.link.is_none()
             && !self.finished
             && !matches!(
@@ -3135,12 +3206,9 @@ impl Actor {
                     Kind::CancelInput(_)
                         | Kind::WithdrawInput(_)
                         | Kind::StopExecution(_)
-                        // Защищённые и именованные команды не ждут связи: отклоняются ниже.
+                        // Защищённые команды не ждут связи: отклоняются ниже.
                         | Kind::GuardedStart(_)
                         | Kind::GuardedInput(_)
-                        | Kind::GoStart(_)
-                        | Kind::GoInput(_)
-                        | Kind::GoSteer(_)
                 )
             )
         {
@@ -3165,14 +3233,88 @@ impl Actor {
                 }
                 Ok(())
             }
+            Some(Kind::GoStart(go)) => {
+                if !self.shared.go_execution.load(Ordering::SeqCst)
+                    || go
+                        .binding
+                        .as_ref()
+                        .is_none_or(|binding| !crate::go_execution::valid_binding_shape(binding))
+                    || go.binding.as_ref() != self.go_binding.as_ref()
+                {
+                    return reject(&self.shared, &command, "unsupported_command").await;
+                }
+                if self.start_command.is_none() {
+                    self.start_command = Some(command.clone());
+                }
+                if self.cli_started || self.finished {
+                    return self.mark_start_terminal().await;
+                }
+                if live && !self.start_cli_sent {
+                    let Some(start) = go.start.as_ref() else {
+                        return reject(&self.shared, &command, "unsupported_command").await;
+                    };
+                    let workdir = PathBuf::from(&start.workdir);
+                    self.start = Some(start.clone());
+                    self.send_go_start(&command, start, &workdir).await?;
+                }
+                Ok(())
+            }
             Some(Kind::DeliverInput(input)) => {
-                self.deliver_input_like(command, input.content, live).await
+                self.deliver_input_like(command, input.content, live, false)
+                    .await
             }
             Some(Kind::SteerInput(steer)) => {
                 if live && !self.ipc_caps.contains(IPC_CAP_STEER) {
                     return reject(&self.shared, &command, CAPABILITY_MISSING).await;
                 }
-                self.deliver_input_like(command, steer.content, live).await
+                self.deliver_input_like(command, steer.content, live, false)
+                    .await
+            }
+            Some(Kind::GoInput(go)) => {
+                if !self.shared.go_execution.load(Ordering::SeqCst)
+                    || self.go_binding.is_none()
+                    || go.binding.as_ref() != self.go_binding.as_ref()
+                    || go
+                        .binding
+                        .as_ref()
+                        .is_none_or(|binding| !crate::go_execution::valid_binding_shape(binding))
+                    || !canterlot_proto::limits::valid_go_input(&go)
+                {
+                    return reject(&self.shared, &command, "unsupported_command").await;
+                }
+                let content = go
+                    .input
+                    .as_ref()
+                    .map(|input| input.content.clone())
+                    .unwrap_or_default();
+                self.deliver_input_like(command, content, live, true)
+                    .await
+            }
+            Some(Kind::GoSteer(go)) => {
+                if !self.shared.go_execution.load(Ordering::SeqCst)
+                    || self.go_binding.is_none()
+                    || go.binding.as_ref() != self.go_binding.as_ref()
+                    || go
+                        .binding
+                        .as_ref()
+                        .is_none_or(|binding| !crate::go_execution::valid_binding_shape(binding))
+                    || !canterlot_proto::limits::valid_go_steer(&go)
+                {
+                    return reject(&self.shared, &command, "unsupported_command").await;
+                }
+                if live
+                    && (!self.ipc_caps.contains(IPC_CAP_GO_EXECUTION_V1)
+                        || !self.ipc_caps.contains(IPC_CAP_STEER))
+                {
+                    return reject(&self.shared, &command, CAPABILITY_MISSING).await;
+                }
+                let content = go
+                    .steer
+                    .as_ref()
+                    .map(|steer| steer.content.clone())
+                    .unwrap_or_default();
+                self.deliver_input_like(command, content, live, true)
+                    .await
             }
             Some(Kind::CancelInput(CancelInput {
                 target_command_id,
@@ -3353,15 +3495,11 @@ impl Actor {
                 }
                 Ok(())
             }
-            // Защищённые и именованные команды пока не поддерживаются: отказ без
-            // запуска, передачи или молчаливого успеха.
-            Some(
-                Kind::GuardedStart(_)
-                | Kind::GuardedInput(_)
-                | Kind::GoStart(_)
-                | Kind::GoInput(_)
-                | Kind::GoSteer(_),
-            ) => reject_invalid(&self.shared, &command).await,
+            // Защищённые команды пока не поддерживаются: отказ без запуска,
+            // передачи или молчаливого успеха.
+            Some(Kind::GuardedStart(_) | Kind::GuardedInput(_)) => {
+                reject_invalid(&self.shared, &command).await
+            }
             None => Ok(()),
         }
     }
@@ -3452,8 +3590,31 @@ impl Actor {
         command: Command,
         content: Vec<ContentBlock>,
         live: bool,
+        named: bool,
     ) -> Result<(), ExecError> {
         let (cid_text, attempt) = (command.command_id.clone(), command.dispatch_attempt);
+        if named {
+            let Some(binding) = self.go_binding.clone() else {
+                return reject(&self.shared, &command, "unsupported_command").await;
+            };
+            let already_handed = Uuid::parse_str(&cid_text)
+                .ok()
+                .is_some_and(|id| self.handed.contains(&(id, attempt)));
+            if !already_handed {
+                if !self.ipc_caps.contains(IPC_CAP_GO_EXECUTION_V1) && live {
+                    return reject(&self.shared, &command, CAPABILITY_MISSING).await;
+                }
+                let data_dir = self.shared.data_dir().await?.clone();
+                let checked = tokio::task::spawn_blocking(move || {
+                    crate::go_execution::verify_registry_binding(&data_dir, &binding)
+                })
+                .await
+                .map_err(|_| ExecError::Shutdown)?;
+                if let Err(reason) = checked {
+                    return reject(&self.shared, &command, reason).await;
+                }
+            }
+        }
         let self_terminal = vec![(cid_text.clone(), attempt)];
         let Ok(cid) = Uuid::parse_str(&cid_text) else {
             return Ok(());
@@ -3478,7 +3639,7 @@ impl Actor {
             })
             .collect();
         if references.is_empty() {
-            return self.deliver(command, vec![]).await;
+            return self.deliver(command, vec![], named).await;
         }
         if self.discard_closed_fetch((cid, attempt)).await? {
             return Ok(());
@@ -3519,16 +3680,32 @@ impl Actor {
         Ok(())
     }
 
-    async fn deliver(&mut self, command: Command, files: Vec<LocalFile>) -> Result<(), ExecError> {
+    async fn deliver(
+        &mut self,
+        command: Command,
+        files: Vec<LocalFile>,
+        named: bool,
+    ) -> Result<(), ExecError> {
         let id = Uuid::parse_str(&command.command_id).map_err(|_| ExecError::InvalidCommand)?;
-        self.handed.insert((id, command.dispatch_attempt));
-        if !self
-            .send(down::Msg::Deliver(Deliver {
+        let message = if named {
+            let Some(binding) = self.go_binding.clone() else {
+                return reject(&self.shared, &command, "unsupported_command").await;
+            };
+            down::Msg::GoDeliver(canterlot_proto::worker::ipc::GoDeliver {
+                binding: Some(binding),
+                deliver: Some(Deliver {
+                    command: Some(command.clone()),
+                    files,
+                }),
+            })
+        } else {
+            down::Msg::Deliver(Deliver {
                 command: Some(command.clone()),
                 files,
-            }))
-            .await
-        {
+            })
+        };
+        self.handed.insert((id, command.dispatch_attempt));
+        if !self.send(message).await {
             self.waiting.push_back(command);
         }
         Ok(())
@@ -5866,6 +6043,7 @@ mod tests {
                 workdir: root.path().join("workdir"),
                 source: None,
                 conversation_id: Uuid::now_v7(),
+                named: None,
             })
             .await
             .unwrap();
@@ -7161,6 +7339,375 @@ mod tests {
                 .unwrap();
             assert_eq!(after, last_seq);
         }
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    fn create_manager_go_profile(data_dir: &std::path::Path) {
+        crate::go_profiles::GoProfiles::new(data_dir)
+            .create(
+                "alpha",
+                &["pi".to_owned()],
+                true,
+                true,
+                b"synthetic-manager-profile-key-000000000000",
+            )
+            .expect("create synthetic local Go profile");
+    }
+
+    fn write_private_profile_file(path: &std::path::Path, bytes: &[u8]) {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        use std::io::Write as _;
+        let mut file = file;
+        file.write_all(bytes).unwrap();
+        drop(file);
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn write_manager_empty_registry(data_dir: &std::path::Path) {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let registry = data_dir.join("go-profiles");
+        std::fs::create_dir(&registry).unwrap();
+        std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(registry.join("registry.lock"))
+            .unwrap();
+        drop(lock);
+        write_private_profile_file(
+            &registry.join("manifest.json"),
+            b"{\"version\":1,\"profiles\":{}}",
+        );
+    }
+
+    #[tokio::test]
+    async fn named_go_activation_requires_verified_local_profile_and_preserves_legacy_metadata() {
+        use canterlot_proto::release::ReleaseGates;
+        use rustix::fs::{FlockOperation, flock};
+        use std::time::Duration;
+
+        for case in [
+            "absent",
+            "empty",
+            "malformed",
+            "unavailable",
+            "contended",
+            "registry_contended",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let data_dir = root.path().join("store");
+            let mut store = WorkerStore::open(&data_dir).unwrap();
+            let generation = Uuid::now_v7();
+            store.set_restore_generation(generation).unwrap();
+            store.ensure_bound_reader_floor().unwrap();
+            let mut held = None;
+            match case {
+                "absent" => {}
+                "empty" => write_manager_empty_registry(&data_dir),
+                "malformed" => {
+                    write_manager_empty_registry(&data_dir);
+                    write_private_profile_file(
+                        &data_dir.join("go-profiles/manifest.json"),
+                        b"{\"version\":1,\"profiles\":",
+                    );
+                }
+                "unavailable" => {
+                    create_manager_go_profile(&data_dir);
+                    let profiles = crate::go_profiles::GoProfiles::new(data_dir.clone());
+                    let lease = profiles.acquire("alpha").unwrap();
+                    let key_file = lease.key_file().to_path_buf();
+                    drop(lease);
+                    std::fs::remove_file(key_file).unwrap();
+                }
+                "contended" => {
+                    create_manager_go_profile(&data_dir);
+                    let profiles = crate::go_profiles::GoProfiles::new(data_dir.clone());
+                    let lease = profiles.acquire("alpha").unwrap();
+                    let lock_path = lease.profile_root().join("lock");
+                    drop(lease);
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(lock_path)
+                        .unwrap();
+                    flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+                    held = Some(file);
+                }
+                "registry_contended" => {
+                    create_manager_go_profile(&data_dir);
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(data_dir.join("go-profiles/registry.lock"))
+                        .unwrap();
+                    flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+                    held = Some(file);
+                }
+                _ => unreachable!(),
+            }
+            let hub_before = std::fs::read(data_dir.join("hub.toml")).unwrap();
+            let witness_before = std::fs::read(data_dir.join(".bound-reader-floor.toml")).unwrap();
+            let thread = StoreThread::new(store);
+            let (relay, _rx) = mpsc::channel(1);
+            let manager = ExecutionManager::new_with_runtime_dir(
+                ExecutionConfig::default(),
+                thread.client(),
+                relay,
+                Some(root.path().join("runtime")),
+            );
+            manager.set_release_gates(ReleaseGates::tests_with_go_execution());
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                manager
+                    .activate_local_named_go(crate::store::NamedGoLocalOptInAuthorized::for_test()),
+            )
+            .await
+            .expect("activation must not block on local profile state")
+            .unwrap();
+            assert!(
+                result.admission().is_none(),
+                "{case}: activation admitted a named command without a verified local profile"
+            );
+            assert_eq!(
+                std::fs::read(data_dir.join("hub.toml")).unwrap(),
+                hub_before,
+                "{case}: activation changed hub metadata"
+            );
+            assert_eq!(
+                std::fs::read(data_dir.join(".bound-reader-floor.toml")).unwrap(),
+                witness_before,
+                "{case}: activation changed reader floor witness"
+            );
+            if case == "absent" {
+                assert!(
+                    !data_dir.join("go-profiles").exists(),
+                    "profile check created the registry"
+                );
+            }
+            drop(held);
+            manager.shutdown().await;
+            thread.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn named_go_activation_with_verified_profile_promotes_floor_three() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("store");
+        let mut store = WorkerStore::open(&data_dir).unwrap();
+        let generation = Uuid::now_v7();
+        store.set_restore_generation(generation).unwrap();
+        store.ensure_bound_reader_floor().unwrap();
+        create_manager_go_profile(&data_dir);
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let result = manager
+            .activate_local_named_go(crate::store::NamedGoLocalOptInAuthorized::for_test())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            crate::store::NamedGoLocalOptInOutcome::Activated
+        );
+        assert!(result.admission().is_some());
+        assert!(
+            std::fs::read_to_string(data_dir.join("hub.toml"))
+                .unwrap()
+                .contains("version = 3")
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join(".bound-reader-floor.toml")).unwrap(),
+            b"version = 3\n"
+        );
+        assert_eq!(generation.to_string().len(), 36);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn named_go_activation_waits_for_closed_issuance_and_defers_for_old_spawn() {
+        use canterlot_proto::worker::ipc::{Ownership, OwnershipPhase};
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("store");
+        let mut store = WorkerStore::open(&data_dir).unwrap();
+        store.set_restore_generation(Uuid::now_v7()).unwrap();
+        store.ensure_bound_reader_floor().unwrap();
+        create_manager_go_profile(&data_dir);
+        let hub_before = std::fs::read(data_dir.join("hub.toml")).unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let shared = manager.shared();
+        let read = shared.issuance.clone().read_owned().await;
+        let authorization = crate::store::NamedGoLocalOptInAuthorized::for_test();
+        let mut activation = Box::pin(manager.activate_local_named_go(authorization));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut activation)
+                .await
+                .is_err(),
+            "activation promoted while issuance remained open"
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join("hub.toml")).unwrap(),
+            hub_before,
+            "activation wrote metadata while issuance remained open"
+        );
+        // Старый запуск успел записать владение до закрытия выдачи.
+        thread
+            .client()
+            .call(|slot| {
+                open(slot)?.ownership_mut()?.append(Ownership {
+                    execution_id: Uuid::now_v7().to_string(),
+                    generation: 1,
+                    conversation_id: Uuid::now_v7().to_string(),
+                    phase: OwnershipPhase::Spawning as i32,
+                    ..Default::default()
+                })?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(read);
+        let result = tokio::time::timeout(Duration::from_secs(10), activation)
+            .await
+            .expect("activation resumes after issuance closes")
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            crate::store::NamedGoLocalOptInOutcome::Deferred(
+                crate::store::NamedGoLocalOptInDeferral::ActiveOwnership
+            )
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join("hub.toml")).unwrap(),
+            hub_before
+        );
+        drop(shared);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn named_command_recovery_keeps_pending_without_hub_negotiation() {
+        use canterlot_proto::worker::v1::{
+            Command, ContentBlock, DeliverInput, GoExecutionBinding, GoInput, GoPricing,
+            SettingsOverride, TextBlock, command, content_block,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("store");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let generation = Uuid::now_v7();
+        std::fs::write(
+            data_dir.join("hub.toml"),
+            format!("restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n"),
+        )
+        .unwrap();
+        std::fs::write(data_dir.join(".bound-reader-floor.toml"), b"version = 3\n").unwrap();
+        let mut store = WorkerStore::open(&data_dir).unwrap();
+        store.ensure_bound_reader_floor().unwrap();
+        let authorization = crate::store::NamedGoLocalOptInAuthorized::from_release_gate(
+            canterlot_proto::release::ReleaseGates::tests_with_go_execution(),
+        )
+        .unwrap();
+        let admission = store
+            .activate_named_go_local_opt_in(authorization)
+            .unwrap()
+            .admission()
+            .unwrap();
+        let id = |last: u32| format!("00000000-0000-0000-0000-{last:012}");
+        let command = Command {
+            command_id: id(870),
+            dispatch_attempt: 1,
+            execution_id: id(871),
+            execution_generation: 1,
+            kind: Some(command::Kind::GoInput(GoInput {
+                binding: Some(GoExecutionBinding {
+                    account: "go-primary".into(),
+                    profile_id: id(872),
+                    binding_revision: id(873),
+                    harness: "opencode".into(),
+                    model: "opencode-go/deepseek-v4.1-flash".into(),
+                    pricing: GoPricing::Paid as i32,
+                }),
+                input: Some(DeliverInput {
+                    input_id: id(874),
+                    conversation_id: id(875),
+                    content: vec![ContentBlock {
+                        block: Some(content_block::Block::Text(TextBlock {
+                            text: "synthetic pending".into(),
+                        })),
+                    }],
+                    settings: Some(SettingsOverride::default()),
+                    ..Default::default()
+                }),
+            })),
+        };
+        assert!(matches!(
+            store
+                .accept_named_command_authorized(&command, admission)
+                .unwrap(),
+            crate::store::Accept::Stored { .. }
+        ));
+        let before = store.cj_cursor().unwrap().last_seq;
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        manager
+            .set_release_gates(canterlot_proto::release::ReleaseGates::tests_with_go_execution());
+        manager.set_hub_go_execution(false);
+        manager
+            .handle(command.clone(), crate::store::Accept::Stored { cj_seq: 0 })
+            .await
+            .unwrap();
+        let after = thread
+            .client()
+            .call(move |slot| Ok(open(slot)?.cj_cursor()?.last_seq))
+            .await
+            .unwrap();
+        assert_eq!(after, before, "recovery changed the command outcome");
+        manager.set_hub_go_execution(true);
+        manager
+            .handle(command, crate::store::Accept::Duplicate)
+            .await
+            .unwrap();
+        let resumed = thread
+            .client()
+            .call(move |slot| Ok(open(slot)?.cj_cursor()?.last_seq))
+            .await
+            .unwrap();
+        assert!(
+            resumed > after,
+            "negotiated recovery must resume the pending named command"
+        );
         manager.shutdown().await;
         thread.close().await.unwrap();
     }

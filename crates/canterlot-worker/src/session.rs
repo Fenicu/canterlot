@@ -39,7 +39,10 @@ use crate::{
     },
     media::{MediaSink, PutError},
     session_store::{StoreThread, store_mut},
-    store::{Accept, StoreError, WorkerStore},
+    store::{
+        Accept, NamedGoAdmissionAuthorized, NamedGoLocalOptInAuthorized, NamedGoLocalOptInDeferral,
+        NamedGoLocalOptInOutcome, StoreError, WorkerStore,
+    },
 };
 
 mod catalog;
@@ -122,6 +125,8 @@ pub const CAPABILITY_FORGET_CONVERSATION_V1: &str = "forget_conversation_v1";
 pub const CAPABILITY_MCP_SERVERS_V1: &str = "mcp_servers_v1";
 /// Воркер правит пользовательские MCP-конфигурации по команде владельца.
 pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
+/// Именованное исполнение Go; объявляется только явным тестовым рубильником.
+pub const CAPABILITY_GO_EXECUTION_V1: &str = "go_execution_v1";
 
 /// Согласование именованного опроса Go ещё не включено: возможность не объявляется.
 #[cfg(not(test))]
@@ -466,6 +471,7 @@ fn advertised_capabilities_with(
     config: &WorkerConfig,
     opencode_login: bool,
     release: ReleaseGates,
+    go_execution_active: bool,
 ) -> Vec<String> {
     let mut capabilities = advertised_capabilities(config, opencode_login);
     if release.project_skills_catalog() && config.codex.is_some() {
@@ -479,6 +485,9 @@ fn advertised_capabilities_with(
     }
     if release.go_declarations() {
         capabilities.push(CAPABILITY_GO_DECLARATIONS_V1.to_owned());
+    }
+    if release.go_execution() && go_execution_active {
+        capabilities.push(CAPABILITY_GO_EXECUTION_V1.to_owned());
     }
     capabilities
 }
@@ -1050,6 +1059,8 @@ pub struct Worker {
     runners: Option<RunnersLink>,
     /// Общий ленивый опросчик именованных профилей Go: живёт дольше одного соединения.
     go_poll_starter: std::sync::Arc<go_poll::SharedNamedGoPollStarter>,
+    /// Допуск именованных команд после локального первого включения под барьером.
+    named_go_authorization: Option<NamedGoAdmissionAuthorized>,
     #[cfg(test)]
     go_poll_test_enabled: bool,
     #[cfg(test)]
@@ -1368,6 +1379,7 @@ impl Worker {
             manager: None,
             relay: None,
             go_poll_starter,
+            named_go_authorization: None,
             #[cfg(test)]
             go_poll_test_enabled: false,
             #[cfg(test)]
@@ -2237,6 +2249,7 @@ impl Worker {
                 &self.config,
                 self.catalogs.opencode_login_capable(&self.config),
                 self.release,
+                self.named_go_authorization.is_some(),
             ),
             truncated: candidates
                 .iter()
@@ -2507,11 +2520,74 @@ impl Worker {
         Ok(candidates)
     }
 
+    /// Первое локальное включение именованного Go: только при явном рубильнике,
+    /// под закрытым выпуском и не раньше появления менеджера. Обычный запуск,
+    /// чтение конфига и открытие хранилища барьер не поднимают.
+    async fn prepare_named_go(&mut self) {
+        if !self.release.go_execution() || self.named_go_authorization.is_some() {
+            return;
+        }
+        let Some(authorization) = NamedGoLocalOptInAuthorized::from_release_gate(self.release)
+        else {
+            return;
+        };
+        let Some(manager) = self.manager.as_ref() else {
+            return;
+        };
+        match manager.activate_local_named_go(authorization).await {
+            Ok(result) => {
+                if let Some(admission) = result.admission() {
+                    #[cfg(any(test, feature = "test-seams"))]
+                    if let Some(manager) = self.manager.as_ref() {
+                        manager.set_release_gates(self.release);
+                    }
+                    self.named_go_authorization = Some(admission);
+                    tracing::info!(
+                        kind = "named_go_local_opt_in_activated",
+                        "named Go local opt-in activated"
+                    );
+                } else {
+                    let reason = match result.outcome {
+                        NamedGoLocalOptInOutcome::Deferred(deferral) => match deferral {
+                            NamedGoLocalOptInDeferral::RollbackIntent => "rollback_intent",
+                            NamedGoLocalOptInDeferral::ActiveOwnership => "active_ownership",
+                            NamedGoLocalOptInDeferral::AmbiguousOwnership => "ambiguous_ownership",
+                            NamedGoLocalOptInDeferral::UnfinishedJournal => "unfinished_journal",
+                            NamedGoLocalOptInDeferral::LocalProfileRequired => {
+                                "local_profile_required"
+                            }
+                            NamedGoLocalOptInDeferral::LocalProfileUnavailable => {
+                                "local_profile_unavailable"
+                            }
+                        },
+                        NamedGoLocalOptInOutcome::Activated => "unexpected",
+                    };
+                    tracing::info!(
+                        kind = "named_go_local_opt_in_deferred",
+                        reason,
+                        "named Go local opt-in deferred; ordinary work continues"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    kind = "named_go_local_opt_in_error",
+                    error_kind = ?std::mem::discriminant(&error),
+                    "named Go local opt-in is not confirmed; ordinary work continues"
+                );
+            }
+        }
+    }
+
     async fn attempt(
         &mut self,
         boot_id: &str,
         live_since: &mut Option<Instant>,
     ) -> Result<(), WorkerError> {
+        self.prepare_named_go().await;
+        if let Some(manager) = self.manager.as_ref() {
+            manager.set_hub_go_execution(false);
+        }
         let connection_id = Uuid::now_v7();
         let configured = self.config.restore_generation;
         let (cursor, generation, open_last_seq) = self
@@ -2605,6 +2681,7 @@ impl Worker {
             &self.config,
             self.catalogs.opencode_login_capable(&self.config),
             self.release,
+            self.named_go_authorization.is_some(),
         );
         optional_capabilities.extend(fork_at_capabilities(
             &self.config,
@@ -2767,6 +2844,16 @@ impl Worker {
             Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         );
         let pilot = accepted.capabilities.iter().any(|cap| cap == "pilot_v1");
+        let named_go_enabled = self.release.go_execution()
+            && accepted
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_GO_EXECUTION_V1);
+        self.manager
+            .as_ref()
+            .unwrap()
+            .set_hub_go_execution(named_go_enabled);
+        let named_go_authorization = self.named_go_authorization;
         let hub_records = data::HubRecords::from_capabilities(&accepted.capabilities);
         // Последнее рукопожатие решает и тогда, когда к выключению связи с хабом уже нет:
         // итоги дойдут после загрузки.
@@ -3637,7 +3724,16 @@ impl Worker {
                     && let Some(command) = replay.pop_front().or_else(|| commands.pop_front())
                 {
                     operation = Some(Box::pin(self.store.call(move |slot| {
-                        let accept = store_mut(slot)?.accept_command_with_pilot(&command, pilot)?;
+                        let store = store_mut(slot)?;
+                        let accept = if crate::go_execution::named_kind(&command).is_some() {
+                            match named_go_authorization {
+                                Some(authorization) if named_go_enabled => store
+                                    .accept_named_command_authorized(&command, authorization)?,
+                                _ => store.accept_command_with_pilot(&command, pilot)?,
+                            }
+                        } else {
+                            store.accept_command_with_pilot(&command, pilot)?
+                        };
                         Ok(StoreReply::Command(Box::new(command), accept))
                     })));
                 }

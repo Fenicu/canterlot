@@ -443,3 +443,30 @@ fn a_marker_below_the_file_end_is_stale_and_ignored() {
     assert!(!dir.path().join("truncated").exists());
     assert_eq!(journal.last_seq(), 2);
 }
+
+#[test]
+fn is_unlocked_probe_does_not_create_a_lock_or_follow_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_dir = dir.path().join("journal");
+    std::fs::create_dir(&journal_dir).unwrap();
+    assert!(crate::is_unlocked(&journal_dir).unwrap());
+    assert!(!journal_dir.join("lock").exists());
+
+    let outside = dir.path().join("outside");
+    std::fs::write(&outside, b"KEEP").unwrap();
+    std::os::unix::fs::symlink(&outside, journal_dir.join("lock")).unwrap();
+    assert!(crate::is_unlocked(&journal_dir).is_err());
+    assert_eq!(std::fs::read(&outside).unwrap(), b"KEEP");
+
+    std::fs::remove_file(journal_dir.join("lock")).unwrap();
+    let mut journal = Journal::create(
+        &journal_dir,
+        JournalId(uuid::Uuid::now_v7()),
+        JournalOptions::default(),
+    )
+    .unwrap();
+    journal.append(b"one").unwrap();
+    assert!(!crate::is_unlocked(&journal_dir).unwrap());
+    drop(journal);
+    assert!(crate::is_unlocked(&journal_dir).unwrap());
+}

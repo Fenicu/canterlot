@@ -8,6 +8,7 @@ use canterlot_journal::{
     Journal, JournalError, JournalId, JournalOptions, PendingTruncation, TruncationDecision,
 };
 use canterlot_proto::limits::{self, LimitError, MAX_MESSAGE_BYTES};
+use canterlot_proto::release::ReleaseGates;
 use canterlot_proto::worker::ipc::OwnershipPhase;
 use canterlot_proto::worker::v1::{
     Command, CommandRejected, CommandStored, GoExecutionBinding, JournalCursor, JournalRecord,
@@ -59,6 +60,68 @@ impl NamedGoAdmissionAuthorized {
     fn consume(self) {}
 }
 
+/// Явное разрешение локального первого перехода на барьер чтения третьей
+/// версии. Вне тестового шва или будущей отдельной активации не создаётся.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct NamedGoLocalOptInAuthorized {
+    _private: (),
+}
+
+impl NamedGoLocalOptInAuthorized {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn for_test() -> Self {
+        Self { _private: () }
+    }
+
+    /// Выдаётся только включённым выпускным рубильником. В выпуске он
+    /// константно выключен; булево значение нельзя прийти из конфига или среды.
+    pub(crate) fn from_release_gate(gates: ReleaseGates) -> Option<Self> {
+        gates.go_execution().then_some(Self { _private: () })
+    }
+
+    fn consume(self) {}
+}
+
+/// Итог локального первого включения именованного Go. `Deferred` не меняет
+/// ни метаданных, ни журналов: обычная работа продолжается на прежнем пути.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedGoLocalOptInOutcome {
+    Activated,
+    Deferred(NamedGoLocalOptInDeferral),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedGoLocalOptInDeferral {
+    RollbackIntent,
+    ActiveOwnership,
+    AmbiguousOwnership,
+    UnfinishedJournal,
+    LocalProfileRequired,
+    LocalProfileUnavailable,
+}
+
+/// Результат попытки вместе с допуском к именованным командам. Допуск есть
+/// только при подтверждённом третьем барьере под закрытым выпуском.
+#[doc(hidden)]
+pub struct NamedGoLocalOptIn {
+    pub outcome: NamedGoLocalOptInOutcome,
+    admission: Option<NamedGoAdmissionAuthorized>,
+}
+
+impl NamedGoLocalOptIn {
+    pub fn admission(&self) -> Option<NamedGoAdmissionAuthorized> {
+        self.admission
+    }
+
+    pub(crate) fn deferred(deferral: NamedGoLocalOptInDeferral) -> Self {
+        Self {
+            outcome: NamedGoLocalOptInOutcome::Deferred(deferral),
+            admission: None,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("insecure_data_dir")]
@@ -102,8 +165,6 @@ impl StoreError {
 }
 
 const RECEIPT_IDENTITY_VERSION: u32 = 1;
-const NAMED_REJECTION_REASONS: [&str; 2] = ["already_transmitted", "unsupported_command"];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NamedCommandKindV1 {
     Start,
@@ -365,8 +426,74 @@ fn valid_go_model_name(model: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || c == '*')
 }
 
+const NAMED_REJECTION_REASON_CODES: &[&str] = &[
+    "already_transmitted",
+    "unsupported_command",
+    "capability_missing",
+    "resource_limit",
+    "generation_mismatch",
+    "stale_generation",
+    "execution_closed",
+    "hub_capability_missing",
+    "harness_unavailable",
+    "workdir_not_allowed",
+    "workdir_not_canonical",
+    "attachment_unavailable",
+    "resume_transcript_missing",
+    "supervisor_start_failed",
+    "fork_failed",
+    "unknown_profile",
+    "go_profile_account_invalid",
+    "go_profile_harness_invalid",
+    "go_profile_confirmation_required",
+    "go_profile_key_missing",
+    "go_profile_key_too_large",
+    "go_profile_key_invalid",
+    "go_profile_key_interactive",
+    "go_profile_already_exists",
+    "go_profile_source_duplicate",
+    "go_profile_not_found",
+    "go_profile_revision_stale",
+    "go_profile_rotation_busy",
+    "go_profile_commit_uncertain",
+    "go_profile_state_invalid",
+    "go_profile_config_invalid",
+    "go_profile_source_missing",
+    "go_profile_source_changed",
+    "go_profile_source_linked",
+    "go_profile_source_overpermissive",
+    "go_opencode_harness_disabled",
+    "go_opencode_profile_mismatch",
+    "go_opencode_identity_invalid",
+    "go_opencode_state_invalid",
+    "go_opencode_lock_timeout",
+    "go_opencode_warmup_failed",
+    "go_opencode_warmup_aborted",
+    "go_opencode_warmup_crashed",
+    "go_opencode_warmup_identity_changed",
+    "go_opencode_draining",
+    "go_profile_binding_invalid",
+    "go_profile_model_disallowed",
+    "go_profile_session_mismatch",
+    "go_profile_projection_failed",
+    "go_profile_harness_disabled",
+    "go_profile_private_tmpfs_required",
+    "go_registry_adapter_conflict",
+    "go_profile_config_missing",
+];
+
 fn valid_named_rejection_reason(reason: &str) -> bool {
-    NAMED_REJECTION_REASONS.contains(&reason)
+    NAMED_REJECTION_REASON_CODES.contains(&reason)
+}
+
+/// Стабильный код причины отказа именованной команде; неизвестная причина
+/// сворачивается к общему отказу, чтобы журнал не получил недоверенную строку.
+pub(crate) fn normalize_named_rejection_reason(reason: &str) -> &'static str {
+    NAMED_REJECTION_REASON_CODES
+        .iter()
+        .copied()
+        .find(|known| *known == reason)
+        .unwrap_or("unsupported_command")
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -403,6 +530,15 @@ struct ReceiptEntry {
     /// Короткая причина незавершённого именованного отказа для восстановления CJ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rejection_reason: Option<String>,
+    /// Законный отказ уже принятой именованной команды до передачи: в CJ
+    /// остаётся и `CommandStored`, и `CommandRejected`, поэтому квитанция
+    /// хранит ту же неизменяемую личность и явную причину отказа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_store_rejection: Option<String>,
+    /// Причина отказа уже записана, но факт CJ или снятие флага ещё не
+    /// подтверждены; сверка дописывает недостающее без дубля.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending_post_store_rejection: bool,
 }
 
 fn named_command_kind(kind: &Option<command::Kind>) -> Option<NamedCommandKindV1> {
@@ -544,6 +680,23 @@ fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
     } else if entry.rejection_reason.is_some() {
         return Err(StoreError::ReaderFloor("unexpected named rejection reason"));
     }
+    if entry.pending_post_store_rejection && entry.post_store_rejection.is_none() {
+        return Err(StoreError::ReaderFloor(
+            "invalid pending named post-store rejection",
+        ));
+    }
+    if let Some(reason) = &entry.post_store_rejection
+        && (!valid_named_rejection_reason(reason)
+            || !entry.terminal
+            || !matches!(entry.class, ReceiptClass::Stored)
+            || !matches!(entry.identity, Some(ReceiptIdentityV1::Named(_)))
+            || entry.forgotten
+            || entry.transmitted)
+    {
+        return Err(StoreError::ReaderFloor(
+            "invalid named post-store rejection proof",
+        ));
+    }
     if let Some(identity) = &entry.identity {
         identity.validate()?;
         if !canonical_non_nil_uuid(&entry.command_id) {
@@ -587,7 +740,11 @@ fn validate_receipt_entry(entry: &ReceiptEntry) -> Result<(), StoreError> {
                 }
             }
         }
-    } else if entry.pending_rejection || entry.rejection_reason.is_some() {
+    } else if entry.pending_rejection
+        || entry.rejection_reason.is_some()
+        || entry.post_store_rejection.is_some()
+        || entry.pending_post_store_rejection
+    {
         return Err(StoreError::ReaderFloor("named rejection proof is missing"));
     }
     if entry.forgotten {
@@ -663,7 +820,40 @@ fn validate_receipt_transition(
         {
             return Err(StoreError::ReaderFloor("named rejection proof changed"));
         }
+        match (&previous.post_store_rejection, &next.post_store_rejection) {
+            (None, Some(_)) => {
+                if previous.terminal || !next.terminal || previous.transmitted {
+                    return Err(StoreError::ReaderFloor(
+                        "named post-store rejection appeared on closed receipt",
+                    ));
+                }
+            }
+            (Some(old), Some(new)) if old != new => {
+                return Err(StoreError::ReaderFloor(
+                    "named post-store rejection reason changed",
+                ));
+            }
+            (Some(_), None) => {
+                return Err(StoreError::ReaderFloor(
+                    "named post-store rejection proof disappeared",
+                ));
+            }
+            _ => {}
+        }
+        if next.pending_post_store_rejection
+            && !previous.pending_post_store_rejection
+            && previous.post_store_rejection.is_some()
+        {
+            return Err(StoreError::ReaderFloor(
+                "named post-store rejection proof reappeared",
+            ));
+        }
     } else {
+        if next.post_store_rejection.is_some() || next.pending_post_store_rejection {
+            return Err(StoreError::ReaderFloor(
+                "named post-store rejection changed attempt",
+            ));
+        }
         if previous.forgotten || next.forgotten {
             return Err(StoreError::ReaderFloor(
                 "forgotten named receipt attempt advanced",
@@ -951,6 +1141,7 @@ impl WorkerStore {
 
         let mut receipt_history: HashMap<String, ReceiptEntry> = HashMap::new();
         let mut receipt_classes: HashMap<(String, u32), ReceiptClass> = HashMap::new();
+        let mut post_store_rejections: HashMap<(String, u32), String> = HashMap::new();
         let mut has_named_evidence = false;
         let mut from_seq = self.receipts.first_seq();
         while from_seq <= self.receipts.last_seq() {
@@ -964,6 +1155,10 @@ impl WorkerStore {
                     has_named_evidence = true;
                 }
                 receipt_classes.insert((entry.command_id.clone(), entry.attempt), entry.class);
+                if let Some(reason) = &entry.post_store_rejection {
+                    post_store_rejections
+                        .insert((entry.command_id.clone(), entry.attempt), reason.clone());
+                }
                 receipt_history.insert(entry.command_id.clone(), entry.clone());
                 self.remember_receipt(entry);
                 from_seq = record.seq + 1;
@@ -1217,7 +1412,10 @@ impl WorkerStore {
                 command_has_named_evidence(&key.0, &self.index, &self.forgotten, &inbox_by_command);
             let legacy_stored_receipt =
                 !named && receipt_classes.get(key) == Some(&ReceiptClass::Stored);
-            if !legacy_stored_receipt {
+            let marked_post_store_rejection = post_store_rejections
+                .get(key)
+                .is_some_and(|reason| rejected_facts.get(key) == Some(reason));
+            if !legacy_stored_receipt && !marked_post_store_rejection {
                 return Err(StoreError::ReaderFloor(
                     "mixed stored and rejected CJ facts",
                 ));
@@ -1245,9 +1443,15 @@ impl WorkerStore {
                 &self.forgotten,
                 &inbox_by_command,
             );
+            let post_store_rejected = *class == ReceiptClass::Rejected
+                && receipt_classes.get(&key) == Some(&ReceiptClass::Stored)
+                && post_store_rejections
+                    .get(&key)
+                    .is_some_and(|reason| rejected_facts.get(&key) == Some(reason));
             if named
                 && let Some(receipt_class) = receipt_classes.get(&key)
                 && receipt_class != class
+                && !post_store_rejected
             {
                 return Err(StoreError::ReaderFloor(
                     "receipt contradicts CJ command fact",
@@ -1302,6 +1506,36 @@ impl WorkerStore {
             pending_plans.push((entry.clone(), reason));
         }
 
+        let mut pending_post_store_plans = Vec::new();
+        for entry in self
+            .index
+            .values()
+            .filter(|entry| entry.pending_post_store_rejection)
+        {
+            let Some(reason) = entry.post_store_rejection.clone() else {
+                return Err(StoreError::ReaderFloor(
+                    "named post-store rejection reason missing",
+                ));
+            };
+            if !valid_named_rejection_reason(&reason) {
+                return Err(StoreError::ReaderFloor("invalid named rejection reason"));
+            }
+            let key = (entry.command_id.clone(), entry.attempt);
+            if fact_classes.get(&key) != Some(&ReceiptClass::Stored) {
+                return Err(StoreError::ReaderFloor(
+                    "named post-store rejection lacks stored CJ",
+                ));
+            }
+            if let Some(existing_reason) = rejected_facts.get(&key)
+                && existing_reason != &reason
+            {
+                return Err(StoreError::ReaderFloor(
+                    "named post-store rejection reason contradicts CJ",
+                ));
+            }
+            pending_post_store_plans.push((entry.clone(), reason));
+        }
+
         if has_named_evidence {
             if self.hub.floor != ReaderFloorLevel::V3
                 || disk.hub.floor != ReaderFloorLevel::V3
@@ -1346,6 +1580,26 @@ impl WorkerStore {
                 }
                 entry.pending_rejection = false;
                 entry.rejection_reason = None;
+                self.append_receipt(entry)?;
+            }
+            for (mut entry, reason) in pending_post_store_plans {
+                let key = (entry.command_id.clone(), entry.attempt);
+                if !rejected_facts.contains_key(&key) {
+                    self.cj.append(
+                        &RecordBody {
+                            body: Some(record_body::Body::CommandRejected(CommandRejected {
+                                command_id: entry.command_id.clone(),
+                                dispatch_attempt: entry.attempt,
+                                reason: reason.clone(),
+                            })),
+                        }
+                        .encode_to_vec(),
+                    )?;
+                    self.append_boundary(AppendBoundary::Cj)?;
+                    rejected_facts.insert(key.clone(), reason);
+                    fact_classes.insert(key, ReceiptClass::Rejected);
+                }
+                entry.pending_post_store_rejection = false;
                 self.append_receipt(entry)?;
             }
         }
@@ -1401,6 +1655,8 @@ impl WorkerStore {
                     identity,
                     pending_rejection: false,
                     rejection_reason: None,
+                    post_store_rejection: None,
+                    pending_post_store_rejection: false,
                 })?;
             }
         }
@@ -1443,6 +1699,8 @@ impl WorkerStore {
                     identity: inbox_identity,
                     pending_rejection: false,
                     rejection_reason: None,
+                    post_store_rejection: None,
+                    pending_post_store_rejection: false,
                 })?;
             } else if let Some(entry) = self.index.get(&command_id)
                 && entry.attempt == cmd.dispatch_attempt
@@ -1541,6 +1799,8 @@ impl WorkerStore {
             identity: blocked.then(ReceiptIdentityV1::from_blocked),
             pending_rejection: false,
             rejection_reason: None,
+            post_store_rejection: None,
+            pending_post_store_rejection: false,
         }
     }
 
@@ -1807,6 +2067,8 @@ impl WorkerStore {
             identity: Some(identity),
             pending_rejection: true,
             rejection_reason: Some(reason.to_owned()),
+            post_store_rejection: None,
+            pending_post_store_rejection: false,
         })?;
         let cj_seq = self.cj.append(
             &RecordBody {
@@ -1876,6 +2138,8 @@ impl WorkerStore {
             identity: None,
             pending_rejection: false,
             rejection_reason: None,
+            post_store_rejection: None,
+            pending_post_store_rejection: false,
         })?;
         Ok(Accept::Rejected { cj_seq, reason })
     }
@@ -1923,6 +2187,8 @@ impl WorkerStore {
             identity,
             pending_rejection: false,
             rejection_reason: None,
+            post_store_rejection: None,
+            pending_post_store_rejection: false,
         })?;
         if pilot_v1 {
             fs::remove_file(marker)?;
@@ -2045,6 +2311,11 @@ impl WorkerStore {
     pub fn append_cj_fact(&mut self, body: record_body::Body) -> Result<u64, StoreError> {
         self.ensure_open()?;
         let result = (|| {
+            if let record_body::Body::CommandRejected(fact) = &body
+                && let Some(seq) = self.reject_stored_named_if_applicable(fact)?
+            {
+                return Ok(seq);
+            }
             let seq = self.cj.append(
                 &RecordBody {
                     body: Some(body.clone()),
@@ -2068,6 +2339,64 @@ impl WorkerStore {
             self.poisoned = true;
         }
         result
+    }
+
+    /// Отказ уже принятой именованной команде до передачи оставляет в CJ и
+    /// `CommandStored`, и `CommandRejected`. Квитанция заранее получает ту же
+    /// неизменяемую личность и явный маркер отказа, поэтому сверка отличает
+    /// законный отказ от противоречивой истории и дочиняет его после обрыва.
+    fn reject_stored_named_if_applicable(
+        &mut self,
+        fact: &CommandRejected,
+    ) -> Result<Option<u64>, StoreError> {
+        let command_id = receipt_id(&fact.command_id);
+        let Some(entry) = self.index.get(&command_id).cloned() else {
+            return Ok(None);
+        };
+        if !matches!(entry.identity, Some(ReceiptIdentityV1::Named(_)))
+            || entry.attempt != fact.dispatch_attempt
+            || !matches!(entry.class, ReceiptClass::Stored)
+        {
+            return Ok(None);
+        }
+        if !valid_named_rejection_reason(&fact.reason) {
+            return Err(StoreError::ReaderFloor("invalid named rejection reason"));
+        }
+        if let Some(existing) = &entry.post_store_rejection {
+            if existing != &fact.reason {
+                return Err(StoreError::ReaderFloor(
+                    "named post-store rejection reason changed",
+                ));
+            }
+            if !entry.pending_post_store_rejection {
+                return Ok(Some(self.cj.last_seq()));
+            }
+        }
+        if entry.transmitted {
+            return Err(StoreError::ReaderFloor(
+                "named post-store rejection after transmission",
+            ));
+        }
+        let mut pending = entry.clone();
+        pending.terminal = true;
+        pending.post_store_rejection = Some(fact.reason.clone());
+        pending.pending_post_store_rejection = true;
+        self.append_receipt(pending)?;
+        let seq = self.cj.append(
+            &RecordBody {
+                body: Some(record_body::Body::CommandRejected(fact.clone())),
+            }
+            .encode_to_vec(),
+        )?;
+        self.append_boundary(AppendBoundary::Cj)?;
+        let Some(mut settled) = self.index.get(&command_id).cloned() else {
+            return Err(StoreError::ReaderFloor(
+                "named post-store rejection proof disappeared",
+            ));
+        };
+        settled.pending_post_store_rejection = false;
+        self.append_receipt(settled)?;
+        Ok(Some(seq))
     }
 
     fn record_transmission(&mut self, command_id: &str) -> Result<(), StoreError> {
@@ -2109,6 +2438,8 @@ impl WorkerStore {
                     identity: None,
                     pending_rejection: false,
                     rejection_reason: None,
+                    post_store_rejection: None,
+                    pending_post_store_rejection: false,
                 })?;
             }
             self.release_inbox()
@@ -2562,6 +2893,194 @@ impl WorkerStore {
         Ok(())
     }
 
+    /// Локальное первое включение именованного Go: единственная точка перехода
+    /// на барьер чтения третьей версии. Вызывается под закрытым выпуском выдачи
+    /// (никакой новый супервизор не стартует между проверкой и записью), сохраняет
+    /// UUID восстановления, уважает маркер отката и не трогает чужую работу.
+    #[doc(hidden)]
+    pub fn activate_named_go_local_opt_in(
+        &mut self,
+        authorization: NamedGoLocalOptInAuthorized,
+    ) -> Result<NamedGoLocalOptIn, StoreError> {
+        authorization.consume();
+        self.ensure_open()?;
+        let result = self.activate_named_go_local_opt_in_inner();
+        if let Err(error) = &result
+            && !matches!(error, StoreError::ReaderFloorBlocked)
+        {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn activate_named_go_local_opt_in_inner(&mut self) -> Result<NamedGoLocalOptIn, StoreError> {
+        let _lock = self.lock_data_dir()?;
+        match fs::symlink_metadata(self.data_dir.join(READER_ROLLBACK_INTENT)) {
+            Ok(_) => {
+                return Ok(NamedGoLocalOptIn {
+                    outcome: NamedGoLocalOptInOutcome::Deferred(
+                        NamedGoLocalOptInDeferral::RollbackIntent,
+                    ),
+                    admission: None,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let disk = load_hub_state(&self.data_dir)?;
+        self.check_disk_transition(&disk.hub)?;
+        let effective = disk.hub.floor.max(self.hub.floor);
+        if effective < ReaderFloorLevel::V3
+            && let Some(deferral) = self.named_go_activation_blocker()?
+        {
+            return Ok(NamedGoLocalOptIn {
+                outcome: NamedGoLocalOptInOutcome::Deferred(deferral),
+                admission: None,
+            });
+        }
+        let Some(generation) = self.hub.restore_generation else {
+            return Err(StoreError::ReaderFloor(
+                "restore generation is not established",
+            ));
+        };
+        if disk.hub.restore_generation != Some(generation) {
+            return Err(StoreError::ReaderFloor(
+                "restore generation changed on disk",
+            ));
+        }
+        if effective < ReaderFloorLevel::V3 {
+            self.write_versioned_hub(generation, ReaderFloorLevel::V3)?;
+            self.write_reader_floor_witness(ReaderFloorLevel::V3)?;
+            self.hub = HubState {
+                restore_generation: Some(generation),
+                floor: ReaderFloorLevel::V3,
+                floor_witness_synced: Some(ReaderFloorLevel::V3),
+            };
+        } else if disk.witness != Some(ReaderFloorLevel::V3) {
+            self.write_reader_floor_witness(ReaderFloorLevel::V3)?;
+            self.hub = HubState {
+                restore_generation: Some(generation),
+                floor: ReaderFloorLevel::V3,
+                floor_witness_synced: Some(ReaderFloorLevel::V3),
+            };
+        } else {
+            if self.hub.floor_witness_synced != Some(ReaderFloorLevel::V3) {
+                #[cfg(test)]
+                if self.fail_floor_confirm_sync {
+                    return Err(StoreError::ReaderFloor(
+                        "injected witness sync confirmation failure",
+                    ));
+                }
+                sync_data_dir(&self.data_dir)?;
+            }
+            self.hub = HubState {
+                restore_generation: Some(generation),
+                floor: ReaderFloorLevel::V3,
+                floor_witness_synced: Some(ReaderFloorLevel::V3),
+            };
+        }
+        Ok(NamedGoLocalOptIn {
+            outcome: NamedGoLocalOptInOutcome::Activated,
+            admission: Some(NamedGoAdmissionAuthorized { _private: () }),
+        })
+    }
+
+    /// Живая или неоднозначная работа, которая не даёт поднять общий барьер
+    /// чтения: незавершённые владения и их процессы, живые журналы SJ и
+    /// несверенные хвосты локальных журналов. Ничего не пишет, не создаёт
+    /// файлов замков и не переходит по ссылкам.
+    fn named_go_activation_blocker(&self) -> Result<Option<NamedGoLocalOptInDeferral>, StoreError> {
+        if self.cj.truncated_from().is_some()
+            || self.cj.is_sealed().is_some()
+            || self.inbox.truncated_from().is_some()
+            || self.inbox.is_sealed().is_some()
+            || self.receipts.truncated_from().is_some()
+            || self.receipts.is_sealed().is_some()
+            || self.index.values().any(|entry| {
+                !entry.terminal || entry.pending_rejection || entry.pending_post_store_rejection
+            })
+        {
+            return Ok(Some(NamedGoLocalOptInDeferral::UnfinishedJournal));
+        }
+        let mut unreleased = self.ownership.unreleased();
+        unreleased.sort_by_key(|record| record.execution_id.clone());
+        if let Some(record) = unreleased.first() {
+            return Ok(Some(match OwnershipPhase::try_from(record.phase) {
+                Ok(OwnershipPhase::Spawning | OwnershipPhase::Attached) => {
+                    NamedGoLocalOptInDeferral::ActiveOwnership
+                }
+                _ => NamedGoLocalOptInDeferral::AmbiguousOwnership,
+            }));
+        }
+        let mut released = self.ownership.released();
+        released.sort_by_key(|record| record.execution_id.clone());
+        for record in released {
+            for (pid, ticks) in [
+                (record.supervisor_pid, record.supervisor_start_ticks),
+                (record.cli_pid, record.cli_start_ticks),
+            ] {
+                match process_identity_state(pid, ticks) {
+                    ProcessIdentityState::Dead => {}
+                    ProcessIdentityState::Alive => {
+                        return Ok(Some(NamedGoLocalOptInDeferral::ActiveOwnership));
+                    }
+                    ProcessIdentityState::Ambiguous => {
+                        return Ok(Some(NamedGoLocalOptInDeferral::AmbiguousOwnership));
+                    }
+                }
+            }
+        }
+        let executions = self.data_dir.join("executions");
+        let metadata = match fs::symlink_metadata(&executions) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Ok(Some(NamedGoLocalOptInDeferral::AmbiguousOwnership)),
+        };
+        if !metadata.file_type().is_dir() {
+            return Ok(Some(NamedGoLocalOptInDeferral::AmbiguousOwnership));
+        }
+        let entries = match fs::read_dir(&executions) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Ok(Some(NamedGoLocalOptInDeferral::AmbiguousOwnership)),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => return Ok(Some(NamedGoLocalOptInDeferral::AmbiguousOwnership)),
+            };
+            let path = entry.path();
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return Ok(Some(NamedGoLocalOptInDeferral::AmbiguousOwnership)),
+            };
+            if !metadata.file_type().is_dir() {
+                return Ok(Some(NamedGoLocalOptInDeferral::AmbiguousOwnership));
+            }
+            let sj = path.join("sj");
+            match fs::symlink_metadata(&sj) {
+                Ok(metadata) if metadata.file_type().is_dir() => {}
+                Ok(_) => return Ok(Some(NamedGoLocalOptInDeferral::AmbiguousOwnership)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return Ok(Some(NamedGoLocalOptInDeferral::AmbiguousOwnership)),
+            }
+            match probe_sj_journal(&sj) {
+                SjJournalProbe::Drained => {}
+                SjJournalProbe::Locked => {
+                    return Ok(Some(NamedGoLocalOptInDeferral::ActiveOwnership));
+                }
+                SjJournalProbe::Unfinished => {
+                    return Ok(Some(NamedGoLocalOptInDeferral::UnfinishedJournal));
+                }
+                SjJournalProbe::Ambiguous => {
+                    return Ok(Some(NamedGoLocalOptInDeferral::AmbiguousOwnership));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Единая точка первого долговечного перехода: вызывается перед новым
     /// необратимым действием, но не при обычном запуске и не для старых команд.
     pub fn ensure_bound_reader_floor(&mut self) -> Result<(), StoreError> {
@@ -2692,6 +3211,294 @@ impl WorkerStore {
             let _ = fs::remove_file(&temporary);
         }
         result.map_err(StoreError::from)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessIdentityState {
+    Dead,
+    Alive,
+    Ambiguous,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SjJournalProbe {
+    Drained,
+    Locked,
+    Unfinished,
+    Ambiguous,
+}
+
+struct RequestProbe {
+    transmission: Option<String>,
+    terminal: bool,
+}
+
+/// Проверяет журнал SJ только чтением: дерево без ссылок, замок не создаётся и
+/// не ожидается, а снимок должен быть целым и полностью подтверждённым. Живые
+/// запросы, незавершённые передачи и команды без исхода — незавершённая работа.
+fn probe_sj_journal(dir: &Path) -> SjJournalProbe {
+    let mut has_header = false;
+    let mut has_ack = false;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return SjJournalProbe::Ambiguous,
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => return SjJournalProbe::Ambiguous,
+        };
+        let name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(_) => return SjJournalProbe::Ambiguous,
+        };
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => return SjJournalProbe::Ambiguous,
+        };
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return SjJournalProbe::Ambiguous;
+        }
+        match name.as_str() {
+            "header" => {
+                if !file_type.is_file() {
+                    return SjJournalProbe::Ambiguous;
+                }
+                has_header = true;
+            }
+            "ack" => {
+                if !file_type.is_file() {
+                    return SjJournalProbe::Ambiguous;
+                }
+                has_ack = true;
+            }
+            "lock" | "truncated" | "sealed" => {
+                if !file_type.is_file() {
+                    return SjJournalProbe::Ambiguous;
+                }
+            }
+            "quarantine" => {
+                if !file_type.is_dir() || !validate_plain_tree(&path, 4) {
+                    return SjJournalProbe::Ambiguous;
+                }
+            }
+            name if name.starts_with("seg-") && name.ends_with(".log") => {
+                if !file_type.is_file() {
+                    return SjJournalProbe::Ambiguous;
+                }
+            }
+            _ => return SjJournalProbe::Ambiguous,
+        }
+    }
+    if !has_header || !has_ack {
+        return SjJournalProbe::Ambiguous;
+    }
+    match canterlot_journal::is_unlocked(dir) {
+        Ok(true) => {}
+        Ok(false) => return SjJournalProbe::Locked,
+        Err(_) => return SjJournalProbe::Ambiguous,
+    }
+    match canterlot_journal::pending_truncation(dir) {
+        Ok(Some(_)) => return SjJournalProbe::Unfinished,
+        Ok(None) => {}
+        Err(_) => return SjJournalProbe::Ambiguous,
+    }
+    let journal = match Journal::open_read_only(dir) {
+        Ok(journal) => journal,
+        Err(_) => return SjJournalProbe::Ambiguous,
+    };
+    if journal.incomplete() {
+        return SjJournalProbe::Unfinished;
+    }
+    if journal.acked_seq() < journal.last_seq() {
+        return SjJournalProbe::Unfinished;
+    }
+    let mut requests: BTreeMap<String, RequestProbe> = BTreeMap::new();
+    let mut pending_transmissions: HashSet<(String, u32)> = HashSet::new();
+    let mut from = journal.first_seq();
+    while from <= journal.last_seq() {
+        let records = match journal.read_from(from, MAX_MESSAGE_BYTES) {
+            Ok(records) if !records.is_empty() => records,
+            Ok(_) => return SjJournalProbe::Ambiguous,
+            Err(_) => return SjJournalProbe::Ambiguous,
+        };
+        for record in records {
+            from = from.max(record.seq.saturating_add(1));
+            let Some(body) = RecordBody::decode(record.payload.as_slice())
+                .ok()
+                .and_then(|record| record.body)
+            else {
+                return SjJournalProbe::Ambiguous;
+            };
+            match body {
+                record_body::Body::RequestOpened(opened) => {
+                    requests.entry(opened.request_id).or_insert(RequestProbe {
+                        transmission: None,
+                        terminal: false,
+                    });
+                }
+                record_body::Body::DecisionTransmissionStarted(started) => {
+                    let entry = requests.entry(started.request_id).or_insert(RequestProbe {
+                        transmission: None,
+                        terminal: false,
+                    });
+                    if let Some(existing) = &entry.transmission {
+                        if existing != &started.decision_id {
+                            return SjJournalProbe::Ambiguous;
+                        }
+                    } else {
+                        entry.transmission = Some(started.decision_id);
+                    }
+                }
+                record_body::Body::DecisionApplied(applied) => {
+                    if let Some(entry) = requests.get_mut(&applied.request_id)
+                        && entry.transmission.as_deref() == Some(&applied.decision_id)
+                    {
+                        entry.terminal = true;
+                    }
+                }
+                record_body::Body::DecisionUnconfirmed(unconfirmed) => {
+                    if let Some(entry) = requests.get_mut(&unconfirmed.request_id)
+                        && entry.transmission.as_deref() == Some(&unconfirmed.decision_id)
+                    {
+                        entry.terminal = true;
+                    }
+                }
+                record_body::Body::DecisionNotApplied(not_applied) => {
+                    if let Some(entry) = requests.get_mut(&not_applied.request_id)
+                        && (not_applied.reason == "request_closed"
+                            || entry.transmission.as_deref() == Some(&not_applied.decision_id))
+                        && !matches!(
+                            not_applied.reason.as_str(),
+                            "already_transmitted" | "stale_generation" | "invalid_decision"
+                        )
+                    {
+                        entry.terminal = true;
+                    }
+                }
+                record_body::Body::RequestClosed(closed) => {
+                    if let Some(entry) = requests.get_mut(&closed.request_id) {
+                        entry.terminal = true;
+                    }
+                }
+                record_body::Body::TransmissionStarted(started) => {
+                    pending_transmissions.insert((started.command_id, started.dispatch_attempt));
+                }
+                record_body::Body::InputAccepted(done) => {
+                    pending_transmissions.remove(&(done.command_id, done.dispatch_attempt));
+                }
+                record_body::Body::InputRejected(done) => {
+                    pending_transmissions.remove(&(done.command_id, done.dispatch_attempt));
+                }
+                record_body::Body::AcceptanceUnconfirmed(done) => {
+                    pending_transmissions.remove(&(done.command_id, done.dispatch_attempt));
+                }
+                _ => {}
+            }
+        }
+    }
+    if requests.values().any(|request| !request.terminal) || !pending_transmissions.is_empty() {
+        return SjJournalProbe::Unfinished;
+    }
+    SjJournalProbe::Drained
+}
+
+fn validate_plain_tree(dir: &Path, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => return false,
+        };
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => return false,
+        };
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return false;
+        }
+        if file_type.is_dir() {
+            if !validate_plain_tree(&path, depth - 1) {
+                return false;
+            }
+        } else if !file_type.is_file() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Сверяет номер и время старта процесса с `/proc`: отсутствие процесса или
+/// другой старт того же номера доказывают смерть прежнего, неоднозначный
+/// или нечитаемый экземпляр — неоднозначность. Нулевой номер без времени
+/// старта — законное отсутствие процесса, а не смерть неизвестного.
+fn process_identity_state(pid: u32, start_ticks: u64) -> ProcessIdentityState {
+    if pid == 0 {
+        return if start_ticks == 0 {
+            ProcessIdentityState::Dead
+        } else {
+            ProcessIdentityState::Ambiguous
+        };
+    }
+    if start_ticks == 0
+        || start_ticks > i64::MAX as u64
+        || i32::try_from(pid).ok().is_none_or(|pid| pid <= 0)
+    {
+        return ProcessIdentityState::Ambiguous;
+    }
+    let path = format!("/proc/{pid}/stat");
+    classify_process_identity(start_ticks, fs::read_to_string(&path))
+}
+
+fn classify_process_identity(
+    expected_ticks: u64,
+    read: io::Result<String>,
+) -> ProcessIdentityState {
+    let text = match read {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return ProcessIdentityState::Dead;
+        }
+        Err(_) => return ProcessIdentityState::Ambiguous,
+    };
+    let Some((_, rest)) = text.rsplit_once(')') else {
+        return ProcessIdentityState::Ambiguous;
+    };
+    let fields: Vec<_> = rest.split_whitespace().collect();
+    if fields.len() <= 19 {
+        return ProcessIdentityState::Ambiguous;
+    }
+    let state = fields[0];
+    if !matches!(
+        state,
+        "R" | "S" | "D" | "T" | "t" | "W" | "X" | "x" | "Z" | "K" | "P" | "I"
+    ) {
+        return ProcessIdentityState::Ambiguous;
+    }
+    let Some(observed) = fields[19].parse::<u64>().ok() else {
+        return ProcessIdentityState::Ambiguous;
+    };
+    if observed == 0 || observed > i64::MAX as u64 {
+        return ProcessIdentityState::Ambiguous;
+    }
+    if observed != expected_ticks {
+        return ProcessIdentityState::Dead;
+    }
+    if matches!(state, "Z" | "X" | "x") {
+        ProcessIdentityState::Dead
+    } else {
+        ProcessIdentityState::Alive
     }
 }
 

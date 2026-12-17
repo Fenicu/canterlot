@@ -319,6 +319,9 @@ pub const IPC_CAP_SESSION_CATALOG_PI_V1: &str = "session_catalog_pi_v1";
 /// Сопровождение принимает `RequestSessionCatalog` OpenCode 2.4.6 и отвечает
 /// `SessionCatalogReply` с проектной проекцией живого сервера.
 pub const IPC_CAP_SESSION_CATALOG_OPENCODE_V1: &str = "session_catalog_opencode_v1";
+/// Сопровождение принимает именованные конверты Go (`GoStart`, `GoDeliver`) и
+/// сверяет неизменяемую привязку до запуска, подтверждения и передачи.
+pub const IPC_CAP_GO_EXECUTION_V1: &str = "go_execution_v1";
 /// Всё, что объявляет эта сборка в `Attached.ipc_capabilities`.
 pub const IPC_CAPABILITIES: &[&str] = &[
     IPC_CAP_IGNORE_UNKNOWN,
@@ -330,6 +333,7 @@ pub const IPC_CAPABILITIES: &[&str] = &[
     IPC_CAP_SESSION_CATALOG_CODEX_V1,
     IPC_CAP_SESSION_CATALOG_PI_V1,
     IPC_CAP_SESSION_CATALOG_OPENCODE_V1,
+    IPC_CAP_GO_EXECUTION_V1,
 ];
 pub const MAX_SJ_BATCH_RECORDS: usize = 256;
 pub const MAX_BLOCK_DELTA_BYTES: usize = 16_384;

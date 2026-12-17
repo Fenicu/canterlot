@@ -1868,3 +1868,298 @@ mod go_poll_lane_tests {
         stop_worker(worker).await;
     }
 }
+
+mod named_go_replay_tests {
+    use super::support;
+    use crate::session::{SessionState, Worker};
+    use crate::store::{
+        Accept, NamedGoLocalOptInAuthorized, NamedGoLocalOptInOutcome, WorkerStore,
+    };
+    use canterlot_proto::release::ReleaseGates;
+    use canterlot_proto::worker::v1::{
+        Command, ContentBlock, ControlDown, DeliverInput, GoExecutionBinding, GoInput, GoPricing,
+        SettingsOverride, TextBlock, command, content_block, control_down, control_up,
+    };
+    use std::{fs, path::Path, time::Duration};
+    use tokio::sync::watch;
+    use uuid::Uuid;
+
+    fn id(last: u32) -> String {
+        format!("00000000-0000-0000-0000-{last:012}")
+    }
+
+    fn create_profile(data_dir: &Path) {
+        crate::go_profiles::GoProfiles::new(data_dir)
+            .create(
+                "alpha",
+                &["pi".to_owned()],
+                true,
+                true,
+                b"synthetic-session-profile-key-000000000000",
+            )
+            .expect("create synthetic local Go profile");
+    }
+
+    fn copy_dir_all(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        fs::set_permissions(to, fs::metadata(from).unwrap().permissions()).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() == "runtime" {
+                continue;
+            }
+            let target = to.join(entry.file_name());
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else if file_type.is_file() {
+                fs::copy(entry.path(), &target).unwrap();
+                fs::set_permissions(&target, entry.metadata().unwrap().permissions()).unwrap();
+            }
+        }
+    }
+
+    fn named_input() -> Command {
+        Command {
+            command_id: id(850),
+            dispatch_attempt: 2,
+            execution_id: id(851),
+            execution_generation: 1,
+            kind: Some(command::Kind::GoInput(GoInput {
+                binding: Some(GoExecutionBinding {
+                    account: "go-primary".into(),
+                    profile_id: id(852),
+                    binding_revision: id(853),
+                    harness: "opencode".into(),
+                    model: "opencode-go/deepseek-v4.1-flash".into(),
+                    pricing: GoPricing::Paid as i32,
+                }),
+                input: Some(DeliverInput {
+                    input_id: id(854),
+                    conversation_id: id(855),
+                    content: vec![ContentBlock {
+                        block: Some(content_block::Block::Text(TextBlock {
+                            text: "synthetic named replay".into(),
+                        })),
+                    }],
+                    settings: Some(SettingsOverride::default()),
+                    ..Default::default()
+                }),
+            })),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn named_replay_is_not_admitted_or_mutated_on_old_hub() {
+        let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+            capabilities: vec!["exec_v1".into()],
+            ..Default::default()
+        })
+        .await;
+        let data_dir = hub.config.data_dir.clone();
+        let generation = hub.config.restore_generation;
+        drop(store);
+        fs::write(
+            data_dir.join("hub.toml"),
+            format!("restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n"),
+        )
+        .unwrap();
+        fs::write(data_dir.join(".bound-reader-floor.toml"), b"version = 3\n").unwrap();
+        create_profile(&data_dir);
+        let mut store = WorkerStore::open(&data_dir).unwrap();
+        store.ensure_bound_reader_floor().unwrap();
+        let authorization =
+            NamedGoLocalOptInAuthorized::from_release_gate(ReleaseGates::tests_with_go_execution())
+                .expect("test release gate authorizes floor three");
+        let activation = store.activate_named_go_local_opt_in(authorization).unwrap();
+        assert_eq!(activation.outcome, NamedGoLocalOptInOutcome::Activated);
+        let admission = activation.admission().expect("admitted named opt-in");
+        let command = named_input();
+        let accepted = store
+            .accept_named_command_authorized(&command, admission)
+            .unwrap();
+        assert!(matches!(accepted, Accept::Stored { .. }));
+        let before_cj = store.cj_cursor().unwrap();
+        let before_state = store.command_state(&command.command_id).unwrap().unwrap();
+        let before_inbox = store.inbox_command(&command.command_id, 2).unwrap();
+
+        let worker = Worker::new(hub.config.clone(), store)
+            .with_release_gates(ReleaseGates::tests_with_go_execution());
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *state.borrow_and_update() != SessionState::Live {
+                state.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        let legacy_id = id(860);
+        let legacy = Command {
+            command_id: legacy_id.clone(),
+            dispatch_attempt: 1,
+            execution_id: id(861),
+            execution_generation: 1,
+            kind: Some(command::Kind::CancelInput(Default::default())),
+        };
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::Command(legacy)),
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let support::Observed::Control(message) = hub.event().await
+                    && let Some(control_up::Msg::CjRecords(batch)) = message.msg
+                    && batch.records.iter().any(|record| {
+                        matches!(
+                            record.body.as_ref().and_then(|body| body.body.as_ref()),
+                            Some(canterlot_proto::worker::v1::record_body::Body::CommandStored(fact))
+                                if fact.command_id == legacy_id
+                        )
+                    })
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let store = WorkerStore::open(&data_dir).unwrap();
+        assert_eq!(
+            store.command_state(&command.command_id).unwrap(),
+            Some(before_state)
+        );
+        assert_eq!(
+            store.inbox_command(&command.command_id, 2).unwrap(),
+            before_inbox
+        );
+        assert!(
+            store.cj_cursor().unwrap().last_seq > before_cj.last_seq,
+            "the legacy command was not processed after replay"
+        );
+        let named_id = command.command_id.clone();
+        let cursor = store.cj_cursor().unwrap();
+        let records = store
+            .cj_records_from(cursor.first_stored_seq, usize::MAX)
+            .unwrap();
+        let named_stored = records
+            .iter()
+            .filter_map(|record| record.body.as_ref().and_then(|body| body.body.as_ref()))
+            .filter(|body| {
+                matches!(
+                    body,
+                    canterlot_proto::worker::v1::record_body::Body::CommandStored(fact)
+                        if fact.command_id == named_id
+                )
+            })
+            .count();
+        let named_bad = records.iter().any(|record| {
+            match record.body.as_ref().and_then(|body| body.body.as_ref()) {
+                Some(canterlot_proto::worker::v1::record_body::Body::CommandRejected(fact)) => {
+                    fact.command_id == named_id
+                }
+                Some(canterlot_proto::worker::v1::record_body::Body::TransmissionStarted(fact)) => {
+                    fact.command_id == named_id
+                }
+                _ => false,
+            }
+        });
+        assert!(!named_bad, "named replay wrote a rejection or transmission");
+        assert!(named_stored <= 1, "named replay duplicated its stored fact");
+        assert!(
+            store
+                .ownership()
+                .get(Uuid::parse_str(&id(851)).unwrap())
+                .is_none(),
+            "named replay reached execution ownership"
+        );
+        let cj_last_seq = store.cj_cursor().unwrap().last_seq;
+        drop(store);
+
+        let (mut new_hub, new_store) = support::ProtocolHub::start(support::Behavior {
+            generation,
+            committed: cj_last_seq,
+            capabilities: vec!["exec_v1".into(), "go_execution_v1".into()],
+            ..Default::default()
+        })
+        .await;
+        let new_data = new_hub.config.data_dir.clone();
+        drop(new_store);
+        fs::remove_dir_all(&new_data).unwrap();
+        copy_dir_all(&data_dir, &new_data);
+        let store = WorkerStore::open(&new_data).unwrap();
+        let worker = Worker::new(new_hub.config.clone(), store)
+            .with_release_gates(ReleaseGates::tests_with_go_execution());
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        let live = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if *state.borrow_and_update() == SessionState::Live {
+                    return true;
+                }
+                if state.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await;
+        if !matches!(live, Ok(true)) {
+            let outcome = tokio::time::timeout(Duration::from_secs(3), join).await;
+            match outcome {
+                Ok(Ok(Ok(()))) => panic!("second worker exited cleanly before live"),
+                Ok(Ok(Err(error))) => {
+                    panic!("second worker failed before live: {:?}", error.kind())
+                }
+                Ok(Err(_)) => panic!("second worker join failed"),
+                Err(_) => panic!("second worker did not settle"),
+            }
+        }
+        let rejected_id = command.command_id.clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let support::Observed::Control(message) = new_hub.event().await
+                    && let Some(control_up::Msg::CjRecords(batch)) = message.msg
+                    && batch.records.iter().any(|record| {
+                        matches!(
+                            record.body.as_ref().and_then(|body| body.body.as_ref()),
+                            Some(
+                                canterlot_proto::worker::v1::record_body::Body::CommandRejected(
+                                    fact
+                                )
+                            ) if fact.command_id == rejected_id
+                        )
+                    })
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let store = WorkerStore::open(&new_data).unwrap();
+        assert!(
+            store
+                .command_state(&command.command_id)
+                .unwrap()
+                .unwrap()
+                .terminal,
+            "later negotiated session did not resume the pending named replay"
+        );
+    }
+}

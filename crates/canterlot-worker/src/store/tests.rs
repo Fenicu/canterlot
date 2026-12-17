@@ -744,6 +744,8 @@ fn an_old_receipt_is_mapped_through_its_inbox_record() {
         identity: None,
         pending_rejection: false,
         rejection_reason: None,
+        post_store_rejection: None,
+        pending_post_store_rejection: false,
     };
     store
         .receipts
@@ -785,6 +787,8 @@ fn an_old_receipt_without_its_inbox_record_is_kept() {
         identity: None,
         pending_rejection: false,
         rejection_reason: None,
+        post_store_rejection: None,
+        pending_post_store_rejection: false,
     };
     store
         .receipts
@@ -930,6 +934,8 @@ fn synthetic_receipts(count: u64) -> Vec<ReceiptEntry> {
             identity: None,
             pending_rejection: false,
             rejection_reason: None,
+            post_store_rejection: None,
+            pending_post_store_rejection: false,
         })
         .collect()
 }
@@ -1335,15 +1341,18 @@ mod named_go_assignment_red {
     use super::{AppendPoint, OPEN_CRASH_AFTER, private_dir};
     use crate::store::{
         Accept, CommandState, NamedAssignmentV1, NamedBindingV1, NamedCommandKindV1,
-        NamedGoAdmissionAuthorized, ReaderFloorLevel, ReceiptClass, ReceiptEntry,
-        ReceiptIdentityV1, StoreError, WorkerStore, open_journal, receipt_id,
+        NamedGoAdmissionAuthorized, NamedGoLocalOptInAuthorized, NamedGoLocalOptInDeferral,
+        NamedGoLocalOptInOutcome, ReaderFloorLevel, ReceiptClass, ReceiptEntry, ReceiptIdentityV1,
+        StoreError, WorkerStore, open_journal, receipt_id,
     };
-    use canterlot_journal::TruncationDecision;
+    use canterlot_journal::{Journal, JournalId, JournalOptions, TruncationDecision};
     use canterlot_proto::limits::{MAX_INPUT_TEXT_BYTES, MAX_MESSAGE_BYTES};
+    use canterlot_proto::worker::ipc::{Ownership, OwnershipPhase};
     use canterlot_proto::worker::v1::{
         Command, CommandRejected, CommandStored, ContentBlock, DeliverInput, GoExecutionBinding,
-        GoInput, GoPricing, GoStart, GoSteer, RecordBody, SettingsOverride, StartExecution,
-        SteerInput, TextBlock, command, content_block, record_body,
+        GoInput, GoPricing, GoStart, GoSteer, InputAccepted, InputTransmissionStarted, RecordBody,
+        RequestClosed, RequestOpened, SettingsOverride, StartExecution, SteerInput, TextBlock,
+        command, content_block, record_body,
     };
     use prost::Message;
     use std::io::Write as _;
@@ -2996,6 +3005,8 @@ mod named_go_assignment_red {
             identity,
             pending_rejection: false,
             rejection_reason: None,
+            post_store_rejection: None,
+            pending_post_store_rejection: false,
         }
     }
 
@@ -4329,6 +4340,819 @@ mod named_go_assignment_red {
                 !dir.path().join("cancelled_starts.toml").exists(),
                 "{label}: repair wrote cancelled-starts state before pending check"
             );
+        }
+    }
+    fn floor_two_store() -> (TempDir, WorkerStore, Uuid) {
+        let dir = private_dir();
+        let generation = Uuid::now_v7();
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        store.set_restore_generation(generation).unwrap();
+        store.ensure_bound_reader_floor().unwrap();
+        (dir, store, generation)
+    }
+
+    fn open_local_opt_in(store: &mut WorkerStore) -> NamedGoAdmissionAuthorized {
+        let activation = store
+            .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+            .unwrap();
+        assert_eq!(activation.outcome, NamedGoLocalOptInOutcome::Activated);
+        activation.admission().expect("activated admission")
+    }
+
+    #[test]
+    fn local_named_go_opt_in_promotes_floor_three_preserving_generation() {
+        let dir = private_dir();
+        let generation = Uuid::now_v7();
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        store.set_restore_generation(generation).unwrap();
+        drop(store);
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        assert_eq!(store.hub.floor, ReaderFloorLevel::Legacy);
+        assert!(!dir.path().join(".bound-reader-floor.toml").exists());
+        let admission = open_local_opt_in(&mut store);
+        assert_eq!(store.restore_generation().unwrap(), Some(generation));
+        assert_eq!(store.hub.floor, ReaderFloorLevel::V3);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hub.toml")).unwrap(),
+            format!("restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n")
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".bound-reader-floor.toml")).unwrap(),
+            b"version = 3\n"
+        );
+        let command = go_input_command(
+            &id(700),
+            1,
+            &NamedFixture {
+                execution_id: id(700),
+                ..NamedFixture::default()
+            },
+        );
+        let result = store
+            .accept_named_command_authorized(&command, admission)
+            .unwrap();
+        assert!(matches!(result, Accept::Stored { .. }));
+        drop(store);
+        let mut reopened = WorkerStore::open(dir.path()).unwrap();
+        reopened.ensure_bound_reader_floor().unwrap();
+        assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+        let result = reopened
+            .accept_named_command_authorized(&command, NamedGoAdmissionAuthorized::for_test())
+            .unwrap();
+        assert_eq!(result, Accept::Duplicate);
+    }
+
+    #[test]
+    fn local_named_go_opt_in_defers_for_active_ambiguous_and_live_ownership_without_writes() {
+        // Активное владение: переход откладывается, обычная команда продолжает работать.
+        let (dir, mut store, generation) = floor_two_store();
+        let active = Ownership {
+            execution_id: id(710),
+            generation: 1,
+            conversation_id: id(711),
+            phase: OwnershipPhase::Spawning as i32,
+            ..Default::default()
+        };
+        store.ownership_mut().unwrap().append(active).unwrap();
+        let hub_before = std::fs::read(dir.path().join("hub.toml")).unwrap();
+        let witness_before = std::fs::read(dir.path().join(".bound-reader-floor.toml")).unwrap();
+        let before = cursors(&store);
+        let activation = store
+            .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+            .unwrap();
+        assert_eq!(
+            activation.outcome,
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::ActiveOwnership)
+        );
+        assert!(activation.admission().is_none());
+        assert_eq!(cursors(&store), before);
+        assert_eq!(
+            std::fs::read(dir.path().join("hub.toml")).unwrap(),
+            hub_before
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".bound-reader-floor.toml")).unwrap(),
+            witness_before
+        );
+        assert_eq!(store.restore_generation().unwrap(), Some(generation));
+        let legacy = legacy_command(&id(712), 1, &id(713));
+        assert!(matches!(
+            store.accept_command(&legacy).unwrap(),
+            Accept::Stored { .. }
+        ));
+
+        // Неизвестная фаза владения неоднозначна: тоже только отсрочка.
+        let (dir, mut store, _) = floor_two_store();
+        store
+            .ownership_mut()
+            .unwrap()
+            .append(Ownership {
+                execution_id: id(714),
+                generation: 1,
+                conversation_id: id(715),
+                phase: 99,
+                ..Default::default()
+            })
+            .unwrap();
+        let hub_before = std::fs::read(dir.path().join("hub.toml")).unwrap();
+        let activation = store
+            .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+            .unwrap();
+        assert_eq!(
+            activation.outcome,
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::AmbiguousOwnership)
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("hub.toml")).unwrap(),
+            hub_before
+        );
+
+        // Освобождённая запись с живым процессом — тоже активная работа.
+        let (dir, mut store, _) = floor_two_store();
+        let pid = std::process::id();
+        let ticks = crate::containment::start_ticks(pid).unwrap();
+        store
+            .ownership_mut()
+            .unwrap()
+            .append(Ownership {
+                execution_id: id(716),
+                generation: 1,
+                conversation_id: id(717),
+                phase: OwnershipPhase::Released as i32,
+                supervisor_pid: pid,
+                supervisor_start_ticks: ticks,
+                ..Default::default()
+            })
+            .unwrap();
+        let hub_before = std::fs::read(dir.path().join("hub.toml")).unwrap();
+        let activation = store
+            .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+            .unwrap();
+        assert_eq!(
+            activation.outcome,
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::ActiveOwnership)
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("hub.toml")).unwrap(),
+            hub_before
+        );
+    }
+
+    #[test]
+    fn local_named_go_opt_in_defers_for_rollback_marker_and_unfinished_journal() {
+        let (dir, mut store, _) = floor_two_store();
+        let intent = dir.path().join(".bound-reader-rollback.toml");
+        std::fs::write(&intent, b"version = 1\n").unwrap();
+        let hub_before = std::fs::read(dir.path().join("hub.toml")).unwrap();
+        let witness_before = std::fs::read(dir.path().join(".bound-reader-floor.toml")).unwrap();
+        let activation = store
+            .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+            .unwrap();
+        assert_eq!(
+            activation.outcome,
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::RollbackIntent)
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("hub.toml")).unwrap(),
+            hub_before
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".bound-reader-floor.toml")).unwrap(),
+            witness_before
+        );
+        assert!(intent.exists());
+        let legacy = legacy_command(&id(720), 1, &id(721));
+        assert!(matches!(
+            store.accept_command(&legacy).unwrap(),
+            Accept::Stored { .. }
+        ));
+
+        let (dir, store, generation) = floor_two_store();
+        drop(store);
+        append_torn_cj_tail(dir.path());
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        assert!(store.cj_pending_truncation().unwrap().is_some());
+        let hub_before = std::fs::read(dir.path().join("hub.toml")).unwrap();
+        let activation = store
+            .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+            .unwrap();
+        assert_eq!(
+            activation.outcome,
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::UnfinishedJournal)
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("hub.toml")).unwrap(),
+            hub_before
+        );
+        assert_eq!(store.restore_generation().unwrap(), Some(generation));
+    }
+
+    fn sj_journal_for(dir: &TempDir, execution: &str) -> (Journal, std::path::PathBuf) {
+        let exec_dir = dir.path().join("executions").join(execution);
+        std::fs::create_dir_all(&exec_dir).unwrap();
+        let journal = Journal::create(
+            &exec_dir.join("sj"),
+            JournalId(Uuid::now_v7()),
+            JournalOptions::default(),
+        )
+        .unwrap();
+        (journal, exec_dir)
+    }
+
+    fn append_sj_body(journal: &mut Journal, body: record_body::Body) -> u64 {
+        journal
+            .append(&RecordBody { body: Some(body) }.encode_to_vec())
+            .unwrap()
+    }
+
+    fn activation_outcome(store: &mut WorkerStore) -> NamedGoLocalOptInOutcome {
+        store
+            .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .outcome
+    }
+
+    #[test]
+    fn local_named_go_opt_in_allows_absent_and_fully_drained_history() {
+        let (dir, mut store, generation) = floor_two_store();
+        // Законное отсутствие CLI и уже завершённый процесс с нулевыми полями.
+        store
+            .ownership_mut()
+            .unwrap()
+            .append(Ownership {
+                execution_id: id(740),
+                generation: 1,
+                conversation_id: id(741),
+                phase: OwnershipPhase::Released as i32,
+                released_reason: "user_stop".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let ticks = crate::containment::start_ticks(pid).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        store
+            .ownership_mut()
+            .unwrap()
+            .append(Ownership {
+                execution_id: id(742),
+                generation: 1,
+                conversation_id: id(743),
+                phase: OwnershipPhase::Released as i32,
+                released_reason: "user_stop".into(),
+                supervisor_pid: pid,
+                supervisor_start_ticks: ticks,
+                ..Default::default()
+            })
+            .unwrap();
+        // Полностью подтверждённый исторический журнал SJ не мешает переходу.
+        let (mut journal, exec_dir) = sj_journal_for(&dir, &id(744));
+        let seq = append_sj_body(
+            &mut journal,
+            record_body::Body::PhaseChanged(Default::default()),
+        );
+        journal.ack(seq).unwrap();
+        drop(journal);
+        let lock = exec_dir.join("sj").join("lock");
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Activated
+        );
+        assert_eq!(store.restore_generation().unwrap(), Some(generation));
+        assert!(
+            !lock.exists(),
+            "the probe created a lock file in a drained historical journal"
+        );
+    }
+
+    #[test]
+    fn local_named_go_opt_in_defers_for_locked_old_supervisor_and_unfinished_work() {
+        let (dir, mut store, _) = floor_two_store();
+        let (mut journal, _exec_dir) = sj_journal_for(&dir, &id(750));
+        let seq = append_sj_body(
+            &mut journal,
+            record_body::Body::PhaseChanged(Default::default()),
+        );
+        let hub_before = std::fs::read(dir.path().join("hub.toml")).unwrap();
+        let witness_before = std::fs::read(dir.path().join(".bound-reader-floor.toml")).unwrap();
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::ActiveOwnership)
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("hub.toml")).unwrap(),
+            hub_before
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".bound-reader-floor.toml")).unwrap(),
+            witness_before
+        );
+        drop(journal);
+
+        // Разблокированный, но не подтверждённый журнал — незавершённая работа.
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::UnfinishedJournal)
+        );
+        let (mut journal, _) = (
+            Journal::open(
+                &dir.path().join("executions").join(id(750)).join("sj"),
+                JournalOptions::default(),
+            )
+            .unwrap()
+            .0,
+            (),
+        );
+        journal.ack(seq).unwrap();
+        // Открытый запрос и начатая передача удерживают переход даже при полном ACK.
+        let opened = append_sj_body(
+            &mut journal,
+            record_body::Body::RequestOpened(RequestOpened {
+                request_id: "request-1".into(),
+                ..Default::default()
+            }),
+        );
+        journal.ack(opened).unwrap();
+        drop(journal);
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::UnfinishedJournal)
+        );
+        let (mut journal, _) = (
+            Journal::open(
+                &dir.path().join("executions").join(id(750)).join("sj"),
+                JournalOptions::default(),
+            )
+            .unwrap()
+            .0,
+            (),
+        );
+        let closed = append_sj_body(
+            &mut journal,
+            record_body::Body::RequestClosed(RequestClosed {
+                request_id: "request-1".into(),
+                reason: String::new(),
+            }),
+        );
+        journal.ack(closed).unwrap();
+        let started = append_sj_body(
+            &mut journal,
+            record_body::Body::TransmissionStarted(InputTransmissionStarted {
+                command_id: id(751),
+                dispatch_attempt: 1,
+                machine_time_ms: 1,
+            }),
+        );
+        journal.ack(started).unwrap();
+        drop(journal);
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::UnfinishedJournal)
+        );
+        let (mut journal, _) = (
+            Journal::open(
+                &dir.path().join("executions").join(id(750)).join("sj"),
+                JournalOptions::default(),
+            )
+            .unwrap()
+            .0,
+            (),
+        );
+        let accepted = append_sj_body(
+            &mut journal,
+            record_body::Body::InputAccepted(InputAccepted {
+                command_id: id(751),
+                dispatch_attempt: 1,
+                machine_time_ms: 2,
+                fork_cut: None,
+            }),
+        );
+        journal.ack(accepted).unwrap();
+        drop(journal);
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Activated
+        );
+    }
+
+    #[test]
+    fn local_named_go_opt_in_defers_for_pending_command_and_live_child_without_stopping_it() {
+        let (_dir, mut store, _) = floor_two_store();
+        let command_id = id(760);
+        let command = legacy_command(&command_id, 1, &id(761));
+        assert!(matches!(
+            store.accept_command(&command).unwrap(),
+            Accept::Stored { .. }
+        ));
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::UnfinishedJournal)
+        );
+        store.mark_terminal(&command_id, 1).unwrap();
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Activated
+        );
+
+        let (_dir, mut store, _) = floor_two_store();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read x"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let ticks = crate::containment::start_ticks(pid).unwrap();
+        store
+            .ownership_mut()
+            .unwrap()
+            .append(Ownership {
+                execution_id: id(762),
+                generation: 1,
+                conversation_id: id(763),
+                phase: OwnershipPhase::Released as i32,
+                released_reason: "user_stop".into(),
+                supervisor_pid: pid,
+                supervisor_start_ticks: ticks,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::ActiveOwnership)
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the activation probe stopped a live process"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn local_named_go_opt_in_fails_closed_on_ambiguous_identity_and_malformed_links() {
+        // Повреждённые или неоднозначные личности процесса.
+        for (pid, ticks) in [
+            (0, 1),
+            (u32::MAX, 1),
+            (std::process::id(), 0),
+            (std::process::id(), u64::MAX),
+        ] {
+            let (_dir, mut store, _) = floor_two_store();
+            store
+                .ownership_mut()
+                .unwrap()
+                .append(Ownership {
+                    execution_id: id(770),
+                    generation: 1,
+                    conversation_id: id(771),
+                    phase: OwnershipPhase::Released as i32,
+                    supervisor_pid: pid,
+                    supervisor_start_ticks: ticks,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                activation_outcome(&mut store),
+                NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::AmbiguousOwnership),
+                "identity {pid}/{ticks} was not ambiguous"
+            );
+        }
+
+        // Ссылка на месте замка не должна открываться на запись.
+        let (dir, mut store, _) = floor_two_store();
+        let (mut journal, exec_dir) = sj_journal_for(&dir, &id(772));
+        let seq = append_sj_body(
+            &mut journal,
+            record_body::Body::PhaseChanged(Default::default()),
+        );
+        journal.ack(seq).unwrap();
+        drop(journal);
+        let lock = exec_dir.join("sj").join("lock");
+        std::fs::remove_file(&lock).unwrap();
+        let outside = dir.path().join("outside-lock");
+        std::fs::write(&outside, b"KEEP").unwrap();
+        std::os::unix::fs::symlink(&outside, &lock).unwrap();
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::AmbiguousOwnership)
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"KEEP");
+
+        // Ссылки в каталоге исполнений и на месте журнала не создают файлов по цели.
+        let (dir, mut store, _) = floor_two_store();
+        let executions = dir.path().join("executions");
+        std::fs::create_dir_all(&executions).unwrap();
+        let target = dir.path().join("outside-exec");
+        let (mut journal, _) = sj_journal_for(&dir, &id(773));
+        let seq = append_sj_body(
+            &mut journal,
+            record_body::Body::PhaseChanged(Default::default()),
+        );
+        journal.ack(seq).unwrap();
+        drop(journal);
+        let real_sj = dir.path().join("executions").join(id(773)).join("sj");
+        std::fs::remove_file(real_sj.join("lock")).unwrap();
+        std::fs::rename(dir.path().join("executions").join(id(773)), &target).unwrap();
+        std::os::unix::fs::symlink(&target, executions.join(id(774))).unwrap();
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::AmbiguousOwnership)
+        );
+        assert!(
+            !target.join("sj").join("lock").exists(),
+            "probe created a lock through an execution symlink"
+        );
+
+        // Неизвестный или повреждённый журнал не считается пустым.
+        let (dir, mut store, _) = floor_two_store();
+        let broken = dir.path().join("executions").join(id(775)).join("sj");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("header"), b"bad").unwrap();
+        std::fs::write(broken.join("ack"), b"bad").unwrap();
+        assert_eq!(
+            activation_outcome(&mut store),
+            NamedGoLocalOptInOutcome::Deferred(NamedGoLocalOptInDeferral::AmbiguousOwnership)
+        );
+        assert!(!broken.join("lock").exists());
+        assert!(
+            std::fs::read_to_string(dir.path().join("hub.toml"))
+                .unwrap()
+                .contains("version = 2")
+        );
+    }
+
+    #[test]
+    fn process_identity_classifier_rejects_malformed_and_unknown_readings() {
+        fn proc_text(state: &str, ticks: &str) -> String {
+            let fields: Vec<String> = (0..20)
+                .map(|index| match index {
+                    0 => state.to_owned(),
+                    19 => ticks.to_owned(),
+                    _ => "1".to_owned(),
+                })
+                .collect();
+            format!("123 (synthetic) {}\n", fields.join(" "))
+        }
+        use super::super::{
+            ProcessIdentityState, classify_process_identity, process_identity_state,
+        };
+        assert_eq!(process_identity_state(0, 0), ProcessIdentityState::Dead);
+        assert_eq!(
+            process_identity_state(0, 1),
+            ProcessIdentityState::Ambiguous
+        );
+        assert_eq!(
+            process_identity_state(u32::MAX, 1),
+            ProcessIdentityState::Ambiguous
+        );
+        assert_eq!(
+            process_identity_state(123, 0),
+            ProcessIdentityState::Ambiguous
+        );
+        let expected = 123u64;
+        assert_eq!(
+            classify_process_identity(expected, Ok(proc_text("S", "123"))),
+            ProcessIdentityState::Alive
+        );
+        assert_eq!(
+            classify_process_identity(expected, Ok(proc_text("Z", "123"))),
+            ProcessIdentityState::Dead
+        );
+        assert_eq!(
+            classify_process_identity(expected, Ok(proc_text("S", "124"))),
+            ProcessIdentityState::Dead
+        );
+        for bad in ["0", "18446744073709551616", "  ", "x"] {
+            assert_eq!(
+                classify_process_identity(expected, Ok(proc_text("S", bad))),
+                ProcessIdentityState::Ambiguous,
+                "bad ticks {bad:?}"
+            );
+        }
+        assert_eq!(
+            classify_process_identity(
+                expected,
+                Ok(proc_text("S", &(i64::MAX as u64 + 1).to_string()))
+            ),
+            ProcessIdentityState::Ambiguous
+        );
+        assert_eq!(
+            classify_process_identity(expected, Ok("no delimiter".into())),
+            ProcessIdentityState::Ambiguous
+        );
+        assert_eq!(
+            classify_process_identity(
+                expected,
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            ),
+            ProcessIdentityState::Dead
+        );
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            assert_eq!(
+                classify_process_identity(expected, Err(std::io::Error::from(kind))),
+                ProcessIdentityState::Ambiguous,
+                "read error {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_named_go_opt_in_interruption_and_retry_preserves_generation() {
+        // Обрыв перед записью свидетельства: основной барьер уже durable, UUID сохранён.
+        let (dir, mut store, generation) = floor_two_store();
+        store.fail_floor_witness = true;
+        assert!(
+            store
+                .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+                .is_err()
+        );
+        let hub_v3 = format!("restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hub.toml")).unwrap(),
+            hub_v3
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".bound-reader-floor.toml")).unwrap(),
+            b"version = 2\n"
+        );
+        drop(store);
+        let mut reopened = WorkerStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.restore_generation().unwrap(), Some(generation));
+        assert_eq!(
+            activation_outcome(&mut reopened),
+            NamedGoLocalOptInOutcome::Activated
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".bound-reader-floor.toml")).unwrap(),
+            b"version = 3\n"
+        );
+
+        // Обрыв после rename свидетельства: каталог ещё не подтверждён sync, повтор дочищает.
+        let (dir, mut store, generation) = floor_two_store();
+        store.fail_floor_witness_after_rename = true;
+        assert!(
+            store
+                .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hub.toml")).unwrap(),
+            format!("restore_generation = {{ version = 3, uuid = \"{generation}\" }}\n")
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".bound-reader-floor.toml")).unwrap(),
+            b"version = 3\n"
+        );
+        drop(store);
+        let mut reopened = WorkerStore::open(dir.path()).unwrap();
+        reopened.fail_floor_confirm_sync = true;
+        assert!(
+            reopened
+                .activate_named_go_local_opt_in(NamedGoLocalOptInAuthorized::for_test())
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".bound-reader-floor.toml")).unwrap(),
+            b"version = 3\n"
+        );
+        drop(reopened);
+        let mut confirmed = WorkerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            activation_outcome(&mut confirmed),
+            NamedGoLocalOptInOutcome::Activated
+        );
+        assert_eq!(confirmed.restore_generation().unwrap(), Some(generation));
+    }
+
+    #[test]
+    fn release_gate_alone_authorizes_nothing() {
+        assert!(
+            NamedGoLocalOptInAuthorized::from_release_gate(
+                canterlot_proto::release::ReleaseGates::RELEASE
+            )
+            .is_none()
+        );
+        assert!(
+            NamedGoLocalOptInAuthorized::from_release_gate(
+                canterlot_proto::release::ReleaseGates::tests_with_project_skills_catalog()
+            )
+            .is_none()
+        );
+        assert!(
+            NamedGoLocalOptInAuthorized::from_release_gate(
+                canterlot_proto::release::ReleaseGates::tests_with_go_execution()
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn post_store_named_rejection_repairs_mixed_cj_and_keeps_immutable_receipt() {
+        for crash_point in [None, Some(AppendPoint::Receipt), Some(AppendPoint::Cj)] {
+            let (dir, mut store, _) = floor_three_store();
+            let command_id = id(730);
+            let execution = id(731);
+            let fixture = NamedFixture {
+                execution_id: execution.clone(),
+                text: "stored named before rejection".into(),
+                ..NamedFixture::default()
+            };
+            let command = go_input_command(&command_id, 3, &fixture);
+            let authorization = NamedGoAdmissionAuthorized::for_test();
+            let result = store
+                .accept_named_command_authorized(&command, authorization)
+                .unwrap();
+            assert!(matches!(result, Accept::Stored { .. }));
+            let rejection = record_body::Body::CommandRejected(CommandRejected {
+                command_id: command_id.clone(),
+                dispatch_attempt: 3,
+                reason: "capability_missing".into(),
+            });
+            if let Some(point) = crash_point {
+                store.crash_after = Some(point);
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| store.append_cj_fact(rejection.clone())))
+                        .is_err(),
+                    "{point:?}: simulated crash did not interrupt"
+                );
+                drop(store);
+            } else {
+                store.append_cj_fact(rejection.clone()).unwrap();
+                let before = store.cj.last_seq();
+                store.append_cj_fact(rejection.clone()).unwrap();
+                assert_eq!(
+                    store.cj.last_seq(),
+                    before,
+                    "settled post-store rejection must be idempotent"
+                );
+                drop(store);
+            }
+            let mut reopened = WorkerStore::open(dir.path()).unwrap();
+            reopened.ensure_bound_reader_floor().unwrap();
+            let facts = reopened.cj_records_from(1, MAX_MESSAGE_BYTES).unwrap();
+            assert_eq!(
+                facts
+                    .iter()
+                    .filter(|record| {
+                        matches!(
+                            record.body.as_ref().and_then(|body| body.body.as_ref()),
+                            Some(record_body::Body::CommandRejected(fact))
+                                if fact.command_id == command_id && fact.dispatch_attempt == 3
+                        )
+                    })
+                    .count(),
+                1,
+                "{crash_point:?}: rejected CJ fact duplicated or lost"
+            );
+            let state = reopened.command_state(&command_id).unwrap().unwrap();
+            assert!(state.terminal && state.class == ReceiptClass::Stored);
+            let before = cursors(&reopened);
+            assert_eq!(
+                reopened
+                    .accept_named_command_authorized(
+                        &command,
+                        NamedGoAdmissionAuthorized::for_test(),
+                    )
+                    .unwrap(),
+                Accept::Duplicate
+            );
+            let mut changed = paid_binding();
+            changed.binding_revision = id(732);
+            let changed_command = go_input_command(
+                &command_id,
+                3,
+                &NamedFixture {
+                    execution_id: execution.clone(),
+                    binding: changed,
+                    text: "changed after rejection".into(),
+                    ..NamedFixture::default()
+                },
+            );
+            assert_eq!(
+                reopened
+                    .accept_named_command_authorized(
+                        &changed_command,
+                        NamedGoAdmissionAuthorized::for_test(),
+                    )
+                    .unwrap(),
+                Accept::Collision
+            );
+            assert_eq!(cursors(&reopened), before);
+            drop(reopened);
+            let reopened = WorkerStore::open(dir.path()).unwrap();
+            let state_after = reopened.command_state(&command_id).unwrap().unwrap();
+            assert_eq!(state_after, state);
         }
     }
 }
