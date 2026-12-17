@@ -86,7 +86,7 @@
       </div>
     {:else if data.page}
       <div class="inspect" data-role="inspect-page">
-        <p class="meta">Страница ответа: {blockWord}{#if data.hasNextPage} · есть следующая страница{/if}</p>
+        <p class="meta">Страница ответа: {blockWord}{data.hasNextPage ? ' · есть следующая страница' : ''}</p>
       </div>
     {:else}
       <div class="inspect" data-role="inspect-overview">

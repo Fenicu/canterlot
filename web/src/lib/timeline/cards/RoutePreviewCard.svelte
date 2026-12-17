@@ -61,7 +61,7 @@
   {:else if hasTaskBody}
     <div class="route" data-role="route-preview">
       <p class="meta task" data-role="route-task">
-        Задача «{data.task}»{#if data.level} · уровень {effortName(data.level)}{/if}
+        Задача «{data.task}»{data.level ? ` · уровень ${effortName(data.level)}` : ''}
       </p>
       {#if chosen}<p class="chosen" data-role="route-chosen">Выберет: {chosen}</p>{/if}
       {#if alternatives.length > 0}
